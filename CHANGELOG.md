@@ -14,6 +14,13 @@
 
 ## [Unreleased]
 
+## [7.4.23] - 2026-11-28
+
+### 修复：Windows smoke 滑块几何的参照物与群文件右键的命中点
+- 滑块几何改按 rail **自己的包含块**（宿主 `.n-scrollbar` 的 padding box，`position: relative` 就在宿主上）判定。群文件列表宿主带 `.gosslan-scroll` 的 16px 内联 padding ⇒ container 比宿主窄 32px，旧判据拿 container 矩形当参照，把「滚动条落在宿主自己的内边距里」误报成「跑到容器外面」（实测 `rail.right 638` vs `rect.right 624`）。读数里同时给出宿主矩形与宿主/内容 padding，内边距移植是否真的发生一眼可查。
+- 群文件右键：命中点从「行左上角 +80/+20」改成「行矩形 ∩ 滚动视口」的交集中心，交集不足（行被滚出可视区）直接判红并说明原因，不再拿一个视口外的坐标去点。真实 CDP 右键 5s 内没弹出时退到本仓**真实支持**的键盘唤起路径（`onContextMenu` 的 `clientX/Y === 0` 分支 ⇒ 按行矩形定位），走哪条路记进 `menuVia`；两条都没开才带完整现场（行矩形、视口、菜单候选、前端异常）报错。
+- 反例自证两条：`rail geometry measured against its own containing block`（右边界越界 / 滑块越出轨道 / 层级降级 / 滑块过细 / 缺宿主矩形五种坏读数必须判红，删掉判据即红）、`nested file menu hits a visible row and reports which path opened it`（钉住命中点、两条路径与现场 dump，接线判据）。
+
 ## [7.4.22] - 2026-11-28
 
 ### 修复：Windows smoke 群文件滚动器选择

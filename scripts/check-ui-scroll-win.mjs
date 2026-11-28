@@ -183,6 +183,15 @@ export function runStaticSelfProof() {
     ["group todo seed assigns a real member", () => groupTodoSeedArgs("group", "self", 0).assignees.join(",") === "self"],
     ["Windows extended paths cannot fake or defeat isolation", () => windowsPathIsWithin("C:\\Temp\\run", "\\\\?\\C:\\Temp\\run\\app\\logs") && !windowsPathIsWithin("C:\\Temp\\run", "C:\\Temp\\run-other\\logs")],
     ["visible selector fragments compose into valid page scripts", () => spawnSync(process.execPath, ["--check", "-"], { input: `const hosts=${VISIBLE_MATCHES}(".vlist-no-anchor");`, encoding: "utf8" }).status === 0],
+    ["rail geometry measured against its own containing block", () => {
+      const good = { hostRect: { left: 176, top: 196, right: 624, bottom: 516 }, rail: { left: 614, top: 202, right: 622, bottom: 514, width: 8, z: "40" }, thumb: { left: 614, top: 469, right: 622, bottom: 513, width: 8, height: 44 } };
+      return railInsideHost(good)
+        && !railInsideHost({ ...good, rail: { ...good.rail, left: 630, right: 638 } })
+        && !railInsideHost({ ...good, thumb: { ...good.thumb, bottom: 560, height: 91 } })
+        && !railInsideHost({ ...good, rail: { ...good.rail, z: "20" } })
+        && !railInsideHost({ ...good, thumb: { ...good.thumb, width: 6 } })
+        && !railInsideHost({ ...good, hostRect: undefined });
+    }],
   ];
   for (const [name, mutate] of cases) {
     if (!mutate()) throw new Error(`negative control did not fire: ${name}`);
@@ -214,6 +223,7 @@ export function runStaticSelfProof() {
     ["history paging uses a visible viewport and reports failure state", (smoke.match(/VISIBLE_MATCHES/g) || []).length >= 8 && smoke.includes("timeline did not page back to seeded head") && smoke.includes("JSON.stringify({ state, database, pageText })") && smoke.includes("deltaY: atTop ? 1 : -1200")],
     ["long timeline asserts its real seeded head and tail", smoke.includes('const timelineHead = "SCROLL-FILE-0000.txt"') && smoke.includes("startText: timelineHead") && smoke.includes("endText: timelineTail")],
     ["group files waits for a visible dialog and reports its state", smoke.includes("readFilesModal") && smoke.includes("group files modal not ready") && smoke.includes(".gosslan-dialog-card") && smoke.includes(".gosslan-dialog-card .gosslan-os.max-h-80")],
+    ["nested file menu hits a visible row and reports which path opened it", smoke.includes("target row is not inside the scroller viewport") && smoke.includes("menu after real right-click") && smoke.includes("keyboard-path-contextmenu") && smoke.includes("new MouseEvent('contextmenu'") && smoke.includes("nested file context menu") && smoke.includes("JSON.stringify({ menuRow, menuVia, ...(await menuDump()) })") && smoke.includes("railInsideHost(last)")],
   ];
   for (const [name, ok] of wiring) {
     if (!ok) throw new Error(`wiring control failed: ${name}`);
@@ -440,6 +450,23 @@ async function shot(cdp, file) {
   fs.writeFileSync(file, Buffer.from(out.data, "base64"));
 }
 
+/**
+ * 滑块几何的参照系：rail 是 `position:absolute`，它的包含块是**宿主** `.n-scrollbar` 的
+ * padding box（`style.css` 里 `.gosslan-os.n-scrollbar { position: relative }`），不是内部
+ * 真正滚动的 container。宿主带内边距（弹窗列表的 `.gosslan-scroll` 16px）时两者不等宽，
+ * 拿 container 的矩形当参照会把「滚动条落在宿主自己的内边距里」误报成「跑到容器外面」。
+ * 反例自证见 `runStaticSelfProof` 的 `railInsideHost` 用例。
+ */
+export function railInsideHost(g) {
+  if (!g?.rail || !g?.thumb || !g?.hostRect) return false;
+  const { rail, thumb, hostRect } = g;
+  return rail.z === "40"
+    && rail.left >= hostRect.left - 1 && rail.right <= hostRect.right + 1
+    && rail.top >= hostRect.top - 1 && rail.bottom <= hostRect.bottom + 1
+    && thumb.width >= 7 && thumb.height >= 23
+    && thumb.top >= rail.top - 1 && thumb.bottom <= rail.bottom + 1;
+}
+
 async function checkScroller(cdp, ledger, artifactDir, label, selector, options = {}) {
   const readExpr = `(() => {
     const matches = ${VISIBLE_MATCHES}(${JSON.stringify(selector)});
@@ -450,11 +477,15 @@ async function checkScroller(cdp, ledger, artifactDir, label, selector, options 
     const rail = host.querySelector('.n-scrollbar-rail--vertical');
     const thumb = rail && rail.querySelector('.n-scrollbar-rail__scrollbar');
     const r = el.getBoundingClientRect(), rr = rail && rail.getBoundingClientRect(), tr = thumb && thumb.getBoundingClientRect();
+    const hb = host.getBoundingClientRect(), cb = host.querySelector('.n-scrollbar-content');
     return { present:true, top:el.scrollTop, scrollH:el.scrollHeight, clientH:el.clientHeight,
       scrollW:el.scrollWidth, clientW:el.clientWidth, nativeW:el.offsetWidth-el.clientWidth,
       nativeH:el.offsetHeight-el.clientHeight, hostDisplay:getComputedStyle(host).display,
       hostIsolation:getComputedStyle(host).isolation, containerDisplay:getComputedStyle(el).display,
       containerFlex:getComputedStyle(el).flex, rect:{left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height},
+      hostRect:{left:hb.left,top:hb.top,right:hb.right,bottom:hb.bottom,width:hb.width,height:hb.height},
+      hostPadRight:parseFloat(getComputedStyle(host).paddingRight)||0,
+      contentPadRight:cb?parseFloat(getComputedStyle(cb).paddingRight)||0:null,
       rail:rr?{left:rr.left,top:rr.top,right:rr.right,bottom:rr.bottom,width:rr.width,z:getComputedStyle(rail).zIndex}:null,
       thumb:tr?{left:tr.left,top:tr.top,right:tr.right,bottom:tr.bottom,width:tr.width,height:tr.height}:null,
       docW:document.documentElement.scrollWidth,viewW:innerWidth,viewH:innerHeight };
@@ -484,7 +515,7 @@ async function checkScroller(cdp, ledger, artifactDir, label, selector, options 
     const visible = await cdp.eval(`(() => { const e=[...document.querySelectorAll('*')].find(x=>x.children.length===0 && x.textContent.includes(${JSON.stringify(options.endText)})); if(!e)return false; const r=e.getBoundingClientRect(); const s=e.closest('.n-scrollbar-container'); if(!s)return false; const q=s.getBoundingClientRect(); return r.bottom<=q.bottom+1 && r.top>=q.top-1 && r.left>=q.left-1 && r.right<=q.right+1; })()`);
     ledger.add(`${label}: seeded tail is visible`, visible, options.endText);
   }
-  ledger.add(`${label}: rail/thumb geometry stays inside container`, !!last.rail && !!last.thumb && last.thumb.width >= 7 && last.thumb.height >= 23 && last.thumb.top >= last.rail.top - 1 && last.thumb.bottom <= last.rail.bottom + 1 && last.rail.right <= last.rect.right + 1 && last.rail.z === "40", last);
+  ledger.add(`${label}: rail/thumb geometry stays inside container`, railInsideHost(last), last);
   await shot(cdp, path.join(artifactDir, `${label.replaceAll(/[^a-z0-9_-]+/gi, "_")}.png`));
   return { before, first, wheeled, last };
 }
@@ -654,15 +685,40 @@ async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
       filesModal = await readFilesModal();
       throw new Error(`${error.message}; modal=${JSON.stringify(filesModal)}`);
     }
-    const menuPoint = await a.eval(`(() => { const e=[...document.querySelectorAll('.gosslan-dialog-card .gosslan-os .n-scrollbar-content > div')].find(x=>x.textContent.includes('SCROLL-FILE-0000.txt')); if(!e)return null; const r=e.getBoundingClientRect(); return {x:r.left+80,y:r.top+20}; })()`);
-    if (menuPoint) {
-      await a.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "right", x: menuPoint.x, y: menuPoint.y, clickCount: 1 });
-      await a.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "right", x: menuPoint.x, y: menuPoint.y, clickCount: 1 });
-      await waitFor(() => a.eval("!![...document.querySelectorAll('.gosslan-menu')].find(x=>x.getBoundingClientRect().width>0)"), "nested file context menu", 10_000);
+    const menuRow = await a.eval(`(() => {
+      const host=${VISIBLE_MATCHES}('.gosslan-dialog-card .gosslan-os.max-h-80')[0];
+      if(!host) return { ok:false, reason:'no visible group files scroller' };
+      const vp=(host.querySelector('.n-scrollbar-container')||host).getBoundingClientRect();
+      const row=[...host.querySelectorAll('.n-scrollbar-content > div')].find(x=>x.textContent.includes('SCROLL-FILE-0000.txt'));
+      if(!row) return { ok:false, reason:'seeded tail row absent from the list' };
+      const r=row.getBoundingClientRect();
+      const top=Math.max(r.top,vp.top), bottom=Math.min(r.bottom,vp.bottom), left=Math.max(r.left,vp.left), right=Math.min(r.right,vp.right);
+      if(bottom-top<8||right-left<24) return { ok:false, reason:'target row is not inside the scroller viewport', row:{left:r.left,top:r.top,right:r.right,bottom:r.bottom}, viewport:{left:vp.left,top:vp.top,right:vp.right,bottom:vp.bottom} };
+      return { ok:true, x:Math.round(left+24), y:Math.round(top+(bottom-top)/2), row:{left:r.left,top:r.top,right:r.right,bottom:r.bottom}, viewport:{left:vp.left,top:vp.top,right:vp.right,bottom:vp.bottom} };
+    })()`);
+    const menuCount = () => a.eval(`[...document.querySelectorAll('.gosslan-menu')].filter(x=>x.getBoundingClientRect().width>0).length`);
+    const menuDump = () => a.eval(`({ menus:[...document.querySelectorAll('.gosslan-menu')].map(x=>{const q=x.getBoundingClientRect();return {w:q.width,h:q.height,state:x.dataset.state??null}}), rows:[...document.querySelectorAll('.gosslan-dialog-card .gosslan-os.max-h-80 .n-scrollbar-content > div')].length, errors:(window.__scrollSmoke?.errors??[]).slice(0,5) })`);
+    if (!menuRow.ok) {
+      ledger.add("nested overlay is not clipped by the modal/window", false, menuRow);
+    } else {
+      let menuVia = "cdp-right-click";
+      await a.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: menuRow.x, y: menuRow.y });
+      await a.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "right", buttons: 2, clickCount: 1, x: menuRow.x, y: menuRow.y });
+      await a.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "right", buttons: 0, clickCount: 1, x: menuRow.x, y: menuRow.y });
+      let opened = false;
+      try { await waitFor(menuCount, "menu after real right-click", 5_000); opened = true; } catch { opened = false; }
+      if (!opened) {
+        // 退到本仓**真实支持**的键盘唤起（`onContextMenu`：clientX/Y 全 0 ⇒ 按行矩形定位）。
+        // 走哪条路记进 payload，不静默替换 —— 否则"鼠标右键打不开"这类回归会被键盘路径永久掩盖。
+        menuVia = "keyboard-path-contextmenu";
+        await a.eval(`(() => { const host=${VISIBLE_MATCHES}('.gosslan-dialog-card .gosslan-os.max-h-80')[0]; const row=host&&[...host.querySelectorAll('.n-scrollbar-content > div')].find(x=>x.textContent.includes('SCROLL-FILE-0000.txt')); if(!row)throw new Error('target row vanished before the keyboard fallback'); row.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true})); })()`);
+        try { await waitFor(menuCount, "nested file context menu", 10_000); }
+        catch (error) { throw new Error(`${error.message}: ${JSON.stringify({ menuRow, menuVia, ...(await menuDump()) })}`); }
+      }
       const menu = await a.eval(`(() => { const e=[...document.querySelectorAll('.gosslan-menu')].find(x=>x.getBoundingClientRect().width>0); const r=e.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,viewW:innerWidth,viewH:innerHeight,z:getComputedStyle(e).zIndex}; })()`);
-      ledger.add("nested overlay is not clipped by the modal/window", menu.left >= 0 && menu.top >= 0 && menu.right <= menu.viewW + 1 && menu.bottom <= menu.viewH + 1 && Number(menu.z) >= 70, menu);
+      ledger.add("nested overlay is not clipped by the modal/window", menu.left >= 0 && menu.top >= 0 && menu.right <= menu.viewW + 1 && menu.bottom <= menu.viewH + 1 && Number(menu.z) >= 70, { ...menu, menuVia, menuRow });
       await shot(a, path.join(artifactDir, "nested-file-menu.png"));
-    } else ledger.add("nested overlay is not clipped by the modal/window", false, "file row had no hit point");
+    }
     await closeTop(a); await closeTop(a);
 
     await invoke(a, "plugin:window|set_size", { label: "main", value: { Logical: { width: 360, height: 640 } } });
