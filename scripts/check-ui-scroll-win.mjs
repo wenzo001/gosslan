@@ -183,6 +183,12 @@ export function runStaticSelfProof() {
     ["group todo seed assigns a real member", () => groupTodoSeedArgs("group", "self", 0).assignees.join(",") === "self"],
     ["Windows extended paths cannot fake or defeat isolation", () => windowsPathIsWithin("C:\\Temp\\run", "\\\\?\\C:\\Temp\\run\\app\\logs") && !windowsPathIsWithin("C:\\Temp\\run", "C:\\Temp\\run-other\\logs")],
     ["visible selector fragments compose into valid page scripts", () => spawnSync(process.execPath, ["--check", "-"], { input: `const hosts=${VISIBLE_MATCHES}(".vlist-no-anchor");`, encoding: "utf8" }).status === 0],
+    ["short window resize uses Win32, not a loosened window ACL", () => {
+      const caps = fs.readFileSync(path.join(ROOT, "src-tauri/capabilities/default.json"), "utf8");
+      const harness = fs.readFileSync(path.join(ROOT, "scripts/check-ui-scroll-win.mjs"), "utf8");
+      return !caps.includes("core:window:allow-set-size") && !/invoke\([^)]*"plugin:window\|set_size"/.test(harness)
+        && harness.includes("[GosslanWin]::MoveWindow") && harness.includes("GetClientRect");
+    }],
     ["rail geometry measured against its own containing block", () => {
       const good = { hostRect: { left: 176, top: 196, right: 624, bottom: 516 }, rail: { left: 614, top: 202, right: 622, bottom: 514, width: 8, z: "40" }, thumb: { left: 614, top: 469, right: 622, bottom: 513, width: 8, height: 44 } };
       return railInsideHost(good)
@@ -223,7 +229,8 @@ export function runStaticSelfProof() {
     ["history paging uses a visible viewport and reports failure state", (smoke.match(/VISIBLE_MATCHES/g) || []).length >= 8 && smoke.includes("timeline did not page back to seeded head") && smoke.includes("JSON.stringify({ state, database, pageText })") && smoke.includes("deltaY: atTop ? 1 : -1200")],
     ["long timeline asserts its real seeded head and tail", smoke.includes('const timelineHead = "SCROLL-FILE-0000.txt"') && smoke.includes("startText: timelineHead") && smoke.includes("endText: timelineTail")],
     ["group files waits for a visible dialog and reports its state", smoke.includes("readFilesModal") && smoke.includes("group files modal not ready") && smoke.includes(".gosslan-dialog-card") && smoke.includes(".gosslan-dialog-card .gosslan-os.max-h-80")],
-    ["nested file menu hits a visible row and reports which path opened it", smoke.includes("target row is not inside the scroller viewport") && smoke.includes("menu after real right-click") && smoke.includes("keyboard-path-contextmenu") && smoke.includes("new MouseEvent('contextmenu'") && smoke.includes("nested file context menu") && smoke.includes("JSON.stringify({ menuRow, menuVia, ...(await menuDump()) })") && smoke.includes("railInsideHost(last)")],
+    ["nested file menu hits a visible row and reports which path opened it", smoke.includes("target row is not inside the scroller viewport") && smoke.includes("menu after real right-click") && smoke.includes("keyboard-path-contextmenu") && smoke.includes("new MouseEvent('contextmenu'") && smoke.includes("no visible group files scroller") && smoke.includes("JSON.stringify({ menuRow, menuVia, lastRect: prevMenu, ...(await menuDump()) })") && smoke.includes("railInsideHost(last)")],
+    ["nested file menu is measured only after it settles", smoke.includes("nested file context menu position settled") && smoke.includes("JSON.stringify(now) === JSON.stringify(prevMenu)") && smoke.includes("lastRect: prevMenu")],
   ];
   for (const [name, ok] of wiring) {
     if (!ok) throw new Error(`wiring control failed: ${name}`);
@@ -294,6 +301,38 @@ function powershell(script) {
   const r = spawnSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
   if (r.status !== 0) throw new Error(`PowerShell failed: ${r.stderr || r.stdout}`);
   return r.stdout.trim();
+}
+
+/**
+ * 把主窗口的**客户区**调到指定逻辑尺寸（等价于用户拖窗口边）。
+ *
+ * ⚠️ 刻意不走 `plugin:window|set_size`：那条命令被生产 ACL 拒了
+ * （`src-tauri/capabilities/default.json` 只有 set-focus / minimize / maximize 那一族，
+ * 没有 `core:window:allow-set-size`，因为应用自己从不允许渲染进程改窗口尺寸）。
+ * 本 smoke 的价值恰恰是**在真实 ACL 下**跑，为了让探针能缩放窗口而放宽应用权限，
+ * 等于把被测面换掉。所以尺寸从窗口外部调：Win32 量出非客户区差，再 MoveWindow。
+ */
+async function resizeMainWindow(cdp, pid, innerWidth, innerHeight) {
+  const scale = await cdp.eval("devicePixelRatio") || 1;
+  const script = [
+    'Add-Type -TypeDefinition \'using System;using System.Runtime.InteropServices;',
+    'public class GosslanWin { [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);',
+    '[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect c);',
+    '[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);',
+    '[StructLayout(LayoutKind.Sequential)] public struct Rect { public int left, top, right, bottom; } }\'',
+    "$ErrorActionPreference = 'Stop'",
+    `$h = (Get-Process -Id ${pid} -ErrorAction Stop).MainWindowHandle`,
+    "if ($h -eq [IntPtr]::Zero) { throw 'process has no main window handle' }",
+    "$r = New-Object GosslanWin+Rect",
+    "[void][GosslanWin]::GetWindowRect($h, [ref]$r)",
+    "$c = New-Object GosslanWin+Rect",
+    "[void][GosslanWin]::GetClientRect($h, [ref]$c)",
+    "$w = [int]((${innerWidth} * ${scale}) + ($r.right - $r.left) - $c.right)",
+    "$ht = [int]((${innerHeight} * ${scale}) + ($r.bottom - $r.top) - $c.bottom)",
+    "if (-not [GosslanWin]::MoveWindow($h, $r.left, $r.top, $w, $ht, $true)) { throw 'MoveWindow failed' }",
+    "Write-Output ('moved ' + $w + 'x' + $ht + ' at scale ${scale}')",
+  ].join("\n");
+  return powershell(script);
 }
 
 function writeSmokeConfigs(dir) {
@@ -715,14 +754,28 @@ async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
         try { await waitFor(menuCount, "nested file context menu", 10_000); }
         catch (error) { throw new Error(`${error.message}: ${JSON.stringify({ menuRow, menuVia, ...(await menuDump()) })}`); }
       }
-      const menu = await a.eval(`(() => { const e=[...document.querySelectorAll('.gosslan-menu')].find(x=>x.getBoundingClientRect().width>0); const r=e.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,viewW:innerWidth,viewH:innerHeight,z:getComputedStyle(e).zIndex}; })()`);
+      const menuRect = () => a.eval(`(() => { const e=[...document.querySelectorAll('.gosslan-menu')].find(x=>x.getBoundingClientRect().width>0); if(!e)return null; const r=e.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,viewW:innerWidth,viewH:innerHeight,z:getComputedStyle(e).zIndex}; })()`);
+      // Floating UI 的第一帧把 popper 摆在 (0,0) 再贴到锚点：只等"有宽度"会量到那一帧，
+      // 读数就成了 {left:0,top:-156}（实测），而截图里菜单是正常贴在光标处的。
+      // 所以判据量的是**贴稳之后**的矩形：连续两次读数完全一致才算落位。
+      let prevMenu = null;
+      let menu;
+      try {
+        menu = await waitFor(async () => { const now = await menuRect(); const settled = now && prevMenu && JSON.stringify(now) === JSON.stringify(prevMenu); prevMenu = now; return settled ? now : false; }, "nested file context menu position settled", 10_000);
+      } catch (error) {
+        throw new Error(`${error.message}: ${JSON.stringify({ menuRow, menuVia, lastRect: prevMenu, ...(await menuDump()) })}`);
+      }
       ledger.add("nested overlay is not clipped by the modal/window", menu.left >= 0 && menu.top >= 0 && menu.right <= menu.viewW + 1 && menu.bottom <= menu.viewH + 1 && Number(menu.z) >= 70, { ...menu, menuVia, menuRow });
       await shot(a, path.join(artifactDir, "nested-file-menu.png"));
     }
     await closeTop(a); await closeTop(a);
 
-    await invoke(a, "plugin:window|set_size", { label: "main", value: { Logical: { width: 360, height: 640 } } });
-    await waitFor(() => a.eval("document.documentElement.classList.contains('is-mobile') && innerWidth<=767 && innerHeight<=700"), "short desktop window/mobile layout", 20_000);
+    report.shortResize = await resizeMainWindow(a, pa.pid, 360, 640);
+    try {
+      await waitFor(() => a.eval("document.documentElement.classList.contains('is-mobile') && innerWidth<=767 && innerHeight<=700"), "short desktop window/mobile layout", 20_000);
+    } catch (error) {
+      throw new Error(`${error.message}: ${JSON.stringify({ resize: report.shortResize, inner: await a.eval("({w:innerWidth,h:innerHeight,dpr:devicePixelRatio,mobile:document.documentElement.classList.contains('is-mobile')})") })}`);
+    }
     report.shortWindow = await a.eval("({width:innerWidth,height:innerHeight,mobile:document.documentElement.classList.contains('is-mobile')})");
     await clickButtonByTitle(a, ["Group Tasks", "群任务"]);
     await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[data-todo-row]').length>0`), "embedded task board", 45_000);
@@ -738,7 +791,7 @@ async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
       "physical high-resolution/line-mode mouse wheel (CDP mouseWheel is pixel mode only)",
       "Windows ARM64 runtime and multi-monitor DPI",
     ];
-    await invoke(a, "plugin:window|set_size", { label: "main", value: { Logical: { width: 1000, height: 680 } } });
+    await resizeMainWindow(a, pa.pid, 1000, 680);
   } finally {
     console.log("smoke: stopping instances");
     if (seeded) { seeded.a.close(); seeded.b.close(); }

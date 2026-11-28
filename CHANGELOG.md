@@ -14,6 +14,13 @@
 
 ## [Unreleased]
 
+## [7.4.24] - 2026-11-28
+
+### 修复：Windows smoke 菜单读数时机与短窗口缩放不再借道应用 ACL
+- 群文件右键菜单改为等 popper **贴稳**（连续两次读数一致）再量矩形：Floating UI 第一帧把弹层摆在 `(0,0)`、下一帧才贴到锚点，旧读数量到的正是那一帧，于是报出 `{left:0,top:-156}` 这种"菜单跑到视口外"的假象 —— 同一刻的截图里菜单正常贴在光标处（`nested-file-menu.png`）。
+- 短窗口阶段不再调 `plugin:window|set_size`：生产 ACL 里没有 `core:window:allow-set-size`（应用自己从不允许渲染进程改窗口尺寸），那条命令必然被拒（实测 `Command plugin:window|set_size not allowed by ACL`）。改为从窗口外部用 Win32 `GetWindowRect`/`GetClientRect`/`MoveWindow` 调**客户区**尺寸 —— 等价于用户拖窗口边，且不为了让探针能缩放而改动被测面。
+- 反例自证两条：`short window resize uses Win32, not a loosened window ACL`（能力表一旦出现 `core:window:allow-set-size`、或 harness 回到 `invoke(... "plugin:window|set_size")`，立刻判红）、`nested file menu is measured only after it settles`（钉住贴稳判据与失败现场 `lastRect`）。selfproof 24 → 26。
+
 ## [7.4.23] - 2026-11-28
 
 ### 修复：Windows smoke 滑块几何的参照物与群文件右键的命中点
