@@ -14,6 +14,13 @@
 
 ## [Unreleased]
 
+## [7.4.25] - 2026-11-29
+
+### 修复：Windows smoke 窗口缩放脚本的占位符展开
+- 上一版逐行用**双引号** JS 串拼 PowerShell 脚本，`${innerWidth}` / `${innerHeight}` / `${scale}` 在双引号串里不展开 ⇒ PowerShell 把它们当成同名变量读成 0，于是窗口被"调到 16x39"（实测读数 `moved 16x39 at scale ${scale}`），只因为应用自身最小尺寸 360x640 兜住才没把界面压坏；短窗口阶段因此等不到 `is-mobile`。现在整段用一个模板字面量拼，`resizeScript()` 单独导出。
+- 反例自证 `resize script substitutes every placeholder`：渲染结果里出现任何未展开的 `${`、或目标尺寸/ PID 没真进脚本，立刻判红 —— 这类"字符串静默不展开"的坑不靠肉眼守。
+- 同轮读数：27/27 判据全绿（群文件内层滚动器、滑块几何、嵌套菜单贴稳后的矩形都已稳定），短窗口缩放是剩下的第一道真门槛。
+
 ## [7.4.24] - 2026-11-28
 
 ### 修复：Windows smoke 菜单读数时机与短窗口缩放不再借道应用 ACL

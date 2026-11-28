@@ -189,6 +189,11 @@ export function runStaticSelfProof() {
       return !caps.includes("core:window:allow-set-size") && !/invoke\([^)]*"plugin:window\|set_size"/.test(harness)
         && harness.includes("[GosslanWin]::MoveWindow") && harness.includes("GetClientRect");
     }],
+    ["resize script substitutes every placeholder", () => {
+      const ps = resizeScript({ pid: 4321, innerWidth: 360, innerHeight: 640, scale: 1.25 });
+      return !ps.includes("${") && ps.includes("-Id 4321") && ps.includes("(360 * 1.25)")
+        && ps.includes("(640 * 1.25)") && ps.includes("[GosslanWin]::MoveWindow");
+    }],
     ["rail geometry measured against its own containing block", () => {
       const good = { hostRect: { left: 176, top: 196, right: 624, bottom: 516 }, rail: { left: 614, top: 202, right: 622, bottom: 514, width: 8, z: "40" }, thumb: { left: 614, top: 469, right: 622, bottom: 513, width: 8, height: 44 } };
       return railInsideHost(good)
@@ -311,28 +316,34 @@ function powershell(script) {
  * 没有 `core:window:allow-set-size`，因为应用自己从不允许渲染进程改窗口尺寸）。
  * 本 smoke 的价值恰恰是**在真实 ACL 下**跑，为了让探针能缩放窗口而放宽应用权限，
  * 等于把被测面换掉。所以尺寸从窗口外部调：Win32 量出非客户区差，再 MoveWindow。
+ *
+ * ⚠️ 整段用**一个模板字面量**拼：上一版逐行用双引号字符串，`${innerWidth}` 这类占位符
+ * 在双引号 JS 串里不会展开，PowerShell 把它当成 `${innerWidth}` 这个**变量**读成 0，
+ * 于是窗口被"调到 16x39"（实测 `moved 16x39 at scale ${scale}`），只因为应用自己的
+ * 最小尺寸 360x640 兜住才没把界面压坏。判据见 `resize script substitutes every placeholder`。
  */
+export function resizeScript({ pid, innerWidth, innerHeight, scale }) {
+  return `Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;
+public class GosslanWin { [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect c);
+[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
+[StructLayout(LayoutKind.Sequential)] public struct Rect { public int left, top, right, bottom; } }'
+$ErrorActionPreference = 'Stop'
+$h = (Get-Process -Id ${pid} -ErrorAction Stop).MainWindowHandle
+if ($h -eq [IntPtr]::Zero) { throw 'process has no main window handle' }
+$r = New-Object GosslanWin+Rect
+[void][GosslanWin]::GetWindowRect($h, [ref]$r)
+$c = New-Object GosslanWin+Rect
+[void][GosslanWin]::GetClientRect($h, [ref]$c)
+$w = [int]((${innerWidth} * ${scale}) + ($r.right - $r.left) - $c.right)
+$ht = [int]((${innerHeight} * ${scale}) + ($r.bottom - $r.top) - $c.bottom)
+if (-not [GosslanWin]::MoveWindow($h, $r.left, $r.top, $w, $ht, $true)) { throw 'MoveWindow failed' }
+Write-Output ('moved ' + $w + 'x' + $ht + ' at scale ${scale}')`;
+}
+
 async function resizeMainWindow(cdp, pid, innerWidth, innerHeight) {
   const scale = await cdp.eval("devicePixelRatio") || 1;
-  const script = [
-    'Add-Type -TypeDefinition \'using System;using System.Runtime.InteropServices;',
-    'public class GosslanWin { [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);',
-    '[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect c);',
-    '[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);',
-    '[StructLayout(LayoutKind.Sequential)] public struct Rect { public int left, top, right, bottom; } }\'',
-    "$ErrorActionPreference = 'Stop'",
-    `$h = (Get-Process -Id ${pid} -ErrorAction Stop).MainWindowHandle`,
-    "if ($h -eq [IntPtr]::Zero) { throw 'process has no main window handle' }",
-    "$r = New-Object GosslanWin+Rect",
-    "[void][GosslanWin]::GetWindowRect($h, [ref]$r)",
-    "$c = New-Object GosslanWin+Rect",
-    "[void][GosslanWin]::GetClientRect($h, [ref]$c)",
-    "$w = [int]((${innerWidth} * ${scale}) + ($r.right - $r.left) - $c.right)",
-    "$ht = [int]((${innerHeight} * ${scale}) + ($r.bottom - $r.top) - $c.bottom)",
-    "if (-not [GosslanWin]::MoveWindow($h, $r.left, $r.top, $w, $ht, $true)) { throw 'MoveWindow failed' }",
-    "Write-Output ('moved ' + $w + 'x' + $ht + ' at scale ${scale}')",
-  ].join("\n");
-  return powershell(script);
+  return powershell(resizeScript({ pid, innerWidth, innerHeight, scale }));
 }
 
 function writeSmokeConfigs(dir) {
