@@ -7751,30 +7751,55 @@ async function runScrollInput(cdp, url) {
   // ③ 键盘 PageDown（唯一"原生滚动、我们一次都不写"的输入）。
   //    CDP 的键盘事件发给**当前焦点元素** ⇒ 必须先把焦点放到滚动容器上，
   //    否则 PageDown 落在 body 上（第一版 moved=0 就是这个原因，不是产品不响应）。
-  await cdp.eval(`(() => {
-    const el = window.__probe.scroller();
-    window.__sw2.reset(500);
-    el.tabIndex = -1;
-    el.focus();
-    return document.activeElement === el;
-  })()`);
-  const focusOk = await cdp.eval(`(() => {
-    const el = window.__probe.scroller();
-    return { focused: document.activeElement === el, tabIndex: el.tabIndex,
-      scrollable: el.scrollHeight - el.clientHeight };
-  })()`);
-  await cdp.eval("window.__sw2.start()");
-  for (let i = 0; i < 6; i += 1) {
-    await cdp.send("Input.dispatchKeyEvent", {
-      type: "rawKeyDown", windowsVirtualKeyCode: 34, nativeVirtualKeyCode: 34, key: "PageDown", code: "PageDown",
-    });
-    await cdp.send("Input.dispatchKeyEvent", {
-      type: "keyUp", windowsVirtualKeyCode: 34, nativeVirtualKeyCode: 34, key: "PageDown", code: "PageDown",
-    });
-    await sleep(120);
+  const pageDownLeg = async () => {
+    await cdp.eval(`(() => {
+      const el = window.__probe.scroller();
+      window.__sw2.reset(500);
+      el.tabIndex = -1;
+      el.focus();
+      return document.activeElement === el;
+    })()`);
+    const ok = await cdp.eval(`(() => {
+      const el = window.__probe.scroller();
+      return { focused: document.activeElement === el, tabIndex: el.tabIndex,
+        scrollable: el.scrollHeight - el.clientHeight };
+    })()`);
+    await cdp.eval("window.__sw2.start()");
+    // 位移直接量 scrollTop：rAF 采样在静止/高负载页里可能一帧都不发（实测两趟都只回
+    // {frames:0}）⇒ 那样 `moved` 这个键根本不存在，白名单前提判不成立、这一格按"白名单外
+    // UNSUPPORTED"算失败。改成"帧采样优先、没有帧就用首尾真实 scrollTop 差"，
+    // 数还是真量出来的，不是放宽判据。
+    const topBefore = await cdp.eval("window.__probe.scroller().scrollTop");
+    for (let i = 0; i < 6; i += 1) {
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "rawKeyDown", windowsVirtualKeyCode: 34, nativeVirtualKeyCode: 34, key: "PageDown", code: "PageDown",
+      });
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "keyUp", windowsVirtualKeyCode: 34, nativeVirtualKeyCode: 34, key: "PageDown", code: "PageDown",
+      });
+      await sleep(120);
+    }
+    await sleep(250);
+    const topAfter = await cdp.eval("window.__probe.scroller().scrollTop");
+    const reading = await cdp.eval("window.__sw2.stop()");
+    const r = reading && typeof reading === "object" ? reading : {};
+    if (typeof r.moved !== "number") {
+      r.moved = +(topAfter - topBefore).toFixed(1);
+      r.movedSource = "scrollTop";
+    }
+    return { focusOk: ok, reading: r };
+  };
+  // ⚠️ 这一趟靠 rAF 采样：静止的 headless 页可能**一帧都没采到** ⇒ summarise() 只回
+  // {frames:0}，读数里连 `moved` 键都没有 ⇒ 白名单那条前提（要 moved 是个数）判不成立，
+  // 这一格就按"白名单外 UNSUPPORTED"算失败（实测踩过）。"没采到"既不是引擎边界也不是
+  // 产品红 ⇒ 重新聚焦再跑一趟；两趟都没有读数就照原样交出去，不许静默放行。
+  let pd = await pageDownLeg();
+  if (!pd.reading || typeof pd.reading.moved !== "number") {
+    console.log("  · 键盘趟没采到位移读数（缺 moved）⇒ 重新聚焦再跑一趟：" + JSON.stringify(pd.reading));
+    pd = await pageDownLeg();
   }
-  await sleep(250);
-  table.pageDown = await cdp.eval("window.__sw2.stop()");
+  const focusOk = pd.focusOk;
+  table.pageDown = pd.reading;
 
   // ④ 手势 + 惯性（yDistance 正值 = 向上滚）。**必须用 touch**：mouse 手势不 produce fling。
   //    这一趟放在**最后**并单独 try/catch：本机实测 touch 手势会让探针页导航/关掉 CDP target
