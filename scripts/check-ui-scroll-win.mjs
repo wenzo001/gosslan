@@ -9,18 +9,16 @@
  * Windows:
  *   npm run test:ui-scroll:win
  *   npm run test:ui-scroll:win:selfproof   # static/structural negative controls, any OS
- * The default Windows run first builds a release exe with tauri.scroll-smoke.conf.json,
- * then copies it into a fresh temporary directory so appDirectoriesOverride isolates all
- * app data. GOSSLAN_SCROLL_EXE bypasses that build only for an already-built smoke exe.
- * GOSSLAN_SCROLL_EXE bypasses that build only for an already-built smoke exe.
- * Optional: GOSSLAN_SCROLL_CDP_A/B, GOSSLAN_WEBVIEW2_VERSION,
+ * The default Windows run builds two release exes with fixed CDP ports 9561/9562,
+ * then copies them into fresh temporary directories so appDirectoriesOverride isolates all
+ * app data. GOSSLAN_SCROLL_EXE_A/B bypass each build for already-built smoke exes.
+ * Optional: GOSSLAN_WEBVIEW2_VERSION,
  *           GOSSLAN_SCROLL_MESSAGES/TODOS/FILES, GOSSLAN_SCROLL_TIMEOUT_MS.
  * A non-Windows normal run reports NOT RUN and exits 2; it never claims a pass.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import net from "node:net";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -31,7 +29,19 @@ const SELF = process.argv.includes("--selfproof") || process.argv.includes("--se
 const num = (name, fallback) => Number(process.env[name] || fallback);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha256 = (file) => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-const windowsPath = (p) => p.split(path.sep).join("/");
+
+export function windowsPathIsWithin(root, candidate) {
+  const key = (value) => {
+    let resolved = value;
+    try { resolved = fs.realpathSync.native(value); } catch {}
+    return path.win32.resolve(resolved).replace(/^\\\\\?\\/i, "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+  };
+  const base = key(root);
+  const target = key(candidate);
+  return target === base || target.startsWith(`${base}/`);
+}
+
+const VISIBLE_MATCHES = `((selector) => [...document.querySelectorAll(selector)].filter(e => { const r=e.getBoundingClientRect(); const s=getComputedStyle(e); return r.width>0 && r.height>0 && s.visibility!=='hidden' && s.display!=='none'; }))`;
 
 export function cspProblems(csp) {
   const directives = new Map(csp.split(";").map((part) => {
@@ -170,6 +180,29 @@ export function runStaticSelfProof() {
     ["percentage container rollback rejected", () => flexGeometryProblems(mutateRule(".gosslan-os .n-scrollbar-container", (rule) => { rule.walkDecls("flex", (d) => d.remove()); rule.walkDecls("height", (d) => { d.value = "100%"; }); })).length > 0],
     ["content min-height rollback rejected", () => flexGeometryProblems(mutateRule(".gosslan-os .n-scrollbar-content", (rule) => rule.append({ prop: "min-height", value: "100%" }))).length > 0],
     ["rail stacking regression rejected", () => flexGeometryProblems(mutateRule(".gosslan-os .n-scrollbar-rail", (rule) => rule.walkDecls("z-index", (d) => { d.value = "1"; }))).length > 0],
+    ["group todo seed assigns a real member", () => groupTodoSeedArgs("group", "self", 0).assignees.join(",") === "self"],
+    ["Windows extended paths cannot fake or defeat isolation", () => windowsPathIsWithin("C:\\Temp\\run", "\\\\?\\C:\\Temp\\run\\app\\logs") && !windowsPathIsWithin("C:\\Temp\\run", "C:\\Temp\\run-other\\logs")],
+    ["visible selector fragments compose into valid page scripts", () => spawnSync(process.execPath, ["--check", "-"], { input: `const hosts=${VISIBLE_MATCHES}(".vlist-no-anchor");`, encoding: "utf8" }).status === 0],
+    ["short window resize uses Win32, not a loosened window ACL", () => {
+      const caps = fs.readFileSync(path.join(ROOT, "src-tauri/capabilities/default.json"), "utf8");
+      const harness = fs.readFileSync(path.join(ROOT, "scripts/check-ui-scroll-win.mjs"), "utf8");
+      return !caps.includes("core:window:allow-set-size") && !/invoke\([^)]*"plugin:window\|set_size"/.test(harness)
+        && harness.includes("[GosslanWin]::MoveWindow") && harness.includes("GetClientRect");
+    }],
+    ["resize script substitutes every placeholder", () => {
+      const ps = resizeScript({ pid: 4321, innerWidth: 360, innerHeight: 640, scale: 1.25 });
+      return !ps.includes("${") && ps.includes("-Id 4321") && ps.includes("(360 * 1.25)")
+        && ps.includes("(640 * 1.25)") && ps.includes("[GosslanWin]::MoveWindow");
+    }],
+    ["rail geometry measured against its own containing block", () => {
+      const good = { hostRect: { left: 176, top: 196, right: 624, bottom: 516 }, rail: { left: 614, top: 202, right: 622, bottom: 514, width: 8, z: "40" }, thumb: { left: 614, top: 469, right: 622, bottom: 513, width: 8, height: 44 } };
+      return railInsideHost(good)
+        && !railInsideHost({ ...good, rail: { ...good.rail, left: 630, right: 638 } })
+        && !railInsideHost({ ...good, thumb: { ...good.thumb, bottom: 560, height: 91 } })
+        && !railInsideHost({ ...good, rail: { ...good.rail, z: "20" } })
+        && !railInsideHost({ ...good, thumb: { ...good.thumb, width: 6 } })
+        && !railInsideHost({ ...good, hostRect: undefined });
+    }],
   ];
   for (const [name, mutate] of cases) {
     if (!mutate()) throw new Error(`negative control did not fire: ${name}`);
@@ -181,15 +214,28 @@ export function runStaticSelfProof() {
   const smokeConfig = JSON.parse(fs.readFileSync(path.join(ROOT, "src-tauri/tauri.scroll-smoke.conf.json"), "utf8"));
   const devProbe = fs.readFileSync(path.join(ROOT, "scripts/check-ui-runtime.mjs"), "utf8");
   const smoke = fs.readFileSync(path.join(ROOT, "scripts/check-ui-scroll-win.mjs"), "utf8");
-  const buildBody = smoke.match(/function buildSmokeExe\(\) \{[\s\S]*?\n\}/)?.[0] || "";
+  const buildBody = smoke.match(/function buildSmokeExe\([\s\S]*?\n\}/)?.[0] || "";
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "gosslan-smoke-config-selfproof-"));
+  let generatedConfigs;
+  try {
+    generatedConfigs = writeSmokeConfigs(configDir).map((file) => JSON.parse(fs.readFileSync(file, "utf8")));
+  } finally {
+    fs.rmSync(configDir, { recursive: true, force: true });
+  }
   const wiring = [
     ["npm production entry is registered", pkg.scripts["test:ui-scroll:win"] === "node scripts/check-ui-scroll-win.mjs"],
     ["Windows CI invokes the production entry", /^\s*npm run test:ui-scroll:win\s*$/m.test(workflow) && workflow.includes("gosslan-windows-scroll-smoke")],
-    ["launcher isolates instance DB and WebView2 UDF", launcher.includes("GOSSLAN_INSTANCE") && launcher.includes("WEBVIEW2_USER_DATA_FOLDER") && launcher.includes("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")],
+    ["launcher isolates instance DB and WebView2 UDF", launcher.includes("GOSSLAN_INSTANCE") && launcher.includes("WEBVIEW2_USER_DATA_FOLDER") && launcher.includes("[int]$CdpPort")],
     ["smoke config and copied exe isolate the whole app directory", smokeConfig.app?.appDirectoriesOverride === "scroll-smoke-data" && buildBody.includes('"--config"') && launcher.includes("Copy-Item -LiteralPath $Exe") && launcher.includes("Start-Process -FilePath $smokeExe")],
+    ["dual smoke builds use distinct fixed CDP ports and bounded instance ids", generatedConfigs.every((c, i) => c.app.windows.some((w) => w.label === "main" && w.additionalBrowserArgs.includes(`--remote-debugging-port=${9561 + i}`))) && smoke.includes("buildSmokeExe(configA, exeA)") && smoke.includes("buildSmokeExe(configB, exeB)") && smoke.includes("launch(exeA, runRoot, instanceA, 9561)") && smoke.includes("launch(exeB, runRoot, instanceB, 9562)") && smoke.includes("1 + (process.pid % 500)")],
     ["startup diagnostics and temp cleanup are bounded", launcher.includes("$dataRoot") && launcher.includes("RedirectStandardOutput") && launcher.includes("$exited") && smoke.includes("captureInstanceDiagnostics") && smoke.includes('spawnSync("cmd.exe"') && smoke.includes("5 * 1024 * 1024") && smoke.includes("timeout: 30_000")],
     ["dev probe disclaims production evidence", devProbe.includes("DEV PROBE —— 不是生产态证据") && devProbe.includes("本结果不是生产态/WebView2 证据")],
     ["fresh empty databases boot before conversation rows exist", smoke.includes("async function ready(cdp, requireConversation = false)") && smoke.includes("if (requireConversation)") && smoke.includes("await ready(a, true); await ready(b, true)")],
+    ["history paging uses a visible viewport and reports failure state", (smoke.match(/VISIBLE_MATCHES/g) || []).length >= 8 && smoke.includes("timeline did not page back to seeded head") && smoke.includes("JSON.stringify({ state, database, pageText })") && smoke.includes("deltaY: atTop ? 1 : -1200")],
+    ["long timeline asserts its real seeded head and tail", smoke.includes('const timelineHead = "SCROLL-FILE-0000.txt"') && smoke.includes("startText: timelineHead") && smoke.includes("endText: timelineTail")],
+    ["group files waits for a visible dialog and reports its state", smoke.includes("readFilesModal") && smoke.includes("group files modal not ready") && smoke.includes(".gosslan-dialog-card") && smoke.includes(".gosslan-dialog-card .gosslan-os.max-h-80")],
+    ["nested file menu hits a visible row and reports which path opened it", smoke.includes("target row is not inside the scroller viewport") && smoke.includes("menu after real right-click") && smoke.includes("keyboard-path-contextmenu") && smoke.includes("new MouseEvent('contextmenu'") && smoke.includes("no visible group files scroller") && smoke.includes("JSON.stringify({ menuRow, menuVia, lastRect: prevMenu, ...(await menuDump()) })") && smoke.includes("railInsideHost(last)")],
+    ["nested file menu is measured only after it settles", smoke.includes("nested file context menu position settled") && smoke.includes("JSON.stringify(now) === JSON.stringify(prevMenu)") && smoke.includes("lastRect: prevMenu")],
   ];
   for (const [name, ok] of wiring) {
     if (!ok) throw new Error(`wiring control failed: ${name}`);
@@ -256,26 +302,70 @@ class Cdp {
   close() { this.ws.close(); }
 }
 
-const portOpen = (port) => new Promise((resolve) => {
-  const s = net.connect(port, "127.0.0.1");
-  s.once("connect", () => { s.destroy(); resolve(true); });
-  s.once("error", () => resolve(false));
-  s.setTimeout(500, () => { s.destroy(); resolve(false); });
-});
-
 function powershell(script) {
   const r = spawnSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
   if (r.status !== 0) throw new Error(`PowerShell failed: ${r.stderr || r.stdout}`);
   return r.stdout.trim();
 }
 
-function buildSmokeExe() {
-  const config = "src-tauri/tauri.scroll-smoke.conf.json";
+/**
+ * 把主窗口的**客户区**调到指定逻辑尺寸（等价于用户拖窗口边）。
+ *
+ * ⚠️ 刻意不走 `plugin:window|set_size`：那条命令被生产 ACL 拒了
+ * （`src-tauri/capabilities/default.json` 只有 set-focus / minimize / maximize 那一族，
+ * 没有 `core:window:allow-set-size`，因为应用自己从不允许渲染进程改窗口尺寸）。
+ * 本 smoke 的价值恰恰是**在真实 ACL 下**跑，为了让探针能缩放窗口而放宽应用权限，
+ * 等于把被测面换掉。所以尺寸从窗口外部调：Win32 量出非客户区差，再 MoveWindow。
+ *
+ * ⚠️ 整段用**一个模板字面量**拼：上一版逐行用双引号字符串，`${innerWidth}` 这类占位符
+ * 在双引号 JS 串里不会展开，PowerShell 把它当成 `${innerWidth}` 这个**变量**读成 0，
+ * 于是窗口被"调到 16x39"（实测 `moved 16x39 at scale ${scale}`），只因为应用自己的
+ * 最小尺寸 360x640 兜住才没把界面压坏。判据见 `resize script substitutes every placeholder`。
+ */
+export function resizeScript({ pid, innerWidth, innerHeight, scale }) {
+  return `Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;
+public class GosslanWin { [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect c);
+[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
+[StructLayout(LayoutKind.Sequential)] public struct Rect { public int left, top, right, bottom; } }'
+$ErrorActionPreference = 'Stop'
+$h = (Get-Process -Id ${pid} -ErrorAction Stop).MainWindowHandle
+if ($h -eq [IntPtr]::Zero) { throw 'process has no main window handle' }
+$r = New-Object GosslanWin+Rect
+[void][GosslanWin]::GetWindowRect($h, [ref]$r)
+$c = New-Object GosslanWin+Rect
+[void][GosslanWin]::GetClientRect($h, [ref]$c)
+$w = [int]((${innerWidth} * ${scale}) + ($r.right - $r.left) - $c.right)
+$ht = [int]((${innerHeight} * ${scale}) + ($r.bottom - $r.top) - $c.bottom)
+if (-not [GosslanWin]::MoveWindow($h, $r.left, $r.top, $w, $ht, $true)) { throw 'MoveWindow failed' }
+Write-Output ('moved ' + $w + 'x' + $ht + ' at scale ${scale}')`;
+}
+
+async function resizeMainWindow(cdp, pid, innerWidth, innerHeight) {
+  const scale = await cdp.eval("devicePixelRatio") || 1;
+  return powershell(resizeScript({ pid, innerWidth, innerHeight, scale }));
+}
+
+function writeSmokeConfigs(dir) {
+  const base = JSON.parse(fs.readFileSync(path.join(ROOT, "src-tauri/tauri.scroll-smoke.conf.json"), "utf8"));
+  return [9561, 9562].map((port) => {
+    const config = structuredClone(base);
+    const main = config.app.windows.find((window) => window.label === "main");
+    if (!main?.additionalBrowserArgs || !/--remote-debugging-port=\d+/.test(main.additionalBrowserArgs)) throw new Error("smoke config must define a numeric CDP port");
+    main.additionalBrowserArgs = main.additionalBrowserArgs.replace(/--remote-debugging-port=\d+/, `--remote-debugging-port=${port}`);
+    const file = path.join(dir, `smoke-${port}.json`);
+    fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
+    return file;
+  });
+}
+
+function buildSmokeExe(config, destination) {
   console.log(`Building release smoke exe with ${config} (real dist, throwaway app directory)...`);
   const result = spawnSync("npm.cmd", ["run", "tauri", "--", "build", "--features", "bluetooth", "--no-bundle", "--target", "x86_64-pc-windows-msvc", "--config", config], {
     cwd: ROOT, stdio: "inherit", shell: true, timeout: 30 * 60_000,
   });
   if (result.error || result.status !== 0) throw new Error(`Windows smoke build failed: ${result.error?.message || `exit ${result.status}`}`);
+  fs.copyFileSync(path.join(ROOT, "src-tauri/target/x86_64-pc-windows-msvc/release/gosslan.exe"), destination);
 }
 
 async function launch(exe, runRoot, instance, port) {
@@ -292,7 +382,9 @@ async function stopInstance(proc) {
 }
 
 async function invoke(cdp, command, args = {}) {
-  return cdp.eval(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
+  const result = await cdp.eval(`(async () => { try { return { ok: true, value: await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)}) }; } catch (error) { return { ok: false, error: typeof error === "string" ? error : String(error?.message ?? error) }; } })()`);
+  if (!result.ok) throw new Error(`${command} failed: ${result.error}`);
+  return result.value;
 }
 
 async function waitFor(fn, label, timeoutMs = 60_000) {
@@ -324,9 +416,17 @@ async function ready(cdp, requireConversation = false) {
   }
 }
 
-async function seedPeer(groupName, messages, todos, files, runRoot, timeoutMs) {
-  const a = await Cdp.connect(num("GOSSLAN_SCROLL_CDP_A", 9561), 30_000);
-  const b = await Cdp.connect(num("GOSSLAN_SCROLL_CDP_B", 9562), 30_000);
+function groupTodoSeedArgs(groupId, assigneeId, index) {
+  return {
+    groupId, title: `SCROLL-TODO-${String(index).padStart(4, "0")} 任务看板首尾可达`,
+    assignees: [assigneeId], description: "任务详情嵌套浮层滚动验收。".repeat(80), images: null,
+    category: null, customCategory: null, customIcon: null, relatedOn: null, tags: [], linkedFrom: null,
+  };
+}
+
+async function seedPeer(groupName, messages, todos, files, runRoot, timeoutMs, portA, portB) {
+  const a = await Cdp.connect(portA, 30_000);
+  const b = await Cdp.connect(portB, 30_000);
   try {
     await ready(a); await ready(b);
     const [da, db] = await Promise.all([invoke(a, "get_device_info"), invoke(b, "get_device_info")]);
@@ -345,26 +445,22 @@ async function seedPeer(groupName, messages, todos, files, runRoot, timeoutMs) {
     const group = await invoke(a, "create_group", { name: groupName, members: [db.device_id] });
     await invoke(a, "distribute_group_key", { groupId: group.id });
     await waitFor(async () => (await invoke(b, "get_groups")).some((g) => g.id === group.id), "group key delivery", timeoutMs);
-    for (let i = 0; i < messages; i++) {
-      await invoke(a, "send_group_message", {
-        groupId: group.id,
-        content: `SCROLL-MSG-${String(i).padStart(4, "0")} ${"长会话滚动验收 ".repeat(6)}`,
-        kind: "text", mentions: [], localId: `scroll-msg-${i}`, lang: null,
-      });
-    }
-    for (let i = 0; i < todos; i++) {
-      await invoke(a, "send_group_todo", {
-        groupId: group.id, title: `SCROLL-TODO-${String(i).padStart(4, "0")} 任务看板首尾可达`,
-        assignees: [], description: "任务详情嵌套浮层滚动验收。".repeat(80), images: null,
-        category: null, customCategory: null, customIcon: null, relatedOn: null, tags: [], linkedFrom: null,
-      });
-    }
     const fileDir = path.join(runRoot, "seed-files");
     fs.mkdirSync(fileDir, { recursive: true });
     for (let i = 0; i < files; i++) {
       const file = path.join(fileDir, `SCROLL-FILE-${String(i).padStart(4, "0")}.txt`);
       fs.writeFileSync(file, `F-06 group file ${i}\n`);
       await invoke(a, "send_group_file", { groupId: group.id, path: file, scope: "chat", todoId: null, msgId: null });
+    }
+    for (let i = 0; i < todos; i++) {
+      await invoke(a, "send_group_todo", groupTodoSeedArgs(group.id, da.device_id, i));
+    }
+    for (let i = 0; i < messages; i++) {
+      await invoke(a, "send_group_message", {
+        groupId: group.id,
+        content: `SCROLL-MSG-${String(i).padStart(4, "0")} ${"长会话滚动验收 ".repeat(6)}`,
+        kind: "text", mentions: [], localId: `scroll-msg-${i}`, lang: null,
+      });
     }
     const seededFiles = await invoke(a, "list_group_files", { groupId: group.id });
     if (seededFiles.length < files) throw new Error(`IPC file seed only produced ${seededFiles.length}/${files}`);
@@ -404,9 +500,26 @@ async function shot(cdp, file) {
   fs.writeFileSync(file, Buffer.from(out.data, "base64"));
 }
 
+/**
+ * 滑块几何的参照系：rail 是 `position:absolute`，它的包含块是**宿主** `.n-scrollbar` 的
+ * padding box（`style.css` 里 `.gosslan-os.n-scrollbar { position: relative }`），不是内部
+ * 真正滚动的 container。宿主带内边距（弹窗列表的 `.gosslan-scroll` 16px）时两者不等宽，
+ * 拿 container 的矩形当参照会把「滚动条落在宿主自己的内边距里」误报成「跑到容器外面」。
+ * 反例自证见 `runStaticSelfProof` 的 `railInsideHost` 用例。
+ */
+export function railInsideHost(g) {
+  if (!g?.rail || !g?.thumb || !g?.hostRect) return false;
+  const { rail, thumb, hostRect } = g;
+  return rail.z === "40"
+    && rail.left >= hostRect.left - 1 && rail.right <= hostRect.right + 1
+    && rail.top >= hostRect.top - 1 && rail.bottom <= hostRect.bottom + 1
+    && thumb.width >= 7 && thumb.height >= 23
+    && thumb.top >= rail.top - 1 && thumb.bottom <= rail.bottom + 1;
+}
+
 async function checkScroller(cdp, ledger, artifactDir, label, selector, options = {}) {
   const readExpr = `(() => {
-    const matches = document.querySelectorAll(${JSON.stringify(selector)});
+    const matches = ${VISIBLE_MATCHES}(${JSON.stringify(selector)});
     const root = ${options.lastDialog ? "matches[matches.length - 1]" : "matches[0]"};
     if (!root) return { present:false };
     const host = root.matches('.n-scrollbar') ? root : (root.querySelector('.n-scrollbar') || root.closest('.n-scrollbar') || root);
@@ -414,11 +527,15 @@ async function checkScroller(cdp, ledger, artifactDir, label, selector, options 
     const rail = host.querySelector('.n-scrollbar-rail--vertical');
     const thumb = rail && rail.querySelector('.n-scrollbar-rail__scrollbar');
     const r = el.getBoundingClientRect(), rr = rail && rail.getBoundingClientRect(), tr = thumb && thumb.getBoundingClientRect();
+    const hb = host.getBoundingClientRect(), cb = host.querySelector('.n-scrollbar-content');
     return { present:true, top:el.scrollTop, scrollH:el.scrollHeight, clientH:el.clientHeight,
       scrollW:el.scrollWidth, clientW:el.clientWidth, nativeW:el.offsetWidth-el.clientWidth,
       nativeH:el.offsetHeight-el.clientHeight, hostDisplay:getComputedStyle(host).display,
       hostIsolation:getComputedStyle(host).isolation, containerDisplay:getComputedStyle(el).display,
       containerFlex:getComputedStyle(el).flex, rect:{left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height},
+      hostRect:{left:hb.left,top:hb.top,right:hb.right,bottom:hb.bottom,width:hb.width,height:hb.height},
+      hostPadRight:parseFloat(getComputedStyle(host).paddingRight)||0,
+      contentPadRight:cb?parseFloat(getComputedStyle(cb).paddingRight)||0:null,
       rail:rr?{left:rr.left,top:rr.top,right:rr.right,bottom:rr.bottom,width:rr.width,z:getComputedStyle(rail).zIndex}:null,
       thumb:tr?{left:tr.left,top:tr.top,right:tr.right,bottom:tr.bottom,width:tr.width,height:tr.height}:null,
       docW:document.documentElement.scrollWidth,viewW:innerWidth,viewH:innerHeight };
@@ -427,7 +544,7 @@ async function checkScroller(cdp, ledger, artifactDir, label, selector, options 
   const before = await cdp.eval(readExpr);
   ledger.add(`${label}: flex height chain is active`, before.hostDisplay === "flex" && before.containerDisplay === "flex" && before.hostIsolation === "isolate", before);
   ledger.add(`${label}: no unexpected horizontal scrollbar`, before.scrollW <= before.clientW + 1 && before.nativeW <= 1 && before.nativeH <= 1 && before.docW <= before.viewW + 1, before);
-  await cdp.eval(`(() => { const m=document.querySelectorAll(${JSON.stringify(selector)}); const h=${options.lastDialog ? "m[m.length-1]" : "m[0]"}; const e=h.querySelector('.n-scrollbar-container')||h; e.scrollTop=0; e.dispatchEvent(new Event('scroll',{bubbles:true})); })()`);
+  await cdp.eval(`(() => { const m=${VISIBLE_MATCHES}(${JSON.stringify(selector)}); const h=${options.lastDialog ? "m[m.length-1]" : "m[0]"}; const e=h.querySelector('.n-scrollbar-container')||h; e.scrollTop=0; e.dispatchEvent(new Event('scroll',{bubbles:true})); })()`);
   await sleep(500);
   const first = await cdp.eval(readExpr);
   ledger.add(`${label}: first edge reachable`, first.top <= 1, first.top);
@@ -435,12 +552,12 @@ async function checkScroller(cdp, ledger, artifactDir, label, selector, options 
     const visible = await cdp.eval(`(() => { const e=[...document.querySelectorAll('*')].find(x=>x.children.length===0 && x.textContent.includes(${JSON.stringify(options.startText)})); if(!e)return false; const r=e.getBoundingClientRect(); const s=e.closest('.n-scrollbar-container'); if(!s)return false; const q=s.getBoundingClientRect(); return r.bottom<=q.bottom+1 && r.top>=q.top-1 && r.left>=q.left-1 && r.right<=q.right+1; })()`);
     ledger.add(`${label}: seeded head is visible`, visible, options.startText);
   }
-  const point = await cdp.eval(`(() => { const m=document.querySelectorAll(${JSON.stringify(selector)}); const h=${options.lastDialog ? "m[m.length-1]" : "m[0]"}; const e=h.querySelector('.n-scrollbar-container')||h; const r=e.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+Math.min(r.height/2,160)}; })()`);
+  const point = await cdp.eval(`(() => { const m=${VISIBLE_MATCHES}(${JSON.stringify(selector)}); const h=${options.lastDialog ? "m[m.length-1]" : "m[0]"}; const e=h.querySelector('.n-scrollbar-container')||h; const r=e.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+Math.min(r.height/2,160)}; })()`);
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: point.x, y: point.y, deltaX: 0, deltaY: 700 });
   await sleep(500);
   const wheeled = await cdp.eval(readExpr);
   ledger.add(`${label}: WebView2 wheel moves the real container`, wheeled.top > first.top + 80, { first: first.top, wheeled: wheeled.top });
-  await cdp.eval(`(() => { const m=document.querySelectorAll(${JSON.stringify(selector)}); const h=${options.lastDialog ? "m[m.length-1]" : "m[0]"}; const e=h.querySelector('.n-scrollbar-container')||h; e.scrollTop=e.scrollHeight; e.dispatchEvent(new Event('scroll',{bubbles:true})); })()`);
+  await cdp.eval(`(() => { const m=${VISIBLE_MATCHES}(${JSON.stringify(selector)}); const h=${options.lastDialog ? "m[m.length-1]" : "m[0]"}; const e=h.querySelector('.n-scrollbar-container')||h; e.scrollTop=e.scrollHeight; e.dispatchEvent(new Event('scroll',{bubbles:true})); })()`);
   await sleep(700);
   const last = await cdp.eval(readExpr);
   ledger.add(`${label}: last edge reachable`, Math.abs(last.top + last.clientH - last.scrollH) <= 3, { top: last.top, clientH: last.clientH, scrollH: last.scrollH });
@@ -448,28 +565,58 @@ async function checkScroller(cdp, ledger, artifactDir, label, selector, options 
     const visible = await cdp.eval(`(() => { const e=[...document.querySelectorAll('*')].find(x=>x.children.length===0 && x.textContent.includes(${JSON.stringify(options.endText)})); if(!e)return false; const r=e.getBoundingClientRect(); const s=e.closest('.n-scrollbar-container'); if(!s)return false; const q=s.getBoundingClientRect(); return r.bottom<=q.bottom+1 && r.top>=q.top-1 && r.left>=q.left-1 && r.right<=q.right+1; })()`);
     ledger.add(`${label}: seeded tail is visible`, visible, options.endText);
   }
-  ledger.add(`${label}: rail/thumb geometry stays inside container`, !!last.rail && !!last.thumb && last.thumb.width >= 7 && last.thumb.height >= 23 && last.thumb.top >= last.rail.top - 1 && last.thumb.bottom <= last.rail.bottom + 1 && last.rail.right <= last.rect.right + 1 && last.rail.z === "40", last);
+  ledger.add(`${label}: rail/thumb geometry stays inside container`, railInsideHost(last), last);
   await shot(cdp, path.join(artifactDir, `${label.replaceAll(/[^a-z0-9_-]+/gi, "_")}.png`));
   return { before, first, wheeled, last };
 }
 
-async function clickSvgButton(cdp, svgClass) {
-  const clicked = await cdp.eval(`(() => { const b=[...document.querySelectorAll('button')].find(x=>x.querySelector('svg.${svgClass}')); if(!b)return false; b.click(); return true; })()`);
-  if (!clicked) throw new Error(`button not found: ${svgClass}`);
+async function clickButtonByTitle(cdp, titles) {
+  const clicked = await cdp.eval(`(() => { const wanted=${JSON.stringify(titles)}; const b=[...document.querySelectorAll('button')].find(x=>wanted.includes(x.title) && x.getBoundingClientRect().width>0 && x.getBoundingClientRect().height>0 && getComputedStyle(x).visibility!=='hidden'); if(!b)return false; b.click(); return true; })()`);
+  if (!clicked) throw new Error(`visible button not found by title: ${titles.join(" / ")}`);
 }
 
 async function openGroup(cdp, groupName) {
-  await cdp.eval(`(() => { const row=[...document.querySelectorAll('[data-conv-row]')].find(x=>x.textContent.includes(${JSON.stringify(groupName)})); if(!row)throw new Error('seeded group row missing'); row.click(); })()`);
-  await waitFor(() => cdp.eval(`document.body.innerText.includes(${JSON.stringify(groupName)}) && !!document.querySelector('.vlist-no-anchor .n-scrollbar-container')`), "group timeline", 45_000);
+  await cdp.eval(`(() => { const row=[...document.querySelectorAll('[data-conv-row]')].find(x=>x.textContent.includes(${JSON.stringify(groupName)}) && x.getBoundingClientRect().width>0 && x.getBoundingClientRect().height>0); if(!row)throw new Error('seeded group row missing'); row.click(); })()`);
+  await waitFor(() => cdp.eval(`document.body.innerText.includes(${JSON.stringify(groupName)}) && ${VISIBLE_MATCHES}('.vlist-no-anchor').length>0`), "group timeline", 45_000);
+  await sleep(1000);
 }
 
-async function pageToSeededHead(cdp, selector, text) {
-  for (let i = 0; i < 6; i += 1) {
-    if (await cdp.eval(`document.body.innerText.includes(${JSON.stringify(text)})`)) return;
-    await cdp.eval(`(() => { const h=document.querySelector(${JSON.stringify(selector)}); const e=h.querySelector('.n-scrollbar-container')||h; e.scrollTop=0; e.dispatchEvent(new Event('scroll',{bubbles:true})); })()`);
-    await sleep(800);
+async function pageToSeededHead(cdp, selector, text, convId) {
+  const read = `(() => {
+    const hosts=${VISIBLE_MATCHES}(${JSON.stringify(selector)});
+    const h=hosts[0]; if(!h)return {visible:false,reason:'no visible host',hostCount:0};
+    const e=h.querySelector('.n-scrollbar-container')||h;
+    const target=[...document.querySelectorAll('*')].find(x=>x.children.length===0 && x.textContent.includes(${JSON.stringify(text)}));
+    const r=target?.getBoundingClientRect(), q=e.getBoundingClientRect();
+    return {visible:!!target && target.closest('.n-scrollbar-container')===e && r.bottom<=q.bottom+1 && r.top>=q.top-1 && r.left>=q.left-1 && r.right<=q.right+1,
+      hostCount:hosts.length,top:e.scrollTop,scrollH:e.scrollHeight,clientH:e.clientHeight,
+      target:target?{top:r.top,bottom:r.bottom,left:r.left,right:r.right}:null,viewport:{top:q.top,bottom:q.bottom,left:q.left,right:q.right}};
+  })()`;
+  let state = await cdp.eval(read);
+  if (!state.hostCount) throw new Error(`timeline has no visible host: ${JSON.stringify(state)}`);
+  const point = await cdp.eval(`(() => { const h=${VISIBLE_MATCHES}(${JSON.stringify(selector)})[0]; const r=h.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+Math.min(r.height/2,160)}; })()`);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: point.x, y: point.y, deltaX: 0, deltaY: -700 });
+  await sleep(200);
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    state = await cdp.eval(read);
+    if (state.visible) return;
+    const atTop = state.top <= 1;
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: point.x, y: point.y, deltaX: 0, deltaY: atTop ? 1 : -1200 });
+    if (atTop) {
+      await sleep(50);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: point.x, y: point.y, deltaX: 0, deltaY: -1201 });
+    }
+    await sleep(150);
   }
-  throw new Error(`timeline did not page back to seeded head ${text}`);
+  let database;
+  try {
+    const count = await invoke(cdp, "get_message_count", { convId });
+    const firstPage = await invoke(cdp, "get_messages", { convId, limit: 500, offset: 0 });
+    database = { count, firstPageCount: firstPage.length, hasTarget: firstPage.some((m) => String(m.content).includes(text)), first: firstPage[0]?.content };
+  } catch (error) { database = { error: String(error?.message ?? error) }; }
+  const pageText = await cdp.eval("document.body.innerText.slice(0, 4000)");
+  throw new Error(`timeline did not page back to seeded head ${text}: ${JSON.stringify({ state, database, pageText })}`);
 }
 
 async function closeTop(cdp) {
@@ -506,34 +653,38 @@ async function captureInstanceDiagnostics(instances, artifactDir) {
   return captured;
 }
 
-async function runtimeSmoke(exe, report, artifactDir, ledger) {
+async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
   const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gosslan-ui-scroll-"));
-  const instanceA = 960061 + (process.pid % 1000);
+  const instanceA = 1 + (process.pid % 500);
   const instanceB = instanceA + 1;
-  const portA = num("GOSSLAN_SCROLL_CDP_A", 9561);
-  const portB = num("GOSSLAN_SCROLL_CDP_B", 9562);
-  for (const port of [portA, portB]) if (await portOpen(port)) throw new Error(`CDP port ${port} already occupied; refuse to read a stale instance`);
   let pa, pb, seeded;
   try {
-    pa = await launch(exe, runRoot, instanceA, portA);
-    pb = await launch(exe, runRoot, instanceB, portB);
+    pa = await launch(exeA, runRoot, instanceA, 9561);
+    pb = await launch(exeB, runRoot, instanceB, 9562);
+    const portA = pa.cdpPort;
+    const portB = pb.cdpPort;
     report.instances = [pa, pb];
     console.log("smoke: instances launched");
     const exited = report.instances.filter((inst) => inst.exited);
     if (exited.length) throw new Error(`smoke instance exited during startup: ${JSON.stringify(exited)}`);
-    const browser = await waitFor(() => fetch(`http://127.0.0.1:${portA}/json/version`).then((r) => r.json()).catch(() => null), "WebView2 version endpoint", 30_000);
-    report.webview2 = { ...(report.webview2 || {}), browser: browser?.Browser, protocol: browser?.["Protocol-Version"] };
-    console.log("smoke: WebView2 endpoint ready");
-    ledger.add("WebView2 runtime version is recorded", !!browser?.Browser, report.webview2);
-    if (process.env.GOSSLAN_WEBVIEW2_VERSION && !String(browser?.Browser || "").includes(process.env.GOSSLAN_WEBVIEW2_VERSION)) {
-      throw new Error(`WebView2 version mismatch: wanted ${process.env.GOSSLAN_WEBVIEW2_VERSION}, got ${browser?.Browser}`);
+    const [browserA, browserB] = await Promise.all([
+      waitFor(() => fetch(`http://127.0.0.1:${portA}/json/version`).then((r) => r.json()).catch(() => null), "WebView2 A version endpoint", 30_000),
+      waitFor(() => fetch(`http://127.0.0.1:${portB}/json/version`).then((r) => r.json()).catch(() => null), "WebView2 B version endpoint", 30_000),
+    ]);
+    report.cdpEndpoints = [browserA, browserB];
+    report.webview2 = { ...(report.webview2 || {}), browser: browserA?.Browser, protocol: browserA?.["Protocol-Version"] };
+    console.log("smoke: both WebView2 endpoints ready");
+    ledger.add("both fixed WebView2 CDP endpoints respond", !!browserA?.Browser && !!browserB?.Browser, report.cdpEndpoints.map((b) => b?.Browser));
+    if (process.env.GOSSLAN_WEBVIEW2_VERSION && ![browserA?.Browser, browserB?.Browser].every((version) => String(version || "").includes(process.env.GOSSLAN_WEBVIEW2_VERSION))) {
+      throw new Error(`WebView2 version mismatch: wanted ${process.env.GOSSLAN_WEBVIEW2_VERSION}, got ${browserA?.Browser} / ${browserB?.Browser}`);
     }
-    report.webview2Process = powershell(`Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*${portA}*' } | Select-Object -First 1 -ExpandProperty CommandLine`);
+    report.webview2Processes = [portA, portB].map((port) => powershell(`Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*${port}*' } | Select-Object -First 1 -ExpandProperty CommandLine`));
+    report.webview2Process = report.webview2Processes[0];
     const timeoutMs = num("GOSSLAN_SCROLL_TIMEOUT_MS", 600_000);
     const messageCount = num("GOSSLAN_SCROLL_MESSAGES", 140);
     const todoCount = num("GOSSLAN_SCROLL_TODOS", 72);
     const fileCount = num("GOSSLAN_SCROLL_FILES", 64);
-    seeded = await seedPeer("F06-SCROLL-GROUP", messageCount, todoCount, fileCount, runRoot, timeoutMs);
+    seeded = await seedPeer("F06-SCROLL-GROUP", messageCount, todoCount, fileCount, runRoot, timeoutMs, portA, portB);
     console.log("smoke: IPC seed complete");
     Object.assign(report, { groupId: seeded.group.id, deviceA: seeded.deviceA, deviceB: seeded.deviceB, seededFiles: seeded.seededFiles });
     const a = seeded.a;
@@ -542,12 +693,11 @@ async function runtimeSmoke(exe, report, artifactDir, ledger) {
     const isolatedDb = path.join(path.dirname(locations.dir), `gosslan-${instanceA}.db`);
     const isolatedDbB = path.join(path.dirname(locationsB.dir), `gosslan-${instanceB}.db`);
     report.isolatedDb = [isolatedDb, isolatedDbB];
-    const runRootPrefix = path.resolve(runRoot) + path.sep;
-    const insideThrowawayRoot = [locations.dir, locationsB.dir].every((p) => path.resolve(p).startsWith(runRootPrefix));
+    const insideThrowawayRoot = [locations.dir, locationsB.dir].every((p) => windowsPathIsWithin(runRoot, p));
     ledger.add("all app data stays inside the throwaway run directory", insideThrowawayRoot, [locations.dir, locationsB.dir]);
     ledger.add("both instances use separate database files", fs.existsSync(isolatedDb) && fs.existsSync(isolatedDbB) && isolatedDb !== isolatedDbB, report.isolatedDb);
     ledger.add("real IPC: distinct instance identities and group/file seeds", seeded.deviceA !== seeded.deviceB && seeded.seededFiles >= fileCount, { deviceA: seeded.deviceA, deviceB: seeded.deviceB, files: seeded.seededFiles });
-    ledger.add("WebView2 runs with the isolated per-instance UDF", String(report.webview2Process || "").includes(pa.userDataDir), report.webview2Process);
+    ledger.add("WebView2 runs with each isolated per-instance UDF", report.webview2Processes.every((command, i) => String(command || "").includes([pa, pb][i].userDataDir)), report.webview2Processes);
     const csp = await a.eval("window.__scrollSmoke.violations");
     report.cspViolations = csp;
     ledger.add("Tauri CSP blocks runtime inline style (not a dev empty policy)", csp.some((v) => String(v.directive).startsWith("style-src") && v.blocked === "inline"), csp.slice(0, 5));
@@ -559,32 +709,91 @@ async function runtimeSmoke(exe, report, artifactDir, ledger) {
     ledger.add("runtime resources come from dist, not Vite source", resources.length > 0 && resources.every((u) => !/\/(?:src|node_modules\/\.vite)\//.test(u) && !u.includes("@vite/client")), resources.slice(0, 12));
 
     await openGroup(a, "F06-SCROLL-GROUP");
-    await pageToSeededHead(a, ".vlist-no-anchor", "SCROLL-MSG-0000");
-    await checkScroller(a, ledger, artifactDir, "long-session", ".vlist-no-anchor", { overflow: true, startText: "SCROLL-MSG-0000", endText: `SCROLL-MSG-${String(messageCount - 1).padStart(4, "0")}` });
+    const timelineHead = "SCROLL-FILE-0000.txt";
+    const timelineTail = `SCROLL-MSG-${String(messageCount - 1).padStart(4, "0")}`;
+    await pageToSeededHead(a, ".vlist-no-anchor", timelineHead, `group:${seeded.group.id}`);
+    await checkScroller(a, ledger, artifactDir, "long-session", ".vlist-no-anchor", { overflow: true, startText: timelineHead, endText: timelineTail });
 
-    await clickSvgButton(a, "lucide-folder-open");
-    await waitFor(() => a.eval("document.body.innerText.includes('SCROLL-FILE-0000.txt')"), "group files modal", 30_000);
-    await checkScroller(a, ledger, artifactDir, "group-files", ".gosslan-dialog-card .gosslan-os", { overflow: true, startText: `SCROLL-FILE-${String(fileCount - 1).padStart(4, "0")}.txt`, endText: "SCROLL-FILE-0000.txt" });
-    const menuPoint = await a.eval(`(() => { const e=[...document.querySelectorAll('.gosslan-dialog-card .gosslan-os .n-scrollbar-content > div')].find(x=>x.textContent.includes('SCROLL-FILE-0000.txt')); if(!e)return null; const r=e.getBoundingClientRect(); return {x:r.left+80,y:r.top+20}; })()`);
-    if (menuPoint) {
-      await a.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "right", x: menuPoint.x, y: menuPoint.y, clickCount: 1 });
-      await a.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "right", x: menuPoint.x, y: menuPoint.y, clickCount: 1 });
-      await waitFor(() => a.eval("!![...document.querySelectorAll('.gosslan-menu')].find(x=>x.getBoundingClientRect().width>0)"), "nested file context menu", 10_000);
-      const menu = await a.eval(`(() => { const e=[...document.querySelectorAll('.gosslan-menu')].find(x=>x.getBoundingClientRect().width>0); const r=e.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,viewW:innerWidth,viewH:innerHeight,z:getComputedStyle(e).zIndex}; })()`);
-      ledger.add("nested overlay is not clipped by the modal/window", menu.left >= 0 && menu.top >= 0 && menu.right <= menu.viewW + 1 && menu.bottom <= menu.viewH + 1 && Number(menu.z) >= 70, menu);
+    await clickButtonByTitle(a, ["Group Files", "群文件"]);
+    const readFilesModal = () => a.eval(`(() => {
+      const dialogs=${VISIBLE_MATCHES}('.gosslan-dialog-card');
+      const scrollers=dialogs.flatMap(d=>[...d.querySelectorAll('.gosslan-os')]).filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0});
+      return {ready:dialogs.some(d=>d.innerText.includes('SCROLL-FILE-0000.txt')),
+        dialogs:dialogs.map(d=>{const r=d.getBoundingClientRect();return {text:d.innerText.slice(0,1200),rect:{left:r.left,top:r.top,right:r.right,bottom:r.bottom}}}),
+        scrollers:scrollers.map(e=>{const r=e.getBoundingClientRect();return {top:e.scrollTop,scrollH:e.scrollHeight,clientH:e.clientHeight,rect:{left:r.left,top:r.top,right:r.right,bottom:r.bottom}}}),
+        errors:window.__scrollSmoke?.errors??[],bodyText:document.body.innerText.slice(0,2000)};
+    })()`);
+    let filesModal;
+    try {
+      await waitFor(async () => (filesModal = await readFilesModal()).ready, "group files modal", 30_000);
+    } catch (error) {
+      throw new Error(`group files modal not ready: ${JSON.stringify(filesModal)}`);
+    }
+    try {
+      await checkScroller(a, ledger, artifactDir, "group-files", ".gosslan-dialog-card .gosslan-os.max-h-80", { overflow: true, startText: `SCROLL-FILE-${String(fileCount - 1).padStart(4, "0")}.txt`, endText: "SCROLL-FILE-0000.txt" });
+    } catch (error) {
+      filesModal = await readFilesModal();
+      throw new Error(`${error.message}; modal=${JSON.stringify(filesModal)}`);
+    }
+    const menuRow = await a.eval(`(() => {
+      const host=${VISIBLE_MATCHES}('.gosslan-dialog-card .gosslan-os.max-h-80')[0];
+      if(!host) return { ok:false, reason:'no visible group files scroller' };
+      const vp=(host.querySelector('.n-scrollbar-container')||host).getBoundingClientRect();
+      const row=[...host.querySelectorAll('.n-scrollbar-content > div')].find(x=>x.textContent.includes('SCROLL-FILE-0000.txt'));
+      if(!row) return { ok:false, reason:'seeded tail row absent from the list' };
+      const r=row.getBoundingClientRect();
+      const top=Math.max(r.top,vp.top), bottom=Math.min(r.bottom,vp.bottom), left=Math.max(r.left,vp.left), right=Math.min(r.right,vp.right);
+      if(bottom-top<8||right-left<24) return { ok:false, reason:'target row is not inside the scroller viewport', row:{left:r.left,top:r.top,right:r.right,bottom:r.bottom}, viewport:{left:vp.left,top:vp.top,right:vp.right,bottom:vp.bottom} };
+      return { ok:true, x:Math.round(left+24), y:Math.round(top+(bottom-top)/2), row:{left:r.left,top:r.top,right:r.right,bottom:r.bottom}, viewport:{left:vp.left,top:vp.top,right:vp.right,bottom:vp.bottom} };
+    })()`);
+    const menuCount = () => a.eval(`[...document.querySelectorAll('.gosslan-menu')].filter(x=>x.getBoundingClientRect().width>0).length`);
+    const menuDump = () => a.eval(`({ menus:[...document.querySelectorAll('.gosslan-menu')].map(x=>{const q=x.getBoundingClientRect();return {w:q.width,h:q.height,state:x.dataset.state??null}}), rows:[...document.querySelectorAll('.gosslan-dialog-card .gosslan-os.max-h-80 .n-scrollbar-content > div')].length, errors:(window.__scrollSmoke?.errors??[]).slice(0,5) })`);
+    if (!menuRow.ok) {
+      ledger.add("nested overlay is not clipped by the modal/window", false, menuRow);
+    } else {
+      let menuVia = "cdp-right-click";
+      await a.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: menuRow.x, y: menuRow.y });
+      await a.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "right", buttons: 2, clickCount: 1, x: menuRow.x, y: menuRow.y });
+      await a.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "right", buttons: 0, clickCount: 1, x: menuRow.x, y: menuRow.y });
+      let opened = false;
+      try { await waitFor(menuCount, "menu after real right-click", 5_000); opened = true; } catch { opened = false; }
+      if (!opened) {
+        // 退到本仓**真实支持**的键盘唤起（`onContextMenu`：clientX/Y 全 0 ⇒ 按行矩形定位）。
+        // 走哪条路记进 payload，不静默替换 —— 否则"鼠标右键打不开"这类回归会被键盘路径永久掩盖。
+        menuVia = "keyboard-path-contextmenu";
+        await a.eval(`(() => { const host=${VISIBLE_MATCHES}('.gosslan-dialog-card .gosslan-os.max-h-80')[0]; const row=host&&[...host.querySelectorAll('.n-scrollbar-content > div')].find(x=>x.textContent.includes('SCROLL-FILE-0000.txt')); if(!row)throw new Error('target row vanished before the keyboard fallback'); row.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true})); })()`);
+        try { await waitFor(menuCount, "nested file context menu", 10_000); }
+        catch (error) { throw new Error(`${error.message}: ${JSON.stringify({ menuRow, menuVia, ...(await menuDump()) })}`); }
+      }
+      const menuRect = () => a.eval(`(() => { const e=[...document.querySelectorAll('.gosslan-menu')].find(x=>x.getBoundingClientRect().width>0); if(!e)return null; const r=e.getBoundingClientRect(); return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,viewW:innerWidth,viewH:innerHeight,z:getComputedStyle(e).zIndex}; })()`);
+      // Floating UI 的第一帧把 popper 摆在 (0,0) 再贴到锚点：只等"有宽度"会量到那一帧，
+      // 读数就成了 {left:0,top:-156}（实测），而截图里菜单是正常贴在光标处的。
+      // 所以判据量的是**贴稳之后**的矩形：连续两次读数完全一致才算落位。
+      let prevMenu = null;
+      let menu;
+      try {
+        menu = await waitFor(async () => { const now = await menuRect(); const settled = now && prevMenu && JSON.stringify(now) === JSON.stringify(prevMenu); prevMenu = now; return settled ? now : false; }, "nested file context menu position settled", 10_000);
+      } catch (error) {
+        throw new Error(`${error.message}: ${JSON.stringify({ menuRow, menuVia, lastRect: prevMenu, ...(await menuDump()) })}`);
+      }
+      ledger.add("nested overlay is not clipped by the modal/window", menu.left >= 0 && menu.top >= 0 && menu.right <= menu.viewW + 1 && menu.bottom <= menu.viewH + 1 && Number(menu.z) >= 70, { ...menu, menuVia, menuRow });
       await shot(a, path.join(artifactDir, "nested-file-menu.png"));
-    } else ledger.add("nested overlay is not clipped by the modal/window", false, "file row had no hit point");
+    }
     await closeTop(a); await closeTop(a);
 
-    await invoke(a, "plugin:window|set_size", { label: "main", value: { Logical: { width: 360, height: 640 } } });
-    await waitFor(() => a.eval("document.documentElement.classList.contains('is-mobile') && innerWidth<=767 && innerHeight<=700"), "short desktop window/mobile layout", 20_000);
+    report.shortResize = await resizeMainWindow(a, pa.pid, 360, 640);
+    try {
+      await waitFor(() => a.eval("document.documentElement.classList.contains('is-mobile') && innerWidth<=767 && innerHeight<=700"), "short desktop window/mobile layout", 20_000);
+    } catch (error) {
+      throw new Error(`${error.message}: ${JSON.stringify({ resize: report.shortResize, inner: await a.eval("({w:innerWidth,h:innerHeight,dpr:devicePixelRatio,mobile:document.documentElement.classList.contains('is-mobile')})") })}`);
+    }
     report.shortWindow = await a.eval("({width:innerWidth,height:innerHeight,mobile:document.documentElement.classList.contains('is-mobile')})");
-    await clickSvgButton(a, "lucide-list-checks");
-    await waitFor(() => a.eval("!!document.querySelector('[data-todo-row]')"), "embedded task board", 45_000);
+    await clickButtonByTitle(a, ["Group Tasks", "群任务"]);
+    await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[data-todo-row]').length>0`), "embedded task board", 45_000);
     await checkScroller(a, ledger, artifactDir, "task-board-short-window", ".gosslan-dialog-page .gosslan-os", { overflow: true, startText: `SCROLL-TODO-${String(todoCount - 1).padStart(4, "0")}`, endText: "SCROLL-TODO-0000" });
-    await a.eval(`(() => { const b=document.querySelector('[data-todo-row] button'); if(!b)throw new Error('todo row button missing'); b.click(); })()`);
-    await waitFor(() => a.eval("document.querySelectorAll('[role=dialog]').length>=2"), "nested task detail", 15_000);
-    const dialogs = await a.eval(`[...document.querySelectorAll('[role=dialog]')].map(e=>{const r=e.getBoundingClientRect();return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,viewW:innerWidth,viewH:innerHeight,scrollH:e.scrollHeight,clientH:e.clientHeight}})`);
+    await a.eval(`(() => { const b=${VISIBLE_MATCHES}('[data-todo-row]')[0]?.querySelector('button'); if(!b)throw new Error('todo row button missing'); b.click(); })()`);
+    await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[role=dialog]').length>=2`), "nested task detail", 15_000);
+    const dialogs = await a.eval(`${VISIBLE_MATCHES}('[role=dialog]').map(e=>{const r=e.getBoundingClientRect();return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,viewW:innerWidth,viewH:innerHeight,scrollH:e.scrollHeight,clientH:e.clientHeight}})`);
     ledger.add("short window: nested task detail remains inside viewport", dialogs.length >= 2 && dialogs.every((r) => r.left >= -1 && r.top >= -1 && r.right <= r.viewW + 1 && r.bottom <= r.viewH + 1), dialogs);
     await checkScroller(a, ledger, artifactDir, "task-detail-short-window", "[role=dialog]", { overflow: true, lastDialog: true });
     await shot(a, path.join(artifactDir, "nested-task-detail.png"));
@@ -593,7 +802,7 @@ async function runtimeSmoke(exe, report, artifactDir, ledger) {
       "physical high-resolution/line-mode mouse wheel (CDP mouseWheel is pixel mode only)",
       "Windows ARM64 runtime and multi-monitor DPI",
     ];
-    await invoke(a, "plugin:window|set_size", { label: "main", value: { Logical: { width: 1000, height: 680 } } });
+    await resizeMainWindow(a, pa.pid, 1000, 680);
   } finally {
     console.log("smoke: stopping instances");
     if (seeded) { seeded.a.close(); seeded.b.close(); }
@@ -628,25 +837,32 @@ async function main() {
     process.exitCode = 2;
     return;
   }
-  const exe = process.env.GOSSLAN_SCROLL_EXE || path.join(ROOT, "src-tauri/target/x86_64-pc-windows-msvc/release/gosslan.exe");
   const artifactDir = path.join(ROOT, `test-results/ui-scroll-win/run-${new Date().toISOString().replaceAll(/[:.]/g, "-")}`);
   fs.mkdirSync(artifactDir, { recursive: true });
+  const exeA = process.env.GOSSLAN_SCROLL_EXE_A || path.join(artifactDir, "smoke-a.exe");
+  const exeB = process.env.GOSSLAN_SCROLL_EXE_B || path.join(artifactDir, "smoke-b.exe");
   const ledger = new Ledger();
   const report = {
-    status: "NOT RUN", platform: process.platform, node: process.version, exe,
+    status: "NOT RUN", platform: process.platform, node: process.version, exe: [exeA, exeB],
     checks: ledger.checks, notRun: [],
   };
   try {
-    if (!process.env.GOSSLAN_SCROLL_EXE) buildSmokeExe();
-    const problems = validateProductionArtifacts({ exe });
+    if (!process.env.GOSSLAN_SCROLL_EXE_A || !process.env.GOSSLAN_SCROLL_EXE_B) {
+      const [configA, configB] = writeSmokeConfigs(artifactDir);
+      report.smokeConfigs = [configA, configB].map((file) => ({ file, sha256: sha256(file) }));
+      if (!process.env.GOSSLAN_SCROLL_EXE_A) buildSmokeExe(configA, exeA);
+      if (!process.env.GOSSLAN_SCROLL_EXE_B) buildSmokeExe(configB, exeB);
+    }
+    const problems = [...validateProductionArtifacts({ exe: exeA }), ...validateProductionArtifacts({ exe: exeB })];
     if (problems.length) throw new Error(`production artifact preflight failed:\n- ${problems.join("\n- ")}`);
-    report.exeSha256 = sha256(exe);
+    report.exeSha256 = [sha256(exeA), sha256(exeB)];
+    ledger.add("dual smoke builds produce distinct executables", report.exeSha256[0] !== report.exeSha256[1], report.exeSha256);
     report.distIndexSha256 = sha256(path.join(ROOT, "dist/index.html"));
     report.distAssets = fs.readdirSync(path.join(ROOT, "dist/assets")).sort().map((f) => ({ file: f, sha256: sha256(path.join(ROOT, "dist/assets", f)) }));
     report.csp = JSON.parse(fs.readFileSync(path.join(ROOT, "src-tauri/tauri.conf.json"), "utf8")).app.security.csp;
-    const version = powershell(`(Get-Item -LiteralPath '${exe.replaceAll("'", "''")}').VersionInfo.FileVersion`);
+    const version = powershell(`(Get-Item -LiteralPath '${exeA.replaceAll("'", "''")}').VersionInfo.FileVersion`);
     report.webview2 = { fileVersion: version };
-    await runtimeSmoke(exe, report, artifactDir, ledger);
+    await runtimeSmoke(exeA, exeB, report, artifactDir, ledger);
     report.status = ledger.checks.every((c) => c.ok) ? "PASS" : "FAIL";
   } catch (e) {
     report.status = "FAIL"; report.error = e.stack || String(e);

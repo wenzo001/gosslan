@@ -14,6 +14,17 @@
 
 ## [Unreleased]
 
+### 修复：Windows 生产滚动 smoke 的判据与探针（hotfix/7.4.22 分支，未单独发版）
+- CDP 与实例隔离：`port=0` 在该 WebView2 上拿不到 `DevToolsActivePort` ⇒ 改双份固定端口（9561/9562）构建，实例 id 夹到 `1 + pid % 500` 避开 TCP 回绕，launcher 显式收 `-CdpPort`。
+- Windows 路径口径：8.3 短路径与 `\\?\` 扩展路径混用会让「应用数据都在临时 run 目录内」这条断言假红 ⇒ `windowsPathIsWithin` 先 `fs.realpathSync.native` 再比前缀。
+- IPC 种子与报错可见性：`send_group_todo` 的空 `assignees` 被 Rust 拒、`invoke` 把异常吞成 `Uncaught (in promise)` ⇒ 种子带上真实成员、IPC 错误原文透传。
+- 时间线首尾按真实种子顺序（文件 → 待办 → 消息）断言，历史翻页用真实 CDP 滚轮驱动，失败时 dump「视口读数 + 数据库计数 + 页面文本」。
+- 页面脚本语法：`VISIBLE_MATCHES` 插进表达式必须带外层括号（实测踩过 `Malformed arrow function parameter list`），配套 `node --check` 反证；可见性过滤统一到一个 helper。
+- 嵌套浮层：BaseModal 外层与群文件列表内层都是 `.gosslan-os` ⇒ 精确选 `.gosslan-dialog-card .gosslan-os.max-h-80`；右键命中点取「行矩形 ∩ 可视视口」，真实右键 5s 未弹出时退到本仓支持的键盘唤起并记录 `menuVia`；菜单矩形改为**贴稳**（连续两次读数一致）后再量 —— Floating UI 第一帧把 popper 摆在 `(0,0)`，只等「有宽度」会量到那一帧。
+- 滑块几何参照物：rail 的包含块是宿主 `.n-scrollbar` 的 padding box，不是内部 container ⇒ 判据改按宿主矩形，读数同时给宿主矩形与宿主/内容 padding（内边距移植是否发生一眼可查）。
+- 短窗口缩放不再走 `plugin:window|set_size`：生产 ACL 里没有 `core:window:allow-set-size`（应用从不允许渲染进程改窗口尺寸），为探针放宽它等于把被测面换掉 ⇒ 改用 Win32 `GetWindowRect`/`GetClientRect`/`MoveWindow` 从窗口外部调客户区尺寸；PowerShell 脚本改单个模板字面量拼接（逐行双引号 JS 串里 `${}` 不展开，实测把窗口「调到 16x39」）。
+- 反证从 16 条增至 27 条；x64 生产滚动 smoke 实测 `PASS: 42/42 checks`（run 46165515734，短窗口 / 任务看板 / 嵌套详情 / 回缩四段首次跑通）。
+
 ## [7.5.0] - 2026-11-28
 
 ### 新增：自定义表情消息与表情库
@@ -27,6 +38,7 @@
 - 全量备份升级 v2 tar 容器，包含加密数据库、表情原件与缩略图，继续兼容 v1 备份。
 - 新增 ADR-0024、协议/领域/验收文档、Rust 单测、`--only=stickers` DOM 探针与双实例表情 E2E。
 - 备份 v2 改为数据库原地加解密与文件暂存，恢复 journal 绑定 pending 摘要，避免崩溃窗口错配和大备份峰值内存。
+
 
 ## [7.4.10] - 2026-11-28
 

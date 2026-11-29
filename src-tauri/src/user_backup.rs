@@ -1254,10 +1254,13 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert!(path.ends_with("/stickers/cid1.webp"), "{path}");
+        // 断言的是「落到表情目录」这件事，不是分隔符字面量：恢复后 DB 里存的是本机原生路径，
+        // Windows 上同一份数据长这样 `…\staging\stickers\cid1.webp`（2026-11-28 CI 里只有这条红）。
+        let native = path.replace('\\', "/");
+        assert!(native.ends_with("/stickers/cid1.webp"), "{path}");
         assert!(thumb_path
             .as_deref()
-            .is_some_and(|p| p.ends_with("/stickers/thumbs/cid1.png")));
+            .is_some_and(|p| p.replace('\\', "/").ends_with("/stickers/thumbs/cid1.png")));
     }
 
     #[test]

@@ -22,7 +22,6 @@ Copy-Item -LiteralPath $Exe -Destination $smokeExe -Force
 # TCP port and device fingerprint. WEBVIEW2_USER_DATA_FOLDER isolates the renderer profile.
 $env:GOSSLAN_INSTANCE = "$Instance"
 $env:WEBVIEW2_USER_DATA_FOLDER = $udf
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$CdpPort --remote-allow-origins=* --user-data-dir=$udf"
 # Best-effort redirection for child processes; appDirectoriesOverride is the authoritative
 # whole-app isolation, while GOSSLAN_INSTANCE and the UDF keep identities and renderer state separate.
 $env:APPDATA = $appData
@@ -33,4 +32,5 @@ $p = Start-Process -FilePath $smokeExe -ArgumentList @("--instance", "$Instance"
 Start-Sleep -Seconds 2
 $exited = $p.HasExited
 $exitCode = if ($exited) { [int]$p.ExitCode } else { $null }
+if ($exited) { throw "smoke instance exited during startup: $exitCode" }
 @{ pid = $p.Id; instance = $Instance; cdpPort = $CdpPort; userDataDir = $udf; exe = $smokeExe; dataRoot = $dataRoot; stdout = $stdout; stderr = $stderr; exited = $exited; exitCode = $exitCode } | ConvertTo-Json -Compress
