@@ -428,7 +428,7 @@ Windows self-proof 与四平台编译各自只证明注明的层次，任何一�
 |---|---|---|
 | 全量工程门禁 | `npm run verify:full` | 32/32 步通过（706.6s）；Rust 单测 `1877 passed / 0 failed / 4 ignored`；护栏非空转 315.0s；Android aarch64 + armv7 ×（默认 / bluetooth）均 0 warning |
 | Windows smoke 结构自证 | `npm run test:ui-scroll:win:selfproof` | `PASS static/structural self-proof: 27/27 controls`；沿用 main 上 CI 实证的那份 harness，本轮未改它 |
-| Mac 产物 | `npm run dist:mac` | `src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Gosslan.app` + `…/bundle/dmg/Gosslan_7.6.0_aarch64.dmg`（7.95 MB） |
+| Mac 产物 | `npm run dist:mac` | 出 `Gosslan.app` 与 `Gosslan_7.6.0_aarch64.dmg`（7.95 MB；aarch64 release 的 bundle 目录，构建产物不入仓） |
 | 双实例跨进程 | `npm run test:e2e:multi-instance` | 7 步 / 18 断言全 PASS（送达 + Ack 回收、1 MB 文件两端 sha256 一致、重启不二次投递）。**这一条同时是 macOS 通知 bundle 门的实测**：修之前 25 步全卡在「等 TCP 可连」的 ~61.5s 超时 |
 | 群 / 群文件 / 表情 / 回应轮次 | `test:e2e:group`、`:group-ackdrop`、`:gfile`、`:sticker`、`:dmreaction` | 均 exit 0（group 37 条 ✅、group-ackdrop 39 条 ✅、sticker 24 条 ✅） |
 | 轮次自证（lie 档） | `test:e2e:group-selfproof`、`test:e2e:gfile-selfproof` | 均 exit 1，且红的正是预期那几条（撤回必须物化 + G-Set 留行、群文件逐字段与盘上 sha256）⇒ 这些门禁不是空转 |
