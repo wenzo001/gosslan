@@ -53,6 +53,8 @@ mod tests {
             "\n",
             include_str!("commands/share.rs"),
             "\n",
+            include_str!("commands/share_archive.rs"),
+            "\n",
             include_str!("commands/helpers.rs"),
             "\n",
             include_str!("commands/favorites.rs"),
@@ -90,6 +92,8 @@ mod tests {
             include_str!("commands/external_share.rs"),
             // RP 绑定密钥导出/恢复（口令加密的 .gosslankey）。
             include_str!("commands/user_backup.rs"),
+            "\n",
+            include_str!("commands/data_cleanup.rs"),
         )
     }
 
@@ -143,6 +147,8 @@ mod tests {
             include_str!("db/todo_tags.rs"),
             "\n",
             include_str!("db/device_auth.rs"),
+            "\n",
+            include_str!("db/share_archive.rs"),
         )
     }
 

@@ -12,8 +12,9 @@ import { prefersReducedMotion } from "@/utils/platform";
 import { shouldRunThrottled } from "@/utils/defer";
 import { notifyTitle } from "@/utils/notifyTitle";
 import { previewText } from "@/utils/messages";
-import { mergeNoticesInto, notificationBody, type QueuedNotice } from "@/utils/notifications";
-import { batchIsUrgent } from "@/utils/notifyUrgency";
+import { messageDirectlyMentionsMe } from "@/utils/messages";
+import { mergeNoticesInto, noticePassesGroupDnd, notificationBody, type QueuedNotice } from "@/utils/notifications";
+import { isUrgentNotice } from "@/utils/notifyUrgency";
 import { buildRemindAckPayload, parseRemind } from "@/utils/reminders";
 import { countsTowardUnread } from "@/utils/messageKinds";
 import { todoCardConcernsMe, todoMentionsMe, todoTerminalForCreator, todoReplyConcernsMe, foldTodos } from "@/utils/todos";
@@ -48,12 +49,21 @@ export function createNotificationsModule(ctx: ChatContext) {
   let notifyTimer: number | null = null;
 
   function queueNotification(rec: MessageRecord) {
+    const me = { id: myDeviceId.value, name: app.device?.nickname ?? "" };
+    const directlyMentionsMe = messageDirectlyMentionsMe(rec, me)
+      || todoMentionsMe(rec, me.id)
+      || todoReplyConcernsMe(rec, me.id, (id) =>
+        foldTodos(groupTodoRows.value[rec.conv_id] ?? []).find((x) => x.todoId === id),
+      );
+    const urgent = isUrgentNotice(rec);
     const q = notifyQueue.get(rec.conv_id);
     if (q) {
       q.count += 1;
       q.last = rec;
+      q.directlyMentionsMe ||= directlyMentionsMe;
+      q.urgent ||= urgent;
     } else {
-      notifyQueue.set(rec.conv_id, { count: 1, last: rec });
+      notifyQueue.set(rec.conv_id, { count: 1, last: rec, directlyMentionsMe, urgent });
     }
     if (notifyTimer !== null) return;
     notifyTimer = window.setTimeout(() => {
@@ -67,6 +77,10 @@ export function createNotificationsModule(ctx: ChatContext) {
     notifyQueue.clear();
     // 用户关了通知 → 一条都不发；权限在这条之后才去查（关着就不该弹权限）
     if (!app.notifyEnabled || entries.length === 0) return;
+    const sendable = entries.filter((entry) =>
+      noticePassesGroupDnd(entry.last.conv_id, app.groupDnd, entry.directlyMentionsMe, entry.urgent),
+    );
+    if (sendable.length === 0) return;
     void app.ensureNotifyPermission().then((granted) => {
       if (!granted) return;
       // 只要这一批里真的弹出了通知，就顺手提请注意（Windows 闪任务栏 / macOS 弹跳 Dock）。
@@ -74,7 +88,7 @@ export function createNotificationsModule(ctx: ChatContext) {
       // 合并、被"正在看该会话"跳过时，用户不该被闪。循环后统一触发一次，
       // 同一批多个会话也只闪一次（逐条调用是同一次视觉事件的重复请求）。
       let anyReminded = false;
-      for (const { count, last } of entries) {
+      for (const { count, last } of sendable) {
         // 窗口期间用户已切到该会话且**可见**前台 → 该会话跳过通知
         if (!document.hidden && document.hasFocus() && activeConv.value === last.conv_id) continue;
         // 群消息标题 = 「群名 · 发送者昵称」（审计 2026-11-03 第 2 项；唯一口径在 utils/notifyTitle）。
@@ -123,7 +137,7 @@ export function createNotificationsModule(ctx: ChatContext) {
         // 紧急程度按**这批真正发出去的通知**判（`entries` 就是去抖合并后的那批，
         // 每个会话取其最后一条），不是按整个未读列表 —— 否则一条三天前的紧急任务
         // 会让每次新消息都弹跳 Dock。
-        const urgent = batchIsUrgent(entries.map((e) => e.last));
+        const urgent = sendable.some((entry) => entry.urgent);
         requestAttentionOnce(urgent);
       }
     }).catch((e) => {
@@ -261,6 +275,8 @@ export function createNotificationsModule(ctx: ChatContext) {
       // 任务 @ 我：预览前缀「@你」，让锁屏/通知中心一眼看出是点名我
       // （与「有人@我」徽标同口径：被指派人 = 被 @）。
       preview = `${t("todo.mentionYou")} ${preview}`;
+    } else if (messageDirectlyMentionsMe(last, { id: myDeviceId.value, name: app.device?.nickname ?? "" })) {
+      preview = `${t("notify.mentionsYou")} ${preview}`;
     }
     return notificationBody(
       {

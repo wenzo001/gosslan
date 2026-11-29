@@ -10,8 +10,8 @@
 /// 为什么成功、失败都发：成功是发送侧 `sent → done` 的唯一证据；失败让发送侧能撤回
 /// 并说**具体原因**（`fail_code` 必须是 `logging::FAIL_CODE_*` 里的具名码，不许散文兜底）。
 /// 回执本身丢了不算失败判据 —— 发送侧保持 `sent`，与老对端的行为一致。
-async fn send_relay_file_receipt(
-    state: &Arc<AppState>,
+pub(crate) async fn send_relay_file_receipt(
+    state: &AppState,
     to: &str,
     payload: crate::protocol::FileRelayReceiptPayload,
 ) {
@@ -72,6 +72,7 @@ async fn handle_relay_file_offer(
     sealed_file_key: String,
     file_sha256: String,
     sticker: bool,
+    share_event_id: Option<String>,
 ) {
     if to != state.device_id {
         return; // 中继节点无需重组，只转发切片
@@ -95,6 +96,14 @@ async fn handle_relay_file_offer(
     // SHA-256 元数据格式校验（中继不解密不校验内容，仅最终接收方校验）
     if !file::valid_sha256_hex(&file_sha256) {
         return;
+    }
+    if let Some(event_id) = share_event_id.as_deref() {
+        let valid = {
+            let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            db::share_archive::event_by_id(&dbc, event_id).ok().flatten().is_some_and(|e|
+                e.role == "downloader" && e.peer_id == from && e.transfer_id == transfer_id && e.status == "received")
+        };
+        if !valid { return; }
     }
     // E2EE：解封文件会话密钥（发送方用我方公钥封装）。中继节点不持有密钥；
     // 解封失败直接放弃——密文分片绝不落盘。
@@ -659,6 +668,46 @@ async fn handle_relay_chunk(
                 }
             };
             let path_str = path.to_string_lossy().to_string();
+            let archive_event = {
+                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                db::share_archive::event_by_transfer(&dbc, &transfer_id, "downloader").ok().flatten()
+                    .filter(|e| e.peer_id == from)
+            };
+            if archive_event.is_some() {
+                {
+                    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = db::upsert_transfer(
+                        &dbc,
+                        &transfer_id,
+                        &from,
+                        &name,
+                        expected_size,
+                        "receive",
+                        "done",
+                        Some(path_str.as_str()),
+                        1.0,
+                    ) {
+                        crate::logging::log_write_failure(&state.logger, "upsert_transfer", e);
+                    }
+                    if let Err(e) = crate::content::store::record_local(
+                        &dbc,
+                        &cid,
+                        &from,
+                        None,
+                        &name,
+                        expected_size,
+                        crate::content::model::Direction::Receive,
+                        &path_str,
+                        db::now_ms(),
+                    ) {
+                        crate::logging::log_write_failure(&state.logger, "record_local", e);
+                    }
+                }
+                let _ = crate::network::file::share_archive::complete_archive_receive(
+                    state, &transfer_id, &from, name, expected_size, std::path::Path::new(&path_str),
+                ).await;
+                return;
+            }
             let rec = {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = db::upsert_transfer(

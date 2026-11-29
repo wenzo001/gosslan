@@ -585,23 +585,22 @@ test("禁用态契约的每一行都要有 min 与 why，且 min 不许高于 4.
   }
 });
 
-// ---------------- 亮色对方气泡 vs 薄纱画布 ----------------
+// ---------------- 亮色对方气泡 vs 不透明画布 ----------------
 //
-// 这条判据是补「按纯白算」的假绿：style.css 里 --gosslan-chat 是 #ffffff，
-// 但开启动态背景后每个区域都盖了 16% 薄纱，实际画布 ≈#eaeef2。
-// 旧测试拿 #ffffff 当底，于是 #eeeef0 气泡量出 1.16（合格），屏幕上只有 1.006（消失）。
+// 环境薄纱已删除；判据仍逐 token 读取 chat / list 两档真实底色，
+// 防止把气泡改到与任一画布糊在一起。
 
 const chatStyleSrc = readFileSync(join(import.meta.dirname, "chatStyle.ts"), "utf8");
 
-test("亮色气泡 vs 薄纱画布：chat / list 两档合成底色都 ≥ 1.08", () => {
+test("亮色气泡 vs 不透明画布：chat / list 两档底色都 ≥ 1.08", () => {
   const audit = auditLightBubbleVsCanvas(css, chatStyleSrc);
   assert.deepEqual(audit.unresolved, [], `画布/气泡取不到：${audit.unresolved.join(" / ")}`);
   // 非空转：预设表 + 常量至少解出一个气泡，否则循环一格不跑、判据永远绿。
   assert.ok(audit.rows.length >= 2, `只量到 ${audit.rows.length} 行 ⇒ 气泡或画布其中一侧没被算`);
   const table = audit.rows
-    .map((r) => `  · ${r.bubble} vs ${r.canvasToken}（合成 ${r.canvas}）= ${r.ratio.toFixed(3)}`)
+    .map((r) => `  · ${r.bubble} vs ${r.canvasToken}（实色 ${r.canvas}）= ${r.ratio.toFixed(3)}`)
     .join("\n");
-  console.log(`· 亮色气泡/画布合成对比：\n${table}`);
+  console.log(`· 亮色气泡/画布对比：\n${table}`);
   assert.deepEqual(
     audit.fails.map((f) => `${f.bubble} vs ${f.canvasToken}=${f.ratio.toFixed(3)}`),
     [],
@@ -609,8 +608,8 @@ test("亮色气泡 vs 薄纱画布：chat / list 两档合成底色都 ≥ 1.08"
   );
 });
 
-test("反例自证：对方气泡改回 #eeeef0（薄纱画布上的旧值）必须两档画布都红", () => {
-  const reverted = auditLightBubbleVsCanvas(css, chatStyleSrc.replaceAll("#aab5c2", "#eeeef0"));
+test("反例自证：对方气泡改到接近画布必须两档都红", () => {
+  const reverted = auditLightBubbleVsCanvas(css, chatStyleSrc.replaceAll("#aab5c2", "#fafafa"));
   assert.deepEqual(reverted.unresolved, []);
   assert.deepEqual(
     reverted.fails.map((f) => f.canvasToken).sort(),
@@ -619,25 +618,23 @@ test("反例自证：对方气泡改回 #eeeef0（薄纱画布上的旧值）必
   );
   for (const f of reverted.fails) {
     assert.ok(f.ratio < f.min, `报红要带真实比值：${f.canvasToken} ${f.ratio.toFixed(3)} < ${f.min}`);
-    assert.equal(f.bubble, "#eeeef0", `报红的应当是改回的那个值，实际 ${f.bubble}`);
+    assert.equal(f.bubble, "#fafafa", `报红的应当是改回的那个值，实际 ${f.bubble}`);
   }
 });
 
-test("尺子确实读 veil 与底层：改薄纱会改变画布读数，删 token 报 unresolved", () => {
+test("尺子确实读画布 token：改底色会改变读数，删 token 报 unresolved", () => {
   const chat = lightCanvasHex(css, "--gosslan-chat");
   const list = lightCanvasHex(css, "--gosslan-list");
-  assert.ok(chat && list, "真实 style.css 应能合成 chat/list 两档画布");
-  assert.notEqual(chat, list, "chat 与 list 的底层 token 不同，合成色不该相同（否则两档断言是同一件事）");
-  // 16% 薄纱的白面不等于 #ffffff —— 这正是旧判据的失败形状。
-  assert.notEqual(chat, "#ffffff", "画布被算成纯白 ⇒ 薄纱没参与合成，判据又回到假绿");
-  const thicker = css.replace("--ambient-veil: 0.16;", "--ambient-veil: 0.32;");
-  assert.ok(thicker.includes("--ambient-veil: 0.32;"), "veil 锚点漂了，这条自证在空转");
-  assert.notEqual(lightCanvasHex(thicker, "--gosslan-chat"), chat, "改 veil 后画布必须跟着变");
-  const missing = css.replace("--ambient-veil: 0.16;", "--veil-removed: 0.16;");
+  assert.ok(chat && list, "真实 style.css 应能读出 chat/list 两档画布");
+  assert.notEqual(chat, list, "chat 与 list 的底层 token 不同，读数不该相同");
+  const changed = css.replace("--gosslan-chat: #ffffff;", "--gosslan-chat: #f0f0f0;");
+  assert.notEqual(changed, css, "chat token 锚点漂了，这条自证在空转");
+  assert.notEqual(lightCanvasHex(changed, "--gosslan-chat"), chat, "改底色后画布读数必须跟着变");
+  const missing = css.replace("--gosslan-chat: #ffffff;", "--chat-removed: #ffffff;");
   assert.deepEqual(
     auditLightBubbleVsCanvas(missing, chatStyleSrc).unresolved.length,
-    2,
-    "veil 没了 ⇒ chat/list 两档都要报『算不出画布』，不许静默跳过",
+    1,
+    "chat token 没了 ⇒ 必须报『算不出画布』，不许静默跳过",
   );
 });
 
@@ -658,7 +655,7 @@ test("占位符 token：亮暗成对定义，亮色在画布/列表/字段底都
   const canvas = lightCanvasHex(css, "--gosslan-chat");
   assert.ok(canvas, "亮色画布算不出");
   const surfaces: Array<[string, string]> = [
-    ["--gosslan-chat（薄纱合成）", canvas],
+    ["--gosslan-chat（不透明画布）", canvas],
     ["--gosslan-list", light.get("--gosslan-list")!],
     ["--gosslan-field", light.get("--gosslan-field")!],
   ];
@@ -670,8 +667,8 @@ test("占位符 token：亮暗成对定义，亮色在画布/列表/字段底都
 
 // ---------------- 方案 A「明度阶梯」：实底档的面必须分得开 ----------------
 //
-// 用户 2026-11-09 实测：减少透明档里 chrome 面回退直接借用列表色 ⇒ 三处交界 1.00:1，
-// 等于没有分界，"分层"只剩投影灰带。这条契约专门盯"两块实底面的明度差"。
+// chrome 面直接借用列表色会让三处交界 1.00:1，等于没有分界。
+// 这条契约专门盯两块不透明表面的明度差。
 test("真实 style.css：chrome 实底 vs 列表 / 聊天画布都分得开（亮暗各两行）", () => {
   const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
   assert.deepEqual(findSurfaceSeparationUnresolved(css), [], "有组合算不出颜色（token 缺失）");
@@ -683,10 +680,10 @@ test("真实 style.css：chrome 实底 vs 列表 / 聊天画布都分得开（�
   );
 });
 
-test("反例自证：chrome 回退指回列表色 ⇒ 1.00 ⇒ 两套外观都红", () => {
+test("反例自证：chrome 表面指回列表色 ⇒ 1.00 ⇒ 两套外观都红", () => {
   const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(
-    /--gosslan-chrome-solid:\s*#[0-9a-fA-F]+;/g,
-    "--gosslan-chrome-solid: var(--gosslan-list);",
+    /--gosslan-surface-chrome:\s*#[0-9a-fA-F]+;/g,
+    "--gosslan-surface-chrome: var(--gosslan-list);",
   );
   const fails = findSurfaceSeparationFailures(css);
   assert.ok(

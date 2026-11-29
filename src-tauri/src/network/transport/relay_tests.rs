@@ -67,6 +67,7 @@
             sealed_file_key: "k".into(),
             file_sha256: "h".into(),
             sticker: false,
+            share_event_id: None,
         };
         assert_eq!(directed_relay_target(&offer, me), Some("b"));
         let normal = Message::Heartbeat {

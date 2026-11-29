@@ -47,6 +47,13 @@ export interface Friend {
   online: boolean;
 }
 
+export interface ProfileTarget extends Friend {
+  isFriend: boolean;
+  source: "self" | "friend" | "peer" | "member";
+  onlineKnown: boolean;
+  commonGroups: { id: string; name: string }[];
+}
+
 export interface PendingRequest {
   from: string;
   from_nickname: string;
@@ -298,6 +305,56 @@ export interface ShareEntry {
   path: string;
   is_dir: boolean;
   size: number;
+  mtime_ms?: number | null;
+}
+
+export type ShareArchivePlanStatus = "complete" | "limit" | "depth" | "io_error";
+export interface ShareArchiveBatch {
+  path: string;
+  name: string;
+  reason: string;
+}
+export interface ShareArchivePlan {
+  planId: string;
+  formatVersion: number;
+  ownerId: string;
+  requesterId: string;
+  rootPath: string;
+  status: ShareArchivePlanStatus;
+  snapshotSha256: string;
+  expiresAtMs: number;
+  fileCount: number;
+  totalBytes: number;
+  excluded: Array<{ path: string; reason: string }>;
+  batches: ShareArchiveBatch[];
+  error: string | null;
+}
+export interface ShareDownloadEvent {
+  eventId: string;
+  role: "owner" | "downloader";
+  peerId: string;
+  peerNickname: string;
+  transferId: string;
+  planId: string;
+  rootPath: string;
+  manifestSha256: string;
+  sha256: string;
+  size: number;
+  formatVersion: number;
+  status: string;
+  attemptId: string;
+  startedAt: number;
+  completedAt: number | null;
+  receiptId: string | null;
+  ackId: string | null;
+}
+export interface ShareArchiveEntry {
+  eventId: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  mtimeMs: number;
+  sha256: string | null;
 }
 
 /** 文件消息 content 的 JSON 载荷（附件名 / 本地路径 / 大小 / 子类型）。 */
@@ -852,10 +909,6 @@ export interface AppSettings {
    *  `darkMode` 是**解析后的结果**（跟随系统时由前端按系统偏好解析后回写），
    *  本字段才是**用户意图**。旧记录没有该字段 → 视为 "system"。 */
   appearanceMode: string | null;
-  /** 背景动效："off" | "drift"（缺省视为 drift）。 */
-  ambientMotion: string | null;
-  /** 减少透明效果：true = 玻璃退实底 + 动效冻结；null = 从未显式选择（跟随系统）。 */
-  reducedTransparency?: boolean | null;
   /** 桌面通知开关（null 视为开启）。 */
   notifyEnabled: boolean | null;
   /** 通知是否显示消息正文（null 视为显示；关掉后只提示"收到新消息"，保护锁屏隐私）。 */
@@ -864,6 +917,8 @@ export interface AppSettings {
   remindSound: boolean | null;
   /** 强提醒是否振动（null 视为开；仅支持振动的平台生效）。 */
   remindVibrate: boolean | null;
+  /** 逐群免打扰 JSON 对象：group_id -> boolean。 */
+  groupDnd: string | null;
   /** 语言偏好："system"（跟随系统，默认）| "zh-CN" | "en-US"（null 视为跟随系统）。 */
   language: string | null;
   bindIp: string | null;

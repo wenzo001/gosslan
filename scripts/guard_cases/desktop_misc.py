@@ -218,7 +218,7 @@ pub fn guard_case_fixture_db(
         "**而且没有任何日志**；自定义项不经这套校验，行为与「×」一致",
         file=TAURI / "src" / "menu.rs",
         injections=[(
-            '        .item(&MenuItem::with_id(\n            app,\n            "close-window",\n            l.close_window,\n            true,\n            Some("CmdOrCtrl+W"),\n        )?)\n',
+            '        .item(&MenuItem::with_id(\n            app,\n            "close-window",\n            l.close_window,\n            true,\n            Some("CmdOrCtrl+W"),\n        )?);\n',
             '        .item(&PredefinedMenuItem::close_window(app, None)?)\n',
         )],
         cmd=cargo(

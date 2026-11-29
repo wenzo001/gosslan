@@ -22,6 +22,19 @@ import { INPUT_DEFER_MS } from "@/utils/defer";
 import { refDebounced, useMediaQuery } from "@vueuse/core";
 import { SIDE_DETAIL_QUERY } from "@/utils/platform";
 import { useBackLayer } from "@/composables/useBackLayer";
+import { classifyItemsChange } from "@/utils/scrollIntent";
+import { createRemeasurePreservingAnchor } from "@/utils/remeasurePreservingAnchor";
+import {
+  INITIAL_LOG_FOLLOW_LATEST,
+  captureLogDetailSnapshot,
+  isAtLogTop,
+  isLogDetailHidden,
+  normalizeLogAnchorOffset,
+  reduceLogFollowLatest,
+  resolveLogAnchorScrollTop,
+  type LogDetailSnapshot,
+  type LogScrollAnchor,
+} from "@/utils/logViewerState";
 import {
   LOG_LEVEL_TEXT,
   MAX_LOG_FILTER_CHARS,
@@ -102,6 +115,15 @@ const levelChips = computed(() => [
 
 /** 选中的日志行（详情面板跟着它）：宽窗（≥ Tailwind md）贴右侧，窄窗与移动端落底部。 */
 const selectedKey = ref<string | null>(null);
+/** 点选那一刻的不可变详情；轮询/筛选/合并/缩放都只更新列表，不改这份快照。 */
+const selectedSnapshot = ref<LogDetailSnapshot | null>(null);
+/** 最新在顶部；初始跟随，之后只由用户主动回顶（且详情关闭）恢复。 */
+const following = ref(INITIAL_LOG_FOLLOW_LATEST);
+const followStatus = computed(() => following.value
+  ? t("logs.followLatest")
+  : selectedSnapshot.value
+    ? t("logs.detailFixed")
+    : t("logs.followPaused"));
 /**
  * 详情是"并排在右"还是"落在底部"。
  *
@@ -112,11 +134,25 @@ const selectedKey = ref<string | null>(null);
  */
 const wide = useMediaQuery(SIDE_DETAIL_QUERY);
 function onSelect(key: string) {
-  selectedKey.value = selectedKey.value === key ? null : key;
+  // 再点同一行仍是关闭手势；除此之外，详情只允许被另一行替换或由关闭键结束。
+  if (selectedKey.value === key) {
+    userScrollUntil = 0;
+    clearSelection();
+    return;
+  }
+  const index = mergedRows.value.findIndex((row) => row.key === key);
+  const row = mergedRows.value[index];
+  if (!row) return;
+  userScrollUntil = 0;
+  selectedKey.value = key;
+  selectedSnapshot.value = captureLogDetailSnapshot(row, index + 1, Date.now());
+  following.value = reduceLogFollowLatest(following.value, { type: "selection", open: true });
 }
 /** 详情面板自己的关闭键（窄窗落在底部时尤其需要，见 LogDetailPanel 的 emit 注释）。 */
 function clearSelection() {
   selectedKey.value = null;
+  selectedSnapshot.value = null;
+  following.value = reduceLogFollowLatest(following.value, { type: "selection", open: false });
 }
 /**
  * 延迟镜像：过滤 + 每行 4 处高亮都用它。
@@ -138,6 +174,7 @@ const lines = computed(() =>
     key: logLineKey(l),
     level: l.level,
     time: fmtClock(l.ts),
+    timestamp: l.ts,
     target: l.target,
     message: l.message,
   })),
@@ -168,6 +205,7 @@ const rows = computed(() =>
       levelText: highlightText(LOG_LEVEL_TEXT[l.level] ?? l.level, trimmedFilter.value),
       target: highlightText(`[${l.target}]`, trimmedFilter.value),
       message: highlightText(l.message, trimmedFilter.value),
+      timestamp: l.timestamp,
     })),
 );
 /** 合并同类行（判据与理由都在 `utils/logFilter.ts::mergeLogRows`：
@@ -176,10 +214,8 @@ const mergedRows = computed(() =>
   mergeDup.value ? mergeLogRows(rows.value) : rows.value.map((r) => ({ ...r, count: 1 })),
 );
 
-/** 选中行的详情数据；该行被过滤掉/被合并掉时自动收起（不额外维护一份选中副本）。 */
-const selectedRow = computed(() =>
-  mergedRows.value.find((r) => r.key === selectedKey.value) ?? null,
-);
+/** 选中行被当前筛选/合并隐藏时只提示，不销毁详情快照。 */
+const selectedHidden = computed(() => isLogDetailHidden(selectedKey.value, mergedRows.value));
 
 /**
  * 统一滚动容器（2026-11-20）：滚动的是 OS 建的 viewport，组件根（host）自己不滚。
@@ -193,6 +229,11 @@ const virtualizer = useVirtualizer(computed(() => ({
   estimateSize: () => 26,
   overscan: 12,
   getItemKey: (index: number) => mergedRows.value[index]?.key ?? index,
+  // 与 VirtualList 同一公共原语：prepend 先按当前可见行锚定，应用再用 key+offset 精补。
+  anchorTo: "end" as const,
+  followOnAppend: false,
+  // 顶部跟随由本组件独占；关掉库在底部实测时顺带写 scrollTop 的路径。
+  scrollEndThreshold: -1,
 })));
 const virtualRows = computed(() => virtualizer.value.getVirtualItems()
   .map((v) => ({ ...v, key: String(v.key), row: mergedRows.value[v.index] }))
@@ -204,12 +245,223 @@ function measureRow(el: Element | { $el?: Element } | null) {
   if (node && node.getBoundingClientRect().height > 0) virtualizer.value.measureElement(node);
 }
 const totalSize = computed(() => virtualizer.value.getTotalSize());
+
+// ---------------- 顶部跟随 / prepend 稳定锚定 ----------------
+const USER_SCROLL_INTENT_MS = 280;
+const scrollTopProbe = ref(0);
+const scrollAnchor = ref<LogScrollAnchor | null>(null);
+let pendingAnchor: LogScrollAnchor | null = null;
+let anchorRaf = 0;
+let anchorAttempts = 0;
+/** 最近一次程序写入的目标；同值 scroll 事件只补偿几何，不改跟随意图。 */
+let programmaticTarget: number | null = null;
+/** 数据/测量引发的短窗口；没有真实输入时，期间的 scroll 一律视为几何补偿。 */
+let programmaticGeometryUntil = 0;
+/** 真实输入后的短暂窗口；连续滚动/惯性每次都顺延，程序写入优先豁免。 */
+let userScrollUntil = 0;
+
+function readScrollAnchor(): (LogScrollAnchor & { top: number }) | null {
+  const el = logScroll.value;
+  if (!el) return null;
+  const viewportTop = el.getBoundingClientRect().top;
+  const content = el.querySelector<HTMLElement>(".n-scrollbar-content");
+  // OverlayScroll 把 host 的 py-2 搬进 content；虚拟器 start 不含这段 padding。
+  // 锚点偏移统一换成虚拟内容坐标，恢复后真实行内偏移才会逐像素不变。
+  const contentInsetTop = content ? parseFloat(getComputedStyle(content).paddingTop) || 0 : 0;
+  const rendered = Array.from(el.querySelectorAll<HTMLElement>("[data-log-key]"))
+    .map((node) => {
+      const rect = node.getBoundingClientRect();
+      return {
+        key: node.getAttribute("data-log-key") ?? "",
+        top: rect.top - viewportTop,
+        bottom: rect.bottom - viewportTop,
+      };
+    })
+    .sort((a, b) => a.top - b.top);
+  const hit = rendered.find((row) => row.bottom > 1) ?? rendered[0];
+  if (hit?.key) {
+    return {
+      key: hit.key,
+      offset: normalizeLogAnchorOffset(hit.top, contentInsetTop),
+      top: el.scrollTop,
+    };
+  }
+  const item = virtualizer.value.getVirtualItemForOffset(el.scrollTop);
+  return item
+    ? { key: String(item.key), offset: item.start - el.scrollTop, top: el.scrollTop }
+    : null;
+}
+
+function setProgrammaticScrollTop(top: number) {
+  const el = logScroll.value;
+  if (!el) return;
+  const max = Math.max(0, el.scrollHeight - el.clientHeight);
+  const target = Math.min(max, Math.max(0, top));
+  if (Math.abs(el.scrollTop - target) > 0.25) {
+    programmaticTarget = target;
+    el.scrollTop = target;
+  } else {
+    programmaticTarget = null;
+  }
+  scrollTopProbe.value = el.scrollTop;
+}
+
+function cancelAnchorRestore() {
+  if (anchorRaf) cancelAnimationFrame(anchorRaf);
+  anchorRaf = 0;
+  anchorAttempts = 0;
+  pendingAnchor = null;
+}
+
+function restoreAnchorFrame() {
+  anchorRaf = 0;
+  const anchor = pendingAnchor;
+  const el = logScroll.value;
+  if (!anchor || !el) {
+    pendingAnchor = null;
+    return;
+  }
+  const target = resolveLogAnchorScrollTop(
+    mergedRows.value,
+    anchor,
+    (index) => virtualizer.value.getOffsetForIndex(index, "start")?.[0],
+  );
+  if (target === null) {
+    pendingAnchor = null;
+    return;
+  }
+  setProgrammaticScrollTop(target);
+  anchorAttempts += 1;
+  // 新 prepend 的行会边渲染边实测；连续几帧把同一 key+offset 补到稳定，期间不改 following。
+  if (anchorAttempts < 10) anchorRaf = requestAnimationFrame(restoreAnchorFrame);
+  else pendingAnchor = null;
+}
+
+function scheduleAnchorRestore(anchor: LogScrollAnchor) {
+  cancelAnchorRestore();
+  pendingAnchor = anchor;
+  scrollAnchor.value = anchor;
+  anchorRaf = requestAnimationFrame(restoreAnchorFrame);
+}
+
+function onScroll() {
+  const el = logScroll.value;
+  if (!el) return;
+  const top = el.scrollTop;
+  scrollTopProbe.value = top;
+  if (programmaticTarget !== null && Math.abs(top - programmaticTarget) <= 1) {
+    programmaticTarget = null;
+    if (!pendingAnchor) scrollAnchor.value = readScrollAnchor();
+    return;
+  }
+  const now = performance.now();
+  const userActive = now <= userScrollUntil;
+  if (!userActive && (pendingAnchor !== null || now <= programmaticGeometryUntil)) {
+    // 内容增长引发的 clamp、TanStack 锚定与我们的补偿都不是用户意图。
+    if (!pendingAnchor) scrollAnchor.value = readScrollAnchor();
+    return;
+  }
+  programmaticTarget = null;
+  userScrollUntil = now + USER_SCROLL_INTENT_MS;
+  following.value = reduceLogFollowLatest(following.value, {
+    type: "scroll",
+    source: "user",
+    atTop: isAtLogTop(top),
+    detailOpen: selectedSnapshot.value !== null,
+  });
+  if (!pendingAnchor) scrollAnchor.value = readScrollAnchor();
+}
+
+function onUserScrollIntent() {
+  cancelAnchorRestore();
+  userScrollUntil = performance.now() + USER_SCROLL_INTENT_MS;
+}
+function onPointerScrollIntent(event: PointerEvent) {
+  // 只认真实滚动轨道；点日志行是选择，不是滚动意图。
+  if (event.target instanceof Element && event.target.closest(".n-scrollbar-rail")) onUserScrollIntent();
+}
+function onKeyScrollIntent(event: KeyboardEvent) {
+  if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+    onUserScrollIntent();
+  }
+}
+function backToTop() {
+  userScrollUntil = 0;
+  following.value = reduceLogFollowLatest(following.value, {
+    type: "back-to-top",
+    detailOpen: selectedSnapshot.value !== null,
+  });
+  cancelAnchorRestore();
+  setProgrammaticScrollTop(0);
+}
+
 // 过滤条件（词或级别）一变，旧滚动位置可能已越界（新结果更短）⇒ 回到顶部，否则视口落在空白区。
+// 这是程序定位：不调用跟随状态机，不能因为筛选后刚好在顶部就恢复跟随。
 watch([trimmedFilter, levelFilter], () => {
+  cancelAnchorRestore();
   // 过滤改变的是"行内容与换行高度"：旧实测值不能套到新结果上（宽度没变也可能换行变了）。
+  programmaticGeometryUntil = performance.now() + 180;
+  programmaticTarget = 0;
   virtualizer.value.measure();
   virtualizer.value.scrollToOffset(0);
+  scrollTopProbe.value = logScroll.value?.scrollTop ?? 0;
 });
+
+let prevEdges: { first: string; last: string } | null = null;
+watch([logs, mergeDup], () => {
+  programmaticGeometryUntil = performance.now() + 180;
+  const keys = mergedRows.value.map((row) => row.key);
+  const change = classifyItemsChange(prevEdges, keys);
+  prevEdges = keys.length > 0 ? { first: keys[0], last: keys[keys.length - 1] } : null;
+  if (following.value) {
+    cancelAnchorRestore();
+    return;
+  }
+  // 必须在 DOM patch 前读旧视口；新日志 prepend 后按原可见行 + 行内偏移恢复。
+  const anchor = change.kind === "none" ? null : readScrollAnchor();
+  if (anchor) {
+    if (anchorRaf) cancelAnimationFrame(anchorRaf);
+    anchorRaf = 0;
+    pendingAnchor = anchor;
+    scrollAnchor.value = anchor;
+  }
+}, { flush: "pre" });
+
+watch(mergedRows, () => {
+  if (following.value) setProgrammaticScrollTop(0);
+  else if (pendingAnchor) scheduleAnchorRestore(pendingAnchor);
+}, { flush: "post" });
+
+// 实测高度变化可能让同一锚点再位移；只在跟随或确有锚点恢复时写位置。
+watch(totalSize, () => {
+  programmaticGeometryUntil = performance.now() + 120;
+  if (following.value) setProgrammaticScrollTop(0);
+  else if (pendingAnchor) scheduleAnchorRestore(pendingAnchor);
+});
+
+// 宽度变化（拖窗/详情从右侧移到底部）复用公共恢复器：顶部跟随或同 key+offset 阅读位。
+const remeasure = createRemeasurePreservingAnchor({
+  getWidth: () => logScroll.value?.clientWidth ?? 0,
+  readAnchor: readScrollAnchor,
+  isPinned: () => following.value,
+  invalidate: () => {},
+  measure: () => {
+    programmaticGeometryUntil = performance.now() + 180;
+    virtualizer.value.measure();
+  },
+  restoreAnchor: scheduleAnchorRestore,
+  restoreBottom: () => setProgrammaticScrollTop(0),
+});
+watch(wide, () => remeasure.schedule());
+let logResizeObserver: ResizeObserver | null = null;
+function observeLogWidth() {
+  const el = logScroll.value;
+  if (!el) return;
+  logResizeObserver?.disconnect();
+  remeasure.observeWidth(el.clientWidth);
+  logResizeObserver = new ResizeObserver(() => remeasure.observeWidth(el.clientWidth));
+  logResizeObserver.observe(el);
+}
 
 async function load() {
   // 窗口被隐藏/最小化时不必每 2s 拉一次：`get_logs` 会快照整份日志（几千条时是可观的
@@ -238,6 +490,8 @@ function syncTimer() {
 onMounted(() => {
   void load();
   syncTimer();
+  observeLogWidth();
+  scrollTopProbe.value = logScroll.value?.scrollTop ?? 0;
 });
 // 窗口重新可见时立刻补一次（否则要等下一个 2s 周期，看到的是过期日志）。挂载即终身 ⇒ 交给库。
 useEventListener(document, "visibilitychange", onVisibility);
@@ -247,6 +501,10 @@ function onVisibility() {
 onUnmounted(() => {
   window.clearTimeout(confirmTimer);
   if (timer) clearInterval(timer);
+  cancelAnchorRestore();
+  logResizeObserver?.disconnect();
+  logResizeObserver = null;
+  remeasure.cancel();
 });
 
 /** 一键复制：时间正序（便于按因果排查）。 */
@@ -509,8 +767,19 @@ function close() {
     </div>
 
     <!-- 日志区：宽窗（≥ Tailwind md）右侧常驻详情面板；窄窗退回画板的底部详情条。 -->
-    <div class="flex min-h-0 flex-1">
-      <OverlayScroll ref="logOs" class="gosslan-scroll gosslan-selectable min-h-0 flex-1 py-2 font-mono text-caption leading-relaxed">
+    <div class="relative flex min-h-0 flex-1">
+      <OverlayScroll
+        ref="logOs"
+        class="gosslan-scroll gosslan-selectable min-h-0 flex-1 py-2 font-mono text-caption leading-relaxed"
+        :data-log-follow="following ? 'latest' : 'paused'"
+        :data-log-anchor-key="scrollAnchor?.key ?? ''"
+        :data-log-scroll-top="Math.round(scrollTopProbe * 100) / 100"
+        @scroll="onScroll"
+        @wheel.passive="onUserScrollIntent"
+        @touchstart.passive="onUserScrollIntent"
+        @pointerdown.capture="onPointerScrollIntent"
+        @keydown="onKeyScrollIntent"
+      >
         <StateBlock
           v-if="logs.length === 0 && loadError"
           kind="error"
@@ -532,9 +801,31 @@ function close() {
           @select="onSelect"
         />
       </OverlayScroll>
-      <LogDetailPanel v-if="selectedRow && wide" :row="selectedRow" placement="side" @close="clearSelection" />
+      <button
+        v-if="!following"
+        type="button"
+        class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
+        data-log-back-to-top
+        @click="backToTop"
+      >
+        <Icon name="arrow-up-circle" class="h-4 w-4" />
+        {{ t("logs.backToTop") }}
+      </button>
+      <LogDetailPanel
+        v-if="selectedSnapshot && wide"
+        :row="selectedSnapshot"
+        :hidden="selectedHidden"
+        placement="side"
+        @close="clearSelection"
+      />
     </div>
-    <LogDetailPanel v-if="selectedRow && !wide" :row="selectedRow" placement="bottom" @close="clearSelection" />
+    <LogDetailPanel
+      v-if="selectedSnapshot && !wide"
+      :row="selectedSnapshot"
+      :hidden="selectedHidden"
+      placement="bottom"
+      @close="clearSelection"
+    />
 
     <!-- 底部状态条（画板 34px）：刷新状态 / 可见行数 / 路径与诊断包。
          路径与诊断包都只读后端给的真实落点，前端不拼路径、不猜目录。 -->
@@ -542,6 +833,8 @@ function close() {
       class="flex h-9 shrink-0 items-center gap-1.5 border-t border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3.5 text-micro text-[var(--gosslan-text-2)]"
     >
       <span>{{ autoRefresh ? t("logs.autoRefresh") + " · 2s" : t("logs.paused") }}</span>
+      <span class="text-[var(--gosslan-text-2)]">·</span>
+      <span data-log-follow-status>{{ followStatus }}</span>
       <span class="text-[var(--gosslan-text-2)]">·</span>
       <span>{{ t("logs.statusCount", { n: mergedRows.length, total: logs.length }) }}</span>
       <div class="ml-auto flex items-center gap-3">
@@ -632,6 +925,9 @@ function close() {
         >
           <span v-if="c.dot" class="h-1.5 w-1.5 rounded-full" :class="c.dot"></span>{{ c.text }}
         </button>
+        <span class="ml-auto shrink-0 text-micro text-[var(--gosslan-text-2)]" data-log-follow-status>
+          {{ followStatus }}
+        </span>
       </div>
       <div
         class="flex shrink-0 items-center gap-1 border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-caption)] px-3 py-1"
@@ -691,28 +987,57 @@ function close() {
         </button>
       </div>
 
-      <OverlayScroll ref="logOs" class="gosslan-scroll gosslan-selectable min-h-0 flex-1 py-2 font-mono text-body leading-relaxed">
-        <StateBlock
-          v-if="logs.length === 0 && loadError"
-          kind="error"
-          :title="t('logs.loadFail')"
-          :detail="loadError"
-          :retry-label="t('common.retry')"
-          @retry="load()"
-        />
-        <StateBlock v-else-if="logs.length === 0" kind="empty" :title="t('logs.empty')" />
-        <StateBlock v-else-if="mergedRows.length === 0" kind="empty" :title="t('logs.filterEmpty')" />
-        <LogRows
-          v-else
-          :items="virtualRows"
-          :total-size="totalSize"
-          :measure="measureRow"
-          :selected-key="selectedKey"
-          @select="onSelect"
-        />
-      </OverlayScroll>
+      <div class="relative min-h-0 flex-1">
+        <OverlayScroll
+          ref="logOs"
+          class="gosslan-scroll gosslan-selectable h-full py-2 font-mono text-body leading-relaxed"
+          :data-log-follow="following ? 'latest' : 'paused'"
+          :data-log-anchor-key="scrollAnchor?.key ?? ''"
+          :data-log-scroll-top="Math.round(scrollTopProbe * 100) / 100"
+          @scroll="onScroll"
+          @wheel.passive="onUserScrollIntent"
+          @touchstart.passive="onUserScrollIntent"
+          @pointerdown.capture="onPointerScrollIntent"
+          @keydown="onKeyScrollIntent"
+        >
+          <StateBlock
+            v-if="logs.length === 0 && loadError"
+            kind="error"
+            :title="t('logs.loadFail')"
+            :detail="loadError"
+            :retry-label="t('common.retry')"
+            @retry="load()"
+          />
+          <StateBlock v-else-if="logs.length === 0" kind="empty" :title="t('logs.empty')" />
+          <StateBlock v-else-if="mergedRows.length === 0" kind="empty" :title="t('logs.filterEmpty')" />
+          <LogRows
+            v-else
+            :items="virtualRows"
+            :total-size="totalSize"
+            :measure="measureRow"
+            :selected-key="selectedKey"
+            @select="onSelect"
+          />
+        </OverlayScroll>
+        <button
+          v-if="!following"
+          type="button"
+          class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
+          data-log-back-to-top
+          @click="backToTop"
+        >
+          <Icon name="arrow-up-circle" class="h-4 w-4" />
+          {{ t("logs.backToTop") }}
+        </button>
+      </div>
       <!-- 移动端：详情落底部（窄窗回退，画板 detail 的同一份内容）。 -->
-      <LogDetailPanel v-if="selectedRow" :row="selectedRow" placement="bottom" @close="clearSelection" />
+      <LogDetailPanel
+        v-if="selectedSnapshot"
+        :row="selectedSnapshot"
+        :hidden="selectedHidden"
+        placement="bottom"
+        @close="clearSelection"
+      />
     </MobilePageFrame>
   </Transition>
 </template>

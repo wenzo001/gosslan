@@ -215,6 +215,7 @@ mod tests {
             from_bytes: 0,
             attempt: None,
             sticker: false,
+            share_event_id: None,
         };
         assert_eq!(message_priority(&msg), MessagePriority::Normal);
     }

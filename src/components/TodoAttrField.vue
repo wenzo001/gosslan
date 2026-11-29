@@ -77,7 +77,7 @@ watch(open, (v) => {
             align="start"
             :side-offset="4"
             :collision-padding="POPOVER_EDGE"
-            class="gosslan-menu frost z-[80] w-[280px]"
+            class="gosslan-menu surface-float z-[80] w-[280px]"
           >
             <slot name="panel" :close="() => (open = false)" />
           </PopoverContent>

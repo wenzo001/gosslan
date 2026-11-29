@@ -51,7 +51,7 @@ function pick(value: unknown) {
         position="popper"
         :side-offset="4"
         :collision-padding="POPOVER_EDGE"
-        class="gosslan-menu frost z-[80]"
+        class="gosslan-menu surface-float z-[80]"
       >
         <SelectViewport>
           <SelectItem

@@ -1529,7 +1529,7 @@ async function onPaste(e: ClipboardEvent) {
       <OverlayScroll
         v-if="mention && mentionFiltered.length > 0"
         ref="mentionScrollRef"
-        class="frost absolute bottom-full left-2 right-2 z-30 mb-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] p-1 shadow-[var(--gosslan-glass-2-shadow)]"
+        class="surface-float absolute bottom-full left-2 right-2 z-30 mb-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] p-1 shadow-[var(--gosslan-surface-float-shadow)]"
         :style="{ maxHeight: `${MENTION_POP_MAX_H}px` }"
       >
         <div class="px-2 py-1 text-caption text-[var(--gosslan-text-2)]">{{ t("chat.composer.remind") }}</div>

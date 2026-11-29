@@ -18,6 +18,7 @@ use rand_core::{OsRng, RngCore};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::commands::is_virtual_ip;
+use crate::crypto::random_key;
 use crate::db::get_setting_checked;
 use crate::discovery::routed::{parse_endpoints, probe_udp_targets, ROUTED_ENDPOINTS_KEY};
 use crate::logging::now_ms;
@@ -363,7 +364,7 @@ fn announce_packet(state: &AppState, tcp_port: u16) -> UdpPacket {
     let e = state.identity.ed25519_public_b64();
     // 每次广播都换一个 nonce：签名因此**不可跨轮重放**（旧包即使被抓到，重发也会因为
     // nonce 与签名绑定而只是"同一个旧 nonce"——配合接收端的诊断即可识别为异常重复）。
-    let nonce = STANDARD.encode(crate::crypto::random_key());
+    let nonce = STANDARD.encode(random_key());
     let sig = state
         .identity
         .sign_b64(&crate::protocol::announce_signing_bytes(

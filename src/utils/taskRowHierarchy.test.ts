@@ -32,10 +32,13 @@ test("默认 Tab 是「给我的」，而四档本身没被动过", () => {
  *          （那两个键仍归任务详情弹窗用 —— 那里字号够，读得出整句）。
  */
 test("发起人与指派人的名字比标签更抢眼，且两档列表同一套", () => {
-  // 分母是"我排进去的那四处"，不是"这个文件里有几处 font-medium 主色"：
-  // 整串 `<span class="font-medium ...">` 才唯一对应"名字那一格"，否则分组头/标题/选中态会混进来
+  // 分母是两档列表里的创建人/指派人名字，不是整个文件里的 font-medium：
+  // 创建人保持主文本色，指派人逐人渲染并给「我」单独高亮。
   const strong = SRC.match(/<span class="font-medium text-\[var\(--gosslan-text\)\]">/g) ?? [];
-  assert.equal(strong.length, 4, `行内"名字提到主文本色"该有 4 处（活动 + 已归档各两处），实测 ${strong.length}`);
+  assert.equal(strong.length, 2, `行内"创建人名字提到主文本色"该有 2 处（活动 + 已归档），实测 ${strong.length}`);
+  const assigneeNames = SRC.match(/\{\{ memberProfile\(id\)\.name \}\}/g) ?? [];
+  assert.equal(assigneeNames.length, 2, "指派人名字必须两档列表都逐人渲染，才能给「指派给我」单独高亮");
+  assert.equal((SRC.match(/mention-token--self/g) ?? []).length >= 2, true, "两档列表都要保留「与我相关」高亮");
   const labels = (SRC.match(/t\("todo\.rowCreator"\)/g) ?? []).length;
   const labels2 = (SRC.match(/t\("todo\.rowAssignee"\)/g) ?? []).length;
   assert.deepEqual([labels, labels2], [2, 2], "两个标签必须两档列表都在：少一个是缺信息不是弱化");

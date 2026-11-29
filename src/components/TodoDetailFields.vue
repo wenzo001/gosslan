@@ -385,7 +385,15 @@ function submitReply() {
          同一件事两处写会让读者对不上；要查过程就去操作记录看。 -->
     <div class="gosslan-selectable space-y-1 text-meta text-[var(--gosslan-text-2)]">
       <div v-if="item.createdAt">{{ t("todo.createdAt", { time: fmtTodoTime(item.createdAt) }) }}</div>
-      <div v-if="assignees" :title="assignees">{{ t("todo.assigneesInline", { names: assignees }) }}</div>
+      <div v-if="item.assignees?.length" :title="assignees">
+        <span>{{ t("todo.assigneesLabel") }}</span>
+        <span
+          v-for="id in item.assignees"
+          :key="id"
+          class="ml-1 rounded-full px-1.5 py-0.5"
+          :class="id === props.selfId ? 'mention-token--self' : 'bg-[var(--gosslan-hover)]'"
+        >{{ props.nameOf(id) }}</span>
+      </div>
       <!-- 关联时间不在这里回显：它已经是上方可编辑属性（`TodoAttrDateField`），
            再抄一行只读文本会出现"同一条信息两个家"。 -->
     </div>

@@ -470,18 +470,18 @@ test("中继发送侧发码，且取消不许被当成失败发帧", () => {
   assert.ok(CANCEL_CHECK.test(share), "handle_share 必须按**码**认出取消（不许比对中文文案）");
   assert.ok(IN_FLIGHT_CHECK.test(share), "handle_share 必须按**码**认出「已在途」（同一单的另一趟还没跑完，不是失败）");
   // 正控：把条件拆回无条件块（就是想退回的写法），两条尺子各自必须说不。
-  const noCheck = share.replace(
+  const noCheck = share.replaceAll(
     "let cancelled = reason == crate::logging::FAIL_CODE_FILE_SEND_CANCELLED;",
     "let cancelled = false;",
   );
   assert.notEqual(noCheck, share, "变异②a 没落进去 ⇒ 锚点写法变了");
   assert.equal(CANCEL_CHECK.test(noCheck), false);
   // 变异②b：把 emit 挪出守卫块（模拟"退回无条件发"）—— 块体判据必须说"没有"。
-  const movedOut = share.replace(/(if !cancelled && !in_flight \{)[\s\S]*?(\n\s*\})/, "$1$2");
+  const movedOut = share.replaceAll(/(if !cancelled && !in_flight \{)[\s\S]*?(\n\s*\})/g, "$1$2");
   assert.notEqual(movedOut, share, "变异②b 没落进去 ⇒ 锚点写法变了");
   assert.equal(GUARDED_EMIT.test(tsFnBody(movedOut, GUARD)), false);
   // 变异②c：把「已在途」那一半从条件里砍掉 —— 块体判据必须取不到，红在"锚点写法变了"那句。
-  const onlyCancel = share.replace("if !cancelled && !in_flight {", "if !cancelled {");
+  const onlyCancel = share.replaceAll("if !cancelled && !in_flight {", "if !cancelled {");
   assert.notEqual(onlyCancel, share, "变异②c 没落进去 ⇒ 锚点写法变了");
   assert.equal(tsFnBody(onlyCancel, GUARD), "");
 });
@@ -572,7 +572,7 @@ test("上屏载荷的另外四种形状：map_err / ok_or / e.message / 包装�
   );
   assert.ok(share.includes("FAIL_CODE_FILE_SEND_SHARE_FAILED"), "直连失败必须有在册的码");
   // 正控②：把分流那一句删掉，必须被抓出来
-  const noFlag = share.replace(/if e\.cancelled \{/, "if false {");
+  const noFlag = share.replaceAll("if e.cancelled {", "if false {");
   assert.notEqual(noFlag, share, "正控② 没落进去");
   assert.equal(
     /if e\.cancelled \{[\s\S]{0,120}FAIL_CODE_FILE_SEND_CANCELLED/.test(noFlag),

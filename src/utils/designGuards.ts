@@ -7,9 +7,8 @@
  *
  *   ① 悬停揭示必须有触屏兜底（`group-hover` / `opacity-0` → `.hover-reveal` / `.hover-reveal-op`）
  *      踩坑：会话行的删除键只有 `group-hover:flex`，Android 上永远不显示 = 功能缺失。
- *   ② 辅助功能媒体查询必须排在 `style.css` 末尾
- *      踩坑：`.glass` / `.frost` 的定义在文件更靠后处，同优先级下"后定义者胜"，
- *      降级规则写在前面被**完整覆盖**（写了日志、加了注释，但实测才发现无效）。
+ *   ② 辅助功能媒体查询必须留在 `style.css` 末尾
+ *      覆盖既有类的系统级降级规则若写在前面，会被后续定义静默覆盖。
  *
  *   ⑨ Headless UI 的 `as="template"` 插槽里不得有 HTML 注释/多个顶层节点
  *      踩坑（用户实测"点加好友整个窗口卡死"的真因）：dev 构建**保留 HTML 注释**，
@@ -43,7 +42,6 @@
  *
  * 三者都是"写对了但不起作用"，读代码几乎看不出来 —— 正是最该由机器盯住的那类。
  */
-import { REDUCED_MOTION_QUERY } from "./platform.ts";
 
 /** SK-04 的几何同源判据与规则表（唯一来源在 `src/boot/skeletonTokens.ts`）。 */
 export {
@@ -404,33 +402,22 @@ export function findPreWrapWithoutBreak(src: string): GuardIssue[] {
   return out.sort((a, b) => a.line - b.line);
 }
 
-// ---------------- ⑤b 自绘菜单必须自带底（`.gosslan-menu` 只管形状，底在 `.frost`） ----------------
+// ---------------- ⑤b 自绘菜单必须自带不透明 surface-float 底 ----------------
 
 /**
- * `.gosslan-menu` 里**没有**背景：它只声明尺寸、内边距、描边、圆角与阴影，
- * 底与毛玻璃在另一个类 `.frost` 上（见 style.css 那两条规则）。
- *
- * 真实缺陷（用户 2026-10-09：「筛选下拉都是透明的」）：搜索面板那两个筛选菜单只挂了
- * `.gosslan-menu` ⇒ 半透过去，菜单文字和底下的结果行叠在一起。全站另外五处都是
- * `gosslan-menu frost` 成对写的，唯独这两处漏了一半 —— 而这类缺陷**编译过、类型对、
- * 功能全正常**，只有肉眼看得出，所以必须机器盯。
- *
- * 判据按**词**匹配而不是子串：`.gosslan-menu-item` / `.gosslan-menu-hint` 里也含
- * "gosslan-menu" 这七个字，子串匹配会把菜单项判成容器（假红一片）。
- * 确需无底的容器，可在文件内加 `menu-backdrop-ok` 注释整文件跳过。
+ * `.gosslan-menu` 只管形状；背景必须由 `.surface-float` 提供。
+ * 按词匹配，避免把 `.gosslan-menu-item` / `.gosslan-menu-hint` 误判成容器。
  */
-export function findMenuWithoutBackdrop(src: string): GuardIssue[] {
+export function findMenuWithoutSurface(src: string): GuardIssue[] {
   if (src.includes("menu-backdrop-ok")) return [];
   const out: GuardIssue[] = [];
   for (const m of src.matchAll(CLASS_ATTR_RE)) {
     const classes = m[1].split(/\s+/).filter(Boolean);
     if (!classes.includes("gosslan-menu")) continue;
-    if (classes.includes("frost") || classes.includes("glass")) continue;
+    if (classes.includes("surface-float")) continue;
     out.push({
       line: lineAt(src, m.index ?? 0),
-      message:
-        "自绘菜单只挂了 `.gosslan-menu`（形状）而没有 `.frost`（底）⇒ 弹层是透明的，" +
-        "菜单文字会与底下的内容叠在一起。补一个 `frost`，或改用带底的 `.gosslan-panel`。",
+      message: "自绘菜单只挂了 `.gosslan-menu` 而没有 `.surface-float` ⇒ 弹层没有不透明底。",
     });
   }
   return out.sort((a, b) => a.line - b.line);
@@ -850,42 +837,15 @@ function lastTopLevelDefIndex(css: string, selector: string): number {
 }
 
 /**
- * 检查 `src/style.css` 里两条"必须留在文件末尾"的降级规则。
- *
- * 为什么必须靠机器盯：降级块要覆盖 `.glass` / `.frost` 的 `backdrop-filter`，
- * 而 CSS 同优先级下**后定义者胜**。把块写到文件中部不会报错、也不会让任何行为测试变红，
- * 只是**静默失效** —— 只有真去开系统开关、或在无头浏览器里读计算值才会发现。
+ * 检查 `src/style.css` 里必须留在文件末尾的辅助功能降级规则。
+ * 高对比度块覆盖既有 token，位置漂移会被后续定义静默覆盖。
  */
 export function checkStyleCascade(css: string): GuardIssue[] {
   const out: GuardIssue[] = [];
 
-  // ②-1 降级媒体查询必须晚于 .glass / .frost 的顶级定义
-  const baseIdx = Math.max(
-    lastTopLevelDefIndex(css, "\\.glass"),
-    lastTopLevelDefIndex(css, "\\.frost"),
-  );
-  if (baseIdx < 0) {
-    out.push({ line: 0, message: "style.css 里找不到 .glass / .frost 的定义" });
-  }
-  const blocks: [string, string][] = [
-    ["降低透明度", "@media (prefers-reduced-transparency: reduce)"],
-    ["提高对比度", "@media (prefers-contrast: more)"],
-  ];
-  for (const [label, header] of blocks) {
-    const at = css.indexOf(header);
-    if (at < 0) {
-      out.push({ line: 0, message: `style.css 缺少「${label}」媒体查询（${header}）` });
-      continue;
-    }
-    if (baseIdx >= 0 && at < baseIdx) {
-      out.push({
-        line: lineAt(css, at),
-        message:
-          `「${label}」媒体查询排在 .glass/.frost 定义**之前** → 会被它们覆盖而静默失效。` +
-          "必须移到 style.css 末尾（详见 docs/design-guidelines.md §10.1）。",
-      });
-    }
-  }
+  // ②-1 高对比度降级块必须存在；玻璃/减少透明降级已退役，不再要求。
+  const contrastAt = css.indexOf("@media (prefers-contrast: more)");
+  if (contrastAt < 0) out.push({ line: 0, message: "style.css 缺少「提高对比度」媒体查询" });
 
   // ②-2 .hover-reveal / .hover-reveal-op 必须定义在 @media (hover: none) 里
   // ⚠️ 定位那个**块**要按形状（选择器 + `{`），不能用 indexOf 找字面量：
@@ -949,7 +909,7 @@ export function checkStyleCascade(css: string): GuardIssue[] {
   return out.sort((a, b) => a.line - b.line);
 }
 
-// ---------------- ②b 玻璃三档：定义 + 三道降级 ----------------
+// ---------------- ②b 不透明表面：定义 + 禁用退役材质 ----------------
 
 /** 从 `startIndex` 所在的选择器/at-rule 开始，按括号配平取出整块（含最外层花括号）。 */
 function blockAt(css: string, startIndex: number): string {
@@ -968,151 +928,75 @@ function blockAt(css: string, startIndex: number): string {
 
 
 /**
- * 玻璃三档必须有「定义 + 三道降级」，缺一条都算缺陷。
- *
- * 为什么值得机器盯（2026-11-05 用户要求"毛玻璃"，同族三个坑都已真实发生）：
- *   ① 只加上色不加 `backdrop-filter`（或只写 `-webkit-` 前缀）⇒ 看起来像"糊了一层灰"，
- *      而编译/测试全绿 —— 这正是用户原话「不要一个浅灰色」的成因；
- *   ② 降级块只写 `.frost` 一个类名 ⇒ chrome / modal 两档在 `prefers-reduced-transparency`
- *      下仍是半透明，低端机与高对比度模式下不可读；
- *   ③ 降级块若排在定义**之前**会被静默覆盖（由 `checkStyleCascade` 盯着，这里只管覆盖完整性）。
- *
- * 判据形状：
- *   · `.glass-1/2/3` 各有顶级定义，块内含 `background: var(--gosslan-glass-N-bg)`、
- *     标准与 `-webkit-` 两份 `backdrop-filter`；
- *   · `.frost` 是 glass-2 的历史别名（块内必须吃 `--gosslan-glass-2-bg`）；
- *   · 降低透明度 / 提高对比度 / `@supports not (...)` 三块里，四个选择器都有实底回退。
- * 反例自证：删掉任意一份 `backdrop-filter`、或从降级块里摘掉 `.glass-3`，本函数立即报红
- * （见 `designGuards.test.ts` 的「移除玻璃就变红」三例）。
+ * 不透明表面必须有完整定义，且任何旧玻璃/环境材质都不得回归。
+ * 反例自证见 `designGuards.test.ts`：重新加入 ambient、glass token、backdrop blur
+ * 或删除 surface 锚点都必须红。
  */
-export function checkGlassTiers(css: string): GuardIssue[] {
-  const out: GuardIssue[] = [];
-  const tiers = [
-    { name: "glass-1", token: "--gosslan-glass-1" },
-    { name: "glass-2", token: "--gosslan-glass-2" },
-    { name: "glass-3", token: "--gosslan-glass-3" },
-  ];
-  for (const t of tiers) {
-    const at = lastTopLevelDefIndex(css, `\\.${t.name}`);
-    if (at < 0) {
-      out.push({ line: 0, message: `style.css 缺少 .${t.name} 的顶级定义（玻璃三档的唯一出口）` });
-      continue;
-    }
-    const block = stripComments(blockAt(css, at));
-    if (!new RegExp(`background\\s*:\\s*var\\(${t.token}-bg\\)`).test(block)) {
-      out.push({ line: lineAt(css, at), message: `.${t.name} 没用 ${t.token}-bg 上色` });
-    }
-    if (!/backdrop-filter\s*:\s*var\(/.test(block)) {
-      out.push({
-        line: lineAt(css, at),
-        message: `.${t.name} 没有标准 \`backdrop-filter\` —— 只剩半透明底色，看起来是"糊了一层灰"而不是玻璃`,
-      });
-    }
-    if (!/-webkit-backdrop-filter\s*:\s*var\(/.test(block)) {
-      out.push({ line: lineAt(css, at), message: `.${t.name} 缺少 \`-webkit-backdrop-filter\`（WKWebView 只认前缀这份）` });
-    }
-  }
-
-  const frostAt = lastTopLevelDefIndex(css, "\\.frost");
-  if (frostAt < 0) {
-    out.push({ line: 0, message: "style.css 缺少 .frost（glass-2 的历史别名）的定义" });
-  } else if (!stripComments(blockAt(css, frostAt)).includes("var(--gosslan-glass-2-bg)")) {
-    out.push({ line: lineAt(css, frostAt), message: ".frost 已不是 glass-2 的别名（菜单档位分裂成第二套）" });
-  }
-
-  const fallbacks: [string, RegExp][] = [
-    ["降低透明度", /@media\s*\(\s*prefers-reduced-transparency:\s*reduce\s*\)/],
-    ["提高对比度", /@media\s*\(\s*prefers-contrast:\s*more\s*\)/],
-    ["不支持 backdrop-filter", /@supports\s+not\s*\(/],
-  ];
-  const all = [...tiers, { name: "frost", token: "--gosslan-glass-2" }];
-  for (const [label, header] of fallbacks) {
-    const m = header.exec(css);
-    if (!m) {
-      out.push({ line: 0, message: `style.css 缺少「${label}」的玻璃降级块` });
-      continue;
-    }
-    const block = stripComments(blockAt(css, m.index));
-    for (const t of all) {
-      if (!block.includes(`.${t.name}`)) {
-        out.push({
-          line: lineAt(css, m.index),
-          message: `「${label}」块里没有 .${t.name} —— 这一档在降级场景下仍是半透明（不可读）`,
-        });
-      }
-      if (!block.includes(`var(${t.token}-fallback)`)) {
-        out.push({
-          line: lineAt(css, m.index),
-          message: `「${label}」块里 .${t.name} 没有实底回退（应为 var(${t.token}-fallback)）`,
-        });
-      }
-    }
-  }
-  return out.sort((a, b) => a.line - b.line);
+export interface OpaqueSurfaceSources {
+  css: string;
+  /** 生产 TS/Vue 源码，按仓库相对路径索引。 */
+  runtimeSources: Record<string, string>;
+  bootSource: string;
+  settingsSource: string;
 }
 
 /**
- * 方案 A「明度阶梯」（2026-11-09）：实底档的 chrome 面必须靠**明度差分**分层，且不留任何第二种分界线。
+ * 环境层与玻璃表面的退役闸。
  *
- * 背景（用户实测）：`data-reduced-transparency` 打开时，降级块只摘了 `background` 与 `blur` ——
- * `box-shadow` 里的 1px 内描边 / 顶部高光 / 24px 外投影**一条不少**，而实底回退值又直接指向
- * 列表色 `--gosslan-list` ⇒ 标题栏 / 左栏 / 列表三处交界对比 1.00（等于没有分界），
- * 用户看到的"分层"只剩压在内容上的投影灰带。这就是"脏"的来源，不是形容词。
- *
- * 判据四件（每件都有反例自测，见 designGuards.test.ts 的「方案 A 四红」）：
- *   ① `--gosslan-glass-1-fallback` 在两套外观里都指 `--gosslan-chrome-solid`（不许再指列表色）；
- *   ② `.glass-1` 的 box-shadow 只经由 `--gosslan-glass-1-elevation` 一档表达，不再内联三层；
- *   ③ 系统 `prefers-reduced-transparency` 块里 `--gosslan-glass-1-elevation: none`；
- *   ④ 应用内 `html[data-reduced-transparency="true"]` 块里同上（两条路径同源）。
- * ① 的"值是否真的分得开（≥1.06:1）"由 tokenContrast.ts 的 CHROME_SOLID 两行判 —— 这里只判指向。
+ * 正向锚点：三档 surface 类、亮/暗两套不透明 token、启动装配与 Rust 设置形状都必须存在。
+ * 反向锚点：ambient / glass / frost / panel-frost / backdrop blur / 减少透明开关一旦重新出现即红。
+ * 源码文件缺失或锚点找不到也红，禁止扫描空集合后假绿。
  */
-export function checkSolidChromeSeparation(css: string): GuardIssue[] {
+export function checkOpaqueSurfaces(s: OpaqueSurfaceSources): GuardIssue[] {
   const out: GuardIssue[] = [];
-
-  const fallbackDefs = [...css.matchAll(/--gosslan-glass-1-fallback\s*:\s*([^;]+);/g)];
-  const pointsToChrome = fallbackDefs.filter((m) => m[1].replace(/\s+/g, "") === "var(--gosslan-chrome-solid)");
-  if (pointsToChrome.length !== 2) {
-    out.push({
-      line: 0,
-      message:
-        `--gosslan-glass-1-fallback 必须在亮/暗两套里都指 var(--gosslan-chrome-solid)（现有 ${fallbackDefs.length} 处定义、` +
-        `${pointsToChrome.length} 处正确 —— 指回 --gosslan-list 就是 1.00:1，等于没有分界）`,
-    });
+  const css = stripComments(s.css);
+  const forbiddenCss = /\bambient\b|glass-[123]|--gosslan-glass|--gosslan-panel-frost|--gosslan-blur|\.frost\b|\.glass\b|backdrop-filter|backdrop-blur|data-reduced-transparency/i;
+  const badCss = forbiddenCss.exec(css);
+  if (badCss) {
+    out.push({ line: lineAt(css, badCss.index ?? 0), message: `OS-01：style.css 重新出现退役材质 \`${badCss[0]}\`。` });
   }
 
-  const glass1At = lastTopLevelDefIndex(css, "\\.glass-1");
-  if (glass1At >= 0) {
-    const block = stripComments(blockAt(css, glass1At));
-    if (!/box-shadow\s*:\s*var\(--gosslan-glass-1-elevation\)/.test(block)) {
-      out.push({
-        line: lineAt(css, glass1At),
-        message:
-          ".glass-1 的阴影没有走 `--gosslan-glass-1-elevation` —— 内联三层时降级档没法一次清零，" +
-          "实底上会留下 1px 描边 / 高光 / 24px 投影三套分界线（就是用户说的「脏」）",
-      });
-    }
-  }
-
-  const reducedPaths: [string, RegExp][] = [
-    ["系统 prefers-reduced-transparency", /@media\s*\(\s*prefers-reduced-transparency:\s*reduce\s*\)/g],
-    ['应用内 data-reduced-transparency="true"', /html\[data-reduced-transparency="true"\]/g],
-  ];
-  for (const [label, re] of reducedPaths) {
-    const matches = [...css.matchAll(re)];
-    if (matches.length === 0) {
-      out.push({ line: 0, message: `style.css 缺少「${label}」降级块` });
+  for (const tier of ["chrome", "float", "modal"] as const) {
+    const at = lastTopLevelDefIndex(css, `\\.surface-${tier}`);
+    if (at < 0) {
+      out.push({ line: 0, message: `OS-02：找不到 .surface-${tier} 定义，扫描锚点失效。` });
       continue;
     }
-    // 注释与其他段落也会提到同一个选择器 ⇒ 取**所有**命中块，只要有一块真的清了零就算通过。
-    const blocks = matches.map((m) => stripComments(blockAt(css, m.index ?? 0)));
-    if (!blocks.some((b) => /--gosslan-glass-1-elevation\s*:\s*none/.test(b))) {
-      out.push({
-        line: lineAt(css, matches[0].index ?? 0),
-        message: `「${label}」块没有把 --gosslan-glass-1-elevation 清零 —— 实底档仍留阴影层`,
-      });
+    const block = stripComments(blockAt(css, at));
+    if (!new RegExp(`background:\\s*var\\(--gosslan-surface-${tier}\\)`).test(block)) {
+      out.push({ line: lineAt(css, at), message: `OS-02：.surface-${tier} 没有消费不透明 surface token。` });
+    }
+    if (!new RegExp(`box-shadow:[^;]*var\\(--gosslan-surface-${tier}-shadow\\)`).test(block)) {
+      out.push({ line: lineAt(css, at), message: `OS-02：.surface-${tier} 丢失了边框/阴影 token。` });
+    }
+    const defs = [...css.matchAll(new RegExp(`--gosslan-surface-${tier}:\\s*([^;]+);`, "g"))];
+    if (defs.length !== 2 || defs.some((m) => !/^#[0-9a-f]{6}$/i.test(m[1].trim()))) {
+      out.push({ line: 0, message: `OS-03：--gosslan-surface-${tier} 必须恰有亮/暗两条不透明 hex 定义。` });
     }
   }
 
+  const sourceEntries = Object.entries(s.runtimeSources);
+  if (sourceEntries.length < 4 || !s.runtimeSources["boot/boot.ts"] || !s.runtimeSources["stores/useAppStore.ts"]) {
+    out.push({ line: 0, message: "OS-04：运行时源码集合为空或缺少启动/store 锚点，禁止空扫。" });
+  }
+  const forbiddenSource = /\bambient\w*|\bglass-[123]\b|--gosslan-glass|--gosslan-panel-frost|\bfrost\b|backdrop-filter|backdrop-blur|data-reduced-transparency/i;
+  for (const [file, raw] of sourceEntries) {
+    const code = stripComments(raw.replace(/<!--[\s\S]*?-->/g, ""));
+    const hit = forbiddenSource.exec(code);
+    if (hit) out.push({ line: lineAt(code, hit.index ?? 0), message: `OS-04：${file} 重新出现退役运行时/材质 \`${hit[0]}\`。` });
+  }
+  if (!s.bootSource.includes("export function createWindowApp")) {
+    out.push({ line: 0, message: "OS-05：boot/boot.ts 找不到 createWindowApp 锚点。" });
+  }
+  if (/installAmbient|installReducedTransparency/.test(s.bootSource)) {
+    out.push({ line: 0, message: "OS-05：启动装配重新安装 ambient 或减少透明运行时。" });
+  }
+  if (!s.settingsSource.includes("pub struct Settings") || !s.settingsSource.includes("pub async fn save_settings")) {
+    out.push({ line: 0, message: "OS-06：Rust 设置源码缺少 Settings/save_settings 锚点。" });
+  }
+  if (/ambient_motion|reduced_transparency/.test(s.settingsSource)) {
+    out.push({ line: 0, message: "OS-06：Rust 设置重新持久化 ambient 或减少透明字段。" });
+  }
   return out.sort((a, b) => a.line - b.line);
 }
 
@@ -2741,250 +2625,6 @@ export function findHandRolledSegmentLoops(src: string): GuardIssue[] {
         "这里钉的是『把两者拼起来』那几行：抄第三份就会带上第三份的字段差（表情段的 `name`）。",
     });
   }
-  return out.sort((a, b) => a.line - b.line);
-}
-
-// ---------------- AM：环境动态层（docs/design-language/ambient-motion.md） ----------------
-
-export interface AmbientMotionSources {
-  /** `src/style.css` */
-  css: string;
-  /** `src/utils/ambient.ts`（可选：给了就一起扫 AM-04/05/17） */
-  ambientSource?: string;
-  /** `src/utils/ambientCapability.ts`（可选：给了就扫 AM-17 的能力闸单一出口） */
-  capabilitySource?: string;
-  /** `src/directives/pressRipple.ts`（可选：给了就扫 AM-09/10） */
-  rippleSource?: string;
-}
-
-/** 剥注释后再扫：注释里解释"不要用 canvas / filter"不应算违规。 */
-function stripCssComments(src: string): string {
-  return src.replace(/\/\*[\s\S]*?\*\//g, " ");
-}
-
-function stripJsComments(src: string): string {
-  return src
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/(^|[^:])\/\/[^\n]*/g, "$1 ");
-}
-
-/**
- * 环境动态层的静态判据（AM-01…AM-07 / AM-12 / AM-09）。
- * 运行时项（AM-08 对比度、隐藏后 running=0、性能）由 check-ui-runtime 的 ambient 段实测，
- * 不在这里假装能判。四条反例见 designGuards.test.ts —— 每一条都必须在对应判据上报红。
- */
-export function checkAmbientMotion(s: AmbientMotionSources): GuardIssue[] {
-  const out: GuardIssue[] = [];
-  const css = stripCssComments(s.css);
-  const blobNames = ["a", "b", "c", "d"];
-
-  // AM-01：恰好 4 团（多一个就报红）。
-  const allBlobs = new Set([...css.matchAll(/\.ambient-blob--([a-z])\b/g)].map((m) => m[1]));
-  for (const name of allBlobs) {
-    if (!blobNames.includes(name)) {
-      out.push({
-        line: lineAt(css, css.indexOf(`.ambient-blob--${name}`)),
-        message: `AM-01：出现第 5 个色团 .ambient-blob--${name}；每加一团都要重新过性能与对比度判据。`,
-      });
-    }
-  }
-  for (const name of blobNames) {
-    if (!css.includes(`.ambient-blob--${name}`)) {
-      out.push({ line: 0, message: `AM-01：缺少色团 .ambient-blob--${name}（应为 a/b/c/d 四团）。` });
-    }
-  }
-
-  // AM-02：运行中动画 ≤3；D 团必须静态。
-  const animated = blobNames.filter((name) => {
-    const i = css.indexOf(`.ambient-blob--${name}`);
-    if (i < 0) return false;
-    const open = css.indexOf("{", i);
-    const close = css.indexOf("}", open);
-    return open >= 0 && close >= 0 && /animation\s*:/.test(css.slice(open, close));
-  });
-  if (animated.length > 3) {
-    out.push({ line: 0, message: `AM-02：运行中动画 ${animated.length} 个（上限 3）。` });
-  }
-  if (animated.includes("d")) {
-    out.push({ line: 0, message: "AM-02：D 团必须是静态底洗，不能挂 animation。" });
-  }
-
-  // AM-03：关键帧只许 transform / opacity。
-  for (const m of css.matchAll(/@keyframes\s+(ambient-drift-[a-z])\s*\{([\s\S]*?)\n\}/g)) {
-    const props = [...m[2].matchAll(/([a-z-]+)\s*:/g)].map((x) => x[1]);
-    const bad = props.filter((p) => p !== "transform" && p !== "opacity");
-    if (bad.length) {
-      out.push({
-        line: lineAt(css, m.index ?? 0),
-        message: `AM-03：${m[1]} 含非 transform/opacity 属性（${[...new Set(bad)].join(", ")}）；` +
-          "只允许这两类，filter/blur/background-position 一律禁止。",
-      });
-    }
-  }
-
-  // AM-04 / AM-05：源码级（逐帧循环、visibility 暂停）。
-  if (s.ambientSource) {
-    const js = stripJsComments(s.ambientSource);
-    for (const bad of ["requestAnimationFrame", "setInterval", "getImageData", "getContext("]) {
-      if (js.includes(bad)) {
-        out.push({ line: lineAt(js, js.indexOf(bad)), message: `AM-04：ambient 实现里出现 ${bad}（禁止长驻逐帧）。` });
-      }
-    }
-    if (js.includes("<canvas") || /createElement\(\s*"canvas"/.test(js)) {
-      out.push({ line: 0, message: "AM-04：ambient 实现里创建了 canvas（禁止）。" });
-    }
-    if (!js.includes('addEventListener("visibilitychange"')) {
-      out.push({ line: 0, message: "AM-05：缺少 visibilitychange 监听（页面隐藏必须暂停）。" });
-    }
-    if (!js.includes("document.hidden")) {
-      out.push({ line: 0, message: "AM-05：暂停没有读 document.hidden。" });
-    }
-  }
-  if (!css.includes('html[data-page-hidden="true"] .ambient-blob') || !/animation-play-state\s*:\s*paused/.test(css)) {
-    out.push({
-      line: 0,
-      message: 'AM-05：缺少 `html[data-page-hidden="true"] .ambient-blob { animation-play-state: paused }`。',
-    });
-  }
-
-  // AM-06：reduce 档必须 animation:none（只改时长不算），且必须**让位给软件显式选择**。
-  const reduceAt = css.indexOf(`@media ${REDUCED_MOTION_QUERY}`);
-  if (reduceAt < 0) {
-    out.push({ line: 0, message: "AM-06：缺少 prefers-reduced-motion 降级块。" });
-  } else {
-    const tail = css.slice(reduceAt, reduceAt + 260);
-    if (!/\.ambient-blob[\s\S]*animation\s*:\s*none/.test(tail)) {
-      out.push({ line: lineAt(css, reduceAt), message: "AM-06：reduce 档没有 `animation: none`（必须冻结，不是减速）。" });
-    }
-    // 三层优先级：软件显式选了「流动」时，系统 reduce 不许冻结它（2026-11-07 用户口径）。
-    if (!/html:not\(\[data-ambient-motion="force"\]\)\s+\.ambient-blob/.test(tail)) {
-      out.push({
-        line: lineAt(css, reduceAt),
-        message:
-          'AM-06：reduce 冻结块必须写成 `html:not([data-ambient-motion="force"]) .ambient-blob`' +
-          "（软件显式选「流动」时系统偏好要让位）。",
-      });
-    }
-  }
-
-  // AM-07：**高对比 / 强制色** → 整层隐藏。
-  // ⚠️ `prefers-reduced-transparency` 只许降级玻璃（退实底），**不许**把 .ambient 藏掉：
-  // 2026-11-07 一台 Windows（系统「透明效果」关闭）读数 `data-ambient: drift` 却看不到雾，
-  // 就是因为这条媒体查询也被塞进了隐藏块。两个关注点必须分开。
-  const mediaBlocks = [...css.matchAll(/@media([^{]*)\{/g)].map((m) => {
-    const start = (m.index ?? 0) + m[0].length;
-    let depth = 1;
-    let i = start;
-    while (i < css.length && depth > 0) {
-      if (css[i] === "{") depth++;
-      else if (css[i] === "}") depth--;
-      i++;
-    }
-    return { query: m[1].trim(), body: css.slice(start, i - 1), at: m.index ?? 0 };
-  });
-  // `(?![\w-])`：`.ambient-canvas-child` 是另一族（玻璃表面的类名），不参与这条判定。
-  const hideBlocks = mediaBlocks.filter((b) => /\.ambient(?![\w-])[\s\S]*?display\s*:\s*none/.test(b.body));
-  if (!hideBlocks.length) {
-    out.push({ line: 0, message: "AM-07：缺少「高对比 / 强制色」隐藏 .ambient 的媒体块。" });
-  }
-  for (const b of hideBlocks) {
-    if (/prefers-reduced-transparency/.test(b.query)) {
-      out.push({
-        line: lineAt(css, b.at),
-        message:
-          "AM-07：`prefers-reduced-transparency` 又把 .ambient 整层隐藏了 —— 它只许降级玻璃，" +
-          "不许关闭背景雾（会让系统关掉「透明效果」的用户看不到动效）。",
-      });
-    }
-  }
-
-  if (s.ambientSource) {
-    const js = stripJsComments(s.ambientSource);
-    // AM-17 的另一半：`ambient.ts` 不许自己拼透明相关判定，只能经能力闸的入参。
-    // 2026-11-08 口径变了（能力不支持 ⇒ 落 off），但"单一出口"这条没变：
-    // 把 `prefers-reduced-transparency` 直接写进档位解析，等于第二份能力判定。
-    if (/reducedTransparency|prefers-reduced-transparency/.test(js)) {
-      out.push({
-        line: lineAt(js, js.search(/reducedTransparency|prefers-reduced-transparency/)),
-        message:
-          "AM-17：ambient 档位解析里直接出现 reduced-transparency —— 能力只能经 " +
-          "utils/ambientCapability.ts 的 `capability` 入参进入（单一出口）。",
-      });
-    }
-    if (!/readAmbientCapability\(/.test(js) || !/source:\s*"capability"/.test(js)) {
-      out.push({
-        line: 0,
-        message:
-          "AM-17：ambient.ts 缺少能力闸（要么没调 `readAmbientCapability()`，要么没把不可用落成 " +
-          '`source: "capability"`）。能力不支持时不给选、显示为关，是 2026-11-08 的硬口径。',
-      });
-    }
-    if (!/dataset\.ambientMotion\s*=\s*res\.mode\s*===\s*"drift"\s*\?\s*"force"/.test(js)) {
-      out.push({
-        line: 0,
-        message:
-          'AM-06：ambient.ts 必须按**实际模式**写 `data-ambient-motion="force"`' +
-          "（真的在漂时才让系统 reduce 让位；能力闸落 off 时还写 force 就是撒谎）。",
-      });
-    }
-  }
-
-  // AM-17：能力闸的判定面必须完整（两个能力条件）且在唯一一个文件里。
-  if (s.capabilitySource) {
-    const js = stripJsComments(s.capabilitySource);
-    if (!/REDUCED_TRANSPARENCY_QUERY/.test(js)) {
-      out.push({
-        line: 0,
-        message: "AM-17：能力闸没有用 `REDUCED_TRANSPARENCY_QUERY`（系统关「透明效果」这一档丢了，或自己拼了第二份字面量）。",
-      });
-    }
-    if (!/backdrop-filter/.test(js) || !/-webkit-backdrop-filter/.test(js)) {
-      out.push({
-        line: 0,
-        message: "AM-17：能力闸必须同时问 `backdrop-filter` 与 `-webkit-backdrop-filter`（与 style.css 的 @supports 同口径）。",
-      });
-    }
-  }
-
-  // AM-12：噪点必须是可平铺 PNG 资源，不许退回 CSS 滤镜实时生成。
-  if (!/\.ambient-grain[\s\S]*url\("\.\/assets\/ambient-noise\.png"\)/.test(css)) {
-    out.push({ line: 0, message: "AM-12：噪点层没有引用 96×96 的 ambient-noise.png。" });
-  }
-  if (css.includes("feTurbulence")) {
-    out.push({ line: 0, message: "AM-12：CSS 里出现 feTurbulence（运行时重绘代价高，改用静态 PNG）。" });
-  }
-
-  // AM-11：环境层不参与交互、不套玻璃。
-  const ambientRule = cssRuleBody(css, ".ambient {");
-  if (ambientRule && !/pointer-events\s*:\s*none/.test(ambientRule)) {
-    out.push({ line: 0, message: "AM-11：.ambient 没有 pointer-events:none。" });
-  }
-  if (/\.ambient[^{]*\{[^}]*backdrop-filter/.test(css)) {
-    out.push({ line: 0, message: "AM-11：环境层里出现 backdrop-filter（不许玻璃套玻璃）。" });
-  }
-
-  // AM-09：涟漪 560ms、scale .55→1.25，且只由显式指令触发。
-  // 2026-11-07：时长迁到 `--gosslan-duration-ripple`（motion-system §2 的物理节奏档），
-  // 判据跟着搬 —— 同时钉住令牌值，别让"用了令牌"变成空转（值被改成 100ms 也要红）。
-  if (
-    !/\.press-ripple[\s\S]*animation\s*:\s*press-ripple-in\s+var\(--gosslan-duration-ripple\)/.test(css) ||
-    !/--gosslan-duration-ripple:\s*560ms/.test(css)
-  ) {
-    out.push({ line: 0, message: "AM-09：涟漪必须是 560ms（--gosslan-duration-ripple）的 press-ripple-in。" });
-  }
-  if (!/@keyframes press-ripple-in[\s\S]*scale\(0\.55\)[\s\S]*scale\(1\.25\)/.test(css)) {
-    out.push({ line: 0, message: "AM-09：涟漪关键帧缺少 scale(.55) → scale(1.25)。" });
-  }
-  if (s.rippleSource) {
-    const js = stripJsComments(s.rippleSource);
-    if (/document\.addEventListener\(\s*"pointerdown"/.test(js)) {
-      out.push({ line: 0, message: "AM-10：涟漪不许做全局 pointerdown 监听（只挂主按钮）。" });
-    }
-    if (!js.includes("active.length >= 2")) {
-      out.push({ line: 0, message: "AM-10：涟漪缺少同屏最多 2 个的护栏。" });
-    }
-  }
-
   return out.sort((a, b) => a.line - b.line);
 }
 

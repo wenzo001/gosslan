@@ -542,7 +542,7 @@ function showSender(group: ChatSearchGroup): boolean {
             align="end"
             :side-offset="0"
             :collision-padding="POPOVER_EDGE"
-            class="frost gosslan-menu z-[80]"
+            class="surface-float gosslan-menu z-[80]"
           >
             <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">
               {{ t("search.sender.all") }}
@@ -575,7 +575,7 @@ function showSender(group: ChatSearchGroup): boolean {
             align="end"
             :side-offset="0"
             :collision-padding="POPOVER_EDGE"
-            class="frost gosslan-menu z-[80]"
+            class="surface-float gosslan-menu z-[80]"
           >
             <DropdownMenuItem
               v-for="p in SEARCH_DATE_PRESETS"

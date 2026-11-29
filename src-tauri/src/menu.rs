@@ -170,7 +170,8 @@ fn build(app: &AppHandle, lang: UiLang) -> tauri::Result<Menu<tauri::Wry>> {
     // ---- 窗口：交给系统的标准项（⌘W / ⌘M / 全屏等）----
     // set_as_windows_menu_for_nsapp 让这个子菜单被识别为「窗口」菜单，
     // 系统会自动往里补窗口列表、并接管全屏/缩放等标准行为。
-    let window_menu = SubmenuBuilder::new(app, l.window)
+    let link_labels = crate::external_link_window::link_menu_labels(matches!(lang, UiLang::Zh));
+    let mut window_menu = SubmenuBuilder::new(app, l.window)
         .item(&PredefinedMenuItem::minimize(app, None)?)
         // ⚠️ **「关闭窗口」必须是我们自己的项，不能用 `PredefinedMenuItem::close_window`**
         // （用户 2026-09-13 真机：主窗口 ⌘W 只会"滴滴滴"，而设置/日志窗口正常）。
@@ -189,7 +190,15 @@ fn build(app: &AppHandle, lang: UiLang) -> tauri::Result<Menu<tauri::Wry>> {
             l.close_window,
             true,
             Some("CmdOrCtrl+W"),
-        )?)
+        )?);
+    // macOS 的菜单是应用级的，不能像 Windows/Linux 那样只挂在外链窗。把同一组
+    // 基础导航动作放进 Window 菜单，由外链窗模块仅在当前聚焦窗为 link 时执行。
+    window_menu = window_menu.separator();
+    for (id, label) in link_labels {
+        window_menu = window_menu.text(id, label);
+    }
+    let window_menu = window_menu
+        .separator()
         .item(&PredefinedMenuItem::maximize(app, None)?)
         .separator()
         .item(&PredefinedMenuItem::fullscreen(app, None)?)
@@ -248,7 +257,7 @@ pub fn setup(app: &AppHandle, lang: UiLang) -> tauri::Result<()> {
         "logs" => {
             let _ = handle.emit(MENU_LOGS, ());
         }
-        _ => {}
+        _ => crate::external_link_window::handle_menu_action(app, event.id().as_ref()),
     });
 
     apply(app, lang)
@@ -307,10 +316,21 @@ mod tests {
             (labels(UiLang::Zh).add_friend, labels(UiLang::En).add_friend),
             (labels(UiLang::Zh).search, labels(UiLang::En).search),
             (labels(UiLang::Zh).logs, labels(UiLang::En).logs),
+            (
+                labels(UiLang::Zh).close_window,
+                labels(UiLang::En).close_window,
+            ),
         ] {
             assert!(!pair.0.trim().is_empty(), "中文文案为空: {pair:?}");
             assert!(!pair.1.trim().is_empty(), "英文文案为空: {pair:?}");
             assert_ne!(pair.0, pair.1, "中英文案相同（漏翻？）: {pair:?}");
+        }
+        let zh = crate::external_link_window::link_menu_labels(true);
+        let en = crate::external_link_window::link_menu_labels(false);
+        for ((zh_id, zh_text), (en_id, en_text)) in zh.into_iter().zip(en) {
+            assert_eq!(zh_id, en_id);
+            assert!(!zh_text.trim().is_empty() && !en_text.trim().is_empty());
+            assert_ne!(zh_text, en_text, "外链菜单漏翻：{zh_id}");
         }
     }
 }

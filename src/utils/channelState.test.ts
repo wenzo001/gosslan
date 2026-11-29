@@ -734,7 +734,7 @@ test("群任务三处外显同源：卡片实时状态 / 两处计数口径 / �
   for (const f of ["components/GroupTasksPanel.vue", "components/GroupMemberPanel.vue"]) {
     assert.match(
       read(f),
-      /foldTodos\([\s\S]{0,160}?\.filter\(\(x\) => !isEffectivelyArchived\(x\)\)/,
+      /foldTodos\([\s\S]{0,160}?\.filter\(\(x\) => !isEffectivelyArchived\(x(?:,\s*nowMs\.value)?\)\)/,
       `${f} 的条数要滤掉已归档 —— 与看板默认那一档同口径`,
     );
   }

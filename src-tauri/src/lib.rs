@@ -26,6 +26,7 @@ mod android_open;
 #[cfg(any(target_os = "android", test))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_update_core;
+mod backup_scope;
 mod commands;
 /// 内容传输**逻辑层**（统一生命周期 + 状态机 + 重试策略）；见 content/mod.rs 的分层说明。
 pub mod content;
@@ -43,6 +44,9 @@ pub mod discovery;
 pub mod error_codes;
 /// 聊天记录导出（纯文字单文件）：磁盘满 / 换机时的自救手段。
 pub mod export;
+/// 桌面外链窗的导航/分享桥策略与 IPC 拒绝闸；移动端不编译、不接线。
+#[cfg(desktop)]
+mod external_link_window;
 mod file_relay;
 /// 前台/失焦节奏的防抖状态机（见该文件注释：抖动不许驱动扫描节奏）。
 mod focus_rhythm;
@@ -135,6 +139,25 @@ mod window_chrome;
 mod worker_supervisor;
 
 use tauri::Manager;
+
+/// App commands are dispatched through one extra desktop guard. Keeping the
+/// command list in a macro avoids a second registry and leaves mobile dispatch
+/// byte-for-byte on the original Tauri handler path.
+#[cfg(desktop)]
+macro_rules! app_invoke_handler {
+    ($($command:path),* $(,)?) => {
+        crate::external_link_window::deny_link_window_ipc(tauri::generate_handler![
+            $($command),*
+        ])
+    };
+}
+
+#[cfg(not(desktop))]
+macro_rules! app_invoke_handler {
+    ($($command:path),* $(,)?) => {
+        tauri::generate_handler![$($command),*]
+    };
+}
 
 /// 运行时会创建的全部窗口标签。
 ///
@@ -324,6 +347,11 @@ fn crash_bootstrap_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> 
             use tauri::Manager as _;
             match app.path().app_data_dir() {
                 Ok(dir) => {
+                    // 全部删除的 manifest 必须在 DB/WebView 之前读取；失败关闭，绝不带半清数据启动。
+                    if let Err(e) = crate::commands::preflight(&dir) {
+                        crate::logging::crash_note(&format!("code=RESET_RESUME_FAILED err={e}"));
+                        std::process::exit(2);
+                    }
                     let instance = crate::state::instance_id();
                     let stem = if instance > 0 {
                         format!("gosslan-{instance}")
@@ -960,7 +988,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(app_invoke_handler![
             startup_error::startup_error_info,
             startup_error::startup_error_retry,
             startup_error::startup_error_open_data_dir,
@@ -1003,7 +1031,6 @@ pub fn run() {
             commands::send_custom_sticker,
             commands::forward_custom_sticker,
             commands::forward_favorite_sticker,
-            commands::default_nickname,
             commands::request_ble_permissions,
             commands::set_ui_language,
             commands::search_chat_history,
@@ -1094,6 +1121,12 @@ pub fn run() {
             commands::open_downloads_dir,
             commands::request_share_tree,
             commands::download_shared_file,
+            commands::request_share_archive_plan,
+            commands::commit_share_archive,
+            commands::list_share_downloads,
+            commands::get_share_download_entries,
+            commands::delete_share_download_event,
+            commands::abandon_share_download_receipt,
             commands::copy_file,
             commands::copy_file_to_clipboard,
             commands::read_clipboard_file_paths,
@@ -1111,6 +1144,8 @@ pub fn run() {
             commands::files_present,
             commands::export_chat_text,
             commands::clear_all_data,
+            commands::get_cleanup_plan,
+            commands::execute_cleanup,
             commands::get_discovery_diag,
             commands::get_runtime_diag,
             commands::set_app_active,
@@ -1264,6 +1299,13 @@ const PART_SWEEP_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_
 const PART_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 fn spawn_part_sweeper(state: &std::sync::Arc<crate::state::AppState>) {
+    let swept = crate::network::file::sweep_temp_archives(state);
+    if swept > 0 {
+        state.logger.info(
+            "share",
+            format!("code=SHARE_ARCHIVE_STARTUP_SWEEP removed={swept}"),
+        );
+    }
     let st = state.clone();
     tauri::async_runtime::spawn(async move {
         // 只延后首轮；不阻塞启动，也不把身份/恢复/备份安全扫描排到这条链后面。

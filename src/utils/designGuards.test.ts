@@ -14,7 +14,7 @@ import {
   checkStyleCascade,
   checkUnreadBadgeComponent,
   findHandWrittenBadges,
-  findMenuWithoutBackdrop,
+  findMenuWithoutSurface,
   findAvatarFaceWithoutAriaHidden,
   findModifierClassWithoutStyle,
   modifierClassesUsed,
@@ -28,13 +28,11 @@ import {
   findPreWrapWithoutBreak,
   countPreWrapSites,
   checkTextFieldFocusRing,
-  checkGlassTiers,
-  checkSolidChromeSeparation,
-  checkAmbientMotion,
+  checkOpaqueSurfaces,
   checkSkeletonStatic,
   checkComposerSurface,
   checkConcentricGeometry,
-  checkAmbientChromeSurfaces,
+  checkOpaqueChromeSurfaces,
   checkSelectionContract,
   findNestedThemeRuleIssues,
   findHandRolledSegmentLoops,
@@ -201,15 +199,9 @@ test("逃生阀：带 hover-reveal-ok 的文件整体跳过", () => {
   assert.deepEqual(findHoverRevealIssues(optedOut), []);
 });
 
-// ---------------- ② 降级媒体查询必须排在 style.css 末尾 ----------------
-//
-// 真实踩坑：`.glass` / `.frost` 的定义在文件中更靠后，同优先级下"后定义者胜"，
-// 降级块写在前面会被**完整覆盖**——不报错、不失败，只是静默无效。
+// ---------------- ② 辅助功能降级块与触屏兜底 ----------------
 
 const OK_CSS = `
-.glass { backdrop-filter: blur(6px); }
-.frost { backdrop-filter: blur(6px); }
-
 .kb-reveal { opacity: 0; pointer-events: none; }
 .kb-reveal:focus-visible,
 .kb-reveal-on { opacity: 1; pointer-events: auto; }
@@ -220,44 +212,18 @@ const OK_CSS = `
   .kb-reveal { opacity: 1; pointer-events: auto; }
 }
 
-@media (prefers-reduced-transparency: reduce) {
-  .frost { backdrop-filter: none; }
-  .glass { backdrop-filter: none; }
-}
 @media (prefers-contrast: more) {
   :root { --gosslan-border: #94a3b8; }
 }
 `;
 
-test("正确顺序（降级块在末尾）→ 通过", () => {
+test("高对比度与触屏兜底齐全 → 通过", () => {
   assert.deepEqual(checkStyleCascade(OK_CSS), []);
 });
 
-test("降级块排在 .glass/.frost 定义之前 → 报出（会被覆盖而静默失效）", () => {
-  const wrongOrder = `
-@media (prefers-reduced-transparency: reduce) {
-  .glass { backdrop-filter: none; }
-}
-@media (prefers-contrast: more) {
-  :root { --gosslan-border: #94a3b8; }
-}
-.glass { backdrop-filter: blur(6px); }
-.frost { backdrop-filter: blur(6px); }
-@media (hover: none) {
-  .hover-reveal { display: flex !important; }
-  .hover-reveal-op { opacity: 1 !important; }
-}
-`;
-  const issues = checkStyleCascade(wrongOrder);
-  const messages = issues.map((i) => i.message).join("\n");
-  assert.match(messages, /降低透明度/);
-  assert.match(messages, /提高对比度/);
-});
-
-test("缺少降级块 / 缺少 hover 兜底块 → 都要报", () => {
-  const bare = `.glass { backdrop-filter: blur(6px); }\n`;
+test("缺少高对比度 / hover 兜底块 → 都要报", () => {
+  const bare = `.kb-reveal { opacity: 0; }\n`;
   const messages = checkStyleCascade(bare).map((i) => i.message).join("\n");
-  assert.match(messages, /降低透明度/);
   assert.match(messages, /提高对比度/);
   assert.match(messages, /hover: none/);
 });
@@ -269,8 +235,6 @@ test(".hover-reveal 定义在 (hover: none) 之外 → 报出（会在有 hover 
 @media (hover: none) {
   .tap-safe { position: relative; }
 }
-.glass { backdrop-filter: blur(6px); }
-@media (prefers-reduced-transparency: reduce) { .glass { backdrop-filter: none; } }
 @media (prefers-contrast: more) { :root { --gosslan-border: #94a3b8; } }
 `;
   const messages = checkStyleCascade(wrong).map((i) => i.message).join("\n");
@@ -523,7 +487,7 @@ test("遮罩层（aria-hidden）不是按钮，不报", () => {
 
 test("只拦冒泡的 @click.stop 不是动作，不报", () => {
   const stopper = `<template>
-  <div class="frost absolute" @click.stop>
+  <div class="surface-float absolute" @click.stop>
     <span>内容</span>
   </div>
 </template>`;
@@ -587,7 +551,7 @@ test("删掉 outline-none（改用全局焦点环）就通过", () => {
 test("文件级逃生阀（`focus-ring-ok:file`）：菜单/对话框容器整文件跳过", () => {
   const withEscape = `<!-- focus-ring-ok:file -->
 <template>
-  <div role="menu" tabindex="-1" class="frost outline-none">…</div>
+  <div role="menu" tabindex="-1" class="surface-float outline-none">…</div>
 </template>`;
   assert.deepEqual(findOutlineNoneWithoutFocusRing(withEscape), []);
 });
@@ -602,7 +566,7 @@ test("文件级逃生阀（`focus-ring-ok:file`）：菜单/对话框容器整�
 
 test("元素级逃生阀（`data-focus-ring-ok`）：豁免它自己那一个元素", () => {
   const src = `<template>
-  <div data-focus-ring-ok class="frost outline-none">输入区</div>
+  <div data-focus-ring-ok class="surface-float outline-none">输入区</div>
 </template>`;
   assert.deepEqual(findOutlineNoneWithoutFocusRing(src), []);
 });
@@ -614,7 +578,7 @@ test("⚠️ 元素级逃生阀不得豁免同文件里的其它元素（粒度�
   //     所以文件级判据不能还写成 `src.includes("focus-ring-ok")`，
   //     否则"只豁免一个元素"会被当成"整文件豁免"，这条断言会直接失败。
   const src = `<template>
-  <div data-focus-ring-ok class="frost outline-none">输入区</div>
+  <div data-focus-ring-ok class="surface-float outline-none">输入区</div>
   <button class="h-8 w-8 outline-none"><X /></button>
 </template>`;
   const issues = findOutlineNoneWithoutFocusRing(src);
@@ -1517,102 +1481,80 @@ test("反例：焦点规则体留空 → 报红（修复前就是这么写空的
   );
 });
 
-// ---------------- ②b 玻璃三档：定义 + 三道降级 ----------------
-//
-// 用户 2026-11-05：「不要一个浅灰色，应该是半透明的模糊效果」。
-// 判据盯的是"只有底色没有模糊 / 降级漏档"这两种形态 —— 它们都编译通过、界面也"看着还行"。
+// ---------------- ②b 不透明表面：定义 + 退役材质反例 ----------------
 
-test("真实的 style.css：三档玻璃定义齐全、三道降级都覆盖 → 0 条报红", () => {
-  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
-  assert.deepEqual(
-    checkGlassTiers(css),
-    [],
-    checkGlassTiers(css)
-      .map((i) => `L${i.line} ${i.message}`)
-      .join("\n"),
-  );
+function opaqueSurfaceSources() {
+  const root = join(import.meta.dirname, "..");
+  const runtimeSources: Record<string, string> = {};
+  const walk = (dir: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (/\.(?:ts|vue)$/.test(e.name) && !e.name.endsWith(".test.ts")) {
+        const rel = full.slice(root.length + 1).replaceAll("\\", "/");
+        if (rel === "utils/designGuards.ts" || rel === "utils/designGuards/surface.ts") continue;
+        runtimeSources[rel] = readFileSync(full, "utf8");
+      }
+    }
+  };
+  walk(root);
+  return {
+    css: readFileSync(join(root, "style.css"), "utf8"),
+    runtimeSources,
+    bootSource: runtimeSources["boot/boot.ts"] ?? "",
+    settingsSource: readFileSync(join(root, "..", "src-tauri", "src", "commands", "settings.rs"), "utf8"),
+  };
+}
+
+test("OS：现树三档不透明 surface + 零退役运行时 → 0 条报红", () => {
+  const src = opaqueSurfaceSources();
+  assert.ok(Object.keys(src.runtimeSources).length > 100, "运行时源码分母过小，禁止空扫");
+  assert.deepEqual(checkOpaqueSurfaces(src), [], checkOpaqueSurfaces(src).map((i) => `L${i.line} ${i.message}`).join("\n"));
+  for (const name of ["ambient.ts", "ambientCapability.ts", "ambientProbe.ts", "ambient.test.ts", "reducedTransparency.ts", "reducedTransparency.test.ts"]) {
+    assert.equal(existsSync(join(import.meta.dirname, name)), false, `${name} 退役文件必须删除`);
+  }
+  assert.equal(existsSync(join(import.meta.dirname, "..", "assets", "ambient-noise.png")), false, "ambient 噪点资源必须删除");
 });
 
-// 反例自证 ①：「移除玻璃」= 删掉 backdrop-filter，必须报红（只剩半透明灰面就是这次要修的缺陷）
-test("反例：删掉 .glass-2 的 backdrop-filter → 报红", () => {
-  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8")
-    .replace(/(\.glass-2 \{[\s\S]*?)-webkit-backdrop-filter[^\n]*\n/, "$1")
-    .replace(/(\.glass-2 \{[\s\S]*?)backdrop-filter: var\(--gosslan-glass-2-blur\);\n/, "$1");
-  const msgs = checkGlassTiers(css).map((i) => i.message);
-  assert.ok(msgs.some((m) => m.includes("没有标准 `backdrop-filter`")), msgs.join("\n"));
-  assert.ok(msgs.some((m) => m.includes("缺少 `-webkit-backdrop-filter`")), msgs.join("\n"));
+test("OS-01 反例：重新加入 ambient CSS 必须红", () => {
+  const src = opaqueSurfaceSources();
+  const issues = checkOpaqueSurfaces({ ...src, css: `${src.css}\n.ambient { position: fixed; }\n` });
+  assert.ok(issues.some((i) => i.message.includes("OS-01") && i.message.includes("ambient")));
 });
 
-// 反例自证 ②：降级块只写 .frost（漏掉 chrome / modal 两档）→ 报红
-test("反例：降低透明度块摘掉 .glass-3 → 报红（modal 档在降级下仍是半透明）", () => {
-  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(
-    /(\.glass-3 \{)\n    background: var\(--gosslan-glass-3-fallback\);\n  \}/,
-    "$1}",
-  );
-  const msgs = checkGlassTiers(css).map((i) => i.message);
-  assert.ok(
-    msgs.some((m) => m.includes("没有 .glass-3") || m.includes("没有实底回退")),
-    msgs.join("\n"),
-  );
+test("OS-01 反例：重新加入玻璃 token / backdrop blur 必须红", () => {
+  const src = opaqueSurfaceSources();
+  for (const css of [
+    `${src.css}\n:root { --gosslan-glass-1-bg: rgba(255,255,255,.5); }\n`,
+    `${src.css}\n.surface-float { backdrop-filter: blur(12px); }\n`,
+  ]) {
+    assert.ok(checkOpaqueSurfaces({ ...src, css }).some((i) => i.message.includes("OS-01")));
+  }
 });
 
-// 反例自证 ③：拿掉「不支持 backdrop-filter」的整块 → 报红
-// ⚠️ 必须锚定 `@supports not ((backdrop-filter` —— 文件里还有一条
-//    `@supports not selector(::-webkit-scrollbar)`（滚动条配色），按 `@supports not` 宽匹配
-//    会先删掉那一条，判据仍然绿，反例就空转了（首版真实踩到）。
-test("反例：删掉 @supports not (backdrop-filter) 降级块 → 报红", () => {
-  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(
-    /@supports not \(\(backdrop-filter[^{]*\{[\s\S]*?\n\}\n/,
-    "",
-  );
-  const msgs = checkGlassTiers(css).map((i) => i.message);
-  assert.ok(msgs.some((m) => m.includes("不支持 backdrop-filter")), msgs.join("\n"));
+test("OS-02 反例：删除 surface 锚点必须红", () => {
+  const src = opaqueSurfaceSources();
+  const css = src.css.replace(".surface-float {", ".surface-float-off {");
+  assert.notEqual(css, src.css, "surface-float 锚点没命中");
+  assert.ok(checkOpaqueSurfaces({ ...src, css }).some((i) => i.message.includes("OS-02") && i.message.includes("surface-float")));
 });
 
-// ---------------- 方案 A「明度阶梯」：实底档只留明度差分，不留第二、三种分界线 ----------------
-//
-// 用户 2026-11-09 实测：`data-reduced-transparency="true"` + `data-ambient="off"` 时，
-// 标题栏 / 左栏 / 列表三处交界对比 1.00:1（回退色直接借用列表色），
-// 而 1px 内描边 + 顶部高光 + 24px 外投影全都还在 ⇒ 界面又脏又糊。
-test("真实的 style.css：实底档 chrome 面走明度阶梯、两条降级路径阴影清零 → 0 条报红", () => {
-  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
-  assert.deepEqual(
-    checkSolidChromeSeparation(css),
-    [],
-    checkSolidChromeSeparation(css)
-      .map((i) => `L${i.line} ${i.message}`)
-      .join("\n"),
-  );
+test("OS-04/05 反例：启动装配重新安装 ambient 必须红", () => {
+  const src = opaqueSurfaceSources();
+  const bootSource = `${src.bootSource}\nimport { installAmbient } from "@/utils/ambient";\ninstallAmbient();\n`;
+  assert.ok(checkOpaqueSurfaces({ ...src, bootSource, runtimeSources: { ...src.runtimeSources, "boot/boot.ts": bootSource } })
+    .some((i) => i.message.includes("OS-04") || i.message.includes("OS-05")));
 });
 
-// 反例 ①：回退色指回列表色 ⇒ 1.00:1，等于没有分界（用户看到的"糊成一块"）。
-test("反例：glass-1 fallback 指回 --gosslan-list → 报红", () => {
-  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(
-    /--gosslan-glass-1-fallback:\s*var\(--gosslan-chrome-solid\);/g,
-    "--gosslan-glass-1-fallback: var(--gosslan-list);",
-  );
-  const msgs = checkSolidChromeSeparation(css).map((i) => i.message);
-  assert.ok(msgs.some((m) => m.includes("--gosslan-chrome-solid")), msgs.join("\n"));
+test("OS-04 反例：运行时源码集合变空必须红", () => {
+  const src = opaqueSurfaceSources();
+  assert.ok(checkOpaqueSurfaces({ ...src, runtimeSources: {} }).some((i) => i.message.includes("OS-04")));
 });
 
-// 反例 ②：应用内降级块没清零 elevation ⇒ 实底上仍压着 24px 投影灰带。
-test("反例：应用内降级块漏掉 --gosslan-glass-1-elevation: none → 报红", () => {
-  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(
-    /html\[data-reduced-transparency="true"\] \{[\s\S]*?\n\}/,
-    (block) => block.replace(/\s*--gosslan-glass-1-elevation: none;/, ""),
-  );
-  const msgs = checkSolidChromeSeparation(css).map((i) => i.message);
-  assert.ok(msgs.some((m) => m.includes("elevation")), msgs.join("\n"));
-});
-
-// 反例 ③：系统媒体查询那条路径漏清零 ⇒ 两条降级路径观感漂移（一条干净一条脏）。
-test("反例：系统 prefers-reduced-transparency 块漏掉 elevation 清零 → 报红", () => {
-  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(
-    /@media \(prefers-reduced-transparency: reduce\) \{[\s\S]*?\n\}/,
-    (block) => block.replace(/\s*--gosslan-glass-1-elevation: none;/, ""),
-  );
-  const msgs = checkSolidChromeSeparation(css).map((i) => i.message);
-  assert.ok(msgs.some((m) => m.includes("prefers-reduced-transparency")), msgs.join("\n"));
+test("OS-06 反例：Rust 设置重新持久化 ambient 必须红", () => {
+  const src = opaqueSurfaceSources();
+  const settingsSource = `${src.settingsSource}\npub ambient_motion: Option<String>,\n`;
+  assert.ok(checkOpaqueSurfaces({ ...src, settingsSource }).some((i) => i.message.includes("OS-06")));
 });
 
 // ---------------- ⑫ 浮层 z 序阶梯：弹窗必须盖住整页下钻页，但不能盖住菜单/预览/toast ----------------
@@ -2601,7 +2543,7 @@ test("自绘标题栏高于一切内容浮层、只低于 Toast（层级从源�
   assert.ok(titleZ < toastZ, `Toast(z-${toastZ}) 压不到标题栏(z-${titleZ}) 之上 ⇒ 顶部那条失败提示会被 caption 挡住`);
 
   // 反空转：① 抬高一档的内容浮层必须被上面那句抓到；② 注释里写的 z-[NN] 不许算数。
-  assert.ok(zsOf('<div class="glass fixed inset-0 z-[200]">').includes(200), "现算取不到内容层级 ⇒ 上面那条比较是摆设");
+  assert.ok(zsOf('<div class="surface-modal fixed inset-0 z-[200]">').includes(200), "现算取不到内容层级 ⇒ 上面那条比较是摆设");
   assert.deepEqual(
     zsOf("<!-- 阶梯里写 z-[200] 只是解释 -->\n/* z-[300] */\n// z-[400]\nconst keep = 'z-[7]';"),
     [7],
@@ -2833,36 +2775,29 @@ test("搜索结果行必须过 previewBody，不许直接铺载荷", () => {
   assert.ok(!/previewBody\(/.test(before), "正向那条也一样，改回去要能红");
 });
 
-// ---------------- ㉘ 自绘菜单必须成对写 frost（.gosslan-menu 自己不带底） ----------------
-//
-// 同一句用户反馈的另一半：搜索面板那两个筛选下拉是透明的。全站六处 `.gosslan-menu` 里
-// 五处写了 `frost`、两处漏了 —— 这种"只少一个类"的缺陷没有任何机器信号，
-// 而它坏的方式是**文字叠在文字上**，比不居中严重。
-test("findMenuWithoutBackdrop 认容器、不认菜单项", () => {
-  const bad = findMenuWithoutBackdrop('<div class="gosslan-menu absolute right-0 top-9 z-20"></div>');
+// ---------------- ㉘ 自绘菜单必须成对写 surface-float ----------------
+test("findMenuWithoutSurface 认容器、不认菜单项", () => {
+  const bad = findMenuWithoutSurface('<div class="gosslan-menu absolute right-0 top-9 z-20"></div>');
   assert.equal(bad.length, 1, "缺底的容器必须报出来");
-  assert.equal(findMenuWithoutBackdrop('<div class="gosslan-menu frost fixed z-[70]"></div>').length, 0);
-  // 菜单项与提示行里也含 "gosslan-menu" 这七个字，按词匹配才不会把它们判成容器
+  assert.equal(findMenuWithoutSurface('<div class="gosslan-menu surface-float fixed z-[70]"></div>').length, 0);
   assert.equal(
-    findMenuWithoutBackdrop(
-      '<button class="gosslan-menu-item"></button>\n<div class="gosslan-menu-hint px-2"></div>',
-    ).length,
+    findMenuWithoutSurface('<button class="gosslan-menu-item"></button>\n<div class="gosslan-menu-hint px-2"></div>').length,
     0,
     "按子串匹配会把菜单项当成容器 ⇒ 全站假红",
   );
 });
 
-test("src 下所有自绘菜单都带了底", () => {
+test("src 下所有自绘菜单都带了不透明底", () => {
   const srcDir = join(import.meta.dirname, "..");
   const files = collectVueFiles(srcDir);
   assert.ok(files.length > 20, `应扫描到全部组件，实际 ${files.length} 个`);
   const bad: string[] = [];
   for (const f of files) {
-    for (const issue of findMenuWithoutBackdrop(readFileSync(f, "utf8"))) {
+    for (const issue of findMenuWithoutSurface(readFileSync(f, "utf8"))) {
       bad.push(`${f.slice(srcDir.length + 1).replaceAll("\\", "/")}:${issue.line}  ${issue.message}`);
     }
   }
-  assert.deepEqual(bad, [], `发现透明得能看见底下一层的自绘菜单：\n${bad.join("\n")}`);
+  assert.deepEqual(bad, [], `发现没有不透明底的自绘菜单：\n${bad.join("\n")}`);
 });
 
 // ---------------- ㉙ 看板行首那两枚图标三档一律画（优先级与类型各一枚） ----------------
@@ -3298,10 +3233,10 @@ test("㊱ 真实树：BaseModal 的外壳层确实读了 window-safe-top，且�
     `BaseModal 的 class 属性里只数到 ${safeHits} 处读 window-safe-top，外壳那两层（遮罩 + 滚动层）都要让开`);
 
   // 卡片高度也要扣掉安全区，否则矮视口下 max-h 仍按屏幕高算，底部会被挤出可视区
-  // 2026-11-05：卡片的阴影/材质从 `.elevated` 换成 `.glass-3`（玻璃三档的 modal 档），
+  // 卡片的阴影/材质走 `.surface-modal`（不透明 modal 档），
   // 这里按"卡片材质类"取那一行，判据意图不变（仍要求卡片自己读 safe-top / my-auto）。
-  const cardCls = allClassText.find((c) => c.includes("glass-3") || c.includes("elevated"));
-  assert.ok(cardCls, "BaseModal 里必须有一个卡片元素（glass-3 或 elevated）");
+  const cardCls = allClassText.find((c) => c.includes("surface-modal"));
+  assert.ok(cardCls, "BaseModal 里必须有一个 surface-modal 卡片元素");
   assert.ok(cardCls.includes("max-h-[calc(100vh-var(--gosslan-safe-top)"),
     "卡片 max-h 必须扣掉安全区：`calc(100vh - var(--gosslan-window-safe-top) - 2rem)`");
 
@@ -3802,32 +3737,18 @@ test("outline：真实树只剩 SecondaryBtn（分母现算）", () => {
 test(".elevated 不得回归（含反例自证）", () => {
   const cssPath = join(import.meta.dirname, "..", "style.css");
   const css = readFileSync(cssPath, "utf8");
-  assert.ok(css.includes(".glass-1 {"), "style.css 读取失败/路径漂了 ⇒ 这条绿不算数");
+  assert.ok(css.includes(".surface-chrome {"), "style.css 读取失败/路径漂了 ⇒ 这条绿不算数");
   const re = /^\.elevated\s*\{/m;
   assert.equal(re.test(css), false, ".elevated 已无消费方（全仓零引用），删掉后不要再加回来");
   // 反例自证：把规则加回来必须判红，避免这条判据空转。
   assert.equal(re.test(".elevated {\n  box-shadow: var(--gosslan-shadow);\n}"), true);
 });
 
-test("减少透明：应用内开关必须复用系统降级的实底 token（不另造一套）", () => {
-  const css = readFileSync(join(import.meta.dirname, "..", "style.css"), "utf8");
-  const at = css.indexOf('html[data-reduced-transparency="true"] {');
-  assert.ok(at > 0, "缺少应用内开关的样式块 ⇒ WKWebView 上开关不会退实底");
-  const block = css.slice(at, css.indexOf("}", at) + 1);
-  for (const n of [1, 2, 3]) {
-    assert.match(
-      block,
-      new RegExp(`--gosslan-glass-${n}-bg:\\s*var\\(--gosslan-glass-${n}-fallback\\)`),
-      `玻璃 ${n} 档必须复用已有的实底 token（--gosslan-glass-${n}-fallback），不许另写颜色`,
-    );
-    assert.match(
-      block,
-      new RegExp(`--gosslan-glass-${n}-blur:\\s*none`),
-      `玻璃 ${n} 档必须去模糊`,
-    );
+test("减少透明设置已退役：源码与词典都不得保留开关/死键", () => {
+  const root = join(import.meta.dirname, "..");
+  for (const rel of ["components/settings/AppearanceSection.vue", "stores/useAppStore.ts", "i18n/locales/zh-cn.ts", "i18n/locales/en-us.ts"]) {
+    assert.doesNotMatch(readFileSync(join(root, rel), "utf8"), /reducedTransparency|reduced_transparency|settings\.appearance\.ambient|diag\.bg/, rel);
   }
-  // 反例自证：写死 rgba 就等于另造一套，必须判红。
-  assert.equal(/--gosslan-glass-1-bg:\s*rgba/.test(block), false);
 });
 
 
@@ -4748,10 +4669,6 @@ function domPhase(opts: string): "capture" | "bubble" | "dyn" {
  */
 const DOM_ONE_SHOT_FILES: { file: string; who: string }[] = [
   { file: "boot/boot.ts", who: "启动期全局错误上报与 boot 卸载：早于任何组件，活到窗口关闭" },
-  {
-    file: "utils/ambient.ts",
-    who: "环境动态层：installed 旗标保证每窗口只装一次，visibilitychange / resize 活到窗口关闭（没有第二次挂载）",
-  },
   { file: "i18n/index.ts", who: "系统语言变化监听：模块单例，一份窗口一个" },
   { file: "composables/useBackLayer.ts", who: "popstate 由 installed 旗标保证全窗只挂一次" },
   {
@@ -6059,7 +5976,7 @@ test("无效路径参数有明确回退（不是 UI 空态挂着错 URL）", () 
   const layout = readFileSync(join(import.meta.dirname, "..", "layouts", "ResponsiveLayout.vue"), "utf8");
   assert.match(layout, /function isKnownConversation\(/, "会话深链没有存在性判据");
   assert.match(layout, /if \(!chat\.initialized\) return;/, "会话深链在首轮数据前就判/开");
-  assert.match(layout, /if \(!chat\.friendsLoaded\) return;/, "好友表失败时仍把深链判成不存在");
+  assert.match(layout, /if \(!chat\.friendsLoaded \|\| !chat\.groupsLoaded\) return;/, "资料表失败时仍把深链判成不存在");
   assert.match(layout, /const canJudge =/, "会话深链没有“两表都成功读过”的判据");
   assert.match(layout, /chat\.conversationsLoaded && chat\.groupsLoaded/, "群深链没有要求会话+群表");
   assert.match(layout, /chat\.conversationsLoaded && chat\.friendsLoaded/, "单聊深链没有要求会话+好友表");
@@ -6074,7 +5991,7 @@ test("无效路径参数有明确回退（不是 UI 空态挂着错 URL）", () 
   assert.match(friendBranch, /router\.replace\(\{ name: "contacts" \}\)/, "无效好友没有回通讯录");
   // 「自己」不是自己的好友，但它是**合法**的资料页对象（用户 2026-10-23：点联系人里自己那行
   // 被弹回通讯录并提示"内容不存在"）。这一档与会话那一档必须同一个口径。
-  assert.match(friendBranch, /id !== app\.device\?\.device_id/, "好友深链把「自己」当不存在弹回通讯录");
+  assert.match(friendBranch, /resolveProfileTarget\(id\)/, "好友/非好友深链没有走统一对象解析");
   assert.match(layout, /if \(id === app\.device\?\.device_id\) return true;/, "会话存在性判据不再认自聊 id");
   const fav = readFileSync(join(import.meta.dirname, "..", "components", "FavoritePanel.vue"), "utf8");
   assert.match(fav, /loadedOnce/, "收藏无效参数判据没有等待首轮读取");
@@ -6533,6 +6450,44 @@ test("真实仓里切段循环只在家里，且三个渲染件都接上了那�
     // 直接 import 切分原语 = 又打算自己拼一遍；家接上之后这两个 import 都该消失。
     assert.ok(!/from "@\/utils\/(emoji|linkify)"/.test(src), `${c} 还在自己 import 切分原语`);
   }
+});
+
+test("与我相关高亮统一使用 mention-token--self，普通 @不复用高亮", () => {
+  const srcDir = join(import.meta.dirname, "..");
+  const token = readFileSync(join(srcDir, "components/message/MentionToken.vue"), "utf8");
+  assert.match(token, /'mention-token--self': self/, "共享提及件没有按 self 切高亮");
+  assert.match(token, /:style="self \? undefined/, "@我高亮不能被气泡 inline 色覆盖");
+  for (const rel of [
+    "components/message/MentionText.vue",
+    "components/message/MessageTextBubble.vue",
+    "components/message/MessageContentModal.vue",
+  ]) {
+    const src = readFileSync(join(srcDir, rel), "utf8");
+    assert.match(src, /<MentionToken\b/, `${rel} 没有复用共享提及件`);
+    assert.doesNotMatch(src, /class="mention-token"/, `${rel} 又手写了一份提及样式`);
+  }
+  for (const rel of [
+    "components/TodoCardBubble.vue",
+    "components/TodoDetailFields.vue",
+    "components/GroupTasksBoard.vue",
+    "components/MessageItem.vue",
+  ]) {
+    const src = readFileSync(join(srcDir, rel), "utf8");
+    assert.match(src, /mention-token--self/, `${rel} 的与我相关提示没有走高亮`);
+  }
+});
+
+test("非好友资料：统一 resolver 覆盖 peer/群成员/共同群，路由不再只认好友表", () => {
+  const srcDir = join(import.meta.dirname, "..");
+  const opener = readFileSync(join(srcDir, "composables/useOpenProfile.ts"), "utf8");
+  assert.match(opener, /function resolveProfileTarget/, "缺统一资料对象解析");
+  assert.match(opener, /chat\.peers\.find/, "已知 peer 不能打开资料");
+  assert.match(opener, /group\.members\.includes\(id\)/, "仅群成员线索不能打开资料");
+  assert.match(opener, /commonGroups/, "共同群没有从当前群关系派生");
+  assert.doesNotMatch(opener, /if \(!chat\.friends\.some[\s\S]{0,160}?return false;/, "非好友又被好友表一票否决");
+  const layout = readFileSync(join(srcDir, "layouts/ResponsiveLayout.vue"), "utf8");
+  assert.equal((layout.match(/resolveProfileTarget\(/g) ?? []).length >= 3, true, "两处 watcher 与打开入口没有共用 resolver");
+  assert.doesNotMatch(layout, /!chat\.friends\.some\(\(f\) => f\.device_id === id\)/, "深链校验仍只认好友表");
 });
 
 // ---------------- @提及淡底配方只有一个家（DUP-07） ----------------
@@ -7150,118 +7105,25 @@ test("添加好友页：复制邀请常驻 + 整行灰显 + 邀请文案不承�
 });
 
 
-// ---------------- AM：环境动态层（docs/design-language/ambient-motion.md） ----------------
+// ---------------- 非 ambient 动效：涟漪契约继续保留 ----------------
 
-function ambientCss() {
-  return readFileSync(join(import.meta.dirname, "..", "style.css"), "utf8");
-}
-
-function ambientSources() {
-  return {
-    css: ambientCss(),
-    ambientSource: readFileSync(join(import.meta.dirname, "..", "utils", "ambient.ts"), "utf8"),
-    capabilitySource: readFileSync(join(import.meta.dirname, "..", "utils", "ambientCapability.ts"), "utf8"),
-    rippleSource: readFileSync(join(import.meta.dirname, "..", "directives", "pressRipple.ts"), "utf8"),
-  };
-}
-
-test("AM-01…13：现树 style.css + 两个实现文件必须 0 条报红", () => {
-  assert.deepEqual(checkAmbientMotion(ambientSources()), []);
-  // 防空转：AM-17 的两份文件真被扫到了（删文件/改名时上面那条会变绿）
-  const src = ambientSources();
-  assert.match(src.capabilitySource, /REDUCED_TRANSPARENCY_QUERY/);
-  assert.match(src.ambientSource, /readAmbientCapability\(/);
+test("涟漪仍使用 560ms 令牌与显式指令，reduce 下关闭", () => {
+  const css = readFileSync(join(import.meta.dirname, "..", "style.css"), "utf8");
+  const ripple = readFileSync(join(import.meta.dirname, "..", "directives", "pressRipple.ts"), "utf8");
+  assert.match(css, /\.press-ripple[\s\S]*animation:\s*press-ripple-in\s+var\(--gosslan-duration-ripple\)/);
+  assert.match(css, /--gosslan-duration-ripple:\s*560ms/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.press-ripple\s*\{\s*display:\s*none\s*!important;\s*\}\s*\}/);
+  assert.doesNotMatch(ripple, /dataset\.ambient|installAmbient/);
+  assert.match(ripple, /active\.length\s*>=\s*2/);
 });
 
-test("AM-03 反例自证：把关键帧里的 transform 换成 filter: blur() 必须红", () => {
-  const css = ambientCss().replace(
-    /(@keyframes ambient-drift-a\s*\{\s*from\s*\{\s*)transform/,
-    "$1filter: blur(8px);\n    transform",
-  );
-  const issues = checkAmbientMotion({ ...ambientSources(), css });
-  assert.ok(issues.some((x) => x.message.includes("AM-03")), `期望 AM-03 报红，实际：${JSON.stringify(issues)}`);
-});
-
-test("AM-01 反例自证：加第 5 团必须红", () => {
-  const css = `${ambientCss()}\n.ambient-blob--e { width: 10vw; height: 10vh; }\n`;
-  const issues = checkAmbientMotion({ ...ambientSources(), css });
-  assert.ok(issues.some((x) => x.message.includes("AM-01")), `期望 AM-01 报红，实际：${JSON.stringify(issues)}`);
-});
-
-test("AM-05 反例自证：删掉 visibilitychange 监听必须红", () => {
-  const src = ambientSources();
-  const ambientSource = src.ambientSource.replace(/document\.addEventListener\("visibilitychange", syncHidden\);/, "");
-  const issues = checkAmbientMotion({ ...src, ambientSource });
-  assert.ok(issues.some((x) => x.message.includes("AM-05")), `期望 AM-05 报红，实际：${JSON.stringify(issues)}`);
-});
-
-test("AM-06 反例自证：reduce 档只改时长不冻结必须红", () => {
-  const css = ambientCss().replace(/animation: none !important;/g, "animation-duration: 30s !important;");
-  const issues = checkAmbientMotion({ ...ambientSources(), css });
-  assert.ok(issues.some((x) => x.message.includes("AM-06")), `期望 AM-06 报红，实际：${JSON.stringify(issues)}`);
-});
-
-test("AM-06 反例自证：reduce 冻结块不再给软件显式选择让位必须红", () => {
-  const css = ambientCss().replace(
-    'html:not([data-ambient-motion="force"]) .ambient-blob',
-    ".ambient-blob",
-  );
-  const issues = checkAmbientMotion({ ...ambientSources(), css });
-  assert.ok(issues.some((x) => x.message.includes("AM-06")), `期望 AM-06 报红，实际：${JSON.stringify(issues)}`);
-});
-
-test("AM-07 反例自证：把 prefers-reduced-transparency 塞回隐藏块必须红", () => {
-  const css = ambientCss().replace(
-    "@media (prefers-contrast: more), (forced-colors: active) {",
-    "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {",
-  );
-  const issues = checkAmbientMotion({ ...ambientSources(), css });
-  assert.ok(
-    issues.some((x) => x.message.includes("AM-07") && x.message.includes("prefers-reduced-transparency")),
-    `期望 AM-07 报红，实际：${JSON.stringify(issues)}`,
-  );
-});
-
-test("AM-07 反例自证：整套隐藏 .ambient 的媒体块删掉必须红", () => {
-  const css = ambientCss().replace(
-    "@media (prefers-contrast: more), (forced-colors: active) {\n  .ambient {\n    display: none !important;\n  }\n}",
-    "",
-  );
-  const issues = checkAmbientMotion({ ...ambientSources(), css });
-  assert.ok(issues.some((x) => x.message.includes("AM-07")), `期望 AM-07 报红，实际：${JSON.stringify(issues)}`);
-});
-
-test("AM-17 反例自证：能力闸被绕开（ambient.ts 直接拼透明查询）必须红", () => {
-  const src = ambientSources();
-  const ambientSource = src.ambientSource.replaceAll(
-    "readAmbientCapability()",
-    "window.matchMedia('(prefers-reduced-transparency: reduce)').matches ? 1 : 0",
-  );
-  const issues = checkAmbientMotion({ ...src, ambientSource });
-  assert.ok(
-    issues.some((x) => x.message.includes("AM-17")),
-    `期望 AM-17 报红，实际：${JSON.stringify(issues)}`,
-  );
-});
-
-test("AM-17 反例自证：能力闸少问 -webkit- 前缀必须红", () => {
-  const src = ambientSources();
-  const capabilitySource = src.capabilitySource.replace('supports("-webkit-backdrop-filter", "blur(2px)")', "false");
-  const issues = checkAmbientMotion({ ...src, capabilitySource });
-  assert.ok(
-    issues.some((x) => x.message.includes("AM-17") && x.message.includes("-webkit-backdrop-filter")),
-    `期望 AM-17 报红，实际：${JSON.stringify(issues)}`,
-  );
-});
-
-test("AM-06 反例自证：force 改回按用户设置写（能力落 off 时仍写 force）必须红", () => {
-  const src = ambientSources();
-  const ambientSource = src.ambientSource.replace(
-    /dataset\.ambientMotion\s*=\s*res\.mode\s*===\s*"drift"\s*\?\s*"force"/,
-    'dataset.ambientMotion = setting === "drift" ? "force"',
-  );
-  const issues = checkAmbientMotion({ ...src, ambientSource });
-  assert.ok(issues.some((x) => x.message.includes("AM-06")), `期望 AM-06 报红，实际：${JSON.stringify(issues)}`);
+test("涟漪反例：删掉 reduce 关闭或同屏上限必须红", () => {
+  const css = readFileSync(join(import.meta.dirname, "..", "style.css"), "utf8");
+  const ripple = readFileSync(join(import.meta.dirname, "..", "directives", "pressRipple.ts"), "utf8");
+  const noReduce = css.replace(/(@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*)\.press-ripple\s*\{\s*display:\s*none\s*!important;\s*\}/, "$1");
+  assert.notEqual(noReduce, css, "reduce 涟漪锚点没命中");
+  assert.doesNotMatch(noReduce, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.press-ripple\s*\{\s*display:\s*none\s*!important;\s*\}\s*\}/);
+  assert.doesNotMatch(ripple.replace("active.length >= 2", "active.length >= 99"), /active\.length\s*>=\s*2/);
 });
 
 // ---------------- SK：消息骨架静态化（2026-11-06 阶段 5 裁决） ----------------
@@ -7551,8 +7413,8 @@ test("CS-01 反例自证：把外壳涂成实色 / 加分隔线 / 删实测让�
   const { chatWindow, composer, styleCss } = composerSources();
   // 2026-11-07 用户口径：输入区与消息区必须连成一块 —— 任何第二层底都要红。
   const painted = chatWindow.replace(
-    "class=\"ambient-canvas-child absolute inset-x-0 bottom-0 z-20 bg-transparent px-4 pt-2\"",
-    "class=\"ambient-canvas-child absolute inset-x-0 bottom-0 z-20 bg-[var(--gosslan-bg)] px-4 pt-2\"",
+    "class=\"absolute inset-x-0 bottom-0 z-20 bg-transparent px-4 pt-2\"",
+    "class=\"absolute inset-x-0 bottom-0 z-20 bg-[var(--gosslan-bg)] px-4 pt-2\"",
   );
   assert.notEqual(painted, chatWindow, "锚点没命中：输入区外壳的 class 变了形状");
   assert.ok(
@@ -7606,8 +7468,8 @@ test("CS-02 反例自证：输入卡去掉 22px 圆角 / 圆角值漂回 10px / 
   );
 });
 
-// ---------------- AC：背景动效下「该透却没透」的 chrome / float 面 ----------------
-function ambientChromeSources() {
+// ---------------- AC：不透明 chrome / float / modal 表面 ----------------
+function opaqueChromeSources() {
   const srcDir = join(import.meta.dirname, "..");
   return {
     chatHeader: readFileSync(join(srcDir, "components", "chat", "ChatHeader.vue"), "utf8"),
@@ -7627,96 +7489,73 @@ function ambientChromeSources() {
   };
 }
 
-test("AC-01..06：现树里 chrome 面参与薄纱、悬浮件走 frost、无硬编码纯白", () => {
-  const issues = checkAmbientChromeSurfaces(ambientChromeSources());
+test("AC-01..06：现树 chrome 面不透明、悬浮件走 surface-float、无硬编码纯白", () => {
+  const issues = checkOpaqueChromeSurfaces(opaqueChromeSources());
   assert.deepEqual(issues, [], issues.map((i) => `L${i.line} ${i.message}`).join("\n"));
 });
 
 // ---- AC-09..13（2026-11-05 第三轮）：sticky 条、搜索两列、设置卡片、移动 TabBar ----
-test("AC-09 反例自证：删掉一条 sticky 降级必须红", () => {
-  const src = ambientChromeSources();
-  // 只留基线，把 @supports not 那一条摘掉
-  const broken = src.styleCss.replace(
-    /@supports not \(\(backdrop-filter[\s\S]*?\n\}\n/,
-    "",
-  );
-  assert.notEqual(broken, src.styleCss, "锚点没命中：style.css 的 @supports not 块形状变了");
-  assert.ok(
-    checkAmbientChromeSurfaces({ ...src, styleCss: broken }).some((i) => i.message.includes("AC-09")),
-    "少一条降级必须报 AC-09",
-  );
-});
-
-test("AC-09 反例自证：把 sticky 基线改成纯色必须红", () => {
-  const src = ambientChromeSources();
-  const broken = src.styleCss.replace(
-    "background: color-mix(in srgb, var(--gosslan-list) 72%, transparent);",
-    "background: var(--gosslan-list);",
-  );
-  assert.notEqual(broken, src.styleCss, "锚点没命中：sticky 基线色写法变了");
-  assert.ok(
-    checkAmbientChromeSurfaces({ ...src, styleCss: broken }).some((i) => i.message.includes("AC-09")),
-    "基线退回实色必须报 AC-09",
-  );
+test("AC-09 反例自证：sticky 条恢复透明或模糊必须红", () => {
+  const src = opaqueChromeSources();
+  for (const broken of [
+    src.styleCss.replace(".gosslan-sticky-veil {\n  background: var(--gosslan-list);", ".gosslan-sticky-veil {\n  background: transparent;"),
+    `${src.styleCss}\n.gosslan-sticky-veil { backdrop-filter: blur(8px); }\n`,
+  ]) {
+    assert.ok(checkOpaqueChromeSurfaces({ ...src, styleCss: broken }).some((i) => i.message.includes("AC-09")));
+  }
 });
 
 test("AC-10 反例自证：字母分组条退回 list 实底必须红", () => {
-  const src = ambientChromeSources();
+  const src = opaqueChromeSources();
   const broken = src.conversationList.replace(
     "gosslan-sticky-veil sticky top-0",
     "bg-[var(--gosslan-list)] sticky top-0",
   );
   assert.notEqual(broken, src.conversationList, "锚点没命中：字母分组条类名变了");
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, conversationList: broken }).some((i) => i.message.includes("AC-10")),
+    checkOpaqueChromeSurfaces({ ...src, conversationList: broken }).some((i) => i.message.includes("AC-10")),
     "分组条退回实底必须报 AC-10",
   );
 });
 
-test("AC-11 反例自证：搜索两列加回实底必须红", () => {
-  const src = ambientChromeSources();
-  const broken = src.searchDialog.replace(
-    "desktop:md:w-[240px] desktop:md:border-b-0 desktop:md:border-r",
-    "desktop:md:w-[240px] desktop:md:border-b-0 desktop:md:border-r bg-[var(--gosslan-list)]",
-  );
-  assert.notEqual(broken, src.searchDialog, "锚点没命中：左列类名变了");
-  assert.ok(
-    checkAmbientChromeSurfaces({ ...src, searchDialog: broken }).some((i) => i.message.includes("AC-11")),
-    "两列加回实底必须报 AC-11",
-  );
+test("AC-11 反例自证：搜索对话框恢复旧玻璃类必须红", () => {
+  const src = opaqueChromeSources();
+  const broken = src.searchDialog.replace("surface-float gosslan-menu", "glass-3 gosslan-menu");
+  assert.notEqual(broken, src.searchDialog, "锚点没命中：搜索菜单表面类变了");
+  assert.ok(checkOpaqueChromeSurfaces({ ...src, searchDialog: broken }).some((i) => i.message.includes("AC-11")));
 });
 
 test("AC-12 反例自证：把设置卡片改成透明必须红", () => {
-  const src = ambientChromeSources();
+  const src = opaqueChromeSources();
   const broken = src.settingsGroup.replace("bg-[var(--gosslan-panel)]", "");
   assert.notEqual(broken, src.settingsGroup, "锚点没命中：SettingsGroup 的面板底色变了");
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, settingsGroup: broken }).some((i) => i.message.includes("AC-12")),
+    checkOpaqueChromeSurfaces({ ...src, settingsGroup: broken }).some((i) => i.message.includes("AC-12")),
     "设置卡片被改成透明必须报 AC-12",
   );
 });
 
-test("AC-13 反例自证：TabBar 退回实底必须红；死开关 data-frost 不得复活（M-7）", () => {
-  const src = ambientChromeSources();
-  const solidTabbar = src.responsiveLayout.replace(
-    "safe-bottom frost tabbar-chrome absolute",
-    "safe-bottom bg-[var(--gosslan-panel)] absolute",
+test("AC-13 反例自证：TabBar 丢掉 surface-chrome 必须红；旧开关不得复活", () => {
+  const src = opaqueChromeSources();
+  const noSurface = src.responsiveLayout.replace(
+    "safe-bottom surface-chrome absolute",
+    "safe-bottom absolute",
   );
-  assert.notEqual(solidTabbar, src.responsiveLayout, "锚点没命中：TabBar 类名变了");
+  assert.notEqual(noSurface, src.responsiveLayout, "锚点没命中：TabBar 类名变了");
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, responsiveLayout: solidTabbar }).some((i) => i.message.includes("AC-13")),
-    "TabBar 退回实底必须报 AC-13",
+    checkOpaqueChromeSurfaces({ ...src, responsiveLayout: noSurface }).some((i) => i.message.includes("AC-13")),
+    "TabBar 丢掉不透明 chrome 档必须报 AC-13",
   );
   // M-7：`html[data-frost="off"]` 无入口已删除；谁把它加回 CSS 都必须红。
   const revived = `${src.styleCss}\nhtml[data-frost="off"] .frost { backdrop-filter: none; }\n`;
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, styleCss: revived }).some((i) => i.message.includes("data-frost")),
+    checkOpaqueChromeSurfaces({ ...src, styleCss: revived }).some((i) => i.message.includes("data-frost")),
     "死开关复活必须报",
   );
 });
 
 test("AC-14 反例自证：分栏线退回发丝线 / 扩散到别处 / 动全站 token 必须红", () => {
-  const src = ambientChromeSources();
+  const src = opaqueChromeSources();
   const backToHairline = src.searchDialog.replace(
     "border-b border-[var(--gosslan-divider-strong)]",
     "border-b border-[var(--gosslan-divider)]",
@@ -7726,23 +7565,23 @@ test("AC-14 反例自证：分栏线退回发丝线 / 扩散到别处 / 动全�
   assert.notEqual(backToHairline, src.searchDialog, "锚点没命中：左列分隔线 token 变了");
   assert.notEqual(globalDivider, src.styleCss, "锚点没命中：全站发丝线定义变了");
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, searchDialog: backToHairline }).some((i) =>
+    checkOpaqueChromeSurfaces({ ...src, searchDialog: backToHairline }).some((i) =>
       i.message.includes("AC-14"),
     ),
     "分栏线退回发丝线必须报 AC-14",
   );
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, dividerStrongUsers: leaked }).some((i) => i.message.includes("AC-14")),
+    checkOpaqueChromeSurfaces({ ...src, dividerStrongUsers: leaked }).some((i) => i.message.includes("AC-14")),
     "强分隔线扩散到别的组件必须报 AC-14",
   );
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, styleCss: globalDivider }).some((i) => i.message.includes("AC-14")),
+    checkOpaqueChromeSurfaces({ ...src, styleCss: globalDivider }).some((i) => i.message.includes("AC-14")),
     "改全站发丝线必须报 AC-14",
   );
 });
 
 test("AC-15 反例自证：摘掉 pane-under-chat / 改回 visible / 删延迟 / 只改一边镜像 必须红", () => {
-  const src = ambientChromeSources();
+  const src = opaqueChromeSources();
   const noClass = src.responsiveLayout.replace("pane-under-chat'", "''");
   const halfMirror = src.responsiveLayout.replace(
     "mobileView === 'chat' || favoritesOpen\n            ? 'pane-under-chat'",
@@ -7762,27 +7601,27 @@ test("AC-15 反例自证：摘掉 pane-under-chat / 改回 visible / 删延迟 /
   assert.notEqual(toVisible, src.styleCss, "锚点没命中：`visibility` 那行变了");
   assert.notEqual(noDelay, src.styleCss, "锚点没命中：visibility 的延迟那行变了");
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, responsiveLayout: noClass }).some((i) => i.message.includes("AC-15")),
+    checkOpaqueChromeSurfaces({ ...src, responsiveLayout: noClass }).some((i) => i.message.includes("AC-15")),
     "摘掉 `pane-under-chat`（=退回穿透缺陷）必须报 AC-15",
   );
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, responsiveLayout: halfMirror }).some((i) =>
+    checkOpaqueChromeSurfaces({ ...src, responsiveLayout: halfMirror }).some((i) =>
       i.message.includes("AC-15"),
     ),
     "只改列表/主区一边的判据必须报 AC-15",
   );
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, styleCss: toVisible }).some((i) => i.message.includes("AC-15")),
+    checkOpaqueChromeSurfaces({ ...src, styleCss: toVisible }).some((i) => i.message.includes("AC-15")),
     "把 `visibility: hidden` 改回 visible 必须报 AC-15",
   );
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, styleCss: noDelay }).some((i) => i.message.includes("AC-15")),
+    checkOpaqueChromeSurfaces({ ...src, styleCss: noDelay }).some((i) => i.message.includes("AC-15")),
     "删掉 visibility 的延迟（吃掉 push/pop 视差）必须报 AC-15",
   );
 });
 
 test("AC-15 反例自证②：转场裁剪是第二层判据，删/改/颠倒顺序都必须红", () => {
-  const src = ambientChromeSources();
+  const src = opaqueChromeSources();
   const noParallaxClass = src.responsiveLayout.replace("paneAnimate ? 'pane-parallax ' : ''", "''");
   const instantParallax = src.responsiveLayout.replace(
     "paneAnimate ? 'pane-parallax ' : ''",
@@ -7807,7 +7646,7 @@ test("AC-15 反例自证②：转场裁剪是第二层判据，删/改/颠倒顺
   assert.notEqual(noParallaxRule, src.styleCss, "锚点没命中：`.pane-parallax` 规则名变了");
   assert.notEqual(reordered, src.styleCss, "锚点没命中：两条规则顺序没被换动（构造失败）");
   const ac15 = (s: { responsiveLayout?: string; styleCss?: string }) =>
-    checkAmbientChromeSurfaces({ ...src, ...s }).some((i) => i.message.includes("AC-15"));
+    checkOpaqueChromeSurfaces({ ...src, ...s }).some((i) => i.message.includes("AC-15"));
   assert.ok(ac15({ responsiveLayout: noParallaxClass }), "摘掉 `pane-parallax`（=转场期间整片透出）必须报 AC-15");
   assert.ok(ac15({ responsiveLayout: instantParallax }), "`pane-parallax` 不跟 `paneAnimate` 必须报 AC-15");
   assert.ok(ac15({ styleCss: noClip }), "删掉 `.pane-under-chat` 的裁剪必须报 AC-15");
@@ -7816,29 +7655,29 @@ test("AC-15 反例自证②：转场裁剪是第二层判据，删/改/颠倒顺
   assert.ok(ac15({ styleCss: reordered }), "把 `.pane-parallax` 排到 `.pane-under-chat` 之后（0 端覆盖裁剪档）必须报 AC-15");
 });
 
-test("AC-01 反例自证：把顶部栏的 ambient-canvas-child 摘掉必须红", () => {
-  const src = ambientChromeSources();
+test("AC-01 反例自证：把顶部栏的 ambient 画布类加回来必须红", () => {
+  const src = opaqueChromeSources();
   const reverted = src.chatHeader.replace(
-    'class="ambient-canvas-child flex shrink-0 items-center justify-between',
     'class="flex shrink-0 items-center justify-between',
+    'class="ambient-canvas-child flex shrink-0 items-center justify-between',
   );
   assert.notEqual(reverted, src.chatHeader, "锚点没命中：ChatHeader 顶栏类名变了形状");
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, chatHeader: reverted }).some(
-      (i) => i.message.includes("AC-01") && i.message.includes("ambient-canvas-child"),
+    checkOpaqueChromeSurfaces({ ...src, chatHeader: reverted }).some(
+      (i) => i.message.includes("AC-01") && i.message.includes("ambient"),
     ),
-    "顶部栏退回实色必须报 AC-01",
+    "顶部栏恢复 ambient 画布类必须报 AC-01",
   );
 });
 
 test("AC-06 反例自证：把某处改回 `bg-[#fff]` 必须红（用户点名的纯白写法）", () => {
-  const src = ambientChromeSources();
+  const src = opaqueChromeSources();
   const reverted = src.chatHeader.replace(
-    'class="ambient-canvas-child flex shrink-0',
-    'class="ambient-canvas-child bg-[#fff] flex shrink-0',
+    'class="flex shrink-0',
+    'class="bg-[#fff] flex shrink-0',
   );
   assert.notEqual(reverted, src.chatHeader, "锚点没命中：ChatHeader 顶栏类名变了形状");
-  const issues = checkAmbientChromeSurfaces({ ...src, chatHeader: reverted });
+  const issues = checkOpaqueChromeSurfaces({ ...src, chatHeader: reverted });
   assert.ok(
     issues.some((i) => i.message.includes("AC-06") && i.message.includes("bg-[#fff]")),
     `期望 AC-06 因 bg-[#fff] 报红，实际：${JSON.stringify(issues)}`,
@@ -7846,42 +7685,42 @@ test("AC-06 反例自证：把某处改回 `bg-[#fff]` 必须红（用户点名�
 });
 
 test("AC-03 反例自证：把「回到最新」改回面板实底必须红", () => {
-  const src = ambientChromeSources();
+  const src = opaqueChromeSources();
   const reverted = src.backToLatest.replace(
-    'class="frost absolute bottom-4',
+    'class="surface-float absolute bottom-4',
     'class="absolute bottom-4 border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] shadow-lg',
   );
   assert.notEqual(reverted, src.backToLatest, "锚点没命中：BackToLatestButton 类名变了形状");
   assert.ok(
-    checkAmbientChromeSurfaces({ ...src, backToLatest: reverted }).some(
-      (i) => i.message.includes("AC-03") && i.message.includes("gosslan-panel"),
+    checkOpaqueChromeSurfaces({ ...src, backToLatest: reverted }).some(
+      (i) => i.message.includes("AC-03") && i.message.includes("surface-float"),
     ),
-    "悬浮件退回面板实底必须报 AC-03",
+    "悬浮件丢掉不透明 float 档必须报 AC-03",
   );
 });
 
-test("AC-07 反例自证：把「新的朋友」页头改回裸铺 chat 色必须红", () => {
-  const src = ambientChromeSources();
+test("AC-07 反例自证：把「新的朋友」页头的 ambient 类加回来必须红", () => {
+  const src = opaqueChromeSources();
   const reverted = src.responsiveLayout.replace(
-    'class="ambient-canvas-child flex shrink-0 items-center border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)] px-4"',
     'class="flex shrink-0 items-center border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)] px-4"',
+    'class="ambient-canvas-child flex shrink-0 items-center border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)] px-4"',
   );
   assert.notEqual(reverted, src.responsiveLayout, "锚点没命中：新的朋友页头类名变了形状");
-  const issues = checkAmbientChromeSurfaces({ ...src, responsiveLayout: reverted });
+  const issues = checkOpaqueChromeSurfaces({ ...src, responsiveLayout: reverted });
   assert.ok(
     issues.some((i) => i.message.includes("AC-07")),
     `期望 AC-07 报红，实际：${JSON.stringify(issues)}`,
   );
 });
 
-test("AC-08 反例自证：把时间分割线的条件薄纱摘掉必须红", () => {
-  const src = ambientChromeSources();
+test("AC-08 反例自证：把时间分割线的 ambient 条件类加回来必须红", () => {
+  const src = opaqueChromeSources();
   const reverted = src.messageItem.replace(
-    ':class="tintOn ? \'\' : \'ambient-canvas-child\'"',
-    "",
+    '      data-time-divider\n',
+    '      data-time-divider\n      :class="tintOn ? \'\' : \'ambient-canvas-child\'"\n',
   );
-  assert.notEqual(reverted, src.messageItem, "锚点没命中：MessageItem 分割线条件类名变了形状");
-  const issues = checkAmbientChromeSurfaces({ ...src, messageItem: reverted });
+  assert.notEqual(reverted, src.messageItem, "锚点没命中：MessageItem 时间分割线变了形状");
+  const issues = checkOpaqueChromeSurfaces({ ...src, messageItem: reverted });
   assert.ok(
     issues.some((i) => i.message.includes("AC-08") && i.message.includes("showTimeDivider")),
     `期望 AC-08 报红，实际：${JSON.stringify(issues)}`,
@@ -9160,7 +8999,7 @@ test("M-6：@成员下拉上限收进 popoverBounds.ts，组件里不许再写 m
   assert.deepEqual(mentionIssues(composer), []);
   assert.match(bounds, /export const MENTION_POP_MAX_H = 176/);
   // 反例自证：把上限写回类名 ⇒ 同一条判据必须报。
-  const hardCoded = composer.replace("class=\"frost absolute bottom-full", 'class="frost absolute max-h-44 bottom-full');
+  const hardCoded = composer.replace("class=\"surface-float absolute bottom-full", 'class="surface-float absolute max-h-44 bottom-full');
   assert.notEqual(hardCoded, composer, "锚点没命中：@成员下拉的 class 变了形状");
   assert.ok(mentionIssues(hardCoded).length > 0, "写回 max-h-44 必须报");
 });
@@ -9216,7 +9055,7 @@ test("CE-01 反例自证：补圆角 / 加 overflow-hidden / 改 object-cover �
 });
 
 test("PC-01 反例自证：给 `.gosslan-menu` 写回 max-h-64 必须命中（不许空转）", () => {
-  const broken = '<div class="gosslan-menu frost z-[80] max-h-64"></div>';
+  const broken = '<div class="gosslan-menu surface-float z-[80] max-h-64"></div>';
   const hits = findMenuHardMaxHeight(broken);
   assert.equal(hits.length, 1, `必须命中一处，实际：${JSON.stringify(hits)}`);
   assert.ok(hits[0].cls.includes("max-h-64"), "命中的必须是那处 max-h");
@@ -9646,7 +9485,7 @@ test("PG-02 反例自证：头部退回条件内距也必须红", () => {
   assert.match(pageInsetProblems(broken, panel, modal).join("\n"), /看板头部/, "必须指出贴边");
 });
 
-/** 网络诊断只许 BaseModal 那一层滚动（子列表也不许再套）；同时它要能产出可复制的背景动效读数。 */
+/** 网络诊断只许 BaseModal 那一层滚动（子列表也不许再套），且不得恢复 ambient 诊断区。 */
 function diagPanelProblems(src: string): string[] {
   const bad: string[] = [];
   if (/max-h-\[75vh\]/.test(src)) bad.push("内容区又自带 max-h-[75vh] ⇒ 双层滚动条回来了");
@@ -9662,12 +9501,11 @@ function diagPanelProblems(src: string): string[] {
       `又出现 ${scrollClasses.length} 处自带限高/滚动的子列表 ⇒ 一页只剩一层滚动条的约定被破坏`,
     );
   }
-  if (!/const bgProbe = ref/.test(src)) bad.push("背景动效读数区块不见了");
-  if (!/navigator\.clipboard\.writeText/.test(src)) bad.push("诊断信息必须能一键复制");
+  if (/ambientProbe|bgProbe|diag\.bg/.test(src)) bad.push("已退役的背景动效诊断区又回来了");
   return bad;
 }
 
-test("PG-03 网络诊断：单层滚动 + 可复制的背景动效读数", () => {
+test("PG-03 网络诊断：单层滚动 + 无 ambient 诊断区", () => {
   const src = readFileSync(join(PG_SRC, "components", "DevDiagPanel.vue"), "utf8");
   assert.deepEqual(diagPanelProblems(src), []);
 });

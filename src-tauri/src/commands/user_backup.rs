@@ -26,6 +26,7 @@ use std::path::Path;
 use rusqlite::OptionalExtension;
 use tokio::task::spawn_blocking;
 
+use crate::backup_scope::{self, BackupScope};
 use crate::user_backup::{self, KdfParams};
 
 /// 导出、导入与取消共享同一个临界区；启动恢复发生在单线程启动段，不需要 Tokio 锁。
@@ -54,6 +55,31 @@ pub struct ImportPreview {
     pub conversation_count: i64,
     /// 快照生成的本机应用版本（导出端写进 settings，仅人工识别）。
     pub app_version: Option<String>,
+    pub scope: BackupScope,
+    pub preview: Option<backup_scope::RestorePreview>,
+    pub unportable_rp_bindings: usize,
+}
+
+fn reseal_restored_rp_bindings(mut bytes: Vec<u8>) -> Result<(Vec<u8>, usize), String> {
+    let conn = user_backup::connection_from_bytes(&bytes)?;
+    let has_table = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='rp_device_bindings'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? > 0;
+    if !has_table { return Ok((bytes, 0)); }
+    let mut stmt = conn.prepare("SELECT rp_origin,client_id,secret_key FROM rp_device_bindings").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    drop(stmt);
+    let mut kept = 0;
+    for (origin, client, stored) in rows {
+        match crate::rp_key_store::open_secret(&stored) {
+            Ok(plain) => {
+                let sealed = crate::rp_key_store::seal_secret(&plain).map_err(|e| e.to_string())?.unwrap_or(plain);
+                conn.execute("UPDATE rp_device_bindings SET secret_key=?1 WHERE rp_origin=?2 AND client_id=?3", rusqlite::params![sealed, origin, client]).map_err(|e| e.to_string())?;
+            },
+            Err(_) => kept += 1,
+        }
+    }
+    bytes = conn.serialize(rusqlite::DatabaseName::Main).map_err(|e| e.to_string())?.to_vec();
+    drop(conn);
+    Ok((bytes, kept))
 }
 
 /// 把 VACUUM INTO 产物里的 RP 绑定信封**解成明文**（就地 UPDATE）。
@@ -119,8 +145,10 @@ pub async fn export_user_backup(
     state: State<'_, Arc<AppState>>,
     password: String,
     destination: String,
+    scope: Option<String>,
 ) -> Result<ExportReport, String> {
     let _io_guard = BACKUP_IO_LOCK.lock().await;
+    let scope = backup_scope::BackupScope::parse(scope.as_deref().unwrap_or("full"))?;
     let s = state.inner().clone();
     let dest = PathBuf::from(&destination);
     spawn_blocking(move || -> Result<ExportReport, String> {
@@ -140,10 +168,20 @@ pub async fn export_user_backup(
             s.logger.error("backup", format!("code={} {msg}", error_codes::USER_BACKUP_SNAPSHOT_FAILED));
             error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, msg)
         })?;
-        // ② 副本上的信封明文化（主库不动 —— 用户拍板「私钥进备份」，明文只活在
-        //    密文层内；恢复端启动时按既有逻辑重新封）。
+        // ② 部分范围从 VACUUM 快照**按行白名单派生**新 SQLite；Full 才使用整库副本。
+        let derived = if scope == BackupScope::Full {
+            None
+        } else {
+            let path = s.db_path.with_extension(format!("backup-derived-{}.tmp", uuid::Uuid::new_v4()));
+            backup_scope::derive_snapshot(tmp.path(), &path, scope).map_err(|e| {
+                error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, e)
+            })?;
+            Some(TempFile::new(path))
+        };
+        let archive_db = derived.as_ref().map_or_else(|| tmp.path(), |d| d.path());
+        // ③ 副本上的 RP 信封明文化（仅设置/全量范围含 RP 行）。
         let (binding_rows, bindings_kept_sealed) = {
-            let snap = rusqlite::Connection::open(tmp.path()).map_err(|e| {
+            let snap = rusqlite::Connection::open(archive_db).map_err(|e| {
                 let msg = format!("打开快照失败: {e}");
                 s.logger.error("backup", format!("code={} {msg}", error_codes::USER_BACKUP_SNAPSHOT_FAILED));
                 error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, msg)
@@ -159,9 +197,19 @@ pub async fn export_user_backup(
             error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, "无法定位应用数据目录")
         })?;
         // 台账只占少量元数据；每张图片都在 write_v2_archive 回调里现读、现加密、现写。
-        let rows = read_snapshot_sticker_rows(tmp.path())?;
+        let rows = read_snapshot_sticker_rows(archive_db)?;
         let count = rows.len();
-        let db_bytes = read_snapshot_for_archive(tmp.path())?;
+        let db_bytes = read_snapshot_for_archive(archive_db)?;
+        let mut scope_details = backup_scope::scope_manifest(archive_db, scope)?;
+        let downloads_dir = s.downloads_dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (media, media_omitted) = backup_scope::collect_media(archive_db, app_data, scope, &[downloads_dir])?;
+        scope_details.media = media.iter().map(|m| backup_scope::MediaManifest {
+            id: m.id.clone(), original_path: m.original_path.clone(), size: m.size,
+            sha256: m.sha256.clone(), extension: m.extension.clone(),
+        }).collect();
+        scope_details.media_omitted = media_omitted;
+        scope_details.rp_bindings = binding_rows;
+        scope_details.rp_unportable = bindings_kept_sealed;
         drop(tmp);
         write_backup_atomically(&dest, |out| {
             user_backup::write_v2_archive(
@@ -171,6 +219,9 @@ pub async fn export_user_backup(
                 KdfParams::default(),
                 rand_salt(),
                 count,
+                scope,
+                Some(scope_details),
+                media,
                 |index| {
                     let (cid, sha256, path, original_path, thumb_path) = &rows[index];
                     let data = read_sticker_file(&app_data.join("stickers"), original_path, cid)?;
@@ -526,6 +577,7 @@ pub async fn import_user_backup(
         let bytes = std::fs::read(&archive)
             .map_err(|e| error_codes::coded(error_codes::RP_KEY_BACKUP_UNREADABLE, format!("读备份失败: {e}")))?;
         let db_bytes = user_backup::open_snapshot(&bytes, &password)?;
+        let (db_bytes, unportable_rp_bindings) = reseal_restored_rp_bindings(db_bytes)?;
         // ⚠️ 先落**临时文件**，校验全过之后才改名成 `restore-pending`（2026-11-21 review）。
         // 启动段的口径是"只要 pending 在就换库"（见 state.rs 恢复段），而这里是"先落
         // pending 再校验" —— 完整性/版本校验失败虽然返回了错误、界面上也算"解析失败"，
@@ -608,6 +660,9 @@ pub async fn import_user_backup(
             message_count: messages,
             conversation_count: convs,
             app_version,
+            scope: BackupScope::Full,
+            preview: None,
+            unportable_rp_bindings,
         })
     })
     .await
@@ -618,7 +673,7 @@ pub(crate) fn pending_staging_path(db_path: &Path) -> PathBuf {
     db_path.with_extension("restore-staging")
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 struct RestoreJournal {
     version: u32,
     staging: PathBuf,
@@ -626,6 +681,23 @@ struct RestoreJournal {
     committed: bool,
     #[serde(default)]
     pending_sha256: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PartialRestoreJournal {
+    version: u32,
+    staging: PathBuf,
+    scope: backup_scope::ScopeManifest,
+    db_sha256: String,
+    stickers_committed: bool,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+pub(crate) fn partial_restore_journal_path(db_path: &Path) -> PathBuf {
+    db_path.with_extension("partial-restore.json")
 }
 
 fn read_restore_journal(db_path: &Path) -> Result<Option<RestoreJournal>, String> {
@@ -649,6 +721,7 @@ fn read_restore_journal(db_path: &Path) -> Result<Option<RestoreJournal>, String
         backup: None,
         committed: false,
         pending_sha256: None,
+        confirmed: true,
     }))
 }
 
@@ -666,6 +739,9 @@ pub(crate) fn restore_journal_matches_pending(
     let Some(journal) = read_restore_journal(db_path)? else {
         return Ok(true);
     };
+    if !journal.confirmed {
+        return Ok(false);
+    }
     let Some(expected) = journal.pending_sha256 else {
         return Ok(true);
     };
@@ -711,7 +787,7 @@ fn import_v2_backup(
             "无法定位应用数据目录",
         )
     })?;
-    let staging = app_data.join(format!("stickers-restore-{}", uuid::Uuid::new_v4()));
+    let staging = app_data.join(format!("partial-restore-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&staging).map_err(|e| {
         error_codes::coded(
             error_codes::RP_KEY_BACKUP_IO,
@@ -733,6 +809,38 @@ fn import_v2_backup(
         &staged_stickers,
         &staging,
     )?;
+    let scope = restored.scope;
+    if scope != BackupScope::Full {
+        let details = restored.scope_details.clone().ok_or_else(|| {
+            error_codes::coded(error_codes::RP_KEY_BACKUP_UNREADABLE, "分层备份缺少范围清单")
+        })?;
+        let derived = staging.join("derived.db");
+        std::fs::write(&derived, &restored.db_bytes).map_err(|e| {
+            error_codes::coded(error_codes::RP_KEY_BACKUP_IO, format!("写分层恢复库失败: {e}"))
+        })?;
+        let db_sha256 = format!("{:x}", Sha256::digest(&restored.db_bytes));
+        let preview = backup_scope::preview_restore(&derived, &s.db_path, app_data, &details)?;
+        clear_full_pending_restore(&s.db_path)?;
+        let journal = PartialRestoreJournal {
+            version: 1, staging: staging.clone(), scope: details.clone(), db_sha256,
+            stickers_committed: false, confirmed: false,
+        };
+        write_partial_journal(&s.db_path, &journal)?;
+        staging_guard.keep();
+        let friends = details.tables.get("friends").copied().unwrap_or(0) as i64;
+        let messages = details.tables.get("messages").copied().unwrap_or(0) as i64;
+        let conversations = details.tables.get("conversations").copied().unwrap_or(0) as i64;
+        s.logger.info("backup", format!("分层备份解析通过 scope={scope:?} staging={}", staging.display()));
+        return Ok(ImportPreview {
+            snapshot_bytes: restored.db_bytes.len() as u64,
+            db_user_version: crate::db::DB_VERSION,
+            friend_count: friends, message_count: messages, conversation_count: conversations,
+            app_version: None, scope, preview: Some(preview),
+            unportable_rp_bindings: details.rp_unportable,
+        });
+    }
+    let (restored_db, unportable_rp_bindings) = reseal_restored_rp_bindings(restored.db_bytes)?;
+    cancel_pending_partial_restore(&s.db_path)?;
     let pending = pending_restore_path(&s.db_path);
     let tmp = TempFile::new(
         s.db_path
@@ -748,7 +856,7 @@ fn import_v2_backup(
                 format!("写恢复临时文件失败: {e}"),
             )
         })?;
-    file.write_all(&restored.db_bytes)
+    file.write_all(&restored_db)
         .and_then(|_| file.sync_all())
         .map_err(|e| {
             error_codes::coded(
@@ -759,18 +867,8 @@ fn import_v2_backup(
     drop(file);
     let pending_sha256 = {
         use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(&restored.db_bytes))
+        format!("{:x}", Sha256::digest(&restored_db))
     };
-    write_restore_journal(
-        &s.db_path,
-        &RestoreJournal {
-            version: 1,
-            staging: staging.clone(),
-            backup: None,
-            committed: false,
-            pending_sha256: Some(pending_sha256),
-        },
-    )?;
     replace_file_with_backup(tmp.path(), &pending).map_err(|e| {
         error_codes::coded(
             error_codes::RP_KEY_BACKUP_IO,
@@ -778,6 +876,20 @@ fn import_v2_backup(
         )
     })?;
     tmp.keep();
+    if let Err(error) = write_restore_journal(
+        &s.db_path,
+        &RestoreJournal {
+            version: 1,
+            staging: staging.clone(),
+            backup: None,
+            committed: false,
+            pending_sha256: Some(pending_sha256),
+            confirmed: false,
+        },
+    ) {
+        let _ = std::fs::remove_file(&pending);
+        return Err(error);
+    }
     staging_guard.keep();
     let conn =
         rusqlite::Connection::open_with_flags(&pending, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -816,13 +928,125 @@ fn import_v2_backup(
         ),
     );
     Ok(ImportPreview {
-        snapshot_bytes: restored.db_bytes.len() as u64,
+        snapshot_bytes: restored_db.len() as u64,
         db_user_version: user_version as u32,
         friend_count: friends,
         message_count: messages,
         conversation_count: conversations,
         app_version,
+        scope: BackupScope::Full,
+        preview: None,
+        unportable_rp_bindings,
     })
+}
+
+fn write_partial_journal(db_path: &Path, journal: &PartialRestoreJournal) -> Result<(), String> {
+    let bytes = serde_json::to_vec(journal).map_err(|e| format!("编码分层恢复 journal 失败: {e}"))?;
+    write_backup_atomically(&partial_restore_journal_path(db_path), |out| out.write_all(&bytes).map_err(|e| e.to_string()))
+}
+
+fn read_partial_journal(db_path: &Path) -> Result<Option<PartialRestoreJournal>, String> {
+    let path = partial_restore_journal_path(db_path);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读取分层恢复 journal 失败: {e}")),
+    };
+    let journal: PartialRestoreJournal = serde_json::from_slice(&bytes).map_err(|e| format!("分层恢复 journal 无效: {e}"))?;
+    if journal.version != 1 { return Err("不支持的分层恢复 journal 版本".into()); }
+    Ok(Some(journal))
+}
+
+fn validate_partial_staging(app_data: &Path, staging: &Path) -> Result<(), String> {
+    let name = staging.file_name().and_then(|n| n.to_str()).ok_or("分层 staging 路径无效")?;
+    if staging.parent() != Some(app_data) || !name.starts_with("partial-restore-") {
+        return Err("分层 staging 路径越界".into());
+    }
+    Ok(())
+}
+
+fn merge_directory(source: &Path, final_dir: &Path) -> Result<(), String> {
+    if !source.exists() { return Ok(()); }
+    std::fs::create_dir_all(final_dir).map_err(|e| format!("创建恢复目录失败: {e}"))?;
+    for entry in std::fs::read_dir(source).map_err(|e| format!("读取恢复目录失败: {e}"))? {
+        let entry = entry.map_err(|e| format!("读取恢复目录失败: {e}"))?;
+        let ty = entry.file_type().map_err(|e| format!("读取恢复目录失败: {e}"))?;
+        let target = final_dir.join(entry.file_name());
+        if ty.is_dir() {
+            merge_directory(&entry.path(), &target)?;
+        } else if ty.is_file() && !target.exists() {
+            let tmp = final_dir.join(format!(".{}.partial-{}", entry.file_name().to_string_lossy(), uuid::Uuid::new_v4()));
+            std::fs::copy(entry.path(), &tmp).map_err(|e| format!("复制恢复文件失败: {e}"))?;
+            if target.exists() { let _ = std::fs::remove_file(&tmp); }
+            else if let Err(e) = std::fs::rename(&tmp, &target) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("提交恢复文件失败: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 启动最早段执行部分恢复。DB 事务与文件目录分开留 journal，任一步崩溃都可重试；
+/// 合并始终以启动时的最新本地库为 preimage，不会覆盖预览后新增的数据。
+pub(crate) fn apply_pending_partial_restore(db_path: &Path) -> Result<bool, String> {
+    let Some(mut journal) = read_partial_journal(db_path)? else { return Ok(false); };
+    if !journal.confirmed { return Ok(false); }
+    let app_data = db_path.parent().ok_or("无法定位应用数据目录")?;
+    validate_partial_staging(app_data, &journal.staging)?;
+    let derived = journal.staging.join("derived.db");
+    let digest = format!("{:x}", Sha256::digest(std::fs::read(&derived).map_err(|e| format!("读取分层恢复库失败: {e}"))?));
+    if digest != journal.db_sha256 { return Err("分层恢复库哈希与 journal 不一致".into()); }
+    if !journal.stickers_committed {
+        merge_directory(&journal.staging.join("stickers"), &app_data.join("stickers"))?;
+        journal.stickers_committed = true;
+        write_partial_journal(db_path, &journal)?;
+    }
+    merge_directory(&journal.staging.join("media"), &app_data.join("media"))?;
+    backup_scope::merge_into_local(&derived, db_path, &journal.scope)?;
+    let _ = std::fs::remove_dir_all(&journal.staging);
+    let _ = std::fs::remove_file(partial_restore_journal_path(db_path));
+    let _ = sync_directory(app_data);
+    Ok(true)
+}
+
+fn clear_full_pending_restore(db_path: &Path) -> Result<(), String> {
+    let pending = pending_restore_path(db_path);
+    if pending.exists() {
+        std::fs::remove_file(&pending).map_err(|e| format!("删除旧全量恢复 pending 失败: {e}"))?;
+    }
+    if let Some(journal) = read_restore_journal(db_path)? {
+        if let Some(app_data) = db_path.parent() {
+            validate_staging_path(app_data, &journal.staging)?;
+            let _ = std::fs::remove_dir_all(&journal.staging);
+        }
+    }
+    let _ = std::fs::remove_file(pending_staging_path(db_path));
+    Ok(())
+}
+
+pub(crate) fn cancel_pending_partial_restore(db_path: &Path) -> Result<(), String> {
+    let Some(journal) = read_partial_journal(db_path)? else { return Ok(()); };
+    let app_data = db_path.parent().ok_or("无法定位应用数据目录")?;
+    validate_partial_staging(app_data, &journal.staging)?;
+    // 文件按缺失合并、从不覆盖本地；取消只需丢弃 staging 和未提交 DB。
+    let _ = std::fs::remove_dir_all(journal.staging);
+    let _ = std::fs::remove_file(partial_restore_journal_path(db_path));
+    let _ = sync_directory(app_data);
+    Ok(())
+}
+
+fn confirm_pending_restore(db_path: &Path) -> Result<(), String> {
+    if let Some(mut journal) = read_partial_journal(db_path)? {
+        journal.confirmed = true;
+        write_partial_journal(db_path, &journal)?;
+        return Ok(());
+    }
+    if let Some(mut journal) = read_restore_journal(db_path)? {
+        journal.confirmed = true;
+        write_restore_journal(db_path, &journal)?;
+    }
+    Ok(())
 }
 
 struct StagingDir(PathBuf);
@@ -901,6 +1125,24 @@ pub fn commit_staged_stickers(db_path: &Path) -> Result<Option<PathBuf>, String>
         }
         return Err(format!("提交表情 staging 失败: {e}"));
     }
+    let media_source = journal.staging.join("media");
+    let media_final = app_data.join("media");
+    let media_backup = journal.staging.join("media-backup");
+    if media_source.exists() || media_backup.exists() {
+        if media_final.exists() {
+            if media_backup.exists() {
+                if media_final.exists() { let _ = std::fs::remove_dir_all(&media_final); }
+                std::fs::rename(&media_backup, &media_final).map_err(|e| format!("恢复旧媒体目录失败: {e}"))?;
+            }
+            std::fs::rename(&media_final, &media_backup).map_err(|e| format!("挪开旧媒体目录失败: {e}"))?;
+        }
+        if media_source.exists() {
+            if let Err(e) = std::fs::rename(&media_source, &media_final) {
+                if media_backup.exists() && !media_final.exists() { let _ = std::fs::rename(&media_backup, &media_final); }
+                return Err(format!("提交恢复媒体失败: {e}"));
+            }
+        }
+    }
     journal.committed = true;
     write_restore_journal(db_path, &journal)?;
     let _ = sync_directory(app_data);
@@ -948,6 +1190,14 @@ pub fn rollback_staged_stickers(db_path: &Path, backup: Option<PathBuf>) {
             let _ = std::fs::rename(old, &final_dir);
         }
     }
+    let media_final = app_data.join("media");
+    let media_retry = journal.staging.join("media");
+    let media_old = journal.staging.join("media-backup");
+    if media_final.exists() && !media_retry.exists() { let _ = std::fs::rename(&media_final, &media_retry); }
+    if media_old.exists() {
+        let _ = std::fs::remove_dir_all(&media_final);
+        let _ = std::fs::rename(&media_old, &media_final);
+    }
     journal.committed = false;
     journal.backup = None;
     let _ = write_restore_journal(db_path, &journal);
@@ -959,7 +1209,9 @@ pub fn rollback_staged_stickers(db_path: &Path, backup: Option<PathBuf>) {
 pub async fn apply_user_backup_restore(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let s = state.inner().clone();
     let s_check = s.clone();
-    let exists = spawn_blocking(move || pending_restore_path(&s_check.db_path).exists())
+    let exists = spawn_blocking(move || {
+        pending_restore_path(&s_check.db_path).exists() || partial_restore_journal_path(&s_check.db_path).exists()
+    })
         .await
         .unwrap_or(false);
     if !exists {
@@ -968,6 +1220,10 @@ pub async fn apply_user_backup_restore(state: State<'_, Arc<AppState>>) -> Resul
             "没有待恢复的备份（先执行解析）",
         ));
     }
+    let s_confirm = s.clone();
+    tokio::task::spawn_blocking(move || confirm_pending_restore(&s_confirm.db_path))
+        .await
+        .map_err(|e| format!("确认恢复任务被中断: {e}"))??;
     s.logger
         .info("backup", "用户确认恢复，即将重启替换主库".to_string());
     crate::restart::request_restart(&s.app);
@@ -980,6 +1236,7 @@ pub async fn cancel_user_backup_restore(state: State<'_, Arc<AppState>>) -> Resu
     let _io_guard = BACKUP_IO_LOCK.lock().await;
     let s = state.inner().clone();
     spawn_blocking(move || {
+        cancel_pending_partial_restore(&s.db_path)?;
         let pending = pending_restore_path(&s.db_path);
         if pending.exists() {
             let _ = std::fs::remove_file(&pending);
@@ -1203,12 +1460,83 @@ mod unseal_snapshot_tests {
                 backup: None,
                 committed: false,
                 pending_sha256: Some(format!("{:x}", Sha256::digest(b"other pending"))),
+                confirmed: true,
             },
         )
         .unwrap();
         assert!(!restore_journal_matches_pending(&db, &pending).unwrap());
         std::fs::write(&pending, b"other pending").unwrap();
         assert!(restore_journal_matches_pending(&db, &pending).unwrap());
+    }
+
+    #[test]
+    fn unconfirmed_restore_never_applies_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("gosslan.db");
+        let pending = dir.path().join("gosslan.restore-pending");
+        std::fs::write(&pending, b"new pending").unwrap();
+        write_restore_journal(
+            &db,
+            &RestoreJournal {
+                version: 1,
+                staging: dir.path().join("stickers-restore-new"),
+                backup: None,
+                committed: false,
+                pending_sha256: None,
+                confirmed: false,
+            },
+        ).unwrap();
+        assert!(!restore_journal_matches_pending(&db, &pending).unwrap());
+
+        let staging = dir.path().join("partial-restore-test");
+        std::fs::create_dir(&staging).unwrap();
+        write_partial_journal(
+            &db,
+            &PartialRestoreJournal {
+                version: 1,
+                staging,
+                scope: backup_scope::ScopeManifest {
+                    scope: BackupScope::Social,
+                    owner_device_id: None,
+                    tables: Default::default(),
+                    media: Vec::new(),
+                    media_omitted: Vec::new(),
+                    rp_bindings: 0,
+                    rp_unportable: 0,
+                },
+                db_sha256: "unused".into(),
+                stickers_committed: false,
+                confirmed: false,
+            },
+        ).unwrap();
+        assert!(!apply_pending_partial_restore(&db).unwrap());
+        confirm_pending_restore(&db).unwrap();
+        assert!(read_partial_journal(&db).unwrap().unwrap().confirmed);
+    }
+
+    #[test]
+    fn importing_full_restore_clears_stale_partial_or_full_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("gosslan.db");
+        let pending = pending_restore_path(&db);
+        let staging = dir.path().join("stickers-restore-old");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(&pending, b"old pending").unwrap();
+        write_restore_journal(
+            &db,
+            &RestoreJournal {
+                version: 1,
+                staging: staging.clone(),
+                backup: None,
+                committed: false,
+                pending_sha256: None,
+                confirmed: false,
+            },
+        ).unwrap();
+        clear_full_pending_restore(&db).unwrap();
+        assert!(!pending.exists());
+        assert!(!staging.exists());
+        assert!(!pending_staging_path(&db).exists());
     }
 
     #[test]
@@ -1230,6 +1558,7 @@ mod unseal_snapshot_tests {
                 backup: Some(backup.clone()),
                 committed: true,
                 pending_sha256: None,
+                confirmed: true,
             },
         )
         .unwrap();

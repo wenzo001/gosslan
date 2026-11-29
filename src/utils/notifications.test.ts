@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { mergeNoticesInto, notificationBody, type QueuedNotice } from "./notifications.ts";
+import { mergeNoticesInto, noticePassesGroupDnd, notificationBody, type QueuedNotice } from "./notifications.ts";
 import type { MessageRecord } from "../types";
 
 // 假 tr：把「选了哪个键、带了哪些参数」变成可直接断言的形状。
@@ -12,6 +12,14 @@ const tr = (key: string, params?: Record<string, string | number>) =>
   params ? `${key}|${JSON.stringify(params)}` : key;
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+test("群免打扰：普通消息抑制，明确 @我与紧急任务穿透，单聊不受影响", () => {
+  assert.equal(noticePassesGroupDnd("group:g1", { g1: true }, false, false), false);
+  assert.equal(noticePassesGroupDnd("group:g1", { g1: true }, true, false), true);
+  assert.equal(noticePassesGroupDnd("group:g1", { g1: true }, false, true), true);
+  assert.equal(noticePassesGroupDnd("group:g2", { g1: true }, false, false), true);
+  assert.equal(noticePassesGroupDnd("friend-1", { "friend-1": true }, false, false), true);
+});
 
 test("显示正文·单条：通知正文就是消息本身，不套模板", () => {
   assert.equal(
@@ -92,6 +100,8 @@ function rec(convId: string, ts: number, over: Partial<MessageRecord> = {}): Mes
 const notice = (convId: string, ts: number, count: number): QueuedNotice => ({
   count,
   last: rec(convId, ts),
+  directlyMentionsMe: false,
+  urgent: false,
 });
 
 test("回队：队列是空的 ⇒ 原样放回", () => {
@@ -120,6 +130,13 @@ test("回队：多个会话各自成项，不互相吞", () => {
   mergeNoticesInto(q, [notice("c1", 1, 1), notice("c2", 2, 3)]);
   assert.deepEqual([...q.keys()], ["c1", "c2"]);
   assert.equal(q.get("c2")?.count, 3);
+});
+
+test("回队：明确 @我与紧急标记按 OR 合并，不被普通末条覆盖", () => {
+  const q = new Map<string, QueuedNotice>([["c1", { ...notice("c1", 10, 1), directlyMentionsMe: true }]]);
+  mergeNoticesInto(q, [{ ...notice("c1", 20, 1), urgent: true }]);
+  assert.equal(q.get("c1")?.directlyMentionsMe, true);
+  assert.equal(q.get("c1")?.urgent, true);
 });
 
 test("回队：空批次不动队列", () => {

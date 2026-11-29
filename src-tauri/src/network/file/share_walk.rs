@@ -18,76 +18,150 @@
 /// 不保证"分配得起"。2000 条按每条 250B 估约 500KB，远低于帧上限；
 /// 对"弹窗里滚动浏览并点下载"这个唯一用法来说也早已超过可读范围。
 pub const SHARE_TREE_MAX_ENTRIES: usize = 2000;
+/// 归档与目录树共用的最大相对深度（根为 0）。
+pub const SHARE_TREE_MAX_DEPTH: usize = 8;
 
-/// 遍历结果：条目 + 是否被上限截断。
-///
-/// `truncated` 必须显式带出来，不能让调用方数 `len == MAX` 猜：恰好 2000 条的目录
-/// 与"2000 条之后还有"是两件事，只有后者该记 `code=SHARE_TREE_TRUNCATED`。
+/// 旧目录树协议适配结果。
 pub struct ShareTree {
     pub entries: Vec<ShareEntry>,
     pub truncated: bool,
 }
 
-/// 递归枚举共享目录树（限制深度 8、跳过隐藏文件、条数上限 [`SHARE_TREE_MAX_ENTRIES`]）。
+/// 遍历结论。`Limit` 与 `Depth` 都必须能让调用方给出可行动的分批路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareWalkStatus {
+    Complete,
+    Limit,
+    Depth,
+    IoError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShareExclusion {
+    pub path: String,
+    pub reason: String,
+}
+
+/// 完整可见快照。条目按规范相对路径排序，mtime 参与提交前源变化判定。
+#[derive(Debug, Clone)]
+pub struct ShareWalk {
+    pub entries: Vec<ShareEntry>,
+    pub excluded: Vec<ShareExclusion>,
+    pub status: ShareWalkStatus,
+    pub error: Option<String>,
+}
+
+/// 旧树协议适配器：只保留 entries + truncated。
 pub fn walk_share_dir(root: &Path) -> ShareTree {
-    let mut entries = Vec::new();
-    let truncated = walk(root, "", &mut entries, 0);
-    ShareTree { entries, truncated }
+    let walk = walk_share_dir_result(root);
+    ShareTree {
+        entries: walk.entries,
+        truncated: walk.status == ShareWalkStatus::Limit,
+    }
+}
+
+pub fn walk_share_dir_result(root: &Path) -> ShareWalk {
+    let mut out = ShareWalk {
+        entries: Vec::new(),
+        excluded: Vec::new(),
+        status: ShareWalkStatus::Complete,
+        error: None,
+    };
+    if walk(root, "", &mut out, 0) {
+        out.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        out.excluded.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    out
 }
 
 /// 返回 `true` = 因上限提前停止（还有条目没装进来）。
-fn walk(dir: &Path, rel: &str, out: &mut Vec<ShareEntry>, depth: usize) -> bool {
-    if depth > 8 {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+fn walk(dir: &Path, rel: &str, out: &mut ShareWalk, depth: usize) -> bool {
+    let mut rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            out.status = ShareWalkStatus::IoError;
+            out.error = Some(e.to_string());
+            return false;
+        }
     };
-    for e in entries.flatten() {
-        let path = e.path();
-        let Ok(file_type) = e.file_type() else {
-            continue;
+    loop {
+        let e = match rd.next() {
+            Some(Ok(e)) => e,
+            Some(Err(e)) => {
+                out.status = ShareWalkStatus::IoError;
+                out.error = Some(e.to_string());
+                return false;
+            }
+            None => break,
         };
-        // 不跟随符号链接，避免共享目录枚举泄露共享根目录之外的路径。
-        if file_type.is_symlink() {
-            continue;
-        }
+        let path = e.path();
+        let file_type = match e.file_type() {
+            Ok(t) => t,
+            Err(e) => {
+                out.status = ShareWalkStatus::IoError;
+                out.error = Some(e.to_string());
+                return false;
+            }
+        };
         let name = e.file_name().to_string_lossy().to_string();
-        // ⚠️ 「隐藏」按**本机平台**判（2026-11-19 修）：Windows 的隐藏是文件属性位
-        // （用户勾了「隐藏」），不是点前缀 ⇒ 只看点前缀 ⇒ Windows 用户勾了隐藏的文件
-        // 照样进共享目录树**发给对端** ⇒ 同一份共享目录在两个平台暴露面不同
-        // （这是往别的设备泄数据，不是功能差异）。
-        // 读不到属性就按「没有隐藏属性位」处理（与旧行为一致：不因读不到就把条目丢掉），
-        // 点前缀那条仍然照拦。
-        let hidden = crate::private_fs::is_hidden_by_name(&name)
-            || std::fs::metadata(&path).is_ok_and(|m| crate::private_fs::is_hidden_by_attributes(&m));
-        if hidden {
-            continue;
-        }
-        // 上限检查必须排在**过滤之后**：过滤掉的条目（隐藏文件/符号链接/读不到类型）
-        // 根本不会进树，拿它们触发"截断"会让日志在恰好 2000 条可见项的目录上误报。
-        if out.len() >= SHARE_TREE_MAX_ENTRIES {
-            return true;
-        }
         let rel_path = if rel.is_empty() {
             name.clone()
         } else {
             format!("{rel}/{name}")
         };
-        let is_dir = file_type.is_dir();
-        let size = if is_dir {
-            0
-        } else {
-            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        if file_type.is_symlink() {
+            out.excluded.push(ShareExclusion { path: rel_path, reason: "symlink".into() });
+            continue;
+        }
+        let hidden = crate::private_fs::is_hidden_by_name(&name)
+            || std::fs::metadata(&path).is_ok_and(|m| crate::private_fs::is_hidden_by_attributes(&m));
+        if hidden {
+            out.excluded.push(ShareExclusion { path: rel_path, reason: "hidden".into() });
+            continue;
+        }
+        if !file_type.is_dir() && !file_type.is_file() {
+            out.excluded.push(ShareExclusion { path: rel_path, reason: "special".into() });
+            continue;
+        }
+        // 过滤之后再多读一个可见项，才能区分“恰好 2000”与“2000 之后还有”。
+        if out.entries.len() >= SHARE_TREE_MAX_ENTRIES {
+            out.status = ShareWalkStatus::Limit;
+            return true;
+        }
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                out.status = ShareWalkStatus::IoError;
+                out.error = Some(e.to_string());
+                return false;
+            }
         };
-        out.push(ShareEntry {
+        let is_dir = file_type.is_dir();
+        out.entries.push(ShareEntry {
             name,
             path: rel_path.clone(),
             is_dir,
-            size,
+            size: if is_dir { 0 } else { meta.len() },
+            mtime_ms: Some(meta.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64).unwrap_or(0)),
         });
-        if is_dir && walk(&path, &rel_path, out, depth + 1) {
-            return true;
+        if is_dir {
+            if depth >= SHARE_TREE_MAX_DEPTH {
+                let has_visible = std::fs::read_dir(&path).is_ok_and(|mut rd| {
+                    rd.any(|e| e.ok().is_some_and(|e| {
+                        !crate::private_fs::is_hidden_by_name(&e.file_name().to_string_lossy())
+                            && e.file_type().is_ok_and(|t| !t.is_symlink())
+                    }))
+                });
+                if has_visible {
+                    out.excluded.push(ShareExclusion { path: rel_path, reason: "depth".into() });
+                    out.status = ShareWalkStatus::Depth;
+                    return true;
+                }
+            } else if walk(&path, &rel_path, out, depth + 1) {
+                return true;
+            }
         }
     }
     false

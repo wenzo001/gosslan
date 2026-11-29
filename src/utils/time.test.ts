@@ -11,6 +11,8 @@ import {
   fmtClock,
   fmtDateStamp,
   fmtDateTime,
+  fmtDateTimeMinute,
+  fmtShortDate,
   fmtTimeDivider,
   fmtConversationTime,
   fmtTodoTime,
@@ -28,6 +30,15 @@ test("fmtDateTime / fmtClock / fmtDateStamp：固定形状，不随 WebView 区�
   assert.equal(fmtDateTime(localTs), "2026-10-18 13:45:09");
   assert.equal(fmtClock(localTs), "13:45:09");
   assert.equal(fmtDateStamp(localTs), "20261018");
+});
+
+test("fmtDateTimeMinute / fmtShortDate：绝对时间固定形状，短日期跨年补年份", () => {
+  const now = new Date(2026, 10, 4, 12, 0, 0).getTime();
+  const today = new Date(2026, 10, 4, 9, 5, 0).getTime();
+  const lastYear = new Date(2025, 11, 31, 18, 45, 0).getTime();
+  assert.equal(fmtDateTimeMinute(today), "2026-11-04 09:05");
+  assert.equal(fmtShortDate(today, now), "11-04");
+  assert.equal(fmtShortDate(lastYear, now), "2025-12-31");
 });
 
 test("fmtTodoTime：当天只报时分，非当天一律带年月日（昨天/跨年）", () => {

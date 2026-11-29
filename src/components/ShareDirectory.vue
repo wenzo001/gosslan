@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createInitScope } from "@/utils/initScope";
 import Icon from "@/components/ui/Icon.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { t } from "@/i18n";
@@ -10,10 +11,15 @@ import { useChatStore } from "@/stores/useChatStore";
 import { api } from "@/api";
 import BaseModal from "@/components/BaseModal.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
+import SettingsSelect from "@/components/ui/SettingsSelect.vue";
+import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
+import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
+import DangerBtn from "@/components/ui/DangerBtn.vue";
 import { formatBytes } from "@/utils/format";
 import { detailText } from "@/composables/useErrorText";
 import { shareTreeQueryOptions } from "@/utils/shareTreeQuery";
-import type { ShareEntry } from "@/types";
+import { storageGet, storageSet } from "@/utils/safeStorage";
+import type { ShareArchiveBatch, ShareArchiveEntry, ShareArchivePlan, ShareDownloadEvent, ShareEntry } from "@/types";
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -95,7 +101,9 @@ function hasChild(dirPath: string) {
 }
 /** 目录下所有文件（递归）。 */
 function filesUnder(dirPath: string) {
-  return entries.value.filter((e) => !e.is_dir && e.path.startsWith(`${dirPath}/`));
+  const exact = entries.value.find((e) => !e.is_dir && e.path === dirPath);
+  if (exact) return [exact];
+  return entries.value.filter((e) => !e.is_dir && (dirPath === "" || e.path.startsWith(`${dirPath}/`)));
 }
 
 /** 整目录下载的进度（按目录 path 记；同时只允许少量并发，避免把对端打满）。 */
@@ -138,6 +146,9 @@ const snapshot = computed(() => treeQuery.data.value ?? null);
 watch(friendId, () => {
   expanded.value = new Set();
   dirTasks.value = new Map();
+  archivePlan.value = null;
+  pendingArchivePath.value = null;
+  showPrivacy.value = false;
 });
 const entries = computed<ShareEntry[]>(() => snapshot.value?.entries ?? []);
 /** 共享方有条数上限：截断时必须提示，否则用户会把"前 N 条"读成"对方就这些文件"。 */
@@ -157,22 +168,195 @@ function load() {
   void treeQuery.refetch();
 }
 
-/**
- * 下载整个目录：把该目录下所有文件逐个发起下载（协议仍是"一个文件一条流"，
- * 不新增打包格式 ⇒ 不动线格式）。并发 2，进度按「已发起/总数」显示；
- * 全部静默发起（`silent`），避免刷出上百条"你正在下载…"系统消息。
- */
-async function downloadDir(e: ShareEntry) {
-  const owner = snapshot.value?.friendId;
-  if (!owner) return;
-  // 兜底：按钮已禁用，键盘/程序化路径仍可能到这里 —— 别发注定失败的 IPC。
-  if (!peerOnline.value) return;
-  if (dirTasks.value.has(e.path)) return; // 正在下载，防重入
-  const files = filesUnder(e.path);
-  if (files.length === 0) {
-    app.toast(t("share.toast.dirEmpty"), "info");
+/** 超限/超深时明确展示分批目录；旧对端走逐文件批量，不让用户碰死路。 */
+const archivePlan = ref<ShareArchivePlan | null>(null);
+const archiveBusy = ref(false);
+const archiveReason = computed(() => {
+  const status = archivePlan.value?.status;
+  return status ? t(`share.archiveReason.${status}`) : "";
+});
+function exclusionReason(reason: string) {
+  if (reason === "symlink" || reason === "hidden" || reason === "special" || reason === "depth") {
+    return t(`share.exclusion.${reason}`);
+  }
+  return reason;
+}
+const historyRole = ref<"owner" | "downloader">("owner");
+const historyStatus = ref("all");
+const historyQuery = ref("");
+const historyStatusOptions = computed(() => [
+  {
+    value: "all",
+    label: t("share.allStatuses"),
+  },
+  { value: "confirmed", label: t("share.statusConfirmed") },
+  { value: "completed_unconfirmed", label: t("share.statusUnconfirmed") },
+  { value: "sent", label: t("share.statusSent") },
+  { value: "rejected", label: t("share.statusRejected") },
+  { value: "failed", label: t("share.statusFailed") },
+  { value: "cancelled", label: t("share.statusCancelled") },
+  { value: "abandoned", label: t("share.statusAbandoned") },
+]);
+const history = ref<ShareDownloadEvent[]>([]);
+const historyLoading = ref(false);
+const historyDeleting = ref(false);
+const historyError = ref<string | null>(null);
+const pendingHistoryDelete = ref<ShareDownloadEvent | null>(null);
+const expandedEventId = ref<string | null>(null);
+const historyEntries = ref<Record<string, ShareArchiveEntry[]>>({});
+const entriesLoadingId = ref<string | null>(null);
+const entriesError = ref("");
+async function toggleHistoryEntries(event: ShareDownloadEvent) {
+  if (expandedEventId.value === event.eventId) {
+    expandedEventId.value = null;
     return;
   }
+  expandedEventId.value = event.eventId;
+  entriesError.value = "";
+  if (historyEntries.value[event.eventId] || entriesLoadingId.value) return;
+  entriesLoadingId.value = event.eventId;
+  try {
+    historyEntries.value = { ...historyEntries.value, [event.eventId]: await api.getShareDownloadEntries(event.eventId) };
+  } catch (err) {
+    entriesError.value = detailText(err, { log: true });
+  } finally {
+    entriesLoadingId.value = null;
+  }
+}
+let historyRequestSeq = 0;
+const PRIVACY_KEY = "gosslan.shareArchivePrivacy.v1";
+const privacyAcknowledged = ref(false);
+privacyAcknowledged.value = storageGet(PRIVACY_KEY) === "1";
+const showPrivacy = ref(false);
+const pendingArchivePath = ref<string | null>(null);
+function acknowledgePrivacy() {
+  privacyAcknowledged.value = true;
+  storageSet(PRIVACY_KEY, "1");
+  showPrivacy.value = false;
+  const path = pendingArchivePath.value;
+  pendingArchivePath.value = null;
+  if (path !== null) void requestArchivePlan(path);
+}
+async function loadHistory() {
+  const seq = ++historyRequestSeq;
+  historyLoading.value = true;
+  historyError.value = null;
+  try {
+    // 历史是本地全量视图：owner 不按当前会话过滤，downloader 也不传对端过滤。
+    const rows = await api.listShareDownloads(
+      historyRole.value, undefined,
+      historyStatus.value === "all" ? undefined : historyStatus.value, historyQuery.value || undefined,
+    );
+    if (seq === historyRequestSeq) history.value = rows;
+  } catch (err) {
+    // 失败只更新错误行，不清空上一份成功数据。
+    if (seq === historyRequestSeq) historyError.value = detailText(err, { log: true });
+  } finally {
+    if (seq === historyRequestSeq) historyLoading.value = false;
+  }
+}
+watch([historyRole, historyStatus], () => { void loadHistory(); });
+watch(historyQuery, () => { void loadHistory(); });
+watch(() => props.open, (open) => { if (open) void loadHistory(); }, { immediate: true });
+function requestRemoveHistory(event: ShareDownloadEvent) {
+  pendingHistoryDelete.value = event;
+}
+function cancelRemoveHistory() {
+  pendingHistoryDelete.value = null;
+}
+async function confirmRemoveHistory() {
+  const event = pendingHistoryDelete.value;
+  if (!event || historyDeleting.value) return;
+  historyDeleting.value = true;
+  try {
+    if (event.status === "completed_unconfirmed") await api.abandonShareDownloadReceipt(event.eventId);
+    else await api.deleteShareDownloadEvent(event.eventId);
+    pendingHistoryDelete.value = null;
+    await loadHistory();
+  } catch (err) {
+    app.toastError(err, t("share.historyDeleteFail"));
+  } finally { historyDeleting.value = false; }
+}
+async function requestArchivePlan(path: string) {
+  const owner = snapshot.value?.friendId;
+  if (!owner || archiveBusy.value) return;
+  if (!privacyAcknowledged.value) {
+    pendingArchivePath.value = path;
+    showPrivacy.value = true;
+    return;
+  }
+  archiveBusy.value = true;
+  try {
+    // complete 也只落预览，必须由用户明确确认后才提交归档计划。
+    archivePlan.value = await api.requestShareArchivePlan(owner, path);
+  } catch (err) {
+    const text = detailText(err, { log: true });
+    if (text.includes("SHARE_ARCHIVE_UNSUPPORTED")) {
+      archivePlan.value = null;
+      app.toast(t("share.toast.legacyBatch"), "info");
+      await legacyDownloadDir({ name: path || friendName(), path, is_dir: true, size: 0 });
+    } else app.toastError(err, t("share.toast.downloadFail"));
+  } finally { archiveBusy.value = false; }
+}
+async function downloadBatch(batch: ShareArchiveBatch) {
+  const plan = archivePlan.value;
+  if (!plan || archiveBusy.value) return;
+  const exact = entries.value.find((entry) => entry.path === batch.path);
+  if (batch.path === plan.rootPath || (exact && !exact.is_dir)) {
+    archivePlan.value = null;
+    await legacyDownloadDir(exact ?? { name: batch.name, path: batch.path, is_dir: true, size: 0 });
+    return;
+  }
+  await requestArchivePlan(batch.path);
+}
+async function confirmArchive() {
+  const plan = archivePlan.value;
+  if (!plan || plan.status !== "complete" || archiveBusy.value) return;
+  archiveBusy.value = true;
+  const commitScope = createInitScope();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    let settled = false;
+    let finish!: (value: { accepted: boolean; timedOut?: boolean; error?: string | null }) => void;
+    const response = new Promise<{ accepted: boolean; timedOut?: boolean; error?: string | null }>((resolve) => { finish = resolve; });
+    const unlisten = await api.onShareArchiveCommit((event) => {
+      if (settled || event.planId !== plan.planId || event.from !== plan.ownerId) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      finish({ accepted: event.accepted, error: event.error });
+    });
+    commitScope.onDispose(unlisten);
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      finish({ accepted: false, timedOut: true });
+    }, 15_000);
+    await api.commitShareArchive(plan.ownerId, plan);
+    const result = await response;
+    archivePlan.value = null;
+    void loadHistory();
+    if (result.timedOut) app.toast(t("share.toast.archiveQueued"), "info");
+    else if (!result.accepted) throw new Error(result.error ?? "archive_rejected");
+    else app.toast(t("share.toast.archiveQueued"), "success");
+    chat.refreshTransfers();
+  } catch (err) {
+    app.toastError(err, t("share.toast.archiveFail"));
+  } finally {
+    if (timer) clearTimeout(timer);
+    commitScope.dispose();
+    archiveBusy.value = false;
+  }
+}
+async function downloadDir(e: ShareEntry) {
+  const owner = snapshot.value?.friendId;
+  if (!owner || !peerOnline.value || archiveBusy.value || dirTasks.value.has(e.path)) return;
+  await requestArchivePlan(e.path);
+}
+async function legacyDownloadDir(e: ShareEntry) {
+  const owner = snapshot.value?.friendId;
+  if (!owner || !peerOnline.value || dirTasks.value.has(e.path)) return;
+  const files = filesUnder(e.path);
+  if (files.length === 0) { app.toast(t("share.toast.dirEmpty"), "info"); return; }
   const task: DirTask = { done: 0, total: files.length, failed: 0 };
   setDirTask(e.path, task);
   let cursor = 0;
@@ -257,6 +441,98 @@ async function download(e: ShareEntry) {
       {{ entries.length > 0 ? t("share.offlineBanner") : t("share.offlineHint") }}
     </div>
 
+    <div class="mb-2 flex gap-2" role="tablist" :aria-label="t('share.history')">
+      <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-xs hover:bg-[var(--gosslan-hover)]" :class="historyRole === 'owner' ? 'bg-[var(--gosslan-hover)]' : ''" @click="historyRole = 'owner'">{{ t("share.historyOwner") }}</button>
+      <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-xs hover:bg-[var(--gosslan-hover)]" :class="historyRole === 'downloader' ? 'bg-[var(--gosslan-hover)]' : ''" @click="historyRole = 'downloader'">{{ t("share.historyDownloader") }}</button>
+    </div>
+    <div class="mb-2 flex gap-2">
+      <SettingsSelect
+        v-model="historyStatus"
+        :options="historyStatusOptions"
+        :select-label="t('share.filterStatus')"
+        trigger-class="min-w-0 flex-1"
+        class="min-w-0 flex-1"
+      />
+      <input v-model="historyQuery" class="h-9 min-w-0 flex-1 rounded-[var(--gosslan-radius-sm)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-xs" :placeholder="t('share.filterPath')" :aria-label="t('share.filterPath')" />
+    </div>
+    <div v-if="historyLoading" class="py-1 text-xs text-[var(--gosslan-text-2)]">{{ t("share.loading") }}</div>
+    <div v-if="historyError" class="py-2 text-xs text-[var(--gosslan-danger-ink)]" role="alert">
+      {{ t("errors.toastJoined", { prefix: t("share.historyLoadFail"), detail: historyError }) }}
+    </div>
+    <div v-if="pendingHistoryDelete" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-xs" role="alert">
+      <div class="mb-1 font-medium">{{ t("share.historyDeleteTitle") }}</div>
+      <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.historyDeleteBody", { path: pendingHistoryDelete.rootPath || "/" }) }}</p>
+      <DangerBtn size="xs" class="mr-2" :disabled="historyDeleting" @click="confirmRemoveHistory">{{ t("share.historyDeleteConfirm") }}</DangerBtn>
+      <SecondaryBtn size="xs" :disabled="historyDeleting" @click="cancelRemoveHistory">{{ t("common.cancel") }}</SecondaryBtn>
+    </div>
+    <div v-if="!historyLoading && !historyError && history.length === 0" class="py-2 text-xs text-[var(--gosslan-text-2)]">{{ t("share.historyEmpty") }}</div>
+    <div v-for="event in history" :key="event.eventId" class="border-b border-[var(--gosslan-border)] py-2 text-xs">
+      <div class="flex items-center gap-2">
+        <div class="min-w-0 flex-1">
+          <div class="truncate" :title="event.rootPath">{{ event.rootPath || "/" }}</div>
+          <div class="text-[var(--gosslan-text-2)]">{{ t("share.historyPeer", { nickname: event.peerNickname, size: formatBytes(event.size), status: t(`share.status.${event.status}`) }) }}</div>
+        </div>
+        <button type="button" class="shrink-0 text-[var(--gosslan-accent-ink)]" @click="toggleHistoryEntries(event)">
+          {{ expandedEventId === event.eventId ? t("share.hideEntries") : t("share.showEntries") }}
+        </button>
+        <button v-if="event.status === 'completed_unconfirmed'" type="button" class="text-[var(--gosslan-accent-ink)]" @click="requestRemoveHistory(event)">{{ t("share.abandonReceipt") }}</button>
+        <button v-else type="button" class="text-[var(--gosslan-danger-ink)]" @click="requestRemoveHistory(event)">{{ t("common.delete") }}</button>
+      </div>
+      <div v-if="expandedEventId === event.eventId" class="mt-2 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-hover)] p-2">
+        <div v-if="entriesLoadingId === event.eventId" class="text-[var(--gosslan-text-2)]">{{ t("share.loading") }}</div>
+        <div v-else-if="entriesError" class="text-[var(--gosslan-danger-ink)]" role="alert">{{ entriesError }}</div>
+        <ul v-else-if="historyEntries[event.eventId]?.length" class="max-h-40 space-y-1 overflow-auto">
+          <li v-for="item in historyEntries[event.eventId]" :key="item.path" class="flex justify-between gap-3">
+            <span class="min-w-0 truncate" :title="item.path">{{ item.path }}</span>
+            <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ item.isDir ? t("share.folder") : formatBytes(item.size) }}</span>
+          </li>
+        </ul>
+        <div v-else class="text-[var(--gosslan-text-2)]">{{ t("share.historyEntriesEmpty") }}</div>
+      </div>
+    </div>
+
+    <div v-if="showPrivacy" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-xs" role="dialog" :aria-label="t('share.privacyTitle')">
+      <div class="mb-1 font-medium">{{ t("share.privacyTitle") }}</div>
+      <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.privacyBody") }}</p>
+      <PrimaryBtn size="xs" @click="acknowledgePrivacy">{{ t("share.privacyAccept") }}</PrimaryBtn>
+    </div>
+    <div v-if="archivePlan" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-xs" role="region" :aria-label="t('share.archiveTitle')">
+      <template v-if="archivePlan.status === 'complete'">
+        <div class="mb-1 font-medium">{{ t("share.archiveConfirmTitle") }}</div>
+        <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.archiveSummary", { count: archivePlan.fileCount, size: formatBytes(archivePlan.totalBytes) }) }}</p>
+        <div class="mb-1 font-medium">{{ t("share.excludedTitle", { count: archivePlan.excluded.length }) }}</div>
+        <p v-if="archivePlan.excluded.length === 0" class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.excludedNone") }}</p>
+        <ul v-else class="mb-2 max-h-24 overflow-auto text-[var(--gosslan-text-2)]">
+          <li v-for="item in archivePlan.excluded" :key="item.path" class="truncate" :title="`${item.path} (${exclusionReason(item.reason)})`">
+            {{ t("share.excludedItem", { path: item.path, reason: exclusionReason(item.reason) }) }}
+          </li>
+        </ul>
+        <PrimaryBtn size="xs" class="mr-2" :disabled="archiveBusy" @click="confirmArchive">{{ t("share.archiveConfirm") }}</PrimaryBtn>
+        <SecondaryBtn size="xs" :disabled="archiveBusy" @click="archivePlan = null">{{ t("common.cancel") }}</SecondaryBtn>
+      </template>
+      <template v-else-if="archivePlan.status === 'io_error'">
+        <div class="mb-1 font-medium">{{ t("share.archiveErrorTitle") }}</div>
+        <p class="mb-2 text-[var(--gosslan-text-2)]">{{ archivePlan.error || t("share.archiveError") }}</p>
+        <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-3 py-1" @click="archivePlan = null">{{ t("common.close") }}</button>
+      </template>
+      <template v-else>
+        <div class="mb-1 font-medium">{{ t("share.batchTitle") }}</div>
+        <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.batchReason", { reason: archiveReason, count: archivePlan.fileCount }) }}</p>
+        <SecondaryBtn v-for="batch in archivePlan.batches" :key="batch.path" size="xs" class="mr-2 mb-1" :disabled="archiveBusy" @click="downloadBatch(batch)">{{ batch.name }}</SecondaryBtn>
+        <p v-if="archivePlan.batches.length === 0" class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.batchEmpty") }}</p>
+        <button type="button" class="ml-1 text-[var(--gosslan-accent-ink)]" @click="archivePlan = null">{{ t("common.close") }}</button>
+      </template>
+    </div>
+
+    <div
+      v-if="error"
+      class="mb-2 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-danger-soft)] px-2 py-1 text-caption text-[var(--gosslan-danger-ink)]"
+      role="alert"
+    >
+      {{ t("errors.toastJoined", { prefix: t("share.loadFail"), detail: error }) }}
+      <button v-if="entries.length > 0" type="button" class="ml-2 underline" @click="load">{{ t("common.retry") }}</button>
+    </div>
+
     <OverlayScroll class="max-h-80">
       <!-- 首次读取：此前这里**什么都不画**，弹窗里一片空白 ⇒ 用户分不清"在读"与"对方没有文件"。
            有旧清单时不换成整块状态（保留仍可用的数据，只在上面提示一行）。 -->
@@ -273,13 +549,8 @@ async function download(e: ShareEntry) {
         kind="loading"
         :title="t('share.loading')"
       />
-      <div
-        v-else-if="error && entries.length > 0"
-        class="py-4 text-sm text-[var(--gosslan-danger-ink)]"
-        role="alert"
-      >{{ t("errors.toastJoined", { prefix: t("share.loadFail"), detail: error }) }}</div>
       <StateBlock
-        v-else-if="error"
+        v-else-if="error && entries.length === 0"
         compact
         kind="error"
         :title="t('share.loadFail')"
@@ -328,11 +599,11 @@ async function download(e: ShareEntry) {
             v-if="hasChild(e.path)"
             type="button"
             class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
-            :disabled="dirTasks.has(e.path) || !peerOnline"
+            :disabled="dirTasks.has(e.path) || !peerOnline || archiveBusy"
             :title="t('share.downloadDir')" :aria-label="t('share.downloadDir')"
             @click.stop="downloadDir(e)"
           >
-            <Spinner v-if="dirTasks.has(e.path)" size-class="h-3.5 w-3.5" decorative />
+            <Spinner v-if="dirTasks.has(e.path) || archiveBusy" size-class="h-3.5 w-3.5" decorative />
             <Icon v-else name="download" class="h-4 w-4" />
           </button>
         </template>

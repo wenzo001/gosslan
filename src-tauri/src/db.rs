@@ -19,7 +19,7 @@ use crate::state::{
 /// 建表 / 建索引不需要 step：`init()` 在版本分支**之前**跑 `execute_batch(SCHEMA)`，
 /// 而 SCHEMA 全是 `IF NOT EXISTS` ⇒ 新老库每次启动都会被补齐。
 /// 同一条索引同时写在 SCHEMA 与 MIGRATIONS 里 = 两个家（历史上有过，v8→v9 起收敛）。
-pub const DB_VERSION: u32 = 19;
+pub const DB_VERSION: u32 = 20;
 
 /// 迁移 step：(from_version, to_version, 迁移闭包)。
 struct Migration {
@@ -851,6 +851,15 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        from: 19,
+        to: 20,
+        description: "共享归档永久下载账本 + 回填已有下载事件",
+        run: |conn| {
+            crate::content::store::backfill_download_events(conn)?;
+            Ok(())
+        },
+    },
 ];
 
 /// 建表脚本 —— 表结构的**唯一真源**（另有一张 `content` 表由
@@ -1236,6 +1245,60 @@ CREATE TABLE IF NOT EXISTS rp_device_bindings (
     PRIMARY KEY (rp_origin, client_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_rp_bindings_kid ON rp_device_bindings(kid);
+
+-- 共享归档下载账本（v20）。只存相对路径与身份快照，不存 IP 或本机绝对路径。
+-- status: owner sent/confirmed；downloader received/completed_unconfirmed/confirmed/rejected/abandoned。
+CREATE TABLE IF NOT EXISTS share_download_events (
+    event_id        TEXT PRIMARY KEY,
+    role            TEXT NOT NULL,
+    peer_id         TEXT NOT NULL,
+    peer_nickname   TEXT NOT NULL,
+    transfer_id     TEXT NOT NULL UNIQUE,
+    plan_id         TEXT NOT NULL,
+    root_path       TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    sha256          TEXT NOT NULL,
+    size            INTEGER NOT NULL,
+    format_version  INTEGER NOT NULL,
+    status          TEXT NOT NULL,
+    attempt_id      TEXT NOT NULL,
+    started_at      INTEGER NOT NULL,
+    completed_at    INTEGER,
+    receipt_id      TEXT,
+    ack_id          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_share_events_role_time ON share_download_events(role,started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_share_events_peer ON share_download_events(role,peer_id,started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_share_events_status ON share_download_events(role,status,started_at DESC);
+CREATE TABLE IF NOT EXISTS share_archive_entries (
+    event_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    is_dir INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ms INTEGER NOT NULL,
+    sha256 TEXT,
+    PRIMARY KEY(event_id,path)
+);
+-- 完成回执 outbox：只有有效终态 Ack 或用户放弃才收敛，不自动过期。
+CREATE TABLE IF NOT EXISTS share_receipt_outbox (
+    receipt_id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL UNIQUE,
+    peer_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_share_receipt_due ON share_receipt_outbox(status,next_attempt_at);
+-- 手动删除后的最小墓碑：迟到/重放回执仍可得到 deleted，不恢复历史。
+CREATE TABLE IF NOT EXISTS share_event_tombstones (
+    event_id TEXT PRIMARY KEY,
+    receipt_id TEXT,
+    deleted_at INTEGER NOT NULL
+);
 "#;
 
 /// 迁移前备份的保留份数（含本次刚生成的那一份）。
@@ -1645,6 +1708,9 @@ include!("db/offline_queue.rs");
 include!("db/group_offline_queue.rs");
 
 include!("db/file_transfer.rs");
+pub(crate) mod share_archive {
+    include!("db/share_archive.rs");
+}
 
 include!("db/file_offline.rs");
 

@@ -1771,12 +1771,12 @@ mod tests {
             Message::FileOffer {
                 transfer_id: "t".into(), from: "p".into(), name: "a.png".into(), size: 1,
                 sealed_file_key: "k".into(), file_sha256: "h".into(), from_seq: 0,
-                from_bytes: 0, attempt: None, sticker: true,
+                from_bytes: 0, attempt: None, sticker: true, share_event_id: None,
             },
             Message::RelayFileOffer {
                 transfer_id: "t".into(), from: "p".into(), to: "me".into(), name: "a.png".into(),
                 size: 1, total_chunks: 1, chunk_size: 1, sealed_file_key: "k".into(),
-                file_sha256: "h".into(), sticker: true,
+                file_sha256: "h".into(), sticker: true, share_event_id: None,
             },
             Message::GroupFileOffer {
                 transfer_id: "t".into(), group_id: "g".into(), sender_id: "p".into(),

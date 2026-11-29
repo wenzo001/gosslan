@@ -217,7 +217,7 @@ export function checkBootCapBrandSafe(s: { skeletonCss: string; indexHtml: strin
  * 输入卡的圆角与 1px 描边不随档位变化。
  *
  * 2026-11-05 真机反馈（5.18.30，Windows）：「开背景动效后底部输入区整条变成纯白长条，
- * 圆角和玻璃感全丢」——当时的修法是给外壳一层有色调 `--gosslan-bg`。
+ * 圆角层次全丢」——当时的修法是给外壳一层有色调 `--gosslan-bg`。
  * 2026-11-07 用户口径**推翻该修法**：「输入框背后与左右空隙必须跟消息区是同一整块，
  * 不许独立实色面板/分隔线/第二层底」。纯白长条的正解不是换个颜色再铺一层，
  * 而是**这一层底色根本不该存在**：外壳透明，画布由父级提供，输入卡才是那张浮起的卡片。
@@ -311,7 +311,7 @@ export function checkComposerSurface(chatWindowSrc: string, composerSrc: string,
     });
   }
 
-  // 输入卡：圆角与 1px 描边必须是**静态常数**，不随玻璃三档/降级档变化。
+  // 输入卡：圆角与 1px 描边必须是**静态常数**，不随表面档位变化。
   const card = [...composerSrc.matchAll(/<div[^>]*>/g)].find((m) =>
     classesOf(m[0]).includes("gosslan-composer"),
   );
@@ -322,7 +322,7 @@ export function checkComposerSurface(chatWindowSrc: string, composerSrc: string,
     if (!c.includes("rounded-[var(--gosslan-radius-2xl)]")) {
       out.push({
         line: lineAt(composerSrc, card.index ?? 0),
-        message: "CS-02：输入卡缺少 22px 圆角（`rounded-[var(--gosslan-radius-2xl)]`）—— 外壳按画板是 22px（不是 md 的 10px），且必须不随玻璃档位变化。",
+        message: "CS-02：输入卡缺少 22px 圆角（`rounded-[var(--gosslan-radius-2xl)]`）—— 外壳按画板是 22px（不是 md 的 10px），且必须不随表面档位变化。",
       });
     }
     const shellRadius = Number(styleCss.match(/--gosslan-radius-2xl\s*:\s*(\d+)px/)?.[1] ?? 0);
@@ -344,21 +344,11 @@ export function checkComposerSurface(chatWindowSrc: string, composerSrc: string,
 }
 
 /* ============================================================================
- * AC —— 背景动效下「该透却没透」的 chrome / float 面（2026-11-05）
+ * AC —— 不透明 chrome / float / modal 表面回归闸。
  *
- * 用户第二次反馈：「背景好看，但聊天窗口里还有若干该透却不透的面板很突兀」，
- * 并把范围扩到通讯录字母分组、悬浮件。判据来自：
- *   · `docs/design-language/liquid-glass.md` §4.1/§5.2：chrome（标题栏/侧栏/输入区外框）
- *     与 float（右键菜单/下拉/tooltip/Toast）**不许是实色承载面**；内容面（气泡/代码块/
- *     输入框本体/设置卡片）才要求 alpha ≥0.95。
- *   · `ambient-motion.md` AM-11：一片雾只许铺一层纱。嵌套容器走 `.ambient-canvas-child`
- *     （清掉自己的实色底、不再叠第二层纱），而不是自己再画一层 `color-mix` 薄纱。
- *   · 亮色下 `--gosslan-chat` / `--gosslan-panel` **就是 #ffffff**：给 chrome 挂这两个 token
- *     等于在流动雾面上糊一块纯白板 —— 这正是用户肉眼看到的"突兀白块"。
- *
- * 为什么判类名而不是判像素：这是**静态**回归闸。像素读数在 `scripts/check-ui-runtime.mjs`
- * 的 `--only=surfaces` 段里（8 组合 × 逐元素 + 截图像素采样），那一层负责"现在长什么样"，
- * 这一层负责"下次谁把它改回去就红"。
+ * 环境层与玻璃材质已退役：chrome 与内容画布直接铺实色，float/modal 只允许
+ * `.surface-float` / `.surface-modal`。任何 ambient 类、旧玻璃 token 或背景模糊重新出现，
+ * 都由 `checkOpaqueSurfaces` 与这里共同报红。
  * ========================================================================== */
 
 /** 硬编码纯白：用户点名要清的四种写法（含 `bg-white` 与 `#fff` / `#ffffff` / `rgb(255,255,255)`）。 */
@@ -374,7 +364,7 @@ function stripMarkupComments(src: string): string {
   return src.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
-export interface AmbientChromeSources {
+export interface OpaqueChromeSources {
   chatHeader: string;
   chatWindow: string;
   backToLatest: string;
@@ -389,44 +379,38 @@ export interface AmbientChromeSources {
   styleCss: string;
 }
 
-const AMBIENT_CHILD = "ambient-canvas-child";
-
-export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssue[] {
+export function checkOpaqueChromeSurfaces(src: OpaqueChromeSources): GuardIssue[] {
   const out: GuardIssue[] = [];
   const classesOf = (m: RegExpMatchArray): string[] => (m[1] ?? "").split(/\s+/).filter(Boolean);
 
-  // AC-01：聊天顶部栏是 chrome（L2），必须参与薄纱，不许自己画实色。
+  // AC-01：聊天顶部栏直接铺不透明 chat 画布，不许再挂环境薄纱类。
   const header = [...src.chatHeader.matchAll(/<div[^>]*\sclass="([^"]*)"/g)].find((m) =>
     classesOf(m).includes("bg-[var(--gosslan-chat)]"),
   );
   if (!header) {
-    out.push({ line: 0, message: "AC-01：ChatHeader 里找不到 `bg-[var(--gosslan-chat)]` 的顶栏容器，无法确认它是否参与薄纱。" });
-  } else if (!classesOf(header).includes(AMBIENT_CHILD)) {
+    out.push({ line: 0, message: "AC-01：ChatHeader 里找不到 `bg-[var(--gosslan-chat)]` 的顶栏容器，扫描锚点失效。" });
+  } else if (classesOf(header).some((c) => c.startsWith("ambient"))) {
     out.push({
       line: lineAt(src.chatHeader, header.index ?? 0),
-      message:
-        "AC-01：聊天顶部栏缺少 `.ambient-canvas-child` —— 背景动效开启时它在透明的消息区上面会露成一条纯白横条" +
-        "（亮色下 --gosslan-chat 就是 #ffffff）。",
+      message: "AC-01：聊天顶部栏又挂了 ambient 画布类 —— 当前表面必须直接铺不透明 chat 底。",
     });
   }
 
-  // AC-02：输入区外框同样属于 chrome；CS-01 管"有色调"，这里管"参与薄纱"。
+  // AC-02：输入区外框保持同一块 chat 画布，不得恢复环境薄纱类。
   const strip = [...src.chatWindow.matchAll(/<div[^>]*\sclass="([^"]*)"/g)].filter((m) => {
     const c = classesOf(m);
     return c.includes("shrink-0") && c.includes("px-4") && c.includes("pt-2");
   });
   for (const m of strip) {
-    if (!classesOf(m).includes(AMBIENT_CHILD)) {
+    if (classesOf(m).some((c) => c.startsWith("ambient"))) {
       out.push({
         line: lineAt(src.chatWindow, m.index ?? 0),
-        message:
-          "AC-02：聊天输入区外框缺少 `.ambient-canvas-child` —— 即使底色有色调，它仍是全宽不透明层，" +
-          "动效开启时会在底部压出一道与消息区无关的色带（同屏还多一层纱，违反 AM-11）。",
+        message: "AC-02：聊天输入区外框又挂了 ambient 画布类 —— 当前必须保持同一块不透明 chat 画布。",
       });
     }
   }
 
-  // AC-03：悬浮件走 float 档（glass-2 / `.frost`），不许用内容面 token 当实底。
+  // AC-03：悬浮件走不透明 float 档。
   const btl = [...src.backToLatest.matchAll(/<button[^>]*\sclass="([^"]*)"/g)].find((m) =>
     classesOf(m).includes("rounded-full"),
   );
@@ -434,44 +418,44 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
     out.push({ line: 0, message: "AC-03：BackToLatestButton 找不到圆角悬浮按钮，无法确认它的档位。" });
   } else {
     const c = classesOf(btl);
-    if (!c.includes("frost")) {
+    if (!c.includes("surface-float")) {
       out.push({
         line: lineAt(src.backToLatest, btl.index ?? 0),
-        message: "AC-03：「回到最新」是 L3 悬浮件，必须用 `.frost`（float 档），当前不是。",
+        message: "AC-03：「回到最新」必须用 `.surface-float`（不透明 float 档），当前不是。",
       });
     }
-    if (c.includes("bg-[var(--gosslan-panel)]") || c.some((x) => HARD_WHITE_PATTERNS.some((re) => re.test(x)))) {
+    if (c.some((x) => x === "frost" || x.startsWith("glass"))) {
       out.push({
         line: lineAt(src.backToLatest, btl.index ?? 0),
-        message: "AC-03：「回到最新」用了 `--gosslan-panel`（亮色下 #ffffff）当实底 —— 悬浮件不许是纯白实色。",
+        message: "AC-03：「回到最新」又用了已退役的玻璃类。",
       });
     }
   }
 
-  // AC-04：聊天窗口里"绝对定位 + 全圆角 + 面板实底"的药丸一律视为悬浮件，必须走 frost。
+  // AC-04：聊天窗口里绝对定位的圆角药丸必须走不透明 float 档。
   for (const m of src.chatWindow.matchAll(/<div[^>]*\sclass="([^"]*)"/g)) {
     const c = classesOf(m);
     const floatingPill = c.includes("absolute") && c.includes("rounded-full");
     if (!floatingPill) continue;
-    if (c.includes("bg-[var(--gosslan-panel)]") || c.includes("bg-white")) {
+    if (!c.includes("surface-float") || c.some((x) => x === "frost" || x.startsWith("glass"))) {
       out.push({
         line: lineAt(src.chatWindow, m.index ?? 0),
-        message: "AC-04：聊天窗口里的悬浮药丸（absolute + rounded-full）用了面板实底，改 `.frost`。",
+        message: "AC-04：聊天窗口里的悬浮药丸必须走 `.surface-float`，不许用旧玻璃类或裸面板底。",
       });
     }
   }
 
-  // AC-05：资料页整页是内容区外壳，必须让画布纱透上来（与 ChatWindow 根同一条约定）。
+  // AC-05：资料页整页直接铺不透明 chat 画布。
   const profileRoot = [...src.friendProfile.matchAll(/<div[^>]*\sclass="([^"]*)"/g)].find((m) => {
     const c = classesOf(m);
     return c.includes("h-full") && c.includes("flex-col") && c.includes("bg-[var(--gosslan-chat)]");
   });
   if (!profileRoot) {
-    out.push({ line: 0, message: "AC-05：FriendProfile 找不到整页外壳，无法确认它是否参与薄纱。" });
-  } else if (!classesOf(profileRoot).includes(AMBIENT_CHILD)) {
+    out.push({ line: 0, message: "AC-05：FriendProfile 找不到整页外壳，扫描锚点失效。" });
+  } else if (classesOf(profileRoot).some((c) => c.startsWith("ambient"))) {
     out.push({
       line: lineAt(src.friendProfile, profileRoot.index ?? 0),
-      message: "AC-05：通讯录资料页外壳缺少 `.ambient-canvas-child` —— 背景动效下整页会是纯白板。",
+      message: "AC-05：通讯录资料页外壳又挂了 ambient 画布类 —— 当前必须直接铺不透明 chat 底。",
     });
   }
 
@@ -489,85 +473,48 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
       if (m) {
         out.push({
           line: lineAt(body, m.index),
-          message: `AC-06：${name} 出现硬编码纯白（\`${m[0]}\`）—— 亮/暗两侧都不会跟随主题，改用 --gosslan-* token 或 .frost。`,
+          message: `AC-06：${name} 出现硬编码纯白（\`${m[0]}\`）—— 亮/暗两侧都不会跟随主题，改用 --gosslan-* token。`,
         });
       }
     }
   }
 
-  // AC-07：主壳（ResponsiveLayout）里凡是拿「亮色即纯白」的 token 铺满一区的容器，
-  // 要么自己就是画布纱（`.ambient-canvas`，main/aside），要么必须挂 `.ambient-canvas-child`。
-  // 漏挂的形态：动效开启后父层已是透明的，这一块仍是实色 ⇒ 就是用户看到的「突兀白块」
-  // （2026-11-05 第二轮：通讯录/会话列表之外，「我的」页与「新的朋友」页仍在裸奔）。
+  // AC-07：主壳各区域直接铺不透明 chat/list 底，禁止恢复任何 ambient 画布类。
   for (const m of src.responsiveLayout.matchAll(/<[a-zA-Z][^>]*\sclass="([^"]*)"/g)) {
     const c = classesOf(m);
-    const whitish = c.includes("bg-[var(--gosslan-chat)]") || c.includes("bg-[var(--gosslan-list)]");
-    if (!whitish) continue;
-    const isVeil = c.some((x) => x === "ambient-canvas" || x === AMBIENT_CHILD);
-    if (!isVeil) {
+    if (c.some((x) => x.startsWith("ambient"))) {
       out.push({
         line: lineAt(src.responsiveLayout, m.index ?? 0),
-        message:
-          "AC-07：ResponsiveLayout 里这一区用 `--gosslan-chat` / `--gosslan-list` 铺底（亮色下 chat 就是 #ffffff），" +
-          "但既不是 `.ambient-canvas` 也没挂 `.ambient-canvas-child` —— 动效开启后会在透明的父层上露成实色块。",
+        message: "AC-07：ResponsiveLayout 又挂了 ambient 画布类 —— 当前区域必须直接铺不透明实色。",
       });
     }
   }
 
-  // AC-08：消息流里的时间/未读分割线是 **chrome**，不能横贯消息区铺一条纯白带；
-  // 但它同时承担"选中底色只画在消息块里、不画到时间行"的职责（用户 2026-09-21），
-  // 所以只允许一种写法：`tintOn` 为真时保持实底、否则挂 `.ambient-canvas-child`。
+  // AC-08：消息流时间/未读分割线直接铺不透明 chat 底，禁止条件恢复环境薄纱类。
   const dividers: Array<[string, RegExp]> = [
     ["showTimeDivider", /<div[^>]*\bv-if="showTimeDivider"[^>]*>/g],
     ["showUnreadDivider", /<div[^>]*\bv-if="showUnreadDivider"[^>]*>/g],
   ];
   for (const [name, re] of dividers) {
     for (const m of src.messageItem.matchAll(re)) {
-      if (!m[0].includes("ambient-canvas-child")) {
+      if (m[0].includes("ambient-canvas")) {
         out.push({
           line: lineAt(src.messageItem, m.index ?? 0),
-          message:
-            `AC-08：消息流分割线（\`${name}\`）没有按 \`tintOn\` 条件挂 \`.ambient-canvas-child\` —— ` +
-            "动效开启时它会在透明的消息区上横贯一条纯白带。",
+          message: `AC-08：消息流分割线（\`${name}\`）又挂了 ambient 画布类 —— 当前必须直接铺不透明 chat 底。`,
         });
       }
     }
   }
 
-  // AC-09：通讯录字母分组 sticky 条必须"半透明 + 雾化"，且四档降级都退回实底。
-  // 单独立判据的原因：这条条子不带正文、又必须压在滚动行上，最容易被"顺手改成纯白"
-  // （丢掉层次）或"顺手改成全透明"（行滚上来时字母糊掉）各改一次。
+  // AC-09：sticky 条只保留一条不透明实底规则；任何模糊/透明降级副本都是退役材质复活。
   const veilRules = [...src.styleCss.matchAll(/\.gosslan-sticky-veil\s*\{/g)];
-  if (veilRules.length < 5) {
-    out.push({
-      line: 0,
-      message:
-        `AC-09：style.css 里 \`.gosslan-sticky-veil\` 规则只有 ${veilRules.length} 条，至少要 1 条基线 + 4 条降级` +
-        "（减少透明 / 应用内开关 / 高对比度 / @supports not）——少一条就意味着某一档下它会变成透明看不见。",
-    });
+  if (veilRules.length !== 1) {
+    out.push({ line: 0, message: `AC-09：\`.gosslan-sticky-veil\` 应恰好 1 条不透明实底规则，实际 ${veilRules.length} 条。` });
   } else {
     const at = veilRules[0].index ?? 0;
-    const base = src.styleCss.slice(at, at + 420);
-    if (
-      !/color-mix\(in srgb,\s*var\(--gosslan-list\)\s*72%,\s*transparent\)/.test(base) ||
-      !/blur\(8px\)/.test(base)
-    ) {
-      out.push({
-        line: lineAt(src.styleCss, at),
-        message: "AC-09：sticky 条的基线不是「list 72% + blur(8px)」——改阈值前先回到设计文档里的三档读数。",
-      });
-    }
-    for (let i = 1; i < veilRules.length; i += 1) {
-      const pos = veilRules[i].index ?? 0;
-      const seg = src.styleCss.slice(pos, pos + 320);
-      if (!/background:\s*var\(--gosslan-list\)/.test(seg) || !/backdrop-filter:\s*none/.test(seg)) {
-        out.push({
-          line: lineAt(src.styleCss, pos),
-          message:
-            "AC-09：sticky 条有一条降级没有退回 `background: var(--gosslan-list)` + `backdrop-filter: none` —— " +
-            "降级档会变成半透明无底，字母压在滚动行上不可读。",
-        });
-      }
+    const base = src.styleCss.slice(at, at + 220);
+    if (!/background:\s*var\(--gosslan-list\)/.test(base) || /backdrop-filter|blur\(|transparent/.test(base)) {
+      out.push({ line: lineAt(src.styleCss, at), message: "AC-09：sticky 条必须直接使用 `background: var(--gosslan-list)`，不许透明或模糊。" });
     }
   }
 
@@ -582,7 +529,7 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
     if (!cls.includes("gosslan-sticky-veil")) {
       out.push({
         line: lineAt(src.conversationList, stickyEl.index ?? 0),
-        message: "AC-10：字母分组条没有 `.gosslan-sticky-veil` —— 背景动效下它会是一条纯白实条。",
+        message: "AC-10：字母分组条没有 `.gosslan-sticky-veil` —— 无法确认它使用不透明实底。",
       });
     }
     if (
@@ -592,21 +539,14 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
     ) {
       out.push({
         line: lineAt(src.conversationList, stickyEl.index ?? 0),
-        message: "AC-10：字母分组条自己挂了实底 token —— 会把 `.gosslan-sticky-veil` 的 72% 盖成 100%。",
+        message: "AC-10：字母分组条自己挂了第二份实底 token —— 背景必须只由 `.gosslan-sticky-veil` 提供。",
       });
     }
   }
 
-  // AC-11：搜索对话框左右两列必须"透明 + 一条分隔线"。
-  // 两列各挂 list/chat 实底时，外层 `.glass-3` 的雾等于被自己盖掉两层。
-  if (
-    src.searchDialog.includes("bg-[var(--gosslan-list)]") ||
-    src.searchDialog.includes("bg-[var(--gosslan-chat)]")
-  ) {
-    out.push({
-      line: 0,
-      message: "AC-11：ChatSearchDialog 里又出现 `bg-[var(--gosslan-list|chat)]` —— 两列退回实底会把外层 glass-3 的雾盖掉。",
-    });
+  // AC-11：搜索对话框使用不透明 modal 外壳；两列只保留分隔线，不恢复旧玻璃类。
+  if (/\b(frost|glass(?:-[123])?)\b/.test(src.searchDialog)) {
+    out.push({ line: 0, message: "AC-11：ChatSearchDialog 又出现已退役的玻璃类。" });
   }
   if (!src.searchDialog.includes("desktop:md:border-r")) {
     out.push({
@@ -615,17 +555,16 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
     });
   }
 
-  // AC-12：设置卡片是**内容承载面**，刻意保持实色（`docs/design-language/liquid-glass.md` §4.2 已写明）。
-  // 这条判据的存在是为了拦住下一次"该透却没透"式的误改。
+  // AC-12：设置卡片是内容承载面，始终保持不透明 panel。
   if (!src.settingsGroup.includes("bg-[var(--gosslan-panel)]")) {
     out.push({
       line: 0,
       message:
-        "AC-12：设置卡片（SettingsGroup）不再是实色面板 —— 它是内容承载面，刻意保持实色，不是漏改。要动它先改 liquid-glass.md 的口径。",
+        "AC-12：设置卡片（SettingsGroup）不再是实色面板 —— 内容承载面必须保持不透明。",
     });
   }
 
-  // AC-13：移动端底部 TabBar 走 float 档（`.frost`），并保留"半透明无 blur"降级开关。
+  // AC-13：移动端底部 TabBar 走不透明 chrome 档。
   const tabbar = [...src.responsiveLayout.matchAll(/<nav[^>]*\sclass="([^"]*)"/g)].find((m) =>
     classesOf(m).includes("safe-bottom"),
   );
@@ -633,25 +572,20 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
     out.push({ line: 0, message: "AC-13：ResponsiveLayout 里找不到 `safe-bottom` 的底部 TabBar。" });
   } else {
     const cls = classesOf(tabbar);
-    if (!cls.includes("frost")) {
+    if (!cls.includes("surface-chrome")) {
       out.push({
         line: lineAt(src.responsiveLayout, tabbar.index ?? 0),
-        message: "AC-13：底部 TabBar 没走 `.frost` —— 它会是一整条压在滚动内容上的实色板。",
+        message: "AC-13：底部 TabBar 没走 `.surface-chrome`（不透明 chrome 档）。",
       });
     }
-    if (
-      cls.includes("bg-[var(--gosslan-panel)]") ||
-      HARD_WHITE_PATTERNS.some((re) => re.test(cls.join(" ")))
-    ) {
+    if (cls.some((c) => c === "frost" || c.startsWith("glass"))) {
       out.push({
         line: lineAt(src.responsiveLayout, tabbar.index ?? 0),
-        message: "AC-13：底部 TabBar 自己挂了实色底（`--gosslan-panel` 亮色即 #ffffff），把 float 档盖成了实板。",
+        message: "AC-13：底部 TabBar 又用了已退役的玻璃类。",
       });
     }
   }
-  // 2026-11-07 审查 M-7：`html[data-frost="off"]` 是死开关（全仓无 setAttribute），已删除。
-  // 真实降级入口是 `data-reduced-transparency`，由 AM-07 守着（那个块同时摘雾并落实底），
-  // 所以这里不再断言 frost 开关；反向自证改为"谁把死开关加回来就红"。
+  // 旧材质开关不得复活。
   if (/^html\[data-frost="off"\]\s*\.frost\s*\{/m.test(src.styleCss)) {
     out.push({
       line: 0,
@@ -712,10 +646,8 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
   }
 
   // AC-15：移动布局里聊天列（`main`，z-20）铺满整屏，下层会话列表（z-10，只 `-translate-x-[30%]`
-  // 做视差）**也铺满整屏**。两者都是 `.ambient-canvas` 薄纱（α 0.16/0.14），列表的行文字就从
-  // 聊天列下面透出来（用户 2026-11-06 524×1024 截图：聊天列左缘与底部持续露出半截旧列表文字）。
-  // 语义：**聊天列永远是不透明的内容承载面，只有它自己的画布允许雾穿透**；被它盖住的列表必须
-  // 整层退出合成（`visibility: hidden`），不许靠给 `main` 加 opacity / 换实底去"压住"。
+  // 做视差）也铺满整屏。两层现在都是不透明表面；被盖住的列表仍必须整层退出合成，
+  // 避免转场期间旧列表从边缘露出。
   // 2026-11-09 补第二层：转场**过程中**visibility 还没切，列表按平移进度裁剪（`pane-parallax`
   // 的 0 端 + `.pane-under-chat` 的 70% 端，与 −30% 平移互补）。两条判据都不许丢。
   // 反例自证在 designGuards.test.ts：删 `pane-under-chat` / 删 `pane-parallax` / 改回 visible /
@@ -741,7 +673,7 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
       out.push({
         line: lineAt(src.responsiveLayout, listPane.index ?? 0),
         message:
-          "AC-15：移动端的会话列表没有挂 `pane-under-chat` —— 它会被聊天列的 16%/14% 薄纱整片透出来" +
+          "AC-15：移动端的会话列表没有挂 `pane-under-chat` —— 转场时旧列表会从聊天列边缘露出" +
           "（用户 2026-11-06：聊天列左缘/底部露出旧列表残行）。",
       });
     }
@@ -801,7 +733,7 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
       line: 0,
       message:
         "AC-15：style.css 里没有 `html.is-mobile .pane-parallax` —— 列表的裁剪没有 0 端，" +
-        "转场一开始就会整片消失（或回列表时瞬间展开，又从薄纱下透出整片旧列表）。",
+        "转场一开始就会整片消失（或回列表时瞬间展开，旧列表从边缘闪出）。",
     });
   } else {
     const pb = parallaxRule[1];
@@ -845,7 +777,7 @@ export function checkAmbientChromeSurfaces(src: AmbientChromeSources): GuardIssu
     if (!/visibility:\s*hidden\s*;/.test(body)) {
       out.push({
         line: lineAt(src.styleCss, underRule.index ?? 0),
-        message: "AC-15：`.pane-under-chat` 没有 `visibility: hidden` —— 列表文字仍会从薄纱下透出来。",
+        message: "AC-15：`.pane-under-chat` 没有 `visibility: hidden` —— 被盖住的列表仍参与合成。",
       });
     }
     // 三槽顺序是语义：平移 → visibility（延迟到平移结束）→ 裁剪（与平移同轨）。
@@ -1075,7 +1007,7 @@ export function checkContainImageClip(detailSrc: string, name: string): GuardIss
  *
  * 为什么（2026-11-06 用户报「暗色 + 玻璃 + 浮动背景全开时看不到输入框」）：
  * 旧输入框一律 `border-transparent`，边界完全靠填充与背景的差值 ——
- * 实测亮色 1.11 / 暗色 1.04，等于没有边界；特效一开（背后有薄纱与浮动色块）就更糟。
+ * 实测亮色 1.11 / 暗色 1.04，等于没有边界；不透明面板上也必须靠 field-border 分开。
  * 判据把"边框必须存在且是 field-border 这一档"钉住，`border-transparent` 与
  * 更弱的 `--gosslan-border`（亮 1.28）都不许再回到输入面上。
  *

@@ -622,5 +622,11 @@ include!("file/group_receive.rs");
 include!("file/group_resume.rs");
 include!("file/ledger_backfill.rs");
 include!("file/share_walk.rs");
+#[path = "file/share_archive.rs"]
+pub(crate) mod share_archive;
+pub(crate) use share_archive::{
+    commit_archive, flush_receipt_outbox, handle_ack, handle_receipt, make_plan, retain_plan,
+    sweep_temp_archives, OwnerArchivePlan,
+};
 include!("file/group_pull.rs");
 include!("file_tests.rs");

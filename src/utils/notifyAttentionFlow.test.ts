@@ -29,8 +29,8 @@ test("紧急程度按『这批真正发出的通知』算，并原样传给后�
   // 用后者会让一条很旧的紧急任务把每次新消息都点亮 Dock 弹跳。
   assert.match(
     store,
-    /const urgent = batchIsUrgent\(entries\.map\(\(e\) => e\.last\)\);/,
-    "urgent 必须由这批通知的最后一条算出",
+    /const urgent = sendable\.some\(\(entry\) => entry\.urgent\);/,
+    "urgent 必须由实际放行的通知批次算出，不能被免打扰过滤前的条目污染",
   );
   assert.doesNotMatch(
     store,

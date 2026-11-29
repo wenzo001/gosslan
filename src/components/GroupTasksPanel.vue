@@ -14,6 +14,7 @@ import { useAppStore } from "@/stores/useAppStore";
 import BaseModal from "@/components/BaseModal.vue";
 import GroupTasksBoard from "@/components/GroupTasksBoard.vue";
 import { foldTodos, isEffectivelyArchived } from "@/utils/todos";
+import { useNowMs } from "@/utils/nowTick";
 import { t } from "@/i18n";
 import type { TodoFocusRequest } from "@/types";
 
@@ -50,8 +51,9 @@ const rowsForCount = computed(
   () => (props.groupId ? chat.groupTodoRows[`group:${props.groupId}`] ?? [] : []),
 );
 const count = computed(
-  () => foldTodos(rowsForCount.value).filter((x) => !isEffectivelyArchived(x)).length,
+  () => foldTodos(rowsForCount.value).filter((x) => !isEffectivelyArchived(x, nowMs.value)).length,
 );
+const nowMs = useNowMs();
 </script>
 
 <template>

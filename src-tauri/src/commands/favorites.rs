@@ -587,6 +587,12 @@ pub async fn clear_all_data(
     window: tauri::WebviewWindow,
 ) -> Result<(), String> {
     let s = state.inner();
+    let group_boundaries: Vec<(String, i64)> = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = dbc.prepare("SELECT g.id, COALESCE(c.seq,0) FROM groups g LEFT JOIN conversation_clocks c ON c.conv_id='group:'||g.id").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        rows
+    };
 
     // 1. SQLite 删除（**分批**，见 `clear_table_batched`）。
     //    ⚠️ 这里不再用一个横跨所有表的大事务：那会把 `db` 互斥锁握住数秒，
@@ -632,6 +638,7 @@ pub async fn clear_all_data(
         // 在清完之后**继续对外宣称持有那个 cid**（别人来拉、我们还能当种子）。审计 review 抓到：
         // 这张表建在 `content/store.rs`，清库清单按 `db.rs` 数表时**看不见它**。
         "content_transfers",
+        "download_events",
     ] {
         cleared += clear_table_batched(s, table).await?;
     }
@@ -654,6 +661,10 @@ pub async fn clear_all_data(
             [],
         )
         .map_err(|e| e.to_string())?;
+        // 群删除边界必须在删群前取好的水位上写回；旧消息/迟到历史不能回灌。
+        for (group_id, seq) in group_boundaries {
+            db::set_clear_boundary(&dbc, &group_id, seq).map_err(|e| e.to_string())?;
+        }
     }
     s.logger.info(
         "db",

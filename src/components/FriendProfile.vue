@@ -27,17 +27,19 @@ import { safeStorageBackend } from "@/utils/safeStorage";
 import { fmtDateTime } from "@/utils/time";
 import { useChatStore } from "@/stores/useChatStore";
 import { useClipboard } from "@/composables/useClipboard";
+import { detailText } from "@/composables/useErrorText";
 import BaseModal from "@/components/BaseModal.vue";
 import BackArrow from "@/components/ui/BackArrow.vue";
 import DangerBtn from "@/components/ui/DangerBtn.vue";
+import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
-import type { Friend } from "@/types";
+import type { ProfileTarget } from "@/types";
 import AvatarBox from "@/components/ui/AvatarBox.vue";
 
-const props = defineProps<{ friend: Friend }>();
+const props = defineProps<{ friend: ProfileTarget }>();
 const emit = defineEmits<{
   (e: "send-message", id: string): void;
-  (e: "remove", f: Friend): void;
+  (e: "remove", f: ProfileTarget): void;
 }>();
 
 const app = useAppStore();
@@ -51,10 +53,74 @@ function goBack() {
   else void router.push({ name: "contacts" });
 }
 const chat = useChatStore();
+const isFriend = computed(() => props.friend.isFriend);
+const isSelf = computed(() => props.friend.device_id === app.device?.device_id);
+const incomingRequest = computed(() => chat.pendingRequests.find((request) => request.from === props.friend.device_id) ?? null);
+const outgoingRequest = computed(() => chat.outgoingRequests.find((request) => request.peer_id === props.friend.device_id) ?? null);
+const relationBusy = ref(false);
+const relationError = ref("");
+let relationActionId = 0;
+watch(
+  () => props.friend.device_id,
+  () => {
+    relationActionId += 1;
+    relationBusy.value = false;
+    relationError.value = "";
+  },
+);
+
+async function runRelationAction(action: () => Promise<void>) {
+  if (relationBusy.value) return;
+  const actionId = ++relationActionId;
+  relationBusy.value = true;
+  relationError.value = "";
+  try {
+    await action();
+  } catch (error) {
+    if (actionId === relationActionId) relationError.value = detailText(error);
+    app.toastError(error, t("common.operationFail"));
+  } finally {
+    if (actionId === relationActionId) relationBusy.value = false;
+  }
+}
+
+function addFriend() {
+  void runRelationAction(async () => {
+    await chat.sendFriendRequest(props.friend.device_id);
+    app.toast(t("friend.add.toast.sent"), "success");
+  });
+}
+
+function acceptRequest() {
+  void runRelationAction(async () => {
+    await chat.respondRequest(props.friend.device_id, true);
+    app.toast(t("friend.add.toast.accepted"), "success");
+  });
+}
+
+function rejectRequest() {
+  void runRelationAction(async () => {
+    await chat.respondRequest(props.friend.device_id, false);
+    app.toast(t("friend.add.toast.rejected"), "success");
+  });
+}
+
+function cancelRequest() {
+  void runRelationAction(async () => {
+    await chat.cancelFriendRequest(props.friend.device_id);
+    app.toast(t("friend.add.toast.withdrawn"), "success");
+  });
+}
+
+function restartRequest() {
+  void runRelationAction(async () => {
+    await chat.removeOutgoingRequest(props.friend.device_id, true);
+    app.toast(t("friend.request.resendToast"), "success");
+  });
+}
 /** 在线节点信息（IP / 端口 / 公钥），离线好友为 undefined */
 const peer = computed(() => chat.peers.find((p) => p.device_id === props.friend.device_id));
-/** 这条资料是「我自己」（通讯录里的「自己」走同一渲染路径）：安全码/连接地址/删除好友都不适用。 */
-const isSelf = computed(() => props.friend.device_id === app.device?.device_id);
+/** 在线节点信息（IP / 端口 / 公钥），离线好友为 undefined */
 /**
  * **安全码**：本机与这位好友之间那串双方一致的数字，供带外核对。
  *
@@ -99,12 +165,12 @@ function toggleSafetyVerified() {
 }
 
 watch(
-  () => props.friend.device_id,
-  async (id) => {
+  () => [props.friend.device_id, props.friend.isFriend] as const,
+  async ([id, friend]) => {
     safetyNumber.value = null;
     safetyFailed.value = false;
     loadSafetyVerified(id);
-    if (id === app.device?.device_id) return; // 自己没有"双方安全码"这回事
+    if (!friend || id === app.device?.device_id) return;
     try {
       safetyNumber.value = await api.getSafetyNumber(id);
     } catch {
@@ -127,9 +193,9 @@ async function copySafetyNumber() {
 /** 中继跳数：与聊天头部那颗链路徽标**同一来源**（`get_conv_link`），不另造一份。 */
 const convLink = ref<LinkState | null>(null);
 watch(
-  () => props.friend.device_id,
-  async (id) => {
-    convLink.value = id ? await api.getConvLink(id).catch(() => null) : null;
+  () => [props.friend.device_id, props.friend.isFriend] as const,
+  async ([id, friend]) => {
+    convLink.value = friend && id ? await api.getConvLink(id).catch(() => null) : null;
   },
   { immediate: true },
 );
@@ -157,10 +223,10 @@ const confirmRemove = ref(false);
 </script>
 
 <template>
-  <div class="ambient-canvas-child flex h-full flex-col bg-[var(--gosslan-chat)]">
+  <div class="flex h-full flex-col bg-[var(--gosslan-chat)]">
     <!-- 返回条：资料页占据整个内容区，**桌面端也必须有显式返回入口**（修 D-B） -->
     <div
-      class="ambient-canvas-child flex items-center gap-2 border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)] px-2"
+      class="flex items-center gap-2 border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)] px-2"
       :style="{ height: 'var(--gosslan-header-h)' }"
     >
       <button
@@ -189,6 +255,7 @@ const confirmRemove = ref(false);
             <div class="flex items-center gap-2">
               <span class="truncate text-lg font-semibold" :title="friend.nickname">{{ friend.nickname }}</span>
               <span
+                v-if="friend.onlineKnown"
                 class="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-caption"
                 :class="friend.online
                   ? 'bg-[var(--gosslan-success-soft)] text-[var(--gosslan-success-ink)]'
@@ -203,6 +270,7 @@ const confirmRemove = ref(false);
               <!-- 发消息按钮：primary，跟在昵称后面，一抬头就能点；
                    shrink-0 whitespace-nowrap：长昵称时不被挤得换行（移动端窄屏最容易撞此问题）。 -->
               <button
+                v-if="isFriend"
                 class="tap-safe ml-auto inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-primary-active px-3 text-meta font-medium text-[var(--gosslan-on-primary)] transition hover:bg-primary-hover"
                 @click="emit('send-message', friend.device_id)"
               >
@@ -211,7 +279,7 @@ const confirmRemove = ref(false);
               </button>
             </div>
             <!-- 次行：连接方式 + 安全码首段（一行，不再两行） -->
-            <div v-if="!isSelf" class="mt-1 flex items-center gap-3 truncate text-meta leading-relaxed text-[var(--gosslan-text-2)]" :title="safetyFirstGroup ? `${address} · ${safetyFirstGroup}` : address">
+            <div v-if="isFriend && !isSelf" class="mt-1 flex items-center gap-3 truncate text-meta leading-relaxed text-[var(--gosslan-text-2)]" :title="safetyFirstGroup ? `${address} · ${safetyFirstGroup}` : address">
               <span class="truncate" :title="address">{{ t("peer.link.label") }}{{ t("common.sep.colon") }}<span class="font-mono">{{ address }}</span></span>
               <span class="h-3 w-px shrink-0 bg-[var(--gosslan-divider)]"></span>
               <span>{{ t("friend.profile.safetyFirst") }}{{ t("common.sep.colon") }}<span class="font-mono">{{ safetyFirstGroup ?? t("common.notSet") }}</span><span v-if="safetyFirstGroup" class="opacity-60">…</span></span>            </div>
@@ -229,14 +297,14 @@ const confirmRemove = ref(false);
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.nickname") }}</span>
               <span class="min-w-0 break-all text-right">
                 {{ friend.nickname }}
-                <span v-if="!isSelf" class="mt-0.5 block text-xs text-[var(--gosslan-text-2)]">
+                <span v-if="isFriend && !isSelf" class="mt-0.5 block text-xs text-[var(--gosslan-text-2)]">
                   {{ t("friend.profile.nicknameHint") }}
                 </span>
               </span>
             </div>
             <div class="h-px bg-[var(--gosslan-divider)]"></div>
             <!-- 安全码（防中间人核心，放在最上面让它显眼，但不再占两大块）。「自己」不适用 -->
-            <template v-if="!isSelf">
+            <template v-if="isFriend && !isSelf">
             <div class="flex items-start justify-between gap-3 px-4 py-2.5">
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-2">
@@ -333,10 +401,53 @@ const confirmRemove = ref(false);
             <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-sm">
               <span class="shrink-0 pt-0.5 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceId") }}</span>              <span class="break-all text-right font-mono text-xs">{{ friend.device_id }}</span>
             </div>
+            <template v-if="isFriend">
             <div class="h-px bg-[var(--gosslan-divider)]"></div>
             <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-sm">
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.e2ee") }}</span>
               <span class="text-right text-xs text-[var(--gosslan-success-ink)]">{{ t("friend.profile.e2eeOn") }}</span>
+            </div>
+            </template>
+          </div>
+        </section>
+
+        <section v-if="!isFriend && friend.commonGroups.length" class="mt-4">
+          <div class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)]">
+            <div class="px-4 py-2.5">
+              <div class="text-sm text-[var(--gosslan-text)]">{{ t("friend.profile.commonGroups") }}</div>
+              <div class="mt-0.5 text-xs text-[var(--gosslan-text-2)]">{{ t("friend.profile.commonGroupsHint") }}</div>
+              <div class="mt-2 flex flex-wrap gap-1.5">
+                <span
+                  v-for="group in friend.commonGroups"
+                  :key="group.id"
+                  class="rounded-full bg-[var(--gosslan-hover)] px-2 py-1 text-xs text-[var(--gosslan-text-2)]"
+                >
+                  {{ group.name }}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section v-if="!isFriend && !isSelf" class="mt-4">
+          <div class="rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4">
+            <p v-if="incomingRequest" class="text-sm text-[var(--gosslan-text)]">{{ t("friend.request.wantsToAdd") }}</p>
+            <p v-else-if="outgoingRequest?.status === 'waiting'" class="text-sm text-[var(--gosslan-text-2)]">{{ t("friend.request.waiting") }}</p>
+            <p v-else-if="outgoingRequest?.status === 'withdrawn'" class="text-sm text-[var(--gosslan-text-2)]">{{ t("friend.request.withdrawn") }}</p>
+            <p v-else class="text-sm text-[var(--gosslan-text-2)]">{{ t("friend.profile.nonFriendHint") }}</p>
+            <p v-if="relationError" class="mt-2 text-xs text-[var(--gosslan-danger-ink)]">{{ relationError }}</p>
+            <div class="mt-3 flex flex-wrap justify-center gap-2">
+              <template v-if="incomingRequest">
+                <PrimaryBtn size="large" :disabled="relationBusy" @click="acceptRequest">{{ t("common.agree") }}</PrimaryBtn>
+                <SecondaryBtn size="large" :disabled="relationBusy" @click="rejectRequest">{{ t("common.reject") }}</SecondaryBtn>
+              </template>
+              <template v-else-if="outgoingRequest?.status === 'waiting'">
+                <SecondaryBtn size="large" :disabled="relationBusy" @click="cancelRequest">{{ t("friend.request.cancel") }}</SecondaryBtn>
+              </template>
+              <template v-else-if="outgoingRequest?.status === 'withdrawn'">
+                <PrimaryBtn size="large" :disabled="relationBusy" @click="restartRequest">{{ t("friend.add.addAgain") }}</PrimaryBtn>
+              </template>
+              <PrimaryBtn v-else size="large" :disabled="relationBusy" @click="addFriend">{{ t("friend.add.add") }}</PrimaryBtn>
             </div>
           </div>
         </section>
@@ -344,7 +455,7 @@ const confirmRemove = ref(false);
         <!-- 底部只留"删除好友"——发消息按钮已经在头部。用紧凑横排而不是图标在上的大按钮。 -->
         <div class="mt-4 flex justify-center pb-4">
           <button
-            v-if="!isSelf"
+            v-if="isFriend && !isSelf"
             class="tap-safe inline-flex items-center gap-1.5 rounded-full border border-[var(--gosslan-border)] px-4 py-1.5 text-meta text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
             @click="confirmRemove = true"
           >
@@ -355,7 +466,7 @@ const confirmRemove = ref(false);
     </OverlayScroll>
 
     <!-- 删除好友二次确认 -->
-    <BaseModal :open="confirmRemove" :title="t('friend.remove.title')" @close="confirmRemove = false">
+    <BaseModal v-if="isFriend" :open="confirmRemove" :title="t('friend.remove.title')" @close="confirmRemove = false">
       <div class="space-y-3">
         <p class="text-sm">
           {{ t("friend.remove.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ friend.nickname }}</span>{{ t("friend.remove.bodySuffix") }}

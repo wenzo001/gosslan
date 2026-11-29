@@ -16,6 +16,7 @@ import { launchAuxWindow, useWindowOpening } from "@/composables/useWindowLaunch
 import { useAuxWindowFailureReport } from "@/composables/useAuxWindowFailureReport";
 import { useShortcuts } from "@/composables/useShortcuts";
 import { createInitScope } from "@/utils/initScope";
+import { useOpenProfile } from "@/composables/useOpenProfile";
 import NavRail from "@/components/NavRail.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import SelfAvatar from "@/components/SelfAvatar.vue";
@@ -33,8 +34,7 @@ import ImageLightbox from "@/components/message/ImageLightbox.vue";
 import { useImagePreviewStore } from "@/stores/useImagePreview";
 import MobilePageFrame from "@/components/MobilePageFrame.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
-import type { ExternalLink, Friend, OutgoingFriendRequest, PendingRequest } from "@/types";
-import { selfFriendOf } from "@/utils/selfChat";
+import type { ExternalLink, Friend, OutgoingFriendRequest, PendingRequest, ProfileTarget } from "@/types";
 import appMark from "@/assets/app-mark.png";
 import { locateFailureReason } from "@/utils/chatSearch";
 import { isMac } from "@/utils/platform";
@@ -62,6 +62,7 @@ const NetworkTopology = defineAsyncComponent({
 
 const app = useAppStore();
 const chat = useChatStore();
+const { resolveProfileTarget } = useOpenProfile();
 /** 全局图片预览的宿主（实例只有一个，见模板末尾那处 `<ImageLightbox>`）。 */
 const preview = useImagePreviewStore();
 
@@ -214,7 +215,7 @@ function selectMobileTab(nav: NavState, mv: "list" | "chat") {
   });
 }
 /** 正在查看资料的好友（通讯录点击好友 → 展示资料页，而非直接开会话） */
-const profileFriend = ref<Friend | null>(null);
+const profileTarget = ref<ProfileTarget | null>(null);
 /** 桌面端独立设置窗口开不出来时的应用内回退。 */
 const settingsFallbackOpen = ref(false);
 /**
@@ -465,7 +466,7 @@ async function openChatFromFriend(peerId: string) {
 }
 
 function openFriendProfile(f: Friend) {
-  profileFriend.value = f;
+  profileTarget.value = resolveProfileTarget(f.device_id);
   if (app.isMobile) app.mobileView = "chat";
   void router.push({ name: "friend", params: { friendId: f.device_id } });
 }
@@ -474,7 +475,7 @@ function openFriendProfile(f: Friend) {
 const showRequests = computed(() => route.name === "requests");
 
 function openRequests() {
-  profileFriend.value = null;
+  profileTarget.value = null;
   // ⚠️ 移动端：申请页渲染在**右侧主面板**里，而移动端靠 `mobileView` 平移切换面板 ——
   // 不切过去的话用户还停在会话列表上，表现就是「点了『新的朋友』没反应」
   // （用户 2026-09-12 安卓实测）。与 `openFriendProfile` / `openSearchHistory` 同一处理。
@@ -547,7 +548,7 @@ async function removeOutgoingRequestRow(r: OutgoingFriendRequest) {
 
 /** 资料页「发消息」：回到消息视图并打开与该好友的会话 */
 async function sendMessageTo(id: string) {
-  profileFriend.value = null;
+  profileTarget.value = null;
   // ⚠️ 视图切换排在一切 await 之前（用户 2026-09-24 #29「切换会话要瞬间响应，数据后台异步加载」）。
   // `openConversation` 第一行就同步写下 `activeConv`，其后才是骨架 + 异步拉消息；
   // 把 `mobileView` 写在 await 之后 ⇒ 移动端点「发消息」要等完两轮 IPC 才翻页，
@@ -567,8 +568,8 @@ async function sendMessageTo(id: string) {
   await opening;
 }
 
-async function removeFriend(f: Friend) {
-  profileFriend.value = null;
+async function removeFriend(f: ProfileTarget) {
+  profileTarget.value = null;
   try {
     await chat.removeFriend(f.device_id);
     app.toast(t("conv.toast.friendRemoved", { name: f.nickname }), "info");
@@ -583,7 +584,7 @@ async function removeFriend(f: Friend) {
 watch(
   () => chat.activeConv,
   (convId) => {
-    profileFriend.value = null;
+    profileTarget.value = null;
     // 切到 links/favorites 时**不要**被强制拉回 chats——发现页是独立导航目标，
     // 即使有活跃会话也应该让用户继续看发现内容。
     if (convId && navState.value !== "links" && navState.value !== "favorites") {
@@ -604,7 +605,7 @@ watch(
  *
  * 每个 navState 自带"记忆"：
  *   chats     → activeConv （当前会话）
- *   contacts  → profileFriend + showRequests （上次点开的好友/申请页）
+ *   contacts  → profileTarget + showRequests （上次点开的好友/申请页）
  *   links     → 独立面板，无子状态
  *   favorites → 独立整页，无子状态
  *
@@ -614,10 +615,10 @@ watch(
  *
  * 示例流程：
  *   1. 在 chats，activeConv = group:abc → 右侧 ChatWindow
- *   2. 切到 contacts，profileFriend = null → 右侧空态好友列表
- *   3. 点好友张三 → profileFriend = 张三 → 右侧 FriendProfile
+ *   2. 切到 contacts，profileTarget = null → 右侧空态好友列表
+ *   3. 点好友张三 → profileTarget = 张三 → 右侧 FriendProfile
  *   4. 切回 chats → activeConv 还在 → 右侧 ChatWindow 恢复
- *   5. 再切到 contacts → profileFriend 还在 → 右侧 FriendProfile 张三
+ *   5. 再切到 contacts → profileTarget 还在 → 右侧 FriendProfile 张三
  */
 
 // 冷启动只有一个恢复入口：等 store 初始化后由 store 恢复 last。
@@ -694,7 +695,11 @@ watch(
     route.params.convId,
     route.params.friendId,
     route.query.msgId,
-    chat.friends.length,
+    chat.friends,
+    chat.peers,
+    chat.groups,
+    chat.pendingRequests,
+    chat.outgoingRequests,
     chat.initialized,
   ],
   async () => {
@@ -713,15 +718,10 @@ watch(
       }
     } else if (route.name === "friend") {
       const id = String(route.params.friendId ?? "");
-      // 「自己」不在好友表里，但通讯录那行自己与自己的资料页走的是同一条渲染路径
-      // （`selfFriendOf` 那个家）；深链 / 聊天里点自己头像进来时也要还原得出这一条，
-      // 否则右侧会停在通讯录空态。
-      const f = chat.friends.find((x) => x.device_id === id)
-        ?? (id && id === app.device?.device_id ? selfFriendOf(app.device, app.present) : null);
-      if (f) profileFriend.value = f;
+      profileTarget.value = resolveProfileTarget(id);
     } else if (route.name === "contacts") {
       // 通讯录一级列表 = 没有打开任何资料页（修 D-B：点 rail「通讯录」不再停在上一个好友）。
-      profileFriend.value = null;
+      profileTarget.value = null;
     }
   },
   { immediate: true },
@@ -737,14 +737,9 @@ watch(
   ([ready, name, convId, friendId]) => {
     if (!ready) return;
     if (name === "friend") {
-      // 好友表没读成功时无从判断“不存在”，不能把人踢回通讯录。
-      if (!chat.friendsLoaded) return;
+      if (!chat.friendsLoaded || !chat.groupsLoaded) return;
       const id = String(friendId ?? "");
-      // 「自己」不是自己的好友（好友表里当然没有），但它是一个**合法**的资料页对象
-      // —— 通讯录那行「自己」与聊天里点自己头像都走这条路由。把它当不存在来弹回通讯录，
-      // 就是用户 2026-10-23 报的那句「内容不存在或已不可访问」。
-      // 与下面会话那一档的 `id === app.device?.device_id` 同一个口径。
-      if (!id || (!chat.friends.some((f) => f.device_id === id) && id !== app.device?.device_id)) {
+      if (!resolveProfileTarget(id)) {
         app.toast(t("layout.routeMissing"), "info");
         void router.replace({ name: "contacts" });
       }
@@ -846,7 +841,7 @@ watchEffect(() => {
           logsOpen.value ||
           profileOpen.value ||
           showRequests.value ||
-          profileFriend.value !== null ||
+          profileTarget.value !== null ||
           shareOpen.value),
     );
 });
@@ -927,7 +922,7 @@ function onResizeEnd() {
         （亮色 #edf1f6 ≈ 白），表现为「窗口角上有一道白缝」，关闭键 hover 成红色后尤其刺眼，
         最大化时四角全会出现。圆角交给系统 = 曲线唯一、严丝合缝。 -->
     <div
-    class="ambient-canvas-child relative flex w-full flex-col overflow-hidden bg-[var(--gosslan-caption)] font-gosslan text-[var(--gosslan-text)]"
+    class="relative flex w-full flex-col overflow-hidden bg-[var(--gosslan-caption)] font-gosslan text-[var(--gosslan-text)]"
     :class="app.isMobile
       ? 'h-dvh'
       : 'h-screen ring-1 ring-inset ring-[var(--gosslan-window-ring)]'"
@@ -1019,16 +1014,15 @@ function onResizeEnd() {
          离屏面板用 `inert` 摘掉焦点与交互（键盘 Tab 不进不可见面板）。 -->
     <aside
       v-if="app.isMobile || !favoritesOpen"
-      class="ambient-canvas h-full shrink-0 overflow-hidden bg-[var(--gosslan-list)]"
-      style="--ambient-canvas-base: var(--gosslan-list)"
+      class="h-full shrink-0 overflow-hidden bg-[var(--gosslan-list)]"
       :class="app.isMobile
         ? 'absolute inset-y-0 left-0 z-10 w-full ' +
           // 平移与裁剪共用一套时长/缓动（style.css `.pane-parallax`）：两者的进度必须同一根时钟，
           // 否则裁剪边会在转场中途与聊天列左缘错开，重新漏出旧列表。
           (paneAnimate ? 'pane-parallax ' : '') +
           (mobileView === 'list' && !favoritesOpen ? 'translate-x-0 ' : '-translate-x-[30%] ') +
-          // 被 main（z-20）盖住时整层退出合成：main 只是 16%/14% 的薄纱，列表文字会从纱下透出来
-          // （用户 2026-11-06 524×1024 实测）。同时按平移进度裁剪（用户 2026-11-09 安卓端：
+          // 被 main（z-20）盖住时整层退出合成；转场过程中同时按平移进度裁剪，
+          // 避免旧列表从边缘露出（用户 2026-11-09 安卓端：
           // 转场那 ~280ms 里旧的整屏列表从底部残余一下）。见 style.css `.pane-under-chat`。
           (mobileView === 'chat' || favoritesOpen
             ? 'pane-under-chat' + (paneAnimate ? '' : ' pane-under-chat--instant')
@@ -1042,7 +1036,7 @@ function onResizeEnd() {
       <ConversationList
         v-else
         :view="listView"
-        :active-friend-id="profileFriend?.device_id ?? null"
+        :active-friend-id="profileTarget?.device_id ?? null"
         :requests-active="showRequests"
         @update:view="onUpdateNavState($event)"
         @open-add-friend="addFriendOpen = true"
@@ -1095,8 +1089,7 @@ function onResizeEnd() {
          ⚠️ 主区**一律直角**，不加 `rounded-tl`（用户 2026-09-20：「最右边栏的左上角都有个圆角」）——
          之前主区在非整页态带 `rounded-tl`，会在每个页面主区左上角留一个缺角。 -->
     <main
-      class="ambient-canvas flex h-full min-w-0 flex-1 flex-col bg-[var(--gosslan-chat)]"
-      style="--ambient-canvas-base: var(--gosslan-chat)"
+      class="flex h-full min-w-0 flex-1 flex-col bg-[var(--gosslan-chat)]"
       :class="[
         app.isMobile
           ? 'absolute inset-y-0 left-0 z-20 w-full ' +
@@ -1135,7 +1128,7 @@ function onResizeEnd() {
           <!-- 与聊天/通讯录列表**同族**：列表底 `--gosslan-list`、行悬停 `--gosslan-list-hover`、
                行间内缩分隔线。此前是白底 + `--gosslan-hover` + 无分隔线，和别的列表对不上
                （用户 2026-09-20：「我的也是一样的问题」）。 -->
-          <OverlayScroll class="ambient-canvas-child h-full bg-[var(--gosslan-list)]"><div class="flex h-full flex-col">
+          <OverlayScroll class="h-full bg-[var(--gosslan-list)]"><div class="flex h-full flex-col">
             <!-- 头部：头像 + 昵称（点进去编辑资料） -->
             <button
               class="flex w-full shrink-0 items-center gap-3 border-b border-[var(--gosslan-divider)] px-4 py-4 text-left transition hover:bg-[var(--gosslan-list-hover)]"
@@ -1201,10 +1194,10 @@ function onResizeEnd() {
         </div>
         <!-- 新的朋友页：右侧展示好友申请列表（微信式） -->
         <div v-else-if="navState === 'contacts' && showRequests" class="flex h-full flex-col">
-          <div class="ambient-canvas-child flex shrink-0 items-center border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)] px-4" :style="{ height: 'var(--gosslan-header-h)' }">
+          <div class="flex shrink-0 items-center border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)] px-4" :style="{ height: 'var(--gosslan-header-h)' }">
             <span class="text-title font-medium">{{ t("conv.newFriends") }}</span>
           </div>
-          <OverlayScroll class="ambient-canvas-child gosslan-scroll min-h-0 flex-1 bg-[var(--gosslan-chat)] py-2">
+          <OverlayScroll class="gosslan-scroll min-h-0 flex-1 bg-[var(--gosslan-chat)] py-2">
             <FriendRequestList
               :requests="chat.pendingRequests"
               :outgoing="chat.outgoingRequests"
@@ -1219,8 +1212,8 @@ function onResizeEnd() {
           </OverlayScroll>
         </div>
         <FriendProfile
-          v-else-if="navState === 'contacts' && profileFriend !== null"
-          :friend="profileFriend"
+          v-else-if="navState === 'contacts' && profileTarget !== null"
+          :friend="profileTarget"
           @send-message="sendMessageTo"
           @remove="removeFriend"
         />
@@ -1330,7 +1323,7 @@ function onResizeEnd() {
          收藏列表是普通一级 tab；只有点进单条收藏（`/favorites/:favId`）才按下钻页处理。 -->
     <nav
       v-if="showMobileTabBar"
-      class="safe-bottom frost tabbar-chrome absolute bottom-0 left-0 right-0 z-40 flex items-center justify-around border-t border-[var(--gosslan-border)]"
+      class="safe-bottom surface-chrome absolute bottom-0 left-0 right-0 z-40 flex items-center justify-around border-t border-[var(--gosslan-border)]"
     >
       <button
         class="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1.5"

@@ -86,7 +86,7 @@ function onOpenChange(open: boolean) {
         :side-offset="0"
         :align-offset="0"
         :collision-padding="POPOVER_EDGE"
-        class="frost gosslan-menu select-none outline-none"
+        class="surface-float gosslan-menu select-none outline-none"
         :class="zClass ?? 'z-[70]'"
         aria-orientation="vertical"
         @click.stop

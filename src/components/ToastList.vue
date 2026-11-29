@@ -36,7 +36,7 @@ function onOpenChange(id: string, open: boolean) {
       v-for="toast in toasts"
       :key="toast.id"
       :toast="toast"
-      class="gosslan-toast pointer-events-auto flex max-w-[min(92vw,32rem)] items-center gap-2 rounded-[var(--gosslan-radius-md)] border border-white/10 px-4 py-2 text-sm text-white shadow-[var(--gosslan-glass-2-shadow)] backdrop-blur-sm transition data-[limited]:hidden data-[swipe=move]:translate-x-[var(--reka-toast-swipe-move-x,0px)]"
+      class="gosslan-toast pointer-events-auto flex max-w-[min(92vw,32rem)] items-center gap-2 rounded-[var(--gosslan-radius-md)] border border-white/10 px-4 py-2 text-sm text-white shadow-[var(--gosslan-surface-float-shadow)] transition data-[limited]:hidden data-[swipe=move]:translate-x-[var(--reka-toast-swipe-move-x,0px)]"
       :class="toast.data?.kind === 'error' ? 'bg-[var(--gosslan-danger)]' : 'bg-[var(--gosslan-hud)]'"
       @update:open="(open: boolean) => onOpenChange(toast.id, open)"
     >

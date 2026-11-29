@@ -944,6 +944,10 @@ pub type ShareTreeReply = (Vec<crate::protocol::ShareEntry>, bool);
 /// 共享目录树的待应答表（键 = request_id）。
 pub type PendingShareTree = Mutex<HashMap<String, tokio::sync::oneshot::Sender<ShareTreeReply>>>;
 
+/// 归档计划只存在内存且最多 64 份；重启全部失效，下载者重新计划。
+pub const MAX_SHARE_ARCHIVE_PLANS: usize = 64;
+pub const MAX_SHARE_ARCHIVE_BUILDS: usize = 2;
+
 /// 网络运行时句柄
 pub struct NetworkHandle {
     pub shutdown: tokio::sync::watch::Sender<bool>,
@@ -1653,6 +1657,19 @@ pub struct AppState {
     pub file_wire_progress: Mutex<HashMap<String, FileWireProgress>>,
     /// 等待共享目录树响应：request_id ->（条目, 是否被上限截断）的应答通道。
     pub pending_share_tree: PendingShareTree,
+    /// 归档计划（plan_id → 绑定双方/根/快照/TTL）与待应答请求。
+    pub share_archive_plans:
+        Mutex<std::collections::HashMap<String, crate::network::file::OwnerArchivePlan>>,
+    pub pending_share_archive_plans: Mutex<
+        std::collections::HashMap<
+            String,
+            tokio::sync::oneshot::Sender<crate::protocol::ShareArchivePlan>,
+        >,
+    >,
+    /// 全局打包并发上限（每对端文件服务队列之外的第二道闸）。
+    pub share_archive_build_permits: Arc<tokio::sync::Semaphore>,
+    /// 已构建但仍在发送队列/传输中的临时归档；释放空间清理必须跳过这些文件。
+    pub active_share_archives: Mutex<std::collections::HashSet<std::path::PathBuf>>,
     /// 等待群历史应答：request_id -> (问的是哪个群, 应答通道)。
     /// `network/group_history.rs` 的请求方登记，`transport/handle_group.rs` 的应答臂投递。
     ///
@@ -2315,6 +2332,14 @@ impl AppState {
             "gosslan.db".to_string()
         };
         let db_path = app_data.join(db_name);
+        // 分层恢复先于全量 pending：以最新本地库为 preimage 做事务合并，绝不换身份。
+        if crate::commands::apply_pending_partial_restore(&db_path).map_err(|why| {
+            StartupError::BackupRestore {
+                context: format!("提交分层恢复失败：{why}"),
+            }
+        })? {
+            eprintln!("[backup] 分层恢复已合并进本地库（未覆盖身份）");
+        }
         // J1-4b（2026-11-21，用户拍板「私钥进备份，加密备份」）：用户从备份恢复时
         // `import_user_backup` 只把解密后的库落到 `*.restore-pending`，**替换主库发生
         // 在这里** —— 运行中的连接不能被背后换文件，重启后的启动早期是唯一安全点。
@@ -2834,6 +2859,12 @@ impl AppState {
             file_receivers: crate::network::file::ReceiverTable::new(),
             file_wire_progress: Mutex::new(HashMap::new()),
             pending_share_tree: Mutex::new(HashMap::new()),
+            share_archive_plans: Mutex::new(HashMap::new()),
+            pending_share_archive_plans: Mutex::new(HashMap::new()),
+            share_archive_build_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_SHARE_ARCHIVE_BUILDS,
+            )),
+            active_share_archives: Mutex::new(std::collections::HashSet::new()),
             pending_group_history: Mutex::new(HashMap::new()),
             group_history_active: Mutex::new(std::collections::HashSet::new()),
             group_history_cancels: Mutex::new(std::collections::HashSet::new()),
@@ -3248,6 +3279,7 @@ impl AppState {
                 tokio::time::Instant::now() + Duration::from_secs(OUTBOX_RELAY_INTERVAL_SECS);
             loop {
                 tokio::time::sleep(Duration::from_secs(OUTBOX_RETRY_SECS)).await;
+                crate::network::file::flush_receipt_outbox(&st).await;
                 let peers: Vec<String> = {
                     let links = st.links.lock().await;
                     links.keys().cloned().collect()

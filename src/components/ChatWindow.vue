@@ -1945,7 +1945,7 @@ function retryHistory() {
   <div
     ref="chatPanelRef"
     data-lang-menu-boundary
-    class="ambient-canvas-child relative flex h-full flex-col bg-[var(--gosslan-chat)]"
+    class="relative flex h-full flex-col bg-[var(--gosslan-chat)]"
     :class="{ 'gosslan-shake': shaking }"
     @animationend="onShakeAnimEnd"
   >
@@ -2077,7 +2077,7 @@ function retryHistory() {
          而不是挤在同一行 —— 否则置顶一多，置顶条自己就把消息区吃掉了。 -->
     <div
       v-if="isGroup && pinnedItems.length"
-      class="ambient-canvas-child flex shrink-0 flex-col border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)]"
+      class="flex shrink-0 flex-col border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)]"
     >
       <div class="flex items-center gap-2 px-4 py-1.5">
         <Icon name="pin" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" aria-hidden="true" />
@@ -2205,7 +2205,7 @@ function retryHistory() {
          输入卡上方而不是被压在它底下（高度由 ResizeObserver 实测，字体档位/附件/安全区都会变）。 -->
     <div
       data-msg-area
-      class="ambient-canvas-child relative min-h-0 flex-1 overflow-hidden bg-[var(--gosslan-chat)]"
+      class="relative min-h-0 flex-1 overflow-hidden bg-[var(--gosslan-chat)]"
       :style="{ paddingBottom: composerH + 'px' }"
     >
       <!-- 加载骨架：切会话时**立即**渲染（store 的 loadMessages 完成前 messages[convId] 是 undefined）。
@@ -2318,7 +2318,7 @@ function retryHistory() {
         <!-- 翻页失败：顶部一条可重试提示（不占列表高度，不打断滚动） -->
         <div
           v-if="historyError"
-          class="frost absolute inset-x-0 top-2 z-10 mx-auto flex w-fit max-w-[90%] items-center gap-2 rounded-full px-3 py-1.5 text-xs text-[var(--gosslan-text-2)]"
+          class="surface-float absolute inset-x-0 top-2 z-10 mx-auto flex w-fit max-w-[90%] items-center gap-2 rounded-full px-3 py-1.5 text-xs text-[var(--gosslan-text-2)]"
           role="status"
         >
           <span class="truncate" :title="t('chat.history.loadFail')">{{ t("chat.history.loadFail") }}</span>
@@ -2336,7 +2336,7 @@ function retryHistory() {
         <!-- 翻页进行中：只在超过 180ms 才出现，避免快 IPC 闪一下 -->
         <div
           v-else-if="historyShowLoading"
-          class="frost absolute inset-x-0 top-2 z-10 mx-auto w-fit rounded-full px-3 py-1 text-xs text-[var(--gosslan-text-2)]"
+          class="surface-float absolute inset-x-0 top-2 z-10 mx-auto w-fit rounded-full px-3 py-1 text-xs text-[var(--gosslan-text-2)]"
           role="status"
         >
           {{ t("chat.history.loading") }}
@@ -2346,7 +2346,7 @@ function retryHistory() {
       <!-- 窗口抖动：会话内临时灰字（不落库、不进虚拟列表，5s 后由 store 清掉） -->
       <div
         v-if="nudgeText"
-        class="pointer-events-none absolute left-1/2 z-10 -translate-x-1/2 rounded-full bg-[var(--gosslan-hover)] px-3 py-1.5 text-xs text-[var(--gosslan-text-2)] shadow-sm"
+        class="surface-float pointer-events-none absolute left-1/2 z-10 -translate-x-1/2 rounded-full px-3 py-1.5 text-xs text-[var(--gosslan-text-2)]"
         :style="{ bottom: `calc(${composerH}px + 1rem)` }"
       >
         {{ nudgeText }}
@@ -2373,7 +2373,7 @@ function retryHistory() {
          （Chrome 135 edge-to-edge 推荐的最小值，Android 15+ 强制 edge-to-edge 后手势导航条必留）。 -->
     <!-- 2026-11-07 用户口径（推翻 2026-11-05 的"给外壳一层 --gosslan-bg 色底"）：
          「输入框背后与左右空隙必须跟消息区是同一整块」—— 外壳不涂任何色，
-         画布由父级（根 `bg-[var(--gosslan-chat)]` / 薄纱时的 ambient canvas）提供，
+         画布由父级（根 `bg-[var(--gosslan-chat)]`）提供，
          输入卡自己才是那张浮起来的卡片。2026-11-05 之所以涂色，是为了避免
          "亮色下露一条纯白长条"；现在外壳透明 + 输入卡自带 1px 描边与圆角，
          那条白条正是"第二层底"，按用户口径必须去掉。 -->
@@ -2386,7 +2386,7 @@ function retryHistory() {
       v-if="!isBotChat"
       ref="composerShell"
       data-composer-shell
-      class="ambient-canvas-child absolute inset-x-0 bottom-0 z-20 bg-transparent px-4 pt-2"
+      class="absolute inset-x-0 bottom-0 z-20 bg-transparent px-4 pt-2"
       :style="{
         // 键盘弹起时底部安全区已经被 IME 占用：再留 `--gosslan-inset-bottom` 就是那段
         // 「输入卡和键盘之间空一大截」（用户 2026-11-09 安卓截图）。只留 8px 呼吸位。
@@ -2607,7 +2607,7 @@ function retryHistory() {
       class="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-[var(--gosslan-radius-lg)] border-2 border-dashed border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-light)]"
     >
       <span
-        class="frost rounded-[var(--gosslan-radius-md)] px-3 py-2 text-body text-[var(--gosslan-text)]"
+        class="surface-float rounded-[var(--gosslan-radius-md)] px-3 py-2 text-body text-[var(--gosslan-text)]"
       >
         {{ isGroup ? t("chat.dropToGroup") : t("chat.dropToSend") }}
       </span>

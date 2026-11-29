@@ -15,6 +15,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { useAppStore } from "@/stores/useAppStore";
 import { useMessageSegments } from "@/composables/useMessageSegments";
 import MessageLinkText from "@/components/message/MessageLinkText.vue";
+import MentionToken from "@/components/message/MentionToken.vue";
 import { t } from "@/i18n";
 
 const props = defineProps<{
@@ -61,12 +62,9 @@ async function openLink(href: string) {
       draggable="false"
       class="emoji-img"
     />
-    <span
-      v-else-if="seg.kind === 'mention' || seg.kind === 'mention-self'"
-      class="mention-token"
-      :class="{ 'mention-token--self': seg.kind === 'mention-self' }"
-      >{{ seg.value }}</span
-    >
+    <MentionToken v-else-if="seg.kind === 'mention' || seg.kind === 'mention-self'" :self="seg.kind === 'mention-self'">
+      {{ seg.value }}
+    </MentionToken>
     <span v-else>{{ seg.value }}</span>
   </template>
 </template>

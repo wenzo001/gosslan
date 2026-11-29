@@ -758,12 +758,12 @@
             commands.contains("code=AUX_WINDOW_SHOW_FAILED"),
             "reveal 失败必须写 AUX_WINDOW_SHOW_FAILED 具名日志，否则无法诊断「点了没反应」"
         );
-        // 2026-09-24 策略翻转（用户："其他新窗口默认不销毁，第二次打开速度优化快点"）：
-        // 常驻 = 群任务 / 外链；销毁 = 设置 / 日志（这两个每次都要读最新的环境与日志尾部）。
+        // 外链窗关闭即销毁，才能清理一次性分享桥令牌与页面监听；打开期间仍由
+        // ensure_aux_window 保持单例，on_new_window 复用同一扇。
         // 钉四件事，缺一条都是一个具体的回归：
         for (signature, want_resident) in [
             ("const AUX_TASKS_RESIDENT: bool = ", true),
-            ("const AUX_LINK_RESIDENT: bool = ", true),
+            ("const AUX_LINK_RESIDENT: bool = ", false),
             ("const AUX_WINDOWS_RESIDENT: bool = ", false),
             // 2026-11-06：预览窗**关闭即销毁** —— 用户要求"关掉后再次点击能重新创建"，
             // 常驻（关闭即隐藏）走不到那条路（这也是它唯一的可行性依据，别只翻布尔值）。

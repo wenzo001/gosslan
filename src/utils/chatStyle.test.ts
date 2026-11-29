@@ -73,8 +73,7 @@ test("亮色：气泡与画布拉得开，不会糊在一起", () => {
   // 早前画布 #f8fafc 与纯白对方气泡对比仅 1.02，等于没有气泡（周工反馈"区分度不高"）
   const c = resolveChatColors("theme", "#3b82f6", false);
   assert.ok(contrastRatio(c.otherBubble, CHAT_BG) >= 1.08, "对方气泡与画布对比过低");
-  // 画布真实合成色 = #eaeef2（薄纱 16%），不是这里的 #ffffff ——
-  // 所以对方气泡的真实判据在 tokenContrast.test.ts（按 veil 合成，含反例自证）。
+  // 对方气泡对真实 chat/list 不透明画布的判据在 tokenContrast.test.ts（含反例自证）。
   assert.ok(contrastRatio(c.mineBubble, CHAT_BG) >= 1.3, "自己的气泡与画布对比过低");
   // 两侧气泡之间：accent 实底 vs 对方浅灰，对比远高于 1.3。
   // ⚠️ 1.3 是**可归属性**的下限，不是"旧配对的读数"：2026-11-06 曾把对方气泡压到

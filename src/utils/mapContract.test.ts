@@ -27,13 +27,14 @@ const MAP_FILE = join(ROOT, "docs", "ARCHITECTURE-MAP.html");
 const LIB_RS = join(ROOT, "src-tauri", "src", "lib.rs");
 const API_FILE = join(ROOT, "src", "api", "index.ts");
 
-/** `generate_handler![ commands::a, startup_error::b, … ]` 里注册的那一份。 */
+/** `app_invoke_handler![ commands::a, startup_error::b, … ]`（外层 IPC 拒绝守卫）里注册的那一份。 */
 function registeredCommands(): string[] {
   const src = readFileSync(LIB_RS, "utf8");
-  const start = src.indexOf("generate_handler![");
-  assert.ok(start > 0, "lib.rs 里找不到 generate_handler! —— 注册方式变了要同步这条守卫");
+  const marker = src.includes("app_invoke_handler![") ? "app_invoke_handler![" : "generate_handler![";
+  const start = src.indexOf(marker);
+  assert.ok(start > 0, "lib.rs 里找不到命令注册入口 —— 注册方式变了要同步这条守卫");
   const seg = src.slice(start, src.indexOf("\n        ]", start));
-  assert.ok(seg.length > 500, "generate_handler! 的切片过短，边界没找对");
+  assert.ok(seg.length > 500, "命令注册表的切片过短，边界没找对");
   // 模块前缀清单 = `lib.rs` 里 handler 实际写的那些命名空间。绝大多数命令住在 `commands::`，
   // 而审计 A2 那四个属于启动生命周期本身（`startup_error::`，它们要在 `AppState::init`
   // 还没成功时也能被调用，因此不可能塞进依赖 state 的 commands 册）。
@@ -96,8 +97,9 @@ test("注册命令与契约图 IPC 表双向一致，且两侧都没有重复条
 function facadeWrappers(): { cmd: string; key: string }[] {
   const src = readFileSync(API_FILE, "utf8");
   const out: { cmd: string; key: string }[] = [];
-  // 只认 `key: (…) => invoke<T>("cmd", …)` 这一种形状（门面里全部 134 条都是这个形状）
-  for (const m of src.matchAll(/(\w+):\s*\([^)]*\)[^]*?invoke(?:<[^>]*>)?\(\s*"([a-z0-9_]+)"/g)) {
+  // 只认 `key: (…) => invoke<T>("cmd", …)`；泛型里可能还有 `>`（如 import 类型），
+  // 因此不能用 `<[^>]*>`，也不能跨 `listen`/下一条包装。
+  for (const m of src.matchAll(/(\w+):\s*\([^)]*\)\s*=>\s*invoke\b[^;]{0,500}?\(\s*"([a-z0-9_]+)"/g)) {
     out.push({ key: m[1], cmd: m[2] });
   }
   return out;

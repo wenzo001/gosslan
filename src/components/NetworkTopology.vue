@@ -876,7 +876,7 @@ const selectedRole = computed(() => {
            展开后说明「中间节点当前不可见」与「这不是本机控制中心」。 -->
       <div
         v-if="view === 'graph'"
-        class="absolute left-3 top-3 max-w-[260px] rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[color-mix(in_srgb,var(--gosslan-panel)_88%,transparent)] px-2.5 py-2 text-caption text-[var(--gosslan-text-2)] backdrop-blur-sm"
+        class="absolute left-3 top-3 max-w-[260px] rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] px-2.5 py-2 text-caption text-[var(--gosslan-text-2)]"
         data-topo-summary
       >
         <button type="button" class="flex w-full items-center gap-1.5 text-left" :aria-expanded="summaryOpen" @click="summaryOpen = !summaryOpen">
@@ -899,7 +899,7 @@ const selectedRole = computed(() => {
       <div
         v-if="view === 'graph'"
         data-topo-legend
-        class="pointer-events-none absolute bottom-3 left-3 grid grid-cols-2 gap-x-3 gap-y-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[color-mix(in_srgb,var(--gosslan-panel)_88%,transparent)] px-2.5 py-2 text-caption text-[var(--gosslan-text-2)] backdrop-blur-sm"
+        class="pointer-events-none absolute bottom-3 left-3 grid grid-cols-2 gap-x-3 gap-y-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] px-2.5 py-2 text-caption text-[var(--gosslan-text-2)]"
       >
         <span class="flex items-center gap-1.5"><i class="inline-block h-2.5 w-2.5 rounded-full border border-dashed border-[var(--gosslan-primary)]"></i>{{ t("topology.legend.self") }}</span>
         <span class="flex items-center gap-1.5"><i class="inline-block h-2.5 w-2.5 rounded-full bg-[var(--gosslan-primary)]"></i>{{ t("topology.legend.friend") }}</span>

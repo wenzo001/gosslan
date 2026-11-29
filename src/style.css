@@ -140,7 +140,7 @@
   --gosslan-panel: #ffffff;
   --gosslan-bg: #f1f2f6;
   /* 输入类控件承载面（搜索框 / 输入卡 / 群管理输入区）。
-     ⚠️ 2026-11-06 用户报「玻璃 + 浮动背景全开时看不出输入框」→ 实测旧值 #f2f3f5
+     ⚠️ 2026-11-06 用户报「表层复杂时看不出输入框」→ 实测旧值 #f2f3f5
      对白 panel / 白 chat 只有 **1.11:1**、对 list #f7f8fa **1.04:1**、对 bg **1.00:1**
      （等于没有边界；亮色最差）。现在两道一起给：
        · 填充 #edeff3：对白 1.16（"下陷的槽"，只是辅助）
@@ -153,10 +153,10 @@
   --gosslan-field: #edeef2;
   --gosslan-field-border: #87888b;
   /* 中性卡片气泡底（文件 / 代码 / 无类型兜底）：不跟随主题色的那类气泡。
-     必须与聊天画布**最终合成色**差一档（画布 = chat 白 + 16% 薄纱，实测 ≈#eaeef2），
-     否则气泡等于没有（见 utils/previewMetrics.ts 的历史坑）。#e0e4e9 对合成画布 ≈1.10。
+     必须与不透明聊天画布差一档，否则气泡等于没有（见 utils/previewMetrics.ts 的历史坑）。
+     实际对比由 tokenContrast 直接读取 chat/list token 验证。
      变深后观感从「浮起的卡片」变成「下陷的凹槽」——这是有意结果：亮色版以画布为基准，
-     卡片现在是承载内容的凹槽，不再和画布争同一层高度（见 docs/design-language/liquid-glass.md §1）。 */
+     卡片现在是承载内容的凹槽，不再和画布争同一层高度。 */
   --gosslan-card: #e2e3e7;
   --gosslan-card-ink: #0f1012;
   --gosslan-card-line: rgba(0, 0, 0, 0.06);
@@ -176,7 +176,7 @@
      现 #5a6068：卡片 5.91 / 列表 6.21 / 画布 6.55 / 面板 6.81，全部达标且仍明显浅于正文。 */
   --gosslan-text-2: #4d4f51;
   /* 占位符专用一档：比次要文字浅、但必须仍过 AA（输入框里的提示也是 12~14px 小字）。
-     最差的一档是薄纱画布（chat 白 + 16% 薄纱）4.87、列表 token 4.95、字段底 4.97；
+     最差的一档直接取不透明 chat/list/field token，由 tokenContrast 逐底验证；
      原来跟着 --gosslan-text-2 走（6.5:1）把占位符画成了正文，和真输入值分不开。 */
   --gosslan-placeholder: #68696c;
   --gosslan-hover: rgba(15, 23, 42, 0.05);
@@ -288,7 +288,7 @@
        duration   位移类入场（卡片/页面），桌面档
        exit       位移类出场：永远比入场短一档（"回哪儿去"不该让人等）
        slow       大幅位移（抽屉/整页），移动端由 html.is-mobile 再抬一档
-     特殊节奏（不是"档"，是物理过程本身）：ripple / flash / shake / spin / ambient。 */
+     特殊节奏（不是"档"，是物理过程本身）：ripple / flash / shake / spin。 */
   --gosslan-duration-instant: 100ms;
   --gosslan-duration-exit-fast: 120ms;
   --gosslan-duration-fade: 200ms;
@@ -547,104 +547,22 @@
      用 inset ring 画在最外层容器上，不占布局；深色下用微亮线 */
   --gosslan-window-ring: rgba(15, 23, 42, 0.08);
 
-  /* 磨砂：弹框/弹层用轻毛玻璃（背景半透明 + backdrop blur），不糊内容 */
-  --gosslan-blur: saturate(130%) blur(6px);
   /* HUD（toast）底色：与主题色解耦的中性深底 + 白字（微信式）。
      亮色下深底浮在浅界面上最清楚；暗色下必须**抬亮一档**，
      否则深 toast 与深画布糊在一起（对比只剩 1.28，看不出是一块浮层）。 */
-  --gosslan-hud: rgba(38, 38, 38, 0.9);
+  --gosslan-hud: #262626;
   /* 模态/弹层遮罩：亮色 45% 黑（轻遮罩看得到底图），暗色抬到 60% 黑（否则暗色下遮罩不够深、层级模糊） */
   --gosslan-overlay: rgba(0, 0, 0, 0.45);
-  /* 毛玻璃浮层面板底色（配合 .glass 使用） */
-  --gosslan-panel-frost: rgba(255, 255, 255, 0.85);
-  /* ---------------- 玻璃三档（唯一出口，2026-11-05） ----------------
-     用户：「灰色界面那个灰色不要一个浅灰色，应该是半透明的模糊效果，就那种毛玻璃」。
-     规格来自 docs/design-language/liquid-glass.md §2（chrome 16px / float 20px / modal 24px）：
-       glass-1  chrome：标题栏 / 侧栏 / 设置侧栏（长期可见的导航壳）
-       glass-2  float ：右键菜单 / 下拉 / Popover / Toast（`.frost` 就是这一档的别名）
-       glass-3  modal ：Dialog / ActionSheet / 全屏面板
-     三条硬上限（不许随手调）：
-       · blur 12–24px，**24px 封顶**。低于 12px 只是"脏色边缘"，成本和 12px 同量级（负优化）。
-       · 同屏 ≤3 层玻璃、≤8 个玻璃元素、单块面积 ≤40% 视口（见 liquid-glass.md §5.2）。
-       · 消息列表 / 气泡 / 代码块 / 日志 / 输入框本体**一律实色**（内容层，见 §4.1/§4.2）。
-     1px 描边用 `inset box-shadow` 而不是 `border`：border 会把盒内宽高各挤掉 1px（布局位移），
-     inset 阴影只画不占位。
-     降级实底按文档 §5.3：glass-1 #f7f9fc / glass-2 #ffffff / glass-3 #ffffff（暗态 #16202f / #1e293b / #1e293b）。 */
-  --gosslan-glass-1-bg: rgba(255, 255, 255, 0.52);
-  --gosslan-glass-1-border: rgba(255, 255, 255, 0.72);
-  /* ⚠️ 这一档不是只给移动端 TabBar：NavRail / SettingsWindow / TitleBar 三个 chrome 面共用它。
-     .82 → .52 是 **chrome 面整体统一变透** 的有意结果（251 → 244），同时把描边 .52 → .72
-     补回来给轮廓 —— 不是为了让 TabBar 单独变白。 */
-  /* 移动端 TabBar：文档分级是 L2 chrome（glass-1 .52），代码原来误用了 frost（.85 白），
-     在 390 上就是那条比列表亮 17 阶的白条。亮色换成 chrome 档；暗色沿用原 frost 值，
-     保证「暗色零变化」——只换背景，blur / 描边继续由 .frost 提供。 */
-  --gosslan-tabbar-bg: var(--gosslan-glass-1-bg);
-  --gosslan-glass-1-highlight: rgba(255, 255, 255, 0.6);
-  --gosslan-glass-1-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.08);
-  /* 三种"分层手段"合成一档，供「减少透明」两条降级路径**整体清零**（改为 none）：
-     1px 内描边 + 顶部高光 + 外投影。拆成三个 token 时只能逐条改值，
-     没法一次性证明"这一档一层阴影都不剩"；合成一档后降级只写 `none`（= 0 层）。 */
-  --gosslan-glass-1-elevation: inset 0 0 0 1px var(--gosslan-glass-1-border), inset 0 1px 0
-    var(--gosslan-glass-1-highlight), var(--gosslan-glass-1-shadow);
-  --gosslan-glass-1-blur: saturate(140%) blur(16px);
-  /* 降级实底（方案 A「明度阶梯」，2026-11-09）：chrome 面不再借用列表色，改用**独立的实底档**。
-     借用列表色时三处交界对比 1.00:1（= 没有分界），用户看到的"分层"只剩 24px 投影灰带；
-     换成 #eceef2 后 chrome vs 列表 1.09、chrome vs 聊天画布 1.16 —— 只靠明度差分，不再画线。 */
-  --gosslan-chrome-solid: #eceef2;
-  --gosslan-glass-1-fallback: var(--gosslan-chrome-solid);
-
-  /* 复用 --gosslan-panel-frost（0.85）而不是另起一个 0.88：
-     那个 token 同时是 `utils/tokenContrast.ts` 里"菜单条目压列表底"的对比度基准（1.32 下限），
-     两处必须是同一个数，否则菜单在暗色下会分裂成两档透明度。 */
-  --gosslan-glass-2-bg: var(--gosslan-panel-frost);
-  --gosslan-glass-2-border: rgba(255, 255, 255, 0.6);
-  --gosslan-glass-2-highlight: rgba(255, 255, 255, 0.7);
-  --gosslan-glass-2-shadow: 0 4px 12px rgba(15, 23, 42, 0.1), 0 16px 40px rgba(15, 23, 42, 0.12);
-  --gosslan-glass-2-blur: saturate(160%) blur(20px);
-  --gosslan-glass-2-fallback: var(--gosslan-panel);
-
-  --gosslan-glass-3-bg: rgba(255, 255, 255, 0.94);
-  --gosslan-glass-3-border: rgba(255, 255, 255, 0.7);
-  --gosslan-glass-3-highlight: rgba(255, 255, 255, 0.75);
-  --gosslan-glass-3-shadow: 0 24px 64px rgba(15, 23, 42, 0.18);
-  --gosslan-glass-3-blur: saturate(140%) blur(24px);
-  --gosslan-glass-3-fallback: var(--gosslan-panel);
-
-  /* 环境动态层（AM-01…AM-14，规格 docs/design-language/ambient-motion.md）。
-     **三个旋钮**（用户 2026-11-05 二次拍板：色要看得见，用构图保护内容，不靠压低浓度）：
-       --ambient-alpha  色团自身不透明度（亮 T1 20% / **T2 30%（默认）** / T3 40% / T4 50%；
-                       暗色各 -4pp → 16% / 26% / 36% / 46%）；
-       --ambient-s      色相浓度（与同亮度中性灰混合，0–1；默认 30%）；
-       --ambient-scale  色团尺寸倍率（默认 1.30×）；
-     第四个关联值 `--ambient-veil` 是画布薄纱的不透明度：α 抬高后必须同步下调（0.16 / 暗 0.14），
-     否则整片被白底糊住，色看不到。
-     A/B/C 三团共用同一个 α（用户要"色团自身不透明度 20/30/40/48%"；
-     早先 B/C 取 2/3 会让右下/右上两带的档间差只有 1.2 左右，达不到 AM-13 的 1.5。
-     T4 原为 48%/44%：相邻档差只有 8pp，AM-13① 实测 T3↔T4 均值 1.43（<1.5）；
-     按规格 §3.4「先抬 α」抬到用户授权区间上限 50%（暗 -4pp ⇒ 46%），实测 1.84）。
-     D 团是压在中央的静态底洗，固定 4%、不跟档位走（见下方注释）。
-     tint 由 --ambient-s 与 --ambient-mute 派生，改档只动上面三个数，不用逐团改颜色。
-     α 用 0–1 的数字而不是百分比：百分比在 CSS 变量里没法被别的属性复用。 */
-  /* 产品默认档 = T2（30% / 26%）：用户在四档对比图上选定 T2。四档仍由
-     `--ambient-alpha` 覆盖（20/30/40/50，暗 16/26/36/46），不删档位。 */
-  --ambient-alpha: 0.3;
-  /* D 是**压在中央**的静态底洗，必须与档位解耦：跟着 α 走的话，每换一档都会把中央
-     一起染色，AM-14（中点 ΔE00 ≤0.5）永远过不了，也和"中心留白"直接冲突。
-     所以它是一个固定的 4%，不参与档位派生。 */
-  --ambient-alpha-d: 0.04;
-  --ambient-s: 0.3;
-  --ambient-scale: 1.3;
-  --ambient-veil: 0.16;
-  /* 与主色同亮度附近的中性灰：把主色按 S 混成色雾，不引入第二个品牌色相。 */
-  --ambient-mute: #8d8d8d;
-  --ambient-tint: color-mix(in srgb, var(--gosslan-primary) calc(var(--ambient-s) * 100%), var(--ambient-mute));
-  --ambient-tint-cold: color-mix(in srgb, var(--ambient-cold) calc(var(--ambient-s) * 100%), var(--ambient-mute));
-  /* C 团用不跟主题色的冷蓝灰：三团都是主题色会变成单色渐变，少了"色雾"的层次。 */
-  --ambient-cold: #7c93b3;
-  /* B 团的第二色相**只允许暖沙**（用户拍板：禁止 neon、禁止 success/warning/danger）。
-     它自带 12% 饱和度，所以不再经 --ambient-s 二次稀释。 */
-  --ambient-warm: hsl(32 12% 64%);
-  /* 底层底色：接近列表灰，保证半透明浮层过渡自然（= 求解器的 appBg 档，与 --gosslan-bg 同值） */
+  /* ---------------- 不透明表面三档（唯一出口） ----------------
+     chrome：标题栏 / 侧栏 / 设置侧栏；float：菜单 / Popover / Toast；modal：Dialog / ActionSheet。
+     层级只靠明度、1px 边框与阴影；不使用透明底、背景模糊或高光镀层。 */
+  --gosslan-surface-chrome: #eceef2;
+  --gosslan-surface-float: #ffffff;
+  --gosslan-surface-modal: #ffffff;
+  --gosslan-surface-chrome-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.08);
+  --gosslan-surface-float-shadow: 0 4px 12px rgba(15, 23, 42, 0.1), 0 16px 40px rgba(15, 23, 42, 0.12);
+  --gosslan-surface-modal-shadow: 0 24px 64px rgba(15, 23, 42, 0.18);
+  /* 窗口底层底色（不透明）。 */
   --gosslan-app-bg: #f1f2f6;
 }
 
@@ -691,15 +609,13 @@
   --gosslan-panel: #2e2f31;
   --gosslan-bg: #141517;
   /* 暗色输入承载面：旧值 #2a2c31 与 panel #2c2f33 只有 **1.04:1**（注释里"比 list 抬亮
-     一档 → 1.27"用的是老的 #1e293b 口径，早已漂移），玻璃 + 浮动背景一开就彻底看不见。
-     2026-11-06 与亮色同一条规则重配：填充 #22252a（对 panel 1.14），边框见下一段专用值。
-     暗色改深而不是改浅：暗面层级要求输入"低于"面板。 */
+     一档 → 1.27"用的是老的 #1e293b 口径，早已漂移）。2026-11-06 与亮色同一条规则重配：
+     填充 #242527（对 panel 1.14），边框见下一段专用值。暗色改深而不是改浅：
+     暗面层级要求输入"低于"面板。 */
   --gosslan-field: #242527;
-  /* 暗色**不**直接复用 divider-strong：`--only=fieldcontrast` 探针把面板底算成
-     "玻璃(0.92) + 最差背景"（白/黑/三个漂移色相各叠一遍），#6b7f9e 在白底那档只剩 **2.56**；
-     而设置里的漂浮背景本来就可能漂到浅色色团。这里给输入框专用一档 #788dae：
-     对暗 panel 3.98 / chat 4.50 / list 4.83 / bg 5.41，对最差合成底（玻璃叠白）**3.09**。
-     只动这个专用 token，全站分隔线（divider-strong）保持原值 —— 分隔线不该为输入框的边界背锅。
+  /* 暗色**不**直接复用 divider-strong：`--only=fieldcontrast` 探针直接读取不透明 panel 底，
+     输入框边框必须对 panel / chat / list / bg 都达到 3.0。只动这个专用 token，
+     全站分隔线（divider-strong）保持原值 —— 分隔线不该为输入框的边界背锅。
      2026-11-09 起它是**独立 literal**（求解器给 #a1a2a5），divider-strong 已降成"结构缝"（≈1.4:1）。 */
   --gosslan-field-border: #a1a2a5;
   --gosslan-card: #232426;
@@ -774,44 +690,15 @@
   --gosslan-status-offline: #a0a2a6;
   --gosslan-app-bg: #141517;
   --gosslan-window-ring: rgba(248, 250, 252, 0.09);
-  /* 毛玻璃浮层（右键菜单 / 表情面板 / 下拉）：原来是 rgba(30,41,59,.85)，
-     与列表栏 list(#1e293b) 复合后**完全同色**（对比 1.00）——浮层浮在列表上等于隐形。
-     抬到 1.32（对画布 1.57）才看得出是"↑ 浮起来的一层"。 */
-  --gosslan-panel-frost: rgba(44, 47, 51, 0.92);
-  /* 玻璃三档暗态（liquid-glass.md §2.2）：深蓝灰底 + 冷白描边/高光。
-     ⚠️ 与 :root 成对出现，漏一档就会在暗色下继承亮态的白底（玻璃变"白板"）。 */
-  --gosslan-glass-1-bg: rgba(30, 32, 35, 0.78);
-  --gosslan-glass-1-border: rgba(248, 250, 252, 0.14);
-  --gosslan-glass-1-highlight: rgba(248, 250, 252, 0.2);
-  --gosslan-glass-1-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.36);
-  /* 暗色 chrome 实底档：与亮色同一套"明度阶梯"（chrome vs 列表 1.09、vs 聊天画布 1.17）。 */
-  --gosslan-chrome-solid: #17181b;
-  --gosslan-glass-1-fallback: var(--gosslan-chrome-solid);
-  --gosslan-glass-2-bg: var(--gosslan-panel-frost);
-  /* TabBar 暗态沿用 frost（glass-2），与改前逐像素一致。 */
-  --gosslan-tabbar-bg: var(--gosslan-glass-2-bg);
-  --gosslan-glass-2-border: rgba(248, 250, 252, 0.18);
-  --gosslan-glass-2-highlight: rgba(248, 250, 252, 0.24);
-  --gosslan-glass-2-shadow: 0 4px 12px rgba(0, 0, 0, 0.36), 0 16px 40px rgba(0, 0, 0, 0.44);
-  --gosslan-glass-2-fallback: var(--gosslan-panel);
-  --gosslan-glass-3-bg: rgba(44, 47, 51, 0.92);
-  --gosslan-glass-3-border: rgba(248, 250, 252, 0.2);
-  --gosslan-glass-3-highlight: rgba(248, 250, 252, 0.28);
-  --gosslan-glass-3-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
-  --gosslan-glass-3-fallback: var(--gosslan-panel);
-  /* 环境动态层暗态：默认档 T2 = 26%（亮色 30% 各 -4pp），薄纱同步下调到 0.14。
-     与 :root 的 --ambient-alpha / --ambient-s / --ambient-scale 是同一组旋钮，
-     暗色只换中性灰与暖沙（深底上用更暗的灰混色，色雾才不会发白发灰）。 */
-  --ambient-alpha: 0.26;
-  --ambient-veil: 0.14;
-  /* 深底上中性灰必须比亮色更暗：α 抬到 36–46% 时，亮灰会把合成底提亮、
-     次级文字对比度掉到 4.2（实测 T4 主色 4.24 / 暖沙 3.65）。#5c5c5c 在深底上是"同感知档"。 */
-  --ambient-mute: #5c5c5c;
-  --ambient-cold: #5b7fb3;
-  /* 暖沙在深底取 26% 明度（亮色 64%）：同一个"沙"语义，亮色靠明度、暗色靠暗度站住。 */
-  --ambient-warm: hsl(32 12% 26%);
-  /* toast：抬到中性灰 4 档，与画布（1.96）和面板（1.60）都分得开，白字仍有 9.1:1 */
-  --gosslan-hud: rgba(72, 72, 74, 0.92);
+  /* 不透明表面暗态：与亮态同一套层级，只改变明度。 */
+  --gosslan-surface-chrome: #17181b;
+  --gosslan-surface-float: #2e2f31;
+  --gosslan-surface-modal: #2e2f31;
+  --gosslan-surface-chrome-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.36);
+  --gosslan-surface-float-shadow: 0 4px 12px rgba(0, 0, 0, 0.36), 0 16px 40px rgba(0, 0, 0, 0.44);
+  --gosslan-surface-modal-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  /* toast：抬到中性灰 4 档，与画布和面板都分得开，白字仍有 9.1:1。 */
+  --gosslan-hud: #48484a;
 }
 
 html,
@@ -832,201 +719,11 @@ body {
   overflow: hidden;
 }
 
-/* ---------------- 环境动态层（L0 · AM-01…AM-12） ----------------
-   DOM 由 utils/ambient.ts 在 mount 前插到 <body> 首位；这里只负责画。
-   三层状态只认 <html data-ambient>：off（整层 display:none）/ static（冻结雾）/
-   drift（缓慢流动）。低端机与窄屏由 JS 落成 static，reduce 档由下面的媒体查询冻结。
-   z-index 用 -1：文档写的是 0，但 0 会盖住非定位正文（#app 没建 stacking context）；
-   -1 的层级语义相同 —— 透明画布露出它，实色内容压在上面。 */
-.ambient {
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  overflow: hidden;
-  pointer-events: none;
-  contain: layout paint;
-}
-html[data-ambient="off"] .ambient {
-  display: none;
-}
-/* 画布层在开启动态背景时让位：每个可见区域只留**一层**很薄的纱（`--ambient-veil`，
-   默认 0.16 / 暗 0.14），雾从下面透出来。纱的底色由各区域自己的 token 给（`--ambient-canvas-base`），
-   所以会话列表仍是 list 灰、聊天仍是 chat 白/深蓝 —— 层级不会被雾抹平。
-   为什么不是全透明：全透明会把聊天画布从 #ffffff 掉到 body 的 #edf1f6，
-   那是"背景变灰"的负优化（用户 2025 的原始要求：只能优化不能负优化）。
-   为什么不是玻璃 blur：这片雾在动，大面 backdrop-filter 会逐帧重算，撞性能红线。
-   薄纱必须与 α 成对调：α 20%→50% 时薄纱 0.16 是"色看得见、字仍压得住"的交叉点，
-   只抬 α 不降薄纱会让整片发白，只降薄纱不抬 α 会让雾浓到压字。
-   嵌套容器用 `ambient-canvas-child`：只清掉自己的实色底，不再叠第二层纱
-   （AM-11 的"不许玻璃套玻璃"）。 */
-html[data-ambient="drift"] .ambient-canvas,
-html[data-ambient="static"] .ambient-canvas {
-  background-color: color-mix(in srgb, var(--ambient-canvas-base, var(--gosslan-chat)) calc(var(--ambient-veil) * 100%), transparent);
-}
-html[data-ambient="drift"] .ambient-canvas-child,
-html[data-ambient="static"] .ambient-canvas-child {
-  background-color: transparent;
-}
-
-.ambient-blob {
-  position: absolute;
-  border-radius: 50%;
-  pointer-events: none;
-}
-/* A：主题色主团，左上。74vw×62vh×scale，跨 3~6vmax 漂移，72s。 */
-.ambient-blob--a {
-  width: calc(74vw * var(--ambient-scale));
-  height: calc(62vh * var(--ambient-scale));
-  left: 6%;
-  top: -12%;
-  will-change: transform;
-  background: radial-gradient(
-    closest-side,
-    color-mix(in srgb, var(--ambient-tint) calc(var(--ambient-alpha) * 100%), transparent) 0%,
-    color-mix(in srgb, var(--ambient-tint) calc(var(--ambient-alpha) * 100%), transparent) 42%,
-    transparent 70%
-  );
-  transform: translate3d(-50%, -50%, 0) scale(1);
-  animation: ambient-drift-a 72s -18s var(--gosslan-ease) infinite alternate;
-}
-/* B：暖沙副团，右下。68vw×58vh×scale，96s，反向由外向里。
-   第二色相只允许这团暖沙（主色相 + 冷中性 + 暖沙，三层色雾不撞色）。 */
-.ambient-blob--b {
-  width: calc(68vw * var(--ambient-scale));
-  height: calc(58vh * var(--ambient-scale));
-  left: 100%;
-  top: 100%;
-  will-change: transform;
-  background: radial-gradient(
-    closest-side,
-    color-mix(in srgb, var(--ambient-warm) calc(var(--ambient-alpha) * 100%), transparent) 0%,
-    color-mix(in srgb, var(--ambient-warm) calc(var(--ambient-alpha) * 100%), transparent) 42%,
-    transparent 72%
-  );
-  /* ⚠️ 必须带 -50% 居中：left/top 定的是**元素左上角**，少了它整团会画到视口外。
-     B/C 两团 2026-11-05 实测就因为这个一直不可见（C 的实际圆心在 x≈1592 > 1280，
-     B 在 (1923,1165)），"只有 A 一团"就是用户看到"背景太浅"的真因。 */
-  transform: translate3d(-50%, -50%, 0) scale(1.04);
-  animation: ambient-drift-b 96s -42s var(--gosslan-ease) infinite alternate;
-}
-/* C：冷蓝灰团，右上。56vw×48vh×scale，120s；不跟主题色，避免三团同色化成单色渐变。 */
-.ambient-blob--c {
-  width: calc(56vw * var(--ambient-scale));
-  height: calc(48vh * var(--ambient-scale));
-  left: 88%;
-  top: 18%;
-  will-change: transform;
-  background: radial-gradient(
-    closest-side,
-    color-mix(in srgb, var(--ambient-tint-cold) calc(var(--ambient-alpha) * 100%), transparent) 0%,
-    color-mix(in srgb, var(--ambient-tint-cold) calc(var(--ambient-alpha) * 100%), transparent) 42%,
-    transparent 72%
-  );
-  transform: translate3d(-50%, calc(-50% + 2vmax), 0) scale(1);
-  animation: ambient-drift-c 120s -66s var(--gosslan-ease) infinite alternate;
-}
-/* D：静态底洗，只铺不均匀的底、不参与动画（AM-02 的"运行中 ≤3"就靠它）。 */
-.ambient-blob--d {
-  width: calc(84vw * var(--ambient-scale));
-  height: calc(72vh * var(--ambient-scale));
-  left: 40%;
-  top: 55%;
-  background: radial-gradient(
-    closest-side,
-    color-mix(in srgb, var(--ambient-tint) calc(var(--ambient-alpha-d) * 100%), transparent) 0%,
-    color-mix(in srgb, var(--ambient-tint) calc(var(--ambient-alpha-d) * 100%), transparent) 42%,
-    transparent 74%
-  );
-  transform: translate3d(-50%, -50%, 0);
-}
-/* 噪点：96×96 可平铺 PNG（3064 B，见 evidence 的 dist 记录）。不参与动画。
-   亮度**固定** 3%（暗 4%），不再从 α 除 —— α 从 6% 抬到 40% 后，α/2 会变成 20% 的脏噪点。
-   它只负责消色带，不做画面主角。 */
-.ambient-grain {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background-image: url("./assets/ambient-noise.png");
-  background-repeat: repeat;
-  background-size: 96px 96px;
-  opacity: 0.03;
-}
-.dark .ambient-grain {
-  opacity: 0.04;
-}
-
-/* 关键帧只允许 transform / opacity（AM-03 的机器判据按这个白名单扫）。 */
-@keyframes ambient-drift-a {
-  from {
-    transform: translate3d(-50%, -50%, 0) scale(1);
-  }
-  to {
-    transform: translate3d(calc(-50% + 3vmax), calc(-50% + 2vmax), 0) scale(1.05);
-  }
-}
-@keyframes ambient-drift-b {
-  from {
-    transform: translate3d(calc(-50% + 2.5vmax), calc(-50% + 2vmax), 0) scale(1.04);
-  }
-  to {
-    transform: translate3d(-50%, -50%, 0) scale(1);
-  }
-}
-@keyframes ambient-drift-c {
-  from {
-    transform: translate3d(-50%, calc(-50% + 2vmax), 0) scale(1);
-  }
-  to {
-    transform: translate3d(calc(-50% - 2vmax), calc(-50% + 1vmax), 0) scale(1.03);
-  }
-}
-
-/* AM-05：页面隐藏暂停（属性由 ambient.ts 的 visibilitychange 同步）。 */
-html[data-page-hidden="true"] .ambient-blob {
-  animation-play-state: paused;
-}
-/* AM-05b：桌面窗口失焦（页面仍 visible）也暂停；属性由 ambient.ts 的 focus/blur 同步。 */
-html[data-app-inactive="true"] .ambient-blob {
-  animation-play-state: paused;
-}
-/* AM-05c：交互瞬间（点击/滚轮/按键/触摸/滚动）暂停 500ms，避开菜单 blur 与色团同时合成。 */
-html[data-app-interacting="true"] .ambient-blob {
-  animation-play-state: paused;
-}
-/* AM-06：reduce 档是**冻结**，不是减速 —— 四条动画一律 animation:none，getAnimations 归零。
-   底色仍留在初始帧，所以不会出现"一片死灰"。
-   ⚠️ 2026-11-07 起这一条**让位给软件内的显式选择**：`data-ambient-motion="force"`
-   表示用户在设置里明确选了「背景动效 = 缓慢流动」，此时系统 reduce 不再冻结它
-   （三层优先级：软件 > 系统 > 默认，见 utils/ambient.ts 文件头）。涟漪仍然关闭 ——
-   它是交互反馈，不是背景氛围。 */
+/* reduce 档关闭交互涟漪；状态本身仍可见。 */
 @media (prefers-reduced-motion: reduce) {
-  html:not([data-ambient-motion="force"]) .ambient-blob {
-    animation: none !important;
-  }
   .press-ripple {
     display: none !important;
   }
-}
-
-/* 手机竖屏：只留 A/B 两团（D 底洗与 C 冷团隐藏）。
-   断点必须与 JS/Tailwind 的 md 档（767px）同值，见 platform.test.ts 的布局宽度契约。
-   2026-11-06 阶段 5 裁决「移动端降一档以省电」：层数已降到 2 的基础上，漂移也冻结到
-   初始帧（速度降一档到 0：雾还在、只是不动）—— 不整体降饱和、不隐藏整层。
-   JS 侧 <480 早已判成 static（utils/ambient.ts 的 `narrow`），这条让 480–767 的
-   横屏手机 / 小平板与同一口径对齐。 */
-@media (max-width: 767px) {
-  .ambient-blob--a,
-  .ambient-blob--b {
-    animation: none !important;
-  }
-  .ambient-blob--c,
-  .ambient-blob--d {
-    display: none;
-  }
-}
-/* 低端机：静态雾，不跑动画。 */
-html[data-ambient="static"] .ambient-blob {
-  animation: none !important;
 }
 
 /* ---------------- 按压涟漪（AM-09/AM-10） ----------------
@@ -1937,88 +1634,24 @@ progress {
   }
 }
 
-/* 兼容层：只做模糊、不带上色/描边（ImageLightbox 的全屏遮罩用）。
-   真正的玻璃请用下面 glass-1/2/3 —— 它们的着色、描边、高光、阴影是成对的。 */
-.glass {
-  -webkit-backdrop-filter: var(--gosslan-blur);
-  backdrop-filter: var(--gosslan-blur);
+/* ---------------- 不透明表面三档 ----------------
+   1px 描边用 inset box-shadow，不占布局尺寸；阴影保留原有层级语义。 */
+.surface-chrome {
+  background: var(--gosslan-surface-chrome);
+  box-shadow: inset 0 0 0 1px var(--gosslan-border), var(--gosslan-surface-chrome-shadow);
+}
+.surface-float {
+  background: var(--gosslan-surface-float);
+  box-shadow: inset 0 0 0 1px var(--gosslan-border), var(--gosslan-surface-float-shadow);
+}
+.surface-modal {
+  background: var(--gosslan-surface-modal);
+  box-shadow: inset 0 0 0 1px var(--gosslan-border), var(--gosslan-surface-modal-shadow);
 }
 
-/* ---------------- 玻璃三档（唯一出口） ----------------
-   tint + blur/saturate + 1px 边缘高光 + 柔和外阴影，四层成对出现。
-   ⚠️ `-webkit-` 前缀必须与标准属性**同时写**：WKWebView（macOS/iOS 桌面端）只认前者。 */
-.glass-1 {
-  background: var(--gosslan-glass-1-bg);
-  -webkit-backdrop-filter: var(--gosslan-glass-1-blur);
-  backdrop-filter: var(--gosslan-glass-1-blur);
-  /* 三层合成一档（见 `--gosslan-glass-1-elevation` 注释）：降级档写 `none` 就能证明 0 层。 */
-  box-shadow: var(--gosslan-glass-1-elevation);
-}
-
-/* 常驻 chrome（标题栏 / rail）在**动态雾开启**时退回实底：
-   它们始终可见，底下就是正在漂移的 .ambient-blob ⇒ backdrop-filter 会逐帧重算。
-   菜单/弹窗的 .frost/.glass-2/3 是瞬态浮层，保持玻璃。
-   2026-11-09 用户 A/B：动态雾 + 玻璃都关掉明显更跟手，这一条去掉的是常驻的那一半。 */
-html[data-ambient="drift"] .chrome-surface {
-  background: var(--gosslan-glass-1-fallback);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-}
-
-/* `.frost` = glass-2 的历史别名（12 处菜单/下拉在用）：保留类名，换成 float 档规格 */
-.frost {
-  background: var(--gosslan-glass-2-bg);
-  -webkit-backdrop-filter: var(--gosslan-glass-2-blur);
-  backdrop-filter: var(--gosslan-glass-2-blur);
-  box-shadow:
-    inset 0 0 0 1px var(--gosslan-glass-2-border),
-    inset 0 1px 0 var(--gosslan-glass-2-highlight),
-    var(--gosslan-glass-2-shadow);
-}
-
-/* 移动端 TabBar 的背景 override（必须排在 .frost 之后）：
-   亮色用 chrome 档（.52），暗色仍是 frost（glass-2），只换背景不改 blur/描边。
-   文档分级 TabBar 属 L2 chrome，这条把 code 对齐 liquid-glass.md §1 的表格。 */
-.tabbar-chrome {
-  background: var(--gosslan-tabbar-bg);
-}
-
-/* 半透明、但**不 blur** 的降级档在 2026-11-07 删除（审查 M-7）：
-   `html[data-frost="off"]` 全仓没有任何 setAttribute 入口，只有 devtools 能触发，
-   等于给"真机长帧的退路"写了个永远拨不动的开关。真实降级入口是
-   `html[data-reduced-transparency="true"]`（设置里的「减少透明效果」，用户 2026-11-05 批准），
-   它同时摘雾并落到实底 token，比这条更强；见本文件后面的同一条开关块。 */
-
-.glass-2 {
-  background: var(--gosslan-glass-2-bg);
-  -webkit-backdrop-filter: var(--gosslan-glass-2-blur);
-  backdrop-filter: var(--gosslan-glass-2-blur);
-  box-shadow:
-    inset 0 0 0 1px var(--gosslan-glass-2-border),
-    inset 0 1px 0 var(--gosslan-glass-2-highlight),
-    var(--gosslan-glass-2-shadow);
-}
-
-/* 字母分组 sticky 条（通讯录 A/B/C/D…）：
-   为什么不用 `.frost`：它必须**比玻璃更实**——字母要压在滚动行上，而 `.frost` 的
-   `--gosslan-glass-2-bg` 是白色系，暗色下会和大盘底脱节。这里取 `--gosslan-list`
-   的 72% 加 8px 雾化，色相与列表卷轴同源，滚过去的行只做柔化不糊字。
-   降级见文件末三档：一律退回 100% 实底（本层不带正文，实底不牺牲可读性，
-   反而正是"行滚到字母下面"时必需的遮挡）。 */
+/* 字母分组 sticky 条：不透明实底，行滚到字母下面时必须完全遮挡。 */
 .gosslan-sticky-veil {
-  background: color-mix(in srgb, var(--gosslan-list) 72%, transparent);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
-}
-
-.glass-3 {
-  background: var(--gosslan-glass-3-bg);
-  -webkit-backdrop-filter: var(--gosslan-glass-3-blur);
-  backdrop-filter: var(--gosslan-glass-3-blur);
-  box-shadow:
-    inset 0 0 0 1px var(--gosslan-glass-3-border),
-    inset 0 1px 0 var(--gosslan-glass-3-highlight),
-    var(--gosslan-glass-3-shadow);
+  background: var(--gosslan-list);
 }
 
 /* 品牌面（2026-11-20 退役）：原 `.brand-surface` = `var(--gosslan-primary)`，
@@ -2526,12 +2159,12 @@ html.has-caption {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 35%, transparent);
 }
 
-/* @ 到的正是本机用户（用户 2026-09-26：自己看任何 @ 到自己都应是「@你」，还要在同类型里稍突出）。
-   ⚠️ 只动字重与描边粗细，**不动填充色** —— 上面那段注释写清了原因：加大会跌破
-   `chatStyle.mentionHighlightColor` 守住的 ≥4.5:1 对比度（`tokenContrast` 那组判据在盯）。 */
+/* 明确与我相关：实底高对比 + 描边，不依赖颜色单独表达。 */
 .mention-token--self {
   font-weight: 700;
-  box-shadow: inset 0 0 0 2px color-mix(in srgb, currentColor 45%, transparent);
+  color: var(--gosslan-on-primary);
+  background: var(--gosslan-primary-active);
+  box-shadow: inset 0 0 0 1px var(--gosslan-primary);
 }
 
 /* 内联图片表情（抖音表情）：正方形副格子 + object-contain 保持原图比例，
@@ -2630,20 +2263,14 @@ img {
 
 /* ================================================================================
    辅助功能媒体查询：必须留在**文件最末尾**。
-   原因：`.glass` / `.frost` 的定义在本文件更靠后处，CSS 同优先级下"后定义者胜"；
-   把降级规则写在它们之前会被直接覆盖（曾经写在中部 → 实测无效）。
    新增任何"覆盖既有类"的系统级降级规则，都请追加到这里。
    ================================================================================ */
-
-/* 1) 降低透明度：模糊会让浮层上的文字失去可读性 → 退回不透明实底。
-   Apple 2026 HIG 要求 Liquid Glass 适配该设置，用户开了它就应自动降级，
-   而不是要求用户自己去关掉毛玻璃。 */
 /* ---------------- 统一菜单外观（用户需求 2026-09-12 晚 #4「全局的右键菜单样式尽量保持统一」）----------------
 
    背景：会话列表、联系人、聊天气泡、右上角「+」原本各写一份面板/条目样式，四处的内边距、
    圆角、悬停底色、危险色都不完全一致 —— 用户逐条指出「样式参考微信」。
    这里定义**一套类**，所有菜单（含弹出下拉）都用它，从机制上保证一致：
-     .gosslan-menu            面板（毛玻璃 + 细边 + 大圆角 + 阴影）
+     .gosslan-menu            面板（不透明实色 + 细边 + 大圆角 + 阴影）
      .gosslan-menu-item       条目（图标 + 文案，微信式 32px 行高 / 14px 圆角）
      .gosslan-menu-item--danger  危险条目（删除）
      .gosslan-menu-sep        分组分隔线
@@ -2929,76 +2556,6 @@ img {
   padding-left: var(--gosslan-group-caption-inset);
 }
 
-@media (prefers-reduced-transparency: reduce) {
-  /* chrome 面退回实底时，1px 内描边 / 顶部高光 / 外投影三层一起清零（写 `none` = 0 层）。
-     只摘背景与 blur 会把三种"分界线"都留着 —— 实底之后它们叠在纯色上，就是用户说的"脏"。 */
-  :root {
-    --gosslan-glass-1-elevation: none;
-  }
-  /* 三档玻璃 + 历史别名 `.frost` 一并退回实底（liquid-glass.md §5.3 的第 2 条）。
-     ⚠️ 这里必须**逐个类名列出**：只写 `.frost` 会漏掉 chrome 与 modal 两档。 */
-  .glass-1,
-  .glass-2,
-  .glass-3,
-  .frost {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
-  .glass-1 {
-    background: var(--gosslan-glass-1-fallback);
-  }
-  .glass-2,
-  .frost {
-    background: var(--gosslan-glass-2-fallback);
-  }
-  .glass-3 {
-    background: var(--gosslan-glass-3-fallback);
-  }
-  /* 字母分组 sticky 条：退回 100% 实底（见 `.gosslan-sticky-veil` 定义处）。 */
-  .gosslan-sticky-veil {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-    background: var(--gosslan-list);
-  }
-  /* ⚠️ `.glass` 目前只用在 BaseModal 的遮罩上（`glass fixed inset-0 bg-black/40`）：
-     去模糊后改用更实的压暗，遮罩才仍然是"遮罩"。若将来把 .glass 复用到别处，
-     这里的覆盖需要一并重新判断。 */
-  .glass {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-    background: rgba(0, 0, 0, 0.62);
-  }
-}
-
-/* 应用内「减少透明效果」开关（WKWebView 不实现 prefers-reduced-transparency，
-   用户 2026-11-05 批准自己做）。与上面的系统媒体查询走**同一套实底 token**：
-   这里只改 token 值，不重写 .glass-* 的声明，两条路径的观感不会漂移。
-   动效背景的冻结由 JS 落成 `data-ambient="static"`（停在初始帧），不在这里隐藏。 */
-html[data-reduced-transparency="true"] {
-  --gosslan-glass-1-bg: var(--gosslan-glass-1-fallback);
-  --gosslan-glass-2-bg: var(--gosslan-glass-2-fallback);
-  --gosslan-glass-3-bg: var(--gosslan-glass-3-fallback);
-  --gosslan-glass-1-blur: none;
-  --gosslan-glass-2-blur: none;
-  --gosslan-glass-3-blur: none;
-  --gosslan-blur: none;
-  /* 与系统媒体查询逐字一致：实底档下 chrome 面 0 层阴影，只剩明度差分。 */
-  --gosslan-glass-1-elevation: none;
-}
-/* `.glass` 只用在 BaseModal 的遮罩上（直接写 rgba，没有 token）：去模糊后改用更实的压暗，
-   与上面系统媒体查询里的同一条逐字一致。 */
-html[data-reduced-transparency="true"] .glass {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  background: rgba(0, 0, 0, 0.62);
-}
-/* sticky 字母条直接写的是 color-mix（不走 token），所以应用内开关必须单独覆盖一次。 */
-html[data-reduced-transparency="true"] .gosslan-sticky-veil {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  background: var(--gosslan-list);
-}
-
 /* 2) 提高对比度：把"边界"类 token 提到更实的档位。
    亮色原本靠阴影表达层级、边框刻意很淡（见本文件顶部注释与 design-guidelines §3.3）；
    系统开了"增加对比度"就说明用户需要边界更明确 → 分隔线与控件边框一并提档。
@@ -3021,8 +2578,8 @@ html[data-reduced-transparency="true"] .gosslan-sticky-veil {
     --gosslan-divider: #6b7f9e;
     --gosslan-divider-strong: #b7c4d6;
     /* 输入框专用边框在高对比档必须一起抬（2026-11-07 审计第 8 条）。
-       常规暗色的 #a1a2a5 是"玻璃叠在浅色色团"那一档的最低值；高对比档里玻璃已退回
-       实底（见本块末尾 `.glass-*`），于是独立给到同一实值（2026-11-09 起不再借用
+       常规暗色的 #a1a2a5 是不透明面板上的最低值；高对比档独立给到更实的值
+       （2026-11-09 起不再借用
        divider-strong —— 那个 token 已是"结构缝"≈1.4:1）。
        反例：删掉这一行 → 高对比档边框退回 #a1a2a5，`--only=fieldcontrast` 的
        "比常规暗色更亮"读数会翻假。 */
@@ -3030,43 +2587,6 @@ html[data-reduced-transparency="true"] .gosslan-sticky-veil {
     --gosslan-list-hover: rgba(248, 250, 252, 0.12);
     --gosslan-hover: rgba(248, 250, 252, 0.14);
     --gosslan-window-ring: rgba(248, 250, 252, 0.5);
-  }
-  /* 高对比度下玻璃同样退回实底：半透明面会让"边界"与文字对比随背景漂移（§5.3 第 3 条）。 */
-  .glass-1 {
-    background: var(--gosslan-glass-1-fallback);
-  }
-  .glass-2,
-  .frost {
-    background: var(--gosslan-glass-2-fallback);
-  }
-  .glass-3 {
-    background: var(--gosslan-glass-3-fallback);
-  }
-  .gosslan-sticky-veil {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-    background: var(--gosslan-list);
-  }
-}
-
-/* 内核不支持 backdrop-filter（旧 WebView2 / 合成器被关掉）：直接退回实底，
-   不许让半透明裸奔 —— 那时既没有模糊、也没有可读性背书。
-   ⚠️ 用 `not (... or ...)`：只写标准属性的话，老 WKWebView 会**漏判**（它只认 -webkit-）。 */
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .glass-1 {
-    background: var(--gosslan-glass-1-fallback);
-  }
-  .glass-2,
-  .frost {
-    background: var(--gosslan-glass-2-fallback);
-  }
-  .glass-3 {
-    background: var(--gosslan-glass-3-fallback);
-  }
-  .gosslan-sticky-veil {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-    background: var(--gosslan-list);
   }
 }
 
@@ -3110,7 +2630,7 @@ html[data-reduced-transparency="true"] .gosslan-sticky-veil {
    空白区让给遮罩（否则整块屏幕都算"内容里面"，点外部永远关不掉），卡片自己再恢复命中。
    事件冒泡不受祖先 pointer-events 影响，所以卡片里的按钮照常工作。 */
 .gosslan-dialog-card { pointer-events: none !important; }
-.gosslan-dialog-card .glass-3 { pointer-events: auto !important; }
+.gosslan-dialog-card .surface-modal { pointer-events: auto !important; }
 
 @media (prefers-reduced-motion: reduce) {
   .gosslan-dialog-overlay[data-state],
@@ -3147,11 +2667,8 @@ html.is-mobile .conv-footer-safe {
   margin-bottom: calc(var(--gosslan-mobile-tabbar-h) + var(--gosslan-inset-bottom));
 }
 
-/* 移动布局：聊天列（`main`，z-20）铺满整屏时，下层的会话列表（z-10，只 `-translate-x-[30%]`
-   做视差）仍然铺满整屏宽度。聊天列是 `ambient-canvas` 薄纱（`--ambient-veil` = 0.16/0.14），
-   列表的行文字就从纱下面透出来（用户 2026-11-06 524×1024 截图：聊天列左缘与底部持续露出
-   半截旧列表文字）。
-   语义：**聊天列永远是不透明的内容承载面，只有它自己的画布允许雾穿透**；下层列表不该参与合成。
+/* 移动布局：聊天列（`main`，z-20）铺满整屏时，下层会话列表（z-10，只 `-translate-x-[30%]`
+   做视差）也铺满整屏。两层都是不透明表面；被盖住的下层列表不该参与合成。
    两件事一起做：
    ① 被盖住时整层 `visibility: hidden` 退出渲染（不给 `main` 加 opacity、不给它换实底 ——
       那会把雾一起杀掉，等于推翻 22ee3301 的表面规格）。visibility 延迟到平移结束才切，
@@ -3197,17 +2714,4 @@ html.is-mobile .pane-under-chat--instant {
    否则浏览器会拿"原生的锚定"和 TanStack 的锚定同时改 scrollTop（scrollreact 判据测的就是它）。 */
 .vlist-no-anchor .n-scrollbar-container {
   overflow-anchor: none;
-}
-
-/* AM-07：降级 —— **高对比 / 强制色** 时整层不渲染。
-   ⚠️ 2026-11-07 起 `prefers-reduced-transparency: reduce` **不在这一组里**：
-   那是"Windows 关掉透明效果"，它只该让玻璃层退实底（见上面的玻璃降级块），
-   不该把背景雾一起摘掉。绑在一起的后果是用户那台 Windows 上 `data-ambient` 仍是
-   `drift`、雾却整层 `display:none`（"动效出不来"）。
-   放在文件末尾：checkGlassTiers 用 `exec` 找**第一个** reduced-transparency 媒体块当玻璃降级块，
-   这条必须排在它后面，否则会抢走玻璃降级的判据位置（AM-07 的判据自己再单独扫）。 */
-@media (prefers-contrast: more), (forced-colors: active) {
-  .ambient {
-    display: none !important;
-  }
 }

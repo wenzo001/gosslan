@@ -93,7 +93,10 @@ mod clear_data_gate_tests {
         // `favorites` 是 2026-10-31 审计 A3 加进来的那一格：收藏是用户显式存下来的内容，
         // 普通「清除数据」不再连带删它（连 `favorites_dir` 里那份副本一起留），
         // 要整份删必须走收藏面板自己的显式操作。
-        const KEEP: [&str; 4] = ["friends", "settings", "favorites", "custom_stickers"];
+        const KEEP: [&str; 8] = [
+            "friends", "settings", "favorites", "custom_stickers",
+            "share_download_events", "share_archive_entries", "share_receipt_outbox", "share_event_tombstones",
+        ];
         let left = residue(&schema, &cleared, &KEEP);
         assert_eq!(
             left,
@@ -121,7 +124,15 @@ mod clear_data_gate_tests {
         // 而不是被默认放过）。分母按当前口径现算：favorites 与 custom_stickers 都是显式保留。
         assert_eq!(
             residue(&schema, &cleared, &["friends"]),
-            vec!["custom_stickers".to_string(), "favorites".to_string(), "settings".to_string()]
+            vec![
+                "custom_stickers".to_string(),
+                "favorites".to_string(),
+                "settings".to_string(),
+                "share_archive_entries".to_string(),
+                "share_download_events".to_string(),
+                "share_event_tombstones".to_string(),
+                "share_receipt_outbox".to_string(),
+            ]
         );
 
         // 按行清除的那几张：它的 SQL 必须真在（`PARTIAL` 只是声明，不在这句里就什么都没清）。

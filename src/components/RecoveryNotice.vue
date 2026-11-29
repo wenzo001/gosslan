@@ -58,7 +58,7 @@ const suggestRestart = computed(() => props.kind === "suggest_restart");
 /* 占独立占位行：过去是 `position: fixed; top: 16px`，会压在左栏搜索行与右栏首行上
    （用户 2026-11-06 截图，矮窗尤其明显）。现在由 `ResponsiveLayout` 的 #banner 插槽
    放在流内（移动端 safe-top 之后、桌面 caption 之前），内容整体下移，横幅自身也不会
-   再被父容器裁切。z-index 保留只是为了盖住 `ambient` 的极光层，不再影响布局。 */
+   再被父容器裁切。z-index 只用于横幅内部的叠层，不再影响布局。 */
 .recovery-notice {
   position: relative;
   z-index: 59;

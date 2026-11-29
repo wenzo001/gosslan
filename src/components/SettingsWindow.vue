@@ -276,13 +276,13 @@ useEventListener(window, "keydown", onKeydown);
   <!-- 自绘标题栏 + 内容（`AuxWindowShell` 与群任务窗口共用，标题栏与主窗口同一套：
        `decorations:false` 之后顶部 caption 与内容同底色，不再有系统标题栏那条接缝）。 -->
   <AuxWindowShell :title="t('settings.title')">
-  <div class="ambient-canvas-child flex min-h-0 flex-1 overflow-hidden bg-[var(--gosslan-bg)]">
+  <div class="flex min-h-0 flex-1 overflow-hidden bg-[var(--gosslan-bg)]">
     <!-- 左：窄导航。
          间距刻意**左右对称**（`px-2` + 项内 `px-2.5`）：用户 2026-09-12 反馈
          「右边的箭头两边都不够对称」——参考图里那一列的对齐问题就出在
          左内边距与右侧留白/箭头位置不匹配。这里导航项为纯文字+图标（无展开箭头），
          一旦将来加展开子项，用同一个 `pr-2.5` 承接箭头即可保持对称。 -->
-    <nav class="glass-1 flex w-[var(--gosslan-settings-nav-w)] shrink-0 flex-col gap-3 border-r border-[var(--gosslan-divider)] px-2.5 py-[var(--gosslan-card-pad)]">
+    <nav class="surface-chrome flex w-[var(--gosslan-settings-nav-w)] shrink-0 flex-col gap-3 border-r border-[var(--gosslan-divider)] px-2.5 py-[var(--gosslan-card-pad)]">
       <!-- 桌面 10 分区导航不需要可见返回；⌘[ / Alt+← 键盘返回仍保留。 -->
       <div v-for="group in navGroups" :key="group.labelKey">
         <p class="px-2.5 pb-1 text-micro text-[var(--gosslan-text-2)]">{{ t(group.labelKey) }}</p>

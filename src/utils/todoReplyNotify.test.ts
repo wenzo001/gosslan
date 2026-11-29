@@ -34,17 +34,21 @@ test("回复通知闸门必须接在 maybeNotify 上且定义查全表源（bug 
   assert.ok(replyGateWired(storeSrc), "闸门没接上 / 位置不对 / 定义数据源不对");
 
   // 反例自证①：摘掉闸门调用（0 次）必须红
+  const body = tsFnBody(storeSrc, "function maybeNotify(");
   const removed = storeSrc.replace(
-    "todoReplyConcernsMe(rec, myId,",
-    "todoReplyConcernsMeBypass(rec, myId,",
+    body,
+    body.replace("todoReplyConcernsMe(rec, myId,", "todoReplyConcernsMeBypass(rec, myId,"),
   );
   assert.notEqual(removed, storeSrc, "锚点没命中：闸门调用点变了");
   assert.ok(!replyGateWired(removed), "反例：摘掉闸门调用必须判红");
 
   // 反例自证②：定义改查有上界的消息缓存必须红
   const wrongSource = storeSrc.replace(
-    "foldTodos(groupTodoRows.value[rec.conv_id] ?? [])",
-    "foldTodos(messages.value[rec.conv_id] ?? [])",
+    body,
+    body.replace(
+      "foldTodos(groupTodoRows.value[rec.conv_id] ?? [])",
+      "foldTodos(messages.value[rec.conv_id] ?? [])",
+    ),
   );
   assert.notEqual(wrongSource, storeSrc, "锚点没命中：定义查询变了");
   assert.ok(!replyGateWired(wrongSource), "反例：改查消息缓存必须判红");

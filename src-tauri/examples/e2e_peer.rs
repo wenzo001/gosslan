@@ -659,6 +659,7 @@ async fn main() {
             from_bytes: 0,
             attempt: None,
             sticker: false,
+            share_event_id: None,
         },
     )
     .await;
@@ -798,6 +799,7 @@ async fn main() {
                 from_bytes: 0,
                 attempt: None,
                 sticker: false,
+                share_event_id: None,
             },
         )
         .await;

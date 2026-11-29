@@ -24,6 +24,7 @@ import { fileFailReasonText } from "@/utils/fileFailReason";
 import { isWindows } from "@/utils/platform";
 import { openLocalFile } from "@/utils/localFile";
 import { saveImageAs } from "@/utils/saveImageAs";
+import { copyImageToClipboard } from "@/utils/copyImage";
 import { haptic } from "@/utils/haptics";
 import { shouldStartLongPress, shouldSwallowLongPressRelease } from "@/utils/longPress";
 import { shouldPreventContextMenu } from "@/utils/contextMenu";
@@ -860,25 +861,11 @@ async function copyImage() {
   const url = imageDataUrl.value;
   if (!url) return;
   try {
-    const blob = await (await fetch(url)).blob();
-    const png = blob.type === "image/png" ? blob : await toPngBlob(url);
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    await copyImageToClipboard(url);
     app.toast(t("msg.imageCopied"), "success");
   } catch {
     app.toast(t("msg.copyImageFail"), "error");
   }
-}
-
-/** 非 PNG 源转 PNG：经 canvas 重绘。 */
-async function toPngBlob(url: string): Promise<Blob> {
-  const img = new Image();
-  img.src = url;
-  await img.decode();
-  const canvas = document.createElement("canvas");
-  canvas.width = img.naturalWidth;
-  canvas.height = img.naturalHeight;
-  canvas.getContext("2d")!.drawImage(img, 0, 0);
-  return await new Promise<Blob>((resolve) => canvas.toBlob((b) => resolve(b!), "image/png"));
 }
 
 async function saveImage() {
@@ -1749,7 +1736,6 @@ async function copyFileToClipboard() {
       v-if="showTimeDivider"
       data-time-divider
       class="bg-[var(--gosslan-chat)] pt-3.5 pb-2 text-center text-caption text-[var(--gosslan-text-2)]"
-      :class="tintOn ? '' : 'ambient-canvas-child'"
     >
       {{ timeDividerText }}
     </div>
@@ -1761,7 +1747,6 @@ async function copyFileToClipboard() {
       v-if="showUnreadDivider"
       data-unread-divider
       class="mt-3 mb-1.5 flex items-center gap-2 bg-[var(--gosslan-chat)] px-3"
-      :class="tintOn ? '' : 'ambient-canvas-child'"
     >
       <div class="h-px flex-1 bg-[var(--gosslan-primary-soft)]"></div>
       <span class="rounded-full bg-[var(--gosslan-primary-light)] px-2 py-0.5 text-caption text-[var(--gosslan-accent-ink)]">{{ t("msg.unreadDivider") }}</span>
@@ -1923,7 +1908,7 @@ async function copyFileToClipboard() {
           <PopoverTrigger as-child>
             <button
               data-reaction-entry
-              class="tap-safe kb-reveal frost absolute -right-11 bottom-0 z-20 flex h-6 w-6 items-center justify-center rounded-full transition"
+              class="tap-safe kb-reveal surface-float absolute -right-11 bottom-0 z-20 flex h-6 w-6 items-center justify-center rounded-full transition"
               :class="[mine ? '-left-11' : '-right-11', reactionPickerOpen ? 'kb-reveal-on' : '']"
               :style="{ bottom: `${entryBottom + imageContentInset}px` }"
               :title="t('msg.reactionAddEntry')"
@@ -2267,7 +2252,7 @@ async function copyFileToClipboard() {
       :title="reminderRosterTitle || undefined"
     >
       <Icon name="bell-ring" class="h-3 w-3" />
-      {{ reminderPhaseLabel }}
+      <span :class="{ 'mention-token--self': myReminderPhase != null }">{{ reminderPhaseLabel }}</span>
     </span>
     <button
       v-if="canConfirm"

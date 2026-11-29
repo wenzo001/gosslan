@@ -441,9 +441,14 @@ mod tests {
         // 本文件自身的源码（用于查 `#[cfg(desktop)]` / `#[cfg(mobile)]` 成对性）
         let src = include_str!("../commands.rs");
         let lib_src = include_str!("../lib.rs");
+        let marker = if lib_src.contains("app_invoke_handler![") {
+            "app_invoke_handler!["
+        } else {
+            "generate_handler!["
+        };
         let start = lib_src
-            .find("generate_handler![")
-            .expect("lib.rs 应有 generate_handler!");
+            .find(marker)
+            .unwrap_or_else(|| panic!("lib.rs 应有 {marker}"));
         let rest = &lib_src[start..];
         let end = rest.find(']').expect("generate_handler! 应有收尾方括号");
         let listed: Vec<&str> = rest[..end]

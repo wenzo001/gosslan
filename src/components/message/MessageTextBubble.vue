@@ -10,6 +10,7 @@ import { clampPreview } from "@/utils/previewTruncate";
 import { usePreviewColumns } from "@/composables/usePreviewColumns";
 import { useMessageSegments } from "@/composables/useMessageSegments";
 import MessageLinkText from "@/components/message/MessageLinkText.vue";
+import MentionToken from "@/components/message/MentionToken.vue";
 import { mentionHighlightBg, mentionHighlightColor } from "@/utils/chatStyle";
 import { parseQuote } from "@/utils/quote";
 import { renderBotMessage } from "@/utils/botMessage";
@@ -252,12 +253,12 @@ async function openLink(href: string) {
             draggable="false"
             class="emoji-img"
           />
-          <span
+          <MentionToken
             v-else-if="seg.kind === 'mention' || seg.kind === 'mention-self'"
-            class="mention-token"
-            :class="{ 'mention-token--self': seg.kind === 'mention-self' }"
-            :style="{ color: mentionFg || undefined, background: mentionBg || undefined }"
-          >{{ seg.value }}</span>
+            :self="seg.kind === 'mention-self'"
+            :foreground="mentionFg"
+            :background="mentionBg"
+          >{{ seg.value }}</MentionToken>
           <span v-else>{{ seg.value }}</span>
         </template>
       </div>

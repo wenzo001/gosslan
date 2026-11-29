@@ -208,7 +208,7 @@ function onOpenChange(value: boolean) {
           </div>
           <div
             v-else
-            class="glass-3 pointer-events-auto my-auto flex max-h-[calc(100vh-var(--gosslan-safe-top)-2rem)] w-full flex-col rounded-[var(--gosslan-radius-xl)] py-5 text-left align-middle text-[var(--gosslan-text)]"
+            class="surface-modal pointer-events-auto my-auto flex max-h-[calc(100vh-var(--gosslan-safe-top)-2rem)] w-full flex-col rounded-[var(--gosslan-radius-xl)] py-5 text-left align-middle text-[var(--gosslan-text)]"
             :class="width"
             :style="app.isMobile && app.keyboardInset > 0
               ? { maxHeight: `calc(100vh - var(--gosslan-safe-top) - ${app.keyboardInset + 12}px - 2rem)` }

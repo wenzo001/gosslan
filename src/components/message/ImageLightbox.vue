@@ -4,7 +4,7 @@ import Icon from "@/components/ui/Icon.vue";
    `tabindex="-1"`，只用于把焦点接进来），焦点指示由内部条目/控件承担；
    给整块容器画 2px 环在全屏遮罩/弹出菜单上只会变成噪声。
    ⇒ 按 `designGuards` ⑦ 的约定，用文件级逃生阀显式声明，而不是靠"没人发现"。 */
-import { clampScale, pinchScale, swipeDirection } from "@/utils/lightboxGestures";
+import { clampScale, lightboxNavigation, pinchScale, swipeDirection } from "@/utils/lightboxGestures";
 import { flipTransform, type ImageRect } from "@/utils/imageZoom";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
@@ -18,6 +18,7 @@ import { loadFavoritePreview } from "@/utils/favoritePreview";
 import { PREVIEW_FAILURE_KEYS } from "@/utils/mediaAvailability";
 import { api } from "@/api";
 import { saveImageAs } from "@/utils/saveImageAs";
+import { copyImageToClipboard } from "@/utils/copyImage";
 import { StaleGuard } from "@/utils/staleGuard";
 import { useBackLayer } from "@/composables/useBackLayer";
 import { animate, motion, useMotionValue, useReducedMotion } from "@/utils/motion";
@@ -136,10 +137,28 @@ watch([current, () => props.open], ([, open]) => {
   }
 }, { immediate: true });
 
-function go(delta: number) {
-  if (props.images.length === 0) return;
-  const next = (props.index + delta + props.images.length) % props.images.length;
-  emit("update:index", next);
+/** 按钮、方向键、触屏滑动都走这里：边界只提示，绝不取模回绕。 */
+function go(delta: -1 | 1) {
+  const nav = lightboxNavigation(props.index, delta, props.images.length);
+  if (nav.next !== null) {
+    emit("update:index", nav.next);
+    return;
+  }
+  if (nav.boundary === "first") app.toast(t("msg.lightbox.firstImage"), "info");
+  else if (nav.boundary === "last") app.toast(t("msg.lightbox.lastImage"), "info");
+  else if (nav.boundary === "single") app.toast(t("msg.lightbox.onlyImage"), "info");
+}
+
+/** 复制当前原图：字节读取、静态 PNG 转换与 ClipboardItem 都与消息气泡共用一份。 */
+async function copyImage() {
+  const url = src.value;
+  if (!url) return;
+  try {
+    await copyImageToClipboard(url);
+    app.toast(t("msg.imageCopied"), "success");
+  } catch {
+    app.toast(t("msg.copyImageFail"), "error");
+  }
 }
 
 /** 保存当前图片：对话框 / 取字节 / 落盘收在 utils/saveImageAs（与 MessageItem 共用一份）。 */
@@ -666,8 +685,6 @@ function onPointerUp(e: PointerEvent) {
       e.clientX - start.x,
       e.clientY - start.y,
       scale.value,
-      props.index,
-      props.images.length,
     );
     if (dir !== null) go(dir);
   }
@@ -706,10 +723,12 @@ function onKey(e: KeyboardEvent) {
     return;
   }
   if (e.key === "ArrowLeft") {
+    e.preventDefault();
     go(-1);
     return;
   }
   if (e.key === "ArrowRight") {
+    e.preventDefault();
     go(1);
     return;
   }
@@ -821,7 +840,7 @@ useEventListener(window, "keydown", onKey);
            Vue 模板编译器报 `Unterminated comment`（2026-11-06 真实红过一次）。 -->
       <div
         v-if="open"
-        class="glass fixed inset-x-0 bottom-0 top-[var(--gosslan-safe-top,0px)] z-[80] outline-none"
+        class="fixed inset-x-0 bottom-0 top-[var(--gosslan-safe-top,0px)] z-[80] outline-none"
         :style="{ background: 'rgba(0, 0, 0, 0.45)', touchAction: 'none', overscrollBehavior: 'contain', '--lb-top-h': '56px', '--lb-bottom-h': hasMultiple ? '78px' : '0px' }"
         role="dialog"
         aria-modal="true"
@@ -854,7 +873,7 @@ useEventListener(window, "keydown", onKey);
              ⚠️ 这些信息与缩放**只在这里出现一次**（用户 2026-11-08：底部再写一遍既重复又压图）。
              工具区并进顶栏这一行 ⇒ 不占图片可用高度；顶栏高 56px 已算进 `--lb-top-h`。 -->
         <div
-          class="absolute inset-x-0 top-0 z-[5] flex h-14 items-center gap-3 bg-black/45 px-4 backdrop-blur-sm"
+          class="absolute inset-x-0 top-0 z-[5] flex h-14 items-center gap-3 bg-[#111317] px-4"
           data-lightbox-topbar
           @pointerdown.stop
           @click.stop
@@ -940,8 +959,9 @@ useEventListener(window, "keydown", onKey);
              全局按压规则会写 `button:active { transform: scale(.97) }`（同优先级、更靠后），
              写在按钮上会把 `-translate-y-1/2` 整个顶掉 ⇒ 按下时按钮下移 22px、顶部的点击
              落到遮罩上直接关窗（用户 2026-10-23 实测）。按钮只负责缩小反馈。 -->
-        <div v-if="hasMultiple" class="absolute left-4 top-1/2 z-10 -translate-y-1/2">
+        <div v-if="images.length" class="absolute left-4 top-1/2 z-10 -translate-y-1/2">
           <button
+            type="button"
             class="flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white shadow-lg ring-1 ring-white/30 transition hover:bg-black/70"
             style="filter: drop-shadow(0 2px 6px rgba(0,0,0,0.55));"
             :title="t('common.prev')" :aria-label="t('common.prev')"
@@ -952,8 +972,9 @@ useEventListener(window, "keydown", onKey);
         </div>
 
         <!-- 下一张 -->
-        <div v-if="hasMultiple" class="absolute right-4 top-1/2 z-10 -translate-y-1/2">
+        <div v-if="images.length" class="absolute right-4 top-1/2 z-10 -translate-y-1/2">
           <button
+            type="button"
             class="flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white shadow-lg ring-1 ring-white/30 transition hover:bg-black/70"
             style="filter: drop-shadow(0 2px 6px rgba(0,0,0,0.55));"
             :title="t('common.next')" :aria-label="t('common.next')"
@@ -1039,7 +1060,7 @@ useEventListener(window, "keydown", onKey);
              ⚠️ 大图仍是 `object-contain`（TH-01 绝不裁切）—— 裁切只发生在这条缩略图里。
              同心圆角：外框 --gosslan-radius-md (10px) + p-0.5 (2px)，内图 --gosslan-radius-sm (8px)，
              10 − 2 = 8。hover 与选中**共用同一个 ring 属性**（ring-1 ↔ ring-2），
-             不会叠成两层描边；切换只改颜色/宽度，不缩放、不改圆角比例（否则边缘缺角）。 -->
+             选中再加一层主色柔光与浅底；只改绘制，不缩放、不改尺寸/圆角，切换不会挤动布局。 -->
         <div
           v-if="hasMultiple"
           class="absolute inset-x-0 bottom-0 z-[6] flex items-center gap-2 overflow-x-auto px-4 pt-1"
@@ -1054,7 +1075,7 @@ useEventListener(window, "keydown", onKey);
             type="button"
             class="tap-safe flex h-[62px] w-[90px] shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-black/40 p-0.5 transition-colors"
             :class="i === index
-              ? 'ring-2 ring-[var(--gosslan-primary)]'
+              ? 'bg-white/15 ring-2 ring-[var(--gosslan-primary)] shadow-[0_0_0_3px_var(--gosslan-primary-ring)]'
               : 'ring-1 ring-white/15 hover:ring-white/45'"
             :title="img?.name"
             :aria-label="t('msg.lightbox.thumbLabel', { i: i + 1 })"
@@ -1078,8 +1099,11 @@ useEventListener(window, "keydown", onKey);
         </div>
         </FocusScope>
 
-        <!-- 右键菜单：保存 / 关闭（Reka 负责贴边翻转、键盘导航与点外部关闭）。 -->
+        <!-- 右键菜单：复制 / 保存 / 关闭（Reka 负责贴边翻转、键盘导航与点外部关闭）。 -->
         <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" z-class="z-[84]" @close="closeMenu">
+          <DropdownMenuItem class="gosslan-menu-item" @select="copyImage">
+            {{ t("common.copyImage") }}
+          </DropdownMenuItem>
           <DropdownMenuItem class="gosslan-menu-item" @select="saveImage">
             {{ t("common.saveImage") }}
           </DropdownMenuItem>

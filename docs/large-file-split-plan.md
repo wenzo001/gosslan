@@ -378,7 +378,7 @@ PY
     `--fault=poison-part-lie` 22 条里 2 条设计红 + 1 条环境红 ⇒ 反证那条路径仍然说话。
 
 然后是**函数级**的 `handle_message` 拆分 —— 2026-10-07 他点头后按族做完，实测形状见 §5.1-bis；
-`handle_gossip`（840 行，`transport/gossip.rs:124-963`）的判定见 §5.1-ter。
+`handle_gossip`（`network/transport/gossip.rs:658`）的判定见 §5.1-ter。
 
 ## 5. 「更优雅的写法」实测到哪一步（函数级，不动文件大小）
 

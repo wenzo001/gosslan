@@ -45,6 +45,7 @@ import {
   TODO_CODE_DIGITS,
   todoCode,
   todoLiveMap,
+  todoRowTimeText,
   todoTombstoneIds,
   mergeIncomingTodoRows,
   isTodoRowsLoaded,
@@ -52,6 +53,8 @@ import {
 } from "./todos.ts";
 import type { TodoItem } from "./todos.ts";
 import type { MessageRecord } from "../types";
+import { enUS, zhCN } from "../i18n/locales.ts";
+import type { Translate } from "./time.ts";
 
 function rec(kind: string, msg_id: string, sender: string, content: unknown, seq: number): MessageRecord {
   return {
@@ -101,6 +104,98 @@ test("createdAt：取创建记录的 ts，且不被后续 todo_update 改写", (
     { ...def("t2", 2, { title: "x" }), kind: "todo_update" as MessageRecord["kind"] },
   ]);
   assert.equal(u.createdAt, null);
+});
+
+const trFrom = (dict: Record<string, string>): Translate => (key, params) => {
+  const template = dict[key];
+  if (!template) throw new Error(`词典缺 key：${key}`);
+  return template.replace(/\{(\w+)\}/g, (_m, name) => String(params?.[name] ?? `{${name}}`));
+};
+const ROW_NOW = new Date(2026, 0, 1, 12, 0, 30).getTime();
+const rowItem = (
+  createdAt: number | null,
+  doneAt: number | null = null,
+  status: TodoItem["status"] = "todo",
+) => ({ createdAt, doneAt, status });
+
+test("todoRowTimeText：固定时钟覆盖刚创建/分钟/小时/昨天/跨年，中英只换文案不换数字形状", () => {
+  const cases = [
+    { name: "刚创建", at: ROW_NOW - 30_000, zh: "刚刚", en: "Just now", absolute: "2026-01-01 12:00" },
+    { name: "分钟", at: ROW_NOW - 5 * 60_000, zh: "5 分钟前", en: "5m ago", absolute: "2026-01-01 11:55" },
+    { name: "小时", at: ROW_NOW - 3 * 3_600_000, zh: "3 小时前", en: "3h ago", absolute: "2026-01-01 09:00" },
+    { name: "昨天", at: new Date(2025, 11, 31, 9, 0, 30).getTime(), zh: "昨天", en: "Yesterday", absolute: "2025-12-31 09:00" },
+    { name: "跨年", at: new Date(2025, 11, 30, 9, 0, 30).getTime(), zh: "2025-12-30", en: "2025-12-30", absolute: "2025-12-30 09:00" },
+  ];
+  for (const c of cases) {
+    const zh = todoRowTimeText(rowItem(c.at), trFrom(zhCN), ROW_NOW);
+    const en = todoRowTimeText(rowItem(c.at), trFrom(enUS), ROW_NOW);
+    assert.equal(zh.created.relative, c.zh, `${c.name}：中文相对文案`);
+    assert.equal(en.created.relative, c.en, `${c.name}：英文相对文案`);
+    assert.equal(zh.created.absolute, c.absolute, `${c.name}：绝对时间`);
+    assert.equal(en.created.absolute, c.absolute, `${c.name}：中英绝对时间必须同形`);
+    assert.equal(zh.terminal, null);
+    assert.equal(en.terminal, null);
+  }
+  const future = todoRowTimeText(rowItem(ROW_NOW + 60_000), trFrom(zhCN), ROW_NOW);
+  assert.equal(future.created.relative, "刚刚", "跨端时钟略快不显示负分钟");
+});
+
+test("todoRowTimeText：完成/做不了显示终态时间，非终态残留 doneAt 不显示", () => {
+  const doneAt = ROW_NOW - 2 * 3_600_000;
+  for (const status of ["done", "impossible"] as const) {
+    const text = todoRowTimeText(rowItem(ROW_NOW - 3_600_000, doneAt, status), trFrom(zhCN), ROW_NOW);
+    assert.deepEqual(text.terminal, { absolute: "2026-01-01 10:00" }, `${status} 必须显示终态时间`);
+  }
+  assert.equal(todoRowTimeText(rowItem(ROW_NOW, doneAt, "doing"), trFrom(zhCN), ROW_NOW).terminal, null);
+});
+
+test("todoRowTimeText：旧数据 null 显示未知，非法时间戳不冒充有效时间", () => {
+  for (const tr of [trFrom(zhCN), trFrom(enUS)]) {
+    const text = todoRowTimeText(rowItem(null, null, "done"), tr, ROW_NOW);
+    assert.equal(text.created.absolute, tr("todo.timeUnknown"));
+    assert.equal(text.created.relative, "");
+    assert.deepEqual(text.terminal, { absolute: tr("todo.timeUnknown") });
+  }
+  assert.equal(todoRowTimeText(rowItem(Number.NaN), trFrom(zhCN), ROW_NOW).created.absolute, "未知");
+});
+
+test("看板活动行接线：创建/终态时间走统一纯函数与 nowTick，不另起每行时钟", () => {
+  const board = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "components", "GroupTasksBoard.vue"), "utf8");
+  assert.match(board, /import \{ useNowMs \} from "@\/utils\/nowTick"/);
+  assert.match(board, /const nowMs = useNowMs\(\)/);
+  assert.match(board, /return todoRowTimeText\(x, t, nowMs\.value\)/);
+  assert.match(board, /!isEffectivelyArchived\(x, nowMs\.value\)/);
+  assert.match(board, /t\("todo\.rowCreated"\)[\s\S]*?rowTimeText\(x\)\.created\.absolute/);
+  assert.match(board, /rowTimeText\(x\)\.created\.relative/);
+  assert.match(board, /v-if="rowTimeText\(x\)\.terminal"[\s\S]*?t\("todo\.rowTerminal"\)/);
+  assert.doesNotMatch(board, /setInterval\(/, "看板不能为每行另起定时器");
+});
+
+test("todoRowTimeText：还原清掉终态时间，再次完成显示新的权威时间", () => {
+  const createdAt = new Date(2025, 11, 20, 9, 0).getTime();
+  const firstDone = new Date(2025, 11, 21, 10, 0).getTime();
+  const secondDone = new Date(2026, 0, 1, 10, 0).getTime();
+  const created = { ...def("t1", 1), ts: createdAt };
+  const update = (seq: number, status: TodoItem["status"], doneAt: number | null, ts: number) => ({
+    ...def("t1", seq, { status, done_at: doneAt }),
+    kind: "todo_update" as MessageRecord["kind"],
+    ts,
+  });
+  const first = foldTodos([created, update(2, "done", firstDone, firstDone)])[0];
+  assert.deepEqual(todoRowTimeText(first, trFrom(zhCN), ROW_NOW).terminal, { absolute: "2025-12-21 10:00" });
+
+  const restored = foldTodos([created, update(2, "done", firstDone, firstDone), update(3, "todo", null, firstDone + 3_600_000)])[0];
+  assert.equal(restored.doneAt, null);
+  assert.equal(todoRowTimeText(restored, trFrom(zhCN), ROW_NOW).terminal, null, "还原后不能残留上一次完成时间");
+
+  const again = foldTodos([
+    created,
+    update(2, "done", firstDone, firstDone),
+    update(3, "todo", null, firstDone + 3_600_000),
+    update(4, "done", secondDone, secondDone),
+  ])[0];
+  assert.equal(again.createdAt, createdAt, "再次完成不改写创建时间");
+  assert.deepEqual(todoRowTimeText(again, trFrom(zhCN), ROW_NOW).terminal, { absolute: "2026-01-01 10:00" });
 });
 
 test("状态改动走同一条定义（LWW）：取版本最大的那一份", () => {

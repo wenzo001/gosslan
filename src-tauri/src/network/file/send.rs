@@ -196,11 +196,34 @@ pub async fn send_file_from_path_at_with_sticker(
     from_bytes: u64,
     sticker: bool,
 ) -> Result<(), SendFileError> {
-    // 文件名从**原始 path**取：活文件快照会被命名成 <tid>.bin，不能用它当展示名。
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unnamed".to_string());
+    send_file_from_path_at_inner(state, peer_id, transfer_id, path, from_seq, from_bytes, sticker, None, None).await
+}
+
+/// 共享归档复用同一字节流；event_id 让接收方把它与本地提交过的计划绑定。
+pub async fn send_file_from_path_for_archive(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    transfer_id: &str,
+    path: PathBuf,
+    archive_name: String,
+    event_id: String,
+) -> Result<(), SendFileError> {
+    send_file_from_path_at_inner(state, peer_id, transfer_id, path, 0, 0, false, Some(archive_name), Some(event_id)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_file_from_path_at_inner(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    transfer_id: &str,
+    path: PathBuf,
+    from_seq: u32,
+    from_bytes: u64,
+    sticker: bool,
+    archive_name: Option<String>,
+    share_event_id: Option<String>,
+) -> Result<(), SendFileError> {
+    let name = archive_name.unwrap_or_else(|| path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "unnamed".to_string()));
     // 续传偏移超界（陈旧台账 / 文件被截断）⇒ 归零整份重发，否则 seek 超界 + 接收端
     // resume_receive 的 `from_bytes > size` 拒绝 ⇒ 两头卡死（2026-11-19 真机）。
     // 先用原始 size 夹一次；准备快照后再夹一次（快照 size 才是真正发出去的 size）。
@@ -411,6 +434,7 @@ pub async fn send_file_from_path_at_with_sticker(
                 from_bytes: resume_from,
                 attempt,
                 sticker,
+                share_event_id: share_event_id.clone(),
             };
             if let Err(e) = try_send(state, peer_id, &offer).await {
                 state

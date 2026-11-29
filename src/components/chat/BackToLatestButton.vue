@@ -46,7 +46,7 @@ const emit = defineEmits<{ (e: "press"): void }>();
   <button
     type="button"
     data-back-to-latest
-    class="frost absolute bottom-4 left-1/2 z-10 flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full text-[var(--gosslan-text)] transition active:scale-[0.97]"
+    class="surface-float absolute bottom-4 left-1/2 z-10 flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full text-[var(--gosslan-text)] transition active:scale-[0.97]"
     :style="{ bottom: `calc(1rem + ${bottomOffset ?? 0}px)` }"
     :class="
       visible

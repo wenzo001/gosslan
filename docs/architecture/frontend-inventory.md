@@ -241,7 +241,6 @@
 | `src/updater/tauriAdapter.ts` | 其他 | 12 | — |
 | `src/utils/a11yLabels.ts` | B-utils | 130 | — |
 | `src/utils/addFriendProbe.ts` | B-utils | 30 | — |
-| `src/utils/ambient.ts` | B-utils | 139 | — |
 | `src/utils/announcementDismiss.ts` | B-utils | 73 | — |
 | `src/utils/appActions.ts` | B-utils | 51 | `mitt` |
 | `src/utils/appearance.ts` | B-utils | 57 | — |
@@ -268,6 +267,7 @@
 | `src/utils/composerAttachments.ts` | B-utils | 39 | — |
 | `src/utils/composerDrafts.ts` | B-utils | 180 | — |
 | `src/utils/composerLayout.ts` | B-utils | 41 | — |
+| `src/utils/copyImage.ts` | B-utils | 40 | — |
 | `src/utils/concurrencyGate.ts` | B-utils | 31 | — |
 | `src/utils/configBool.ts` | B-utils | 19 | — |
 | `src/utils/contextMenu.ts` | B-utils | 44 | — |
@@ -309,6 +309,7 @@
 | `src/utils/listBuffer.ts` | B-utils | 61 | — |
 | `src/utils/localFile.ts` | E-平台适配 | 70 | `@tauri-apps/plugin-dialog` |
 | `src/utils/logFilter.ts` | B-utils | 129 | — |
+| `src/utils/logViewerState.ts` | B-utils | 113 | — |
 | `src/utils/longPress.ts` | B-utils | 87 | — |
 | `src/utils/markdown.ts` | B-utils | 74 | `dompurify` `marked` |
 | `src/utils/mediaAvailability.ts` | B-utils | 55 | — |
@@ -342,7 +343,6 @@
 | `src/utils/quoteStyle.ts` | B-utils | 14 | — |
 | `src/utils/reactions.ts` | B-utils | 175 | — |
 | `src/utils/recall.ts` | B-utils | 76 | — |
-| `src/utils/reducedTransparency.ts` | B-utils | 74 | — |
 | `src/utils/reminders.ts` | B-utils | 239 | — |
 | `src/utils/resendChannel.ts` | B-utils | 64 | — |
 | `src/utils/safeStorage.ts` | B-utils | 99 | — |

@@ -1,17 +1,7 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
-/**
- * 「重置与数据」设置分区：恢复默认 + 清除聊天数据（破坏性，二次确认）。
- * （2026-10-23：桌面已并入「通用」容器，不再是独立导航项。）
- *
- * 抽出的原因同 `GeneralSection`：三种外壳（独立窗口 / 移动端整页 / 弹窗）共用同一份标记。
- *
- * 恢复默认后需要让各分区重新拉数据 —— 通过 `restored` 事件上抛，
- * 由外壳 bump 自己的 `reloadToken`（原先这一段是内联在 SettingsPanel 里的局部逻辑）。
- */
 import { computed, ref } from "vue";
 import { useAppStore } from "@/stores/useAppStore";
-import { useChatStore } from "@/stores/useChatStore";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
@@ -19,26 +9,31 @@ import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api } from "@/api";
 import { t } from "@/i18n";
+import { formatBytes } from "@/utils/format";
+import {
+  BACKUP_SCOPES,
+  CLEANUP_KINDS,
+  canConfirmBackupRestore,
+  canConfirmCleanupPlan,
+  groupKeyConflicts,
+  isCleanupKindAvailable,
+  type BackupScope,
+  type CleanupKind,
+  type PartialRestorePreview,
+} from "./resetSectionModel";
 
 const emit = defineEmits<{ (e: "restored"): void }>();
 
 const app = useAppStore();
-const chat = useChatStore();
 
 /**
- * 恢复默认：外观 / 网卡 / 缓存策略回到默认值（不动好友与聊天数据）。
- *
- * ⚠️ 走二次确认（HIG：让用户容易从错误中恢复）。它不只是"改外观"：
- * `resetDefaults()` 还会把**昵称恢复默认、头像清空并广播给已连接的好友**，
- * 一次点击就执行不合适 —— 旁边的「清除聊天数据」本来就有确认，这里不该更宽松。
+ * 恢复默认：外观 / 网卡 / 缓存策略回到默认值（不动好友、聊天、昵称与头像）。
+ * 后端 reset_settings 与前端 resetDefaults 都只处理非身份偏好。
  */
 const confirmRestore = ref(false);
 
 async function restoreDefaults() {
   confirmRestore.value = false;
-  // ⚠️ 必须自己接住异常：`resetDefaults()` 会打后端（`default_nickname` / `update_profile` /
-  //   `reset_settings`），任一步失败都会 reject。此前没有 catch ⇒ 弹窗先关、Promise 静默 reject，
-  //   用户看到的就是"点了没反应"（与旁边 `doClearAllData` 的口径也不一致，用户 2026-09-21）。
   try {
     await app.resetDefaults();
     emit("restored");
@@ -48,31 +43,10 @@ async function restoreDefaults() {
   }
 }
 
-/** 清除聊天数据：二次确认走**应用内弹窗**。
- *  ⚠️ 原实现用 `window.confirm` —— 那是 WebView 的系统对话框，样式与 App 完全脱节，
- *  在无边框窗口里尤其突兀；HIG 也要求破坏性操作使用与 App 一致的对话样式并讲清后果。 */
-const clearConfirmOpen = ref(false);
-
-async function doClearAllData() {
-  clearConfirmOpen.value = false;
-  try {
-    await chat.clearAllData();
-    await chat.refreshFriends();
-    await chat.refreshPending();
-    app.toast(t("settings.toast.chatCleared"), "success");
-  } catch (e) {
-    app.toastError(e, t("settings.toast.clearFail"));
-  }
-}
-
-// ────────────────────────── J1-4b：用户数据全量备份 / 恢复 ──────────────────────────
-// 用户拍板（2026-11-21）：「私钥进备份，加密备份」。三条产品约束都体现在 UI 上：
-// - 导出必须先设口令：备份里是整库（含身份私钥与 RP 绑定私钥）；口令**无找回**。
-// - 恢复**两步走**：先解析预览（好友/消息条数给用户看），确认后重启替换——
-//   运行中的连接不能被背后换库文件。
-// - 落点由系统对话框给；后端不在后台留副本。
-
+// ────────────────────────── 用户数据备份 / 恢复 ──────────────────────────
+// 导出必须先设口令；恢复先解析预览，确认后由后端重启替换运行中的数据库。
 const backupBusy = ref(false);
+const backupScope = ref<BackupScope>("full");
 const backupPass1 = ref("");
 const backupPass2 = ref("");
 /** 恢复时选中的文件（预览与确认共用同一条路径）。 */
@@ -84,6 +58,9 @@ type BackupPreview = {
   messageCount: number;
   conversationCount: number;
   appVersion: string | null;
+  scope: BackupScope;
+  preview: PartialRestorePreview | null;
+  unportableRpBindings: number;
 };
 const backupPreview = ref<BackupPreview | null>(null);
 const backupConfirmOpen = ref(false);
@@ -95,6 +72,8 @@ const canExportBackup = computed(
   () => !backupBusy.value && !backupPassTooShort.value && !backupPassMismatch.value,
 );
 const canPreviewBackup = computed(() => !backupBusy.value && backupPass1.value.length >= BACKUP_MIN_PASS);
+const canConfirmBackup = computed(() => canConfirmBackupRestore(backupPreview.value));
+const restoreGroupKeyConflicts = computed(() => groupKeyConflicts(backupPreview.value?.preview));
 
 function resetBackup() {
   backupPass1.value = "";
@@ -115,7 +94,7 @@ async function onExportBackup() {
       filters: [{ name: t("backup.fileKind"), extensions: ["gosslanbackup"] }],
     });
     if (!dest) return;
-    const r = await api.exportUserBackup(backupPass1.value, dest);
+    const r = await api.exportUserBackup(backupPass1.value, dest, backupScope.value);
     app.toast(
       t("backup.export.done", {
         mb: (r.fileBytes / 1024 / 1024).toFixed(1),
@@ -165,7 +144,7 @@ async function onPreviewBackup() {
 }
 
 async function onApplyBackupRestore() {
-  if (backupBusy.value) return;
+  if (!canConfirmBackup.value || backupBusy.value) return;
   backupBusy.value = true;
   try {
     await api.applyUserBackupRestore();
@@ -186,6 +165,64 @@ async function onCancelBackupRestore() {
   }
   resetBackup();
 }
+
+// ────────────────────────── 五类本地数据清理 ──────────────────────────
+const cleanupKind = ref<CleanupKind>("chats");
+const cleanupPlan = ref<Awaited<ReturnType<typeof api.getCleanupPlan>> | null>(null);
+const cleanupConfirmOpen = ref(false);
+const cleanupBusy = ref(false);
+const visibleCleanupKinds = computed(() =>
+  CLEANUP_KINDS.filter((kind) => isCleanupKindAvailable(kind, app.isMobile)),
+);
+const canConfirmCleanup = computed(() =>
+  canConfirmCleanupPlan(cleanupPlan.value, cleanupKind.value, app.isMobile, cleanupBusy.value),
+);
+const cleanupResources = computed(() => {
+  const plan = cleanupPlan.value;
+  if (!plan) return [];
+  return [
+    ...plan.tables.map((value) => ({ kind: "tables" as const, value })),
+    ...plan.directories.map((value) => ({ kind: "directories" as const, value })),
+  ];
+});
+
+function cleanupText(field: "title" | "pain" | "delete" | "keep" | "devices" | "recovery") {
+  return t(`settings.cleanup.kind.${cleanupKind.value}.${field}`);
+}
+
+async function askCleanup(kind: CleanupKind) {
+  if (!isCleanupKindAvailable(kind, app.isMobile) || cleanupBusy.value) return;
+  cleanupKind.value = kind;
+  cleanupPlan.value = null;
+  cleanupBusy.value = true;
+  try {
+    cleanupPlan.value = await api.getCleanupPlan(kind);
+    cleanupConfirmOpen.value = true;
+  } catch (e) {
+    app.toastError(e, t("settings.cleanup.fail"));
+  } finally {
+    cleanupBusy.value = false;
+  }
+}
+
+async function confirmCleanup() {
+  if (!canConfirmCleanup.value) return;
+  cleanupBusy.value = true;
+  try {
+    // 五类清理统一走后端白名单与 journal；chats 不再绕回旧 clearAllData。
+    await api.executeCleanup(cleanupKind.value);
+    if (cleanupKind.value === "settings") await app.resyncFromBackend();
+    cleanupConfirmOpen.value = false;
+    if (cleanupKind.value !== "social" && cleanupKind.value !== "all") {
+      app.toast(t("settings.cleanup.done"), "success");
+      emit("restored");
+    }
+  } catch (e) {
+    app.toastError(e, t("settings.cleanup.fail"));
+  } finally {
+    cleanupBusy.value = false;
+  }
+}
 </script>
 
 <template>
@@ -198,26 +235,44 @@ async function onCancelBackupRestore() {
         <Icon name="rotate-ccw" class="h-4 w-4" />
         {{ t("settings.reset.restore") }}
       </button>
-      <div class="ml-4 h-px bg-[var(--gosslan-divider)]" />
-      <button
-        class="settings-card-row flex w-full items-center justify-center gap-2 text-sm text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)] dark:hover:bg-[var(--gosslan-danger-soft)]"
-        @click="clearConfirmOpen = true"
-      >
-        <Icon name="trash2" class="h-4 w-4" />
-        {{ t("settings.reset.clearChat") }}
-      </button>
     </SettingsGroup>
-    <!-- J1-4b：用户数据全量备份 / 恢复（加密整库，含设备身份私钥） -->
+
     <SettingsGroup
       :title="t('backup.title')"
       :footer="t('backup.export.coversAuthorized')"
     >
-      <!-- 用户 2026-11-23：这块此前没有任何内边距，字段顶着卡片边——与其它设置卡
-           不一致。补上唯一来源的卡片内嵌档（settings-card-inset，8px 四边）。 -->
       <div class="settings-card-inset space-y-3">
         <p class="text-caption leading-relaxed text-[var(--gosslan-text-2)]">
           {{ t("backup.export.hint") }}
         </p>
+
+        <fieldset class="space-y-2">
+          <legend class="mb-1 text-caption font-medium text-[var(--gosslan-text-2)]">
+            {{ t("backup.scope.title") }}
+          </legend>
+          <label
+            v-for="scope in BACKUP_SCOPES"
+            :key="scope"
+            class="flex cursor-pointer gap-3 rounded-[var(--gosslan-radius-md)] border p-2 transition"
+            :class="backupScope === scope
+              ? 'border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-soft)]'
+              : 'border-[var(--gosslan-border)] bg-[var(--gosslan-surface-chrome)] hover:bg-[var(--gosslan-hover)]'"
+          >
+            <input v-model="backupScope" type="radio" :value="scope" class="sr-only" />
+            <span class="min-w-0 flex-1">
+              <span class="block text-sm font-medium text-[var(--gosslan-text)]">
+                {{ t(`backup.scope.${scope}.title`) }}
+              </span>
+              <span class="mt-0.5 block text-caption leading-relaxed text-[var(--gosslan-text-2)]">
+                {{ t(`backup.scope.${scope}.description`) }}
+              </span>
+              <span class="mt-1 block text-caption leading-relaxed text-[var(--gosslan-text-2)]">
+                {{ t(`backup.scope.${scope}.dependency`) }}
+              </span>
+            </span>
+          </label>
+        </fieldset>
+
         <div class="space-y-2">
           <div class="text-caption font-medium text-[var(--gosslan-text-2)]">
             {{ t("backup.export.title") }}
@@ -254,6 +309,7 @@ async function onCancelBackupRestore() {
             </PrimaryBtn>
           </div>
         </div>
+
         <div class="h-px bg-[var(--gosslan-divider)]" />
         <div class="space-y-2">
           <div class="text-caption font-medium text-[var(--gosslan-text-2)]">
@@ -293,19 +349,54 @@ async function onCancelBackupRestore() {
         </div>
       </div>
     </SettingsGroup>
+
+    <SettingsGroup
+      :title="t('settings.cleanup.title')"
+      :footer="t('settings.cleanup.footer')"
+    >
+      <div class="settings-card-inset space-y-2">
+        <p class="text-caption leading-relaxed text-[var(--gosslan-text-2)]">
+          {{ t("settings.cleanup.intro") }}
+        </p>
+        <button
+          v-for="kind in visibleCleanupKinds"
+          :key="kind"
+          class="settings-card-row flex w-full items-center gap-3 text-left transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+          :disabled="cleanupBusy"
+          @click="askCleanup(kind)"
+        >
+          <Icon name="trash2" class="h-4 w-4 shrink-0 text-[var(--gosslan-danger-ink)]" />
+          <span class="min-w-0 flex-1">
+            <span class="block text-sm text-[var(--gosslan-text)]">
+              {{ t(`settings.cleanup.kind.${kind}.title`) }}
+            </span>
+            <span class="mt-0.5 block text-caption leading-relaxed text-[var(--gosslan-text-2)]">
+              {{ t(`settings.cleanup.kind.${kind}.pain`) }}
+            </span>
+          </span>
+          <Icon name="chevron-right" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
+        </button>
+        <p
+          v-if="app.isMobile"
+          class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-surface-chrome)] p-2 text-caption leading-relaxed text-[var(--gosslan-text-2)]"
+        >
+          {{ t("settings.cleanup.mobileAll") }}
+        </p>
+      </div>
+    </SettingsGroup>
+
     <p class="settings-group-caption text-center text-caption leading-relaxed text-[var(--gosslan-text-2)]">
       {{ t("settings.reset.footnote") }}
     </p>
 
-    <!-- 恢复默认：会连带重置昵称/头像并广播给好友，必须确认 -->
     <ConfirmDialog
       :open="confirmRestore"
       :title="t('settings.restore.title')"
       :body="t('settings.restore.warning')"
       :items="[
-        t('settings.restore.item.profile'),
         t('settings.restore.item.appearance'),
         t('settings.restore.item.network'),
+        t('settings.restore.item.profileKept'),
       ]"
       :note="t('settings.restore.note')"
       :confirm-label="t('settings.reset.restore')"
@@ -313,47 +404,157 @@ async function onCancelBackupRestore() {
       @confirm="restoreDefaults"
     />
 
-    <!-- 清除聊天数据：破坏性操作，逐条讲清"删什么 / 不删什么"，再给红色确认键 -->
     <ConfirmDialog
-      :open="clearConfirmOpen"
-      :title="t('settings.clear.title')"
-      :confirm-label="t('common.clear')"
-      @cancel="clearConfirmOpen = false"
-      @confirm="doClearAllData"
+      :open="cleanupConfirmOpen"
+      :title="cleanupText('title')"
+      :confirm-label="t('settings.cleanup.confirm')"
+      :busy="cleanupBusy"
+      :confirm-disabled="!canConfirmCleanup"
+      danger
+      @cancel="cleanupConfirmOpen = false"
+      @confirm="confirmCleanup"
     >
-      <p class="text-sm text-[var(--gosslan-text)]">{{ t("settings.clear.warning") }}</p>
-      <ul class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
-        <li>· {{ t("settings.clear.item.messages") }}</li>
-        <li>· {{ t("settings.clear.item.transfers") }}</li>
-        <li>· {{ t("settings.clear.item.cache") }}</li>
-        <li>· {{ t("settings.clear.item.groups") }}</li>
-      </ul>
-      <p class="text-sm text-[var(--gosslan-text)]">{{ t("settings.clear.unaffected") }}</p>
-      <ul class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
-        <li>· {{ t("settings.clear.item.friends") }}</li>
-        <li>· {{ t("settings.clear.item.identity") }}</li>
-        <li>· {{ t("settings.clear.item.profile") }}</li>
-        <li>· {{ t("settings.clear.item.otherDevices") }}</li>
-        <li>· {{ t("settings.clear.item.favorites") }}</li>
-      </ul>
-      <p class="text-xs text-[var(--gosslan-text-2)]">{{ t("settings.clear.note") }}</p>
-    </ConfirmDialog>
-  </div>
+      <div class="space-y-3">
+        <p class="text-sm leading-relaxed text-[var(--gosslan-text)]">
+          {{ t("settings.cleanup.warning") }}
+        </p>
 
-    <!-- 恢复确认：整库覆盖，最强级别的警告 -->
+        <section class="space-y-1">
+          <h4 class="text-xs font-semibold text-[var(--gosslan-danger-ink)]">
+            {{ t("settings.cleanup.delete") }}
+          </h4>
+          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("delete") }}</p>
+          <ul v-if="cleanupResources.length" class="space-y-0.5 text-xs text-[var(--gosslan-text-2)]">
+            <li v-for="resource in cleanupResources" :key="`${resource.kind}:${resource.value}`" class="break-all">
+              · <code>{{ resource.value === "*"
+                ? resource.kind === "tables"
+                  ? t("settings.cleanup.resource.allTables")
+                  : t("settings.cleanup.resource.allDirectories")
+                : resource.value }}</code>
+            </li>
+          </ul>
+        </section>
+
+        <section class="space-y-1">
+          <h4 class="text-xs font-semibold text-[var(--gosslan-text)]">
+            {{ t("settings.cleanup.keep") }}
+          </h4>
+          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("keep") }}</p>
+        </section>
+
+        <section class="space-y-1">
+          <h4 class="text-xs font-semibold text-[var(--gosslan-text)]">
+            {{ t("settings.cleanup.devices") }}
+          </h4>
+          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("devices") }}</p>
+        </section>
+
+        <section class="space-y-1">
+          <h4 class="text-xs font-semibold text-[var(--gosslan-text)]">
+            {{ t("settings.cleanup.recovery") }}
+          </h4>
+          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("recovery") }}</p>
+          <p v-if="cleanupPlan?.restartRequired" class="text-xs text-[var(--gosslan-danger-ink)]">
+            {{ t("settings.cleanup.restart") }}
+          </p>
+        </section>
+
+        <ul v-if="cleanupPlan?.platformNotes.length" class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
+          <li v-for="note in cleanupPlan.platformNotes" :key="note">· {{ note }}</li>
+        </ul>
+        <p v-if="cleanupPlan && !cleanupPlan.supported" class="text-xs text-[var(--gosslan-danger-ink)]">
+          {{ t("settings.cleanup.unsupported") }}
+        </p>
+      </div>
+    </ConfirmDialog>
+
     <ConfirmDialog
       :open="backupConfirmOpen"
       :title="t('backup.confirm.title')"
-      :body="t('backup.confirm.body', {
-        friends: backupPreview?.friendCount ?? 0,
-        messages: backupPreview?.messageCount ?? 0,
-        ver: backupPreview?.dbUserVersion ?? 0,
-      })"
-      :items="[t('backup.confirm.item1'), t('backup.confirm.item2')]"
-      :note="t('backup.confirm.note')"
       :confirm-label="t('backup.confirm.confirmBtn')"
+      :confirm-disabled="!canConfirmBackup"
+      :busy="backupBusy"
       danger
       @confirm="onApplyBackupRestore"
       @cancel="onCancelBackupRestore"
-    />
+    >
+      <div class="space-y-3">
+        <p class="whitespace-pre-line text-sm leading-relaxed text-[var(--gosslan-text)]">
+          {{ t("backup.confirm.body", {
+            friends: backupPreview?.friendCount ?? 0,
+            messages: backupPreview?.messageCount ?? 0,
+            ver: backupPreview?.dbUserVersion ?? 0,
+          }) }}
+        </p>
+
+        <template v-if="backupPreview?.preview">
+          <div class="grid grid-cols-2 gap-2 text-xs">
+            <div class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-surface-float)] p-2">
+              <div class="text-[var(--gosslan-text-2)]">{{ t("backup.preview.added") }}</div>
+              <div class="font-semibold text-[var(--gosslan-text)]">{{ backupPreview.preview.added }}</div>
+            </div>
+            <div class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-surface-float)] p-2">
+              <div class="text-[var(--gosslan-text-2)]">{{ t("backup.preview.overwritten") }}</div>
+              <div class="font-semibold text-[var(--gosslan-text)]">{{ backupPreview.preview.overwritten }}</div>
+            </div>
+            <div class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-surface-float)] p-2">
+              <div class="text-[var(--gosslan-text-2)]">{{ t("backup.preview.skipped") }}</div>
+              <div class="font-semibold text-[var(--gosslan-text)]">{{ backupPreview.preview.skipped }}</div>
+            </div>
+            <div class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-surface-float)] p-2">
+              <div class="text-[var(--gosslan-text-2)]">{{ t("backup.preview.conflicts") }}</div>
+              <div class="font-semibold text-[var(--gosslan-text)]">{{ backupPreview.preview.conflicts }}</div>
+            </div>
+          </div>
+
+          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">
+            {{ t("backup.preview.space", {
+              required: formatBytes(backupPreview.preview.requiredBytes),
+              available: formatBytes(backupPreview.preview.availableBytes),
+            }) }}
+          </p>
+          <p
+            class="text-xs leading-relaxed"
+            :class="backupPreview.preview.identityDependencyMet
+              ? 'text-[var(--gosslan-text-2)]'
+              : 'text-[var(--gosslan-danger-ink)]'"
+          >
+            {{ backupPreview.preview.identityDependencyMet
+              ? t("backup.preview.identityMet")
+              : t("backup.preview.identityMissing") }}
+          </p>
+          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">
+            {{ t("backup.preview.groupKeys", { count: restoreGroupKeyConflicts.length }) }}
+          </p>
+          <ul v-if="restoreGroupKeyConflicts.length" class="space-y-1 text-xs text-[var(--gosslan-danger-ink)]">
+            <li v-for="key in restoreGroupKeyConflicts" :key="key.groupId" class="break-all">
+              · <code>{{ key.groupId }}</code> — {{ t(`backup.preview.groupKey.${key.resolution}`) }}
+              <span v-if="key.reason" class="text-[var(--gosslan-text-2)]">({{ key.reason }})</span>
+            </li>
+          </ul>
+          <p v-if="backupPreview.preview.unportableRpBindings > 0" class="text-xs text-[var(--gosslan-text-2)]">
+            {{ t("backup.preview.unportableRpBindings", { count: backupPreview.preview.unportableRpBindings }) }}
+          </p>
+          <p v-if="backupPreview.preview.mediaOmitted.length > 0" class="text-xs text-[var(--gosslan-warning-text-ink)]">
+            {{ t("backup.preview.mediaOmitted", { count: backupPreview.preview.mediaOmitted.length }) }}
+          </p>
+          <div v-if="!backupPreview.preview.dependenciesMet" class="space-y-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] p-2">
+            <p class="text-xs font-semibold text-[var(--gosslan-danger-ink)]">
+              {{ t("backup.preview.blocked") }}
+            </p>
+            <ul class="space-y-0.5 text-xs text-[var(--gosslan-danger-ink)]">
+              <li v-for="reason in backupPreview.preview.blockedReasons" :key="reason">· {{ reason }}</li>
+            </ul>
+          </div>
+        </template>
+
+        <p v-if="backupPreview?.preview?.restartRequired || backupPreview?.scope === 'full'" class="text-xs text-[var(--gosslan-text-2)]">
+          {{ t("backup.confirm.restart") }}
+        </p>
+        <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">
+          {{ t("backup.confirm.note") }}
+        </p>
+      </div>
+    </ConfirmDialog>
+  </div>
 </template>

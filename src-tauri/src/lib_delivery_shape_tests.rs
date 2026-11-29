@@ -306,8 +306,8 @@
             "FileDone 必须带 attempt —— 陈旧完成帧会把这一轮刚开头的传输判成\"未完成\"并打死"
         );
         assert!(
-            code_flat(&rust_fn_body(file, "pub async fn send_file_from_path_at_with_sticker("))
-                .contains("from_bytes:resume_from,attempt,sticker,}"),
+            code_flat(&rust_fn_body(file, "async fn send_file_from_path_at_inner("))
+                .contains("from_bytes:resume_from,attempt,sticker,"),
             "FileOffer 必须带 attempt（它是接收端设定当前轮次的唯一来源）"
         );
         // ② 轮次必须门控，且必须来自**持久化**的 attempts
@@ -1182,6 +1182,22 @@ fn clear_chat_data_covers_every_table_or_says_why_not() {
         (
             "custom_stickers",
             "用户 2026-11-28 决策：清除聊天数据保留本机表情库；删除表情走表情面板的显式操作",
+        ),
+        (
+            "share_download_events",
+            "永久下载记录不随旧版清除聊天数据命令删除；只能手动删除或随社交账号数据清理",
+        ),
+        (
+            "share_archive_entries",
+            "永久下载记录的归档条目依赖事件账本，旧版清除聊天数据不删除",
+        ),
+        (
+            "share_receipt_outbox",
+            "未确认完成回执必须保留到有效终态 Ack 或用户放弃，旧版清除聊天数据不删除",
+        ),
+        (
+            "share_event_tombstones",
+            "迟到回执需要最小删除墓碑，旧版清除聊天数据不删除",
         ),
     ];
     for (t, why) in exempt {

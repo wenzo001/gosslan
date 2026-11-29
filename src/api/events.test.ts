@@ -180,6 +180,14 @@ test("事件扫描的扫描面只含生产码：测试分册里的 `contains(\"e
   );
 });
 
+test("清空数据必须广播 data-cleared（否则主界面毫无反应）", () => {
+  const source = readFileSync(join(RUST_SRC, "commands", "favorites.rs"), "utf8");
+  assert.ok(
+    source.includes("s.notify_data_cleared(Some(window.label()));"),
+    "data-cleared 广播被摘掉：设置窗口清完数据后，主窗口不会刷新",
+  );
+});
+
 test("每个 Rust 事件都必须有前端消费者，或写在例外清单里并说明理由", () => {
   const emitted = rustEmittedEvents();
   const listened = frontendListenedEvents();
@@ -340,7 +348,7 @@ test("清空数据必须广播（回归：设置里清了聊天记录，主界�
   );
 });
 
-test("普通清理不得删收藏，且确认界面必须把收藏列在『不受影响』里（审计 A3）", () => {
+test("普通清理不得删收藏，且确认界面必须把收藏列在『将保留』里（审计 A3）", () => {
   const src = readCommandsSrc();
   const at = src.indexOf("pub async fn clear_all_data");
   assert.ok(at > 0, "找不到 clear_all_data");
@@ -358,12 +366,12 @@ test("普通清理不得删收藏，且确认界面必须把收藏列在『不�
   const zh = readFileSync(join(ROOT, "src", "i18n", "locales", "zh-cn.ts"), "utf8");
   const en = readFileSync(join(ROOT, "src", "i18n", "locales", "en-us.ts"), "utf8");
   const panel = readFileSync(join(ROOT, "src", "components", "settings", "ResetSection.vue"), "utf8");
-  assert.match(zh, /"settings\.clear\.item\.favorites"/, "zh-cn 少了收藏那条『不受影响』");
-  assert.match(en, /"settings\.clear\.item\.favorites"/, "en-us 少了收藏那条『不受影响』");
+  assert.match(zh, /"settings\.cleanup\.kind\.chats\.keep"/, "zh-cn 少了聊天清理的『保留』说明");
+  assert.match(en, /"settings\.cleanup\.kind\.chats\.keep"/, "en-us 少了聊天清理的『保留』说明");
   assert.match(
     panel,
-    /settings\.clear\.item\.otherDevices[\s\S]{0,160}settings\.clear\.item\.favorites/,
-    "收藏没有渲染在确认框的『不受影响』那一栏里（用户看不到，就等于没告知）",
+    /cleanupText\("keep"\)/,
+    "收藏没有渲染在确认框的『将保留』那一栏里（用户看不到，就等于没告知）",
   );
 });
 
@@ -412,10 +420,11 @@ function invokedCommands(): Set<string> {
 /** `lib.rs` 的 `generate_handler![...]` 注册表（编译器实际暴露的命令面）。 */
 function registeredCommands(): string[] {
   const src = readFileSync(join(RUST_SRC, "lib.rs"), "utf8");
-  const start = src.indexOf("generate_handler![");
-  assert.ok(start > 0, "lib.rs 里找不到 generate_handler! —— 这条判据会空转");
+  const marker = src.includes("app_invoke_handler![") ? "app_invoke_handler![" : "generate_handler![";
+  const start = src.indexOf(marker);
+  assert.ok(start > 0, "lib.rs 里找不到命令注册入口 —— 这条判据会空转");
   let depth = 0;
-  let i = start + "generate_handler!".length;
+  let i = start + marker.length;
   for (; i < src.length; i++) {
     if (src[i] === "[") depth++;
     else if (src[i] === "]") {
@@ -424,7 +433,7 @@ function registeredCommands(): string[] {
     }
   }
   const block = src.slice(start, i);
-  return [...block.matchAll(/\b([a-z_0-9]+)\s*,/g)].map((m) => m[1]).filter((n) => n !== "generate_handler");
+  return [...block.matchAll(/\b(?:commands|startup_error)::([a-z0-9_]+)\s*,/g)].map((m) => m[1]);
 }
 
 /**

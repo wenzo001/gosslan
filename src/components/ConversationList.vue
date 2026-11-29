@@ -693,6 +693,20 @@ async function onTogglePinConv() {
   }
 }
 
+async function onToggleDndConv() {
+  const c = convMenu.value?.conv;
+  closeConvMenu();
+  if (!c?.id.startsWith("group:")) return;
+  const groupId = c.id.slice("group:".length);
+  const next = !app.groupDnd[groupId];
+  try {
+    const saved = await app.setGroupDnd(groupId, next);
+    if (saved) app.toast(t(next ? "conv.dndOnToast" : "conv.dndOffToast"), "success");
+  } catch (e) {
+    app.toastError(e, t("conv.dndFail"));
+  }
+}
+
 async function confirmDeleteConv() {
   const c = pendingDelete.value;
   pendingDelete.value = null;
@@ -713,7 +727,7 @@ useEventListener(document, "click", closeFriendMenu);
 </script>
 
 <template>
-  <div ref="listRoot" class="ambient-canvas-child flex h-full flex-col bg-[var(--gosslan-list)]">
+  <div ref="listRoot" class="flex h-full flex-col bg-[var(--gosslan-list)]">
     <!-- 列表头：桌面为「标题行 + 搜索行」（画板 DesktopChats v2.2），移动端为顶栏 + 搜索行。
          2026-11-06 对稿：此前桌面把标题与搜索合并成一条 52px、与右栏 ChatHeader 对齐成一条
          连续横线，结果画板里那条「消息 / 通讯录」标题整个缺失。按画板恢复两行后，左栏比右栏
@@ -755,7 +769,7 @@ useEventListener(document, "click", closeFriendMenu);
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuPortal>
-            <DropdownMenuContent align="end" :side-offset="0" :collision-padding="POPOVER_EDGE" class="frost gosslan-menu z-[80]">
+            <DropdownMenuContent align="end" :side-offset="0" :collision-padding="POPOVER_EDGE" class="surface-float gosslan-menu z-[80]">
               <DropdownMenuItem class="gosslan-menu-item" @select="emit('open-add-friend')">
                 <Icon name="user-plus" />
                 {{ t("common.addFriend") }}
@@ -806,7 +820,7 @@ useEventListener(document, "click", closeFriendMenu);
               align="end"
               :side-offset="0"
               :collision-padding="POPOVER_EDGE"
-              class="frost gosslan-menu z-[80]"
+              class="surface-float gosslan-menu z-[80]"
             >
               <DropdownMenuItem class="gosslan-menu-item" @select="emit('open-add-friend')">
                 <Icon name="user-plus" />
@@ -894,7 +908,7 @@ useEventListener(document, "click", closeFriendMenu);
             align="start"
             :side-offset="4"
             :collision-padding="POPOVER_EDGE"
-            class="gosslan-menu frost z-[70] w-[min(20rem,var(--reka-popper-available-width))] p-1"
+            class="gosslan-menu surface-float z-[70] w-[min(20rem,var(--reka-popper-available-width))] p-1"
             @open-auto-focus.prevent
           >
             <button
@@ -1223,8 +1237,11 @@ useEventListener(document, "click", closeFriendMenu);
       :x="convMenu.x"
       :y="convMenu.y"
       :pinned="convMenu.conv.pinned"
+      :group-id="convMenu.conv.id.startsWith('group:') ? convMenu.conv.id.slice('group:'.length) : null"
+      :dnd="convMenu.conv.id.startsWith('group:') ? !!app.groupDnd[convMenu.conv.id.slice('group:'.length)] : false"
       @close="closeConvMenu"
       @toggle-pin="onTogglePinConv"
+      @toggle-dnd="onToggleDndConv"
       @delete="onAskDeleteConvFromMenu"
     />
 

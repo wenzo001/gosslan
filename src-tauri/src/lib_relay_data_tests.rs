@@ -500,6 +500,7 @@
         ];
         // 登记好的"家"（顺序即排序后的比较顺序）。
         let registered: Vec<&str> = vec![
+            "commands/data_cleanup.rs",
             "commands/favorites.rs",
             "commands/group_announcements.rs",
             "commands/group_todo_media.rs",
@@ -517,6 +518,7 @@
             "network/file/receive.rs",
             "network/file/relay_push.rs",
             "network/file/send.rs",
+            "network/file/share_archive.rs",
             "network/transport/group_file.rs",
             "network/transport/handle_file.rs",
             "network/transport/relay_file.rs",
@@ -650,8 +652,8 @@
         // 2026-11-28（7.5.0）：19 → 20 是自定义表情发送复制；20 → 21 是取消备份恢复的整树删除，均在池里。
         assert_eq!(
             total,
-            21,
-            "整份慢活现数到 {total} 处、登记 21 处。对不上时先分清哪一种：\\n             ① 新增的是**合规**的一格（也在池里跑）⇒ 把这一格数与 `homes` 清单一起改上来，\\n             ② 新增的是**没包的** ⇒ 先搬进 spawn_blocking（同链已有 21 处写法可抄），\\n             ③ 改了 helper 的名字 ⇒ PRIMITIVES 清单要同步，否则这条法就悄悄少了一格。"
+            23,
+            "整份慢活现数到 {total} 处、登记 23 处。对不上时先分清哪一种：\\n             ① 新增的是**合规**的一格（也在池里跑）⇒ 把这一格数与 `homes` 清单一起改上来，\\n             ② 新增的是**没包的** ⇒ 先搬进 spawn_blocking（同链已有 23 处写法可抄），\\n             ③ 改了 helper 的名字 ⇒ PRIMITIVES 清单要同步，否则这条法就悄悄少了一格。"
         );
         assert!(
             offenders.is_empty(),
@@ -952,8 +954,8 @@
             }
         }
         assert_eq!(
-            exit_sites, 2,
-            "生产码里 `std::process::exit(` 的站点数变了（现在钉 2 处 = 托盘 1.5s 兜底 + 构建失败）\
+            exit_sites, 3,
+            "生产码里 `std::process::exit(` 的站点数变了（现在钉 3 处 = 托盘 1.5s 兜底 + 构建失败 + reset 预检失败）\
              ⇒ 多出来的那一处必须先按同样形状留痕，再把这里改到位"
         );
         assert!(naked.is_empty(), "这些硬退前面没有 crash_note ⇒ 退出会静默：{naked:?}");

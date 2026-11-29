@@ -26,7 +26,6 @@ function clearRipple(item: ActiveRipple) {
 
 const handler = (ev: PointerEvent) => {
   const host = ev.currentTarget as HTMLElement;
-  if (document.documentElement.dataset.ambient !== "drift") return;
   if (prefersReducedMotion()) return;
   if (document.hidden) return;
 

@@ -247,7 +247,7 @@ function pick(value: string) {
         :reference="pinnedReference"
         sticky="always"
         :style="menuStyle"
-        class="gosslan-menu code-lang-menu frost z-[80]"
+        class="gosslan-menu code-lang-menu surface-float z-[80]"
       >
         <DropdownMenuItem
           v-for="o in options"

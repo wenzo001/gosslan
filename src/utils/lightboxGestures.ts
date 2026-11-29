@@ -45,8 +45,33 @@ export function pinchScale(
   return clampScale((currentDistance / startDistance) * startScale);
 }
 
-/** 滑动切图的方向：`-1` 上一张 / `1` 下一张 / `null` 不动。 */
+/** 滑动切图的方向：`-1` 上一张 / `1` 下一张 / `null` 不是有效切图手势。 */
 export type SwipeDirection = -1 | 1 | null;
+
+/** 非循环导航的边界种类；按钮、键盘、触屏共用同一份判据。 */
+export type LightboxBoundary = "first" | "last" | "single";
+export interface LightboxNavigation {
+  next: number | null;
+  boundary: LightboxBoundary | null;
+}
+
+/**
+ * 灯箱导航：只夹住边界，**绝不取模回绕**。
+ * 单图不论方向都返回 `single`，调用方给出“只有一张”的反馈；空相册不提示。
+ */
+export function lightboxNavigation(index: number, delta: -1 | 1, count: number): LightboxNavigation {
+  if (!Number.isFinite(index) || !Number.isFinite(count) || count <= 0) {
+    return { next: null, boundary: null };
+  }
+  const total = Math.trunc(count);
+  if (total <= 0) return { next: null, boundary: null };
+  if (total === 1) return { next: null, boundary: "single" };
+  const current = Math.min(total - 1, Math.max(0, Math.trunc(index)));
+  const next = current + delta;
+  if (next < 0) return { next: null, boundary: "first" };
+  if (next >= total) return { next: null, boundary: "last" };
+  return { next, boundary: null };
+}
 
 /** 触发切图的最小水平位移（px）。太小会与"轻微抖动"混淆，太大则觉得划不动。 */
 export const SWIPE_THRESHOLD = 60;
@@ -59,23 +84,18 @@ export const SWIPE_THRESHOLD = 60;
  * 2. **水平位移占优**（`|dx| > |dy|`）—— 斜着划多半是想平移或误触，切图会很烦人；
  * 3. 未放大（`scale <= 1`）—— 放大后横向拖动是在**看局部**，不能切图。
  *
- * 到头（第一张继续右划 / 最后一张继续左划）返回 `null`：与 iOS 相册一致（不回绕）。
+ * 到头（第一张继续右划 / 最后一张继续左划）仍返回用户的**意图方向**，由统一导航函数
+ * 给出边界反馈；不回绕，也不把“有效的边界手势”误判成没滑动。
  */
 export function swipeDirection(
   dx: number,
   dy: number,
   scale: number,
-  index: number,
-  count: number,
 ): SwipeDirection {
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return null;
   if (scale > 1) return null;
   if (Math.abs(dx) < SWIPE_THRESHOLD) return null;
   if (Math.abs(dx) <= Math.abs(dy)) return null;
-  if (count <= 1) return null;
-  // 手指向左划（dx < 0）⇒ 看下一张
-  const want: SwipeDirection = dx < 0 ? 1 : -1;
-  const target = index + want;
-  if (target < 0 || target >= count) return null;
-  return want;
+  // 手指向左划（dx < 0）⇒ 想看下一张；是否真能切由 lightboxNavigation 决定。
+  return dx < 0 ? 1 : -1;
 }

@@ -743,6 +743,16 @@ export function messageMentionsMe(
   return textMentionsName(rec.content, me.name);
 }
 
+export function messageDirectlyMentionsMe(
+  rec: MessageRecord,
+  me: { id: string; name: string },
+): boolean {
+  if (rec.kind !== "text" || messageMentionsAll(rec)) return false;
+  const ids = rec.mention_ids;
+  if (Array.isArray(ids)) return !!me.id && ids.includes(me.id);
+  return textMentionsName(rec.content, me.name);
+}
+
 /**
  * 计算「消息缓存该保留哪些会话」：活跃会话必留，其余按 LRU 保留最近使用的至多 `maxConvs` 个。
  *

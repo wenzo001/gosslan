@@ -206,6 +206,9 @@ pub const CONTENT_FEATURE_FILE_RECEIPT: u32 = 1 << 11;
 /// "有 N 人的版本还不认管理员"，而不假装全群生效。不进 `kind_required_feature`。
 pub const CONTENT_FEATURE_GROUP_ADMINS: u32 = 1 << 12;
 
+/// 能力位：支持共享目录 TAR 归档计划与签名完成回执。没有这一位时逐文件批量下载。
+pub const CONTENT_FEATURE_SHARE_ARCHIVE: u32 = 1 << 13;
+
 /// 群历史一页的**条数**上限（服务端一页最多交几条消息）。
 /// 与下面那个字节上限同住 `protocol.rs`：一条页的预算只有一个家（INV-P23），
 /// 收发两侧都从这里取，不许在调用点各写一遍字面量。
@@ -240,6 +243,7 @@ pub fn content_features() -> u32 {
         | CONTENT_FEATURE_FRIEND_WITHDRAW
         | CONTENT_FEATURE_FILE_RECEIPT
         | CONTENT_FEATURE_GROUP_ADMINS
+        | CONTENT_FEATURE_SHARE_ARCHIVE
 }
 
 /// 「哪个 kind 需要对端具备哪一点能力」的**唯一**答案。`None` = V1 词表内、对所有对端安全。
@@ -1896,6 +1900,169 @@ pub struct ShareEntry {
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
+    /// 可见快照的修改时间；旧树协议缺省 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ms: Option<i64>,
+}
+
+/// 归档格式版本；只新增可选能力，不破坏旧文件流。
+pub const SHARE_ARCHIVE_FORMAT: u32 = 1;
+/// 计划 TTL：足够用户确认，但不让陈旧快照无限占用内存。
+pub const SHARE_ARCHIVE_PLAN_TTL_MS: i64 = 2 * 60 * 1000;
+/// 单个归档文件 / 总明文 / TAR 容器上限。
+pub const SHARE_ARCHIVE_MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub const SHARE_ARCHIVE_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const SHARE_ARCHIVE_MAX_TAR_BYTES: u64 = SHARE_ARCHIVE_MAX_TOTAL_BYTES + 64 * 1024 * 1024;
+/// 打包任务墙钟上限；阻塞线程内也逐文件检查同一 deadline。
+pub const SHARE_ARCHIVE_BUILD_TIMEOUT_SECS: u64 = 10 * 60;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareArchivePlanStatus {
+    Complete,
+    Limit,
+    Depth,
+    IoError,
+}
+
+/// 超限时明确给出的下一批目录；空目录也可单独打成 TAR。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareArchiveBatch {
+    pub path: String,
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareArchivePlan {
+    pub plan_id: String,
+    pub format_version: u32,
+    pub owner_id: String,
+    pub requester_id: String,
+    /// 相对共享根的目录；空串表示整个共享根。
+    pub root_path: String,
+    pub status: ShareArchivePlanStatus,
+    pub snapshot_sha256: String,
+    pub expires_at_ms: i64,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub excluded: Vec<crate::network::file::ShareExclusion>,
+    pub batches: Vec<ShareArchiveBatch>,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ShareArchivePlanRequest {
+    pub request_id: String,
+    pub from: String,
+    pub to: String,
+    pub path: String,
+    pub format_version: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ShareArchivePlanResponse {
+    pub request_id: String,
+    pub from: String,
+    pub to: String,
+    pub plan: ShareArchivePlan,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ShareArchiveCommitRequest {
+    pub plan_id: String,
+    pub event_id: String,
+    pub transfer_id: String,
+    pub from: String,
+    pub to: String,
+    pub format_version: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ShareArchiveCommitResponse {
+    pub plan_id: String,
+    pub transfer_id: String,
+    pub from: String,
+    pub to: String,
+    pub accepted: bool,
+    pub error: Option<String>,
+}
+
+/// 下载者落盘校验后创建的持久完成回执。签名覆盖除 signature 外的全部字段。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ShareDownloadReceipt {
+    pub format_version: u32,
+    pub event_id: String,
+    pub transfer_id: String,
+    pub attempt_id: String,
+    pub from: String,
+    pub to: String,
+    pub sha256: String,
+    pub size: u64,
+    pub completed_at: i64,
+    pub receipt_id: String,
+    #[serde(default)]
+    pub signature: String,
+}
+
+impl ShareDownloadReceipt {
+    /// 规范签名材料：显式字段顺序 + NUL 分隔，避免 JSON 序列化成为隐式契约。
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let fields = [
+            self.format_version.to_string(),
+            self.event_id.clone(),
+            self.transfer_id.clone(),
+            self.attempt_id.clone(),
+            self.from.clone(),
+            self.to.clone(),
+            self.sha256.clone(),
+            self.size.to_string(),
+            self.completed_at.to_string(),
+            self.receipt_id.clone(),
+        ];
+        let mut out = b"gosslan-share-receipt-v1\0".to_vec();
+        for f in fields {
+            out.extend_from_slice(f.as_bytes());
+            out.push(0);
+        }
+        out
+    }
+}
+
+/// 所有者对回执的签名答复；下载者验签后才消费 outbox。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ShareReceiptAck {
+    pub format_version: u32,
+    pub event_id: String,
+    pub receipt_id: String,
+    pub ack_id: String,
+    pub from: String,
+    pub to: String,
+    pub decision: String,
+    #[serde(default)]
+    pub signature: String,
+}
+
+impl ShareReceiptAck {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let fields = [
+            self.format_version.to_string(),
+            self.event_id.clone(),
+            self.receipt_id.clone(),
+            self.ack_id.clone(),
+            self.from.clone(),
+            self.to.clone(),
+            self.decision.clone(),
+        ];
+        let mut out = b"gosslan-share-receipt-ack-v1\0".to_vec();
+        for f in fields {
+            out.extend_from_slice(f.as_bytes());
+            out.push(0);
+        }
+        out
+    }
 }
 
 /// Gossip 消息类型
@@ -2353,6 +2520,9 @@ pub enum Message {
         /// 自定义表情身份；老端缺省 false，仍按普通图片处理。
         #[serde(default)]
         sticker: bool,
+        /// 共享归档事件身份；普通文件为 None。接收方只接受自己提交过的计划。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_event_id: Option<String>,
     },
     FileAccept {
         transfer_id: String,
@@ -2429,6 +2599,47 @@ pub enum Message {
         /// 目标节点（None = 旧端直连发送）。见 ShareTreeResponse.to。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
+    },
+    /// 新能力：归档计划与提交。所有帧都带 to，单跳中继原样转发。
+    ShareArchivePlanRequest {
+        request_id: String,
+        from: String,
+        to: String,
+        path: String,
+        format_version: u32,
+    },
+    ShareArchivePlanResponse {
+        request_id: String,
+        from: String,
+        to: String,
+        plan: ShareArchivePlan,
+    },
+    ShareArchiveCommitRequest {
+        plan_id: String,
+        event_id: String,
+        transfer_id: String,
+        from: String,
+        to: String,
+        format_version: u32,
+    },
+    ShareArchiveCommitResponse {
+        plan_id: String,
+        transfer_id: String,
+        from: String,
+        to: String,
+        accepted: bool,
+        error: Option<String>,
+    },
+    /// 端到端签名完成回执；中继只转发，不提升旧 RelayReceipt。
+    ShareDownloadReceipt {
+        from: String,
+        to: String,
+        receipt: ShareDownloadReceipt,
+    },
+    ShareReceiptAck {
+        from: String,
+        to: String,
+        ack: ShareReceiptAck,
     },
     /// Gossip 广播信封（去中心化消息分发）
     Gossip {
@@ -2643,6 +2854,9 @@ pub enum Message {
         /// 自定义表情身份；老端缺省 false。
         #[serde(default)]
         sticker: bool,
+        /// 共享归档事件；None = 普通中继文件。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_event_id: Option<String>,
     },
     // ---- Phase 8（ADR-0017）：外部 mesh（BitChat）的不透明帧 ----
     /// 外部 mesh 的包：Gosslan **只当中继** —— 收得到 / 去得掉重 / TTL 递减后转发，

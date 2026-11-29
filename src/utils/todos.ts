@@ -15,6 +15,8 @@
  * **只动归档位** = 任何群成员（用户 2026-09-24）。两边都有各自的用例表。
  */
 import type { MessageRecord } from "@/types";
+import dayjs from "dayjs";
+import { fmtDateTimeMinute, fmtShortDate, type Translate } from "./time.ts";
 import { createPayloadParseCache } from "./payloadParseCache.ts";
 
 /** 原始 JSON 的缓存（见 `payloadParseCache.ts`）；派生对象每次新建。 */
@@ -485,6 +487,59 @@ export interface TodoItem {
    * 两条任务各自独立管理，这一格只是溯源指针；null = 无关联 / 旧载荷。
    */
   linkedFrom: string | null;
+}
+
+/** 任务行的时间展示：绝对时间与相对新旧都由同一个纯函数产出，组件只传时钟和翻译器。 */
+export interface TodoRowTimeText {
+  created: { absolute: string; relative: string };
+  /** 只有当前处于完成/做不了终态才有；还原后必须消失，再次完成取新的 doneAt。 */
+  terminal: { absolute: string } | null;
+}
+
+const TODO_MINUTE_MS = 60_000;
+const TODO_HOUR_MS = 60 * TODO_MINUTE_MS;
+const TODO_DAY_MS = 24 * TODO_HOUR_MS;
+
+function validTimestamp(ts: number | null): number | null {
+  return ts !== null && Number.isFinite(ts) && !Number.isNaN(new Date(ts).getTime()) ? ts : null;
+}
+
+function todoAgeText(ts: number, now: number, tr: Translate): string {
+  // 跨端时钟可能略快：未来时间按“刚刚”显示，不制造负分钟/负小时。
+  const age = Math.max(0, now - ts);
+  if (age < TODO_MINUTE_MS) return tr("todo.timeJustNow");
+  if (age < TODO_HOUR_MS) return tr("todo.timeMinutes", { n: Math.floor(age / TODO_MINUTE_MS) });
+  if (age < TODO_DAY_MS) return tr("todo.timeHours", { n: Math.floor(age / TODO_HOUR_MS) });
+  const d = dayjs(ts);
+  const n = dayjs(now);
+  if (d.isSame(n.subtract(1, "day"), "day")) return tr("date.yesterday");
+  return fmtShortDate(ts, now);
+}
+
+/**
+ * 活动/终态行的统一时间口径。
+ *
+ * - 创建时间始终给绝对 `YYYY-MM-DD HH:mm`，另配一句短相对新旧；旧数据 null 明确显示“未知”。
+ * - `doneAt` 只在**当前**终态显示；非终态即使载荷里残留旧值也不显示（还原 → 再完成由新值接管）。
+ * - 数字日期形状在 `utils/time`，文案由调用方注入；因此中英切换与固定时钟测试都不依赖全局状态。
+ */
+export function todoRowTimeText(
+  item: Pick<TodoItem, "createdAt" | "doneAt" | "status">,
+  tr: Translate,
+  now: number = Date.now(),
+): TodoRowTimeText {
+  const createdAt = validTimestamp(item.createdAt);
+  const doneAt = validTimestamp(item.doneAt);
+  const unknown = tr("todo.timeUnknown");
+  return {
+    created: {
+      absolute: createdAt === null ? unknown : fmtDateTimeMinute(createdAt),
+      relative: createdAt === null ? "" : todoAgeText(createdAt, now, tr),
+    },
+    terminal: isTodoTerminalStatus(item.status)
+      ? { absolute: doneAt === null ? unknown : fmtDateTimeMinute(doneAt) }
+      : null,
+  };
 }
 
 interface TodoDef extends TodoItem {

@@ -823,17 +823,17 @@ CASES: list[Case] = [
         tags=["frontend", "new-guards", "search"],
     ),
     Case(
-        name="自绘菜单丢掉 frost 必须被抓住（.gosslan-menu 自己不带底）",
-        why="`.gosslan-menu` 只声明尺寸/描边/圆角/阴影，底在**另一个类** `.frost` 上（style.css 两条规则）"
+        name="自绘菜单丢掉 surface-float 必须被抓住（.gosslan-menu 自己不带底）",
+        why="`.gosslan-menu` 只声明尺寸/描边/圆角/阴影，底在**另一个类** `.surface-float` 上（style.css 规则）"
         "     ⇒ 漏一个类不报错、不影响构建，只有肉眼看得见（用户 2026-10-09：「筛选下拉都是透明的」，"
-        "     全站六处容器里搜索面板那两处漏了）。注入 = 把 sender 菜单的 frost 摘掉；"
+        "     全站六处容器里搜索面板那两处漏了）。注入 = 把 sender 菜单的 surface-float 摘掉；"
         "     2026-10-18 迁 Reka 后菜单内容改由 DropdownMenuContent 承载，锚点跟着新形状走。",
         file=ROOT / "src" / "components" / "search" / "ChatSearchDialog.vue",
-        injections=[('class="frost gosslan-menu z-[80]"\n          >\n            <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">',
+        injections=[('class="surface-float gosslan-menu z-[80]"\n          >\n            <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">',
                      'class="gosslan-menu z-[80]"\n          >\n            <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">')],
         cmd=node_test("src/utils/designGuards.test.ts"),
         cwd=ROOT,
-        expect_fail_hint="发现透明得能看见底下一层的自绘菜单",
+        expect_fail_hint="没有不透明底的自绘菜单",
         tags=["frontend", "new-guards", "search", "floating-layer"],
     ),
     Case(
@@ -1147,7 +1147,18 @@ CASES: list[Case] = [
           @select="onSelect"
         />
       </OverlayScroll>
-      <LogDetailPanel v-if="selectedRow && wide\"""",
+      <button
+        v-if="!following"
+        type="button"
+        class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
+        data-log-back-to-top
+        @click="backToTop"
+      >
+        <Icon name="arrow-up-circle" class="h-4 w-4" />
+        {{ t("logs.backToTop") }}
+      </button>
+      <LogDetailPanel
+        v-if="selectedSnapshot && wide\"""",
             """        <LogRows
           v-else
           :items="virtualRows"
@@ -1158,7 +1169,18 @@ CASES: list[Case] = [
           v-html="raw"
         />
       </OverlayScroll>
-      <LogDetailPanel v-if="selectedRow && wide\"""",
+      <button
+        v-if="!following"
+        type="button"
+        class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
+        data-log-back-to-top
+        @click="backToTop"
+      >
+        <Icon name="arrow-up-circle" class="h-4 w-4" />
+        {{ t("logs.backToTop") }}
+      </button>
+      <LogDetailPanel
+        v-if="selectedSnapshot && wide\"""",
         )],
         cmd=["node", "--test", "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
              "src/utils/logViewerVirtual.test.ts"],
@@ -1392,7 +1414,7 @@ CASES: list[Case] = [
             '            align="end"\n'
             '            :side-offset="0"\n'
             '            :collision-padding="POPOVER_EDGE"\n'
-            '            class="frost gosslan-menu z-[80]"',
+            '            class="surface-float gosslan-menu z-[80]"',
             '            {{ senderName ?? t("search.sender") }}\n'
             "          </button>\n"
             "        </DropdownMenuTrigger>\n"
@@ -1401,7 +1423,7 @@ CASES: list[Case] = [
             '            align="end"\n'
             '            :side-offset="0"\n'
             '            :collision-padding="POPOVER_EDGE"\n'
-            '            class="frost gosslan-menu z-[80] max-h-64"',
+            '            class="surface-float gosslan-menu z-[80] max-h-64"',
         )],
         cmd=node_test("src/utils/designGuards.test.ts"),
         cwd=ROOT,
@@ -1436,8 +1458,8 @@ CASES: list[Case] = [
         "否则亮色下底部又会出现一条与消息区不同的实色带。",
         file=ROOT / "src" / "components" / "ChatWindow.vue",
         injections=[(
-            'class="ambient-canvas-child absolute inset-x-0 bottom-0 z-20 bg-transparent px-4 pt-2"',
-            'class="ambient-canvas-child absolute inset-x-0 bottom-0 z-20 bg-[var(--gosslan-bg)] px-4 pt-2"',
+            'class="absolute inset-x-0 bottom-0 z-20 bg-transparent px-4 pt-2"',
+            'class="absolute inset-x-0 bottom-0 z-20 bg-[var(--gosslan-bg)] px-4 pt-2"',
         )],
         cmd=node_test("src/utils/designGuards.test.ts"),
         cwd=ROOT,

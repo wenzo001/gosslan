@@ -3,6 +3,7 @@
 import { Channel, invoke as rawInvoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AppSettings, BotCreatedView, BotPullOutcome, BotView,CacheInfo, CleanupReport, ContentAudience, ContentCancelResult, ContentTransfer, Conversation, DeviceAuthOutcome, DeviceAuthPrompt, DeviceInfo, DiscoveryDiag, ExportSummary, ExternalLink, ExternalLinkImportPreview, ExternalLinkImportResult, FavoriteEntry, FileDoneInfo, FileFailedInfo, FileProgress, FileStalledInfo, Friend, FriendKeyRotation, Group, GroupDeliverySummary, GroupHistoryProgress, GroupReadInfo, GroupReadsBatch, GroupResendResult, InterfaceInfo, LinkState, LogEntry, MessageCancelResult, MessageFailedInfo, MessageRecord, Peer, PeerReadInfo, PendingMessageOp, PendingRequest, OutgoingFriendRequest, PreviousRunReport, PreviewGallery, PreviewImage, RelayConfig, RelayProbe, DeviceAuthRevokeOutcome, RpBindingInfo, RoutedEndpoint, RuntimeDiag, RuntimeSnapshot, SharePrompt, StickerEntry, TransferInfo, TodoFocus, TodoFocusMode, DropPathInfo, SentUsage } from "@/types";
+import type { ShareArchiveEntry, ShareArchivePlan, ShareDownloadEvent } from "@/types";
 import type { TodoImage } from "@/utils/todos";
 import {
   chatSearchGroupSchema,
@@ -31,6 +32,19 @@ import { t } from "@/i18n";
  * `recovered` = 重载后心跳已回；`suggest_restart` = 自动恢复没救回来（从开机起就没心跳）。
  * 判定本身不含版本字段：5.16.74 与之后的版本同一套逻辑。
  */
+export type BackupScope = "social" | "chats" | "settings" | "favorites" | "full";
+export type CleanupKind = "free_space" | "chats" | "social" | "settings" | "all";
+
+export interface CleanupPlan {
+  kind: CleanupKind;
+  supported: boolean;
+  restartRequired: boolean;
+  tables: string[];
+  directories: string[];
+  preservesFavorites: boolean;
+  platformNotes: string[];
+}
+
 export interface UiRecoveryNotice {
   kind: "recovered" | "suggest_restart";
   /** 触发时的心跳停滞时长（ms）。 */
@@ -261,10 +275,10 @@ export const api = {
     invoke<OutgoingFriendRequest[]>("get_outgoing_friend_requests"),
   sendFriendRequest: (peerId: string) => invoke<void>("send_friend_request", { peerId }),
   /** 撤回还没被对方处理的好友申请；对端已先同意时会返回"已是好友，无法撤回"。 */
-  exportUserBackup: (password: string, destination: string) =>
+  exportUserBackup: (password: string, destination: string, scope: BackupScope = "full") =>
     invoke<{ fileBytes: number; bindingRows: number; bindingsKeptSealed: number }>(
       "export_user_backup",
-      { password, destination },
+      { password, destination, scope },
     ),
   importUserBackup: (archivePath: string, password: string) =>
     invoke<{
@@ -274,6 +288,30 @@ export const api = {
       messageCount: number;
       conversationCount: number;
       appVersion: string | null;
+      scope: BackupScope;
+      preview: {
+        scope: BackupScope;
+        added: number;
+        overwritten: number;
+        skipped: number;
+        conflicts: number;
+        requiredBytes: number;
+        availableBytes: number;
+        restartRequired: boolean;
+        identityDependencyMet: boolean;
+        dependenciesMet: boolean;
+        blockedReasons: string[];
+        unportableRpBindings: number;
+        mediaOmitted: string[];
+        conflictSamples: string[];
+        groupKeys: Array<{
+          groupId: string;
+          resolution: "none" | "backupOnly" | "localOnly" | "same" | "different" | "unverifiable";
+          canSupplement: boolean;
+          reason: string;
+        }>;
+      } | null;
+      unportableRpBindings: number;
     }>("import_user_backup", { archivePath, password }),
   applyUserBackupRestore: () => invoke<void>("apply_user_backup_restore"),
   cancelUserBackupRestore: () => invoke<void>("cancel_user_backup_restore"),
@@ -753,6 +791,20 @@ export const api = {
   /** 下载单个共享文件；`silent` 供整目录批量下载用（不逐文件插系统消息）。 */
   downloadSharedFile: (friendId: string, remotePath: string, silent = false) =>
     invoke<string>("download_shared_file", { friendId, remotePath, silent }),
+  requestShareArchivePlan: (friendId: string, path: string) =>
+    invoke<ShareArchivePlan>("request_share_archive_plan", { friendId, path }),
+  commitShareArchive: (friendId: string, plan: ShareArchivePlan) =>
+    invoke<{ transferId: string; eventId: string }>("commit_share_archive", { friendId, plan }),
+  listShareDownloads: (role: "owner" | "downloader", peerId?: string, status?: string, query?: string, limit?: number, offset?: number) =>
+    invoke<ShareDownloadEvent[]>("list_share_downloads", { role, peerId, status, query, limit, offset }),
+  getShareDownloadEntries: (eventId: string) =>
+    invoke<ShareArchiveEntry[]>("get_share_download_entries", { eventId }),
+  deleteShareDownloadEvent: (eventId: string) =>
+    invoke<void>("delete_share_download_event", { eventId }),
+  abandonShareDownloadReceipt: (eventId: string) =>
+    invoke<void>("abandon_share_download_receipt", { eventId }),
+  onShareArchiveCommit: (cb: (event: { planId: string; transferId: string; from: string; accepted: boolean; error: string | null }) => void) =>
+    listen<{ planId: string; transferId: string; from: string; accepted: boolean; error: string | null }>("share-archive-commit", (e) => cb(e.payload)),
 
   /**
    * 申请 Android 的运行时权限（「附近的设备」）。
@@ -813,6 +865,8 @@ export const api = {
   resetSettings: () => invoke<void>("reset_settings"),
   broadcastChatStyle: (style: string) => invoke<void>("broadcast_chat_style", { style }),
   clearAllData: () => invoke<void>("clear_all_data"),
+  getCleanupPlan: (kind: CleanupKind) => invoke<CleanupPlan>("get_cleanup_plan", { kind }),
+  executeCleanup: (kind: CleanupKind) => invoke<void>("execute_cleanup", { kind }),
 
   // 开发者诊断（隐藏面板用）
   getDiscoveryDiag: () => invoke<DiscoveryDiag>("get_discovery_diag"),
@@ -900,7 +954,6 @@ export const api = {
    * 打不开它 —— 用户 2026-09-12 实测的「文字能发、附件/图片发不出去」就是这个。
    * 这个命令在 Android 上把它复制进应用缓存并返回真实路径；桌面端原样返回。
    */
-  defaultNickname: () => invoke<string>("default_nickname"),
   importPickedFile: (path: string, suggestedName?: string) =>
     invoke<string>("import_picked_file", { path, suggestedName: suggestedName ?? null }),
   openSettingsWindow: () => invoke<void>("open_settings_window"),

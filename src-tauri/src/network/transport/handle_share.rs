@@ -96,7 +96,7 @@ const SHARE_CID_PREFIX: &str = "share:";
 ///
 /// 为什么必须串行而不是并发：`pending_file_accept` 只按 `transfer_id` 单键登记，同一对端
 /// 并发多单会互相挤掉登记（2026-10-13 真机第 7 条）。
-fn ensure_serve_worker(state: &Arc<AppState>, peer_id: &str) {
+pub(crate) fn ensure_serve_worker(state: &Arc<AppState>, peer_id: &str) {
     let fs = state.file_service.clone();
     if fs.has_worker(peer_id) {
         return;
@@ -129,7 +129,73 @@ fn ensure_serve_worker(state: &Arc<AppState>, peer_id: &str) {
                 );
                 return;
             };
-            if job.cid.starts_with(SHARE_CID_PREFIX) {
+            if job.cid.starts_with("archive:") {
+                let event_id = job.cid.trim_start_matches("archive:");
+                let result = if st.has_link(&job.peer_id).await {
+                    crate::network::file::send_file_from_path_for_archive(
+                        &st, &job.peer_id, &job.transfer_id, job.path.clone(),
+                        job.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "shared.tar".into()),
+                        event_id.to_string(),
+                    ).await.map_err(|e| {
+                        if e.cancelled {
+                            return crate::logging::FAIL_CODE_FILE_SEND_CANCELLED.to_string();
+                        }
+                        st.logger.error(
+                            "share",
+                            format!(
+                                "code={} transfer={} peer={} —— 归档直发失败: {}",
+                                crate::logging::FAIL_CODE_FILE_SEND_SHARE_FAILED, job.transfer_id, job.peer_id, e.message
+                            ),
+                        );
+                        crate::logging::FAIL_CODE_FILE_SEND_SHARE_FAILED.to_string()
+                    })
+                } else {
+                    crate::network::file::send_archive_via_relay(
+                        &st, &job.peer_id, &job.transfer_id, job.path.clone(), event_id.to_string(),
+                    ).await
+                };
+                if let Err(reason) = result {
+                    let cancelled = reason == crate::logging::FAIL_CODE_FILE_SEND_CANCELLED;
+                    let in_flight = reason == crate::logging::FAIL_CODE_FILE_SEND_ALREADY_IN_FLIGHT;
+                    st.logger.warn("share", format!("code=SHARE_ARCHIVE_SEND_FAILED event={event_id} reason={reason}"));
+                    if !in_flight {
+                        let status = if cancelled { "cancelled" } else { "failed" };
+                        let archive_size = std::fs::metadata(&job.path).map(|m| m.len()).unwrap_or(0);
+                        let archive_name = job.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "shared.tar".into());
+                        {
+                            let dbc = st.db.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Err(e) = db::upsert_transfer(
+                                &dbc, &job.transfer_id, &job.peer_id, &archive_name, archive_size,
+                                "send", status, None, 0.0,
+                            ) {
+                                crate::logging::log_write_failure(&st.logger, "upsert_transfer", e);
+                            }
+                            if let Err(e) = db::share_archive::fail_owner_event(
+                                &dbc, event_id, status, db::now_ms(),
+                            ) {
+                                crate::logging::log_write_failure(&st.logger, "fail_owner_event", e);
+                            }
+                        }
+                        if cancelled {
+                            let _ = st.app.emit("file-cancelled", &job.transfer_id);
+                        } else {
+                            let _ = st.app.emit(
+                                "file-failed",
+                                &FileFailedInfo {
+                                    transfer_id: job.transfer_id.clone(),
+                                    reason,
+                                    peer_id: job.peer_id.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&job.path);
+                st.active_share_archives
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&job.path);
+            } else if job.cid.starts_with(SHARE_CID_PREFIX) {
                 // 共享目录：有直连走直传，没有则借一跳中继（与旧臂逐字同一条判据）。
                 let result: Result<(), String> = if st.has_link(&job.peer_id).await {
                     crate::network::file::send_file_from_path(
@@ -557,6 +623,70 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
                 }
             }
         }
+        Message::ShareArchivePlanRequest { request_id, from, to, path, format_version } => {
+            if to != state.device_id || from == state.device_id || format_version != crate::protocol::SHARE_ARCHIVE_FORMAT { return; }
+            let allowed = {
+                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                db::get_friend(&dbc, &from).is_some() && db::get_friend(&dbc, peer_id).is_some()
+            };
+            if !allowed { return; }
+            let st = state.clone();
+            let plan_from = from.clone();
+            let peer = peer_id.to_string();
+            let path = path.clone();
+            let Ok(plan) = tokio::task::spawn_blocking(move || {
+                crate::network::file::make_plan(&st, &plan_from, &peer, &path)
+            }).await else { return };
+            if plan.status == crate::protocol::ShareArchivePlanStatus::Complete {
+                if let Some(root) = state.share_dir.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    if let Some(full) = crate::network::file::share_archive::resolve_dir_pub(std::path::Path::new(&root), &plan.root_path) {
+                        crate::network::file::retain_plan(state, plan.clone(), full.to_path_buf());
+                    }
+                }
+            }
+            let resp = Message::ShareArchivePlanResponse { request_id, from: state.device_id.clone(), to: from.clone(), plan };
+            if state.has_link(&from).await { let _ = try_send(state, &from, &resp).await; }
+            else { let _ = relay_send_to_neighbors(state, &from, &resp).await; }
+        }
+        Message::ShareArchivePlanResponse { request_id, from, to, plan } => {
+            if to != state.device_id || from == state.device_id || plan.owner_id != from { return; }
+            if let Some(tx) = state.pending_share_archive_plans.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id) {
+                let _ = tx.send(plan);
+            }
+        }
+        Message::ShareArchiveCommitRequest { plan_id, event_id, transfer_id, from, to, format_version } => {
+            if to != state.device_id || from == state.device_id || format_version != crate::protocol::SHARE_ARCHIVE_FORMAT { return; }
+            let allowed = {
+                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                db::get_friend(&dbc, &from).is_some() && db::get_friend(&dbc, peer_id).is_some()
+            };
+            if !allowed { return; }
+            let st = state.clone();
+            let relay_peer = peer_id.to_string();
+            tokio::spawn(async move {
+                crate::network::file::commit_archive(st, relay_peer, crate::protocol::ShareArchiveCommitRequest { plan_id, event_id, transfer_id, from, to, format_version }).await;
+            });
+        }
+        Message::ShareArchiveCommitResponse { plan_id, transfer_id, from, to, accepted, error } => {
+            if to != state.device_id { return; }
+            if !accepted {
+                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = db::share_archive::reject_downloader_event(
+                    &dbc, &transfer_id, &from, db::now_ms(),
+                ) {
+                    crate::logging::log_write_failure(&state.logger, "reject_downloader_event", e);
+                }
+            }
+            let _ = state.app.emit("share-archive-commit", &serde_json::json!({
+                "planId": plan_id, "transferId": transfer_id, "from": from, "accepted": accepted, "error": error
+            }));
+        }
+        Message::ShareDownloadReceipt { from, to, receipt } => {
+            crate::network::file::handle_receipt(state, peer_id, &from, &to, &receipt).await;
+        }
+        Message::ShareReceiptAck { from, to, ack } => {
+            crate::network::file::handle_ack(state, peer_id, &from, &to, &ack).await;
+        }
         // ---- Gossip 广播 ----
         Message::RelayFileOffer {
             transfer_id,
@@ -569,6 +699,7 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
             sealed_file_key,
             file_sha256,
             sticker,
+            share_event_id,
         } => {
             handle_relay_file_offer(
                 state,
@@ -583,6 +714,7 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
                 sealed_file_key,
                 file_sha256,
                 sticker,
+                share_event_id,
             )
             .await;
         }

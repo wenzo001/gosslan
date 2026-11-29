@@ -31,8 +31,8 @@ const LADDER = [
   "--gosslan-duration-exit-fast",
 ];
 
-/** 物理过程本身就有的节奏，不是"档"：ambient 漂移、spinner 常转。 */
-const PHYSICAL = [/ambient-drift-[abc]\s+\d+(?:\.\d+)?s/, /gosslan-spin\s+\d+(?:\.\d+)?s\s+linear\s+infinite/];
+/** 物理过程本身就有的节奏，不是"档"：spinner 常转。 */
+const PHYSICAL = [/gosslan-spin\s+\d+(?:\.\d+)?s\s+linear\s+infinite/];
 
 /** 从 `head` 开始的花括号块（支持嵌套），返回块内文本。 */
 export function braceBlocks(css: string, head: RegExp): string[] {
@@ -62,7 +62,6 @@ export function rawDurationProblems(css: string): string[] {
     if (/^\s*\/[/*]/.test(line)) continue;
     let probe = line;
     for (const re of PHYSICAL) probe = probe.replace(re, "");
-    probe = probe.replace(/-\d+(?:\.\d+)?s\b/g, ""); // ambient 的负延迟不是时长
     // var(...) 里的值不算裸毫秒；0s / 0.01ms 是"没有动效"，放行。
     probe = probe.replace(/var\([^)]*\)/g, "");
     if (/\b0(?:\.0+)?m?s\b|0\.01ms/.test(probe)) continue;
@@ -124,7 +123,7 @@ export function reducedMotionProblems(css: string): string[] {
     }
     const hides = [...b.matchAll(/([^{}]+)\{[^{}]*display\s*:\s*none/g)];
     for (const [, sel] of hides) {
-      if (!/press-ripple|ambient/.test(sel)) {
+      if (!/press-ripple/.test(sel)) {
         bad.push(`reduce 块把 ${sel.trim()} 设成 display:none ⇒ 只该去动效，不该去内容`);
       }
     }

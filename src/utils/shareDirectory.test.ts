@@ -65,3 +65,81 @@ test("共享目录：对方离线就不发起读取（连 loading 都不许转�
   );
   assert.doesNotMatch(broken, /enabled: props\.open && !!fid && peerOnline\.value/, "反例自证：正则在读注释");
 });
+
+test("共享归档：complete 先展示数量、大小、排除项，确认后才 commit", () => {
+  const src = read("src/components/ShareDirectory.vue");
+  const requestStart = src.indexOf("async function requestArchivePlan(");
+  const confirmStart = src.indexOf("async function confirmArchive(");
+  assert.ok(requestStart >= 0 && confirmStart > requestStart, "缺少计划请求/确认两段流程");
+  const requestBody = src.slice(requestStart, confirmStart);
+  assert.ok(requestBody.includes("archivePlan.value = await api.requestShareArchivePlan"), "计划结果没有进入预览态");
+  assert.ok(!requestBody.includes("commitShareArchive"), "请求计划成功就自动 commit，绕过用户确认");
+
+  const confirmBody = src.slice(confirmStart, src.indexOf("async function downloadDir(", confirmStart));
+  assert.match(confirmBody, /plan\.status !== "complete"/, "确认入口没有拒绝非 complete 计划");
+  assert.ok(confirmBody.includes("api.commitShareArchive(plan.ownerId, plan)"), "确认入口没有提交归档计划");
+  assert.ok(src.includes('share.archiveSummary", { count: archivePlan.fileCount, size: formatBytes(archivePlan.totalBytes)'));
+  assert.ok(src.includes('share.excludedTitle", { count: archivePlan.excluded.length'));
+  assert.ok(src.includes('v-for="item in archivePlan.excluded"'));
+  assert.ok(src.includes('@click="confirmArchive"'));
+});
+
+test("共享归档：超限/超深展示分批目录，I/O 失败不伪装成可下载批次", () => {
+  const src = read("src/components/ShareDirectory.vue");
+  assert.ok(src.includes('v-else-if="archivePlan.status === \'io_error\'"'), "I/O 失败没有独立错误态");
+  assert.ok(src.includes('v-for="batch in archivePlan.batches"'), "超限/超深没有展示分批目录");
+  assert.ok(src.includes('@click="downloadBatch(batch)"'), "分批目录/文件没有接回下载动作");
+  assert.ok(src.includes("exact && !exact.is_dir"), "平铺文件批次必须走逐文件静默下载");
+  assert.ok(src.includes('t(`share.archiveReason.${status}`)'), "分批原因没有走中英词典");
+  for (const locale of ["zh-cn", "en-us"]) {
+    const dict = read(`src/i18n/locales/${locale}.ts`);
+    assert.ok(dict.includes('"share.archiveReason.limit"') && dict.includes('"share.archiveReason.depth"'));
+  }
+});
+
+test("共享归档：旧对端 UNSUPPORTED 降级为逐文件静默批量下载", () => {
+  const src = read("src/components/ShareDirectory.vue");
+  assert.ok(src.includes('text.includes("SHARE_ARCHIVE_UNSUPPORTED")'), "没有识别旧对端不支持归档");
+  assert.ok(src.includes("await legacyDownloadDir({ name: path || friendName(), path, is_dir: true, size: 0 })"));
+  assert.ok(src.includes("downloadSharedFile(owner, f.path, true)"), "降级路径没有保持静默逐文件下载");
+});
+
+test("共享归档：历史按角色读取本地全量，不随当前 friendId 过滤", () => {
+  const src = read("src/components/ShareDirectory.vue");
+  assert.match(src, /api\.listShareDownloads\(\s*historyRole\.value,\s*undefined,/);
+  assert.doesNotMatch(src, /historyRole\.value\s*===\s*"owner"\s*\?\s*friendId\.value/, "owner 仍按当前会话过滤");
+  assert.doesNotMatch(src, /watch\(\[historyRole,\s*historyStatus,\s*friendId\]/, "切会话会无意义地重拉本地历史");
+});
+
+test("共享归档：隐私说明先确认，再继续请求计划", () => {
+  const src = read("src/components/ShareDirectory.vue");
+  assert.ok(src.includes("if (!privacyAcknowledged.value)"), "没有隐私确认门");
+  assert.ok(src.includes("pendingArchivePath.value = path"), "隐私确认后丢失了原下载意图");
+  assert.ok(src.includes("if (path !== null) void requestArchivePlan(path)"), "隐私确认后没有继续原流程");
+  assert.ok(src.includes('share.privacyBody'));
+});
+
+test("共享归档：历史删除必须二次确认，加载失败保留旧数据", () => {
+  const src = read("src/components/ShareDirectory.vue");
+  assert.ok(src.includes("function requestRemoveHistory("), "删除按钮没有先进入确认态");
+  assert.ok(src.includes("async function confirmRemoveHistory("), "没有独立的删除确认入口");
+  const requestStart = src.indexOf("function requestRemoveHistory(");
+  const confirmStart = src.indexOf("async function confirmRemoveHistory(");
+  assert.ok(!src.slice(requestStart, confirmStart).includes("api.deleteShareDownloadEvent"), "第一次点击就删除了历史");
+  assert.ok(src.includes("api.deleteShareDownloadEvent(event.eventId)"));
+  assert.ok(src.includes("historyError.value = detailText(err"), "历史读取失败没有错误提示");
+  assert.doesNotMatch(src, /history\.value\s*=\s*\[\]/, "失败路径清空了旧历史");
+  assert.ok(src.includes('v-if="historyError"'));
+  assert.doesNotMatch(src, /v-else-if="error && entries\.length > 0"/, "目录读取失败时旧树被错误分支吞掉");
+});
+
+test("共享归档：筛选用 SettingsSelect，模板无原生 select，字面 @ 已转义", () => {
+  const src = read("src/components/ShareDirectory.vue");
+  assert.ok(src.includes("<SettingsSelect"), "历史状态筛选没有使用统一自绘选择器");
+  assert.doesNotMatch(src, /<select\b/i, "模板里仍有原生 select");
+  for (const locale of ["zh-cn", "en-us"]) {
+    const dict = read(`src/i18n/locales/${locale}.ts`);
+    assert.match(dict, /"share\.historyPeer": "\{'@'\}/, `${locale} 的字面 @ 未按 vue-i18n 语法转义`);
+    assert.ok(dict.includes('"share.allStatuses"'), `${locale} 缺少全部状态选项`);
+  }
+});

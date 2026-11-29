@@ -14,12 +14,6 @@ pub struct Settings {
     /// 与 `dark_mode` 的关系：`appearance_mode` 是**用户意图**，`dark_mode` 是**解析后的结果**
     /// （跟随系统时由前端按系统偏好解析后回写），二者同时持久化，互不冲突。
     pub appearance_mode: Option<String>,
-    /// 背景动效："off" | "drift"。`None` = 用户从未显式选择（前端按三层优先级解析：
-    /// 软件显式 > 系统 `prefers-reduced-motion` > 内置默认 drift；亮/暗 α 由 CSS 管，不进设置）。
-    pub ambient_motion: Option<String>,
-    /// 应用内「减少透明效果」：true = 玻璃/模糊退实底（**不**影响背景动效，两层关注点已分开）。
-    /// `None` = 用户从未显式选择（前端按系统偏好解析；WKWebView 读不到系统特性时按关闭）。
-    pub reduced_transparency: Option<bool>,
     /// 桌面通知开关（缺省视为开启——否则用户会漏消息且不知道有开关）。
     pub notify_enabled: Option<bool>,
     /// 通知是否显示消息正文（隐私：关掉后只显示"收到新消息"，锁屏/通知中心不泄内容）。
@@ -29,6 +23,8 @@ pub struct Settings {
     pub remind_sound: Option<bool>,
     /// 强提醒到达时是否振动（缺省开；仅支持振动的设备/平台生效）。
     pub remind_vibrate: Option<bool>,
+    /// 逐群免打扰：JSON 对象，key 为 group_id，value 为 boolean。
+    pub group_dnd: Option<String>,
     /// 界面语言："zh-CN" | "en-US"。缺省视为 "zh-CN"。
     pub language: Option<String>,
     pub bind_ip: Option<String>,
@@ -50,17 +46,16 @@ pub struct Settings {
 
 /// e2ee_enabled 键保留在 reset 链中仅为清理 v0.10.0 及更早版本的残留值；
 /// v0.11.0 起 E2EE 恒开、不可关闭，该键不再被读写。
-const SETTINGS_KEYS: [&str; 17] = [
+pub(crate) const SETTINGS_KEYS: [&str; 16] = [
     "theme_color",
     "font_family",
     "dark_mode",
     "appearance_mode",
-    "ambient_motion",
-    "reduced_transparency",
     "notify_enabled",
     "notify_show_content",
     "remind_sound",
     "remind_vibrate",
+    "group_dnd",
     "language",
     "bind_ip",
     "chat_style",
@@ -105,19 +100,6 @@ pub fn settings_patch_values(db: &rusqlite::Connection, changed: &[&str]) -> ser
                     json!(db::get_setting(db, "appearance_mode")),
                 );
             }
-            "ambientMotion" => {
-                map.insert(
-                    key.to_string(),
-                    json!(db::get_setting(db, "ambient_motion")),
-                );
-            }
-            // 与 get_settings 同口径：None = 从未显式选择（前端继续跟随系统）。
-            "reducedTransparency" => {
-                map.insert(
-                    key.to_string(),
-                    json!(db::get_config_bool_opt(db, "reduced_transparency")),
-                );
-            }
             // 通知两项的缺省是**开**（与 `get_settings` 同口径），否则"没设置过"会被应用成关闭
             "notifyEnabled" => {
                 map.insert(
@@ -143,6 +125,9 @@ pub fn settings_patch_values(db: &rusqlite::Connection, changed: &[&str]) -> ser
                     key.to_string(),
                     json!(db::get_config_bool(db, "remind_vibrate", true)),
                 );
+            }
+            "groupDnd" => {
+                map.insert(key.to_string(), json!(db::get_setting(db, "group_dnd")));
             }
             "language" => {
                 map.insert(key.to_string(), json!(db::get_setting(db, "language")));
@@ -183,9 +168,6 @@ pub fn settings_patch_values(db: &rusqlite::Connection, changed: &[&str]) -> ser
 
 /// appearance_mode 的合法取值：脏值一律忽略（宁可回落"跟随系统"，也不要写进库）。
 const APPEARANCE_MODES: [&str; 3] = ["system", "light", "dark"];
-
-/// ambient_motion 的合法取值：脏值忽略（`None` = 从未设过，由前端按三层优先级解析）。
-const AMBIENT_MODES: [&str; 2] = ["off", "drift"];
 
 /// language 的合法取值：脏值一律忽略（回落"跟随系统"）。
 /// "system" = 前端按系统语言决定（zh* → 中文，其余 → 英文）。
@@ -299,6 +281,19 @@ mod frontend_error_line_tests {
     }
 }
 
+#[cfg(test)]
+mod group_dnd_tests {
+    use super::valid_group_dnd;
+
+    #[test]
+    fn accepts_only_bounded_boolean_maps() {
+        assert!(valid_group_dnd(r#"{"g1":true,"g2":false}"#));
+        assert!(!valid_group_dnd("[]"));
+        assert!(!valid_group_dnd(r#"{"g1":"true"}"#));
+        assert!(!valid_group_dnd(r#"{"":true}"#));
+    }
+}
+
 #[tauri::command(async)]
 pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Settings, String> {
     let s = state.inner().clone();
@@ -310,14 +305,12 @@ pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Settings, S
             font_family: db::get_setting(&dbc, "font_family"),
             dark_mode: db::get_config_bool_opt(&dbc, "dark_mode"),
             appearance_mode: db::get_setting(&dbc, "appearance_mode"),
-            ambient_motion: db::get_setting(&dbc, "ambient_motion"),
-            // 缺省 None：用户没选过时由前端按系统偏好解析，不把系统值固化进库。
-            reduced_transparency: db::get_config_bool_opt(&dbc, "reduced_transparency"),
             // 通知默认开启、默认显示正文：缺省时按 `Some(true)`，旧记录与未设置都能有合理行为。
             notify_enabled: db::get_config_bool_opt(&dbc, "notify_enabled").or(Some(true)),
             notify_show_content: db::get_config_bool_opt(&dbc, "notify_show_content").or(Some(true)),
             remind_sound: db::get_config_bool_opt(&dbc, "remind_sound").or(Some(true)),
             remind_vibrate: db::get_config_bool_opt(&dbc, "remind_vibrate").or(Some(true)),
+            group_dnd: db::get_setting(&dbc, "group_dnd"),
             language: db::get_setting(&dbc, "language"),
             relay_policy: db::get_setting(&dbc, "relay_policy"),
             relay_allowlist: db::get_setting(&dbc, "relay_allowlist"),
@@ -349,12 +342,22 @@ fn persist_setting(
 }
 
 /// 恢复默认时逐键删除，同样要说得清是哪一格没清掉。
-fn remove_setting(s: &AppState, dbc: &rusqlite::Connection, key: &str) -> Result<(), String> {
+pub(crate) fn remove_setting(s: &AppState, dbc: &rusqlite::Connection, key: &str) -> Result<(), String> {
     db::delete_setting(dbc, key).map_err(|e| {
         s.logger
             .warn("settings", format!("code=SETTINGS_RESET_FAILED key={key}：{e}"));
         format!("恢复默认时设置项「{key}」没清掉：{e}")
     })
+}
+
+fn valid_group_dnd(value: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(value)
+        .map(|value| value.as_object().is_some_and(|map| {
+            map.len() <= 512 && map.iter().all(|(id, enabled)| {
+                !id.is_empty() && id.chars().count() <= 128 && enabled.is_boolean()
+            })
+        }))
+        .unwrap_or(false)
 }
 
 #[tauri::command(async)]
@@ -388,17 +391,6 @@ pub async fn save_settings(
                 changed.push("appearanceMode");
             }
         }
-        if let Some(v) = settings.ambient_motion.as_deref() {
-            if AMBIENT_MODES.contains(&v) {
-                persist_setting(&s, &dbc, "ambient_motion", v)?;
-                changed.push("ambientMotion");
-            }
-        }
-        // `None` = 用户没选过（前端继续跟随系统）⇒ 不落库，避免把系统值固化成显式选择。
-        if let Some(v) = settings.reduced_transparency {
-            persist_setting(&s, &dbc, "reduced_transparency", if v { "1" } else { "0" })?;
-            changed.push("reducedTransparency");
-        }
         if let Some(v) = settings.notify_enabled {
             persist_setting(&s, &dbc, "notify_enabled", if v { "1" } else { "0" })?;
             // 热路径缓存同步（is_zh/notify 同一套纪律，审计 2.1i）
@@ -416,6 +408,12 @@ pub async fn save_settings(
         if let Some(v) = settings.remind_vibrate {
             persist_setting(&s, &dbc, "remind_vibrate", if v { "1" } else { "0" })?;
             changed.push("remindVibrate");
+        }
+        if let Some(v) = settings.group_dnd {
+            if valid_group_dnd(&v) {
+                persist_setting(&s, &dbc, "group_dnd", &v)?;
+                changed.push("groupDnd");
+            }
         }
         if let Some(v) = settings.language {
             if LANGUAGES.contains(&v.as_str()) {
@@ -468,43 +466,13 @@ pub async fn save_settings(
     Ok(())
 }
 
-/// 恢复默认设置：清除所有用户可配置设置（外观、昵称、头像、网卡、缓存策略等）。
-/// 保留 device_id、x25519_secret、ed25519_secret、好友列表、聊天记录。
+/// 恢复默认设置：只清非身份偏好；昵称、头像、身份、好友与聊天明确保留。
 #[tauri::command(async)]
 pub fn reset_settings(
     state: State<'_, Arc<AppState>>,
     window: tauri::WebviewWindow,
 ) -> Result<(), String> {
-    let dbc = state.inner().db.lock().unwrap_or_else(|e| e.into_inner());
-    for key in SETTINGS_KEYS.iter().chain([
-        &RETENTION_KEY,
-        &MAX_BYTES_KEY,
-        &"bt_enabled",
-        // 公网中转（ADR-0020）：恢复默认时一并清掉，包括口令。
-        // 留着它比清掉更糟 —— 用户点"恢复默认"后机器上仍存着一个通往公网的准入口令，
-        // 而界面上已经看不到这个功能在哪儿配的。清掉的代价是重新填一次。
-        &RELAY_ENABLED_KEY,
-        &RELAY_SERVER_KEY,
-        &RELAY_TOKEN_KEY,
-        &"chat_peer_styles",
-        &"nickname",
-        &"avatar",
-        // 左栏「外部链接」也属于用户配置：恢复默认一并清掉。
-        &EXTERNAL_LINKS_KEY,
-    ]) {
-        remove_setting(state.inner(), &dbc, key)?;
-    }
-    // 「恢复默认」也清掉了 relay_policy / relay_allowlist ⇒ 内存缓存必须回到默认（All），
-    // 否则用户点了恢复默认、行为却还是旧的限制策略（要重启才生效）。
-    drop(dbc);
-    state.set_relay_policy_config(crate::mesh::relay_policy::RelayConfig::default());
-    // 热路径缓存同理（审计 2.1i）：language / notify_enabled 已被删除，
-    // 缓存必须回到未加载态，下次读取从库回填默认值。
-    state.invalidate_hot_setting_cache();
-    // 「恢复默认」把大部分键**删掉**了（不是写成某个值），逐一送 patch 反而容易漏；
-    // 用 `"*"` 明确表示"全量都变了" —— 接收方做一次完整重拉（一次性动作，不心疼）。
-    state.notify_settings_changed(&["*"], Some(window.label()), json!({}));
-    Ok(())
+    crate::commands::reset_nonidentity_settings(state.inner(), window.label())
 }
 
 /// 广播本机聊天样式到所有已连接节点（样式变更即调用，对方设备与好友同步收到）。

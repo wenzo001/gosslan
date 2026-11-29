@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gosslan external-link fixture</title>
+    <style>
+      body { font: 14px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; }
+      label { display: block; margin-top: .75rem; }
+      input, textarea { box-sizing: border-box; width: 100%; padding: .5rem; }
+      button { margin: .25rem .5rem .25rem 0; padding: .5rem .75rem; }
+      code { overflow-wrap: anywhere; }
+    </style>
+  </head>
+  <body>
+    <h1>External-link window fixture</h1>
+    <p>
+      Serve this file through an HTTPS reverse proxy whose exact origin/base path is
+      supplied as <code>GOSSLAN_APP_LINK_BASE_URL</code> at Rust build time. Over plain
+      HTTP the narrow bridge is intentionally absent; manual <code>gosslan://</code>
+      navigation still exercises the existing confirmation flow.
+    </p>
+    <p id="location"></p>
+    <p id="bridge-status"></p>
+
+    <label>URL <input id="url" value="https://example.test/article" /></label>
+    <label>Title <input id="title" value="Fixture title" /></label>
+    <label>Text <textarea id="text">Fixture text</textarea></label>
+    <button id="share" type="button">Share through narrow bridge</button>
+    <button id="manual-share" type="button">Manual custom-scheme share</button>
+
+    <h2>Navigation / new-window probes</h2>
+    <button id="popup" type="button">window.open HTTP(S)</button>
+    <button id="other-protocol" type="button">window.open mailto (confirm)</button>
+    <button id="spa-outside" type="button">SPA leave trusted path</button>
+    <button id="spa-inside" type="button">SPA re-enter trusted path</button>
+
+    <script>
+      function refreshStatus() {
+        document.querySelector("#location").textContent = location.href;
+        document.querySelector("#bridge-status").textContent =
+          typeof window.gosslanShare?.share === "function"
+            ? "narrow bridge available"
+            : "narrow bridge unavailable on this origin/path";
+      }
+      document.querySelector("#share").addEventListener("click", () => {
+        refreshStatus();
+        window.gosslanShare.share({
+          url: document.querySelector("#url").value,
+          title: document.querySelector("#title").value,
+          text: document.querySelector("#text").value,
+        });
+      });
+      document.querySelector("#manual-share").addEventListener("click", () => {
+        const query = new URLSearchParams({
+          url: document.querySelector("#url").value,
+          title: document.querySelector("#title").value,
+          text: document.querySelector("#text").value,
+        });
+        location.href = "gosslan://share?" + query.toString();
+      });
+      document.querySelector("#popup").addEventListener("click", () => {
+        window.open("https://example.test/popup", "_blank");
+      });
+      document.querySelector("#other-protocol").addEventListener("click", () => {
+        window.open("mailto:fixture@example.test", "_blank");
+      });
+      document.querySelector("#spa-outside").addEventListener("click", () => {
+        history.pushState({}, "", "/outside");
+        refreshStatus();
+      });
+      document.querySelector("#spa-inside").addEventListener("click", () => {
+        history.pushState({}, "", "/gosslan/fixture");
+        refreshStatus();
+      });
+      window.addEventListener("popstate", refreshStatus);
+      refreshStatus();
+    </script>
+  </body>
+</html>

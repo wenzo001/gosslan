@@ -150,7 +150,7 @@
 | 个人资料：昵称自动保存、头像上传/预设 | `ProfileSection.vue` | `DesktopSettings`、`MobileMe` | 画板 |
 | 语言与地区 | `GeneralSection.vue` | `DesktopSettings` | 画板 |
 | 外观：跟随系统/浅/深、主题色、字体 | `AppearanceSection.vue` | `DesktopSettings`、`MobileSettingsSection` | 画板 |
-| 聊天样式：字号 5 档、气泡配色 6 套、环境动效、减少透明度 | `ChatStyleSection.vue` | `DesktopSettings`、`MobileSettingsSection` | 画板 |
+| 聊天样式：字号 5 档、气泡配色 6 套 | `ChatStyleSection.vue` | `DesktopSettings`、`MobileSettingsSection` | 画板 |
 | 通知：开关、内容隐私、测试 | `NotificationSection.vue` | `DesktopSettings`、`MobileSettings` | 画板 |
 | 网络：局域网/蓝牙开关、重连、routed、relay 策略/白名单/自建服务器 | `NetworkSection.vue` | `DesktopSettings`、`MobileSettings` | 画板 |
 | 存储：保留/配额/目录/导出/清理/统计 | `StorageSection.vue` | `DesktopSettings`、`MobileSettings` | 画板 |

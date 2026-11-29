@@ -84,3 +84,46 @@ test("LogViewer：virtualizer 依赖的 mergedRows 必须先于 useVirtualizer �
   assert.ok(rowsAt < virtualAt, "rows 必须先于 useVirtualizer 声明");
   assert.ok(mergedAt < virtualAt, "mergedRows 必须先于 useVirtualizer 声明（dev 立即求值 count）");
 });
+
+test("LogViewer：顶部跟随与 prepend 锚定接到纯状态机和稳定 key+offset 恢复", () => {
+  assert.match(SHELL, /reduceLogFollowLatest\(/, "跟随意图必须走可单测状态机");
+  assert.match(SHELL, /resolveLogAnchorScrollTop\(/, "prepend 必须按 key+offset 恢复");
+  assert.match(SHELL, /normalizeLogAnchorOffset\(hit\.top, contentInsetTop\)/, "DOM 锚点必须扣掉 OverlayScroll content padding");
+  assert.match(SHELL, /anchorTo:\s*"end"/, "虚拟器先按当前可见行锚定");
+  assert.match(SHELL, /source:\s*"user"/, "只有真实用户滚动能改跟随状态");
+  assert.match(SHELL, /@click="backToTop"/, "回到顶部是显式用户动作");
+  assert.doesNotMatch(SHELL, /const selectedRow = computed\(/, "详情不能再从轮询后的 mergedRows 现算");
+});
+
+test("LogViewer：详情点选即冻结快照，过滤隐藏只提示不销毁", () => {
+  assert.match(SHELL, /captureLogDetailSnapshot\(row, index \+ 1, Date\.now\(\)\)/);
+  assert.ok((SHELL.match(/:row="selectedSnapshot"/g) ?? []).length >= 3, "两种外壳都必须渲染同一份不可变快照");
+  assert.ok((SHELL.match(/:hidden="selectedHidden"/g) ?? []).length >= 3, "隐藏选中行时详情仍保留并显示提示");
+  const detail = read("LogDetailPanel.vue");
+  assert.match(detail, /row:\s*LogDetailSnapshot/);
+  assert.match(detail, /data-log-detail-hidden-notice/);
+  assert.match(detail, /data-log-detail-line-number/);
+  assert.match(detail, /data-log-detail-captured-time/);
+});
+
+test("LogViewer：真实浏览器探针可读跟随、锚点、scrollTop 与详情快照身份", () => {
+  for (const hook of [
+    "data-log-follow",
+    "data-log-anchor-key",
+    "data-log-scroll-top",
+    "data-log-back-to-top",
+    "data-log-follow-status",
+  ]) {
+    assert.ok(SHELL.includes(hook), `缺少浏览器可验证钩子 ${hook}`);
+  }
+  const detail = read("LogDetailPanel.vue");
+  for (const hook of [
+    "data-log-detail-key",
+    "data-log-detail-line",
+    "data-log-detail-count",
+    "data-log-detail-timestamp",
+    "data-log-detail-captured-at",
+  ]) {
+    assert.ok(detail.includes(hook), `缺少详情快照钩子 ${hook}`);
+  }
+});

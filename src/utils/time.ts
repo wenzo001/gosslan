@@ -37,6 +37,17 @@ export function fmtDateTime(ts: number): string {
   return dayjs(ts).format("YYYY-MM-DD HH:mm:ss");
 }
 
+/** 给人看的绝对时间：固定 `YYYY-MM-DD HH:mm`，中英与各 WebView 区域设置都同形。 */
+export function fmtDateTimeMinute(ts: number): string {
+  return dayjs(ts).format("YYYY-MM-DD HH:mm");
+}
+
+/** 相对日期里的短日期：同年 `MM-DD`，跨年补回 `YYYY-MM-DD`，避免把去年读成今年。 */
+export function fmtShortDate(ts: number, now: number = Date.now()): string {
+  const d = dayjs(ts);
+  return d.isSame(dayjs(now), "year") ? d.format("MM-DD") : d.format("YYYY-MM-DD");
+}
+
 /** 仅时刻（日志行、蓝牙扫描时间）。 */
 export function fmtClock(ts: number): string {
   return dayjs(ts).format("HH:mm:ss");
@@ -71,7 +82,7 @@ export function fmtTodoTime(ts: number | null | undefined, now: number = Date.no
   if (!ts) return "";
   const d = dayjs(ts);
   const n = dayjs(now);
-  return d.isSame(n, "day") ? d.format("HH:mm") : d.format("YYYY-MM-DD HH:mm");
+  return d.isSame(n, "day") ? d.format("HH:mm") : fmtDateTimeMinute(ts);
 }
 
 /**

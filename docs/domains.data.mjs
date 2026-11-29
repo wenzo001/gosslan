@@ -178,13 +178,13 @@ export default {
         // J1-4b（2026-11-21）：用户数据全量备份——加密外壳（user_backup.rs）与命令层
         // （VACUUM INTO + 信封明文化 + pending 替换）。备份里
         // 直接持/搬 RP 私钥（导出时解信封）与身份私钥（整库快照天然含 settings 两行）。
-        "src-tauri/src/user_backup.rs", "src-tauri/src/commands/user_backup.rs",
+        "src-tauri/src/user_backup.rs", "src-tauri/src/backup_scope.rs", "src-tauri/src/commands/user_backup.rs",
         "src-tauri/src/incoming_share.rs", "src-tauri/src/rp_key_store.rs", "src-tauri/src/rp_key_store",
         "src-tauri/src/commands/bots.rs"],
       invariants: [],
       activeHome: "src-tauri/src/device_auth.rs", // 单家：协议核心；命令在装配层、绑定表在 persistence、UI 在 presentation
       enforce: false,
-      consumes: ["observability", "identity", "persistence", "platform"], // observability: error_codes；identity: RP 私钥能力封装（crypto::RpKey）；persistence: 导出/恢复要读写 rp_device_bindings；platform: 2026-11-15 平台密钥库的 Android 后端走 JNI 桥（jni_method::kotlin_method，platform 域）
+      consumes: ["observability", "identity", "persistence", "platform", "files"], // observability: error_codes；identity: RP 私钥能力封装（crypto::RpKey）；persistence: 导出/恢复要读写 rp_device_bindings；platform: 2026-11-15 平台密钥库的 Android 后端走 JNI 桥（jni_method::kotlin_method，platform 域）；files: backup_scope.rs 在派生的部分备份库里建内容台账 schema
       notes:
         "外部分享入口（2026-11-14）：`gosslan://share?…` 内联内容 → 内存排队 → 面板选会话后由用户显式发送；不联网、不落库、不发消息。外部应用（RP）把本安装绑定为可信设备：RP 专属 Ed25519 密钥（**不复用 P2P 身份钥**，避免跨站关联）+ pairwise subject + 强制确认 UI。与核心 P2P 身份隔离，不触好友/传输/身份锚点。Phase 2 客户端最小绑定；RP 后端在外部，契约 mock 驱动。私钥不过 UI 边界（INV-P18 延伸）。真机深链唤起与系统协议注册 NOT RUN。",
     },
@@ -205,7 +205,7 @@ export default {
       secondHome: "src-tauri/src/discovery",
       secondHomeStatus: "配置解析（活）",
       enforce: false,
-      consumes: ["routing", "messaging", "transport", "observability", "persistence"], // 实测:discovery/* 用 mesh(→routing) + protocol(→messaging)；旧家 network/discovery.rs 还用 network::transport(→transport)
+      consumes: ["routing", "messaging", "transport", "observability", "persistence", "identity"], // 实测:discovery/* 用 mesh(→routing) + protocol(→messaging)；旧家 network/discovery.rs 还用 network::transport(→transport)；random_key 来自 identity
       // ↑ 第 4 项是 5.15.26（DUP-03 墙上时钟收一家）加的：`sweep_peers` 要的"现在几点"改从
       // `logging::now_ms` 这一个家取。当时棘轮当场报「内联跨域引用对数 7 超过上限 6」——
       // 它盯的是**判据看不见的写法**（内联 `crate::logging::…` 且本域没有任何对应的 use），
@@ -503,6 +503,7 @@ export default {
       tier: "L2",
       paths: [
         "src-tauri/src/menu.rs", // macOS 专属（模块级 cfg，lib.rs:29）
+        "src-tauri/src/external_link_window.rs", // 桌面外链窗：远程页面隔离、精确来源桥与系统浏览器交接
         "src-tauri/src/tray.rs",
         "src-tauri/src/restart.rs", // 一键重启入口（托盘/横幅共用；销毁单实例锁 + 有界收尾 + re-exec）
         "src-tauri/src/macos_window.rs", // macOS 专属（lib.rs:40）
@@ -530,7 +531,7 @@ export default {
       ],
       activeHome: "src-tauri/src/menu.rs",
       enforce: false,
-      consumes: ["persistence", "messaging"], // user_dirs.rs 用 db；tray.rs 取协议里的版本号做 tooltip（与「关于」页同一份 current_app_version）；notifications.rs 仅引用 state(装配)；android_open/jni_method 互引(同域)
+      consumes: ["persistence", "messaging", "device-auth"], // user_dirs.rs 用 db；tray.rs 取协议里的版本号做 tooltip（与「关于」页同一份 current_app_version）；notifications.rs 仅引用 state(装配)；android_open/jni_method 互引(同域)；external_link_window.rs 复用 share_protocol 的分享/认证深链解析
       notes:
         "按平台分：menu / macos_bookmark / macos_window 是 macOS 专属（模块级 `#[cfg(target_os = \"macos\")]`）；win_shortcut 是 Windows 专属（`reconcile_once` 走 `#[cfg(windows)]`，纯解析/判据在测试构建下跨平台）；android_open / jni_method 是 Android 专属（整个模块 cfg 掉）；android_background 也只做 Android 的桥，但**模块本身不加 cfg** —— 它给非 Android 目标留了三个空实现，好让 network/ 与 commands/ 的调用点一处 cfg 都不写（见该文件头第 3 条与 ADR-0022）。这些平台差异正是 Phase 2/4 两条腿存在的原因。",
     },

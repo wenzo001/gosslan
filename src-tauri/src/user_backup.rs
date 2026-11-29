@@ -36,6 +36,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand_core::RngCore;
 use rusqlite::OptionalExtension;
 use std::io::{Read, Write};
+use std::path::Path;
 
 use crate::error_codes::{self, coded};
 
@@ -362,11 +363,15 @@ pub fn validate_sqlite_bytes(db_bytes: &[u8]) -> Result<(), String> {
 
 pub const V2_MANIFEST_PATH: &str = "manifest.json";
 pub const V2_DATABASE_PATH: &str = "database.enc";
-pub const V2_FORMAT_VERSION: u32 = 1;
+pub const V2_FORMAT_VERSION: u32 = 3;
+pub const V2_MEDIA_PREFIX: &str = "media/";
 pub const MAX_STICKER_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_STICKER_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 // 数据库 + 表情明文上限，外加加密认证头、tar 块与 1 MiB 清单的余量。
-pub const MAX_ARCHIVE_BYTES: u64 = MAX_DB_BYTES + MAX_STICKER_TOTAL_BYTES + 64 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: u64 = MAX_DB_BYTES
+    + MAX_STICKER_TOTAL_BYTES
+    + crate::backup_scope::MAX_BACKUP_MEDIA_TOTAL_BYTES
+    + 64 * 1024 * 1024;
 pub const MAX_STICKER_COUNT: usize = 10_000;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const STICKER_MAGIC: &[u8; 8] = b"GSTICKER";
@@ -411,6 +416,12 @@ pub struct BackupManifest {
     pub version: u32,
     pub database: FileManifest,
     pub stickers: Vec<StickerManifest>,
+    #[serde(default)]
+    pub scope: Option<crate::backup_scope::BackupScope>,
+    #[serde(default)]
+    pub scope_details: Option<crate::backup_scope::ScopeManifest>,
+    #[serde(default)]
+    pub media: Vec<crate::backup_scope::MediaManifest>,
 }
 
 pub struct StickerInput {
@@ -436,6 +447,8 @@ pub struct RestoredSticker {
 pub struct RestoredV2 {
     pub db_bytes: Vec<u8>,
     pub stickers: std::collections::BTreeMap<String, RestoredSticker>,
+    pub scope: crate::backup_scope::BackupScope,
+    pub scope_details: Option<crate::backup_scope::ScopeManifest>,
     #[cfg(test)]
     pub _tempdir: Option<tempfile::TempDir>,
 }
@@ -463,12 +476,6 @@ fn check_manifest_file(file: &FileManifest, data: &[u8], what: &str) -> Result<(
 
 fn seal_sticker(cid: &str, data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
     validate_cid(cid)?;
-    if data.len() as u64 > MAX_STICKER_BYTES {
-        return Err(coded(
-            error_codes::RP_KEY_BACKUP_TOO_LARGE,
-            "表情文件超过 32 MiB 上限",
-        ));
-    }
     let mut nonce = [0u8; NONCE_LEN];
     use rand_core::RngCore;
     rand_core::OsRng.fill_bytes(&mut nonce);
@@ -524,6 +531,7 @@ fn open_sticker(bytes: &[u8], expected_cid: &str, key: &[u8; 32]) -> Result<Vec<
 
 /// 流式写 v2：同一时刻只保留一张表情明文/密文，清单最后写。
 /// 数据库仍沿用既有整库加密快照；表情由调用方按需从磁盘读取。
+#[allow(clippy::too_many_arguments)] // 容器写入的输入面保持显式，打包结构体只会藏住格式边界
 pub fn write_v2_archive<W: Write, F>(
     db_bytes: Vec<u8>,
     mut out: W,
@@ -531,6 +539,9 @@ pub fn write_v2_archive<W: Write, F>(
     params: KdfParams,
     salt: [u8; SALT_LEN],
     sticker_count: usize,
+    scope: crate::backup_scope::BackupScope,
+    scope_details: Option<crate::backup_scope::ScopeManifest>,
+    media: Vec<crate::backup_scope::MediaInput>,
     mut sticker_at: F,
 ) -> Result<usize, String>
 where
@@ -549,11 +560,29 @@ where
     let mut seen = std::collections::BTreeSet::new();
     let mut total = 0u64;
     let mut manifest_stickers = Vec::with_capacity(sticker_count);
+    let mut manifest_media = Vec::with_capacity(media.len());
+    let mut media_total = 0u64;
+    let mut written_media = std::collections::BTreeSet::new();
     let mut ar = tar::Builder::new(&mut out);
     append_tar_file(&mut ar, V2_DATABASE_PATH, &database)?;
     for index in 0..sticker_count {
         let sticker = sticker_at(index)?;
         validate_cid(&sticker.cid)?;
+        if sticker.data.len() as u64 > MAX_STICKER_BYTES
+            || sticker
+                .runtime
+                .as_ref()
+                .is_some_and(|data| data.len() as u64 > MAX_STICKER_BYTES)
+            || sticker
+                .thumbnail
+                .as_ref()
+                .is_some_and(|data| data.len() as u64 > MAX_STICKER_BYTES)
+        {
+            return Err(coded(
+                error_codes::RP_KEY_BACKUP_TOO_LARGE,
+                "表情文件超过 32 MiB 上限",
+            ));
+        }
         if !seen.insert(sticker.cid.clone()) {
             return Err(backup_error(format!("表情 cid 重复：{}", sticker.cid)));
         }
@@ -595,10 +624,57 @@ where
             runtime: sticker.runtime.as_ref().map(|data| file_manifest(data)),
         });
     }
+    for media in media {
+        validate_cid(&media.id)?;
+        if media.sha256 != media.id
+            || media.extension.is_empty()
+            || !media.extension.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(backup_error("媒体清单的哈希或扩展名无效"));
+        }
+        if written_media.insert(media.id.clone()) {
+            let file = std::fs::File::open(&media.original_path).map_err(|e| {
+                backup_error(format!("读取引用媒体失败 {}: {e}", media.original_path))
+            })?;
+            let data = read_bounded_entry(
+                &mut std::io::BufReader::new(file),
+                crate::backup_scope::MAX_BACKUP_MEDIA_FILE_BYTES,
+            )?;
+            let expected = FileManifest {
+                size: media.size,
+                sha256: media.sha256.clone(),
+            };
+            check_manifest_file(&expected, &data, "引用媒体")?;
+            media_total = media_total
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| backup_error("引用媒体总大小溢出"))?;
+            if media_total > crate::backup_scope::MAX_BACKUP_MEDIA_TOTAL_BYTES {
+                return Err(coded(
+                    error_codes::RP_KEY_BACKUP_TOO_LARGE,
+                    "引用媒体总大小超过上限",
+                ));
+            }
+            append_tar_file(
+                &mut ar,
+                &format!("{V2_MEDIA_PREFIX}{}.enc", media.id),
+                &seal_sticker(&media.id, &data, &key)?,
+            )?;
+        }
+        manifest_media.push(crate::backup_scope::MediaManifest {
+            id: media.id,
+            original_path: media.original_path,
+            size: media.size,
+            sha256: media.sha256,
+            extension: media.extension,
+        });
+    }
     let manifest = BackupManifest {
         version: V2_FORMAT_VERSION,
         database: file_manifest(&database),
         stickers: manifest_stickers,
+        scope: Some(scope),
+        scope_details,
+        media: manifest_media,
     };
     let manifest_bytes =
         serde_json::to_vec(&manifest).map_err(|e| backup_error(format!("清单编码失败: {e}")))?;
@@ -630,6 +706,17 @@ fn build_v2_archive(
         params,
         salt,
         stickers.len(),
+        crate::backup_scope::BackupScope::Full,
+        Some(crate::backup_scope::ScopeManifest {
+            scope: crate::backup_scope::BackupScope::Full,
+            owner_device_id: None,
+            tables: Default::default(),
+            media: Vec::new(),
+            media_omitted: Vec::new(),
+            rp_bindings: 0,
+            rp_unportable: 0,
+        }),
+        Vec::new(),
         |i| {
             let s = &stickers[i];
             Ok(StickerInput {
@@ -720,6 +807,8 @@ pub fn open_v2_archive_file(
             MAX_DB_BYTES + HEADER_LEN as u64 + 16
         } else if path == V2_MANIFEST_PATH {
             MAX_MANIFEST_BYTES
+        } else if path.starts_with(V2_MEDIA_PREFIX) {
+            crate::backup_scope::MAX_BACKUP_MEDIA_FILE_BYTES + STICKER_HEADER_LEN as u64 + 1024
         } else if path.starts_with("stickers/") {
             MAX_STICKER_BYTES + STICKER_HEADER_LEN as u64 + 1024
         } else {
@@ -753,7 +842,28 @@ pub fn open_v2_archive_file(
     let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| backup_error(format!("备份清单无效：{e}")))?;
     if manifest.version != V2_FORMAT_VERSION {
-        return Err(backup_error("不支持的 v2 清单版本"));
+        if matches!(manifest.version, 1 | 2)
+            && manifest.scope.is_none()
+            && manifest.media.is_empty()
+        {
+            // 旧 v1/v2 全量包继续可读；它们没有分层范围，绝不猜成部分备份。
+        } else {
+            return Err(backup_error(
+                "不支持的 v2 清单版本（旧应用会明确拒绝分层格式）",
+            ));
+        }
+    } else if manifest.scope.is_none() || manifest.scope_details.is_none() {
+        return Err(backup_error("分层备份缺少范围清单"));
+    }
+    let scope = manifest
+        .scope
+        .unwrap_or(crate::backup_scope::BackupScope::Full);
+    if manifest
+        .scope_details
+        .as_ref()
+        .is_some_and(|d| d.scope != scope)
+    {
+        return Err(backup_error("备份范围与范围清单不一致"));
     }
     if manifest.stickers.len() > MAX_STICKER_COUNT {
         return Err(backup_error("表情数量超过上限"));
@@ -836,6 +946,71 @@ pub fn open_v2_archive_file(
             },
         );
     }
+    let mut media_paths = std::collections::BTreeMap::new();
+    let mut media_db_paths = std::collections::BTreeMap::new();
+    let mut media_blob_paths = std::collections::BTreeMap::new();
+    let mut media_meta = std::collections::BTreeMap::new();
+    let mut media_total = 0u64;
+    let final_media_dir = final_stickers_dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(staging)
+        .join("media");
+    let media_dir = staging.join("media");
+    std::fs::create_dir_all(&media_dir)
+        .map_err(|e| backup_error(format!("创建媒体恢复目录失败: {e}")))?;
+    for media in &manifest.media {
+        validate_cid(&media.id)?;
+        if media.sha256 != media.id
+            || media.extension.is_empty()
+            || !media.extension.bytes().all(|b| b.is_ascii_alphanumeric())
+            || media_paths.contains_key(&media.original_path)
+        {
+            return Err(backup_error("媒体清单无效或原始路径重复"));
+        }
+        let expected = FileManifest {
+            size: media.size,
+            sha256: media.sha256.clone(),
+        };
+        let path = if let Some(existing) = media_blob_paths.get(&media.id).cloned() {
+            if media_meta.get(&media.id) != Some(&expected) {
+                return Err(backup_error("同一媒体 id 的清单绑定不一致"));
+            }
+            let path = media_dir.join(format!("{}.{}", media.id, media.extension));
+            if path != existing {
+                std::fs::copy(&existing, &path)
+                    .map_err(|e| backup_error(format!("复制引用媒体失败: {e}")))?;
+            }
+            path
+        } else {
+            let encrypted_path = encrypted
+                .remove(&format!("{V2_MEDIA_PREFIX}{}.enc", media.id))
+                .ok_or_else(|| backup_error(format!("缺少引用媒体：{}", media.id)))?;
+            let data = decrypt_media_file(&encrypted_path, &media.id, &key)?;
+            check_manifest_file(&expected, &data, "引用媒体")?;
+            media_total = media_total
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| backup_error("引用媒体总大小溢出"))?;
+            if media_total > crate::backup_scope::MAX_BACKUP_MEDIA_TOTAL_BYTES {
+                return Err(coded(
+                    error_codes::RP_KEY_BACKUP_TOO_LARGE,
+                    "引用媒体总大小超过上限",
+                ));
+            }
+            let path = media_dir.join(format!("{}.{}", media.id, media.extension));
+            std::fs::write(&path, &data)
+                .map_err(|e| backup_error(format!("写入引用媒体失败: {e}")))?;
+            let _ = std::fs::remove_file(&encrypted_path);
+            media_meta.insert(media.id.clone(), expected);
+            media_blob_paths.insert(media.id.clone(), path.clone());
+            path
+        };
+        media_paths.insert(media.original_path.clone(), path.clone());
+        media_db_paths.insert(
+            media.original_path.clone(),
+            final_media_dir.join(format!("{}.{}", media.id, media.extension)),
+        );
+    }
     if !encrypted.is_empty() {
         return Err(backup_error(format!(
             "备份包含清单外条目：{:?}",
@@ -849,9 +1024,12 @@ pub fn open_v2_archive_file(
         final_stickers_dir,
         &staging.join("restored.db"),
     )?;
+    let db_bytes = rewrite_media_paths(db_bytes, &media_db_paths)?;
     Ok(RestoredV2 {
         db_bytes,
         stickers,
+        scope,
+        scope_details: manifest.scope_details,
         #[cfg(test)]
         _tempdir: None,
     })
@@ -879,6 +1057,20 @@ fn decrypt_sticker_file(
     let bytes = read_bounded_entry(
         &mut std::io::BufReader::new(file),
         MAX_STICKER_BYTES + STICKER_HEADER_LEN as u64 + 1024,
+    )?;
+    open_sticker(&bytes, cid, key)
+}
+
+fn decrypt_media_file(
+    path: &std::path::Path,
+    cid: &str,
+    key: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|e| backup_error(format!("读取暂存媒体失败: {e}")))?;
+    let bytes = read_bounded_entry(
+        &mut std::io::BufReader::new(file),
+        crate::backup_scope::MAX_BACKUP_MEDIA_FILE_BYTES + STICKER_HEADER_LEN as u64 + 1024,
     )?;
     open_sticker(&bytes, cid, key)
 }
@@ -930,7 +1122,6 @@ fn open_v2_archive(
     Ok(restored)
 }
 
-#[cfg(test)]
 pub(crate) fn connection_from_bytes(bytes: &[u8]) -> Result<rusqlite::Connection, String> {
     use rusqlite::ffi;
     use rusqlite::serialize::OwnedData;
@@ -1131,6 +1322,146 @@ pub fn rewrite_restored_database(
     Ok(serialized)
 }
 
+/// 把选中行里的本机绝对路径改写成恢复目录。只改白名单列与 JSON 的 path 字段，
+/// 不扫描/改写其它文本，避免把用户正文里恰好相同的字符串也换掉。
+pub fn rewrite_media_paths(
+    db_bytes: Vec<u8>,
+    paths: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> Result<Vec<u8>, String> {
+    if paths.is_empty() {
+        return Ok(db_bytes);
+    }
+    let conn = connection_from_bytes(&db_bytes)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| backup_error(format!("媒体路径事务失败: {e}")))?;
+    for (table, column) in [
+        ("messages", "content"),
+        ("favorites", "content"),
+        ("favorites", "media_path"),
+        ("outbox", "payload"),
+        ("group_outbox", "payload"),
+        ("file_transfers", "path"),
+        ("file_outbox", "local_path"),
+        ("content_transfers", "path"),
+        ("download_events", "path"),
+    ] {
+        let exists = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if exists == 0 {
+            continue;
+        }
+        let key = if table == "messages" || table == "outbox" || table == "group_outbox" {
+            "msg_id"
+        } else if table == "favorites" {
+            "id"
+        } else if table == "file_outbox" {
+            "transfer_id"
+        } else if matches!(table, "content_transfers" | "download_events") {
+            "cid"
+        } else {
+            "id"
+        };
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT {key}, {column} FROM {table} WHERE {column} IS NOT NULL"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        for (id, old) in rows {
+            let replacement = if matches!(column, "content" | "payload") {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&old) else {
+                    continue;
+                };
+                rewrite_json_paths(value, paths).map(|v| {
+                    if v.is_null() {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    }
+                })
+            } else {
+                Ok(paths.get(&old).map(|p| p.to_string_lossy().into_owned()))
+            };
+            if let Ok(Some(new)) = replacement {
+                tx.execute(
+                    &format!("UPDATE {table} SET {column}=?1 WHERE {key}=?2"),
+                    rusqlite::params![new, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|e| backup_error(format!("提交媒体路径失败: {e}")))?;
+    let bytes = conn
+        .serialize(rusqlite::DatabaseName::Main)
+        .map_err(|e| e.to_string())?
+        .to_vec();
+    Ok(bytes)
+}
+
+fn rewrite_json_paths(
+    value: serde_json::Value,
+    paths: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> Result<serde_json::Value, String> {
+    fn walk(
+        value: serde_json::Value,
+        paths: &std::collections::BTreeMap<String, std::path::PathBuf>,
+        changed: &mut bool,
+    ) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(s) => {
+                if let Some(path) = paths.get(&s) {
+                    *changed = true;
+                    serde_json::Value::String(path.to_string_lossy().into_owned())
+                } else {
+                    serde_json::Value::String(s)
+                }
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| {
+                        let replace = matches!(
+                            k.as_str(),
+                            "path" | "file_path" | "local_path" | "media_path" | "original_path"
+                        );
+                        if replace {
+                            (k, walk(v, paths, changed))
+                        } else {
+                            (k, v)
+                        }
+                    })
+                    .collect(),
+            ),
+            serde_json::Value::Array(values) => serde_json::Value::Array(
+                values
+                    .into_iter()
+                    .map(|v| walk(v, paths, changed))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    let mut changed = false;
+    let out = walk(value, paths, &mut changed);
+    if changed {
+        Ok(out)
+    } else {
+        Err("未命中媒体路径".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,6 +1617,45 @@ mod tests {
             ar.finish().unwrap();
         }
         out
+    }
+
+    #[test]
+    fn referenced_media_uses_the_media_limit_not_the_sticker_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bin");
+        let data = vec![7u8; MAX_STICKER_BYTES as usize + 1];
+        std::fs::write(&path, &data).unwrap();
+        let sha = hash(&data);
+        let mut out = Vec::new();
+        write_v2_archive(
+            b"db".to_vec(),
+            &mut out,
+            PW,
+            KdfParams::default(),
+            [9u8; SALT_LEN],
+            0,
+            crate::backup_scope::BackupScope::Full,
+            Some(crate::backup_scope::ScopeManifest {
+                scope: crate::backup_scope::BackupScope::Full,
+                owner_device_id: None,
+                tables: Default::default(),
+                media: Vec::new(),
+                media_omitted: Vec::new(),
+                rp_bindings: 0,
+                rp_unportable: 0,
+            }),
+            vec![crate::backup_scope::MediaInput {
+                id: sha.clone(),
+                original_path: path.to_string_lossy().into_owned(),
+                size: data.len() as u64,
+                sha256: sha,
+                extension: "bin".into(),
+            }],
+            |_| unreachable!("没有表情"),
+        )
+        .unwrap();
+        let entries = archive_entries(&out);
+        assert!(entries.keys().any(|path| path.starts_with(V2_MEDIA_PREFIX)));
     }
 
     #[test]

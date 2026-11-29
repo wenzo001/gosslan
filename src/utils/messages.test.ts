@@ -16,6 +16,7 @@ import {
   furthestStatus,
   mergeMessages,
   messageMentionsAll,
+  messageDirectlyMentionsMe,
   messageMentionsMe,
   messageMentionsName,
   normalizeSendState,
@@ -1023,6 +1024,25 @@ test("@我：@所有人 与 id 名单互不干扰，两条路各自都能点亮"
     name: "周工",
   }), true);
   assert.equal(messageMentionsMe(msg({ content: "@所有人 开会", mention_ids: ["dev-c"] }), {
+    id: "dev-b",
+    name: "周工",
+  }), true);
+});
+
+test("明确 @我：@所有人不穿透，id 三态与昵称兜底保持同源", () => {
+  assert.equal(messageDirectlyMentionsMe(msg({ content: "@所有人 开会", mention_ids: ["dev-b"] }), {
+    id: "dev-b",
+    name: "周工",
+  }), false);
+  assert.equal(messageDirectlyMentionsMe(msg({ content: "@周工 在吗", mention_ids: ["dev-b"] }), {
+    id: "dev-b",
+    name: "周工",
+  }), true);
+  assert.equal(messageDirectlyMentionsMe(msg({ content: "@周工 在吗", mention_ids: [] }), {
+    id: "dev-b",
+    name: "周工",
+  }), false);
+  assert.equal(messageDirectlyMentionsMe(msg({ content: "@周工 在吗", mention_ids: null }), {
     id: "dev-b",
     name: "周工",
   }), true);

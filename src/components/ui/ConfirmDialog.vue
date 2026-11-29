@@ -24,8 +24,9 @@ const props = withDefaults(
     danger?: boolean;
     busy?: boolean;
     busyLabel?: string;
+    confirmDisabled?: boolean;
   }>(),
-  { body: "", items: () => [], note: "", danger: true, busy: false, busyLabel: "" },
+  { body: "", items: () => [], note: "", danger: true, busy: false, busyLabel: "", confirmDisabled: false },
 );
 
 const emit = defineEmits<{ (e: "cancel"): void; (e: "confirm"): void }>();
@@ -50,13 +51,13 @@ function onCancel() {
         <SecondaryBtn size="large" :disabled="busy" @click="onCancel">
           {{ t("common.cancel") }}
         </SecondaryBtn>
-        <DangerBtn v-if="danger" size="large" :disabled="busy" @click="emit('confirm')">
+        <DangerBtn v-if="danger" size="large" :disabled="busy || confirmDisabled" @click="emit('confirm')">
           <span class="inline-flex items-center gap-1.5">
             <Spinner v-if="busy" size-class="h-4 w-4" decorative />
             {{ busy && busyLabel ? busyLabel : confirmLabel }}
           </span>
         </DangerBtn>
-        <PrimaryBtn v-else size="large" :disabled="busy" @click="emit('confirm')">
+        <PrimaryBtn v-else size="large" :disabled="busy || confirmDisabled" @click="emit('confirm')">
           <span class="inline-flex items-center gap-1.5">
           <Spinner v-if="busy" size-class="h-4 w-4" decorative />
           {{ busy && busyLabel ? busyLabel : confirmLabel }}

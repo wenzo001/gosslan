@@ -1040,11 +1040,11 @@ fn every_windows_sys_namespace_used_is_declared_as_a_feature() {
 /// 两个 helper 的体内（各 1 处），其余一律必须经过它们。
 #[test]
 fn settings_writes_go_through_the_named_code_helper() {
-    let src = include_str!("commands/settings.rs");
+    let src = concat!(include_str!("commands/settings.rs"), include_str!("commands/data_cleanup.rs"));
     assert_eq!(
         src.matches("persist_setting(").count(),
-        16,
-        "写设置的调用点数变了（含定义应为 16）⇒ 本判据分母要跟着改"
+        15,
+        "写设置的调用点数变了（含定义应为 15：移除 ambient/reduced-transparency 两项，新增 group-dnd 一项）⇒ 本判据分母要跟着改"
     );
     assert_eq!(
         src.matches("remove_setting(").count(),
@@ -1079,11 +1079,11 @@ fn settings_writes_go_through_the_named_code_helper() {
 /// 任何一步被删或挪到广播之后，用户都会看到「点了恢复默认、行为还是旧的」。
 #[test]
 fn reset_settings_refreshes_memory_before_broadcasting() {
-    let src = include_str!("commands/settings.rs");
+    let src = include_str!("commands/data_cleanup.rs");
     let body = src
-        .split("pub fn reset_settings(")
+        .split("pub fn reset_nonidentity_settings(")
         .nth(1)
-        .expect("reset_settings 不见了 ⇒ 判据锚点要跟着改");
+        .expect("reset_nonidentity_settings 不见了 ⇒ 判据锚点要跟着改");
     let end = body.find("\n}\n").unwrap_or(body.len());
     let body = &body[..end];
     let del = body

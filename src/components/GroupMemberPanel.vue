@@ -19,6 +19,7 @@ import { DropdownMenuItem } from "reka-ui";
 import ContextMenu from "@/components/ContextMenu.vue";
 import {
   TODO_STATUSES, TODO_STATUS_CLASS, TODO_STATUS_LABEL_KEY, foldTodos, isEffectivelyArchived, todoRowsLoadState, } from "@/utils/todos";
+import { useNowMs } from "@/utils/nowTick";
 import { errorText } from "@/composables/useErrorText";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
 import { MAX_ANNOUNCEMENT_CHARS, MAX_GROUP_NAME_CHARS } from "@/utils/validation";
@@ -31,6 +32,7 @@ import { api } from "@/api";
 import type { BotView } from "@/types";
 import { useOpenProfile } from "@/composables/useOpenProfile";
 import { createInitScope } from "@/utils/initScope";
+import SettingsToggle from "@/components/settings/SettingsToggle.vue";
 
 // ⚠️ defineProps 必须在所有读取 props 的逻辑**之前**（审计 P1）：
 // 此前 watch(..., {immediate:true}) 在 defineProps 之前执行 ⇒ setup 期间 TDZ ReferenceError
@@ -89,6 +91,20 @@ const app = useAppStore();
 const chat = useChatStore();
 const { memberProfile, myId } = useMemberProfile();
 const group = computed(() => chat.groups.find((g) => g.id === props.groupId) ?? null);
+const groupDnd = computed(() => !!props.groupId && !!app.groupDnd[props.groupId]);
+const groupDndPending = ref(false);
+async function toggleGroupDnd(enabled: boolean) {
+  if (!props.groupId || groupDndPending.value) return;
+  groupDndPending.value = true;
+  try {
+    const saved = await app.setGroupDnd(props.groupId, enabled);
+    if (saved) app.toast(t(enabled ? "conv.dndOnToast" : "conv.dndOffToast"), "success");
+  } catch (e) {
+    app.toastError(e, t("conv.dndFail"));
+  } finally {
+    groupDndPending.value = false;
+  }
+}
 
 /**
  * 任务分区的一行摘要：各状态计数 + 完成数。
@@ -116,9 +132,10 @@ const todoRowsState = computed(() =>
 );
 const todoRowsLoaded = computed(() => todoRowsState.value.status === "ready");
 const todoRowsError = computed(() => todoRowsState.value.error);
+const nowMs = useNowMs();
 const todoSummary = computed(() => {
   const rows = props.groupId ? chat.groupTodoRows[`group:${props.groupId}`] ?? [] : [];
-  const items = foldTodos(rows).filter((x) => !isEffectivelyArchived(x));
+  const items = foldTodos(rows).filter((x) => !isEffectivelyArchived(x, nowMs.value));
   const byStatus: Record<string, number> = {};
   for (const it of items) byStatus[it.status] = (byStatus[it.status] ?? 0) + 1;
   return { total: items.length, done: byStatus.done ?? 0, byStatus };
@@ -477,6 +494,19 @@ async function confirmAction() {
           </PrimaryBtn>
         </div>
         <p v-else class="px-3 py-2 text-sm text-[var(--gosslan-text)]">{{ group.name }}</p>
+      </div>
+
+      <div class="flex items-center justify-between gap-4 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-2">
+        <div class="min-w-0">
+          <div class="text-sm text-[var(--gosslan-text)]">{{ t("conv.dndOn") }}</div>
+          <div class="mt-0.5 text-xs text-[var(--gosslan-text-2)]">{{ t("conv.dnd.hint") }}</div>
+        </div>
+        <SettingsToggle
+          :model-value="groupDnd"
+          :label="t('conv.dndOn')"
+          :pending="groupDndPending"
+          @update:model-value="toggleGroupDnd"
+        />
       </div>
 
       <!-- 群公告：**群主看到编辑区，其他成员看到正文**（用户 2026-09-29 需求汇总八：

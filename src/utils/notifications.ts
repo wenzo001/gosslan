@@ -12,6 +12,8 @@ import type { MessageRecord } from "@/types";
 export interface QueuedNotice {
   count: number;
   last: MessageRecord;
+  directlyMentionsMe: boolean;
+  urgent: boolean;
 }
 
 /**
@@ -32,12 +34,25 @@ export function mergeNoticesInto(
     const cid = en.last.conv_id;
     const cur = queue.get(cid);
     if (!cur) {
-      queue.set(cid, { count: en.count, last: en.last });
+      queue.set(cid, { ...en });
       continue;
     }
     cur.count += en.count;
+    cur.directlyMentionsMe ||= en.directlyMentionsMe;
+    cur.urgent ||= en.urgent;
     if (en.last.ts > cur.last.ts) cur.last = en.last;
   }
+}
+
+export function noticePassesGroupDnd(
+  convId: string,
+  groupDnd: Record<string, boolean>,
+  directlyMentionsMe: boolean,
+  urgent: boolean,
+): boolean {
+  if (!convId.startsWith("group:")) return true;
+  const groupId = convId.slice("group:".length);
+  return !groupDnd[groupId] || directlyMentionsMe || urgent;
 }
 
 export interface NotificationBodyInput {

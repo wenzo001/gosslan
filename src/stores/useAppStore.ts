@@ -18,26 +18,6 @@ import {
   resolveDark,
   type AppearanceMode,
 } from "@/utils/appearance";
-import {
-  AMBIENT_STORAGE_KEY,
-  applyAmbientSetting,
-  isAmbientSetting,
-  readStoredAmbient,
-  readStoredAmbientRaw,
-  saveStoredAmbient,
-  type AmbientSetting,
-} from "@/utils/ambient";
-import {
-  readAmbientCapability,
-  watchAmbientCapability,
-  type AmbientCapability,
-} from "@/utils/ambientCapability";
-import {
-  applyReducedTransparency,
-  readStoredReducedTransparency,
-  resolveReducedTransparency,
-  saveStoredReducedTransparency,
-} from "@/utils/reducedTransparency";
 import { DEFAULT_CHAT_STYLE, fontPx, parsePeerStyle, type ChatStyleConfig } from "@/utils/chatStyle";
 import {
   t,
@@ -94,62 +74,6 @@ export const useAppStore = defineStore("app", () => {
 
   /** 外观模式（用户意图）。跟随系统时 dark 由系统偏好解析而来。 */
   const appearance = ref<AppearanceMode>(readStoredAppearance(safeStorageBackend));
-  /**
-   * 背景动效档位：`off` / `drift`（默认 drift，见 docs/design-language/ambient-motion.md）。
-   * 启动值先读 localStorage（与主题色/字体同一套"先本地后后端"），后端快照到了再覆盖。
-   * 档位解析只有一处（utils/ambient.ts 的 `resolveAmbient`）：软件显式 > 系统
-   * `prefers-reduced-motion` > 内置默认。系统「减少透明」**不**参与档位解析 ——
-   * 它只让玻璃退实底（2026-11-07 修正，见该文件头）。
-   */
-  const ambientMotion = ref<AmbientSetting>(readStoredAmbient());
-
-  /**
-   * 背景动效的**显式选择**：`null` = 从未设过（跟随系统 `prefers-reduced-motion`）。
-   * 与 `ambientMotion`（给界面显示的生效值）分开存，才能表达"没设过"与"设成了默认值"
-   * 是两件事 —— 三层优先级的第一层只认这里。见 utils/ambient.ts 文件头。
-   */
-  const ambientMotionExplicit = ref<AmbientSetting | null>(readStoredAmbientRaw());
-
-  /**
-   * 背景动效的**能力**（系统「透明效果」/ `backdrop-filter`），与用户选择分开存。
-   * 不可用时设置页置灰、显示为关，但 `ambientMotionExplicit` 一个字不改 ——
-   * 能力恢复后自动回到用户原来选的那一档（用户 2026-11-08 的原话：
-   * "别把用户主动选过和能力不支持混为一谈"）。
-   */
-  const ambientCapability = ref<AmbientCapability>(readAmbientCapability());
-
-  /** 能力变化后重算显示档位与 DOM 落档；**不写库**（能力不是用户选择）。 */
-  function syncAmbientCapability() {
-    ambientCapability.value = readAmbientCapability();
-    ambientMotion.value = readStoredAmbient(ambientCapability.value);
-    applyAmbientSetting(ambientMotionExplicit.value);
-  }
-
-  function setAmbientMotion(v: AmbientSetting) {
-    // 控件已经是 disabled，这里是第二道闸：任何其它入口（快捷指令/测试）也改不了无效档位。
-    if (!ambientCapability.value.available) return;
-    ambientMotion.value = v;
-    ambientMotionExplicit.value = v;
-    saveStoredAmbient(v);
-    applyAmbientSetting(v);
-    void persistSettings();
-  }
-
-  /**
-   * 「减少透明效果」的**显式选择**：`null` = 从未选过（跟随系统）。
-   * 展示值与生效值由 `reducedTransparency`（computed）解析；显式值才落库，
-   * 未选过时保持 `null`，重启后继续跟随系统（不会把系统值"固化"成用户选择）。
-   */
-  const reducedTransparencyExplicit = ref<boolean | null>(readStoredReducedTransparency());
-  const reducedTransparency = computed(() => resolveReducedTransparency(reducedTransparencyExplicit.value));
-
-  /** 设置页的两档切换：写显式值 → 立即应用到 DOM（实底 + 冻结）→ 落库。 */
-  function setReducedTransparency(v: boolean) {
-    reducedTransparencyExplicit.value = v;
-    saveStoredReducedTransparency(v);
-    applyReducedTransparency(v);
-    void persistSettings();
-  }
   /**
    * 系统当前是否为深色。**在 store 创建时就同步取值**，而不是等到 init —— 
    * 这样第一次 applyDarkNow()（可能发生在 init 之前）就已经拿到正确的系统值。
@@ -246,6 +170,15 @@ export const useAppStore = defineStore("app", () => {
   function setRemindVibrate(v: boolean) {
     remindVibrate.value = v;
     void persistSettings();
+  }
+
+  const groupDnd = ref<Record<string, boolean>>({});
+  async function setGroupDnd(groupId: string, enabled: boolean) {
+    const previous = groupDnd.value;
+    groupDnd.value = { ...previous, [groupId]: enabled };
+    const saved = await persistSettings();
+    if (!saved) groupDnd.value = previous;
+    return saved;
   }
 
   // ---------------- 中继授权（P2 / M4） ----------------
@@ -672,15 +605,11 @@ export const useAppStore = defineStore("app", () => {
         // appearanceMode = 用户的**意图**，重启后据此恢复。
         darkMode: dark.value,
         appearanceMode: appearance.value,
-        // 只写**显式选择**（null = 从未设过，后端不落库，重启后继续跟随系统）。
-        // 写生效值（ambientMotion）会把系统偏好固化成用户选择，三层优先级的第一层就失效了。
-        ambientMotion: ambientMotionExplicit.value,
-        // 只有用户显式选过才写（null = 跟随系统；后端不落库）。
-        reducedTransparency: reducedTransparencyExplicit.value,
         notifyEnabled: notifyEnabled.value,
         notifyShowContent: notifyShowContent.value,
         remindSound: remindSound.value,
         remindVibrate: remindVibrate.value,
+        groupDnd: JSON.stringify(groupDnd.value),
         language: language.value,
         relayPolicy: relayPolicy.value,
         relayAllowlist: JSON.stringify(relayAllowlist.value),
@@ -697,7 +626,9 @@ export const useAppStore = defineStore("app", () => {
       // toast 只有"当时在场的人"看得见，而 `console.warn` 到不了日志文件（本仓不把前端 console 转进后端日志）
       // ⇒ 事后用户说「重启后设置变回去了」时，诊断包里这一笔是空的。留痕走后端日志通道（蓝牙那格同形状）。
       void api.logFrontendError("settings-save-failed", `code=SETTINGS_PERSIST_FAILED err=${String(e)}`).catch(() => {});
+      return false;
     }
+    return true;
   }
 
   /**
@@ -846,31 +777,21 @@ export const useAppStore = defineStore("app", () => {
         appearance.value = s.darkMode ? "dark" : "light";
         storageSet(APPEARANCE_STORAGE_KEY, appearance.value);
       }
-      // 背景动效（null/脏值 = 从未设过 → 跟随系统）。这是跨窗口同步入口：设置窗口一改，主窗口立刻跟着换。
-      // ⚠️ 不能把 null 折算成 drift：那会让"没设过"变成"设成了默认值"，此后系统
-      // `prefers-reduced-motion` 再也不生效（三层优先级的第 2 层被永久跳过）。
-      if (has("ambientMotion")) {
-        const explicit = isAmbientSetting(s.ambientMotion) ? s.ambientMotion : null;
-        ambientMotionExplicit.value = explicit;
-        if (explicit === null) storageRemove(AMBIENT_STORAGE_KEY);
-        else saveStoredAmbient(explicit);
-        // 显示值同时受能力闸约束：另一窗口改了偏好，这里也要按本窗口的能力重算。
-        ambientMotion.value = readStoredAmbient();
-        applyAmbientSetting(explicit);
-      }
-      // 减少透明效果（null = 从未显式选择，继续跟随系统）。与 ambient 一样走同一段应用逻辑，
-      // 否则"设置窗口里打开开关、主窗口玻璃仍是半透明"会是一处长期漂移。
-      if (has("reducedTransparency")) {
-        const explicit = typeof s.reducedTransparency === "boolean" ? s.reducedTransparency : null;
-        reducedTransparencyExplicit.value = explicit;
-        saveStoredReducedTransparency(explicit);
-        applyReducedTransparency(resolveReducedTransparency(explicit));
-      }
       // 通知偏好（null = 未设置，按默认 true 处理）
       if (s.notifyEnabled != null) notifyEnabled.value = s.notifyEnabled;
       if (s.notifyShowContent != null) notifyShowContent.value = s.notifyShowContent;
       if (s.remindSound != null) remindSound.value = s.remindSound;
       if (s.remindVibrate != null) remindVibrate.value = s.remindVibrate;
+      if (has("groupDnd")) {
+        try {
+          const value = JSON.parse(s.groupDnd ?? "{}") as unknown;
+          groupDnd.value = value && typeof value === "object" && !Array.isArray(value)
+            ? Object.fromEntries(Object.entries(value).filter(([, enabled]) => typeof enabled === "boolean")) as Record<string, boolean>
+            : {};
+        } catch {
+          groupDnd.value = {};
+        }
+      }
       // 语言（null/脏值 = 默认跟随系统）
       if (has("language") && isLanguagePreference(s.language)) applyPreference(s.language);
       // 中继授权（脏值一律回落默认 all —— 与后端 RelayConfig::parse 同口径）
@@ -1054,8 +975,6 @@ export const useAppStore = defineStore("app", () => {
 
     // 注册系统外观监听（跟随系统模式下，用户在系统设置里切换要即时生效，不必重启）
     scope.onDispose(watchSystemAppearance());
-    // 背景动效能力（系统「透明效果」切换）：能力变化只重算档位与置灰状态，不写库。
-    scope.onDispose(watchAmbientCapability(syncAmbientCapability));
     scope.onDispose(watchKeyboard());
 
     await refreshEnvironment();
@@ -1080,17 +999,8 @@ export const useAppStore = defineStore("app", () => {
     scope.onDispose(() => clearTimeout(runtimeTimer));
   }
 
-  /** 恢复默认：后端清除偏好键，前端回落默认值（默认蓝色主题 / 系统字体 / **跟随系统** / 自动网卡）。 */
+  /** 恢复默认：只重置非身份偏好，昵称/头像与设备身份明确保留。 */
   async function resetDefaults() {
-    // 先广播昵称/头像恢复默认（LAN 仍在线，好友可收到 UserInfo）
-    if (device.value) {
-      // 默认名由后端按规则生成（`nickname.rs`：形容词+动物+设备短码）；
-      // 前端**不再**写死一份文案 —— 否则"恢复默认"得到的名字与首次安装不一致。
-      const fallback = await api.defaultNickname();
-      await api.updateProfile(fallback, null);
-      device.value.nickname = fallback;
-      device.value.avatar = null;
-    }
     await api.resetSettings();
     themeColor.value = "#2f6bff";
     fontFamily.value = "";
@@ -1109,15 +1019,7 @@ export const useAppStore = defineStore("app", () => {
     boundIp.value = null;
     chatStyle.value = { ...DEFAULT_CHAT_STYLE };
     peerStyles.value = {};
-    storageRemove(AMBIENT_STORAGE_KEY);
-    ambientMotionExplicit.value = null;
-    ambientMotion.value = readStoredAmbient();
-    // 回到"从未设过"：由三层优先级重新解析（系统 reduce 时会是 off/static，而不是硬写 drift）。
-    applyAmbientSetting(null);
-    // 「减少透明效果」也回到"从未选择"（继续跟随系统），并把 DOM 上的实底降级撤掉。
-    reducedTransparencyExplicit.value = null;
-    saveStoredReducedTransparency(null);
-    applyReducedTransparency(resolveReducedTransparency(null));
+    groupDnd.value = {};
     storageRemove(THEME_KEY);
     storageRemove(FONT_KEY);
     storageRemove(APPEARANCE_STORAGE_KEY);
@@ -1271,13 +1173,6 @@ export const useAppStore = defineStore("app", () => {
     /** 外观模式（用户意图）：system | light | dark */
     appearance,
     setAppearance,
-    ambientMotion,
-    setAmbientMotion,
-    /** 背景动效能力（不可用时设置页置灰并写明原因） */
-    ambientCapability,
-    /** 减少透明效果（生效值：显式选择优先，否则跟随系统） */
-    reducedTransparency,
-    setReducedTransparency,
     notifyEnabled,
     notifyShowContent,
     remindSound,
@@ -1286,6 +1181,8 @@ export const useAppStore = defineStore("app", () => {
     setNotifyShowContent,
     setRemindSound,
     setRemindVibrate,
+    groupDnd,
+    setGroupDnd,
     ensureNotifyPermission,
     language,
     setLanguage,
@@ -1323,6 +1220,7 @@ export const useAppStore = defineStore("app", () => {
     setChatStyle,
     applyPeerStyle,
     resetDefaults,
+    resyncFromBackend,
     toast,
     toastError,
     toastAction,

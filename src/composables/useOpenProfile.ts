@@ -1,29 +1,11 @@
-/**
- * 「打开某个人的资料」——**全应用只有这一个入口**。
- *
- * ## 为什么抽成 composable
- *
- * 原来这条逻辑住在 `ChatWindow.vue` 的 `openSenderProfile` 里，其它地方要用只能
- * 一层一层 `emit("open-profile")` 往上传 ⇒ 很多人员列表点了没反应
- * （用户 2026-11-16：「有很多地方点击用户的头像或者名字，应该跳转到那个人的详情。
- * 就是现在好多地方都没做，就是现在只有聊天框，还有那个通讯录」）。
- *
- * 抽出来之后：谁要跳详情，**自己调** `openProfile(id)` 就行，不必接事件。
- *
- * ## 三种落点
- *
- * - **自己** ⇒ 自己的资料页（移动端下钻路由，桌面端进设置第一项）；
- * - **好友** ⇒ 好友资料页 `/contacts/:friendId`（与通讯录点进去是同一页）；
- * - **不是好友** ⇒ 没有好友资料页可看：交回调用方的兜底
- *   （群里 ⇒ 打开群成员面板；单聊里 ⇒ 如实说一句「没有可看的资料」，**不假装点了没反应**）。
- */
 import { useRouter } from "vue-router";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { t } from "@/i18n";
+import { selfFriendOf } from "@/utils/selfChat";
+import type { ProfileTarget } from "@/types";
 
 export interface OpenProfileOptions {
-  /** 对方不是好友时的兜底（例如在群里：打开群成员面板）。 */
   onUnknown?: (deviceId: string) => void;
 }
 
@@ -32,7 +14,66 @@ export function useOpenProfile(opts: OpenProfileOptions = {}) {
   const chat = useChatStore();
   const router = useRouter();
 
-  /** 打开某个人的资料；返回 true = 真的打开了，false = 走了兜底。 */
+  function commonGroups(deviceId: string) {
+    return chat.groups
+      .filter((group) => group.members.includes(deviceId))
+      .map((group) => ({ id: group.id, name: group.name }));
+  }
+
+  function resolveProfileTarget(deviceId: string): ProfileTarget | null {
+    const id = (deviceId ?? "").trim();
+    if (!id) return null;
+    if (id === app.device?.device_id) {
+      const self = selfFriendOf(app.device, app.present);
+      if (!self) return null;
+      return {
+        ...self,
+        isFriend: false,
+        source: "self",
+        onlineKnown: true,
+        commonGroups: [],
+      };
+    }
+    const friend = chat.friends.find((item) => item.device_id === id);
+    if (friend) {
+      return {
+        ...friend,
+        isFriend: true,
+        source: "friend",
+        onlineKnown: true,
+        commonGroups: commonGroups(id),
+      };
+    }
+    const peer = chat.peers.find((item) => item.device_id === id);
+    if (peer) {
+      return {
+        device_id: peer.device_id,
+        nickname: peer.nickname,
+        avatar: peer.avatar,
+        device_type: peer.device_type,
+        online: !!peer.link,
+        isFriend: false,
+        source: "peer",
+        onlineKnown: true,
+        commonGroups: commonGroups(id),
+      };
+    }
+    if (chat.groups.some((group) => group.members.includes(id))) {
+      return {
+        device_id: id,
+        nickname: chat.nicknameOf(id),
+        avatar: null,
+        device_type: "unknown",
+        online: false,
+        isFriend: false,
+        source: "member",
+        onlineKnown: false,
+        commonGroups: commonGroups(id),
+      };
+    }
+    return null;
+  }
+
   function openProfile(deviceId: string): boolean {
     const id = (deviceId ?? "").trim();
     if (!id) return false;
@@ -40,7 +81,7 @@ export function useOpenProfile(opts: OpenProfileOptions = {}) {
       void router.push({ name: app.isMobile ? "profile" : "settings" });
       return true;
     }
-    if (!chat.friends.some((f) => f.device_id === id)) {
+    if (!resolveProfileTarget(id)) {
       if (opts.onUnknown) {
         opts.onUnknown(id);
         return true;
@@ -53,5 +94,5 @@ export function useOpenProfile(opts: OpenProfileOptions = {}) {
     return true;
   }
 
-  return { openProfile };
+  return { openProfile, resolveProfileTarget };
 }

@@ -14,10 +14,11 @@ import { DropdownMenuItem, DropdownMenuSeparator } from "reka-ui";
 import { t } from "@/i18n";
 import ContextMenu from "@/components/ContextMenu.vue";
 
-defineProps<{ x: number; y: number; pinned: boolean }>();
+defineProps<{ x: number; y: number; pinned: boolean; groupId?: string | null; dnd?: boolean }>();
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "toggle-pin"): void;
+  (e: "toggle-dnd"): void;
   (e: "delete"): void;
 }>();
 </script>
@@ -29,6 +30,13 @@ const emit = defineEmits<{
       {{ pinned ? t("conv.unpin") : t("conv.pin") }}
     </DropdownMenuItem>
     <div class="gosslan-menu-hint">{{ t("conv.pin.hint") }}</div>
+    <template v-if="groupId">
+      <DropdownMenuItem class="gosslan-menu-item" @select="emit('toggle-dnd')">
+        <Icon name="bell-ring" />
+        {{ dnd ? t("conv.dndOff") : t("conv.dndOn") }}
+      </DropdownMenuItem>
+      <div class="gosslan-menu-hint">{{ t("conv.dnd.hint") }}</div>
+    </template>
     <DropdownMenuSeparator class="gosslan-menu-sep" />
     <DropdownMenuItem
       class="gosslan-menu-item gosslan-menu-item--danger"

@@ -260,7 +260,7 @@ onBeforeUnmount(() => {
     v-if="open"
     ref="panelRef"
     data-emoji-panel
-    class="gosslan-pop-clamp gosslan-emoji-panel frost w-[min(360px,calc(100vw-2rem))] select-none rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] shadow-[var(--gosslan-glass-2-shadow)]"
+    class="gosslan-pop-clamp gosslan-emoji-panel surface-float w-[min(360px,calc(100vw-2rem))] select-none rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] shadow-[var(--gosslan-surface-float-shadow)]"
     role="dialog"
     :aria-label="t('chat.composer.emoji')"
     tabindex="-1"
@@ -362,7 +362,7 @@ onBeforeUnmount(() => {
                 </button>
               </ContextMenuTrigger>
               <ContextMenuPortal>
-                <ContextMenuContent class="gosslan-pop-clamp frost z-[80] min-w-40 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] p-1 shadow-[var(--gosslan-glass-2-shadow)]">
+                <ContextMenuContent class="gosslan-pop-clamp surface-float z-[80] min-w-40 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] p-1 shadow-[var(--gosslan-surface-float-shadow)]">
                   <ContextMenuItem class="rounded-[var(--gosslan-radius-sm)] px-3 py-2 text-caption text-[var(--gosslan-text)] data-[highlighted]:bg-[var(--gosslan-hover)]" @select="moveStickerToFront(sticker.id)">
                     {{ t("sticker.moveFront") }}
                   </ContextMenuItem>

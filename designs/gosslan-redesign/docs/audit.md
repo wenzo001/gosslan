@@ -35,7 +35,7 @@ Still 的改法不是再加一层规范，而是把**表面、标尺、状态**�
 - 截图 `docs/notes/unslop-review-2026-11-06/shots/main-1440-light.png` 可见大片灰蓝雾团；`after-main-light-ambient.png` 更明显。
 - 后果：自己的消息像禁用；卡片「下陷」；三栏边界读不出来；日间模式显得脏、灰、假。
 
-**Still 的回应**：取消内容层薄纱；`surface-canvas #f4f4f1` → `surface-list #f8f8f5` → `surface-content #ffffff` 三级明度差 + 1px 发丝线。自己气泡用 `accent` 填充，成为同屏最重的面；对方气泡 `#f0f1ed` + 1px 边界。环境雾不进入内容区。
+**Still 的回应**：取消内容层薄纱；`surface-canvas #f4f4f1` → `surface-list #f8f8f5` → `surface-content #ffffff` 三级明度差 + 1px 发丝线。自己气泡用 `accent` 填充，成为同屏最重的面；对方气泡 `#f0f1ed` + 1px 边界。环境雾已删除。
 
 ### P0-2 键盘焦点环不达 3:1
 
@@ -74,7 +74,7 @@ Still 的改法不是再加一层规范，而是把**表面、标尺、状态**�
 - 灯箱按钮 `bg-black/55 shadow-lg ring-white/30`（`ImageLightbox.vue:728/740/809`）。
 - sticky 字母条自写 `blur(8px)`（`src/style.css:1605-1609`）。
 
-**Still 的回应**：内容区零玻璃；只有标题栏与移动底栏允许 92% 不透明表面 + 背景模糊。浮层用实色 + 阴影，不再提供第二套模糊。
+**Still 的回应**：内容区与 chrome 面全部改为不透明 surface token；标题栏、移动底栏、菜单与弹层都不再做背景模糊。
 
 ### P1-2 圆角与阴影不同源
 
@@ -139,7 +139,7 @@ Still 的改法不是再加一层规范，而是把**表面、标尺、状态**�
 - 规范承诺 150/240ms 两档，实际 14 个时长（110–560ms）、40 条 animation。
 - 常驻 3 团色雾 + 560ms 涟漪 + 520ms 抖动 + 页面滑入 + 卡片/抽屉/Toast/徽标/回执各自入场。
 
-**Still 的回应**：动效预算四档 120/180/240/320ms，统一一条标准缓动；只动 opacity 与 transform；出现只播一次，状态切换不重播；reduce 档只保留 120ms 淡入淡出。色雾不进入内容区。
+**Still 的回应**：动效预算四档 120/180/240/320ms，统一一条标准缓动；只动 opacity 与 transform；出现只播一次，状态切换不重播；reduce 档只保留 120ms 淡入淡出。流动色团已删除。
 
 ### P2-4 硬编码与残留
 

@@ -249,7 +249,7 @@ onUnmounted(clearPress);
             :align="align"
             :side-offset="6"
             :collision-padding="POPOVER_EDGE"
-            class="gosslan-popover-in frost z-[80] w-max max-w-[256px] rounded-[var(--gosslan-radius-md)] px-2.5 py-1.5 text-caption leading-relaxed text-[var(--gosslan-text-2)]"
+            class="gosslan-popover-in surface-float z-[80] w-max max-w-[256px] rounded-[var(--gosslan-radius-md)] px-2.5 py-1.5 text-caption leading-relaxed text-[var(--gosslan-text-2)]"
             @click.stop
           >
             <span

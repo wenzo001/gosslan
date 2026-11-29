@@ -18,6 +18,7 @@
  * **权限**：与后端 `commands::may_change_todo` 一致（`canUpdateTodo` / `canEditAssignees` /
  * `canArchiveOrReopenTodo` 是显示用的镜像）—— 界面只是"不给按钮"，真正的拦截在后端命令里。
  */
+import { useNowMs } from "@/utils/nowTick";
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
 import { useQueryClient } from "@tanstack/vue-query";
 import { useBotsQuery } from "@/composables/useBotsQuery";
@@ -67,7 +68,7 @@ import CharCounter from "@/components/ui/CharCounter.vue";
 import type { TodoFocusRequest } from "@/types";
 import type { TodoTagCandidate } from "@/api";
 import {
-  TODO_CATEGORIES, TODO_CATEGORY_LABEL_KEY, TODO_CATEGORY_ICON_CLASS, TODO_CATEGORY_PILL, TODO_PRIORITIES, TODO_PRIORITY_LABEL_KEY, TODO_PRIORITY_ICON_CLASS, TODO_PRIORITY_PILL, TODO_STATUSES, TODO_STATUS_BAR, TODO_STATUS_CLASS, TODO_STATUS_DEFAULT, TODO_STATUS_LABEL_KEY, TODO_STATUS_PILL, assigneesInGroup, autoArchiveDaysLeft, buildTodoHistory, canArchiveOrReopenTodo, canEditAssignees, canUpdateTodo, foldTodos, foldTodoReplies, foldTodoRepliesByTodo, isBotOwnedTodo, isEffectivelyArchived, isTodoTerminalStatus, parseTodo, todoCategoryName, todoCode, type TodoHistoryEntry, type TodoImage, type TodoItem, type TodoCategory, type TodoPriority, type TodoStatus, TODO_CUSTOM_ICON_DEFAULT, type TodoCustomIcon, } from "@/utils/todos";
+  TODO_CATEGORIES, TODO_CATEGORY_LABEL_KEY, TODO_CATEGORY_ICON_CLASS, TODO_CATEGORY_PILL, TODO_PRIORITIES, TODO_PRIORITY_LABEL_KEY, TODO_PRIORITY_ICON_CLASS, TODO_PRIORITY_PILL, TODO_STATUSES, TODO_STATUS_BAR, TODO_STATUS_CLASS, TODO_STATUS_DEFAULT, TODO_STATUS_LABEL_KEY, TODO_STATUS_PILL, assigneesInGroup, autoArchiveDaysLeft, buildTodoHistory, canArchiveOrReopenTodo, canEditAssignees, canUpdateTodo, foldTodos, foldTodoReplies, foldTodoRepliesByTodo, isBotOwnedTodo, isEffectivelyArchived, isTodoTerminalStatus, parseTodo, todoCategoryName, todoCode, todoRowTimeText, type TodoHistoryEntry, type TodoImage, type TodoItem, type TodoCategory, type TodoPriority, type TodoStatus, TODO_CUSTOM_ICON_DEFAULT, type TodoCustomIcon, } from "@/utils/todos";
 import {
   isTodoRowsLoaded,
   todoRowsLoadState,
@@ -131,6 +132,8 @@ const props = defineProps<{
 
 const app = useAppStore();
 const reducedMotion = useReducedMotion();
+/** 行内相对新旧与自动归档共用共享时钟；30 秒一跳，不为每行各起定时器。 */
+const nowMs = useNowMs();
 
 /**
  * 任务行在分组之间移动（改状态/归档）属于"结构性变化"，取 `--gosslan-duration`
@@ -281,8 +284,8 @@ watch(
   },
   { immediate: true },
 );
-const activeTodos = computed(() => todos.value.filter((x) => !isEffectivelyArchived(x)));
-const archivedTodos = computed(() => todos.value.filter((x) => isEffectivelyArchived(x)));
+const activeTodos = computed(() => todos.value.filter((x) => !isEffectivelyArchived(x, nowMs.value)));
+const archivedTodos = computed(() => todos.value.filter((x) => isEffectivelyArchived(x, nowMs.value)));
 // 这里只数**完成**：「做不了」是另一种终态，看板里有自己的分组，不计入「已完成 n/总数」。
 const doneCount = computed(() => todos.value.filter((x) => x.status === "done").length);
 
@@ -616,8 +619,13 @@ function assigneeNames(x: TodoItem): string {
  * 改一次常量，文案与真实归档时刻才会一起动。已归档的行不显示（那里已经没有"几天后"）。
  */
 function autoArchiveTip(x: TodoItem): string {
-  const n = autoArchiveDaysLeft(x);
+  const n = autoArchiveDaysLeft(x, nowMs.value);
   return n === null ? "" : t('todo.autoArchiveIn', { n });
+}
+
+/** 活动行的创建/终态时间只走这一个纯函数；nowMs 让相对文案随时间自己更新。 */
+function rowTimeText(x: TodoItem) {
+  return todoRowTimeText(x, t, nowMs.value);
 }
 
 // ---------------- 权限（显示用的镜像，后端才是权威） ----------------
@@ -631,7 +639,7 @@ const myMembership = computed(() => !!myId.value && groupMembers.value.includes(
  * 对全体群成员开放（与后端 `delete_archived_change` 同一条窄档）。
  */
 function canDeleteArchived(x: TodoItem): boolean {
-  return isEffectivelyArchived(x) && myMembership.value;
+  return isEffectivelyArchived(x, nowMs.value) && myMembership.value;
 }
 function canDelete(x: TodoItem): boolean {
   return canEditStructure(x) || canDeleteArchived(x);
@@ -685,7 +693,7 @@ const detailId = ref<string | null>(null);
 const detailItem = computed(
   () => (detailId.value ? (todos.value.find((x) => x.todoId === detailId.value) ?? null) : null),
 );
-const detailArchived = computed(() => (detailItem.value ? isEffectivelyArchived(detailItem.value) : false));
+const detailArchived = computed(() => (detailItem.value ? isEffectivelyArchived(detailItem.value, nowMs.value) : false));
 /**
  * 详情流水的**唯一一份**计算结果。
  *
@@ -1875,9 +1883,14 @@ watch(
                 {{ t("todo.rowCreator") }}
                 <span class="font-medium text-[var(--gosslan-text)]">{{ memberProfile(x.creator).name }}</span>
               </span>
-              <span v-if="assigneeNames(x)" :title="assigneeNames(x)">
+              <span v-if="x.assignees.length" :title="assigneeNames(x)">
                 {{ t("todo.rowAssignee") }}
-                <span class="font-medium text-[var(--gosslan-text)]">{{ assigneeNames(x) }}</span>
+                <span
+                  v-for="id in x.assignees"
+                  :key="id"
+                  class="rounded-full px-1.5 py-0.5"
+                  :class="id === myId ? 'mention-token--self' : 'bg-[var(--gosslan-hover)] text-[var(--gosslan-text)]'"
+                >{{ memberProfile(id).name }}</span>
               </span>
             </div>
           </button>
@@ -2033,9 +2046,25 @@ watch(
                   {{ t("todo.rowCreator") }}
                   <span class="font-medium text-[var(--gosslan-text)]">{{ memberProfile(x.creator).name }}</span>
                 </span>
-                <span v-if="assigneeNames(x)" :title="assigneeNames(x)">
+                <span v-if="x.assignees.length" :title="assigneeNames(x)">
                   {{ t("todo.rowAssignee") }}
-                  <span class="font-medium text-[var(--gosslan-text)]">{{ assigneeNames(x) }}</span>
+                  <span
+                    v-for="id in x.assignees"
+                    :key="id"
+                    class="rounded-full px-1.5 py-0.5"
+                    :class="id === myId ? 'mention-token--self' : 'bg-[var(--gosslan-hover)] text-[var(--gosslan-text)]'"
+                  >{{ memberProfile(id).name }}</span>
+                </span>
+                <!-- 创建时间直接给绝对年月日时分，再配一句相对新旧；终态额外显示权威完成时间。
+                     新旧只靠文字，不靠颜色；null（旧数据）统一显示“未知”。 -->
+                <span class="tabular-nums">
+                  {{ t("todo.rowCreated") }}
+                  <span class="text-[var(--gosslan-text)]">{{ rowTimeText(x).created.absolute }}</span>
+                  <template v-if="rowTimeText(x).created.relative"> · {{ rowTimeText(x).created.relative }}</template>
+                </span>
+                <span v-if="rowTimeText(x).terminal" class="tabular-nums">
+                  {{ t("todo.rowTerminal") }}
+                  <span class="text-[var(--gosslan-text)]">{{ rowTimeText(x).terminal?.absolute }}</span>
                 </span>
                 <!-- 关联时间：只到年月日，原样显示 `YYYY-MM-DD`（不补时分，避免把"日历日"读成"某天 00:00"） -->
                 <span v-if="x.relatedOn" :title="t('todo.relatedOnLabel')">
@@ -2502,7 +2531,7 @@ watch(
         align="end"
         :side-offset="4"
         :collision-padding="POPOVER_EDGE"
-        class="gosslan-menu frost z-[70]"
+        class="gosslan-menu surface-float z-[70]"
         :style="{ width: `${rowMenuPos.width}px` }"
       >
         <template v-if="rowMenuKind === 'status'">

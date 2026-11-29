@@ -39,7 +39,16 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
          -- 为什么不并进 idx_content_transfers_status：status 单独那条服务的是
          -- 「按状态横切所有 peer」的查询，前缀不同、删不掉。
          CREATE INDEX IF NOT EXISTS idx_content_transfers_peer
-            ON content_transfers(peer_id, status, updated_at);",
+            ON content_transfers(peer_id, status, updated_at);
+         CREATE TABLE IF NOT EXISTS download_events (
+            cid         TEXT NOT NULL,
+            path        TEXT NOT NULL,
+            size        INTEGER NOT NULL,
+            recorded_at INTEGER NOT NULL,
+            PRIMARY KEY(cid, path)
+         );
+         CREATE INDEX IF NOT EXISTS idx_download_events_time
+            ON download_events(recorded_at DESC);",
     )?;
     // 防御性迁移：早期 content_transfers 可能没有 transfer_id 列
     // （断点续传要按它找 <tid>.part）。CREATE TABLE IF NOT EXISTS 不会自动补列。
@@ -64,6 +73,26 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// v19→v20：把既有完整内容记录回填成本机下载事件。路径是事实，不重新扫描磁盘；
+/// 已经丢失的文件也保留事件（界面需要能解释「曾经下载过」）。
+pub fn backfill_download_events(conn: &Connection) -> rusqlite::Result<()> {
+    let ready: bool = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('content_transfers','download_events')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? == 2;
+    if !ready {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO download_events(cid,path,size,recorded_at)
+         SELECT cid,path,size,updated_at FROM content_transfers
+         WHERE path IS NOT NULL AND status='complete'",
+        [],
+    )?;
     Ok(())
 }
 
@@ -300,7 +329,12 @@ pub fn record_local(
         created_at: now_ms,
         updated_at: now_ms,
     };
-    upsert(conn, &rec)
+    upsert(conn, &rec)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO download_events(cid,path,size,recorded_at) VALUES(?1,?2,?3,?4)",
+        params![cid, path, size as i64, now_ms],
+    )?;
+    Ok(())
 }
 
 /// 记录一次失败：按【纯策略】算新状态/退避，再落库。返回更新后的记录。
@@ -337,6 +371,24 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         ensure_schema(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn backfill_download_events_is_idempotent_for_completed_receives() {
+        let conn = mem();
+        let mut completed = rec("cid-backfill", TransferStatus::Complete, 100);
+        completed.path = Some("/tmp/completed.bin".into());
+        upsert(&conn, &completed).unwrap();
+        backfill_download_events(&conn).unwrap();
+        backfill_download_events(&conn).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM download_events WHERE cid='cid-backfill'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     /// 自审必改#1 回归：起点 upsert 带 attempts=0 **不得**抹掉已累计的重试次数。

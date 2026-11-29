@@ -153,25 +153,11 @@ export function resolveToken(name: string, scope: Map<string, string>, over?: Rg
   return over && c.a < 1 ? composite(c, over) : c;
 }
 
-/**
- * 亮色某区域的**最终画布色**：区域底色 token（chat / list）按 `--ambient-veil`
- * 叠在 `--gosslan-app-bg`（环境层的底层）上。
- *
- * 为什么不能拿 `--gosslan-chat`（#ffffff）直接当画布：开启动态背景后，每个可见区域
- * 都盖了一层 16% 的薄纱，白面实际合成成 ≈#eaeef2。拿纯白算对比度会把
- * 「#eeeef0 对方气泡」量成 1.16（看着合格），而屏幕上只有 1.006 —— 气泡等于消失。
- * 这里只做"薄纱 + 底层"，不含色雾：色雾是动态的，静态判据取**没有雾**的那一侧，
- * 作为"气泡必须能从画布上站起来"的下限。
- */
+/** 亮色某区域的最终画布色：直接读取不透明 surface token，不再合成环境薄纱。 */
 export function lightCanvasHex(css: string | Map<string, string>, baseToken: string): string | null {
   const light = typeof css === "string" ? parseTokenScopes(css).light : css;
-  const veilRaw = light.get("--ambient-veil");
-  const veil = veilRaw === undefined ? Number.NaN : Number.parseFloat(veilRaw);
-  if (!Number.isFinite(veil)) return null;
-  const appBg = resolveToken("--gosslan-app-bg", light);
   const base = resolveToken(baseToken, light);
-  if (!appBg || !base) return null;
-  return toHex(composite({ ...base, a: base.a * veil }, appBg));
+  return base ? toHex(base) : null;
 }
 
 export interface BubbleCanvasRow {
@@ -194,7 +180,7 @@ export interface BubbleCanvasAudit {
  * 气泡色从 `chatStyle.ts` **源码现取**（预设表里的 `light.otherBubble` 与
  * `LIGHT_OTHER_BUBBLE`），不从测试手抄 —— 抄一份就会漂，而这条判据存在的理由
  * 正是"值改了、界面糊了、测试还绿"。
- * 画布按 [`lightCanvasHex`] 的薄纱合成算，chat / list 两档都要断言
+ * 画布按 [`lightCanvasHex`] 读取不透明 token，chat / list 两档都要断言
  * （列表页与聊天页的底色不同，气泡在同一套浅灰里都可能被吃掉）。
  */
 export function auditLightBubbleVsCanvas(
@@ -220,7 +206,7 @@ export function auditLightBubbleVsCanvas(
   for (const canvasToken of ["--gosslan-chat", "--gosslan-list"]) {
     const canvas = lightCanvasHex(css, canvasToken);
     if (!canvas) {
-      unresolved.push(`${canvasToken} 的薄纱合成画布解析不出（--ambient-veil / --gosslan-app-bg 缺了？）`);
+      unresolved.push(`${canvasToken} 的不透明画布 token 解析不出`);
       continue;
     }
     for (const bubble of bubbles) {
@@ -474,7 +460,7 @@ export const DISABLED_CONTRAST_CONTRACT: DisabledPair[] = [
     name: "菜单禁用条目",
     fg: "--gosslan-text",
     fill: null,
-    page: "--gosslan-panel-frost",
+    page: "--gosslan-surface-float",
     pageOver: "--gosslan-chat",
     alpha: { source: "StyleCss", kind: "rule", selector: ".gosslan-menu-item:disabled" },
     min: 3.3,
@@ -634,16 +620,16 @@ export function auditDisabledContrast(css: string, sources: Record<string, strin
  *
  * 所以这里的下限不能套用 4.5/3.0 两档（那是文字与控件），只钉"明显分得开"：
  * 亮/暗两套目标都是 1.09（chrome vs 列表）/ 1.16~1.17（chrome vs 聊天画布）。
- * 反例自证：把 `--gosslan-chrome-solid` 改回 `--gosslan-list` ⇒ 1.00 ⇒ 报红。
+ * 反例自证：把 `--gosslan-surface-chrome` 改回 `--gosslan-list` ⇒ 1.00 ⇒ 报红。
  */
 export const SURFACE_SEPARATION_CONTRACT: Record<"light" | "dark", TokenPair[]> = {
   light: [
-    { fg: "--gosslan-chrome-solid", bg: "--gosslan-list", min: 1.06, why: "实底档 chrome vs 会话列表（目标 1.09）" },
-    { fg: "--gosslan-chrome-solid", bg: "--gosslan-chat", min: 1.1, why: "实底档 chrome vs 聊天画布（目标 1.16）" },
+    { fg: "--gosslan-surface-chrome", bg: "--gosslan-list", min: 1.06, why: "不透明 chrome vs 会话列表（目标 1.09）" },
+    { fg: "--gosslan-surface-chrome", bg: "--gosslan-chat", min: 1.1, why: "不透明 chrome vs 聊天画布（目标 1.16）" },
   ],
   dark: [
-    { fg: "--gosslan-chrome-solid", bg: "--gosslan-list", min: 1.06, why: "暗色实底档 chrome vs 会话列表（目标 1.09）" },
-    { fg: "--gosslan-chrome-solid", bg: "--gosslan-chat", min: 1.1, why: "暗色实底档 chrome vs 聊天画布（目标 1.17）" },
+    { fg: "--gosslan-surface-chrome", bg: "--gosslan-list", min: 1.06, why: "暗色不透明 chrome vs 会话列表（目标 1.09）" },
+    { fg: "--gosslan-surface-chrome", bg: "--gosslan-chat", min: 1.1, why: "暗色不透明 chrome vs 聊天画布（目标 1.17）" },
   ],
 };
 

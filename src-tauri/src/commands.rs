@@ -139,12 +139,19 @@ include!("commands/files.rs");
 
 // ---- share.rs ----
 include!("commands/share.rs");
+mod share_archive {
+    include!("commands/share_archive.rs");
+}
+pub use share_archive::*;
 
 // ---- helpers.rs ----
 include!("commands/helpers.rs");
 
 // ---- favorites.rs ----
 include!("commands/favorites.rs");
+
+// ---- data_cleanup.rs：五类数据清理 ----
+include!("commands/data_cleanup.rs");
 
 // ---- stickers.rs ----
 include!("commands/stickers.rs");

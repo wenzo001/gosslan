@@ -203,10 +203,11 @@ pub async fn export_diagnostics_bundle(
 #[cfg(desktop)]
 const AUX_WINDOWS_RESIDENT: bool = false;
 
-/// 外链窗口**关闭即隐藏**（常驻）：复用同一个窗口导航到新网址是它的核心交互，
-/// 销毁重建会让"再点一条链接"变成一次冷启动。
+/// 外链窗口**关闭即销毁**：它持有一次性分享桥令牌与页面/导航监听。常驻隐藏会把
+/// 令牌和已确认的页面上下文一起留在后台，因此不再复用关闭后的 WebView；打开期间
+/// 仍是同一个单例窗口，`on_new_window` 的 HTTP(S) 请求也复用这一扇。
 #[cfg(desktop)]
-const AUX_LINK_RESIDENT: bool = true;
+const AUX_LINK_RESIDENT: bool = false;
 
 /// 独立窗口的开发者工具开关：**调试构建开、正式构建关**（用户 2026-09-17：
 /// 「debug 要能调出开发者工具」——调试时要在独立窗口里排查问题）。
@@ -292,7 +293,12 @@ fn reveal_aux_window(app: &tauri::AppHandle, label: &str, win: &tauri::WebviewWi
 }
 
 #[cfg(desktop)]
-fn log_aux_reveal_failure(app: &tauri::AppHandle, label: &str, step: &str, err: &impl std::fmt::Display) {
+fn log_aux_reveal_failure(
+    app: &tauri::AppHandle,
+    label: &str,
+    step: &str,
+    err: &impl std::fmt::Display,
+) {
     if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
         state.logger.warn(
             "window",
@@ -440,9 +446,7 @@ where
                     // 原始错误（Windows 上是 `WebView2 error … HRESULT(0x80010108)` 这类
                     // 英文转储）**只进日志**；上屏给具名码，由前端翻成「完全退出重开」的人话。
                     // 日志里同时留 label，便于回答"是哪一扇窗建不出来"。
-                    if let Some(state) =
-                        app.try_state::<std::sync::Arc<AppState>>()
-                    {
+                    if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
                         state.logger.warn(
                             "window",
                             format!("code=AUX_WINDOW_CREATE_FAILED label={label} error={e}"),
@@ -1354,9 +1358,7 @@ fn remember_aux_size(label: &'static str, size: (u32, u32)) {
     if size.0 == 0 || size.1 == 0 {
         return;
     }
-    let mut sizes = AUX_SESSION_SIZES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sizes = AUX_SESSION_SIZES.lock().unwrap_or_else(|e| e.into_inner());
     match sizes.iter_mut().find(|(l, _)| *l == label) {
         Some(slot) => slot.1 = size,
         None => sizes.push((label, size)),
@@ -1381,9 +1383,8 @@ fn install_session_size_memory(win: &tauri::WebviewWindow, label: &'static str) 
     win.on_window_event(move |event| match event {
         tauri::WindowEvent::Resized(size) => {
             if !w.is_fullscreen().unwrap_or(false) && !w.is_maximized().unwrap_or(false) {
-                *last_size_evt
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some((size.width, size.height));
+                *last_size_evt.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((size.width, size.height));
             }
         }
         tauri::WindowEvent::CloseRequested { .. } => {
@@ -1626,8 +1627,7 @@ pub fn open_image_preview(
 #[tauri::command(async)]
 pub fn close_image_preview(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(crate::WINDOW_PREVIEW) {
-        win.close()
-            .map_err(|e| format!("关闭预览窗口失败：{e}"))?;
+        win.close().map_err(|e| format!("关闭预览窗口失败：{e}"))?;
     }
     Ok(())
 }
@@ -1641,17 +1641,20 @@ pub fn close_image_preview(_app: tauri::AppHandle) -> Result<(), String> {
 
 /// 桌面端：打开（或复用）独立的「外部链接」窗口，在窗口内加载该网址。
 ///
-/// **安全边界**（本仓库唯一一处在本机渲染第三方网页，三道锁）：
-/// 1. `url` 先过 [`validate_external_url`]（只允许 http/https 且 host 非空）；
-/// 2. 窗口 label [`crate::WINDOW_LINK`] **刻意不在 capabilities 里**（也不在 `WINDOW_LABELS`）
-///    ⇒ 远端页面调不动本应用的任何命令；
-/// 3. `on_navigation` 只放行 http/https ⇒ 远端页面跳不进 `file://` / `tauri://`。
+/// **安全边界**：
+/// 1. 初始 URL 只允许 http/https；后续导航也逐笔重验。
+/// 2. `WINDOW_LINK` 不在任何 capability 里，且应用命令分发器额外拒绝此窗的全部 IPC。
+/// 3. 配置的 HTTPS App Link 只在精确 origin + base path 下交给现有深链流程；
+///    `gosslan://share|authorize` 校验后同样交接，导航返回 false，留在当前外链页。
+/// 4. 窄分享桥只存在于配置 origin/base path 的主框架，payload 限长，不含 IPC。
+/// 5. 关闭即销毁，`Destroyed` 立即使桥令牌失效；下载与新权限请求默认拒绝。
 ///
-/// 复用同一个窗口：已在打开状态时**导航到新网址**而不是再开一个（避免无界增长远端 WebView）。
+/// 复用同一个窗口：已在打开状态时**导航到新网址**而不是再开一个。`window.open` 的
+/// HTTP(S) 请求也导航到这一扇；其它安全协议经原生确认交系统默认程序。
 ///
 /// **唯一保留系统标题栏的窗口**（其余应用窗口都是 `decorations(false)` + 自绘）：它加载的是
 /// 远端页面，我们自己的文档不在这里，套自绘标题栏只能改用 iframe 包一层 —— 而大量站点有
-/// `X-Frame-Options`，会直接白屏。关闭即隐藏（常驻），再点是瞬时的。
+/// `X-Frame-Options`，会直接白屏。基础导航由原生菜单提供，不承诺完整浏览器能力。
 #[cfg(desktop)]
 #[tauri::command(async)]
 pub fn open_link_window(
@@ -1660,11 +1663,23 @@ pub fn open_link_window(
     url: String,
     name: String,
 ) -> Result<(), String> {
+    use crate::external_link_window as link_window;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
+
     let url = validate_external_url(&url)?;
     let parsed = url::Url::parse(&url).map_err(|_| {
         crate::error_codes::coded(crate::error_codes::LINK_URL_INVALID, "网址格式不正确")
     })?;
+    let policy = match link_window::configured_policy()? {
+        Some(policy) => Some(policy),
+        None if parsed.scheme() == "https" => Some(
+            link_window::AppLinkPolicy::for_http_origin(&parsed)
+                .map_err(|e| format!("code=LINK_APP_LINK_POLICY_INVALID：{e}"))?,
+        ),
+        None => None,
+    };
+    let runtime = link_window::BridgeRuntime::new();
+    let app_state = state.inner().clone();
     let bg = aux_window_background(&state);
     let trimmed = name.trim().to_string();
     let title = if trimmed.is_empty() {
@@ -1675,6 +1690,10 @@ pub fn open_link_window(
     let build_app = app.clone();
     let build_title = title.clone();
     let build_url = parsed.clone();
+    let menu = link_window::build_menu(&build_app, app_state.is_zh())
+        .map_err(|e| format!("code=LINK_MENU_BUILD_FAILED：{e}"))?;
+    let initial_bridge = link_window::bridge_script(policy.as_ref(), &runtime);
+    let cleanup_runtime = runtime.clone();
     let geo = aux_window_geometry(&app, (1000.0, 720.0), (420.0, 320.0), AUX_WINDOW_MARGIN);
     let (win, created) = ensure_aux_window(
         &app,
@@ -1683,34 +1702,94 @@ pub fn open_link_window(
         AUX_LINK_RESIDENT,
         true, // reveal：真的要把这扇窗显示出来（不是预热）
         move || {
-            WebviewWindowBuilder::new(
+            let navigation_app = build_app.clone();
+            let navigation_runtime = runtime.clone();
+            let navigation_policy = policy.clone();
+            let new_window_app = build_app.clone();
+            let new_window_runtime = runtime.clone();
+            let page_app = build_app.clone();
+            let page_runtime = runtime.clone();
+            let page_policy = policy.clone();
+            let download_app = build_app.clone();
+            let title_runtime = runtime.clone();
+            let fallback_title = build_title.clone();
+            let menu_app = build_app.clone();
+
+            let mut builder = WebviewWindowBuilder::new(
                 &build_app,
                 crate::WINDOW_LINK,
                 WebviewUrl::External(build_url),
             )
             .title(build_title)
             .devtools(AUX_DEVTOOLS)
-            // 只放行 http/https 的后续导航：远端页面若想跳到 file:// / tauri:// 一律拒绝。
-            .on_navigation(|u| matches!(u.scheme(), "http" | "https"))
+            .on_navigation(move |url| {
+                link_window::handle_navigation(
+                    &navigation_app,
+                    &navigation_runtime,
+                    navigation_policy.as_ref(),
+                    url,
+                )
+            })
+            .on_new_window(move |url, _features| {
+                link_window::handle_new_window(&new_window_app, &new_window_runtime, url)
+            })
+            .on_page_load(move |window, _payload| {
+                if !page_runtime.is_active() {
+                    return;
+                }
+                if let Some(script) =
+                    link_window::bridge_script(page_policy.as_ref(), &page_runtime)
+                {
+                    if let Err(error) = window.eval(script) {
+                        link_window::log_bridge_reconcile_error(&page_app, &error);
+                    }
+                }
+            })
+            .on_download(move |_window, event| link_window::download_allowed(&download_app, &event))
+            .on_permission_request(|_window, kind| link_window::permission_response(&kind))
+            .on_document_title_changed(move |window, document_title| {
+                if title_runtime.is_active() {
+                    let next = if document_title.trim().is_empty() {
+                        fallback_title.clone()
+                    } else {
+                        document_title
+                    };
+                    let _ = window.set_title(&next);
+                }
+            })
+            .on_menu_event(move |_window, event| {
+                link_window::handle_menu_action(&menu_app, event.id().as_ref());
+            })
+            .enable_clipboard_access()
+            .menu(menu)
             .inner_size(1000.0, 720.0)
             .min_inner_size(420.0, 320.0)
             .background_color(bg)
             .visible(false)
             // 同 open_log_window：非活动窗口第一击也要落到 webview。
-            .accept_first_mouse(true)
-            .build()
+            .accept_first_mouse(true);
+            if let Some(script) = initial_bridge {
+                builder = builder.initialization_script(script);
+            }
+            builder.build()
         },
-        // ↓ `placed`（锁外）。外链窗保留系统标题栏 ⇒ 不 decorate（见 decorate_aux_window 的警告），
-        // 所以这一段不需要 handle，只需要 geo —— 也就没有任何"等主线程"的调用被留在创建锁里。
+        // ↓ `placed`（锁外）。外链窗口保留系统标题栏 ⇒ 不 decorate。
         move |win| {
             if let Some(g) = geo {
                 apply_aux_geometry(win, g);
             }
+            let cleanup_runtime = cleanup_runtime.clone();
+            win.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    cleanup_runtime.close();
+                }
+            });
         },
     )?;
     // 复用已有窗口：导航到新网址并更新标题。新建时它已加载该网址，无需再 navigate。
     if !created {
-        let _ = win.navigate(parsed);
+        win.navigate(parsed)
+            .map_err(|e| format!("code=LINK_REUSE_NAVIGATE_FAILED：{e}"))?;
         let _ = win.set_title(&title);
     }
     Ok(())

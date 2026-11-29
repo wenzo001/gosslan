@@ -1063,6 +1063,12 @@ fn directed_relay_target<'a>(msg: &'a Message, my_id: &str) -> Option<&'a str> {
         Message::ShareTreeRequest { to, .. } if to != my_id => Some(to.as_str()),
         Message::ShareTreeResponse { to: Some(t), .. } if t != my_id => Some(t.as_str()),
         Message::ShareFileRequest { to: Some(t), .. } if t != my_id => Some(t.as_str()),
+        Message::ShareArchivePlanRequest { to, .. } if to != my_id => Some(to.as_str()),
+        Message::ShareArchivePlanResponse { to, .. } if to != my_id => Some(to.as_str()),
+        Message::ShareArchiveCommitRequest { to, .. } if to != my_id => Some(to.as_str()),
+        Message::ShareArchiveCommitResponse { to, .. } if to != my_id => Some(to.as_str()),
+        Message::ShareDownloadReceipt { to, .. } if to != my_id => Some(to.as_str()),
+        Message::ShareReceiptAck { to, .. } if to != my_id => Some(to.as_str()),
         Message::RelayFileOffer { to, .. } if to != my_id => Some(to.as_str()),
         _ => None,
     }
@@ -1263,6 +1269,12 @@ pub async fn handle_message(state: &Arc<AppState>, peer_id: &str, msg: Message) 
         | Message::ShareTreeRequest { .. }
         | Message::ShareTreeResponse { .. }
         | Message::ShareFileRequest { .. }
+        | Message::ShareArchivePlanRequest { .. }
+        | Message::ShareArchivePlanResponse { .. }
+        | Message::ShareArchiveCommitRequest { .. }
+        | Message::ShareArchiveCommitResponse { .. }
+        | Message::ShareDownloadReceipt { .. }
+        | Message::ShareReceiptAck { .. }
         | Message::RelayFileOffer { .. }
         | Message::RelayChunk { .. }) => handle_share_and_relay_messages(state, peer_id, m).await,
         // 「身份握手与好友关系」8 个变体的处理体在 `transport/handle_identity.rs::handle_identity_and_friend_messages`
@@ -1632,6 +1644,11 @@ include!("transport/read_receipt.rs");
 
 include!("transport/handle_file.rs");
 include!("transport/handle_share.rs");
+
+/// 归档服务队列入口（实现与普通共享文件共用 ensure_serve_worker）。
+pub(crate) fn ensure_share_serve_worker(state: &Arc<AppState>, peer_id: &str) {
+    ensure_serve_worker(state, peer_id);
+}
 include!("transport/handle_group.rs");
 include!("transport/handle_identity.rs");
 include!("transport/handle_messaging.rs");

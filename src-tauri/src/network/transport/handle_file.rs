@@ -21,10 +21,23 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
             from_bytes,
             attempt,
             sticker,
+            share_event_id,
             ..
         } => {
             if from != peer_id || from == state.device_id {
                 return;
+            }
+            // 归档 Offer 必须对应本机提交过的计划；不能被普通 FileOffer 冒名插入账本。
+            if let Some(event_id) = share_event_id.as_deref() {
+                let valid = {
+                    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    db::share_archive::event_by_id(&dbc, event_id).ok().flatten().is_some_and(|e|
+                        e.role == "downloader" && e.peer_id == from && e.transfer_id == transfer_id && e.status == "received")
+                };
+                if !valid {
+                    let _ = try_send(state, peer_id, &Message::FileReject { transfer_id, received: 0 }).await;
+                    return;
+                }
             }
             let is_friend = {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -593,6 +606,11 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                     }
                 }
                 Ok(Some((name, size, path, sender_id))) => {
+                    if crate::network::file::share_archive::complete_archive_receive(
+                        state, &transfer_id, &sender_id, name.clone(), size, &path,
+                    ).await {
+                        return;
+                    }
                     // 这一单是不是**我自己发起的补拉**的回程（cid 在 FileOffer 那一臂已认下）。
                     // 是的话只跳过"私聊卡片 + 预览 + 未读"三件事：
                     //   · `file-done` 事件照发 —— 它是前端把任务卡上那张缩略图填上的信号；

@@ -76,7 +76,7 @@ const emit = defineEmits<{
   (e: "open-panel", todoId: string | undefined): void;
 }>();
 
-const { memberProfile } = useMemberProfile();
+const { memberProfile, myId } = useMemberProfile();
 
 const todo = computed(() => parseTodo(props.message));
 const todoId = computed(() => todo.value?.todoId);
@@ -348,7 +348,8 @@ function statusText(s: TodoStatus): string {
       <span
         v-for="a in assignees"
         :key="a"
-        class="truncate rounded-full bg-[var(--card-chip)] px-1.5 py-0.5 text-caption text-[var(--card-ink)]"
+        class="truncate rounded-full px-1.5 py-0.5 text-caption"
+        :class="a === myId ? 'mention-token--self' : 'bg-[var(--card-chip)] text-[var(--card-ink)]'"
         :title="memberProfile(a).name"
       >
         {{ memberProfile(a).name }}

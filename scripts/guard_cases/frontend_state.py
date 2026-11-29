@@ -126,7 +126,7 @@ CASES: list[Case] = [
         name="清空数据必须广播（否则主界面毫无反应）",
         why="用户实测（Mac 4.1.10）：在设置里清了缓存、目录和聊天记录，主界面一点变化都没有 —— "
         "清除只发生在设置窗口自己的 store 里，主窗口是另一个 WebView",
-        file=TAURI / "src" / "commands.rs",
+        file=TAURI / "src" / "commands" / "favorites.rs",
         injections=[("    s.notify_data_cleared(Some(window.label()));\n", "")],
         cmd=node_test("src/api/events.test.ts"),
         cwd=ROOT,

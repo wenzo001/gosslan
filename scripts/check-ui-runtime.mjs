@@ -191,14 +191,6 @@ const STATE_COUNTS = { PASS: 0, FAIL: 0, UNSUPPORTED: 0, UNKNOWN: 0 };
  */
 const UNSUPPORTED_ALLOWLIST = [
   {
-    id: "software-renderer-idle-cpu",
-    matches: (name) => name === "ambient：空闲 30 s 渲染进程 CPU < 1%（30 s 内 ≤300 ms）",
-    reason: "默认探针显式 --disable-gpu，软件渲染不能代表 WKWebView/WebView2 的合成器空闲成本；GPU 模式必须真跑同一阈值。",
-    engineLimit: "SwiftShader/软件光栅化会逐帧重绘大尺寸径向渐变；TaskDuration 升高不代表硬件合成器成本。",
-    precondition: ({ actual }) => process.env.GOSSLAN_PROBE_GPU !== "1"
-      && typeof actual === "string" && actual.includes("idleCpuMs"),
-  },
-  {
     id: "headed-visible-blank",
     matches: (name) => name === "切到已缓存会话：可见空白总时长这一格需要 headed（headless 不推动画时钟）",
     reason: "同一段 headed 分支有等价判据（可见空白总时长 ≤34ms）；白名单只免掉 headless 那一趟。",
@@ -2068,7 +2060,7 @@ window.__probe = (() => {
   H.setCaptionStack = (mode) => {
     const cap = document.querySelector('[data-caption]');
     if (!cap) return false;
-    // ⚠️ 只压根节点**不够**了：TitleBar 内层现在自带 relative z-[85]（chrome-surface），
+    // ⚠️ 只压根节点**不够**了：TitleBar 内层现在自带 relative z-[85]（surface-chrome），
     // 根节点按回 static/z0 后，那个子层自己仍是定位+z85，照样压过遮罩 z80（2026-11-22
     // 实测命中仍是标题栏的子层）。反面对照要的是"标题栏这一横条整体退出层级竞争"，
     // 所以根与**全部后代**一起清掉定位与 z-index；恢复时把 inline 全部摘掉。
@@ -2242,9 +2234,9 @@ window.__probe = (() => {
   H.modalStackRead = () => {
     const cap = document.querySelector('[data-caption]');
     const layer = document.querySelector('[role="dialog"]');
-    const panel = document.querySelector('[role="dialog"] .glass-3');
+    const panel = document.querySelector('[role="dialog"] .surface-modal');
     const row = panel?.parentElement ?? null;
-    if (!panel) return { ok: false, why: '没挂出 .glass-3 卡片（BaseModal 没渲染？）' };
+    if (!panel) return { ok: false, why: '没挂出 .surface-modal 卡片（BaseModal 没渲染？）' };
     const pr = panel.getBoundingClientRect();
     const cr = cap ? cap.getBoundingClientRect() : null;
     const safeTop = getComputedStyle(document.documentElement)
@@ -2313,8 +2305,8 @@ window.__probe = (() => {
    *   前者直接复现用户那句"缩上去一截"，后者一改字号/行高就自造假红。
    */
   H.modalLayoutRead = () => {
-    const panel = document.querySelector('[role="dialog"] .glass-3');
-    if (!panel) return { ok: false, why: '没挂出 .glass-3 卡片（BaseModal 没渲染？）' };
+    const panel = document.querySelector('[role="dialog"] .surface-modal');
+    if (!panel) return { ok: false, why: '没挂出 .surface-modal 卡片（BaseModal 没渲染？）' };
     // 标题行不靠 class 认（那些 utility 会随主题改）：卡片里只有 ✕ 带 aria-label，
     // 它的最近 div 就是标题行那一格 —— 锚点取自被断言的东西自己，不取自我的记忆。
     const closeBtn = panel.querySelector('button[aria-label]');
@@ -2385,8 +2377,8 @@ window.__probe = (() => {
    * 撤了却读不出变化 = 那条判据什么都没证。
    */
   H.modalLayoutFlip = (which) => {
-    const panel = document.querySelector('[role="dialog"] .glass-3');
-    if (!panel) return { ok: false, why: '没挂出 .glass-3 卡片' };
+    const panel = document.querySelector('[role="dialog"] .surface-modal');
+    if (!panel) return { ok: false, why: '没挂出 .surface-modal 卡片' };
     const scrollHost = panel.querySelector('.gosslan-scroll')
       || panel.querySelector('div.min-h-0.flex-1.overflow-y-auto');
     const scroller = scrollHost
@@ -4845,8 +4837,6 @@ async function main() {
     const vlist = want("vlist");
     const leak = want("leak");
     const perf = want("perf");
-    const ambient = want("ambient");
-    const ambientcap = want("ambientcap");
     const surfaces = want("surfaces");
     const bleed = want("bleed");
     const panefade = want("panefade");
@@ -5110,7 +5100,6 @@ async function main() {
     await runSegment("vlist", vlist, () => runVirtualList(cdp, url));
     await runSegment("leak", leak, () => runLeak(cdp, url));
     await runSegment("perf", perf, () => runPerf(cdp, url));
-    await runSegment("ambient", ambient, () => runAmbient(cdp, url));
     await runSegment("surfaces", surfaces, () => runSurfaces(cdp, url));
     await runSegment("bleed", bleed, () => runBleed(cdp, url));
     await runSegment("panefade", panefade, () => runPaneFade(cdp, url));
@@ -5136,7 +5125,6 @@ async function main() {
     await runSegment("fontsel", fontsel, () => runFontSelect(cdp, url));
     await runSegment("layoutstore", layoutstore, () => runLayoutStore(cdp, url));
     await runSegment("settingsmobile", settingsmobile, () => runSettingsMobile(cdp, url));
-    await runSegment("ambientcap", ambientcap, () => runAmbientCapability(cdp, url));
     await runSegment("stage5mobile", stage5mobile, () => runStage5Mobile(cdp, url));
     await runSegment("stage4mobile", stage4mobile, () => runStage4Mobile(cdp, url));
     await runSegment("stage6mobile", stage6mobile, () => runStage6Mobile(cdp, url));
@@ -8586,7 +8574,7 @@ async function runTodoDraft(cdp, url) {
 
   /** 一次读全：弹窗、滚动层、描述框，以及"还有谁在滚"。 */
   const read = () => cdp.eval(`(() => {
-    const card = document.querySelector('.glass-3');
+    const card = document.querySelector('.surface-modal');
     if (!card) return { ok: false, reason: 'no-card', text: (document.body.innerText || '').slice(-240) };
     // ⚠️ 2026-11-20 起弹窗内容区走 OverlayScroll：挂 .gosslan-scroll 的是**宿主**，
     // 它自己不滚（scrollHeight == clientHeight），真正滚的是它内部的 OS viewport。
@@ -8633,7 +8621,7 @@ async function runTodoDraft(cdp, url) {
   })()`);
 
   const wideEmpty = await read();
-  await cdp.eval("document.querySelector('.glass-3 textarea')?.scrollIntoView({ block: 'center' })");
+  await cdp.eval("document.querySelector('.surface-modal textarea')?.scrollIntoView({ block: 'center' })");
   await sleep(200);
   await shot("wide-empty");
 
@@ -8642,7 +8630,7 @@ async function runTodoDraft(cdp, url) {
     (_, i) => `第 ${i + 1} 行：这是用来验证描述框能舒适写长文的一段说明，内容多了应当让弹窗内容区滚动，而不是在框里再滚一层。`,
   ).join("\n");
   await cdp.eval(`(async () => {
-    const ta = document.querySelector('.glass-3 textarea');
+    const ta = document.querySelector('.surface-modal textarea');
     if (!ta) return false;
     ta.focus();
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
@@ -8699,7 +8687,7 @@ async function runTodoDraft(cdp, url) {
     width: 420, height: 820, deviceScaleFactor: 1, mobile: false,
   });
   await sleep(600);
-  await cdp.eval("document.querySelector('.glass-3 textarea')?.scrollIntoView({ block: 'center' })");
+  await cdp.eval("document.querySelector('.surface-modal textarea')?.scrollIntoView({ block: 'center' })");
   await sleep(200);
   const narrowLong = await read();
   await shot("narrow-long");
@@ -8721,7 +8709,7 @@ async function runTodoDraft(cdp, url) {
 
   // 清空后回到最小高度（长文留下的死高度不允许回不去）。
   await cdp.eval(`(() => {
-    const ta = document.querySelector('.glass-3 textarea');
+    const ta = document.querySelector('.surface-modal textarea');
     if (!ta) return false;
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
     setter.call(ta, '');
@@ -8729,7 +8717,7 @@ async function runTodoDraft(cdp, url) {
     return true;
   })()`);
   await sleep(300);
-  await cdp.eval("document.querySelector('.glass-3 textarea')?.scrollIntoView({ block: 'center' })");
+  await cdp.eval("document.querySelector('.surface-modal textarea')?.scrollIntoView({ block: 'center' })");
   await sleep(150);
   const narrowEmpty = await read();
   await shot("narrow-empty");
@@ -9968,7 +9956,7 @@ async function runModalTitle(cdp, url) {
   const measured = await cdp.eval(`(() => {
     const dialog = document.querySelector('[role="dialog"]');
     const h3 = dialog ? dialog.querySelector('h3') : null;
-    const card = h3 ? h3.closest('.glass-3') : null;
+    const card = h3 ? h3.closest('.surface-modal') : null;
     if (!h3 || !card) return null;
     const cs = getComputedStyle(h3);
     const lineH = parseFloat(cs.lineHeight) || 24;
@@ -11403,7 +11391,7 @@ async function runOverlay(cdp, url) {
       if (which === 'close') {
         el = document.querySelector('[role="dialog"] button[aria-label]');
         if (!el) {
-          const inPanel = document.querySelectorAll('[role="dialog"] .glass-3 button');
+          const inPanel = document.querySelectorAll('[role="dialog"] .surface-modal button');
           el = inPanel.length ? inPanel[inPanel.length - 1] : null;
         }
       } else {
@@ -11416,7 +11404,7 @@ async function runOverlay(cdp, url) {
     window.__ovRead = () => {
       const dlgs = document.querySelectorAll('[role="dialog"]');
       const dlg = dlgs[0] || null;
-      const panel = dlg ? dlg.querySelector('.glass-3') : null;
+      const panel = dlg ? dlg.querySelector('.surface-modal') : null;
       // 「挂到文档根」不再靠库自己的 portal 容器名：Reka UI 用 Vue Teleport 直接挂 body，
       // HeadlessUI 当年是 #headlessui-portal-root。判据要的是**在不在宿主子树之外**，
       // 所以从宿主根反着数 —— 换回任何一家弹层库这条都不用改。
@@ -15131,1629 +15119,71 @@ async function runPerf(cdp, url) {
 
 
 /**
- * 环境动态层（docs/design-language/ambient-motion.md）的**运行时**判据。
- *
- * 静态契约（色团数、关键帧属性、visibility 监听、reduce `animation: none`、PNG 噪点…）
- * 在 `designGuards.checkAmbientMotion`；这里只量静态判据读不到的东西：
- * 真实合成器上的动画清点、隐藏后 running=0、reduce 冻结、降级隐藏、
- * 涟漪接线、对比度、空闲 CPU / 滚动帧、以及用户要拿去肉眼挑档的八张对比图。
- *
- * 为什么截图也从这里出：八张图的取值（α、明暗）必须与探针读到的同一份 CSS 变量
- * 是同一时刻的同一状态，否则"图好看"和"读数合规"会悄悄变成两件事。
- */
-
-/**
- * sRGB(0–255) → CIELAB（D65），供 CIE2000 色差用。
- *
- * 为什么不用"平均通道差 ≥ N 色阶"：那一格上一轮把采样区放在画面正中（被静态 D 团占着），
- * 量到的是 D 团而不是配方；而且通道差在低饱和高亮度区与**感知差**严重非线性。
- * ΔE00 是"人眼能不能看出换了一档"的度量，档位可辨性（AM-13）按它判。
- */
-function srgbToLab(rgb) {
-  const lin = (v) => {
-    const x = v / 255;
-    return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
-  };
-  const [r, g, b] = [lin(rgb[0]), lin(rgb[1]), lin(rgb[2])];
-  const X = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047;
-  const Y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
-  const Z = (r * 0.0193339 + g * 0.1191920 + b * 0.9503041) / 1.08883;
-  const f = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
-  const fx = f(X), fy = f(Y), fz = f(Z);
-  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
-}
-
-/** CIEDE2000（Sharma 2005 的标准式；kL=kC=kH=1）。 */
-function deltaE00(lab1, lab2) {
-  const [L1, a1, b1] = lab1;
-  const [L2, a2, b2] = lab2;
-  const rad = (d) => (d * Math.PI) / 180;
-  const C1 = Math.sqrt(a1 * a1 + b1 * b1);
-  const C2 = Math.sqrt(a2 * a2 + b2 * b2);
-  const Cbar = (C1 + C2) / 2;
-  const G = 0.5 * (1 - Math.sqrt(Math.pow(Cbar, 7) / (Math.pow(Cbar, 7) + Math.pow(25, 7))));
-  const a1p = (1 + G) * a1;
-  const a2p = (1 + G) * a2;
-  const C1p = Math.sqrt(a1p * a1p + b1 * b1);
-  const C2p = Math.sqrt(a2p * a2p + b2 * b2);
-  const h1p = C1p === 0 ? 0 : (Math.atan2(b1, a1p) * 180) / Math.PI + (Math.atan2(b1, a1p) < 0 ? 360 : 0);
-  const h2p = C2p === 0 ? 0 : (Math.atan2(b2, a2p) * 180) / Math.PI + (Math.atan2(b2, a2p) < 0 ? 360 : 0);
-  const dLp = L2 - L1;
-  const dCp = C2p - C1p;
-  let dhp = 0;
-  if (C1p * C2p !== 0) {
-    dhp = h2p - h1p;
-    if (dhp > 180) dhp -= 360;
-    else if (dhp < -180) dhp += 360;
-  }
-  const dHp = 2 * Math.sqrt(C1p * C2p) * Math.sin(rad(dhp) / 2);
-  const Lbar = (L1 + L2) / 2;
-  const Cbarp = (C1p + C2p) / 2;
-  let hbarp;
-  if (C1p * C2p === 0) hbarp = h1p + h2p;
-  else if (Math.abs(h1p - h2p) <= 180) hbarp = (h1p + h2p) / 2;
-  else if (h1p + h2p < 360) hbarp = (h1p + h2p + 360) / 2;
-  else hbarp = (h1p + h2p - 360) / 2;
-  const T = 1 - 0.17 * Math.cos(rad(hbarp - 30)) + 0.24 * Math.cos(rad(2 * hbarp)) +
-    0.32 * Math.cos(rad(3 * hbarp + 6)) - 0.20 * Math.cos(rad(4 * hbarp - 63));
-  const dTheta = 30 * Math.exp(-(((hbarp - 275) / 25) ** 2));
-  const RC = 2 * Math.sqrt(Math.pow(Cbarp, 7) / (Math.pow(Cbarp, 7) + Math.pow(25, 7)));
-  const SL = 1 + (0.015 * (Lbar - 50) ** 2) / Math.sqrt(20 + (Lbar - 50) ** 2);
-  const SC = 1 + 0.045 * Cbarp;
-  const SH = 1 + 0.015 * Cbarp * T;
-  const RT = -Math.sin(rad(2 * dTheta)) * RC;
-  return Math.sqrt(
-    (dLp / SL) ** 2 + (dCp / SC) ** 2 + (dHp / SH) ** 2 + RT * (dCp / SC) * (dHp / SH),
-  );
-}
-
-/**
- * 全应用可见面读数（`--only=surfaces`，2026-11-05）。
- *
- * 这不是判据段，是**读数段**：它不做 check()，只把"动效背景下每个不透明实色块"摊开，
- * 交给人工/守卫裁决。为什么必须有：`--gosslan-chat` / `--gosslan-panel` 在亮色下就是
- * `#ffffff`，静态扫描只能看见类名，看不见"这块到底压在什么底上、跟周边差多少"。
- *
- * 量五件事（每块）：computed `background-color` 与 alpha、`backdrop-filter`、
- * 是否 `.ambient-canvas-child`、是否玻璃档（`.glass-*` / `.frost`）、
- * 以及**截图像素采样**（合成后的真实颜色——把 screenshot 回灌进 canvas 读点，
- * 不做 BMP 离线解析）。
- *
- * 组合：亮/暗 × 动效开/关 × 减少透明开/关 = 8 档（≥ 用户要求的 4 档）。
+ * 不透明表面运行时探针：亮/暗两套主题现读三档 surface 的 alpha 与 backdrop-filter，
+ * 并确认全页没有 ambient DOM、旧玻璃类或任何背景模糊。
  */
 async function runSurfaces(cdp, url) {
   const PHASE = argv.find((a) => a.startsWith("--phase="))?.slice("--phase=".length) ?? "before";
   const outFile = path.join(ROOT, "test-results", `surface-readings-${PHASE}.json`);
   fs.mkdirSync(path.join(ROOT, "test-results"), { recursive: true });
-
   await cdp.send("Page.bringToFront").catch(() => {});
   await cdp.send("Emulation.setDeviceMetricsOverride", {
     width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
   }).catch(() => {});
-  await cdp.send("Emulation.setEmulatedMedia", { features: [] }).catch(() => {});
   await cdp.send("Page.navigate", { url });
   await cdp.settled();
-  await sleep(2_500);
+  await sleep(1_000);
   await cdp.eval(PAGE_FIXTURE);
 
-  await cdp.eval(`(async () => {
-    if (!document.querySelector('.ambient')) {
-      const A = await import('/src/utils/ambient.ts');
-      A.installAmbient();
-    }
-  })()`);
-
-  /** 装组件 + 把探针宿主补成同一层画布纱（base 由调用方给）。 */
-  const mount = (cmp, props, base) => cdp.eval(`(async () => {
-    const r = await window.__probe.install(${JSON.stringify(cmp)}, '', ${
-      JSON.stringify(JSON.stringify(props))
-    });
-    const host = document.getElementById('probe-host');
-    if (host) {
-      host.className = (host.className + ' ambient-canvas').trim();
-      host.style.setProperty('--ambient-canvas-base', ${JSON.stringify(base)});
-      host.style.background = '';
-    }
-    return r;
-  })()`);
-
-  /** 枚举宿主内**所有**带可见底色/玻璃的原件（不是手抄清单：新加的面板会被自动抓到）。 */
-  const ENUM = `(() => {
-    const root = document.querySelector(window.__enumRoot || '#probe-host');
-    if (!root) return { ok: false, items: [] };
-    const ident = (el) => {
-      const parts = [];
-      let cur = el, depth = 0;
-      while (cur && cur !== root && depth < 5) { parts.unshift(cur.tagName.toLowerCase()); cur = cur.parentElement; depth += 1; }
-      const attrs = [...el.attributes].filter((a) => a.name.startsWith('data-')).map((a) => a.name + '=' + String(a.value).slice(0, 24));
-      const cls = [...el.classList].filter((c) => /^(gosslan-|glass-|frost|ambient-canvas|sticky|vlist)/.test(c));
-      return parts.join(' > ')
-        + (attrs.length ? '[' + attrs.join(',') + ']' : '')
-        + (cls.length ? ' .' + cls.join('.') : '');
-    };
-    const parse = (bg) => {
-      const s = bg || '';
-      // Chrome 会把 color-mix() 算成 color(srgb r g b / a) —— 字母分组条正是这种写法，
-      // 只认 rgb() 会让它整条被当成"没有底色"漏掉。
-      const cm = /color\\(srgb\\s+([^\\s/)]+)\\s+([^\\s/)]+)\\s+([^\\s/)]+)(?:\\s*\\/\\s*([^)]+))?\\)/.exec(s);
-      if (cm) {
-        const a = cm[4] == null ? 1 : Number(cm[4]);
-        return { rgb: [Number(cm[1]) * 255, Number(cm[2]) * 255, Number(cm[3]) * 255], a };
-      }
-      const m = /rgba?\\(([^)]+)\\)/.exec(s);
-      if (!m) return null;
-      const p = m[1].split(',').map((s2) => parseFloat(s2));
-      return { rgb: [p[0], p[1], p[2]], a: p.length > 3 ? p[3] : 1 };
-    };
-    const items = [];
-    const pick = (el, isRoot) => {
-      const cs = getComputedStyle(el);
-      const c = parse(cs.backgroundColor);
-      const bf = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
-      if (!c && bf === 'none') return;
-      if (c && c.a <= 0.02 && bf === 'none') return;
-      const r = el.getBoundingClientRect();
-      if (r.width < 12 || r.height < 6 || r.width * r.height < 120) return;
-      if (r.bottom < 0 || r.top > window.innerHeight) return;
-      items.push({
-        path: (isRoot ? '[host]' : '') + ident(el),
-        tag: el.tagName.toLowerCase(),
-        bg: cs.backgroundColor,
-        alpha: c ? c.a : 0,
-        color: cs.color,
-        backdrop: bf,
-        canvasChild: el.classList.contains('ambient-canvas-child'),
-        glassTier: /glass-\\d|frost/.test(el.className),
-        text: (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 28),
-        rect: { x: r.x, y: r.y, w: r.width, h: r.height },
-      });
-    };
-    pick(root, true);
-    for (const el of root.querySelectorAll('*')) pick(el, false);
-    return { ok: true, items };
-  })()`;
-
-  /** 把刚拍的截图回灌进页面 canvas，按元素中心点取合成像素。 */
-  const samplePixels = async (points) => {
-    const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
-    return cdp.eval(`(async () => {
-      const im = new Image();
-      im.src = 'data:image/png;base64,' + ${JSON.stringify(shot.data)};
-      await new Promise((res, rej) => { im.onload = () => res(true); im.onerror = () => rej(new Error('img')); });
-      const cv = document.createElement('canvas');
-      cv.width = im.width; cv.height = im.height;
-      const ctx = cv.getContext('2d', { willReadFrequently: true });
-      ctx.drawImage(im, 0, 0);
-      const sx = im.width / window.innerWidth, sy = im.height / window.innerHeight;
-      const hex = (d) => '#' + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, '0')).join('');
-      return ${JSON.stringify(points)}.map((p) => {
-        const x = Math.min(im.width - 1, Math.max(0, Math.round(p.x * sx)));
-        const y = Math.min(im.height - 1, Math.max(0, Math.round(p.y * sy)));
-        const d = ctx.getImageData(x, y, 1, 1).data;
-        return hex(d);
-      });
-    })()`);
-  };
-
-  const applyCombo = (c) => cdp.eval(`(() => {
+  const read = (dark) => cdp.eval(`(() => {
     const h = document.documentElement;
-    h.classList.toggle('dark', ${c.dark});
-    h.dataset.ambient = ${JSON.stringify(c.ambient ? "drift" : "off")};
-    if (${c.rt}) h.dataset.reducedTransparency = 'true';
-    else delete h.dataset.reducedTransparency;
-    return { dark: h.classList.contains('dark'), ambient: h.dataset.ambient, rt: h.getAttribute('data-reduced-transparency') };
-  })()`);
-
-  // ── 对比度与降级读数用的三个纯函数（WCAG 相对亮度，输入是截图采样得到的 hex）──
-  const hexRgb = (h) => (h ? [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)] : null);
-  const cssRgb = (s) => {
-    const m = /rgba?\(([^)]+)\)/.exec(s || '');
-    if (!m) return null;
-    const p = m[1].split(',').map((v) => parseFloat(v));
-    return [p[0], p[1], p[2]];
-  };
-  const alphaOf = (bg) => {
-    const s = bg || '';
-    const cm = /color\(srgb[^/]*\/\s*([^)\s]+)\)/.exec(s);
-    if (cm) return Number(cm[1]);
-    const m = /rgba?\(([^)]+)\)/.exec(s);
-    if (!m) return 0;
-    const p = m[1].split(',').map((v) => parseFloat(v));
-    return p.length > 3 ? p[3] : 1;
-  };
-  const relLum = (rgb) => {
-    const f = (v) => {
-      const x = v / 255;
-      return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
-    };
-    return 0.2126 * f(rgb[0]) + 0.7152 * f(rgb[1]) + 0.0722 * f(rgb[2]);
-  };
-  const contrastOf = (a, b) => {
-    const la = relLum(a), lb = relLum(b);
-    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
-  };
-  const round2 = (v) => (v == null ? null : Number(v.toFixed(2)));
-
-  const COMBOS = [
-    { id: "light-amboff-rtOff", dark: false, ambient: false, rt: false },
-    { id: "light-ambON-rtOff", dark: false, ambient: true, rt: false },
-    { id: "light-ambON-rtON", dark: false, ambient: true, rt: true },
-    { id: "light-amboff-rtON", dark: false, ambient: false, rt: true },
-    { id: "dark-amboff-rtOff", dark: true, ambient: false, rt: false },
-    { id: "dark-ambON-rtOff", dark: true, ambient: true, rt: false },
-    { id: "dark-ambON-rtON", dark: true, ambient: true, rt: true },
-    { id: "dark-amboff-rtON", dark: true, ambient: false, rt: true },
-  ];
-
-  const measureAll = async () => {
-    const rows = [];
-    for (const c of COMBOS) {
-      await applyCombo(c);
-      await sleep(450);
-      const got = await cdp.eval(ENUM);
-      if (!got || !got.ok) { rows.push({ combo: c.id, items: [], error: "host missing" }); continue; }
-      // 取左上内缩点：容器的中心点通常落在子卡片（例如 #fff 输入卡）上，会读成假白。
-      const points = got.items.map((it) => ({
-        x: Math.round(it.rect.x + Math.min(6, it.rect.w / 4)),
-        y: Math.round(it.rect.y + Math.min(6, it.rect.h / 4)),
-      }));
-      const pixels = await samplePixels(points);
-      rows.push({
-        combo: c.id,
-        dark: c.dark,
-        ambient: c.ambient,
-        rt: c.rt,
-        items: got.items.map((it, i) => ({ ...it, sampled: pixels[i] })),
-      });
-      console.log(`  · surfaces ${c.id}: ${got.items.length} 块`);
+    h.classList.toggle('dark', ${JSON.stringify(dark)});
+    const host = document.createElement('div');
+    host.id = 'opaque-surface-probe';
+    const tiers = ['chrome', 'float', 'modal'];
+    for (const tier of tiers) {
+      const el = document.createElement('div');
+      el.className = 'surface-' + tier;
+      el.dataset.tier = tier;
+      el.textContent = tier;
+      host.appendChild(el);
     }
-    return rows;
-  };
-
-  // ── ① 聊天窗口（真 ChatWindow + 80 条消息，输入卡 / 气泡 / 分割线 / 悬浮件都在） ──
-  await cdp.eval(`(() => {
-    window.__TAURI_INTERNALS__ = window.__TAURI_INTERNALS__ || {
-      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
-      invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
-    };
-    if (!window.__TAURI_EVENT_PLUGIN_INTERNALS__) {
-      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
-    }
-  })()`);
-  const chatMount = await mount("/src/components/ChatWindow.vue", { hostHeight: "760px" }, "var(--gosslan-chat)");
-  await cdp.eval("window.__probe.seedDevice('dev-me')");
-  await cdp.eval(`(async () => {
-    const { useChatStore } = await import('/src/stores/useChatStore.ts');
-    const chat = useChatStore();
-    const conv = 'peer-demo';
-    chat.conversations = [{ id: conv, kind: 'direct', name: '林岸', avatar: null,
-      last_msg: '晚点把图发你', last_ts: 1700000000000, unread: 0, mentioned: 0, pinned: 0, muted: 0 }];
-    const rows = [];
-    for (let i = 0; i < 80; i += 1) {
-      const seq = i + 1;
-      const mine = i % 2 === 1;
-      // 夹具末尾几条刻意铺成「代码块 / 文件卡 / 图片缺件占位」：虚拟列表默认贴底渲染，
-      // 放在中前段会被滚出 DOM，读数表里就只剩文本气泡。
-      const kind = i === 76 ? 'code' : i === 77 ? 'file' : i === 78 ? 'image' : 'text';
-      const content =
-        kind === 'code' ? "function hello() {\\n  return 'hi';\\n}" + seq
-        : kind === 'file' ? JSON.stringify({ name: '设计稿-' + seq + '.pdf', size: 204800, subtype: 'pdf' })
-        : kind === 'image' ? JSON.stringify({ name: '截图-' + seq + '.png', size: 102400, subtype: 'image', w: 320, h: 200 })
-        : mine ? ('今天试了下新背景，动得很慢。' + seq) : ('像玻璃后面的雾，不抢内容。' + seq);
-      rows.push({ id: seq, msg_id: 'm-sf-' + seq, local_id: 'm-sf-' + seq, conv_id: conv,
-        sender_id: mine ? 'dev-me' : 'peer-demo', sender_name: mine ? '我' : '林岸',
-        receiver_id: mine ? 'peer-demo' : 'dev-me', kind,
-        content,
-        status: 'sent', seq,
-        // 可见窗口（约末 15 条）里刻意留一个 ≥ 分组阈值的时间跳变：
-        // 这样 data-time-divider 会被真渲染出来 —— ambOff 下应读到实底，
-        // ambON 下应被 ambient-canvas-child 清成透明（这正是本轮要证的对照）。
-        ts: 1700000000000 + seq * 60_000 + (i >= 74 ? 3_600_000 : 0) });
-    }
-    chat.activeConv = conv;
-    chat.messages[conv] = rows;
-    await new Promise((r) => setTimeout(r, 900));
-  })()`);
-  const chatRows = await measureAll();
-
-  // ── ② 通讯录（真 ConversationList，view=contacts：字母分组条 / 首字母头像 / 搜索框） ──
-  const contactMount = await mount("/src/components/ConversationList.vue", { view: "contacts" }, "var(--gosslan-list)");
-  await cdp.eval(`(async () => {
-    const { useChatStore } = await import('/src/stores/useChatStore.ts');
-    const chat = useChatStore();
-    const names = ['Aria', 'Bella', 'Cara', 'Dora', 'Evan', 'Faye', 'Gale', 'Hank', 'Iris', 'Jude', 'Kai', 'Lena'];
-    chat.friends = names.map((n, i) => ({
-      device_id: 'probe-c-' + i, nickname: n, avatar: null, device_type: 'pc', online: i % 3 !== 0,
-    }));
-    chat.friendsLoaded = true;
-    await new Promise((r) => setTimeout(r, 700));
-  })()`);
-  const contactRows = await measureAll();
-
-  // ── ④ 通讯录字母分组 sticky 条：字母可读性（采样对比度）＋ 降级是否真的变实底 ──
-  // 采样点必须落在"行滚到条底下"的真实合成上：先把它下面一段滚上来，条位置不动（sticky），
-  // 底下换成一行一行的内容 —— 这样算出来的对比度才是字母压在滚动内容上的那一种。
-  const stickyRows = [];
-  for (const c of COMBOS) {
-    await applyCombo(c);
-    await sleep(260);
-    const info = await cdp.eval(`(() => {
-      const el = document.querySelector('.gosslan-sticky-veil');
-      if (!el) return { ok: false, why: 'no-sticky' };
-      let sc = el.parentElement;
-      while (sc && !(sc.scrollHeight > sc.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(sc).overflowY))) sc = sc.parentElement;
-      if (sc) sc.scrollTop = Math.min(180, Math.max(0, sc.scrollHeight - sc.clientHeight));
+    document.body.appendChild(host);
+    const items = tiers.map((tier) => {
+      const el = host.querySelector('[data-tier="' + tier + '"]');
       const cs = getComputedStyle(el);
-      const r = el.getBoundingClientRect();
       return {
-        ok: true, bg: cs.backgroundColor, color: cs.color,
+        tier,
+        background: cs.backgroundColor,
+        alpha: cs.backgroundColor.startsWith('rgba') ? Number(cs.backgroundColor.match(/,\\s*([\\d.]+)\\)$/)?.[1] ?? 0) : 1,
         backdrop: cs.backdropFilter || cs.webkitBackdropFilter || 'none',
-        rect: { x: r.x, y: r.y, w: r.width, h: r.height },
-        scrolled: sc ? sc.scrollTop : -1,
-        text: (el.innerText || '').trim().slice(0, 8),
-      };
-    })()`);
-    if (!info || !info.ok) { stickyRows.push({ combo: c.id, error: info && info.why }); continue; }
-    await sleep(220);
-    const [stickyPx, rowPx] = await samplePixels([
-      { x: Math.round(info.rect.x + info.rect.w * 0.62), y: Math.round(info.rect.y + info.rect.h / 2) },
-      { x: Math.round(info.rect.x + info.rect.w * 0.62), y: Math.round(info.rect.y + info.rect.h + 9) },
-    ]);
-    const txt = cssRgb(info.color);
-    const row = {
-      combo: c.id, ...info, stickyPx, rowPx,
-      alpha: round2(alphaOf(info.bg)),
-      contrastSticky: txt ? round2(contrastOf(txt, hexRgb(stickyPx))) : null,
-      contrastRow: txt ? round2(contrastOf(txt, hexRgb(rowPx))) : null,
-      // 字母本身是否与"条合成后的底色"撞（前者是最终可见面，后者是它要压住的行底色）
-      inkOnSticky: txt && hexRgb(stickyPx) ? contrastOf(txt, hexRgb(stickyPx)) >= 4.5 : null,
-      inkOnRow: txt && hexRgb(rowPx) ? contrastOf(txt, hexRgb(rowPx)) >= 4.5 : null,
-    };
-    stickyRows.push(row);
-    console.log(`  · sticky ${c.id}: bg=${info.bg} blur=${info.backdrop} 对比=${row.contrastSticky}/${row.contrastRow}`);
-  }
-  // 降级不是"源码里写了"就算：从**加载后的 CSSOM** 里把 @supports not / 媒体查询两条块找出来。
-  const stickyCss = await cdp.eval(`(() => {
-    const out = { supports: [], media: [] };
-    const walk = (rules, bucket) => {
-      for (const r of rules) {
-        if (r.selectorText && r.selectorText.includes('.gosslan-sticky-veil')) {
-          out[bucket].push({ cond: (r.parentRule && r.parentRule.conditionText) || '', css: r.cssText.slice(0, 220) });
-        }
-        if (!r.selectorText && r.cssRules) walk(r.cssRules, bucket);
-      }
-    };
-    for (const sh of document.styleSheets) {
-      let rules; try { rules = sh.cssRules; } catch (e) { continue; }
-      for (const r of rules) {
-        const n = r.constructor && r.constructor.name;
-        if (n === 'CSSSupportsRule' && /not/i.test(r.conditionText || '')) walk([r], 'supports');
-        if (n === 'CSSMediaRule' && /prefers-reduced-transparency|prefers-contrast/.test(r.conditionText || '')) walk([r], 'media');
-      }
-    }
-    return out;
-  })()`);
-
-  // ── ③ 会话列表（同一 ConversationList，view=chats：置顶块 / 未读徽标 / 时间标签 / 分组分隔） ──
-  const chatsMount = await mount("/src/components/ConversationList.vue", { view: "chats" }, "var(--gosslan-list)");
-  await cdp.eval(`(async () => {
-    const { useChatStore } = await import('/src/stores/useChatStore.ts');
-    const chat = useChatStore();
-    chat.conversations = [
-      { id: 'c-pin-1', kind: 'group', name: '设计评审组', avatar: null, last_msg: '明天十点同步',
-        last_ts: 1700000000000, unread: 12, mentioned: 2, pinned: 1, muted: 0, members: ['dev-me'] },
-      { id: 'c-pin-2', kind: 'direct', name: '林岸', avatar: null, last_msg: '晚点把图发你',
-        last_ts: 1699999000000, unread: 0, mentioned: 0, pinned: 1, muted: 0 },
-      { id: 'c-normal-1', kind: 'direct', name: '周予', avatar: null, last_msg: '收到，我看下',
-        last_ts: 1699995000000, unread: 3, mentioned: 1, pinned: 0, muted: 0 },
-      { id: 'c-normal-2', kind: 'direct', name: '许清', avatar: null, last_msg: '[图片]',
-        last_ts: 1699980000000, unread: 0, mentioned: 0, pinned: 0, muted: 1 },
-    ];
-    chat.activeConv = 'c-normal-1';
-    await new Promise((r) => setTimeout(r, 700));
-  })()`);
-  const chatsRows = await measureAll();
-
-  // ── ⑤ 搜索对话框（ChatSearchDialog）：外层 glass-3 的雾是否真透出 ＋ 两列去实底后层次是否还在 ──
-  const searchGroup = {
-    conv_id: "conv-sf", name: "设计评审组", kind: "group", avatar: null,
-    total: 3, latest_ts: 1700000000000,
-    messages: [
-      { msg_id: "m-sf-0", sender_id: "p1", sender_name: "小布", kind: "text",
-        content: "像玻璃后面的雾，不抢内容。", ts: 1700000000000 },
-    ],
-  };
-  await cdp.eval(`window.__probe.stubApi('searchChatHistory', ${JSON.stringify([searchGroup])})`);
-  const searchMount = await mount(
-    "/src/components/search/ChatSearchDialog.vue",
-    { open: true },
-    "var(--gosslan-chat)",
-  );
-  await sleep(400);
-  // 组件只在 props.open 由 false→true 时才自动带入关键词；这里直接以 open:true 挂载，
-  // 所以按用户真实路径补一次"在输入框里敲字"（v-model 监听 input 事件）。
-  const typed = await cdp.eval(`(() => {
-    const d = document.querySelector('[role="dialog"]');
-    if (!d) return { ok: false };
-    const input = d.querySelector('input');
-    if (!input) return { ok: false, why: 'no-input' };
-    input.focus();
-    input.value = '玻璃';
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    return { ok: true, value: input.value };
-  })()`);
-  await sleep(1_200);
-  const dialogOk = await cdp.eval(`(() => {
-    const d = document.querySelector('[role="dialog"]');
-    if (!d) return { ok: false };
-    const r = d.getBoundingClientRect();
-    return { ok: true, w: Math.round(r.width), h: Math.round(r.height),
-      input: (d.querySelector('input') || {}).value || '',
-      buttons: d.querySelectorAll('button').length, typed: ${JSON.stringify(typed)} };
-  })()`);
-  await cdp.eval("window.__enumRoot = '[role=\"dialog\"]'");
-  const searchRows = await measureAll();
-
-  // 两列本身没有底色（正是这次改的点）⇒ ENUM 抓不到，单独读计算样式 + 分隔线几何。
-  const readSearchParts = () => cdp.eval(`(() => {
-    const cssOf = (el) => {
-      if (!el) return null;
-      const s = getComputedStyle(el);
-      const r = el.getBoundingClientRect();
-      return {
-        bg: s.backgroundColor, color: s.color,
-        backdrop: s.backdropFilter || s.webkitBackdropFilter || 'none',
-        borderRight: s.borderRightWidth + '|' + s.borderRightStyle + '|' + s.borderRightColor,
-        borderBottom: s.borderBottomWidth + '|' + s.borderBottomStyle + '|' + s.borderBottomColor,
-        rect: { x: r.x, y: r.y, w: r.width, h: r.height },
-        cls: String(el.className).slice(0, 56),
-      };
-    };
-    const card = document.querySelector('.glass-3') || document.querySelector('[role="dialog"]');
-    if (!card) return { ok: false };
-    const all = [...card.querySelectorAll('*')];
-    const box = all.find((el) => String(el.className).includes('rounded-[var(--gosslan-radius-lg)]') && String(el.className).includes('flex'));
-    const left = box ? box.children[0] : null;
-    const right = box ? box.children[1] : null;
-    const input = card.querySelector('input');
-    const field = input ? input.parentElement : null;
-    const row = left ? left.querySelector('button') : null;
-    return {
-      ok: true,
-      card: cssOf(card), left: cssOf(left), right: cssOf(right),
-      field: cssOf(field), row: cssOf(row),
-      fields: { input: !!input, box: !!box, left: !!left, right: !!right },
-    };
-  })()`);
-  await applyCombo(COMBOS[1]); // light-ambON-rtOff
-  await sleep(300);
-  const searchParts = await readSearchParts();
-  await applyCombo(COMBOS[5]); // dark-ambON-rtOff（顺序：light-* 4 条，dark-* 4 条）
-  await sleep(300);
-  const searchPartsDark = await readSearchParts();
-
-  // 外层雾是否真透出：把**弹窗背后**整页换成两个反差极大的底色，同一像素点再采样。
-  // 玻璃卡 0.94 + 遮罩 0.32 的衰减下，若背景真透上来，两次的合成色必须出现可测差值。
-  // 另加一组 A/B：把两列**加回改前的实底**（inline 临时，不改源码），差值就是"少了一层"的量。
-  const searchCorners = searchParts && searchParts.ok ? [
-    { x: Math.round(searchParts.card.rect.x + 12), y: Math.round(searchParts.card.rect.y + 12), why: "cardTL" },
-    { x: Math.round(searchParts.card.rect.x + searchParts.card.rect.w / 2), y: Math.round(searchParts.card.rect.y + searchParts.card.rect.h - 12), why: "cardBottomBlank" },
-    { x: Math.round(searchParts.left.rect.x + searchParts.left.rect.w - 14), y: Math.round(searchParts.left.rect.y + 12), why: "leftTopRightOnActiveRow" },
-  ] : null;
-  let searchBgSwap = null;
-  let searchOldPaint = null;
-  if (searchCorners) {
-    await applyCombo(COMBOS[1]); // light-ambON-rtOff
-    await sleep(280);
-    const paint = (c) => cdp.eval(`(() => { document.body.style.background = ${JSON.stringify(c)}; return getComputedStyle(document.body).backgroundColor; })()`);
-    await paint("#ff0000");
-    await sleep(220);
-    const red = await samplePixels(searchCorners);
-    await paint("#0000ff");
-    await sleep(220);
-    const blue = await samplePixels(searchCorners);
-    const now = await samplePixels(searchCorners);
-    await paint("");
-    searchBgSwap = {
-      point: searchCorners.map((p) => p.why),
-      onRed: red, onBlue: blue,
-      delta: red.map((h, i) => {
-        const a = hexRgb(h), b = hexRgb(blue[i]);
-        return round2(Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]));
-      }),
-    };
-    // 改前等效：两列各自加回 `--gosslan-list` / `--gosslan-chat` 实底（inline 临时，不改源码）
-    const paintCols = (on) => cdp.eval(`(() => {
-      const box = [...document.querySelector('.glass-3').querySelectorAll('*')]
-        .find((el) => String(el.className).includes('rounded-[var(--gosslan-radius-lg)]') && String(el.className).includes('flex'));
-      if (!box) return false;
-      box.children[0].style.background = ${on} ? 'var(--gosslan-list)' : '';
-      box.children[1].style.background = ${on} ? 'var(--gosslan-chat)' : '';
-      return true;
-    })()`);
-    await paintCols(true);
-    await sleep(260);
-    const before = await samplePixels(searchCorners);
-    await paintCols(false);
-    await sleep(200);
-    searchOldPaint = {
-      point: searchCorners.map((p) => p.why),
-      after: now, beforeEquivalent: before,
-      delta: now.map((h, i) => {
-        const a = hexRgb(h), b = hexRgb(before[i]);
-        return round2(Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]));
-      }),
-    };
-  }
-
-  // 分隔线：沿两列边界横扫黑一排像素（-3..+3），取"对两侧底色都最难看清"的那格当线色；
-  // 两侧各取 ±3px 当底色。这样读数不依赖"猜 border 像素落在哪一列"，也不靠手抄 token。
-  const readSearchDivider = () => cdp.eval(`(() => {
-    const card = document.querySelector('.glass-3') || document.querySelector('[role="dialog"]');
-    if (!card) return null;
-    const box = [...card.querySelectorAll('*')].find((el) => String(el.className).includes('rounded-[var(--gosslan-radius-lg)]') && String(el.className).includes('flex'));
-    if (!box) return null;
-    const left = box.children[0];
-    const lr = left.getBoundingClientRect(), br = box.getBoundingClientRect();
-    const cs = getComputedStyle(left);
-    return { ok: true, x: lr.x + lr.width, y: br.y + br.height - 18,
-      borderColor: cs.borderRightColor, borderWidth: cs.borderRightWidth };
-  })()`);
-  const measureDivider = async () => {
-    const info = await readSearchDivider();
-    if (!info || !info.ok) return null;
-    const xs = [-3, -2, -1, 0, 1, 2, 3];
-    const ys = [info.y, info.y - 8, info.y + 8];
-    const points = ys.flatMap((y) => xs.map((d) => ({ x: Math.round(info.x + d), y: Math.round(y), why: `d${d}` })));
-    const hexes = await samplePixels(points);
-    const rows = ys.map((y, i) => {
-      const seg = hexes.slice(i * xs.length, (i + 1) * xs.length);
-      const leftBg = hexRgb(seg[0]);
-      const rightBg = hexRgb(seg[xs.length - 1]);
-      let best = null;
-      for (let k = 0; k < seg.length; k += 1) {
-        const c = hexRgb(seg[k]);
-        if (!c) continue;
-        const cl = contrastOf(c, leftBg), cr = contrastOf(c, rightBg), m = Math.min(cl, cr);
-        if (!best || m > best.min) best = { min: m, left: cl, right: cr, hex: seg[k], d: xs[k] };
-      }
-      return {
-        y: Math.round(y), run: seg, line: best.hex, d: best.d,
-        lineVsLeft: round2(best.left), lineVsRight: round2(best.right),
-        leftBg: seg[0], rightBg: seg[xs.length - 1],
+        shadow: cs.boxShadow,
       };
     });
-    return { x: Math.round(info.x), borderColor: info.borderColor, borderWidth: info.borderWidth, rows };
-  };
-  let searchDividerLight = null;
-  let searchDividerDark = null;
-  if (dialogOk && dialogOk.ok) {
-    await applyCombo(COMBOS[1]); // light-ambON-rtOff
-    await sleep(300);
-    searchDividerLight = await measureDivider();
-    await applyCombo(COMBOS[5]); // dark-ambON-rtOff
-    await sleep(300);
-    searchDividerDark = await measureDivider();
-  }
-
-  // ── ⑥ 移动端底部 TabBar：窄视口 360×640 的真读数 ＋ backdrop-filter 帧耗时 A/B ──
-  await cdp.send("Emulation.setDeviceMetricsOverride", {
-    width: 360, height: 640, deviceScaleFactor: 2, mobile: true,
-  }).catch(() => {});
-  await sleep(400);
-  const layoutMount = await mount(
-    "/src/layouts/ResponsiveLayout.vue",
-    { router: true, hostHeight: "640px" },
-    "var(--gosslan-chat)",
-  );
-  await sleep(700);
-  const tabbarOk = await cdp.eval(`(() => {
-    const n = document.querySelector('nav.safe-bottom');
-    if (!n) return { ok: false };
-    const r = n.getBoundingClientRect();
-    return { ok: true, w: Math.round(r.width), h: Math.round(r.height), y: Math.round(r.y) };
-  })()`);
-  await cdp.eval("window.__enumRoot = 'nav.safe-bottom'");
-  const tabbarRows = await measureAll();
-
-  const framesOne = () => cdp.eval(`(async () => {
-    const ms = 1_500;
-    const d = [];
-    await new Promise((res) => {
-      let last = performance.now();
-      const t0 = last;
-      const step = (t) => {
-        d.push(t - last); last = t;
-        if (t - t0 < ms) requestAnimationFrame(step); else res(true);
-      };
-      requestAnimationFrame(step);
-    });
-    d.shift();
-    const s = [...d].sort((a, b) => a - b);
-    return {
-      n: d.length,
-      avg: Number((d.reduce((a, b) => a + b, 0) / d.length).toFixed(2)),
-      p95: Number((s[Math.floor(s.length * 0.95)] || 0).toFixed(2)),
-      max: Number(Math.max(...d).toFixed(2)),
-      long32: d.filter((v) => v > 32).length,
-      long50: d.filter((v) => v > 50).length,
-    };
-  })()`);
-  const setTabbarBlur = (on) => cdp.eval(`(() => {
-    const n = document.querySelector('nav.safe-bottom');
-    if (!n) return false;
-    n.style.backdropFilter = ${on} ? '' : 'none';
-    n.style.webkitBackdropFilter = ${on} ? '' : 'none';
-    const s = getComputedStyle(n);
-    return (s.backdropFilter || s.webkitBackdropFilter || 'none');
-  })()`);
-  await applyCombo(COMBOS[1]); // light-ambON-rtOff：动效开着才是用户真实看到的负载
-  await sleep(400);
-  const frames = { blurOn: [], blurOff: [] };
-  for (let i = 0; i < 2; i += 1) {
-    await setTabbarBlur(true);
-    await sleep(200);
-    frames.blurOn.push(await framesOne());
-    await setTabbarBlur(false);
-    await sleep(200);
-    frames.blurOff.push(await framesOne());
-  }
-  await setTabbarBlur(true);
-
-  // 真实降级入口（审查 M-7）：`html[data-frost="off"]` 已删（全仓无 setAttribute，拨不动）。
-  // 改测用户真正能开的「减少透明效果」：摘雾 + 背景落到实底 token。
-  const reduceOn = await cdp.eval(`(() => {
-    const n = document.querySelector('nav.safe-bottom');
-    if (!n) return { ok: false };
-    const read = () => {
-      const cs = getComputedStyle(n);
-      return { bg: cs.backgroundColor, backdrop: cs.backdropFilter || cs.webkitBackdropFilter || 'none' };
-    };
-    const before = read();
-    document.documentElement.dataset.reducedTransparency = 'true';
-    const on = read();
-    delete document.documentElement.dataset.reducedTransparency;
-    return { ok: true, before, on, back: read() };
+    const retired = document.querySelectorAll('.ambient, .ambient-blob, .ambient-grain, .frost, .glass, .glass-1, .glass-2, .glass-3').length;
+    const blurred = [...document.querySelectorAll('*')].filter((el) => {
+      const cs = getComputedStyle(el);
+      return (cs.backdropFilter && cs.backdropFilter !== 'none') || (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none');
+    }).length;
+    const result = { dark: ${JSON.stringify(dark)}, items, retired, blurred };
+    host.remove();
+    return result;
   })()`);
 
-  // 复位到产品默认，别把数据属性漏给后续段
-  await cdp.eval(`(() => {
-    const h = document.documentElement;
-    h.classList.remove('dark');
-    h.dataset.ambient = 'off';
-    delete h.dataset.reducedTransparency;
-    window.__enumRoot = null;
-  })()`);
-  await cdp.send("Emulation.setDeviceMetricsOverride", {
-    width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
-  }).catch(() => {});
-
-  /** 异常判据（只用于报告，不判红）：不透明实色、非玻璃档、非画布子层。 */
-  const LIGHT_WHITE = (c) => c && c[0] >= 244 && c[1] >= 244 && c[2] >= 244;
-  const DARK_BLACK = (c) => c && c[0] <= 26 && c[1] <= 30 && c[2] <= 38;
-  const fromHex = (h) => (h ? [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)] : null);
-
-  const flat = [];
-  for (const [surface, rows] of [["chat", chatRows], ["contacts", contactRows], ["chats", chatsRows]]) {
-    for (const row of rows) {
-      for (const it of row.items) {
-        flat.push({ surface, combo: row.combo, ...it });
-      }
-    }
+  const light = await read(false);
+  const dark = await read(true);
+  for (const row of [light, dark]) {
+    check('surfaces：' + (row.dark ? '暗色' : '亮色') + '三档 surface 全部不透明且无背景模糊',
+      row.items.length === 3 && row.items.every((x) => x.alpha === 1 && x.backdrop === 'none' && x.shadow !== 'none'),
+      '3 档 / alpha=1 / backdrop=none', JSON.stringify(row));
+    check('surfaces：' + (row.dark ? '暗色' : '亮色') + '无 ambient DOM 与旧玻璃类', row.retired === 0,
+      'retired=0', JSON.stringify({ retired: row.retired }));
+    check('surfaces：' + (row.dark ? '暗色' : '亮色') + '全页无 backdrop-filter', row.blurred === 0,
+      'blurred=0', JSON.stringify({ blurred: row.blurred }));
   }
-  const anomalous = flat.filter((x) => x.alpha >= 0.95 && !x.glassTier && !x.canvasChild);
-
-  const payload = {
-    phase: PHASE,
-    combos: COMBOS.map((c) => c.id),
-    chatMount: !!chatMount?.ok,
-    contactMount: !!contactMount?.ok,
-    chatsMount: !!chatsMount?.ok,
-    searchMount: !!searchMount?.ok,
-    layoutMount: !!layoutMount?.ok,
-    dialogOk,
-    tabbarOk,
-    chat: chatRows,
-    contacts: contactRows,
-    chats: chatsRows,
-    // ④ 通讯录字母分组 sticky 条
-    sticky: stickyRows,
-    stickyCss,
-    // ⑤ 搜索对话框两栏
-    search: searchRows,
-    searchParts,
-    searchPartsDark,
-    searchBgSwap,
-    searchOldPaint,
-    searchDividerLight,
-    searchDividerDark,
-    // ⑥ 移动端 TabBar（360×640 真读数 + 帧耗时 A/B + 「减少透明效果」真实开关）
-    tabbar: tabbarRows,
-    frames,
-    reduceOn,
-  };
-  fs.writeFileSync(outFile, JSON.stringify(payload, null, 1));
-  console.log(`· surfaces 读数已写入：${outFile}`);
-
-  // 这是读数段的完整性闸，不是外观判据（外观判定在报告里人工裁决 + designGuards 静态闸）。
-  // 它防的是"段跑了但只拿到半套读数"——那种情况下面所有结论都不成立。
-  const complete =
-    chatRows.length === COMBOS.length &&
-    contactRows.length === COMBOS.length &&
-    chatsRows.length === COMBOS.length &&
-    searchRows.length === COMBOS.length &&
-    tabbarRows.length === COMBOS.length &&
-    stickyRows.length === COMBOS.length &&
-    chatRows.every((r) => r.items.length > 0) &&
-    contactRows.every((r) => r.items.length > 0) &&
-    chatsRows.every((r) => r.items.length > 0) &&
-    searchRows.every((r) => r.items.length > 0) &&
-    tabbarRows.every((r) => r.items.length > 0) &&
-    stickyRows.every((r) => r.ok === true) &&
-    !!(searchParts && searchParts.ok && searchPartsDark && searchPartsDark.ok) &&
-    !!(searchDividerLight && searchDividerLight.rows.length === 3 && searchDividerDark && searchDividerDark.rows.length === 3) &&
-    !!(reduceOn && reduceOn.ok) &&
-    !!(dialogOk && dialogOk.ok) &&
-    !!(tabbarOk && tabbarOk.ok);
-  check(
-    "surfaces：8 档组合 × 聊天/通讯录/会话列表/搜索对话框/TabBar 都拿到了读数，sticky 条 8 档都在",
-    complete,
-    "8/8 × 5 页 + sticky 8/8",
-    `chat=${chatRows.map((r) => r.items.length).join(",")} contacts=${contactRows.map((r) => r.items.length).join(",")} chats=${chatsRows.map((r) => r.items.length).join(",")} search=${searchRows.map((r) => r.items.length).join(",")} tabbar=${tabbarRows.map((r) => r.items.length).join(",")} sticky=${stickyRows.map((r) => (r.ok ? 1 : 0)).join(",")}`,
-  );
-  check(
-    "surfaces：「减少透明效果」真实开关摘雾并把 TabBar 换到实底（M-7）",
-    !!(reduceOn && reduceOn.ok && reduceOn.on.backdrop === "none" && reduceOn.on.bg !== reduceOn.before.bg),
-    "backdrop none + 背景换实底",
-    JSON.stringify(reduceOn),
-  );
-  check(
-    "surfaces：sticky 条的三档降级都写在加载后的 CSSOM 里（@supports not + 媒体查询 × 2）",
-    !!(stickyCss && stickyCss.supports.length > 0 && stickyCss.media.length >= 2),
-    "@supports not ≥1 条、媒体查询 ≥2 条命中 .gosslan-sticky-veil",
-    `supports=${stickyCss?.supports?.length ?? 0} media=${stickyCss?.media?.length ?? 0} ${JSON.stringify(stickyCss?.supports?.map((x) => x.cond))}`,
-  );
-
-  const fmtDivider = (d) => {
-    if (!d || !d.rows.length) return "无读数";
-    return d.rows
-      .map((r) => `${r.line} d=${r.d} 左${r.leftBg} ${r.lineVsLeft}:1 / 右${r.rightBg} ${r.lineVsRight}:1`)
-      .join(" ｜ ");
-  };
-  console.log(`· surfaces：搜索两列分隔线（专用 token）· 亮 ${fmtDivider(searchDividerLight)}`);
-  console.log(`· surfaces：搜索两列分隔线（专用 token）· 暗 ${fmtDivider(searchDividerDark)}`);
-
-  // 报告面：只看"动效开启、减少透明关闭"那两档（那才是用户看到的常态），按路径汇总。
-  const showCombos = ["light-ambON-rtOff", "dark-ambON-rtOff"];
-  const perPath = new Map();
-  for (const x of flat) {
-    if (!showCombos.includes(x.combo)) continue;
-    if (!(x.alpha >= 0.95 && !x.glassTier && !x.canvasChild)) continue;
-    const key = x.surface + " | " + x.path;
-    if (!perPath.has(key)) perPath.set(key, { light: null, dark: null });
-    perPath.get(key)[x.combo.startsWith("light") ? "light" : "dark"] = x;
-  }
-  let count = 0;
-  for (const [key, v] of perPath) {
-    count += 1;
-    const l = v.light, d = v.dark;
-    const lb = fromHex(l?.sampled), db = fromHex(d?.sampled);
-    const flagL = l && LIGHT_WHITE(lb) ? "近纯白" : "";
-    const flagD = d && DARK_BLACK(db) ? "近纯黑" : "";
-    console.log(`  ! ${key} · bg=${l?.bg ?? "-"} · sample=${l?.sampled ?? "-"}/${d?.sampled ?? "-"} ${flagL}${flagD}`);
-  }
-  console.log(`· surfaces：异常候选 ${count} 个路径（${anomalous.length} 条读数），详见 JSON`);
+  fs.writeFileSync(outFile, JSON.stringify({ light, dark }, null, 2));
+  console.log('· surfaces 读数已写入：' + outFile);
 }
-
-async function runAmbient(cdp, url) {
-  const shotDir = path.join(ROOT, "test-results", "ambient-shots");
-  fs.mkdirSync(shotDir, { recursive: true });
-  const shots = [];
-  const shot = async (name) => {
-    const img = await cdp.send("Page.captureScreenshot", { format: "png" });
-    const p = path.join(shotDir, `${name}.png`);
-    fs.writeFileSync(p, Buffer.from(img.data, "base64"));
-    shots.push(p);
-    return p;
-  };
-  /**
-   * 把三个旋钮直接写在 <html> 上（单一变量组 ⇒ 派生档一起变），并返回实际生效值。
-   * 传 null = 用产品 CSS 默认（T3：亮 40% / 暗 36%）；比较四档时按 TIERS 显式传 α。
-   */
-  const setAmbient = (mode, alpha, s, scale) => cdp.eval(`(() => {
-    const h = document.documentElement;
-    h.dataset.ambient = ${JSON.stringify(mode)};
-    const set = (k, v) => { if (v == null) h.style.removeProperty(k); else h.style.setProperty(k, String(v)); };
-    set('--ambient-alpha', ${alpha == null ? "null" : alpha});
-    set('--ambient-s', ${s == null ? "null" : s});
-    set('--ambient-scale', ${scale == null ? "null" : scale});
-    const root = document.querySelector('.ambient');
-    const cs = getComputedStyle(h);
-    return {
-      mode: h.dataset.ambient,
-      alpha: cs.getPropertyValue('--ambient-alpha').trim(),
-      s: cs.getPropertyValue('--ambient-s').trim(),
-      scale: cs.getPropertyValue('--ambient-scale').trim(),
-      display: root ? getComputedStyle(root).display : '(no-root)',
-    };
-  })()`);
-  const readAmbient = () => cdp.eval(`(() => {
-    const root = document.querySelector('.ambient');
-    const blobs = [...document.querySelectorAll('.ambient-blob')];
-    const grain = document.querySelector('.ambient-grain');
-    const anims = root ? root.getAnimations({ subtree: true }) : [];
-    const ALLOW = new Set(['transform', 'opacity', 'offset', 'computedOffset', 'easing', 'composite']);
-    const details = anims.map((a) => {
-      const kf = a.effect ? a.effect.getKeyframes() : [];
-      const props = new Set();
-      for (const f of kf) { for (const k of Object.keys(f)) props.add(k); }
-      return {
-        target: a.effect && a.effect.target ? String(a.effect.target.className).replace(/\\s+/g, '.') : '',
-        type: a.constructor ? a.constructor.name : '',
-        duration: a.effect ? a.effect.getTiming().duration : null,
-        badProps: [...props].filter((p) => !ALLOW.has(p)),
-      };
-    });
-    const cs = root ? getComputedStyle(root) : null;
-    return {
-      root: !!root,
-      blobs: blobs.length,
-      blobSizes: blobs.map((b) => ({ w: b.offsetWidth, h: b.offsetHeight })),
-      grains: grain ? 1 : 0,
-      total: anims.length,
-      running: anims.filter((a) => a.playState === 'running').length,
-      details,
-      display: cs ? cs.display : null,
-      mode: document.documentElement.dataset.ambient || '',
-      pageHidden: document.documentElement.dataset.pageHidden || '',
-      alpha: getComputedStyle(document.documentElement).getPropertyValue('--ambient-alpha').trim(),
-      blobAnimation: blobs.map((b) => ({
-        cls: b.className,
-        name: getComputedStyle(b).animationName,
-        play: getComputedStyle(b).animationPlayState,
-      })),
-      globalRunning: document.getAnimations().filter((a) => a.playState === 'running').length,
-    };
-  })()`);
-
-  await cdp.send("Page.bringToFront").catch(() => {});
-  await cdp.send("Emulation.setDeviceMetricsOverride", {
-    width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
-  }).catch(() => {});
-  await cdp.send("Emulation.setEmulatedMedia", { features: [] }).catch(() => {});
-  await cdp.send("Page.navigate", { url });
-  await cdp.settled();
-  await sleep(2_500);
-  await cdp.eval(PAGE_FIXTURE);
-
-  // 环境层由 boot 的 createWindowApp 安装；dev 页若 boot 没走到那一步，用**同一份实现**补装，
-  // 保证读数来自产品实现，而不是夹具手搭的假层。
-  const installed = await cdp.eval(`(async () => {
-    if (!document.querySelector('.ambient')) {
-      const A = await import('/src/utils/ambient.ts');
-      A.installAmbient();
-    }
-    return {
-      root: !!document.querySelector('.ambient'),
-      blobs: document.querySelectorAll('.ambient-blob').length,
-      grains: document.querySelectorAll('.ambient-grain').length,
-    };
-  })()`);
-  check("ambient：环境层由真实实现装上（4 团 + 1 颗粒）",
-    installed && installed.root === true && installed.blobs === 4 && installed.grains === 1,
-    "root / blobs=4 / grains=1", JSON.stringify(installed));
-
-  await cdp.eval(`(() => {
-    window.__TAURI_INTERNALS__ = window.__TAURI_INTERNALS__ || {
-      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
-      invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
-    };
-    if (!window.__TAURI_EVENT_PLUGIN_INTERNALS__) {
-      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
-    }
-  })()`);
-
-  // 挂主聊天（保留环境层：install 会清 body，先把 .ambient 拿出来，挂完再放回首个子节点）
-  const mounted = await cdp.eval(`(async () => {
-    const amb = document.querySelector('.ambient');
-    const r = await window.__probe.install('/src/components/ChatWindow.vue', '', '{"hostHeight":"760px"}');
-    if (amb) document.body.insertBefore(amb, document.body.firstChild);
-    // 夹具体外没有 ResponsiveLayout 的 <main>，这里补上**同一层**画布纱（base=chat），
-    // 否则截图读到的是"没有纱"的 body 灰，会和真窗口里的观感差一档。
-    const host = document.getElementById('probe-host');
-    if (host) {
-      host.className = (host.className + ' ambient-canvas').trim();
-      host.style.setProperty('--ambient-canvas-base', 'var(--gosslan-chat)');
-      host.style.background = '';
-    }
-    return r;
-  })()`);
-  check("ambient：主聊天夹具挂载成功（后面的读数先有分母）", !!mounted && mounted.ok === true,
-    "install ok", JSON.stringify(mounted));
-  await cdp.eval("window.__probe.seedDevice('dev-me')");
-
-  const seeded = await cdp.eval(`(async () => {
-    const { useChatStore } = await import('/src/stores/useChatStore.ts');
-    const chat = useChatStore();
-    const conv = 'peer-demo';
-    chat.conversations = [{ id: conv, kind: 'direct', name: '林岸', avatar: null,
-      last_msg: '晚点把图发你', last_ts: 1700000000000, unread: 0, mentioned: 0, pinned: 0, muted: 0 }];
-    const rows = [];
-    for (let i = 0; i < 160; i += 1) {
-      const seq = i + 1;
-      const mine = i % 2 === 1;
-      rows.push({ id: seq, msg_id: 'm-amb-' + seq, local_id: 'm-amb-' + seq, conv_id: conv,
-        sender_id: mine ? 'dev-me' : 'peer-demo', sender_name: mine ? '我' : '林岸',
-        receiver_id: mine ? 'peer-demo' : 'dev-me', kind: 'text',
-        content: mine ? ('今天试了下新背景，动得很慢。' + seq) : ('像玻璃后面的雾，不抢内容。' + seq),
-        status: 'sent', seq, ts: 1700000000000 + seq * 1000 });
-    }
-    chat.activeConv = conv;
-    chat.messages[conv] = rows;
-    await new Promise((r) => setTimeout(r, 900));
-    return { ok: true, rows: rows.length, scroller: !!window.__probe.scroller() };
-  })()`);
-  check("ambient：主聊天有可滚动内容（性能读数与截图用同一份）",
-    seeded && seeded.ok === true && seeded.scroller === true, "ok + scroller", JSON.stringify(seeded));
-
-  await setAppearance(cdp, false);
-  await setAmbient("drift", null);
-  await sleep(500);
-
-  // ── ① 动画清点 ────────────────────────────────────────────────
-  const st = await readAmbient();
-  console.log("  ℹ ambient 清点 → " + JSON.stringify({
-    blobs: st.blobs, sizes: st.blobSizes, total: st.total, running: st.running,
-    alpha: st.alpha, globalRunning: st.globalRunning, details: st.details,
-    blobAnimation: st.blobAnimation,
-  }));
-  check("ambient：AM-01 四个色团都在且有实际尺寸",
-    st.blobs === 4 && st.blobSizes.every((s) => s.w > 0 && s.h > 0),
-    "blobs=4 且每个 w/h > 0", JSON.stringify(st.blobSizes));
-  check("ambient：AM-02 常驻动画 = 3（A/B/C；D 静态）",
-    st.running === 3 && st.details.length === 3
-      && st.blobAnimation.filter((b) => b.name !== "none").length === 3
-      && st.blobAnimation.some((b) => b.cls.includes("ambient-blob--d") && b.name === "none"),
-    "running=3 / D animationName=none",
-    JSON.stringify({ running: st.running, anim: st.blobAnimation }));
-  check("ambient：AM-03 动画属性只含 transform/opacity",
-    st.details.every((d) => d.badProps.length === 0),
-    "badProps 全空", JSON.stringify(st.details.map((d) => d.badProps)));
-  check("ambient：AM-04 常驻动画全部由 CSS 合成器驱动（非逐帧 JS）",
-    st.details.every((d) => d.type === "CSSAnimation"), "type=CSSAnimation",
-    JSON.stringify(st.details.map((d) => d.type)));
-  check("ambient：同屏环境层动画元素 ≤ 6（当前 3；页面其它动画只记录不判）",
-    st.running <= 6 && st.details.length <= 6, "环境层 ≤6",
-    JSON.stringify({ ambientRunning: st.running, globalRunning: st.globalRunning }));
-
-  // ── ② 首帧不跳变（0% 关键帧 == 静态基准位移）──────────────────
-  const initFrame = await cdp.eval(`(() => {
-    const a = document.querySelector('.ambient-blob--a');
-    const anim = a.getAnimations()[0];
-    if (!anim) return { ok: false, why: 'no-animation' };
-    const fromStr = anim.effect.getKeyframes()[0].transform;
-    a.style.animation = 'none';
-    const base = getComputedStyle(a).transform;
-    a.style.animation = '';
-    const tmp = document.createElement('div');
-    tmp.style.cssText = 'position:absolute;left:-9999px;top:0;width:' + a.offsetWidth
-      + 'px;height:' + a.offsetHeight + 'px;transform:' + fromStr;
-    document.body.appendChild(tmp);
-    const fromM = getComputedStyle(tmp).transform;
-    tmp.remove();
-    const nums = (s) => (s.match(/-?\\d+(?:\\.\\d+)?/g) || []).map(Number);
-    const a1 = nums(base), b1 = nums(fromM);
-    const diff = Math.max(...a1.map((n, i) => Math.abs(n - (b1[i] ?? 0))));
-    return { ok: true, fromStr, base, fromM, diff };
-  })()`);
-  check("ambient：AM-12 首帧不跳变（0% 关键帧与静态 transform 同位）",
-    initFrame && initFrame.ok === true && initFrame.diff <= 1,
-    "矩阵各分量差 ≤ 1px", JSON.stringify(initFrame));
-
-  // ── ③ 隐藏页面：10 s 后 running = 0，恢复后回到 3 ─────────────
-  const pin = await cdp.eval(`(() => {
-    const pin = (h, s) => {
-      Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
-      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => s });
-    };
-    window.__ambVisRestore = () => {
-      delete document.hidden;
-      delete document.visibilityState;
-      document.dispatchEvent(new Event('visibilitychange'));
-    };
-    pin(true, 'hidden');
-    document.dispatchEvent(new Event('visibilitychange'));
-    return { hidden: document.hidden, state: document.visibilityState };
-  })()`);
-  await sleep(10_000);
-  const hidden = await readAmbient();
-  check("ambient：document.hidden 后 10 s 活动动画 = 0",
-    hidden.running === 0 && hidden.pageHidden === "true" && hidden.blobAnimation.every((b) => b.play === "paused"),
-    "running=0 / data-page-hidden=true / animation-play-state=paused",
-    JSON.stringify({ running: hidden.running, pageHidden: hidden.pageHidden,
-      play: hidden.blobAnimation.map((b) => b.play) }));
-  await cdp.eval("window.__ambVisRestore()");
-  await sleep(400);
-  const resumed = await readAmbient();
-  check("ambient：回到前台后动画恢复（running 回到 3）", resumed.running === 3, "running=3",
-    "running=" + resumed.running);
-
-  // ── ④ reduce：冻结在初始帧（getAnimations 归零 + animation:none）────
-  await cdp.send("Emulation.setEmulatedMedia", {
-    features: [{ name: "prefers-reduced-motion", value: "reduce" }],
-  });
-  await sleep(350);
-  const reduced = await readAmbient();
-  const reduceMatch = await cdp.eval("matchMedia('(prefers-reduced-motion: reduce)').matches");
-  check("ambient：AM-06 reduce 档冻结（getAnimations=0 且 animationName=none）",
-    reduceMatch === true && reduced.total === 0 && reduced.blobAnimation.every((b) => b.name === "none"),
-    "total=0 / animationName=none", JSON.stringify({ reduceMatch, total: reduced.total,
-      anim: reduced.blobAnimation.map((b) => b.name) }));
-
-  // ── ⑤ 能力闸：reduced-transparency / 高对比 / 强制色：整层隐藏 ──────────
-  // 2026-11-08 口径变了：透明那条不再由 CSS 媒体块隐藏，而是能力闸把档位落成 off
-  // （`data-ambient="off"` → 整层 display:none），设置页同时显示为关且不可选。
-  await cdp.send("Emulation.setEmulatedMedia", {
-    features: [{ name: "prefers-reduced-transparency", value: "reduce" }],
-  });
-  await sleep(300);
-  const noTransparency = await readAmbient();
-  check("ambient：AM-17 能力闸 prefers-reduced-transparency → data-ambient=off 且整层隐藏",
-    noTransparency.mode === "off" && noTransparency.display === "none",
-    "mode=off / display=none",
-    JSON.stringify({ mode: noTransparency.mode, display: noTransparency.display }));
-  await cdp.send("Emulation.setEmulatedMedia", {
-    features: [{ name: "prefers-contrast", value: "more" }],
-  });
-  await sleep(300);
-  const noContrast = await readAmbient();
-  check("ambient：AM-07 prefers-contrast:more → .ambient display:none",
-    noContrast.display === "none", "display=none", "display=" + noContrast.display);
-  await cdp.send("Emulation.setEmulatedMedia", { features: [] });
-  await sleep(300);
-  await setAmbient("drift", null);
-  await sleep(300);
-
-  // ── ⑥ 噪点资源（≤3 KB / 96×96 可平铺）────────────────────────
-  const grain = await cdp.eval(`(async () => {
-    const uri = '/src/assets/ambient-noise.png';
-    const res = await fetch(uri);
-    const buf = await res.arrayBuffer();
-    let w = 0, h = 0;
-    try {
-      const bmp = await createImageBitmap(new Blob([buf]));
-      w = bmp.width; h = bmp.height;
-    } catch (e) { /* 解码失败就留 0 */ }
-    const g = document.querySelector('.ambient-grain');
-    return { bytes: buf.byteLength, w, h,
-      css: g ? getComputedStyle(g).backgroundImage : '', opacity: g ? getComputedStyle(g).opacity : null };
-  })()`);
-  check("ambient：AM-12 噪点是 ≤3KB 的 96×96 可平铺 PNG（不是 CSS 实时生成）",
-    grain && grain.bytes > 0 && grain.bytes <= 3 * 1024 && grain.w === 96 && grain.h === 96
-      && grain.css.includes("ambient-noise.png"),
-    "≤3072B / 96×96 / 引用 ambient-noise.png", JSON.stringify(grain));
-
-  // ── ⑦ 涟漪：主按钮起、普通按钮不起、560 ms 后自行消失 ─────────
-  const ripple = await cdp.eval(`(async () => {
-    const host = document.querySelector('.press-ripple-host');
-    if (!host) return { ok: false, why: 'no .press-ripple-host' };
-    const plain = [...document.querySelectorAll('button')].find((b) => !b.classList.contains('press-ripple-host'));
-    const fire = (el) => {
-      const r = el.getBoundingClientRect();
-      el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1,
-        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
-    };
-    const before = document.querySelectorAll('.press-ripple').length;
-    fire(host);
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const node = document.querySelector('.press-ripple');
-    const anim = node ? node.getAnimations()[0] : null;
-    const info = node ? {
-      duration: anim ? anim.effect.getTiming().duration : null,
-      props: anim ? [...new Set(anim.effect.getKeyframes().flatMap((f) => Object.keys(f)))].sort() : [],
-    } : null;
-    const mid = document.querySelectorAll('.press-ripple').length;
-    if (plain) fire(plain);
-    const afterPlain = document.querySelectorAll('.press-ripple').length;
-    await new Promise((r) => setTimeout(r, 800));
-    const end = document.querySelectorAll('.press-ripple').length;
-    return { ok: true, before, mid, afterPlain, end, hostTag: host.tagName,
-      hostClass: String(host.className).slice(0, 40), plainTag: plain ? plain.tagName : null, info };
-  })()`);
-  check("ambient：AM-09 主按钮按下出现涟漪，普通按钮不出现",
-    ripple && ripple.ok === true && ripple.mid >= 1 && ripple.afterPlain === ripple.mid,
-    "mid ≥1 且普通按钮不增量", JSON.stringify(ripple));
-  const rippleProps = (ripple && ripple.info && ripple.info.props ? ripple.info.props : [])
-    .filter((p) => !["composite", "computedOffset", "easing", "offset"].includes(p));
-  check("ambient：AM-09 涟漪 560 ms / 只含 transform|opacity",
-    ripple && ripple.info && ripple.info.duration === 560
-      && rippleProps.length === 2 && rippleProps.includes("transform") && rippleProps.includes("opacity"),
-    "duration=560 / 动画属性只有 transform,opacity",
-    JSON.stringify({ duration: ripple && ripple.info && ripple.info.duration, animated: rippleProps }));
-  check("ambient：AM-09 涟漪自行消失（800 ms 后节点数为 0）",
-    ripple && ripple.end === 0, "end=0", "end=" + (ripple && ripple.end));
-
-  // ── ⑧ 对比度（直接画在画布上的文字：薄纱 + **单团**满 α 的最坏合成底）────
-  // 内容承载面（气泡 / 卡片 / 列表行 / 输入框 / 设置表单行）要求实色 ≥0.95，正文不直接坐在色雾上；
-  // 仍会直接坐在雾上的是空状态、时间戳、分组标题 —— 用「该档薄纱 + 单团满 α」作为它们的合成底。
-  // 不取「两团重叠」：动团被构图钉在左/右/上三侧，两层重叠只发生在四角（那里没有正文），
-  // 中央 40%×40% 只有静态 D 团（α/4），中点的稳定性由 AM-14 单独判。
-  const TIERS = [
-    { id: "t1", alpha: 0.20, alphaDark: 0.16 },
-    { id: "t2", alpha: 0.30, alphaDark: 0.26 },
-    { id: "t3", alpha: 0.40, alphaDark: 0.36 },
-    { id: "t4", alpha: 0.50, alphaDark: 0.46 },
-  ];
-  const contrastFor = async (dark) => {
-    await setAppearance(cdp, dark);
-    return cdp.eval(`(() => {
-      // 自定义属性返回的是原始文本（--ambient-warm 是 hsl(...)），统一交给临时元素算成 rgb。
-      const toRgb = (v) => {
-        const hex = String(v).trim().match(/^#([0-9a-f]{6})$/i);
-        if (hex) return [parseInt(hex[1].slice(0, 2), 16), parseInt(hex[1].slice(2, 4), 16), parseInt(hex[1].slice(4, 6), 16)];
-        const el = document.createElement('span');
-        el.style.color = String(v).trim();
-        document.body.appendChild(el);
-        const c = getComputedStyle(el).color;
-        el.remove();
-        const parts = c.match(/[\\d.]+/g);
-        return parts && parts.length >= 3 ? [Number(parts[0]), Number(parts[1]), Number(parts[2])] : null;
-      };
-      const dark = ${dark ? "true" : "false"};
-      const cs = getComputedStyle(document.documentElement);
-      const canvas = toRgb(cs.getPropertyValue('--gosslan-chat'));
-      const ink = toRgb(cs.getPropertyValue('--gosslan-text-2'));
-      const primary = toRgb(cs.getPropertyValue('--gosslan-primary'));
-      const cold = toRgb(cs.getPropertyValue('--ambient-cold'));
-      const mute = toRgb(cs.getPropertyValue('--ambient-mute'));
-      const warm = toRgb(cs.getPropertyValue('--ambient-warm'));
-      const veil = Number(cs.getPropertyValue('--ambient-veil'));
-      const s = Number(cs.getPropertyValue('--ambient-s'));
-      const tiers = ${JSON.stringify(TIERS)};
-      const mix = (a, b, t) => a.map((v, i) => Math.round(v * t + b[i] * (1 - t)));
-      const over = (base, fg, a) => base.map((b, i) => Math.round(b * (1 - a) + fg[i] * a));
-      const lum = (c) => {
-        const f = c.map((v) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
-        return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2];
-      };
-      const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); const hi = Math.max(l1, l2), lo = Math.min(l1, l2); return (hi + 0.05) / (lo + 0.05); };
-      if (!canvas || !ink || !primary || !cold || !mute || !warm) return { ok: false };
-      const tints = { primary: mix(primary, mute, s), cold: mix(cold, mute, s), warm };
-      const rows = [];
-      for (const t of tiers) {
-        const alpha = dark ? t.alphaDark : t.alpha;
-        for (const [name, tint] of Object.entries(tints)) {
-          // 色雾压在画布上，薄纱再压在雾上（薄纱底色就是画布自身 token）。
-          const veiled = over(over(canvas, tint, alpha), canvas, veil);
-          rows.push({ tier: t.id, tint: name, alpha, veil, ratio: Number(ratio(veiled, ink).toFixed(2)) });
-        }
-      }
-      return { ok: true, dark, veil, s, rows, worst: Math.min(...rows.map((r) => r.ratio)) };
-    })()`);
-  };
-  const contrastLight = await contrastFor(false);
-  const contrastDark = await contrastFor(true);
-  const contrastRows = [
-    ...((contrastLight && contrastLight.rows) || []),
-    ...((contrastDark && contrastDark.rows) || []),
-  ];
-  check("ambient：AM-08 亮/暗 × 四档 × 三色相，薄纱 + 单团满 α 合成底上正文（次级文字）仍 ≥4.5:1",
-    contrastLight && contrastLight.ok === true && contrastDark && contrastDark.ok === true
-      && contrastRows.length === 24 && contrastRows.every((r) => r.ratio >= 4.5),
-    "24 行（亮/暗 × T1–T4 × 主色/冷/暖沙）worst ≥4.5",
-    JSON.stringify({ light: contrastLight, dark: contrastDark }));
-
-  // ── ⑧b 内容承载面必须实色：正文不直接坐在色雾上（合成 alpha ≥0.95）──────
-  // 逐级向上复合 background-color 的 alpha：气泡/输入卡的可见底可能不是它自己那一层
-  // （textarea 透明、外面那层卡才有底色），只看 element 自己的 computed 会读成 0。
-  await setAppearance(cdp, false);
-  const surfaces = await cdp.eval(`(() => {
-    const alphaOf = (el) => {
-      let a = 0;
-      let cur = el;
-      while (cur && cur !== document.documentElement) {
-        const bg = getComputedStyle(cur).backgroundColor || '';
-        const m = bg.match(/rgba?\\(([^)]+)\\)/);
-        if (m) {
-          const p = m[1].split(',').map(Number);
-          const al = p.length >= 4 ? p[3] : 1;
-          a = a + al * (1 - a);
-        }
-        cur = cur.parentElement;
-      }
-      return Number(a.toFixed(3));
-    };
-    const items = [];
-    const bubble = document.querySelector('[data-msg-bubble] > :first-child');
-    if (bubble) items.push({ id: 'bubble', alpha: alphaOf(bubble), bg: getComputedStyle(bubble).backgroundColor });
-    const ta = document.querySelector('#probe-host [contenteditable="true"]');
-    if (ta) items.push({ id: 'composer', alpha: alphaOf(ta), bg: getComputedStyle(ta).backgroundColor });
-    return { ok: items.length >= 2, items };
-  })()`);
-  console.log("  ℹ ambient 内容承载面合成 alpha → " + JSON.stringify(surfaces));
-  check("ambient：内容承载面（气泡/输入卡）合成 alpha ≥0.95（正文不直接坐在色雾上）",
-    surfaces && surfaces.ok === true && surfaces.items.every((i) => i.alpha >= 0.95),
-    "至少 2 个承载面 / 全部 ≥0.95", JSON.stringify(surfaces));
-
-  const inactiveSpinnerAnimations = await cdp.eval(`(() => [...document.querySelectorAll('.receipt-layer[data-active="false"] .spinner-icon')]
-    .filter((el) => el.getAnimations().length > 0).length)()`);
-  check("ambient：非当前回执层的隐藏 spinner 不运行", inactiveSpinnerAnimations === 0,
-    "inactive receipt spinner animations=0", JSON.stringify({ inactiveSpinnerAnimations }));
-
-  // ── ⑨ 空闲 30 s CPU（渲染进程 TaskDuration 增量）──────────────
-  await cdp.send("Performance.enable").catch(() => {});
-  const task = async () => {
-    const m = await cdp.send("Performance.getMetrics");
-    const hit = (m.metrics || []).find((x) => x.name === "TaskDuration");
-    return hit ? hit.value * 1_000 : null;
-  };
-  const cpuBefore = await task();
-  await sleep(30_000);
-  const cpuAfter = await task();
-  const idleMs = cpuBefore == null || cpuAfter == null ? null : Math.round(cpuAfter - cpuBefore);
-  const idlePct = idleMs == null ? null : Number((idleMs / 30_000 * 100).toFixed(2));
-  console.log("  ℹ ambient 空闲 30 s → " + JSON.stringify({ idleCpuMs: idleMs, idlePct }));
-  check("ambient：空闲 30 s 渲染进程 CPU < 1%（30 s 内 ≤300 ms）",
-    idleMs != null && idleMs <= 300, "≤300 ms / 30 s（<1%）",
-    JSON.stringify({ idleCpuMs: idleMs, idlePct }));
-
-  await setAmbient("off", null);
-  await sleep(500);
-  const offBefore = await task();
-  await sleep(30_000);
-  const offAfter = await task();
-  const offIdleMs = offBefore == null || offAfter == null ? null : Math.round(offAfter - offBefore);
-  console.log("  ℹ ambient 关闭档空闲 30 s → " + JSON.stringify({ idleCpuMs: offIdleMs,
-    idlePct: offIdleMs == null ? null : Number((offIdleMs / 30_000 * 100).toFixed(2)) }));
-
-  // ── ⑩ 滚动 1.2 s：drift vs off（p50 不得比 baseline 差超 2 ms）────
-  const scrollRun = async (label) => {
-    const r = await cdp.eval(`(async () => {
-      const sc = window.__probe.scroller();
-      if (!sc) return { ok: false };
-      sc.scrollTop = sc.scrollHeight - sc.clientHeight;
-      await new Promise((r) => requestAnimationFrame(r));
-      sc.scrollTop = Math.max(0, sc.scrollTop - 400);
-      await new Promise((r) => requestAnimationFrame(r));
-      // 300 ms 预热：先把"改 scrollTop 引发的同步布局"跑掉，再只量稳态滚动帧。
-      // 不预热时第一帧会把夹具搭建/强制布局算进 delta（实测偶发 67 ms，看起来像环境层卡顿）。
-      await new Promise((resolve) => {
-        const t0 = performance.now();
-        const tick = (t) => {
-          sc.scrollTop = Math.max(0, sc.scrollTop - 240);
-          if (t - t0 < 300) requestAnimationFrame(tick); else resolve();
-        };
-        requestAnimationFrame(tick);
-      });
-      const deltas = [];
-      let last = performance.now();
-      const t0 = last;
-      await new Promise((resolve) => {
-        const tick = (t) => {
-          deltas.push(t - last);
-          last = t;
-          sc.scrollTop = Math.max(0, sc.scrollTop - 240);
-          if (t - t0 < 1_200) requestAnimationFrame(tick); else resolve();
-        };
-        requestAnimationFrame(tick);
-      });
-      const sorted = [...deltas].sort((a, b) => a - b);
-      return {
-        ok: true, frames: deltas.length,
-        long: deltas.filter((d) => d > 50).length,
-        p50: Math.round(sorted[Math.floor(sorted.length * 0.5)] || 0),
-        p95: Math.round(sorted[Math.floor(sorted.length * 0.95)] || 0),
-        max: Math.round(sorted[sorted.length - 1] || 0),
-      };
-    })()`);
-    console.log(`  ℹ ambient 滚动（${label}）→ ${JSON.stringify(r)}`);
-    return r;
-  };
-  // 各跑 3 遍、**交替取样**，用于把"单次 max 抖动"与"常驻代价"分开：
-  // 2026-11-05 实测两轮（12 个窗口），drift 与 off 都出现过 50/100 ms 的单帧长帧，
-  // p50 两档恒为 17 ms ⇒ 长帧来自机器调度噪声，与动效开关无关。
-  // ⚠️ 判据**仍按原来的单窗口语义**（取第 1 个 drift / off 样本判 long=0 与 p50 差），
-  // 3+3 全样本只打印、不参与判定 —— 把"6 个窗口里恰好 1 个长帧"也判红属于**收紧阈值**，
-  // 需要先拿到"长帧率"参照物与用户签字，不在本轮擅自改。
-  const SCROLL_REPEATS = 3;
-  const scrollSamples = { drift: [], off: [] };
-  for (let i = 0; i < SCROLL_REPEATS; i += 1) {
-    await setAmbient("drift", null, null, null);
-    await sleep(300);
-    scrollSamples.drift.push(await scrollRun(`drift#${i + 1}`));
-    await setAmbient("off", null, null, null);
-    await sleep(300);
-    scrollSamples.off.push(await scrollRun(`off#${i + 1}`));
-  }
-  await setAmbient("drift", null, null, null);
-  await sleep(300);
-  const okSamples = (xs) => xs.filter((r) => r && r.ok === true);
-  const allDrift = okSamples(scrollSamples.drift);
-  const allOff = okSamples(scrollSamples.off);
-  console.log("  ℹ ambient 滚动全样本（仅诊断，不参与判定）→ " + JSON.stringify({
-    drift: allDrift.map((r) => ({ p50: r.p50, p95: r.p95, max: r.max, long: r.long })),
-    off: allOff.map((r) => ({ p50: r.p50, p95: r.p95, max: r.max, long: r.long })),
-  }));
-  const scrollDrift = scrollSamples.drift[0];
-  const scrollOff = scrollSamples.off[0];
-  check("ambient：滚动长帧（>50 ms）= 0", scrollDrift && scrollDrift.ok === true && scrollDrift.long === 0,
-    "long=0", JSON.stringify(scrollDrift));
-  check("ambient：滚动 p50 不差于关闭档 +2 ms（且 max ≤ 600 ms）",
-    scrollDrift && scrollOff && scrollDrift.ok && scrollOff.ok
-      && scrollDrift.p50 <= scrollOff.p50 + 2 && scrollDrift.max <= 600,
-    "p50(drift) ≤ p50(off)+2 / max ≤600",
-    JSON.stringify({ drift: scrollDrift, off: scrollOff }));
-
-  // ── ⑪ 档位可辨性（AM-13）与中点稳定性（AM-14）：动团带 + 同相位 + CIEDE2000 ──
-  // 采样区**不再取画面正中**：中点被静态 D 团（约 42% plateau）覆盖，A/B/C 的位移上限 3vmax
-  // 走不到那里 —— 在中点量到的是 D 团，不是被调的配方（上一轮实测档间只有 0.08–0.10 色阶）。
-  // 两个子采样区，都落在同一个"动团带"里，但量的是两件不同的事（2026-11-05 修订）：
-  //   CORE（42% plateau 内）—— 档间差在这里最大（shape=1）；在 plateau 上量动感必然是 0。
-  //   EDGE（径向 56%，42%→72% 的淡出环上）—— 同一时刻位移在这里改变 α 最多；在环上量档间
-  //     只有 plateau 的 50%（8pp×0.5 必然跌破 1.5）。
-  // 用一个点同时判两条 = 结构上必有一条测不到。所以档间用 CORE、动感用 EDGE，
-  // 坐标都由色团几何现算（见下方注释），不是随手挑的像素。
-  //   CORE：A (6%, 0) / C (88%, 18%) / B (98%, 96%) —— A 夹到 (6% W, 32px)，B/C 已在视口内
-  //   EDGE：A (27.6%, 4.2%) / C (73.8%, 35.2%) / B (82.6%, 84.5%)
-  // 中点只保留为「不干扰正文」的稳定性判据（AM-14）。
-  // 同相位：比较前把三个色团的 animation-delay 归零，再 pause + currentTime=t。
-  // 不归零延迟就比，量到的是相位差而不是配方差（同一配方也能"测出"档差）。
-  const CORE_BANDS = [
-    { id: "a", fx: 0.06, fy: 0.0 },
-    { id: "c", fx: 0.88, fy: 0.18 },
-    { id: "b", fx: 0.98, fy: 0.96 },
-  ];
-  const EDGE_BANDS = [
-    { id: "a", fx: 0.276, fy: 0.042 },
-    { id: "c", fx: 0.738, fy: 0.096 },
-    { id: "b", fx: 0.8535, fy: 0.9325 },
-  ];
-  // ⚠️ 归零 delay 后必须**强制一次样式刷新**再 seek：Animation 对象的 timing 是异步重算的，
-  // 同帧直接写 currentTime 时延迟仍是旧的（-18/-42/-66s），三个团各自落在不同相位 ——
-  // 这正是上一轮 c 带 t=0↔20s 只差 0.21（C 的 120s/66s 偏移把 20s 落在周期尾部）的原因。
-  const freezeAt = (t) => cdp.eval(`(() => {
-    const blobs = [...document.querySelectorAll('.ambient-blob')];
-    for (const el of blobs) el.style.animationDelay = '0s';
-    void document.body.offsetWidth;
-    let n = 0;
-    for (const el of blobs) {
-      for (const a of el.getAnimations()) { a.pause(); a.currentTime = ${t}; n += 1; }
-    }
-    void document.body.offsetWidth;
-    return { n, transforms: blobs.map((el) => getComputedStyle(el).transform) };
-  })()`);
-  const unfreeze = () => cdp.eval(`(() => {
-    const blobs = [...document.querySelectorAll('.ambient-blob')];
-    for (const el of blobs) {
-      el.style.removeProperty('animation-delay');
-      for (const a of el.getAnimations()) a.play();
-    }
-    return blobs.length;
-  })()`);
-  // 采样区夹在**宿主矩形**内（不是视口）：主聊天夹具高 760px、视口 800px，
-  // 底下 40px 是 body 的实色底（雾被它挡住），拿视口夹会把采样块推进那块死区，
-  // 读数变成"body 底色恒定"（上一轮 B 带四档逐字节相同就是这么来的）。
-  const vp = await cdp.eval(`(() => {
-    const h = document.getElementById('probe-host');
-    const r = h ? h.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
-    return { x: r.left, y: r.top, w: r.width, h: r.height };
-  })()`);
-  const rectAt = (fx, fy) => {
-    const cx = Math.min(Math.max(vp.x + vp.w * fx, vp.x + 32), vp.x + vp.w - 32);
-    const cy = Math.min(Math.max(vp.y + vp.h * fy, vp.y + 32), vp.y + vp.h - 32);
-    return { x: Math.round(cx - 32), y: Math.round(cy - 32), w: 64, h: 64 };
-  };
-  const probeRects = [
-    ...CORE_BANDS.map((b) => ({ id: b.id, ...rectAt(b.fx, b.fy) })),
-    { id: "mid", ...rectAt(0.5, 0.5) },
-  ];
-  const edgeRects = [
-    ...EDGE_BANDS.map((b) => ({ id: b.id, ...rectAt(b.fx, b.fy) })),
-    { id: "mid", ...rectAt(0.5, 0.5) },
-  ];
-  /** 一次全屏截图 → 页面内解码，按给定矩形求平均 RGB。截图与采样必然同帧。 */
-  const sampleRects = async (rects) => {
-    const img = await cdp.send("Page.captureScreenshot", { format: "png" });
-    return cdp.eval(`(async () => {
-      const blob = await (await fetch("data:image/png;base64,${img.data}")).blob();
-      const bmp = await createImageBitmap(blob);
-      const c = new OffscreenCanvas(bmp.width, bmp.height);
-      const g = c.getContext("2d");
-      g.drawImage(bmp, 0, 0);
-      const rects = ${JSON.stringify(rects)};
-      return rects.map((r) => {
-        const d = g.getImageData(r.x, r.y, r.w, r.h).data;
-        let sr = 0, sg = 0, sb = 0, n = 0;
-        for (let i = 0; i < d.length; i += 4) { sr += d[i]; sg += d[i + 1]; sb += d[i + 2]; n += 1; }
-        return { id: r.id, r: sr / n, g: sg / n, b: sb / n, x: r.x, y: r.y };
-      });
-    })()`);
-  };
-  const bandDE = (a, b) => {
-    const out = {};
-    for (const id of ["a", "c", "b"]) {
-      const x = a.find((s) => s.id === id), y = b.find((s) => s.id === id);
-      out[id] = Number(deltaE00(srgbToLab([x.r, x.g, x.b]), srgbToLab([y.r, y.g, y.b])).toFixed(2));
-    }
-    out.mean = Number(((out.a + out.c + out.b) / 3).toFixed(2));
-    return out;
-  };
-  const midDE = (a, b) => {
-    const x = a.find((s) => s.id === "mid"), y = b.find((s) => s.id === "mid");
-    return Number(deltaE00(srgbToLab([x.r, x.g, x.b]), srgbToLab([y.r, y.g, y.b])).toFixed(2));
-  };
-  const rgbText = (samples) => samples.map((s) => `${s.id}(${s.r.toFixed(1)},${s.g.toFixed(1)},${s.b.toFixed(1)})`).join(" ");
-  /**
-   * 量背景层时把夹具内容藏起来（只留画布纱 + 色雾）。
-   * 为什么必须藏：A/C/B 三处轨迹带在真实聊天里恰好压着不透明的东西
-   * （A 落在标题栏、C 落在蓝色气泡、B 落在输入区）—— 不藏的话四档读数**逐字节相同**
-   * （实测 t1–t4 的 a/c/b 全是 a(245.0,245.4,246.3) c(198.5,210.1,228.1) b(235.5,...)），
-   * 判据量到的是气泡颜色而不是配方。用 visibility 而不是 display:none，
-   * 宿主自己的纱（.ambient-canvas 的 background-color）才会保留在合成里。
-   */
-  const hideContent = (on) => cdp.eval(`(() => {
-    const id = 'probe-hide-content';
-    let el = document.getElementById(id);
-    if (${on ? "true" : "false"}) {
-      if (!el) {
-        el = document.createElement('style');
-        el.id = id;
-        el.textContent = '#probe-host > * { visibility: hidden !important; }';
-        document.head.appendChild(el);
-      }
-    } else if (el) {
-      el.remove();
-    }
-    return !!document.getElementById(id);
-  })()`);
-
-  // 产品默认档必须是 **T2**（亮 30% / 暗 26%）—— 用户在四档对比图上选定 T2，
-  // 截图与读数都从这一档出；T1/T2/T3/T4 仍可配置（只改 --ambient-alpha，不删档位）。
-  await setAppearance(cdp, false);
-  const lightDefault = await setAmbient("drift", null, null, null);
-  await setAppearance(cdp, true);
-  const darkDefault = await setAmbient("drift", null, null, null);
-  check("ambient：产品默认档 = T2（亮 α 0.30 / 暗 α 0.26，与 CSS 默认一致）",
-    Number(lightDefault.alpha) === 0.3 && Number(darkDefault.alpha) === 0.26,
-    "亮 0.3 / 暗 0.26", JSON.stringify({ light: lightDefault.alpha, dark: darkDefault.alpha }));
-
-  await setAppearance(cdp, false);
-  await hideContent(true);
-  const surfaceChain = await cdp.eval(`(() => {
-    return ${JSON.stringify(probeRects)}.map((r) => {
-      const el = document.elementFromPoint(r.x + 32, r.y + 32);
-      const chain = [];
-      let cur = el;
-      for (let i = 0; cur && i < 5; i += 1) {
-        const cs = getComputedStyle(cur);
-        chain.push({ tag: cur.tagName, cls: String(cur.className || '').slice(0, 44), bg: cs.backgroundColor, vis: cs.visibility, z: cs.zIndex, pos: cs.position });
-        cur = cur.parentElement;
-      }
-      return { id: r.id, chain };
-    });
-  })()`);
-  console.log("  ℹ ambient 采样点上覆元素（已隐藏内容）→ " + JSON.stringify(surfaceChain));
-  const tierSamples = {};
-  for (const t of TIERS) {
-    await setAmbient("drift", t.alpha, null, null);
-    await sleep(200);
-    await freezeAt(0);
-    await sleep(120);
-    tierSamples[t.id] = await sampleRects(probeRects);
-  }
-  const de12 = bandDE(tierSamples.t1, tierSamples.t2);
-  const de23 = bandDE(tierSamples.t2, tierSamples.t3);
-  const de34 = bandDE(tierSamples.t3, tierSamples.t4);
-  console.log("  ℹ ambient 档位采样（t=0 同相位）→ " + JSON.stringify({
-    rects: probeRects,
-    t1: rgbText(tierSamples.t1), t2: rgbText(tierSamples.t2),
-    t3: rgbText(tierSamples.t3), t4: rgbText(tierSamples.t4),
-  }));
-  console.log("  ℹ ambient 档间 ΔE00（A/C/B 三带 + 均值）→ " + JSON.stringify({ t1t2: de12, t2t3: de23, t3t4: de34 }));
-  check("ambient：AM-13① T1↔T2 动团带 ΔE00 ≥ 1.5（同相位）",
-    de12.mean >= 1.5, "mean(A,C,B) ≥1.5", JSON.stringify(de12));
-  check("ambient：AM-13① T2↔T3 动团带 ΔE00 ≥ 1.5（同相位）",
-    de23.mean >= 1.5, "mean(A,C,B) ≥1.5", JSON.stringify(de23));
-  check("ambient：AM-13① T3↔T4 动团带 ΔE00 ≥ 1.5（同相位）",
-    de34.mean >= 1.5, "mean(A,C,B) ≥1.5", JSON.stringify(de34));
-
-  // 动感：同一档 t=0 ↔ t=+20s，采样在 **EDGE**（淡出环），不是 plateau。
-  // plateau 上 α 恒定，任何位移都不会改变颜色 —— 在那里量动感恒为 0（上一轮实测 a/c/b
-  // 分别 0.53 / 0.01 / 0.72，c 就是标准的"量在 plateau 上"）。冻结在同一延迟基准（0s）上。
-  await setAmbient("drift", TIERS[2].alpha, null, null);
-  await sleep(200);
-  await freezeAt(0);
-  await sleep(120);
-  const motionT0 = await sampleRects(edgeRects);
-  const frozen20 = await freezeAt(20_000);
-  await sleep(120);
-  const motionT20 = await sampleRects(edgeRects);
-  const motionDE = bandDE(motionT0, motionT20);
-  console.log("  ℹ ambient 动感冻结 transform → " + JSON.stringify(frozen20));
-  console.log("  ℹ ambient 动感 T3 t=0 ↔ t=+20s → " + JSON.stringify({
-    t0: rgbText(motionT0), t20: rgbText(motionT20), deltaE00: motionDE,
-  }));
-  check("ambient：AM-13② T3 在 t=0 与 t=+20s 动团带 ΔE00 ≥ 1.0（看得出在动）",
-    motionDE.mean >= 1.0, "mean(A,C,B) ≥1.0", JSON.stringify(motionDE));
-
-  // 中点只判稳定（AM-14）：档位切换与时间推进都不许把中央染色。
-  const midPairs = { t1t2: midDE(tierSamples.t1, tierSamples.t2), t2t3: midDE(tierSamples.t2, tierSamples.t3), t3t4: midDE(tierSamples.t3, tierSamples.t4), motion: midDE(motionT0, motionT20) };
-  console.log("  ℹ ambient 中点 64×64 ΔE00（AM-14 稳定性）→ " + JSON.stringify(midPairs));
-  check("ambient：AM-14 中点 64×64 任意两档与 t=0↔20s 的 ΔE00 ≤ 0.5（不干扰正文）",
-    Object.values(midPairs).every((v) => v <= 0.5), "全部 ≤0.5", JSON.stringify(midPairs));
-
-  // ── ⑫ 出图：关闭 / T1 / T2 / T3 / T4（亮）+ T2 / T3（暗）+ 设置页 T3 ──
-  await hideContent(false);
-  const mainShots = [];
-  const shotIndex = { off: "01", t1: "02", t2: "03", t3: "04", t4: "05" };
-  await setAppearance(cdp, false);
-  await setAmbient("off", null, null, null);
-  await sleep(350);
-  mainShots.push(await shot(`${shotIndex.off}-main-off-light`));
-  for (const t of TIERS) {
-    await setAmbient("drift", t.alpha, null, null);
-    await sleep(250);
-    await freezeAt(0);
-    await sleep(120);
-    mainShots.push(await shot(`${shotIndex[t.id]}-main-${t.id}-light`));
-  }
-  const darkShots = [];
-  await setAppearance(cdp, true);
-  for (const t of [TIERS[1], TIERS[2]]) {
-    await setAmbient("drift", t.alphaDark, null, null);
-    await sleep(250);
-    await freezeAt(0);
-    await sleep(120);
-    darkShots.push(await shot(`${t.id === "t2" ? "06" : "07"}-main-${t.id}-dark`));
-  }
-
-  // 设置页：同一片雾在「外观」页的观感（只量新开关所在行，不改其它排布）
-  await cdp.eval(`(async () => {
-    const amb = document.querySelector('.ambient');
-    const r = await window.__probe.install('/src/components/settings/AppearanceSection.vue', '', '{}');
-    if (amb) document.body.insertBefore(amb, document.body.firstChild);
-    const host = document.getElementById('probe-host');
-    if (host) {
-      host.className = (host.className + ' ambient-canvas').trim();
-      host.style.setProperty('--ambient-canvas-base', 'var(--gosslan-bg)');
-      host.style.padding = '24px';
-    }
-    return r;
-  })()`);
-  const settingsShots = [];
-  await setAppearance(cdp, false);
-  await setAmbient("drift", TIERS[1].alpha, null, null);
-  await sleep(350);
-  await freezeAt(0);
-  await sleep(120);
-  settingsShots.push(await shot("08-settings-t2-light"));
-  await setAppearance(cdp, true);
-  await setAmbient("drift", TIERS[1].alpha, null, null);
-  await sleep(350);
-  await freezeAt(0);
-  await sleep(120);
-  settingsShots.push(await shot("09-settings-t2-dark"));
-
-  // 收尾：把旋钮与冻结状态还原成产品默认，别把夹具状态留给后续段（新 tab 也会重置）
-  await unfreeze();
-  await cdp.eval(`(() => {
-    const h = document.documentElement;
-    h.style.removeProperty('--ambient-alpha');
-    h.style.removeProperty('--ambient-s');
-    h.style.removeProperty('--ambient-scale');
-    h.dataset.ambient = 'drift';
-    document.body.style.padding = '';
-  })()`);
-  console.log("  ℹ ambient 截图 → " + JSON.stringify({ main: mainShots, dark: darkShots, settings: settingsShots }));
-  check("ambient：四档对比图落盘（关闭 / T1 20% / T2 30% / T3 40% / T4 50%，亮色）",
-    mainShots.length === 5 && mainShots.every((p) => fs.existsSync(p)), "5 张", JSON.stringify(mainShots));
-  check("ambient：暗色 T2 / T3 两张落盘",
-    darkShots.length === 2 && darkShots.every((p) => fs.existsSync(p)), "2 张", JSON.stringify(darkShots));
-  check("ambient：设置页默认档 T2 亮/暗各一张落盘",
-    settingsShots.length === 2 && settingsShots.every((p) => fs.existsSync(p)), "2 张",
-    JSON.stringify(settingsShots));
-}
-
 
 async function runLogs(cdp, url) {
   await cdp.send("Page.bringToFront").catch(() => {});
@@ -17252,7 +15682,7 @@ async function runSearch(cdp, url) {
     console.log("  📷 聊天搜索取证帧 → " + SHOT_PATH.replace(/\.png$/, "-search.png"));
   }
 
-  // 筛选菜单的底：`.gosslan-menu` 自己不带背景，底在 `.frost` 上 —— 少挂一个类零报错，
+  // 筛选菜单的底：`.gosslan-menu` 自己不带背景，底在 `.surface-float` 上 —— 少挂一个类零报错，
   // 而坏法是"文字叠在底下的结果行上"。这里读计算后的 background-color，不读 class 列表
   // （读 class 就又回到"标着不等于有"那一类错）。
   const chip = await cdp.eval("window.__probe.filterChip()");
@@ -17555,7 +15985,7 @@ async function runCtxMenu(cdp, url) {
   check("菜单是 role=menu，七个条目全部被 Reka 收进菜单集合",
     m0.present === true && m0.orientation === "vertical" && m0.items.length === 7,
     "7 条 menuitem", JSON.stringify(m0.items));
-  check("菜单自己仍有实底（.gosslan-menu 的 frost 底没被迁移丢掉）",
+  check("菜单自己仍有实底（.gosslan-menu 的 surface-float 底没被迁移丢掉）",
     m0.present === true && m0.bg !== "rgba(0, 0, 0, 0)" && m0.bg !== "transparent",
     "背景不是透明", m0.bg);
 
@@ -19414,20 +17844,9 @@ async function runUpdater(cdp, url) {
 }
 
 /**
- * 移动端「聊天列穿透左侧列表」（--only=bleed，2026-11-06 用户截图 524×1024）。
- *
- * 定性：`aside` 与 `main` 在移动布局里**都绝对定位、都铺满整屏**，`main` 在上层（z-20），
- * 而它自己只是一层 `--ambient-canvas-base` 的 16% 薄纱（html[data-ambient] 下与 fog 合成）。
- * 22ee3301 把 ChatWindow 根改成 `ambient-canvas-child`（自身背景清空）之后，那 16% 的薄纱
- * 下面直接就是平移 -30% 的 `aside`（列表），于是列表文字/底纹从薄纱里透出来。
- * 桌面布局里 `aside` 是 in-flow（与 `main` 水平并排），没有"下层"可透，所以只在 ≤767 出现。
- *
- * 量法：六档宽度 × 亮/暗 × frost 开/关，读四层 computed `background-color`，再用
- * 「把 aside 设为 visibility:hidden 前后、同一批采样点的像素差」作为**穿透量**。
- * 修复后 aside 在聊天列下面是 `visibility:hidden`（过渡结束后才切，保留视差），
- * 所以同点色差必须为 0；桌面档用矩形不相交做结构判据（隐藏 aside 会改布局，不能做差分）。
- *
- * 闸：`fog 开` 时 `main` 的 alpha 必须仍然很低（≤0.35）——不许用"把聊天列改成不透明"糊过去。
+ * 移动端「聊天列穿透左侧列表」（--only=bleed）。
+ * 两层现在都是不透明表面；被聊天列盖住的 aside 必须在转场结束后退出合成，
+ * 转场过程中再由 pane-parallax 裁到聊天列左缘之外。
  */
 async function runBleed(cdp, url) {
   const WIDTHS = [1280, 900, 768, 640, 430, 390];
@@ -19462,14 +17881,7 @@ async function runBleed(cdp, url) {
         JSON.stringify(JSON.stringify({ router: true, hostHeight: `${HEIGHT}px` }))
       });
       const host = document.getElementById('probe-host');
-      host.className = (host.className + ' ambient-canvas').trim();
-      host.style.setProperty('--ambient-canvas-base', 'var(--gosslan-chat)');
       host.style.background = '';
-      // ambient 层必须在 install **之后**补装：install 会把 body.innerHTML 清掉。
-      if (!document.querySelector('.ambient')) {
-        const A = await import('/src/utils/ambient.ts');
-        A.installAmbient();
-      }
     })()`);
 
     // 种子：列表要有真实行（穿透的像素差来自行文字），聊天列要有真实消息。
@@ -19504,11 +17916,11 @@ async function runBleed(cdp, url) {
     const bf = (el) => { const s = st(el); return s ? String(s.backdropFilter || s.webkitBackdropFilter || 'none') : 'none'; };
     const rect = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; };
     const main = host ? host.querySelector('main') : null;
-    const aside = host ? host.querySelector('aside.ambient-canvas') : null;
+    const aside = host ? host.querySelector('aside') : null;
     const chatRoot = main ? main.querySelector('[data-lang-menu-boundary]') : null;
     const body = chatRoot || main;
     const listArea = body ? body.querySelector('.vlist') : null;
-    const kids = body ? [...body.querySelectorAll('.ambient-canvas-child')].filter((el) => el.className.includes('shrink-0')) : [];
+    const kids = body ? [...body.querySelectorAll('[data-composer-shell]')].filter((el) => el.className.includes('shrink-0')) : [];
     const composer = kids.length ? kids[kids.length - 1] : null;
     return {
       isMobile: document.documentElement.classList.contains('is-mobile'),
@@ -19592,20 +18004,15 @@ async function runBleed(cdp, url) {
     })()`);
     await sleep(500);
 
-    const combos = [];
-    for (const dark of [false, true]) {
-      for (const frostOn of [true, false]) {
-        combos.push({ tag: `${dark ? "暗" : "亮"}-fog-frost${frostOn ? "on" : "off"}`, dark, fog: true, frostOn });
-      }
-    }
-    combos.push({ tag: "亮-fogoff-froston", dark: false, fog: false, frostOn: true });
+    const combos = [
+      { tag: "亮-solid", dark: false },
+      { tag: "暗-solid", dark: true },
+    ];
 
     for (const c of combos) {
       await cdp.eval(`(() => {
         const h = document.documentElement;
         h.classList.toggle('dark', ${c.dark});
-        h.dataset.ambient = ${JSON.stringify(c.fog ? "static" : "off")};
-        if (${!c.frostOn}) h.dataset.frost = 'off'; else delete h.dataset.frost;
         return true;
       })()`);
       await sleep(260);
@@ -19615,10 +18022,10 @@ async function runBleed(cdp, url) {
       if (isMobile) {
         const pts = gridPoints(layer.main.rect);
         const a = await sample(pts);
-        await cdp.eval(`(() => { const a = document.querySelector('#probe-host aside.ambient-canvas'); if (a) a.style.visibility = 'hidden'; return true; })()`);
+        await cdp.eval(`(() => { const a = document.querySelector('#probe-host aside'); if (a) a.style.visibility = 'hidden'; return true; })()`);
         await sleep(160);
         const b = await sample(pts);
-        await cdp.eval(`(() => { const a = document.querySelector('#probe-host aside.ambient-canvas'); if (a) a.style.visibility = ''; return true; })()`);
+        await cdp.eval(`(() => { const a = document.querySelector('#probe-host aside'); if (a) a.style.visibility = ''; return true; })()`);
         let maxD = 0, hit = 0, worst = null;
         for (let i = 0; i < pts.length; i++) {
           const x = hexRgb(a.hexes[i]), y = hexRgb(b.hexes[i]);
@@ -19630,7 +18037,7 @@ async function runBleed(cdp, url) {
         rec.hit = hit;
         rec.points = pts.length;
         rec.worst = worst;
-        if ((width === 390 || width === 1280) && c.fog && c.frostOn) {
+        if ((width === 390 || width === 1280) && true) {
           const name = `bleed-${width}-${c.dark ? "dark" : "light"}.png`;
           fs.writeFileSync(path.join(shotDir, name), Buffer.from(a.data, "base64"));
           rec.shot = name;
@@ -19638,7 +18045,7 @@ async function runBleed(cdp, url) {
       } else {
         const ar = layer.aside.rect, mr = layer.main.rect;
         rec.overlap = Math.max(0, Math.round(ar.x + ar.w - mr.x));
-        if (width === 1280 && c.fog && c.frostOn) {
+        if (width === 1280 && true) {
           const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
           const name = `bleed-${width}-${c.dark ? "dark" : "light"}.png`;
           fs.writeFileSync(path.join(shotDir, name), Buffer.from(shot.data, "base64"));
@@ -19653,7 +18060,7 @@ async function runBleed(cdp, url) {
       console.log(`  · ${width}px ${c.tag}: ${tail}`);
     }
 
-    const light = rows.filter((r) => r.width === width && r.tag === "亮-fog-froston").pop();
+    const light = rows.filter((r) => r.width === width && r.tag === "亮-solid").pop();
     if (isMobile) {
       // 反向（聊天 → 列表）：`pane-under-chat` 被摘掉、`visibility` 立刻回到可见 ——
       // 证明修复只隐藏「被盖住」的列表，没有把 push/pop 里滑出的列表一起藏掉。
@@ -19674,13 +18081,14 @@ async function runBleed(cdp, url) {
         await new Promise((r) => setTimeout(r, 500));
       })()`);
       await sleep(400);
+      const covered = await cdp.eval(LAYERS);
       check(`穿透 ${width}px：列表在聊天列下面时已退出合成（aside visibility）`,
-        light.layer.aside.vis === "hidden",
+        covered.aside.vis === "hidden",
         "aside.visibility=hidden（平移结束后再切，保留视差）",
-        `aside.visibility=${light.layer.aside.vis} / position=${light.layer.aside.pos} / main=${light.layer.main.bg}`);
-      check(`穿透 ${width}px：聊天列自身画布仍允许雾穿透（未改成不透明）`,
-        alphaOf(light.layer.main.bg) <= 0.35,
-        "main 的 background alpha ≤0.35（薄纱保留）",
+        `aside.visibility=${covered.aside.vis} / position=${covered.aside.pos} / main=${covered.main.bg}`);
+      check(`穿透 ${width}px：聊天列自身画布不透明`,
+        alphaOf(light.layer.main.bg) === 1,
+        "main 的 background alpha = 1",
         `${light.layer.main.bg} α=${alphaOf(light.layer.main.bg)}`);
       for (const r of rows.filter((x) => x.width === width)) {
         check(`穿透 ${width}px ${r.tag}：聊天列与左侧列表之间无可见穿透`,
@@ -19991,7 +18399,7 @@ function r2strip(row) {
  *
  * 与 `--only=bleed` 的分工：bleed 量的是**静止终态**（列表已 `visibility: hidden`），
  * 这一段量的是 0–280ms 的**过程**：列表整屏宽、只平移 −30%，右侧 70% 一直压在聊天列
- * （薄纱 α 0.16/0.14）下面 ⇒ 旧列表整段透出。修法是随进度把列表裁到聊天列左缘之外
+ * 下面 ⇒ 旧列表可能从边缘露出。修法是随进度把列表裁到聊天列左缘之外
  * （`pane-parallax` 的 `inset(0 0 0 0)` + `.pane-under-chat` 的 `inset(0 70% 0 0)`，
  * 与 −30% 平移互补）。
  *
@@ -20058,9 +18466,6 @@ async function runPaneFade(cdp, url) {
     const R = await import('/src/router/main.ts');
     await R.mainRouter.push({ name: 'chats' });
     await new Promise((r) => setTimeout(r, 900));
-    const A = await import('/src/utils/ambient.ts');
-    A.installAmbient();
-    document.documentElement.dataset.ambient = 'static';
     await new Promise((r) => setTimeout(r, 500));
     return true;
   })()`);
@@ -20075,7 +18480,7 @@ async function runPaneFade(cdp, url) {
 
   const backToChats = `(async () => {
     const host = document.getElementById('probe-host');
-    const aside = host.querySelector('aside.ambient-canvas'), main = host.querySelector('main');
+    const aside = host.querySelector('aside'), main = host.querySelector('main');
     aside.style.cssText = ''; main.style.cssText = '';
     for (const an of document.getAnimations()) { try { an.cancel(); } catch {} }
     const R = await import('/src/router/main.ts');
@@ -20089,7 +18494,7 @@ async function runPaneFade(cdp, url) {
     const found = await cdp.eval(`(async () => {
       const targetAnimations = () => {
         const host = document.getElementById('probe-host');
-        const aside = host && host.querySelector('aside.ambient-canvas');
+        const aside = host && host.querySelector('aside');
         const main = host && host.querySelector('main');
         return document.getAnimations().filter((a) => a.effect &&
           (a.effect.target === aside || a.effect.target === main));
@@ -20121,7 +18526,7 @@ async function runPaneFade(cdp, url) {
       })()`);
       await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       const p = await cdp.eval(`(() => {
-        const aside = document.getElementById('probe-host').querySelector('aside.ambient-canvas');
+        const aside = document.getElementById('probe-host').querySelector('aside');
         const tx = new DOMMatrixReadOnly(getComputedStyle(aside).transform).m41;
         return -tx / (innerWidth * 0.3);
       })()`);
@@ -20131,7 +18536,7 @@ async function runPaneFade(cdp, url) {
     await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
     const pose = await cdp.eval(`(() => {
       const host = document.getElementById('probe-host');
-      const aside = host.querySelector('aside.ambient-canvas');
+      const aside = host.querySelector('aside');
       const main = host.querySelector('main');
       const as = getComputedStyle(aside);
       const ar = aside.getBoundingClientRect(), mr = main.getBoundingClientRect();
@@ -20194,8 +18599,11 @@ async function runPaneFade(cdp, url) {
     if (!fr) return null;
     if (unclip) {
       await cdp.eval(`(() => {
-        const a = document.getElementById('probe-host').querySelector('aside.ambient-canvas');
+        const a = document.getElementById('probe-host').querySelector('aside');
+        const main = document.getElementById('probe-host').querySelector('main');
         a.style.setProperty('clip-path', 'inset(0 0 0 0)', 'important');
+        // 不透明聊天列本来就会盖住列表；把主列临时半透明，像素量具才仍有可证伪的对照。
+        main.style.setProperty('opacity', '0.25', 'important');
         return true;
       })()`);
       await sleep(80);
@@ -20204,7 +18612,7 @@ async function runPaneFade(cdp, url) {
     const shotName = `${unclip ? "unclip" : "clip"}-e${String(e).replace(".", "_")}-A.png`;
     fs.writeFileSync(path.join(shotDir, shotName), Buffer.from(a.data, "base64"));
     await cdp.eval(`(() => {
-      const a = document.getElementById('probe-host').querySelector('aside.ambient-canvas');
+      const a = document.getElementById('probe-host').querySelector('aside');
       a.style.setProperty('visibility', 'hidden', 'important');
       return true;
     })()`);
@@ -20212,6 +18620,8 @@ async function runPaneFade(cdp, url) {
     const b = await sample(fr.pose.pts);
     const d = diffOf(a.hexes, b.hexes);
     await cdp.eval(`(() => {
+      const main = document.getElementById('probe-host').querySelector('main');
+      if (main) main.style.removeProperty('opacity');
       for (const a of window.__paneAnimations || []) { a.playbackRate = 1; a.play(); }
       window.__paneAnimations = [];
     })()`);
@@ -20229,7 +18639,7 @@ async function runPaneFade(cdp, url) {
     }
     rows.push({ e, kind: "clip", ...r });
     console.log(`  · 转场 e=${e}：main.x=${r.mainLeft} pan=${r.pan} clip=${r.clipRight}% vis=${r.vis} | 盖住区 Δ=${r.max}（超2色阶 ${r.hit}/${r.n}）${r.shot ? " " + r.shot : ""}`);
-    check(`转场 e=${e}：列表被裁到聊天列左缘之外（薄纱下无可辨旧列表）`,
+    check(`转场 e=${e}：列表被裁到聊天列左缘之外（不透明聊天列下无可辨旧列表）`,
       r.max <= 2,
       "隐藏列表前后同点色差 ≤2（≈ 不存在可辨穿透）",
       `Δ=${r.max} 超2色阶=${r.hit}/${r.n} clipRight=${r.clipRight}% pan=${r.pan}`);
@@ -20240,12 +18650,12 @@ async function runPaneFade(cdp, url) {
       `clipRight/70=${(r.clipRight / 70).toFixed(4)} pan=${r.pan}`);
   }
 
-  // 反例自证：同一姿态摘掉裁剪，必须重新看见旧列表（否则上面几条是空转）。
+  // 反例自证：不透明主列会盖住列表，因此把主列临时半透明，证明像素量具仍能读到差异。
   const neg = await measure(0.95, { unclip: true });
   if (neg) {
     rows.push({ e: 0.95, kind: "unclip", ...neg });
     console.log(`  · 反例 e=0.95 摘掉裁剪：Δ=${neg.max}（超2色阶 ${neg.hit}/${neg.n}）`);
-    check("转场反例自证：同一姿态摘掉裁剪必须重新透出旧列表",
+    check("转场反例自证：主列临时半透明后像素量具必须读到差异",
       neg.max > 2,
       "Δ>2 色阶（量具没有空转）",
       `Δ=${neg.max} 超2色阶=${neg.hit}/${neg.n}`);
@@ -21704,7 +20114,7 @@ async function runLinks(cdp, url) {
       const row = name.parentElement;
       const span = row ? row.querySelector('span.tabular-nums') : null;
       // 表单已搬进 BaseModal（Portal 到 body），量的是弹窗卡片右沿，不是原列表宿主。
-      const card = name.closest('.glass-3') || name.closest('[role="dialog"]');
+      const card = name.closest('.surface-modal') || name.closest('[role="dialog"]');
       const ni = name.getBoundingClientRect();
       const cr = card ? card.getBoundingClientRect() : null;
       const r = span ? span.getBoundingClientRect() : null;
@@ -23273,13 +21683,10 @@ async function runStage4Mobile(cdp, url) {
 }
 
 /**
- * 阶段 5 的分档证据段（2026-11-06）：骨架静态化 + 手机端色雾降档。
+ * 阶段 5 的分档证据段：骨架静态化 + 各尺寸无 ambient/背景模糊。
  *
  * 为什么单开一段：`scrollswitch` 只跑 1200×800 一档，而移动端结论必须按
  * 360×640 / 390×844 / 430×932 三档 + 768×800（md 边界）+ 1280×800 分开给，亮/暗各一次。
- * 600×800 是**真正命中**「≤767 色雾冻结」这条新分支的补点：三档手机在 JS 侧
- * （`resolveAmbientMode` 的 narrow <480）本来就已经是 static，改动前后读数相同；
- * 不补 600 这一档，"改了这条分支"就永远没有读数。
  */
 async function runStage5Mobile(cdp, url) {
   const sizes = [
@@ -23305,36 +21712,24 @@ async function runStage5Mobile(cdp, url) {
     await cdp.settled();
     await sleep(2_500);
     await cdp.eval(PAGE_FIXTURE);
-    // 读数只测"非低端机 + 非 reduce"这一条主路径：低端机判定（cores/memory/UA）是
-    // 跑测机器的属性、不是产品行为，先显式压成 no-preference，再用产品同一入口
-    // `applyAmbientMode` 写模式（<480 = JS narrow→static；≥480 = drift，交给 CSS 判）。
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
     });
-    await cdp.eval(`(async () => {
-      const A = await import('/src/utils/ambient.ts');
-      if (!document.querySelector('.ambient')) A.installAmbient();
-      A.applyAmbientMode(window.innerWidth < 480 ? 'static' : 'drift');
-      return true;
-    })()`);
-    await sleep(400);
-    const ambient = () => cdp.eval(`(() => {
-      const blobs = [...document.querySelectorAll('.ambient-blob')].map((b) => {
-        const st = getComputedStyle(b);
-        return { id: (b.className.match(/ambient-blob--([a-d])/) || [])[1] || '',
-          display: st.display, anim: st.animationName, dur: st.animationDuration };
-      });
-      return { mode: document.documentElement.dataset.ambient || '',
-        reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
-        media767: matchMedia('(max-width: 767px)').matches,
-        blobs, overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth };
-    })()`);
-    const light = await ambient();
-    await shot(`ambient-${s.tag}-light`);
+    await sleep(300);
+    const readSurface = () => cdp.eval(`(() => ({
+      retired: document.querySelectorAll('.ambient, .ambient-blob, .ambient-grain, .frost, .glass, .glass-1, .glass-2, .glass-3').length,
+      blurred: [...document.querySelectorAll('*')].filter((el) => {
+        const cs = getComputedStyle(el);
+        return (cs.backdropFilter && cs.backdropFilter !== 'none') || (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none');
+      }).length,
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }))()`);
+    const light = await readSurface();
+    await shot(`surface-${s.tag}-light`);
     await cdp.eval("document.documentElement.classList.add('dark')");
     await sleep(250);
-    const dark = await ambient();
-    await shot(`ambient-${s.tag}-dark`);
+    const dark = await readSurface();
+    await shot(`surface-${s.tag}-dark`);
 
     // 骨架：activeConv 有值且 messages 还是 undefined ⇒ 真实加载态（不造替身状态）。
     await cdp.eval(`(() => {
@@ -23373,27 +21768,10 @@ async function runStage5Mobile(cdp, url) {
     await sleep(250);
     await shot(`skeleton-${s.tag}-light`);
 
-    const byId = (r, id) => (r && r.blobs || []).find((b) => b.id === id) || {};
-    const frozen = s.w <= 767;
-    const narrow = s.w < 480;
-    // ≤767：A/B 在、C/D 隐藏、A/B 冻结（三档手机是 JS narrow 先冻，600 才是这条 CSS 分支）；
-    // >767：四团都在，A/B/C 漂移、D 静态底洗。
-    const ambientOk = frozen
-      ? ["a", "b"].every((id) => byId(light, id).display !== "none")
-        && ["c", "d"].every((id) => byId(light, id).display === "none")
-        && ["a", "b"].every((id) => byId(light, id).anim === "none")
-      : ["a", "b", "c", "d"].every((id) => byId(light, id).display !== "none")
-        && ["a", "b", "c"].every((id) => byId(light, id).anim !== "none")
-        && byId(light, "d").anim === "none";
-    // 归因：<480 由 JS narrow 判成 static；480–767 的 `mode` 仍是 full，冻结只可能来自
-    // 本阶段的 CSS 分支（`@media (max-width:767px)`）—— 这一句防止"改了但没量到"。
-    const attributionOk = s.w < 480 ? light.mode === "static" : light.mode !== "static";
-    check(`stage5·${s.tag}：色雾 ${frozen ? "≤767 只留 A/B 且冻结" : ">767 四团、A/B/C 漂移"}、无横向溢出、冻结归因可分辨`,
-      !!light && !!dark && ambientOk && attributionOk && light.overflowX <= 0,
-      frozen
-        ? "ab 可见 / cd 隐藏 / ab animationName=none / overflowX≤0"
-        : "abcd 可见 / abc 有 animationName / d=none / overflowX≤0",
-      JSON.stringify({ light, dark, narrow }));
+    check(`stage5·${s.tag}：无 ambient/玻璃 DOM、无背景模糊、无横向溢出`,
+      !!light && !!dark && light.retired === 0 && dark.retired === 0
+        && light.blurred === 0 && dark.blurred === 0 && light.overflowX <= 0,
+      "retired=0 / blurred=0 / overflowX≤0", JSON.stringify({ light, dark }));
     const skelOk = !!skel && skel.ok === true
       && skel.kids >= 3 && skel.kidAnim.length === 1 && skel.kidAnim[0] === "none"
       && skel.boxAnim === "gosslan-skeleton-in" && skel.boxIter === "1"
@@ -23402,93 +21780,15 @@ async function runStage5Mobile(cdp, url) {
     check(`stage5·${s.tag}：骨架静态（子块无动画、容器只淡入一次）、无脉冲、无横向溢出、不越视口`,
       skelOk, "kids≥3 / kidAnim=[none] / boxAnim=gosslan-skeleton-in×1 / pulse=0 / overflowX≤0 / 0≤rect≤viewportH",
       JSON.stringify({ mounted: mounted && mounted.ok, skel }));
-    rows.push({ size: s.tag, frozen, narrow, light, dark, skel });
+    rows.push({ size: s.tag, light, dark, skel });
   }
   console.log("  · stage5 分档读数：" + JSON.stringify(rows.map((r) => ({
     size: r.size,
-    ambientMode: r.light && r.light.mode,
-    abAnim: [r.light && r.light.blobs[0] && r.light.blobs[0].anim,
-      r.light && r.light.blobs[1] && r.light.blobs[1].anim],
+    retired: r.light && r.light.retired,
+    blurred: r.light && r.light.blurred,
     skelKids: r.skel && r.skel.kids, skelAnim: r.skel && r.skel.boxAnim,
     skelPulse: r.skel && r.skel.pulse, overflow: r.skel && r.skel.overflowX,
   }))));
-}
-
-/**
- * 背景动效「能力闸」两态读数（`--only=ambientcap`，2026-11-08 用户要求）。
- *
- * 要证明的不是"代码里有 disabled 这几个字"，而是**两种机器状态下设置页长什么样**：
- *  ① 能力可用：两档都能点，默认显示「缓慢流动」；
- *  ② 能力不支持（系统关掉「透明效果」）：两档都点不了、显示为关、下面一行换成原因。
- *
- * 为什么用两次导航而不是切换媒体后原地读：能力在 store 建仓时读一次（运行期只有媒体查询那一半
- * 有 change 事件），`SettingsPanel` 是隔离挂载的、不跑应用 `init()`。两次独立启动 = 两次真实启动路径，
- * 读数不会依赖"探针碰巧把监听也带起来了"。
- */
-async function runAmbientCapability(cdp, url) {
-  await cdp.send("Page.bringToFront").catch(() => {});
-  await cdp.send("Emulation.setDeviceMetricsOverride", {
-    width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
-  });
-  const bootAppearance = async () => {
-    await cdp.send("Page.navigate", { url });
-    await cdp.settled();
-    await sleep(3_000);
-    await cdp.eval(PAGE_FIXTURE);
-    await cdp.eval("window.__probe.stubApi('saveSettings', null)");
-    await cdp.eval("window.__probe.install('/src/components/SettingsPanel.vue', '', "
-      + JSON.stringify(JSON.stringify({ open: true, isolated: true })) + ")");
-    await sleep(800);
-    await cdp.eval(`(() => {
-      const b = [...document.querySelectorAll('button')].find((x) => (x.textContent || '').trim() === '外观');
-      if (b) b.click();
-    })()`);
-    await sleep(600);
-  };
-  const readRow = () => cdp.eval(`(() => {
-    // 行根用 .settings-card-row（SettingsRow 的根类）；不挂自定义属性 —— SettingsRow 有两个
-    // 根节点，fallthrough 属性会直接失效（Vue 只警告不报错，探针会静默读到 null）。
-    // ⚠️ 这段在模板字符串里：注释不许出现反引号与反斜杠。
-    const group = [...document.querySelectorAll('[role="radiogroup"]')]
-      .find((g) => /背景动效|Background Motion/i.test(g.getAttribute('aria-label') || ''));
-    const row = group ? group.closest('.settings-card-row') : null;
-    const items = group ? [...group.querySelectorAll('[role="radio"]')] : [];
-    return {
-      found: !!row,
-      labels: items.map((b) => (b.textContent || '').trim()),
-      disabled: items.map((b) => b.disabled || b.getAttribute('aria-disabled') === 'true'
-        || b.hasAttribute('data-disabled')),
-      checked: items.map((b) => b.getAttribute('data-state') === 'checked'
-        || b.getAttribute('aria-checked') === 'true'),
-      text: row ? (row.innerText || '').replace(/\\s+/g, ' ').slice(0, 200) : '',
-      mode: document.documentElement.dataset.ambient || '',
-    };
-  })()`);
-
-  await cdp.send("Emulation.setEmulatedMedia", { features: [] });
-  await bootAppearance();
-  const ok = await readRow();
-  check("背景动效·能力可用：两档都可选、默认选中「缓慢流动」",
-    ok.found === true && ok.labels.length === 2
-      && ok.disabled.length === 2 && ok.disabled.every((d) => d === false)
-      && ok.checked[0] === true, // 档位顺序 drift,off ⇒ 第一项（缓慢流动）被选中
-    "row 在 / 2 档 / disabled=false ×2 / 选中「缓慢流动」",
-    JSON.stringify(ok));
-
-  await cdp.send("Emulation.setEmulatedMedia", {
-    features: [{ name: "prefers-reduced-transparency", value: "reduce" }],
-  });
-  await bootAppearance();
-  const no = await readRow();
-  check("背景动效·能力不支持：默认关、不可选、写明原因（存储里的用户选择不被改写）",
-    no.found === true && no.disabled.length === 2 && no.disabled.every((d) => d === true)
-      && /透明效果|Transparency effects/i.test(no.text)
-      && no.checked[1] === true, // 档位顺序 drift,off ⇒ 第二项（关闭）被选中
-    "disabled=true ×2 + 原因文案 + 选中「关闭」",
-    JSON.stringify(no));
-
-  await cdp.send("Emulation.setEmulatedMedia", { features: [] });
-  await sleep(200);
 }
 
 async function runSettingsMobile(cdp, url) {
@@ -23730,41 +22030,12 @@ async function runSettingsMobile(cdp, url) {
         outline: darkRead.customOutlineStyle + "/" + darkRead.customOutlineWidth,
         wheelBg: darkRead.customWheelBg }));
 
-    // 回到默认预置色 + 亮色，避免污染后续「减少透明效果」与返回键检查。
+    // 回到默认预置色 + 亮色，避免污染后续返回键检查。
     await clickPreset('#2f6bff');
     await cdp.eval("document.documentElement.classList.remove('dark')");
     await cdp.send("Emulation.setEmulatedMedia", { features: [] }).catch(() => {});
     await sleep(300);
     s = await read();
-
-    // 「减少透明效果」：受影响段就是外观页这一行。点了之后必须真的落到 DOM
-    // （`data-reduced-transparency=true` → CSS 退实底），且动效背景冻结到 static、布局不溢出。
-    // WKWebView 不支持系统级 prefers-reduced-transparency，所以这条只能验应用内开关。
-    const reduceClicked = await cdp.eval(`(() => {
-      const b = [...document.querySelectorAll('button')]
-        .find((x) => /^(减少透明|Reduce)$/.test((x.textContent || '').trim()));
-      if (!b) return false;
-      b.click();
-      return true;
-    })()`);
-    await sleep(400);
-    const reduced = await cdp.eval(`(() => {
-      const el = document.querySelector('.glass-1, .glass-2, .glass-3, .frost');
-      const cs = el ? getComputedStyle(el) : null;
-      return {
-        attr: document.documentElement.getAttribute('data-reduced-transparency'),
-        ambient: document.documentElement.getAttribute('data-ambient'),
-        scrollW: document.documentElement.scrollWidth,
-        glassBlur: cs ? (cs.backdropFilter || cs.webkitBackdropFilter || 'none') : null,
-      };
-    })()`);
-    check("移动端外观：减少透明开关落到 DOM（实底 + 动效冻结 + 不改布局）",
-      s.reducedRow === true && s.reduceOptions === 1 && reduceClicked === true
-        && reduced.attr === 'true' && reduced.ambient === 'static'
-        && (reduced.glassBlur === null || reduced.glassBlur === 'none')
-        && reduced.scrollW <= s.vw + 1,
-      "两档可见 + 点击后 html[data-reduced-transparency=true] + data-ambient=static + 无横向溢出",
-      JSON.stringify({ row: s.reducedRow, options: s.reduceOptions, clicked: reduceClicked, reduced }));
 
     if (SHOT_PATH) {
       const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
@@ -27728,7 +25999,8 @@ async function runPreviewWindow(cdp, url) {
       if (Math.abs((t.outerRadius - t.innerRadius) - t.pad) > 0.6) {
         radius.push(`#${i} 外 ${t.outerRadius} − 内 ${t.innerRadius} ≠ pad ${t.pad}`);
       }
-      if (t.ringLayers > 1) layers.push(`#${i} ${t.ringLayers} 层描边`);
+      const expectedLayers = t.active ? 2 : 1;
+      if (t.ringLayers !== expectedLayers) layers.push(`#${i} ${t.ringLayers} 层描边（应为 ${expectedLayers}）`);
     });
     return { ratio, radius, layers };
   };
@@ -27800,11 +26072,13 @@ async function runPreviewWindow(cdp, url) {
       img0.style.borderRadius = '';
     }
     if (act) {
-      // 反例 4：选中项再叠一层描边（两层 shadow）
-      const prev = act.style.boxShadow;
-      act.style.boxShadow = '0 0 0 2px rgb(255,0,0), 0 0 0 4px rgb(0,255,0)';
+      // 反例 4：非选中项多叠一层描边（选中项按新设计本来就是两层：粗边 + 外环）。
+      const inactive = btns().find((b) => b.getAttribute('aria-current') !== 'true');
+      const target = inactive || act;
+      const prev = target.style.boxShadow;
+      target.style.boxShadow = '0 0 0 1px rgb(255,0,0), 0 0 0 2px rgb(0,255,0)';
       out.broken.layers = read();
-      act.style.boxShadow = prev;
+      target.style.boxShadow = prev;
     }
     out.after = read();
     return out;
@@ -27817,9 +26091,9 @@ async function runPreviewWindow(cdp, url) {
   check("预览窗口·缩略图：外框圆角 − 内图圆角 = 内边距（严格同心）",
     !!shot && shot.before.length === 2 && thumbBefore.radius.length === 0,
     "外 10 − 内 8 = pad 2", JSON.stringify(thumbBefore.radius));
-  check("预览窗口·缩略图：选中只一层描边（ring-1 被 ring-2 顶替，不叠两层）",
+  check("预览窗口·缩略图：选中态是粗边 + 外环，未选中态只有一层淡边",
     !!shot && shot.before.filter((t) => t.active).length === 1 && thumbBefore.layers.length === 0,
-    "选中层数=1", JSON.stringify(shot && shot.before.map((t) => ({ a: t.active, n: t.ringLayers }))));
+    "选中 2 层 / 未选中 1 层", JSON.stringify(shot && shot.before.map((t) => ({ a: t.active, n: t.ringLayers }))));
 
   const brokenThumbs = {
     ratio: thumbIssues(shot && shot.broken.ratio).ratio.length > 0,
@@ -27853,12 +26127,13 @@ async function runPreviewWindow(cdp, url) {
     };
     return { all: btns.map(pick), hovered: btns.length > 1 ? pick(btns.find((b) => b.getAttribute('aria-current') !== 'true') || btns[0]) : null };
   })()`);
-  check("预览窗口·缩略图：hover 只给一层淡边（不与选中态叠成两层）",
+  check("预览窗口·缩略图：hover 只加强未选中项的淡边，不改变选中态两层外环",
     !!hoverState && !!hoverState.hovered
-      && hoverState.hovered.layers === 1 && hoverState.all.every((t) => t.layers <= 1)
+      && !hoverState.hovered.active && hoverState.hovered.layers === 1
+      && hoverState.all.filter((t) => t.active).every((t) => t.layers === 2)
       // 只数层数不够：层数恒为 1 时"hover 根本没生效"也会绿 ⇒ 再要求描边颜色真的变了。
       && !!shot && shot.before.length > 1 && hoverState.hovered.shadow !== shot.before[1].shadow,
-    "每张 1 层描边，且 hover 那张颜色变了", JSON.stringify({
+    "hover 的未选中项 1 层且颜色变；选中项仍 2 层", JSON.stringify({
       idle: shot && shot.before[1] && shot.before[1].shadow,
       hovered: hoverState && hoverState.hovered,
     }));
@@ -27908,10 +26183,16 @@ async function runPreviewWindow(cdp, url) {
   }
   const sampleDeadline = Date.now() + 3_000;
   while (Date.now() < sampleDeadline) {
-    const ticks = await cdp.eval("window.__pwTick || 0");
-    if (ticks >= 30) break;
+    const state = await cdp.eval(`(() => ({
+      ticks: window.__pwTick || 0,
+      status: document.querySelector('[data-preview-status]')?.getAttribute('data-status') || null,
+      count: Number(document.querySelector('[data-preview-status]')?.getAttribute('data-count') || 0),
+    }))()`);
+    if (state.ticks >= 30 && state.status === "ready" && state.count === 2) break;
     await sleep(50);
   }
+  // 事件投递与解码可能交错；ready 后再留一段静默窗，避免把下一次 loading 首帧当成末帧。
+  await sleep(500);
   await cdp.eval("window.__pwRun = false; true");
   const trace = await cdp.eval("window.__pwTrace");
   console.log("  · previewwin ticks:", await cdp.eval("window.__pwTick || 0"));
@@ -28296,9 +26577,10 @@ async function runImageZoom(cdp, url) {
   await cdp.eval("window.__probe.zoomMenu()");
   await sleep(120);
   const kbMenu = await cdp.eval("window.__probe.zoomInfo()");
-  check("桌面覆盖层：右键图片出菜单（保存图片 / 关闭）",
-    !!kbMenu && kbMenu.menu && kbMenu.menuItems.length === 2 && kbMenu.open,
-    "role=menu + 2 个菜单项，灯箱仍在", JSON.stringify({ menu: kbMenu && kbMenu.menuItems, open: kbMenu && kbMenu.open }));
+  check("桌面覆盖层：右键图片出菜单（复制图片 / 保存图片 / 关闭）",
+    !!kbMenu && kbMenu.menu && kbMenu.menuItems.length === 3 && kbMenu.open
+      && kbMenu.menuItems.includes("复制图片") && kbMenu.menuItems.includes("保存图片") && kbMenu.menuItems.includes("关闭"),
+    "role=menu + 复制/保存/关闭 3 个菜单项，灯箱仍在", JSON.stringify({ menu: kbMenu && kbMenu.menuItems, open: kbMenu && kbMenu.open }));
   await cdp.eval("window.__probe.zoomKey('Escape')");
   await waitClosed();
   await sleep(120);
@@ -28789,11 +27071,7 @@ async function runNavIcon(cdp, url) {
 /**
  * 输入承载面可读性探针（--only=fieldcontrast，2026-11-06 ⑧）。
  *
- * 为什么必须**在特效全开下**量：静态 tokenContrast 只能证明"token 与 token"的比值，
- * 而用户报的是「玻璃 + 浮动背景全开时看不到输入框」—— 那时输入面背后是 `.glass-3`
- * （亮 0.94 / 暗 0.92）叠在漂移色团上，输入面自身填充与面板的差值会被压得更低。
- * 本段真挂 GroupMemberPanel（与用户的截图同一个面板），把 `data-ambient` 设成 `drift`、
- * 不设 `data-frost="off"`，量三件事：
+ * 本段真挂 GroupMemberPanel（与用户的截图同一个面板），在不透明 modal 表面上量三件事：
  *   ① 边框 vs **最差**面板合成底 ≥3.0（WCAG 1.4.11 非文本档）；
  *   ② 占位符 vs 输入面 ≥4.5（AA）且 computed 颜色就是 `--gosslan-placeholder`；
  *   ③ 输入承载面合成 alpha ≥0.95（AM-15 的同一把尺子，只是换到"特效开"的路径上）。
@@ -28827,12 +27105,6 @@ async function runFieldContrast(cdp, url) {
     return { ok: true, myId: app.device.device_id };
   })()`);
 
-  await cdp.eval(`(() => {
-    document.documentElement.dataset.ambient = 'drift';
-    document.documentElement.removeAttribute('data-frost');
-    return true;
-  })()`);
-
   const measure = () => cdp.eval(`(() => {
     const nums = (c) => (c.match(/\\d+(?:.\\d+)?/g) || []).map(Number);
     const over = (base, top) => {
@@ -28850,7 +27122,7 @@ async function runFieldContrast(cdp, url) {
     if (!el) return { ok: false, why: 'no-input', inputs: document.querySelectorAll('input').length };
     const s = getComputedStyle(el);
     const ph = getComputedStyle(el, '::placeholder');
-    const card = el.closest('.glass-3') || el.closest('[role="dialog"]') || document.body;
+    const card = el.closest('.surface-modal') || el.closest('[role="dialog"]') || document.body;
     const cs = getComputedStyle(card);
     const field = nums(s.backgroundColor);
     const border = nums(s.borderTopColor);
@@ -28899,7 +27171,7 @@ async function runFieldContrast(cdp, url) {
     await sleep(300);
     const r = await measure();
     report[dark ? 'dark' : 'light'] = r;
-    check(`fieldcontrast：${dark ? "暗色" : "亮色"} + 玻璃/浮动背景全开时，输入面边框 vs 最差面板底 ≥3.0`,
+    check(`fieldcontrast：${dark ? "暗色" : "亮色"}不透明面板上，输入面边框 vs 面板底 ≥3.0`,
       r.ok === true && r.borderW !== "0px" && r.borderVsWorst >= 3.0,
       "border 非 0px / 比值 ≥3.0", JSON.stringify(r));
     check(`fieldcontrast：${dark ? "暗色" : "亮色"}占位符 vs 输入面 ≥4.5，且颜色就是 token`,
@@ -28956,7 +27228,7 @@ async function runFieldContrast(cdp, url) {
     // 承载面**同一个色**（对比 ≈1.0，必然 <3.0）。这里现读承载面填充色再喂回去。
     const fieldCs = getComputedStyle(el);
     const fieldBg = fieldCs.backgroundColor;
-    const glass = el.closest('.glass-1, .glass-2, .glass-3');
+    const glass = el.closest('.surface-chrome, .surface-float, .surface-modal');
     el.style.borderColor = glass ? getComputedStyle(glass).backgroundColor : fieldBg;
     const s = document.createElement('style');
     s.id = '__fieldcontrast_before';
@@ -28976,7 +27248,6 @@ async function runFieldContrast(cdp, url) {
     const el = wide.find((i) => i.getAttribute('placeholder')) || wide[0];
     if (el) el.style.borderColor = '';
     document.getElementById('__fieldcontrast_before')?.remove();
-    document.documentElement.dataset.ambient = 'off';
     return true;
   })()`);
   console.log("  ℹ fieldcontrast 读数 → " + JSON.stringify(report));
@@ -31181,7 +29452,7 @@ async function runInputPanels(cdp, url) {
   await cdp.eval("window.__probe.reset()");
   await cdp.send("Input.insertText", { text: "@" });
   await sleep(500);
-  const SEL_LIST = '.gosslan-composer .frost:not([role="dialog"])';
+  const SEL_LIST = '.gosslan-composer .surface-float:not([role="dialog"])';
   const lst = await cdp.eval("window.__probe.floatLayer(" + JSON.stringify(SEL_LIST) + ")");
   check("真输入一个 @ 就浮出候选列表（走的是组件自己的 input 事件，不是我们把状态摆好）",
     !!lst && lst.ok === true, "列表挂载", JSON.stringify(lst && lst.why));
@@ -31902,11 +30173,9 @@ async function runComposerFloat(cdp, url) {
     };
   })()`;
 
-  const setTheme = async (dark, ambient) => {
+  const setTheme = async (dark) => {
     await cdp.eval(`(() => {
       document.documentElement.classList.toggle('dark', ${dark});
-      document.documentElement.setAttribute('data-ambient', ${JSON.stringify(ambient)});
-      document.documentElement.removeAttribute('data-frost');
       return true;
     })()`);
     await sleep(500);
@@ -31969,13 +30238,12 @@ async function runComposerFloat(cdp, url) {
     })()`);
 
     const states = [
-      { name: "light", dark: false, ambient: "off" },
-      { name: "dark", dark: true, ambient: "off" },
-      { name: "dark-drift", dark: true, ambient: "drift" },
+      { name: "light", dark: false },
+      { name: "dark", dark: true },
     ];
     const widths = [1280, 768, 430, 390, 360];
     for (const st of states) {
-      await setTheme(st.dark, st.ambient);
+      await setTheme(st.dark);
       for (const w of widths) {
         await setWidth(w);
         const before = await cdp.eval(READ);
@@ -32004,7 +30272,7 @@ async function runComposerFloat(cdp, url) {
       gapBtn: r.before?.gapBtn, covered: r.last?.coveredPx, counterCovered: r.counter?.coveredPx,
     }))));
 
-    check("外壳在亮/暗/特效全开 与 5 档宽度下都是真透明：无底色、无背景图、无 border-top、无阴影",
+    check("外壳在亮/暗与 5 档宽度下都是真透明：无底色、无背景图、无 border-top、无阴影",
       rows.every((r) => r.before && isTransparent(r.before.shellBg)
         && r.before.shellImg === "none" && r.before.borderTop === 0
         && (r.before.shadow === "none" || r.before.shadow === "")),
@@ -32032,7 +30300,6 @@ async function runComposerFloat(cdp, url) {
   } finally {
     await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
     await cdp.eval(`(() => {
-      document.documentElement.removeAttribute('data-ambient');
       document.documentElement.classList.remove('dark');
       return true;
     })()`).catch(() => {});
@@ -32069,7 +30336,6 @@ async function runConcentric(cdp, url) {
         invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
       };
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = window.__TAURI_EVENT_PLUGIN_INTERNALS__ || { unregisterListener: () => {} };
-      document.documentElement.setAttribute('data-ambient', 'off');
       await window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', ${
         JSON.stringify(JSON.stringify({ router: true, hostHeight: `${HEIGHT}px` }))
       });
