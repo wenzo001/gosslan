@@ -21,14 +21,16 @@ export function createSingleFlight<T>(): SingleFlight<T> {
     run(key, make) {
       const fly = inflight.get(key);
       if (fly) return fly;
-      const p = (async () => {
-        try {
-          return await make();
-        } finally {
-          // 先摘再落：`make` 里若又发起同键任务，这里不该把它一起删掉。
-          inflight.delete(key);
-        }
-      })();
+      let base: Promise<T>;
+      try {
+        base = Promise.resolve(make());
+      } catch (error) {
+        base = Promise.reject(error);
+      }
+      const p = base.finally(() => {
+        // remove/reset 后可能已有新一代同键任务；旧 Promise 只能摘自己，不能误删新任务。
+        if (inflight.get(key) === p) inflight.delete(key);
+      });
       inflight.set(key, p);
       return p;
     },

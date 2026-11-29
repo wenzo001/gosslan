@@ -1849,14 +1849,29 @@ onBeforeUnmount(() => dragDropScope.dispose());
  * 拖进来的文件先**停在确认框**上（负责人 2026-10-29：拖拽发送必须有弹窗提醒 + 二次确认）。
  * 落点与文案在这里定（"发给当前会话"），其余在全仓唯一的 `useDropSend` 里。
  */
+async function normalizeHeicPaths(paths: string[]): Promise<string[]> {
+  const normalized: string[] = [];
+  for (const path of paths) {
+    try {
+      normalized.push(await api.normalizeHeicPath(path));
+    } catch (e) {
+      app.toastError(e, t("chat.composer.heicConvertFail"));
+    }
+  }
+  return normalized;
+}
+
 function stageDroppedFiles(paths: string[]) {
   const convId = chat.activeConv;
   if (!convId) return;
-  void drop.stage(paths, {
-    convId,
-    body: isGroup.value
-      ? t("chat.dropConfirmGroup", { name: conv.value?.name ?? "", n: memberCount.value })
-      : t("chat.dropConfirmPeer", { name: conv.value?.name ?? "" }),
+  void normalizeHeicPaths(paths).then((normalized) => {
+    if (normalized.length === 0) return;
+    void drop.stage(normalized, {
+      convId,
+      body: isGroup.value
+        ? t("chat.dropConfirmGroup", { name: conv.value?.name ?? "", n: memberCount.value })
+        : t("chat.dropConfirmPeer", { name: conv.value?.name ?? "" }),
+    });
   });
 }
 
@@ -1864,7 +1879,9 @@ function stageDroppedFiles(paths: string[]) {
 function sendPastedFiles(paths: string[]) {
   const convId = chat.activeConv;
   if (!convId) return;
-  void drop.sendFiles(convId, paths);
+  void normalizeHeicPaths(paths).then((normalized) => {
+    if (normalized.length > 0) void drop.sendFiles(convId, normalized);
+  });
 }
 
 /**

@@ -793,6 +793,7 @@ export const enUS: MessageDict = {
   "chat.composer.imageUnsupported": "Unsupported image format ({type}); use PNG, JPEG, GIF, or WebP",
   "chat.composer.imageDuplicate": "This image is already pending",
   "chat.composer.imageReadFail": "Failed to read the pasted image",
+  "chat.composer.heicConvertFail": "Could not convert HEIC/HEIF to JPEG; convert it manually before sending",
 
   // ---- Message ----
   "msg.image": "[Image]",

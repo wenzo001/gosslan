@@ -123,17 +123,27 @@
         return Math.max(0, hgt - pad - total);
       }
 
+      function fail(reason, selfcheck) {
+        stage = "失败";
+        clearTimeout(wd);
+        say("失败：" + reason + " ⇒ 不采数");
+        send({ failed: true, error: reason, selfcheck, stage, engine: engineId() });
+      }
+
       async function main() {
         stage = "等挂载";
         await sleep(500); await nextTick(); await sleep(400);
         const el = scroller();
-        if (!el) { say("失败：找不到滚动容器"); return; }
+        if (!el) { fail("找不到滚动容器"); return; }
+        // 必须真的写进去并读回；仅比较 scrollHeight 会把死容器当成可滚量具。
+        el.scrollTop = 1234;
+        const scrollerReal = Math.round(el.scrollTop) === 1234;
         el.scrollTop = 0; await frame();
-        if (el.scrollTop === 123456) { /* noop */ }
-        const canScroll = el.scrollHeight > el.clientHeight + 200;
         const rows = el.querySelectorAll("[data-vlist-key]").length;
-        say(`自检：可滚=${canScroll} 渲染行=${rows}`);
-        if (!canScroll || rows < 3) { say("自检不成立 ⇒ 不采数"); send({ partial: true, stage: "自检不成立", engine: engineId() }); return; }
+        const virtualizationOK = rows >= 3 && rows < 200;
+        const selfcheck = { scrollerReal, virtualizationOK, renderedRows: rows };
+        say(`自检：真滚动=${scrollerReal} 虚拟化=${virtualizationOK} 渲染行=${rows}`);
+        if (!scrollerReal || !virtualizationOK) { fail("量具自检不成立", selfcheck); return; }
 
         // A. 前插锚点（③）：停在中间 → 记上沿行 → 前插 100 条 → 等落定 → 再看同一行
         stage = "A 前插锚点";
@@ -176,14 +186,15 @@
         const up = await sweep(-1);
 
         const out = {
-          engine: engineId(),
+          engine: engineId(), selfcheck,
           rows: currentItems.value.length, A: a, down, up,
         };
+        stage = "完成";
         say("结果：" + JSON.stringify(out));
         clearTimeout(wd);
         send(out);
       }
-      main().catch((e) => say("异常：" + (e && e.message)));
+      main().catch((e) => fail("异常：" + (e && e.message)));
     </script>
   </body>
 </html>

@@ -161,7 +161,12 @@ pub fn endpoint_for_source(source: &str) -> Option<&'static str> {
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn source_of_url(raw: &str) -> Option<&'static str> {
     let rest = raw.strip_prefix("https://")?;
-    let host = rest.split('/').next()?.split(':').next()?.to_ascii_lowercase();
+    let host = rest
+        .split('/')
+        .next()?
+        .split(':')
+        .next()?
+        .to_ascii_lowercase();
     match host.as_str() {
         "gitee.com" | "www.gitee.com" => Some("gitee"),
         "github.com" | "www.github.com" => Some("github"),
@@ -194,17 +199,80 @@ pub enum DownloadEvent {
     Finished,
 }
 
+/// Channel 进度的纯节流器：首帧立即发，之后按 250ms 或 1% 合并；
+/// `finish` 强制冲刷尾帧，Finished 由调用方在尾帧之后发送。
+#[derive(Debug, Default)]
+pub(crate) struct DownloadProgressGate {
+    started: bool,
+    downloaded: u64,
+    emitted_downloaded: u64,
+    pending: u64,
+    total: Option<u64>,
+    last_emit_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DownloadProgressFrame {
+    pub started: bool,
+    pub content_length: Option<u64>,
+    pub chunk_length: u64,
+}
+
+impl DownloadProgressGate {
+    pub(crate) fn push(
+        &mut self,
+        chunk_length: u64,
+        content_length: Option<u64>,
+        now_ms: i64,
+    ) -> Option<DownloadProgressFrame> {
+        if let Some(total) = content_length {
+            if self.total.map_or(true, |previous| total >= previous) {
+                self.total = Some(total);
+            }
+        }
+        self.downloaded = self.downloaded.saturating_add(chunk_length);
+        self.pending = self.pending.saturating_add(chunk_length);
+        let first = !self.started;
+        let percent_due = self.total.is_some_and(|total| {
+            total > 0
+                && (self.downloaded.saturating_sub(self.emitted_downloaded) as u128) * 100
+                    >= total as u128
+        });
+        if !first && !percent_due && now_ms.saturating_sub(self.last_emit_ms) < 250 {
+            return None;
+        }
+        self.started = true;
+        self.last_emit_ms = now_ms;
+        self.emitted_downloaded = self.downloaded;
+        let frame = DownloadProgressFrame {
+            started: first,
+            content_length: self.total,
+            chunk_length: std::mem::take(&mut self.pending),
+        };
+        Some(frame)
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<DownloadProgressFrame> {
+        (self.pending > 0).then(|| {
+            self.emitted_downloaded = self.downloaded;
+            DownloadProgressFrame {
+                started: false,
+                content_length: self.total,
+                chunk_length: std::mem::take(&mut self.pending),
+            }
+        })
+    }
+}
+
 #[cfg(desktop)]
 mod desktop {
     use super::{
-        artifact_matches_source, encode_update_intent, endpoint_for_source,
-        is_valid_update_source, parse_update_intent, source_of_url,
-        DownloadEvent, UpdateInfo,
+        artifact_matches_source, encode_update_intent, endpoint_for_source, is_valid_update_source,
+        parse_update_intent, source_of_url, DownloadEvent, DownloadProgressGate, UpdateInfo,
         UpdateIntent, UpdaterStatus, UPDATE_ENDPOINT_GITEE, UPDATE_ENDPOINT_GITHUB,
         UPDATE_INTENT_KEY, UPDATE_SOURCE_PREF_KEY,
     };
     use semver::Version;
-    use url::Url;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -212,6 +280,7 @@ mod desktop {
     use tauri::{AppHandle, Emitter, Manager, State};
     use tauri_plugin_updater::{Update, UpdaterExt};
     use tokio::sync::Notify;
+    use url::Url;
 
     pub const CANCELLED: &str = "UPDATER_CANCELLED";
     /// 安装相位的**名字**（`UpdaterStatus.phase` 的取值）。
@@ -244,8 +313,7 @@ mod desktop {
         /// `Arc<Mutex<…>>` 而不是裸 `Mutex<…>`：下载进度的回调是 `'static` 闭包，
         /// 它拿不到 `State` 的借用，只能 clone 一份句柄进去（节流时间戳同理）。
         status: Arc<Mutex<UpdaterStatus>>,
-        /// 上一次 emit 的时刻（毫秒）：进度帧很密，全局事件按 250ms 节流，
-        /// 否则一条 40MB 的下载会给整棵前端树打上万次事件。
+        /// 全局状态事件的节流时刻；Channel 进度由独立的 DownloadProgressGate 合并。
         last_emit_ms: Arc<std::sync::atomic::AtomicI64>,
     }
 
@@ -307,10 +375,7 @@ mod desktop {
     ///
     /// 读必须用 `get_setting_checked`：`get_setting` 把 `SQLITE_BUSY` 折成 `None`
     /// （`db/settings.rs` 里那条注释），一次读抖动就会被当成"用户从没要求过更新"。
-    fn with_intent_db<T>(
-        app: &AppHandle,
-        f: impl FnOnce(&rusqlite::Connection) -> T,
-    ) -> Option<T> {
+    fn with_intent_db<T>(app: &AppHandle, f: impl FnOnce(&rusqlite::Connection) -> T) -> Option<T> {
         let state = app.try_state::<Arc<crate::state::AppState>>()?;
         let dbc = state.inner().db.lock().unwrap_or_else(|e| e.into_inner());
         Some(f(&dbc))
@@ -332,7 +397,9 @@ mod desktop {
             version: version.to_string(),
             stage: stage.to_string(),
         });
-        match with_intent_db(app, |dbc| crate::db::set_setting(dbc, UPDATE_INTENT_KEY, &raw)) {
+        match with_intent_db(app, |dbc| {
+            crate::db::set_setting(dbc, UPDATE_INTENT_KEY, &raw)
+        }) {
             Some(Ok(())) => {}
             Some(Err(e)) => log_intent_warn(
                 app,
@@ -390,7 +457,11 @@ mod desktop {
             return;
         }
         let Some(session) = app.try_state::<UpdaterSession>() else {
-            log_intent_warn(app, "UPDATE_INTENT_NO_SESSION", "恢复意图时拿不到 UpdaterSession");
+            log_intent_warn(
+                app,
+                "UPDATE_INTENT_NO_SESSION",
+                "恢复意图时拿不到 UpdaterSession",
+            );
             return;
         };
         let v = intent.version.clone();
@@ -468,7 +539,9 @@ mod desktop {
     /// 用户报「开了系统代理仍更新失败」时，先看这一行就能区分「进程根本没看到代理」
     /// 与「看到了但代理不覆盖 gitee.com / github.com」。
     fn has_env(name: &str) -> bool {
-        std::env::var_os(name).map(|v| !v.is_empty()).unwrap_or(false)
+        std::env::var_os(name)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
     }
 
     /// 按**一个**端点查清单（并发比较的那一半）。
@@ -483,8 +556,7 @@ mod desktop {
                 has_env("NO_PROXY") || has_env("no_proxy"),
             ),
         );
-        let url = Url::parse(endpoint)
-            .map_err(|e| format!("code=UPDATE_ENDPOINT_INVALID：{e}"))?;
+        let url = Url::parse(endpoint).map_err(|e| format!("code=UPDATE_ENDPOINT_INVALID：{e}"))?;
         let updater = app
             .updater_builder()
             .timeout(CHECK_TIMEOUT)
@@ -641,7 +713,8 @@ mod desktop {
             .unwrap_or("unknown")
             .to_string();
         // 指定源却拿到别家的包 = 发布事故 / 清单污染。失败关闭，不许悄悄换域下包。
-        if requested != "auto" && !artifact_matches_source(requested, update.download_url.as_str()) {
+        if requested != "auto" && !artifact_matches_source(requested, update.download_url.as_str())
+        {
             let msg = format!(
                 "code=UPDATE_SOURCE_MISMATCH：从 {requested} 查到的清单却指向 {} 的安装包，已拒绝下载",
                 update.download_url.host_str().unwrap_or("未知主机")
@@ -841,34 +914,39 @@ mod desktop {
                 st.resumable = false;
             });
             let progress = on_event.clone();
-            let finished = on_event.clone();
+            let callback_progress = on_event.clone();
             let sink = app.clone();
             let status = state.status.clone();
             let last_emit = state.last_emit_ms.clone();
-            let mut first_chunk = true;
+            let gate = Arc::new(Mutex::new(DownloadProgressGate::default()));
+            let callback_gate = gate.clone();
             let download = update.download(
                 move |chunk_length, content_length| {
                     {
                         let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-                        if first_chunk {
-                            st.total = content_length;
-                            st.downloaded = 0;
-                        }
+                        st.total = content_length.or(st.total);
                         st.downloaded = st.downloaded.saturating_add(chunk_length as u64);
                     }
-                    if first_chunk {
-                        first_chunk = false;
-                        // 第一帧把 total 立刻广播出去（否则界面要等 250ms 才有分母）
-                        emit_now(&sink, &status);
-                        let _ = progress.send(DownloadEvent::Started { content_length });
-                    } else {
-                        emit_throttled(&sink, &status, &last_emit);
+                    emit_throttled(&sink, &status, &last_emit);
+                    if let Some(frame) = callback_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(chunk_length as u64, content_length, crate::logging::now_ms())
+                    {
+                        if frame.started {
+                            emit_now(&sink, &status);
+                            let _ = callback_progress.send(DownloadEvent::Started {
+                                content_length: frame.content_length,
+                            });
+                        }
+                        if frame.chunk_length > 0 {
+                            let _ = callback_progress.send(DownloadEvent::Progress {
+                                chunk_length: frame.chunk_length as usize,
+                            });
+                        }
                     }
-                    let _ = progress.send(DownloadEvent::Progress { chunk_length });
                 },
-                move || {
-                    let _ = finished.send(DownloadEvent::Finished);
-                },
+                || {},
             );
             let outcome = tokio::select! {
                 result = download => Some(result),
@@ -877,6 +955,12 @@ mod desktop {
             *state.cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
             match outcome {
                 Some(Ok(bytes)) => {
+                    if let Some(frame) = gate.lock().unwrap_or_else(|e| e.into_inner()).finish() {
+                        let _ = progress.send(DownloadEvent::Progress {
+                            chunk_length: frame.chunk_length as usize,
+                        });
+                    }
+                    let _ = progress.send(DownloadEvent::Finished);
                     let bytes_len = bytes.len() as u64;
                     // 整包是**常驻内存**的一份（`Mutex<Option<Vec<u8>>>`）⇒ 它多大就得记多大。
                     crate::mem_diag::note_big_alloc("update_package_held", bytes_len);
@@ -1143,9 +1227,7 @@ mod desktop {
         installing.armed = false;
         // Windows 走不到这里（`install` 在插件内部就 exit(0) 了，见上面 BEGIN 处的说明）；
         // 这一行服务 macOS/Linux：`install` 返回后本进程自己 restart。
-        crate::logging::crash_note(
-            ">>> code=UPDATER_INSTALL_DONE（本进程接下来由 restart 结束）",
-        );
+        crate::logging::crash_note(">>> code=UPDATER_INSTALL_DONE（本进程接下来由 restart 结束）");
         // 安装成功：这一版的意图已经兑现，清掉（Windows 走不到这里，但那一侧进程会
         // 被安装器结束，下轮启动由 `restore_update_intent` 的版本比较把旧意图判为过期）。
         clear_update_intent(&app);
@@ -1447,10 +1529,7 @@ mod status_tests {
             "不许再「第一个 Ok 就返回」——Ok(None) 也会赢，正是旧 bug"
         );
         let once = body_of(src, "async fn check_once(");
-        assert!(
-            once.contains("check_auto_race("),
-            "auto 分支必须走并发那条"
-        );
+        assert!(once.contains("check_auto_race("), "auto 分支必须走并发那条");
         assert!(
             once.contains("fetch_manifest("),
             "指定源走单端点那条（清单与安装包同源）"
@@ -1561,8 +1640,8 @@ mod status_tests {
 #[cfg(test)]
 mod intent_tests {
     use super::{
-        artifact_matches_source, encode_update_intent, endpoint_for_source,
-        is_valid_update_source, parse_update_intent, source_of_url, UpdateIntent,
+        artifact_matches_source, encode_update_intent, endpoint_for_source, is_valid_update_source,
+        parse_update_intent, source_of_url, UpdateIntent,
     };
 
     /// 取一个顶层函数的函数体（到下一个顶层 `}` 为止；与 `status_tests::body_of` 同口径）。
@@ -1585,9 +1664,16 @@ mod intent_tests {
     #[test]
     fn update_intent_roundtrips_and_rejects_malformed_values() {
         let raw = encode_update_intent(&intent("5.26.0", "downloading"));
-        assert_eq!(parse_update_intent(&raw), Some(intent("5.26.0", "downloading")));
+        assert_eq!(
+            parse_update_intent(&raw),
+            Some(intent("5.26.0", "downloading"))
+        );
         // 反例必须成对：只有"全都拒绝"也能让上面那条正例通过，所以下面还要有正控。
-        assert_eq!(parse_update_intent("{not json"), None, "坏 JSON 不许变成一条可用更新");
+        assert_eq!(
+            parse_update_intent("{not json"),
+            None,
+            "坏 JSON 不许变成一条可用更新"
+        );
         assert_eq!(
             parse_update_intent(&encode_update_intent(&intent("banana", "available"))),
             None,
@@ -1632,13 +1718,22 @@ mod intent_tests {
     fn restart_restore_never_fakes_a_download_in_progress() {
         let src = include_str!("updater.rs");
         let restore = body_of(src, "pub fn restore_update_intent(");
-        assert!(restore.contains("st.phase = \"idle\".to_string()"), "恢复相位只能是 idle");
+        assert!(
+            restore.contains("st.phase = \"idle\".to_string()"),
+            "恢复相位只能是 idle"
+        );
         assert!(
             !restore.contains("PHASE_INSTALLING") && !restore.contains("\"installing\""),
             "不许恢复 installing 相位：字节已经不在，取消会被永久拒绝"
         );
-        assert!(restore.contains("st.resumable = true"), "恢复标记必须落在全局状态上");
-        assert!(restore.contains("st.downloaded = 0"), "进度必须归零（重下整包）");
+        assert!(
+            restore.contains("st.resumable = true"),
+            "恢复标记必须落在全局状态上"
+        );
+        assert!(
+            restore.contains("st.downloaded = 0"),
+            "进度必须归零（重下整包）"
+        );
         assert!(
             restore.contains("is_not_an_upgrade("),
             "装完/降级后残留的旧意图必须被判为过期，不能凭空造一行"
@@ -1660,7 +1755,10 @@ mod intent_tests {
             check.contains("save_update_intent(&app, &v, \"available\")"),
             "查到更新必须写意图"
         );
-        assert!(check.contains("clear_update_intent(&app)"), "清单说已是最新必须清意图");
+        assert!(
+            check.contains("clear_update_intent(&app)"),
+            "清单说已是最新必须清意图"
+        );
         let download = body_of(src, "pub async fn updater_download(");
         assert!(
             download.contains("save_update_intent(&app, &update.version, \"downloading\")"),
@@ -1701,7 +1799,11 @@ mod intent_tests {
             None,
             "path 里出现平台名不算"
         );
-        assert_eq!(source_of_url("https://gitee.com.evil.example/a"), None, "后缀欺骗不算");
+        assert_eq!(
+            source_of_url("https://gitee.com.evil.example/a"),
+            None,
+            "后缀欺骗不算"
+        );
         assert_eq!(source_of_url("https://example.com/a"), None);
         // 正控：两个端点必须是不同的常量，否则「切源」是假的。
         assert_ne!(endpoint_for_source("gitee"), endpoint_for_source("github"));
@@ -1795,8 +1897,54 @@ mod intent_tests {
         );
         // 降级拦截与同源校验仍是硬失败：它们只能由用户显式换源，不能被任何重试绕过。
         assert!(
-            body_of(src, "async fn check_with_source(").contains("check_once(&app, state, &requested).await"),
+            body_of(src, "async fn check_with_source(")
+                .contains("check_once(&app, state, &requested).await"),
             "只查用户选的源"
         );
+    }
+}
+
+#[cfg(test)]
+mod progress_gate_tests {
+    use super::DownloadProgressGate;
+
+    #[test]
+    fn channel_progress_merges_chunks_but_keeps_first_percent_and_final_frames() {
+        let mut gate = DownloadProgressGate::default();
+        let first = gate.push(10, Some(10_000), 0).unwrap();
+        assert!(first.started);
+        assert_eq!(first.content_length, Some(10_000));
+        assert_eq!(first.chunk_length, 10);
+        assert!(gate.push(10, Some(10_000), 1).is_none());
+        assert!(gate.push(10, Some(10_000), 2).is_none());
+        let timed = gate.push(10, Some(10_000), 250).unwrap();
+        assert!(!timed.started);
+        assert_eq!(
+            timed.chunk_length, 30,
+            "窗口内 chunk 必须合并，不能逐片发 Channel"
+        );
+        assert!(gate.push(10, Some(10_000), 251).is_none());
+        let percent = gate.push(91, Some(10_000), 252).unwrap();
+        assert_eq!(percent.chunk_length, 101, "跨 1% 必须提前发，不等计时器");
+        assert!(gate.push(1, Some(10_000), 253).is_none());
+        let tail = gate.finish().unwrap();
+        assert_eq!(tail.chunk_length, 1, "末帧不能丢在节流窗口里");
+        assert!(gate.finish().is_none(), "同一尾帧不能发两次");
+    }
+
+    #[test]
+    fn stale_snapshots_never_reduce_total_or_emitted_progress() {
+        let mut gate = DownloadProgressGate::default();
+        gate.push(20, Some(1000), 0).unwrap();
+        assert!(gate.push(1, Some(10), 1).is_none());
+        let frame = gate.push(1, Some(10), 250).unwrap();
+        assert_eq!(
+            frame.content_length,
+            Some(1000),
+            "旧 total 快照不能覆盖新分母"
+        );
+        assert_eq!(frame.chunk_length, 2);
+        let old_clock = gate.push(1, Some(1000), -100);
+        assert!(old_clock.is_none(), "乱序旧时钟不能触发一条落后进度");
     }
 }

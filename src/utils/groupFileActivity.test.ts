@@ -11,4 +11,8 @@ test("群文件事件保留 group_id/conv_id，只失效当前群", () => {
 test("反例：无归属事件不再盲刷当前群", () => {
   assert.equal(groupFileActivityMatches({}, "g1"), false);
   assert.equal(groupFileActivityMatches({ conv_id: "dm" }, "g1"), false);
+  assert.equal(groupFileActivityMatches(null, "g1"), false);
+  assert.equal(groupFileActivityMatches(undefined, "g1"), false);
+  assert.equal(groupFileActivityConvId(null), null);
+  assert.equal(groupFileActivityConvId(undefined), null);
 });

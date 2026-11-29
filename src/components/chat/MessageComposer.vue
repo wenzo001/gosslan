@@ -44,6 +44,7 @@ import AvatarBox from "@/components/ui/AvatarBox.vue";
 import { composerMaxHeight, clampComposerHeight } from "@/utils/composerLayout";
 import { caretScrollDelta } from "@/utils/caretScroll";
 import { pastedImageRejection, type PastedImageRejection } from "@/utils/composerAttachments";
+import { fileToDataUrl } from "@/utils/imageBytes";
 import { emojiUrl } from "@/utils/emoji";
 import { MENTION_POP_MAX_H, POPOVER_EDGE } from "@/utils/popoverBounds";
 
@@ -266,6 +267,45 @@ function autoResize() {
   if (el.style.height !== target) el.style.height = target;
 }
 
+/** 连续输入只做一次视觉测高；草稿保存不走这里，仍逐 input 事件同步落盘。 */
+function createComposerResizeBatcher(flush: () => void) {
+  let frame: number | null = null;
+  return {
+    schedule() {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        flush();
+      });
+    },
+    flush() {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
+      flush();
+    },
+    cancel() {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
+    },
+  };
+}
+let composerResizeNeedsMax = false;
+const composerResizeBatcher = createComposerResizeBatcher(() => {
+  const needsMax = composerResizeNeedsMax;
+  composerResizeNeedsMax = false;
+  if (needsMax) measureComposerMax();
+  autoResize();
+});
+function scheduleComposerResize(needsMax = false) {
+  composerResizeNeedsMax ||= needsMax;
+  composerResizeBatcher.schedule();
+}
+/** 发送/切会话/恢复可见/卸载等不能等下一帧的路径，强制先结清待测高度。 */
+function flushComposerResize(needsMax = false) {
+  composerResizeNeedsMax ||= needsMax;
+  composerResizeBatcher.flush();
+}
+
 /** 输入框里待发送的图片附件（粘贴图片先入框，发送时才走 send-image）。 */
 interface PendingImage {
   /** 内容指纹：重复粘贴同一张图时按它去重。 */
@@ -310,9 +350,30 @@ function pastedImageToast(reason: PastedImageRejection, type: string) {
   app.toast(
     reason === "too-large"
       ? t("chat.imageTooLarge", { max: PASTED_IMAGE_LIMIT_MB })
-      : t("chat.composer.imageUnsupported", { type: type || t("msg.image") }),
+      : reason === "heic-needs-native-conversion"
+        ? t("chat.composer.heicConvertFail")
+        : t("chat.composer.imageUnsupported", { type: type || t("msg.image") }),
     "error",
   );
+}
+
+async function normalizePastedImage(file: File): Promise<File | null> {
+  const reason = pastedImageRejection(file.type, file.size, MAX_PASTED_IMAGE_BYTES);
+  if (reason !== "heic-needs-native-conversion") {
+    if (reason) pastedImageToast(reason, file.type);
+    return reason ? null : file;
+  }
+  try {
+    const jpegDataUrl = await api.convertHeicDataUrl(await fileToDataUrl(file));
+    const blob = await fetch(jpegDataUrl).then((response) => response.blob());
+    return new File([blob], file.name.replace(/\.(heic|heif)$/i, ".jpg"), {
+      type: "image/jpeg",
+      lastModified: file.lastModified,
+    });
+  } catch (e) {
+    app.toastError(e, t("chat.composer.heicConvertFail"));
+    return null;
+  }
 }
 
 /**
@@ -358,14 +419,11 @@ function normalizeEmpty() {
   if ((el.textContent ?? "").trim() === "") el.innerHTML = "";
 }
 
-watch(codeMode, () => nextTick(() => autoResize()));
+watch(codeMode, () => nextTick(() => scheduleComposerResize()));
 // 字号档位变了 ⇒ 5 行封顶高度也要跟着变，否则 16px 字号下只能看到 4 行多。
 watch(
   () => app.chatStyle.fontSize,
-  () => nextTick(() => {
-    measureComposerMax();
-    autoResize();
-  }),
+  () => nextTick(() => scheduleComposerResize(true)),
 );
 
 // 切换会话：先存旧草稿，再恢复新草稿；输入框不再随会话卸载重挂。
@@ -467,13 +525,12 @@ watch(
     clearPendingImages();
     await nextTick();
     if (!isComposerDraftTransitionCurrent(draftOwnership, transition.generation)) return;
-    measureComposerMax();
     restoreDraft(props.convId);
     draftOwnership = completeComposerDraftTransition(draftOwnership, transition.generation, props.convId);
     await nextTick();
     if (draftOwnership.generation !== transition.generation) return;
     if (!app.isMobile) focusEditor();
-    autoResize();
+    flushComposerResize(true);
   },
   { immediate: true },
 );
@@ -599,9 +656,9 @@ function send(kind?: MsgKind, content?: string) {
   }
   // 纯图片发送不消耗引用：用户还能接着发送被引用的文字。
   if (props.quote && hasText) emit("close-quote");
-  // 清空 + DOM 更新后重新聚焦并把 caret 放到末尾：连续发送/继续输入无缝衔接
+  // 发送不能等视觉 rAF：先同步结清高度，再重新聚焦；否则连打 Enter 会积累旧高度。
+  flushComposerResize();
   void nextTick(() => {
-    autoResize();
     if (!app.isMobile) focusEditor();
   });
   // 消息已经乐观入列（DOM 立刻更新）→ 给一下轻触觉，确认"发出去了"。
@@ -891,7 +948,7 @@ function insertMentionAtEnd(member: { id: string; name: string }) {
     sel.addRange(r);
   }
   if (!app.isMobile) el.focus();
-  autoResize();
+  scheduleComposerResize();
   // 与输入事件同一条落盘路径（草稿存在 store，切会话/重开都靠它）。
   persistDraft();
   syncDraftState();
@@ -940,7 +997,7 @@ function applyMention(member: { id: string; name: string }) {
   sel.addRange(range);
   mention.value = null;
   if (!app.isMobile) el.focus();
-  autoResize();
+  scheduleComposerResize();
   // 程序化改 DOM 不触发 input：token 要立刻落盘，否则 reload 后只剩 "@张三" 半截文字。
   persistDraft();
 }
@@ -1072,7 +1129,7 @@ function tokenRangeAfterCaret(): Range | null {
 function afterProgrammaticDelete() {
   normalizeEmpty();
   syncDraftState();
-  autoResize();
+  scheduleComposerResize();
   updateMentionState();
   persistDraft();
   scheduleCodeDetect();
@@ -1179,8 +1236,8 @@ function onInput(e: Event) {
   else pasteUndo = null;
   syncDraftState();
   normalizeEmpty();
-  // 高度跟着内容走：以前只有切会话/发完才测量，用户连续换行时框并不会长高。
-  autoResize();
+  // 高度跟着内容走：连续 input 合到一帧；草稿仍在下面逐事件同步保存。
+  scheduleComposerResize();
   // 同步落盘：这一行必须在事件处理里就跑完（定时器在冻结时不会跑）。
   persistDraft();
   scheduleCodeDetect();
@@ -1228,6 +1285,8 @@ const composerCard = ref<HTMLElement | null>(null);
 useEventListener(document, "click", onDocClickForMention);
 useEventListener(document, "selectionchange", onSelectionChange);
 onUnmounted(() => {
+  flushComposerResize();
+  composerResizeBatcher.cancel();
   if (shakeTimer) clearTimeout(shakeTimer);
   // 卸载是少数路径：这里仍走白名单重建（与按输入事件那条原始 innerHTML 路径内容等价）。
   saveComposerDraftIfOwned(draftOwnership, props.convId, currentDraftHtml(), saveComposerDraft);
@@ -1238,7 +1297,7 @@ onUnmounted(() => {
   composerMirror = null;
 });
 watch(emojiOpen, () => {
-  if (emojiOpen.value) autoResize();
+  if (emojiOpen.value) scheduleComposerResize();
 });
 
 function sendSticker(stickerId: string) {
@@ -1286,7 +1345,7 @@ function insertEmoji(e: string) {
   }
   // 直接改 DOM 不会触发 input 事件 → 必须手动同步，否则「只有表情时发送键是灰的」
   syncDraftState();
-  autoResize();
+  scheduleComposerResize();
   // 同上：表情 token 要立刻落盘（reload 后仍能恢复）。
   persistDraft();
   // EmojiPicker 的 open watcher 是 pre-flush：它会在下一拍把焦点还给触发按钮。
@@ -1357,6 +1416,7 @@ function restorePasteUndo(): boolean {
   syncDraftState();
   persistDraft();
   focusEditor();
+  flushComposerResize();
   return true;
 }
 
@@ -1399,14 +1459,8 @@ async function onPaste(e: ClipboardEvent) {
     // 同步捕获会话 id：指纹运算在 await 之后，切走时据此丢弃，避免发错会话。
     const convIdAtPaste = props.convId;
     for (const file of imageFiles) {
-      // 前置闸（同一判据的 TS 侧镜像，见 utils/imageBytes 的注释）：格式不支持/超限都
-      // 给具名原因，不静默吞掉。
-      const reason = pastedImageRejection(file.type, file.size, MAX_PASTED_IMAGE_BYTES);
-      if (reason) {
-        pastedImageToast(reason, file.type);
-        continue;
-      }
-      void enqueuePastedImage(file, convIdAtPaste);
+      const normalized = await normalizePastedImage(file);
+      if (normalized) void enqueuePastedImage(normalized, convIdAtPaste);
     }
     return;
   }

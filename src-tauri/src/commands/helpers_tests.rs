@@ -193,3 +193,37 @@ fn media_presence_is_false_only_when_gone() {
         "命令没走那条唯一映射（有人把极性又写回内联了？）"
     );
 }
+
+/// Finder 文件粘贴：去重、只留普通文件、目录与失效路径必须剔除。
+#[test]
+fn macos_clipboard_paths_are_canonical_files_only() {
+    use crate::commands::normalize_clipboard_file_paths;
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("photo.heic");
+    std::fs::write(&file, b"not decoded here").unwrap();
+    let alias = dir.path().join(".").join("photo.heic");
+    let folder = dir.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let missing = dir.path().join("missing.heic");
+
+    let got = normalize_clipboard_file_paths(vec![
+        file.to_string_lossy().to_string(),
+        file.to_string_lossy().to_string(),
+        alias.to_string_lossy().to_string(),
+        folder.to_string_lossy().to_string(),
+        missing.to_string_lossy().to_string(),
+    ]);
+    assert_eq!(got, vec![std::fs::canonicalize(file).unwrap().to_string_lossy().to_string()]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_clipboard_source_reads_public_file_url_on_main_thread() {
+    let src = include_str!("helpers.rs");
+    let prod = src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src);
+    assert!(prod.contains("public.file-url"));
+    assert!(prod.contains("run_on_main_thread"));
+    assert!(prod.contains("recv_timeout(Duration::from_secs(3))"));
+    let gutted = prod.replace("run_on_main_thread", "run_on_worker_thread");
+    assert!(!gutted.contains("run_on_main_thread"));
+}

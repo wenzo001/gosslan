@@ -1,6 +1,6 @@
 [package]
 name = "gosslan"
-version = "7.5.0"
+version = "7.6.0"
 description = "Gosslan — 无服务器 P2P 局域网即时通讯"
 authors = ["wd.f"]
 edition = "2021"
@@ -65,7 +65,7 @@ socket2 = { version = "0.5", features = ["all"] }
 # `hooks` feature：给 SQLite 装 `sqlite3_progress_handler`（决策 2 的 VACUUM 时间预算靠它
 # 在语句执行途中中止）。它是 `hooks = []` —— 不引入任何新依赖，Cargo.lock 不变。
 # serialize：v2 在内存中校验并改写恢复库路径，避免先落明文临时库。
-rusqlite = { version = "0.31", features = ["bundled", "hooks", "serialize"] }
+rusqlite = { version = "0.31", features = ["bundled", "hooks", "serialize", "trace"] }
 tokio = { version = "1", features = ["full"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -208,6 +208,8 @@ objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSWindow", "NSVie
 # objc2-foundation 的 feature 就是类名，书签 API 的 cfg 门要求它们同时打开。
 objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSData", "NSArray", "NSError"] }
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotificationSettings", "block2"] }
 # macOS 的 BLE **peripheral（GATT server）** 角色：btleplug 只做 central（见 ADR-0015 §3.1），
 # 而「手机与电脑不连同一个 Wi-Fi」要能互连，就必须有一侧当外设。
 # optional ⇒ 只有 `--features bluetooth` 的 macOS 构建才引入（默认构建零新增依赖，与今天一致）。

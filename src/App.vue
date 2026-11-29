@@ -7,7 +7,7 @@ import { useChatStore } from "@/stores/useChatStore";
 import { api } from "@/api";
 import { t } from "@/i18n";
 import { isMac } from "@/utils/platform";
-import { isSelectableTextTarget } from "@/utils/textSelection";
+import { isEditableTextTarget, isSelectableTextTarget } from "@/utils/textSelection";
 import { copyText, formatCrashReport, shouldShowCrashNotice } from "@/utils/crashReport";
 import { inflightOps, inflightSnapshot, lastOpLabel } from "@/utils/ipcTracker";
 import {
@@ -28,6 +28,7 @@ import DeviceAuthConfirmModal from "@/components/DeviceAuthConfirmModal.vue";
 import SharePanel from "@/components/SharePanel.vue";
 import { version } from "../package.json";
 import { detectVersionMismatch, type VersionMismatch } from "@/utils/versionGuard";
+import { startupPhases } from "@/boot/startupPhases";
 
 /**
  * 主窗口根组件。
@@ -283,6 +284,7 @@ function reportActivity() {
  * 其余情况维持原来的屏蔽。
  */
 function suppressContextMenu(e: MouseEvent) {
+  if (isEditableTextTarget(e.target)) return;
   const sel = window.getSelection();
   if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
   if (app.isMobile && isSelectableTextTarget(e.target)) return;
@@ -305,30 +307,22 @@ onMounted(async () => {
   // 先起表：init 一旦卡住，卡顿提示与后端心跳都要已经在线（否则"卡在启动"永远看不见）。
   startWatchdogTimers();
   try {
-    // `app.init()`：只读偏好/设备/网卡（两个窗口都要）。
-    // `chat.init()`：会话、好友、网络事件监听 —— **只在主窗口**跑，
-    // 在独立窗口重复初始化会注册第二份监听并重复触发后端动作。
-    //
-    // 两者各自兜底（2026-09-23 审计 1.6）：app.init 失败（如 settings IPC 抖动）
-    // 不得跳过 chat.init —— 那会让主窗口**永远收不到任何事件**（"活着但功能全死"，
-    // 需重启恢复）；chat.init 失败也要留痕而不是静默吞进 unhandled rejection。
-    try {
-      await app.init();
-    } catch (e) {
-      console.error("[app] app.init 失败（偏好/设备可能未加载，继续启动）", e);
-    }
-    try {
-      await chat.init();
-    } catch (e) {
-      console.error("[app] chat.init 失败", e);
-    }
+    await app.init();
+  } catch (e) {
+    console.error("[app] app.init 失败（偏好/设备可能未加载，继续启动）", e);
   } finally {
-    // 真实数据就绪 → 让首屏骨架淡出（index.html 内联骨架，由 src/boot/boot.ts 撤除）。
-    // 放在 finally：init 失败也要撤，否则骨架会一直挡在界面上。
+    startupPhases.mark("coreReady");
+    // 此时 `app.isMobile` 才是真实值（移动端不判 focus/blur）。
+    reportActivity();
+  }
+  try {
+    await chat.init();
+  } catch (e) {
+    console.error("[app] chat.init 失败", e);
+  } finally {
+    startupPhases.mark("fullReady");
     window.dispatchEvent(new Event("gosslan:app-ready"));
   }
-  // init 之后再报一次：此时 `app.isMobile` 才是真实值（移动端不判 focus/blur）
-  reportActivity();
   await applyWindowShape();
   void checkAppVersion();
 });

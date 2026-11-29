@@ -456,6 +456,11 @@ export interface GroupReadInfo {
   last_read_ts: number;
 }
 
+export interface GroupReadsBatch {
+  reads: GroupReadInfo[];
+  errors: Record<string, string>;
+}
+
 /**
  * 取消一条消息的结构化结果（2026-10-25，与 Rust `MessageCancelResult` 同形）。
  *

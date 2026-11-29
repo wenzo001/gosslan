@@ -367,31 +367,57 @@ test("移动布局宽度档只有一个家：JS 不许裸抄、CSS 与 Tailwind 
 });
 
 
-// ---------------- 滚动条：naive-ui Scrollbar 内核 + 本仓显隐（2026-11-26 第四版） ----------------
+// ---------------- 滚动条：原生 DOM 内核 + 本仓显隐 ----------------
 //
-// 前三轮（2026-11-25/26）都栽在同一处：条显不显示由旧内核的 JS 状态机（一串类名）决定，
-// 加上 Chromium 在 Windows 上默认 overlay 滚动条 —— 同一份代码 mac 有、Windows 没有。
-// 第四版把职责切开：
-//   · 滚动与几何交给 naive 的 `Scrollbar`（原生滚动、自绘 rail/thumb、自己量 container）；
-//   · 显隐由本仓决定 —— `trigger="none"` 让滑块常驻 DOM，:hover / .is-scrolling 两个
-//     CSS 条件负责出现，滚动停手 1s 由组件撤标记。
-// 内边距必须由组件搬到 content：宿主是 height:100%，padding 会让滚动区比轨道矮一截，
-// 滑块长度/位置就跟内容对不上（用户报的「错乱」正是这一类）。
+// 生产 CSP 拒绝运行时 style 标签，所以同时钉三件事：
+// ① 不再 import naive-ui，也不创建 style 标签；② n-scrollbar-* DOM/API/几何/拖拽接线齐全；
+// ③ 内边距仍搬到 content，hover/is-scrolling 显隐与 true overlay 几何不回退。
 function findScrollbarIssues(cssRaw, vue) {
   // 只看真规则：注释里为了说明「故意不这么写」会引完整语法，不剥离就会误报。
   const css = stripCssComments(cssRaw);
   const issues = [];
-  if (!vue.includes("NScrollbar")) issues.push("缺 NScrollbar 内核（滚动与几何的唯一来源）");
-  if (!/trigger="none"/.test(vue)) issues.push("必须是 trigger=\"none\" —— 交回 naive 的 hover 状态机，滚动时就不会显示");
+  if (/from\s+["']naive-ui["']/.test(vue)) issues.push("禁止 import naive-ui：滚动内核会重新注入运行时 style");
   if (/from\s+["']overlayscrollbars["']/.test(vue)) issues.push("旧内核 OverlayScrollbars 必须彻底退场（两套几何会互相打架）");
-  if (!vue.includes("containerRef")) issues.push("滚动元素必须取 naive 的 containerRef（宿主自己不滚）");
-  if (!vue.includes("is-scrolling")) issues.push("缺滚动中标记：滚动时不显示条");
-  // 2026-11-26 线上反馈（7.4.0，Windows）：会话列表与设置页的条明显比聊天界面粗 ——
-  // 因为默认档位是 `normal`(10px)，只有聊天显式传了 `thin`(8px)。8px 是全程基准，
-  // 默认值必须是它；要更粗得显式传，不能靠"忘了传"来决定视觉重量。
+  if (/\bcreateElement\(\s*["']style["']\s*\)/.test(vue)) issues.push("禁止创建 style 标签（生产 CSP style-src 'self' 会拒绝）");
+  if (/^\s*<style(?:\s|>)/im.test(vue)) issues.push("OverlayScroll 不许带 style 块，布局只能来自外部 CSS");
+
+  const required = [
+    ['class="gosslan-os n-scrollbar"', "缺宿主 DOM 类"],
+    ['class="n-scrollbar-container"', "缺原生滚动容器 DOM 类"],
+    ['class="n-scrollbar-content"', "缺内容盒 DOM 类"],
+    ["n-scrollbar-rail--vertical--right", "缺右侧纵向轨道 DOM 类"],
+    ["n-scrollbar-rail--horizontal--bottom", "缺底部横向轨道 DOM 类"],
+    ['class="n-scrollbar-rail__scrollbar"', "缺滑块 DOM 类"],
+    ['ref="containerRef"', "缺滚动元素 ref"],
+    ["new ResizeObserver", "缺 ResizeObserver 几何同步"],
+    ["scrollbarAxisGeometry", "缺容器/内容纯几何计算"],
+    ['height: `${vertical.thumbSize}px`', "缺纵向 thumb 高度接线"],
+    ['top: `${vertical.thumbOffset}px`', "缺纵向 thumb 位置接线"],
+    ['width: `${horizontal.thumbSize}px`', "缺横向 thumb 宽度接线"],
+    ['left: `${horizontal.thumbOffset}px`', "缺横向 thumb 位置接线"],
+    ['@pointerdown.capture="onRailPointerDown"', "缺点轨道翻页接线"],
+    ["setPointerCapture", "缺滑块指针捕获"],
+    ['window.addEventListener("pointermove", onDragMove)', "缺拖拽移动接线"],
+    ['window.addEventListener("pointerup", endDrag)', "缺拖拽释放接线"],
+    ['position === "bottom"', "缺内部 bottom 位置"],
+    ['position === "top"', "缺内部 top 位置"],
+    ["scrollElement()?.scrollBy", "缺 scrollBy 原生接线"],
+    ["is-scrolling", "缺滚动中标记：滚动时不显示条"],
+    ["gosslan-os--pads", "缺内边距移植：滚动区会比轨道矮，滑块位置/长度必然错"],
+    ["contentStyle", "内边距要落到 content 盒上（不能留在宿主）"],
+    [":role=\"role\"", "role 必须落到滚动容器"],
+    [":aria-live=\"ariaLive\"", "aria-live 必须落到滚动容器"],
+    [":aria-relevant=\"ariaRelevant\"", "aria-relevant 必须落到滚动容器"],
+  ];
+  for (const [needle, label] of required) if (!vue.includes(needle)) issues.push(label);
+  const thumbHandlers = [...vue.matchAll(/@pointerdown="onThumbPointerDown\(\$event, '[xy]'\)"/g)];
+  if (thumbHandlers.length !== 2) issues.push("纵横两个 thumb 都必须接专用拖拽处理器");
+  for (const api of ["scrollElement", "scrollToBottom", "scrollToTop", "scrollTo", "scrollBy", "sync", "isAtBottom"]) {
+    if (!new RegExp(`\\b${api}\\b`).test(vue)) issues.push(`缺对外 API：${api}`);
+  }
+  if (!/defineExpose\(\{[\s\S]*?scrollElement,[\s\S]*?scrollToBottom,[\s\S]*?scrollToTop,[\s\S]*?scrollTo,[\s\S]*?scrollBy,[\s\S]*?sync(?::\s*syncScrollbar)?,[\s\S]*?isAtBottom/.test(vue))
+    issues.push("defineExpose 必须保留完整滚动 API");
   if (!/size:\s*"thin"/.test(vue)) issues.push('默认档位必须是 thin（8px）：normal 在会话列表/设置页上明显偏粗');
-  if (!vue.includes("gosslan-os--pads")) issues.push("缺内边距移植：滚动区会比轨道矮，滑块位置/长度必然错");
-  if (!vue.includes("contentStyle")) issues.push("内边距要落到 content 盒上（不能留在宿主）");
 
   const base = /\.gosslan-os \.n-scrollbar-rail__scrollbar \{([^}]*)\}/.exec(css);
   if (!base) {
@@ -401,16 +427,17 @@ function findScrollbarIssues(cssRaw, vue) {
     if (!/opacity:\s*0/.test(body)) issues.push("滑块默认必须 opacity:0（默认不可见）");
     if (!/pointer-events:\s*none/.test(body)) issues.push("隐藏时不许接管指针（否则会吞掉右缘内容的点击）");
     if (!/background-color:\s*var\(--gosslan-os-thumb\)/.test(body))
-      issues.push("滑块颜色必须走 --gosslan-os-thumb（与 naive 的 token 同源，不许另写一套色）");
+      issues.push("滑块颜色必须走 --gosslan-os-thumb（不许另写一套色）");
   }
   if (!css.includes(".gosslan-os:hover .n-scrollbar-rail__scrollbar")) issues.push("缺 hover 显示规则");
   if (!css.includes(".gosslan-os.is-scrolling .n-scrollbar-rail__scrollbar")) issues.push("缺滚动时显示规则");
-  // 亮/暗两档的唯一定义处：:root 与 .dark 各一条同名变量（naive 的 token 也读它）。
+  if (!css.includes(".gosslan-os .n-scrollbar-rail--visible")) issues.push("缺无溢出轨道隐藏/有溢出显示接线");
+  // 亮/暗两档的唯一定义处：:root 与 .dark 各一条同名变量。
   const thumbDefs = [...css.matchAll(/--gosslan-os-thumb:\s*([^;]+);/g)].map((m) => m[1].trim());
   if (thumbDefs.length < 2) issues.push("滑块颜色必须亮/暗各一档（:root 与 .dark 都要定义 --gosslan-os-thumb）");
   else if (thumbDefs[0] === thumbDefs[1]) issues.push("亮/暗两档不能是同一个值（暗底上会看不见）");
   if (!css.includes(".gosslan-os .n-scrollbar-container::-webkit-scrollbar"))
-    issues.push("原生条没关：naive 的滑块会和原生条同时出现");
+    issues.push("原生条没关：自绘滑块会和原生条同时出现");
   if (css.includes("gosslan-os-bar-thumb")) issues.push("旧的自绘滑块节点必须删干净（两套条会叠在一起）");
   // 2026-11-26 线上教训：`hover: none` 是**输入能力**，不是平台身份。远程桌面（RDP）与
   // 触摸屏笔记本的 WebView2 都报 none ⇒ 桌面用户被当成手机，条被整块 display:none 掉。
@@ -432,13 +459,13 @@ function stripCssComments(css) {
   return css.replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
-test("滚动条走 naive 内核、显隐由本仓控制、内边距搬到 content", () => {
+test("滚动条走无运行时 style 的原生内核，DOM/API/几何/拖拽接线齐全", () => {
   const vue = readFileSync(join(SRC_DIR, "components/ui/OverlayScroll.vue"), "utf8");
   const css = readFileSync(join(SRC_DIR, "style.css"), "utf8");
   assert.deepEqual(findScrollbarIssues(css, vue), [], findScrollbarIssues(css, vue).join("\n"));
 });
 
-test("滚动条判据反例自证：退回旧内核 / 去掉默认隐藏 / 去掉滚动显示 / 留旧节点 / 丢掉内边距 都必须红", () => {
+test("滚动条判据反例自证：import naive / 创建 style / 丢几何拖拽 / 去掉显隐内边距都必须红", () => {
   const vue0 = readFileSync(join(SRC_DIR, "components/ui/OverlayScroll.vue"), "utf8");
   const css0 = readFileSync(join(SRC_DIR, "style.css"), "utf8");
   const mut = (src, from, to) => {
@@ -447,8 +474,24 @@ test("滚动条判据反例自证：退回旧内核 / 去掉默认隐藏 / 去�
     return out;
   };
   assert.ok(
-    findScrollbarIssues(css0, mut(vue0, /trigger="none"/g, 'trigger="hover"')).length > 0,
-    "退回 naive 的 hover 状态机必须命中（滚动时看不到条）",
+    findScrollbarIssues(css0, `${vue0}\nimport { NScrollbar } from "naive-ui";`).length > 0,
+    "重新 import NScrollbar 必须命中（运行时 style 会破坏生产 CSP）",
+  );
+  assert.ok(
+    findScrollbarIssues(css0, `${vue0}\ndocument.createElement("style");`).length > 0,
+    "重新创建 style 标签必须命中",
+  );
+  assert.ok(
+    findScrollbarIssues(css0, mut(vue0, "new ResizeObserver", "new MissingObserver")).length > 0,
+    "去掉 ResizeObserver 几何同步必须命中",
+  );
+  assert.ok(
+    findScrollbarIssues(css0, mut(vue0, 'window.addEventListener("pointermove", onDragMove)', "void onDragMove")).length > 0,
+    "去掉拖拽移动接线必须命中",
+  );
+  assert.ok(
+    findScrollbarIssues(css0, mut(vue0, 'class="n-scrollbar-container"', 'class="scroll-container"')).length > 0,
+    "改坏稳定 DOM 类名必须命中",
   );
   assert.ok(
     findScrollbarIssues(css0, mut(vue0, /gosslan-os--pads/g, "gosslan-os--noop")).length > 0,
@@ -467,8 +510,8 @@ test("滚动条判据反例自证：退回旧内核 / 去掉默认隐藏 / 去�
     "颜色绕过主题变量必须命中（会出现与主题脱节的一套色）",
   );
   assert.ok(
-    findScrollbarIssues(css0, mut(vue0, /NScrollbar/g, "LegacyScroll")).length > 0,
-    "拿掉 naive 内核必须命中",
+    findScrollbarIssues(css0, mut(vue0, /scrollElement,[\s\S]*?isAtBottom/, "missingApi")).length > 0,
+    "破坏完整对外 API 必须命中",
   );
   // 把 2026-11-26 线上那条「触屏隐藏滚动条」加回去，必须变红。
   const withHoverHide = `${css0}\n@media (hover: none) {\n  .gosslan-os .n-scrollbar-rail {\n    display: none;\n  }\n}\n`;
@@ -478,17 +521,95 @@ test("滚动条判据反例自证：退回旧内核 / 去掉默认隐藏 / 去�
   );
 });
 
+type GeometryInput = {
+  viewportSize: number;
+  contentSize: number;
+  position: number;
+  trackSize: number;
+  minThumbSize?: number;
+};
+type GeometryResult = {
+  overflow: number;
+  thumbSize: number;
+  thumbOffset: number;
+  visible: boolean;
+};
+let geometryPromise: Promise<{
+  MIN_SCROLLBAR_THUMB_SIZE: number;
+  scrollbarAxisGeometry: (input: GeometryInput) => GeometryResult;
+}> | undefined;
+
+/** 纯几何独立成模块，测试直接执行，不挂 Vue、不依赖浏览器几何。 */
+function loadOverlayScrollGeometry() {
+  geometryPromise ??= import("./scrollbarGeometry.ts");
+  return geometryPromise;
+}
+
+test("滚动纯几何：无溢出与短内容不显示 thumb，且不产生越界位置", async () => {
+  const { scrollbarAxisGeometry } = await loadOverlayScrollGeometry();
+  const exact = { overflow: 0, thumbSize: 396, thumbOffset: 0, visible: false };
+  assert.deepEqual(scrollbarAxisGeometry({ viewportSize: 400, contentSize: 400, position: 0, trackSize: 396 }), exact);
+  assert.deepEqual(scrollbarAxisGeometry({ viewportSize: 400, contentSize: 240, position: 99, trackSize: 396 }), exact);
+});
+
+test("滚动纯几何：超长内容最小 24px，顶端/底端位置精确夹在轨道内", async () => {
+  const { scrollbarAxisGeometry, MIN_SCROLLBAR_THUMB_SIZE } = await loadOverlayScrollGeometry();
+  assert.equal(MIN_SCROLLBAR_THUMB_SIZE, 24);
+  const input = { viewportSize: 400, contentSize: 100_000, position: 0, trackSize: 396 };
+  assert.deepEqual(scrollbarAxisGeometry(input), { overflow: 99_600, thumbSize: 24, thumbOffset: 0, visible: true });
+  assert.deepEqual(scrollbarAxisGeometry({ ...input, position: 99_600 }), {
+    overflow: 99_600,
+    thumbSize: 24,
+    thumbOffset: 372,
+    visible: true,
+  });
+  assert.deepEqual(scrollbarAxisGeometry({ ...input, position: -50 }), {
+    overflow: 99_600,
+    thumbSize: 24,
+    thumbOffset: 0,
+    visible: true,
+  });
+  assert.deepEqual(scrollbarAxisGeometry({ ...input, position: 999_999 }), {
+    overflow: 99_600,
+    thumbSize: 24,
+    thumbOffset: 372,
+    visible: true,
+  });
+});
+
+test("滚动纯几何：轨道不足 24px 时收缩到轨道，横向按 scrollWidth/scrollLeft 计算", async () => {
+  const { scrollbarAxisGeometry } = await loadOverlayScrollGeometry();
+  assert.deepEqual(scrollbarAxisGeometry({ viewportSize: 100, contentSize: 500, position: 400, trackSize: 16 }), {
+    overflow: 400,
+    thumbSize: 16,
+    thumbOffset: 0,
+    visible: true,
+  });
+  assert.deepEqual(scrollbarAxisGeometry({ viewportSize: 250, contentSize: 1000, position: 0, trackSize: 240 }), {
+    overflow: 750,
+    thumbSize: 60,
+    thumbOffset: 0,
+    visible: true,
+  });
+  assert.deepEqual(scrollbarAxisGeometry({ viewportSize: 250, contentSize: 1000, position: 375, trackSize: 240 }), {
+    overflow: 750,
+    thumbSize: 60,
+    thumbOffset: 90,
+    visible: true,
+  });
+  assert.deepEqual(scrollbarAxisGeometry({ viewportSize: 250, contentSize: 1000, position: 750, trackSize: 240 }), {
+    overflow: 750,
+    thumbSize: 60,
+    thumbOffset: 180,
+    visible: true,
+  });
+});
+
 /**
- * naive Scrollbar 的几何必须在**外部 CSS** 里齐全 —— 生产包里这是唯一生效的样式来源。
- *
- * naive 的 CSS 由 css-render 运行时注入（`document.createElement("style")`，属于 inline
- * style），而生产 CSP 是严格策略（`style-src 'self'`）⇒ 必然被拒。**放宽 CSP 是假解**：
- * Tauri 打包时会给构建产物里的 `<style>` 注入 nonce，CSP3 规定一旦有 nonce，
- * `'unsafe-inline'` 就被忽略（见 `docs/notes/csp-candidate-2026-10-16.md` §五）。
- * ⇒ naive 只当滚动内核（测量 / thumb 尺寸 / 拖拽），几何全由本仓提供。
- * 「少抄一条」= 线上少一块几何，而 dev 不施加 CSP、肉眼完全看不出来 —— 这条判据补这个盲区。
+ * 原生滚动内核的几何必须在**外部 CSS** 里齐全。
+ * 「少抄一条」= 少一块布局，dev/生产都靠这份 CSS；判据补源码审阅的盲区。
  */
-function findVendoredGeometryIssues(cssRaw) {
+function findOverlayGeometryIssues(cssRaw) {
   const css = stripCssComments(cssRaw);
   const issues = [];
   const flat = (x) => x.replace(/\s+/g, " ");
@@ -552,8 +673,13 @@ function findVendoredGeometryIssues(cssRaw) {
   }
   need(
     ".gosslan-os .n-scrollbar-rail",
-    ["position: absolute", "z-index: 40"],
-    "轨道必须脱离文档流、且压在容器内容之上（sticky 分组行是 z-10，见 2026-11-26 截图）",
+    ["position: absolute", "visibility: hidden", "z-index: 40"],
+    "轨道必须脱离文档流、无溢出时隐藏、且压在容器内容之上",
+  );
+  need(
+    ".gosslan-os .n-scrollbar-rail--visible",
+    ["visibility: visible"],
+    "有溢出的轨道必须可见",
   );
   need(
     ".gosslan-os .n-scrollbar-rail--vertical",
@@ -572,19 +698,29 @@ function findVendoredGeometryIssues(cssRaw) {
   );
   need(
     ".gosslan-os .n-scrollbar-rail--vertical .n-scrollbar-rail__scrollbar",
-    ["position: absolute", "width: var(--n-scrollbar-width)"],
-    "滑块本体",
+    ["position: absolute", "top: 0", "width: var(--n-scrollbar-width)", "touch-action: none"],
+    "纵向滑块本体与拖拽触屏约束",
+  );
+  need(
+    ".gosslan-os .n-scrollbar-rail--horizontal",
+    ["left: 2px", "right: 2px", "bottom: 2px", "height: var(--n-scrollbar-width)"],
+    "横向轨道贴底几何",
+  );
+  need(
+    ".gosslan-os .n-scrollbar-rail--horizontal .n-scrollbar-rail__scrollbar",
+    ["position: absolute", "left: 0", "bottom: 0", "height: var(--n-scrollbar-width)", "touch-action: none"],
+    "横向滑块本体与拖拽触屏约束",
   );
   return issues;
 }
 
-test("naive Scrollbar 的几何全部写在外部 CSS 里（生产包只有这份生效）", () => {
+test("原生滚动内核的几何全部写在外部 CSS 里", () => {
   const css = readFileSync(join(SRC_DIR, "style.css"), "utf8");
-  const issues = findVendoredGeometryIssues(css);
+  const issues = findOverlayGeometryIssues(css);
   assert.deepEqual(issues, [], issues.join("\n"));
 });
 
-test("几何 vendor 判据反例自证：少任何一条都必须红", () => {
+test("外部 CSS 几何判据反例自证：少任何一条都必须红", () => {
   const css0 = readFileSync(join(SRC_DIR, "style.css"), "utf8");
   // 删掉**全部**同名规则（单条可能只是 overscroll 这类补充），少一块几何就要红。
   const dropAll = (sel) => {
@@ -596,7 +732,7 @@ test("几何 vendor 判据反例自证：少任何一条都必须红", () => {
   const lowered = css0.replace("z-index: 40;", "z-index: 1;");
   assert.notEqual(lowered, css0, "锚点漂了：rail 的 z-index: 40");
   assert.ok(
-    findVendoredGeometryIssues(lowered).length > 0,
+    findOverlayGeometryIssues(lowered).length > 0,
     "把轨道的 z-index 压回 1 必须判红（通讯录的分组行会盖住滑块）",
   );
   // 退回百分比传高（2026-11-26 的真根因）：把 container 的 flex 传递换回 `height: 100%`
@@ -608,7 +744,7 @@ test("几何 vendor 判据反例自证：少任何一条都必须红", () => {
   );
   assert.notEqual(pct, css0, "锚点漂了：container 的 flex: 1 1 auto");
   assert.ok(
-    findVendoredGeometryIssues(pct).length > 0,
+    findOverlayGeometryIssues(pct).length > 0,
     "container 又写 height: 100% 必须判红（auto 高的父里百分比失效 ⇒ 滚不动）",
   );
   for (const [sel, why] of [
@@ -616,10 +752,12 @@ test("几何 vendor 判据反例自证：少任何一条都必须红", () => {
     [".gosslan-os .n-scrollbar-container", "滚动元素没有 overflow ⇒ 滚不动"],
     [".gosslan-os .n-scrollbar-rail", "轨道不脱离文档流 ⇒ 被 overflow:hidden 裁掉，看不到条"],
     [".gosslan-os .n-scrollbar-rail--vertical--right", "轨道没有四边 ⇒ 位置算不出来"],
-    [".gosslan-os .n-scrollbar-rail--vertical .n-scrollbar-rail__scrollbar", "滑块没有定位/宽度 ⇒ 不可见"],
+    [".gosslan-os .n-scrollbar-rail--vertical .n-scrollbar-rail__scrollbar", "纵向滑块没有定位/宽度 ⇒ 不可见"],
+    [".gosslan-os .n-scrollbar-rail--horizontal", "横向轨道没有贴底几何 ⇒ 位置算不出来"],
+    [".gosslan-os .n-scrollbar-rail--horizontal .n-scrollbar-rail__scrollbar", "横向滑块没有定位/高度 ⇒ 不可见"],
   ]) {
     assert.ok(
-      findVendoredGeometryIssues(dropAll(sel)).length > 0,
+      findOverlayGeometryIssues(dropAll(sel)).length > 0,
       `删掉 ${sel} 必须判红（${why}）`,
     );
   }
@@ -648,7 +786,7 @@ test("VirtualList：切会话首帧收紧 overscan，且必须在 items 变化�
   );
   const setAt = src.indexOf("tightOverscan.value = true;");
   assert.ok(setAt > 0, "找不到收紧的那一句 —— 锚点漂了");
-  const postWatchAt = src.indexOf('watch(() => props.items, onItemsChanged, { flush: "post" })');
+  const postWatchAt = src.indexOf('watch(itemsEdgeSource, onItemsChanged, { flush: "post" })');
   assert.ok(postWatchAt > 0, "找不到 post 的 items watcher —— 锚点漂了");
   assert.ok(
     setAt < postWatchAt,
@@ -688,7 +826,7 @@ test("VirtualList × usePreviewColumns：切会话首帧的逐行布局读取必
     "切会话那一帧必须开合批窗口（窗口外的逐行测量行为不变）",
   );
   const deferAt = vl.indexOf("deferLayoutReadsFor(240);");
-  const postAt = vl.indexOf('watch(() => props.items, onItemsChanged, { flush: "post" })');
+  const postAt = vl.indexOf('watch(itemsEdgeSource, onItemsChanged, { flush: "post" })');
   assert.ok(deferAt > 0 && postAt > 0 && deferAt < postAt, "开窗必须发生在渲染那一帧之前");
 
   assert.ok(

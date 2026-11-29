@@ -49,29 +49,47 @@ export const PREVIEW_CACHE_MAX_BYTES = 60 * 1024 * 1024;
  * 后者正是 2026-09-21 到本次修复之间一直存在的**确定性泄漏** ——
  * 每次失效都丢掉最后一个指向那条 objectURL 的引用，而 Blob 那坨字节永不释放。
  */
-export function invalidateFilePreview(msgId: string) {
-  cache.delete(msgId);
-  inflight.remove(msgId);
-  clearNegative(msgId);
-  clearNegative(`thumb:${msgId}`);
-  // 缩略图那份也要一起失效：字节刚落盘时气泡拿的是缩略图，只让原图失效的话
-  // 气泡会继续用"失效前那一份"（甚至是在途失败时留下的回退），表现为
-  // "原图好了但气泡还是不出来" —— 正是这条失效机制当年要修的那个缺陷的缩略图版。
-  dropThumbPreview(msgId);
+/**
+ * 每个缓存键的世代。remove 只摘在途不够：旧 Promise 仍可能把旧字节写回新缓存。
+ * 所有失效入口统一推进 full/thumb 世代、缓存、在途与负缓存；旧结果只能返回空态。
+ */
+let generationClock = 0;
+let clearedGeneration = 0;
+const keyGenerations = new Map<string, number>();
+function generationOf(key: string): number {
+  // 从未失效过的键共享当前清空世代，不为普通缓存访问增长一张无界表。
+  return keyGenerations.get(key) ?? clearedGeneration;
+}
+function invalidateKey(key: string): number {
+  const generation = ++generationClock;
+  keyGenerations.set(key, generation);
+  return generation;
 }
 
-/** 丢掉某条消息的预览缓存并释放 objectURL（删消息 / 清会话时调用）。 */
+export function invalidateFilePreview(msgId: string) {
+  dropFilePreview(msgId); // 同时清 full/thumb/negative/inflight
+  clearNegative(`thumb:${msgId}`);
+}
+
+/** 丢掉某条消息的 full + thumb 预览并释放缓存拥有的 objectURL（删消息 / 清会话时调用）。 */
 export function dropFilePreview(msgId: string) {
   cache.delete(msgId);
   inflight.remove(msgId);
   clearNegative(msgId);
+  invalidateKey(msgId);
+  dropThumbPreview(msgId);
 }
 
 /** 释放**全部**预览缓存（清空数据 / 退出登录这类入口调用）。 */
 export function clearFilePreviews() {
   cache.clear();
+  thumbCache.clear();
   inflight.reset();
+  thumbInflight.reset();
   negativeUntil.clear();
+  generationClock += 1;
+  clearedGeneration = generationClock;
+  keyGenerations.clear();
 }
 
 /** 代码预览上限：超过则回退文件卡片并提示，避免把巨大文件读进前端。 */
@@ -181,9 +199,12 @@ export function loadThumbPreview(msgId: string, name: string): Promise<PreviewRe
   const key = `thumb:${msgId}`;
   const hit = thumbCache.get(key);
   if (hit) return Promise.resolve(hit);
+  const generation = generationOf(key);
 
   return thumbInflight.run(key, async (): Promise<PreviewResult> => {
+    const current = () => generationOf(key) === generation;
     const orig = await loadFilePreview(msgId, "image", name);
+    if (!current()) return {};
     // 原图都拿不到（在途/已清理/过大）：原样把失败态透传，气泡据此显示骨架或失败态。
     if (!orig.url) return orig;
     try {
@@ -191,24 +212,32 @@ export function loadThumbPreview(msgId: string, name: string): Promise<PreviewRe
       // `loadFilePreview` 命中缓存时返回的是同一条，`fetch` 一个 blob: URL
       // 走的是进程内的反射，不再读磁盘。
       const raw = await (await fetch(orig.url)).arrayBuffer();
+      if (!current()) return {};
       const { bytes, mime, thumbnailed } = await bubbleImageBytes(new Uint8Array(raw), name);
-      if (!thumbnailed) return orig;
+      if (!current()) return {};
+      if (!thumbnailed) return orig; // orig 是共享缓存 URL，陈旧时也绝不 revoke
       const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      if (!current()) {
+        URL.revokeObjectURL(url); // 只回收尚未入缓存、由本次独占的 URL
+        return {};
+      }
       const r: PreviewResult & { bytes?: number } = { url, bytes: bytes.length };
       thumbCache.put(key, r);
       return r;
     } catch {
-      // 任何一步失败都回退原图（`bubbleImageBytes` 自己已经兜了绝大多数，
-      // 这里兜的是 fetch 那一步）。
-      return orig;
+      // 共享 URL 的寿命只归 LRU，消费者/旧竞态不得 revoke。
+      return current() ? orig : {};
     }
   });
 }
 
 /** 丢掉某条消息的缩略图缓存（原图失效时一并调用）。 */
 export function dropThumbPreview(msgId: string) {
-  thumbCache.delete(`thumb:${msgId}`);
-  thumbInflight.remove(`thumb:${msgId}`);
+  const key = `thumb:${msgId}`;
+  thumbCache.delete(key);
+  thumbInflight.remove(key);
+  clearNegative(key);
+  invalidateKey(key);
 }
 
 /** 加载指定 file 消息的预览；失败/超限返回 `{}` 或 `{failure}`，调用方据此回退文件卡片并按词典键上屏。 */
@@ -220,17 +249,24 @@ export function loadFilePreview(
   const hit = cache.get(msgId);
   if (hit) return Promise.resolve(hit);
   if (negativeBlocked(msgId)) return Promise.resolve({});
+  const generation = generationOf(msgId);
 
   const max = subtype === "code" ? CODE_MAX_BYTES : IMAGE_PREVIEW_MAX_BYTES;
   return inflight.run(msgId, async (): Promise<PreviewResult> => {
+    const current = () => generationOf(msgId) === generation;
     try {
-      const raw = await previewGate(() => api.readFilePreview(msgId, max));
+      const raw = await previewGate(async () => {
+        if (!current()) return null;
+        return api.readFilePreview(msgId, max);
+      });
+      if (!current() || raw === null) return {};
       // 后端 raw bytes 在 macOS(WKWebView) 上经 JSON 序列化回传为 number[]，
       // 其余平台是 ArrayBuffer。必须统一归一成字节再消费：
       //  - new Blob([number[]]) 会被强转成 "137,80,78,…" 字符串 → 图片损坏、无法预览；
       //  - new TextDecoder().decode(number[]) 直接抛 TypeError → 代码预览同样崩。
       // new Uint8Array 同时接受 ArrayBuffer 与 number[]（ArrayLike<number>），一处归一。
       const bytes = new Uint8Array(raw);
+      if (!current()) return {};
       if (subtype === "image") {
         const url = URL.createObjectURL(new Blob([bytes], { type: imageMime(name) }));
         // ⚠️ `bytes.length` 必须带上：不带的话这条按 0 字节计，上限就形同不存在
@@ -245,6 +281,7 @@ export function loadFilePreview(
       clearNegative(msgId);
       return r;
     } catch (e) {
+      if (!current()) return {};
       const msg = String(e);
       console.error(`[filePreview] ${subtype} preview failed (msgId=${msgId}, name=${name}): ${msg}`);
       const r: PreviewResult = previewFailureResult(msg);
@@ -263,15 +300,23 @@ export function loadStickerPreview(id: string, thumb: boolean, mime: string): Pr
   const key = `sticker:${id}:${thumb ? "thumb" : "full"}`;
   const hit = cache.get(key);
   if (hit) return Promise.resolve(hit);
+  const generation = generationOf(key);
   return inflight.run(key, async (): Promise<PreviewResult> => {
+    const current = () => generationOf(key) === generation;
     try {
-      const raw = await previewGate(() => api.readStickerPreview(id, thumb));
+      const raw = await previewGate(async () => {
+        if (!current()) return null;
+        return api.readStickerPreview(id, thumb);
+      });
+      if (!current() || raw === null) return {};
       const bytes = new Uint8Array(raw);
+      if (!current()) return {};
       const url = URL.createObjectURL(new Blob([bytes], { type: thumb ? "image/png" : mime }));
       const result: PreviewResult & { bytes?: number } = { url, bytes: bytes.length };
       cache.put(key, result);
       return result;
     } catch (e) {
+      if (!current()) return {};
       console.error(`[filePreview] sticker preview failed (id=${id}, thumb=${thumb}):`, e);
       return {};
     }
@@ -282,6 +327,8 @@ export function dropStickerPreview(id: string): void {
   for (const key of [`sticker:${id}:thumb`, `sticker:${id}:full`]) {
     cache.delete(key);
     inflight.remove(key);
+    clearNegative(key);
+    invalidateKey(key);
   }
 }
 
@@ -296,17 +343,22 @@ export function loadContentPreview(cid: string, name: string): Promise<PreviewRe
   const hit = cache.get(cid);
   if (hit) return Promise.resolve(hit);
   if (negativeBlocked(`content:${cid}`)) return Promise.resolve({});
+  const generation = generationOf(cid);
 
   return inflight.run(cid, async (): Promise<PreviewResult> => {
+    const current = () => generationOf(cid) === generation;
     try {
       const raw = await api.readContentPreview(cid, IMAGE_PREVIEW_MAX_BYTES);
+      if (!current()) return {};
       const bytes = new Uint8Array(raw);
+      if (!current()) return {};
       const url = URL.createObjectURL(new Blob([bytes], { type: imageMime(name) }));
       const r: PreviewResult & { bytes?: number } = { url, bytes: bytes.length };
       cache.put(cid, r);
       clearNegative(`content:${cid}`);
       return r;
     } catch (e) {
+      if (!current()) return {};
       const msg = String(e);
       console.error(`[filePreview] content preview failed (cid=${cid}, name=${name}): ${msg}`);
       // 确定性失败（文件过大）可以缓存；「内容不存在/路径越权」是暂时态，
@@ -316,4 +368,12 @@ export function loadContentPreview(cid: string, name: string): Promise<PreviewRe
       return {};
     }
   });
+}
+
+/** 待办内容图失效：与 full/thumb 同一套 cache/inflight/negative/generation 清理。 */
+export function dropContentPreview(cid: string): void {
+  cache.delete(cid);
+  inflight.remove(cid);
+  clearNegative(`content:${cid}`);
+  invalidateKey(cid);
 }

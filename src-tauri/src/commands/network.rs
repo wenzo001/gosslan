@@ -134,6 +134,9 @@ pub async fn search_nearby_peers(state: State<'_, Arc<AppState>>) -> Result<Vec<
 pub async fn set_app_active(state: State<'_, Arc<AppState>>, active: bool) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     let s = state.inner().clone();
+    if active {
+        crate::notifications::invalidate_permission_cache();
+    }
     let scheduled = {
         // 守卫必须在这里出作用域：async 命令的 future 要 Send。
         let mut rhythm = s.focus_rhythm.lock().unwrap_or_else(|e| e.into_inner());

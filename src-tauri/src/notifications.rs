@@ -474,12 +474,150 @@ fn permission_state_of(
         .map_err(|e| e.to_string())
 }
 
-/// 桌面端不真去问：插件对桌面的 `permission_state()` 恒返回 `Granted`
-/// （tauri-plugin-notification 2.4.0 的 `desktop.rs`，读源码确认）⇒ 多打一次平台调用只是空壳。
-/// 这里把同一个结论**显式写出来**，而不是靠 cfg 让上层返回一个 `None` —— 那样纯函数
-/// 在桌面构建里就没有活调用者了（clippy `-D dead-code` 当场红）。
-/// 桌面收不到通知的真实原因是 AUMID 未注册 / 勿扰，那些由 `platform_hint()` 覆盖。
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(target_os = "macos")]
+static MACOS_PERMISSION_CACHE: std::sync::Mutex<
+    Option<tauri_plugin_notification::PermissionState>,
+> = std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static MACOS_PERMISSION_REFRESH: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static MACOS_PERMISSION_READY: std::sync::Condvar = std::sync::Condvar::new();
+#[cfg(target_os = "macos")]
+static MACOS_PERMISSION_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `+[UNUserNotificationCenter currentNotificationCenter]` 只在**真正的 .app 包**里可用。
+///
+/// 裸二进制（`cargo test`、`target/.../release/gosslan`、E2E 直接拉起的那一份）里
+/// `mainBundle.bundleURL` 是 `target/.../release/`，AppKit 拿不到 bundle proxy，
+/// 这个调用会直接抛 `NSInternalInconsistencyException` ⇒ `panic = "abort"` 下整个进程
+/// 在 `didFinishLaunching` 就死掉（2026-11-28 双实例 E2E 全部卡在「等 TCP 可连」现的真形）。
+/// 所以调 API 前必须按可执行文件路径自证「我确实在 .app 里」。
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_notification_center_usable(exe: &std::path::Path) -> bool {
+    exe.ancestors().any(|dir| {
+        dir.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_notification_center_available() -> bool {
+    macos_notification_center_usable(std::path::Path::new(
+        &std::env::current_exe().unwrap_or_default(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_macos_permission_cache() {
+    if !macos_notification_center_available() {
+        return;
+    }
+    let mut last = MACOS_PERMISSION_REFRESH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500)) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    drop(last);
+
+    use block2::RcBlock;
+    use objc2_user_notifications::{UNNotificationSettings, UNUserNotificationCenter};
+    use std::ptr::NonNull;
+
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let generation = MACOS_PERMISSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let handler = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+        // SAFETY: UserNotifications guarantees a non-null settings object for this callback.
+        let status = unsafe { settings.as_ref() }.authorizationStatus();
+        let mut cache = MACOS_PERMISSION_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if generation != MACOS_PERMISSION_GENERATION.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        *cache = Some(macos_permission_state(status));
+        drop(cache);
+        MACOS_PERMISSION_READY.notify_all();
+    });
+    center.getNotificationSettingsWithCompletionHandler(&handler);
+}
+
+pub(crate) fn warm_permission_cache() {
+    #[cfg(target_os = "macos")]
+    refresh_macos_permission_cache();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn invalidate_permission_cache() {
+    MACOS_PERMISSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *MACOS_PERMISSION_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *MACOS_PERMISSION_REFRESH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    MACOS_PERMISSION_READY.notify_all();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn invalidate_permission_cache() {}
+
+/// macOS 权限查询走异步回调与短 TTL 缓存，通知热路径只读内存。
+///
+/// 不在 .app 里（裸二进制 / E2E 直接拉起的 release exe）时**退回桌面端旧口径**：
+/// 不去碰会抛 ObjC 异常的 UserNotifications API，也不让热路径白等 500ms。
+#[cfg(target_os = "macos")]
+fn permission_state_of(
+    _state: &Arc<AppState>,
+) -> Result<tauri_plugin_notification::PermissionState, String> {
+    if !macos_notification_center_available() {
+        return Ok(tauri_plugin_notification::PermissionState::Granted);
+    }
+    refresh_macos_permission_cache();
+    let cache = MACOS_PERMISSION_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = *cache {
+        return Ok(state);
+    }
+    drop(cache);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut cache = MACOS_PERMISSION_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while cache.is_none() {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        let (next, _) = MACOS_PERMISSION_READY
+            .wait_timeout(cache, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        cache = next;
+    }
+    Ok(cache.unwrap_or(tauri_plugin_notification::PermissionState::Prompt))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_permission_state(
+    status: objc2_user_notifications::UNAuthorizationStatus,
+) -> tauri_plugin_notification::PermissionState {
+    use objc2_user_notifications::UNAuthorizationStatus as S;
+    use tauri_plugin_notification::PermissionState;
+    match status {
+        S::Authorized | S::Provisional | S::Ephemeral => PermissionState::Granted,
+        S::Denied => PermissionState::Denied,
+        S::NotDetermined => PermissionState::Prompt,
+        _ => PermissionState::Denied,
+    }
+}
+
+#[cfg(all(
+    not(any(target_os = "android", target_os = "ios")),
+    not(target_os = "macos")
+))]
 fn permission_state_of(
     _state: &Arc<AppState>,
 ) -> Result<tauri_plugin_notification::PermissionState, String> {
@@ -779,6 +917,36 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_authorization_status_maps_to_real_permission_gate() {
+        use objc2_user_notifications::UNAuthorizationStatus as S;
+        use tauri_plugin_notification::PermissionState as P;
+        assert_eq!(macos_permission_state(S::Authorized), P::Granted);
+        assert_eq!(macos_permission_state(S::Provisional), P::Granted);
+        assert_eq!(macos_permission_state(S::Ephemeral), P::Granted);
+        assert_eq!(macos_permission_state(S::Denied), P::Denied);
+        assert_eq!(macos_permission_state(S::NotDetermined), P::Prompt);
+        let src = include_str!("notifications.rs");
+        let prod = src
+            .split_once("\n#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(src);
+        assert!(
+            prod.contains("wait_timeout(cache, remaining)"),
+            "冷缓存必须等已发起的异步查询，不能把 None 当 Prompt 丢通知"
+        );
+        assert!(
+            prod.contains("MACOS_PERMISSION_READY.notify_all()"),
+            "回调必须唤醒冷缓存等待者"
+        );
+        let network = include_str!("commands/network.rs");
+        assert!(
+            network.contains("crate::notifications::invalidate_permission_cache()"),
+            "从系统设置返回时必须让权限缓存失效"
+        );
+    }
+
     /// 接线判据：两个入口在**发之前**都得过权限闸，闸自己的日志必须有稳定码。
     /// 只钉纯函数的真值表还不够 —— 把入口里那两行闸删掉，真值表照样全绿而功能退回原样。
     #[test]
@@ -840,25 +1008,102 @@ mod tests {
                 .contains("permission_verdict(permission_state_of(state))"),
             "permission_blocked 必须由 permission_state_of + permission_verdict 组成"
         );
-        // 桌面存根：恒 `Granted`，且**不许真去打平台调用**（那只是一次恒真的空壳）。
-        let mobile = flat
-            .find("fnpermission_state_of(")
-            .expect("移动端的权限查询不见了");
-        let desktop = body_of(&flat[mobile + 1..], "fnpermission_state_of(");
-        assert!(
-            desktop.contains("Ok(tauri_plugin_notification::PermissionState::Granted)"),
-            "桌面存根必须给出 Granted（插件对桌面恒 Granted，读 desktop.rs 确认的事实）：{desktop}"
-        );
-        assert!(
-            !desktop.contains(".notification()"),
-            "桌面存根不许真去问系统（那只是一次恒真的平台调用）"
-        );
+        // macOS 必须真查系统授权；其它桌面平台保留插件的恒 Granted 语义。
+        assert!(flat.contains("UNUserNotificationCenter"));
+        assert!(flat.contains("getNotificationSettingsWithCompletionHandler"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                flat.contains("MACOS_PERMISSION_CACHE"),
+                "macOS 权限必须走缓存，不能每条通知同步等系统回调"
+            );
+            assert!(
+                !prod.contains("recv_timeout"),
+                "通知热路径不得阻塞等待权限回调"
+            );
+            assert!(
+                flat.contains("pub(crate)fnwarm_permission_cache("),
+                "启动时必须预热权限缓存"
+            );
+        }
+        assert!(flat.contains("S::Denied=>PermissionState::Denied"));
+        assert!(flat.contains("S::NotDetermined=>PermissionState::Prompt"));
+        assert!(flat.contains("Ok(tauri_plugin_notification::PermissionState::Granted)"));
 
         // 设置页的「发送测试通知」也要自己查：它是唯一能让用户**当场**看到原因的地方。
         let cmd = include_str!("commands/network.rs");
         assert!(
             cmd.contains("permission_blocked(&s)"),
             "send_test_notification 没查权限 ⇒ 没授权时它仍会回「已发送」"
+        );
+    }
+
+    /// 裸二进制（cargo test / E2E 直接拉起的 release exe）里 `currentNotificationCenter`
+    /// 会抛 `NSInternalInconsistencyException: bundleProxyForCurrentProcess is nil`，
+    /// `panic = "abort"` 下进程在 `didFinishLaunching` 就死 —— 2026-11-28 双实例 E2E
+    /// 25 步全卡在「等 TCP 可连」就是这一条。判据只认路径形状，不依赖真机。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn un_user_notifications_api_requires_a_real_app_bundle() {
+        use std::path::Path;
+        assert!(macos_notification_center_usable(Path::new(
+            "/tmp/Gosslan.app/Contents/MacOS/gosslan"
+        )));
+        assert!(macos_notification_center_usable(Path::new(
+            "/Volumes/Gosslan/Gosslan 7.6.0.app/Contents/MacOS/gosslan"
+        )));
+        assert!(!macos_notification_center_usable(Path::new(
+            "/repo/src-tauri/target/aarch64-apple-darwin/release/gosslan"
+        )));
+        assert!(!macos_notification_center_usable(Path::new(
+            "/repo/src-tauri/target/debug/deps/gosslan-1234"
+        )));
+        // 反例自证：路径里没有 .app 那一段就必须判不可用（写成恒真这条立刻红）
+        assert!(!macos_notification_center_usable(Path::new(
+            "/tmp/notanapplication/gosslan"
+        )));
+    }
+
+    /// 接线：调 UN API 之前必须先过 bundle 闸（预热与热路径两处都要），
+    /// 否则「有单元测试、启动仍然崩」这一格没有任何机器凭据。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_gate_is_wired_before_every_notification_center_call() {
+        let src = include_str!("notifications.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+
+        let refresh_start = prod
+            .find("fn refresh_macos_permission_cache()")
+            .expect("缺 macOS 权限刷新函数");
+        let refresh =
+            &prod[refresh_start..refresh_start + prod[refresh_start..].find("\n}").unwrap()];
+        let gate = refresh
+            .find("macos_notification_center_available()")
+            .expect("刷新入口没先过 bundle 闸");
+        let center = refresh
+            .find("UNUserNotificationCenter::currentNotificationCenter()")
+            .expect("缺 UNUserNotificationCenter 调用");
+        assert!(gate < center, "bundle 闸必须在调 UN API 之前早退");
+
+        let gates: Vec<usize> = prod
+            .match_indices("if !macos_notification_center_available()")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            gates.len() >= 2,
+            "预热与通知热路径两处都必须各自过闸（现读 {} 处）",
+            gates.len()
+        );
+        let hot = &prod[gates[1]..gates[1] + 400];
+        let granted = hot
+            .find("PermissionState::Granted")
+            .expect("闸后必须退回旧的恒 Granted 口径");
+        let refresh_call = hot
+            .find("refresh_macos_permission_cache()")
+            .expect("热路径没走缓存查询");
+        assert!(
+            granted < refresh_call,
+            "不在 .app 里必须直接返回，不能白等 500ms 缓存"
         );
     }
 }

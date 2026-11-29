@@ -56,9 +56,12 @@ pub fn normalize_bot_server(input: &str) -> Result<String, String> {
     }
     // 只接受「scheme://host[:port]」这一种形状 ⇒ 不接受 userinfo / query / fragment /
     // 路径里带东西（服务端地址是根，endpoint 由客户端按 bot_id 拼）。
-    if !parsed.username().is_empty() || parsed.password().is_some()
-        || parsed.query().is_some() || parsed.fragment().is_some()
-        || parsed.path() != "/" {
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path() != "/"
+    {
         return Err(crate::error_codes::coded(
             crate::error_codes::BOT_SERVER_INVALID,
             "通知服务地址只能写 scheme://主机[:端口]（不要带路径 / 参数 / 账号密码）",
@@ -82,7 +85,11 @@ pub fn bot_hook_endpoint(server_url: &str, send_token: &str) -> String {
 
 /// 把失败原因写进 bot.last_error（详情页可见）。供 spawn_blocking 内调用，
 /// 与后台取件失败那处同口径：原因截断 200 字，机器人已不存在则静默跳过。
-fn write_bot_last_error(conn: &rusqlite::Connection, bot_id: &str, reason: &str) -> Result<(), String> {
+fn write_bot_last_error(
+    conn: &rusqlite::Connection,
+    bot_id: &str,
+    reason: &str,
+) -> Result<(), String> {
     let mut rec = match db::load_bot(conn, bot_id) {
         Ok(Some(r)) => r,
         _ => return Ok(()),
@@ -135,8 +142,14 @@ impl From<&BotRecord> for BotView {
             name: r.name.clone(),
             server_url: r.server_url.clone(),
             scope: if r.scope.is_empty() {
-                if r.target.kind == "group" { "group".into() } else { "personal".into() }
-            } else { r.scope.clone() },
+                if r.target.kind == "group" {
+                    "group".into()
+                } else {
+                    "personal".into()
+                }
+            } else {
+                r.scope.clone()
+            },
             do_not_disturb: r.do_not_disturb,
             publish_url: r.publish_url.clone(),
             avatar: r.avatar.clone(),
@@ -172,9 +185,9 @@ struct BotListCacheState {
 
 impl BotListCacheState {
     fn cached(&self, now: i64) -> Option<Vec<BotView>> {
-        self.value
-            .as_ref()
-            .and_then(|(at, views)| (now.saturating_sub(*at) < BOT_LIST_CACHE_MS).then(|| views.clone()))
+        self.value.as_ref().and_then(|(at, views)| {
+            (now.saturating_sub(*at) < BOT_LIST_CACHE_MS).then(|| views.clone())
+        })
     }
 
     fn store_if_current(&mut self, generation: u64, now: i64, views: Vec<BotView>) {
@@ -204,7 +217,11 @@ fn bot_list_cache() -> &'static BotListCache {
 }
 
 fn invalidate_bot_list_cache() {
-    bot_list_cache().state.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+    bot_list_cache()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate();
 }
 
 fn publish_bot_change(app: &tauri::AppHandle, bot_id: &str) {
@@ -218,7 +235,12 @@ fn bot_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(BOT_HTTP_TIMEOUT_SECS))
         .build()
-        .map_err(|e| crate::error_codes::coded(crate::error_codes::BOT_HTTP_FAILED, format!("HTTP 客户端初始化失败：{e}")))
+        .map_err(|e| {
+            crate::error_codes::coded(
+                crate::error_codes::BOT_HTTP_FAILED,
+                format!("HTTP 客户端初始化失败：{e}"),
+            )
+        })
 }
 
 /// 极简协议：服务端只生成两把 token + publish_url（认证在 URL，不用 header）。
@@ -372,7 +394,8 @@ pub async fn bot_create(
         "name": bot_name,
         "scope": scope_norm,
         "group_id": target.group_id.clone().unwrap_or_default(),
-    })).map_err(|e| format!("请求体序列化失败：{e}"))?;
+    }))
+    .map_err(|e| format!("请求体序列化失败：{e}"))?;
     let resp = client
         .post(format!("{server}/v1/bots"))
         .header("content-type", "application/json")
@@ -403,11 +426,20 @@ pub async fn bot_create(
     let now = db::now_ms();
     // 服务端只给两把 token；bot_id 本地从 send_token 派生（稳定且唯一）。
     let bot_id = if created.bot_id.is_empty() {
-        format!("bot_{}", created.send_token.chars().take(16).collect::<String>())
-    } else { created.bot_id.clone() };
+        format!(
+            "bot_{}",
+            created.send_token.chars().take(16).collect::<String>()
+        )
+    } else {
+        created.bot_id.clone()
+    };
     let record = BotRecord {
         bot_id: bot_id.clone(),
-        name: if created.name.trim().is_empty() { bot_name } else { created.name },
+        name: if created.name.trim().is_empty() {
+            bot_name
+        } else {
+            created.name
+        },
         scope: scope_norm.to_string(),
         do_not_disturb: do_not_disturb.unwrap_or(false),
         avatar: String::new(), // 默认种子脸；用户可在详情页改
@@ -418,7 +450,11 @@ pub async fn bot_create(
         },
         server_url: server.clone(),
         client_token: created.client_token.clone(),
-        target: if created.target.kind.is_empty() { target } else { created.target },
+        target: if created.target.kind.is_empty() {
+            target
+        } else {
+            created.target
+        },
         status: "active".into(),
         created_at: now,
         last_event_at: None,
@@ -432,15 +468,23 @@ pub async fn bot_create(
     let app = s.app.clone();
     let conv_id_for_new = if scope_norm == "personal" {
         Some(format!("bot:{}", bot_id))
-    } else { None };
+    } else {
+        None
+    };
     let bot_name_for_conv = record.name.clone();
     let persist = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         db::save_bot(&dbc, &record).map_err(|e| format!("保存机器人失败：{e}"))?;
         // 个人机器人当场进会话列表（像联系人一样），哪怕还没收到第一条通知。
         if let Some(cid) = conv_id_for_new {
-            db::ensure_conversation(&dbc, &cid, "single", &format!("{} · 机器人", bot_name_for_conv), None)
-                .map_err(|e| format!("创建机器人会话失败：{e}"))?;
+            db::ensure_conversation(
+                &dbc,
+                &cid,
+                "single",
+                &format!("{} · 机器人", bot_name_for_conv),
+                None,
+            )
+            .map_err(|e| format!("创建机器人会话失败：{e}"))?;
         }
         Ok(())
     })
@@ -448,7 +492,10 @@ pub async fn bot_create(
     .map_err(|e| format!("保存任务中断：{e}"))?;
     if let Err(e) = persist {
         // 尽力撤销：服务端留着这个机器人而本机没有记录 ⇒ 用户再也找不回来。
-        let _ = client.delete(format!("{server}/v1/bots/{}", created.client_token)).send().await;
+        let _ = client
+            .delete(format!("{server}/v1/bots/{}", created.client_token))
+            .send()
+            .await;
         return Err(crate::error_codes::coded(
             crate::error_codes::BOT_CREATE_FAILED,
             e,
@@ -462,7 +509,9 @@ pub async fn bot_create(
         send_token: created.send_token.clone(),
         endpoint: if created.publish_url.is_empty() {
             bot_hook_endpoint(&server, &created.send_token)
-        } else { format!("{}{}", server, created.publish_url) },
+        } else {
+            format!("{}{}", server, created.publish_url)
+        },
     })
 }
 
@@ -513,7 +562,10 @@ pub async fn bot_set_dnd(
     .await
     .map_err(|e| format!("保存任务中断：{e}"))??;
     let Some(record) = record else {
-        return Err(crate::error_codes::coded(crate::error_codes::BOT_NOT_FOUND, "机器人不存在"));
+        return Err(crate::error_codes::coded(
+            crate::error_codes::BOT_NOT_FOUND,
+            "机器人不存在",
+        ));
     };
     publish_bot_change(&app, &bot_id);
     Ok(BotView::from(&record))
@@ -577,7 +629,10 @@ pub async fn bot_set_status(
         }
         let client = bot_client()?;
         let resp = client
-            .delete(format!("{}/v1/bots/{}", record.server_url, record.client_token))
+            .delete(format!(
+                "{}/v1/bots/{}",
+                record.server_url, record.client_token
+            ))
             .send()
             .await
             .map_err(|e| {
@@ -589,7 +644,10 @@ pub async fn bot_set_status(
         if !resp.status().is_success() {
             return Err(crate::error_codes::coded(
                 crate::error_codes::BOT_STATUS_FAILED,
-                format!("服务端拒绝撤销（HTTP {}），本地已保留，可重试", resp.status()),
+                format!(
+                    "服务端拒绝撤销（HTTP {}），本地已保留，可重试",
+                    resp.status()
+                ),
             ));
         }
     }
@@ -597,7 +655,9 @@ pub async fn bot_set_status(
     // 撤销：清 token 前先记墓碑 ⇒ 后台能清掉服务端残留的孤儿消息（本机再也不会拉这个 token）。
     let tombstone = if next == "revoked" && !record.client_token.is_empty() {
         Some((record.client_token.clone(), record.server_url.clone()))
-    } else { None };
+    } else {
+        None
+    };
     if next == "revoked" {
         // 撤销后不再保留取件凭证（它已经没有用途，留着只是风险）。
         record.client_token.clear();
@@ -606,7 +666,9 @@ pub async fn bot_set_status(
     let rec = record.clone();
     let conv_to_drop = if next == "revoked" && rec.target.kind != "group" {
         Some(format!("bot:{}", rec.bot_id))
-    } else { None };
+    } else {
+        None
+    };
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         db::save_bot(&dbc, &rec).map_err(|e| format!("保存机器人状态失败：{e}"))?;
@@ -614,7 +676,9 @@ pub async fn bot_set_status(
             db::add_bot_tombstone(&dbc, &token, &url)
                 .map_err(|e| format!("记录撤销墓碑失败：{e}"))?;
         }
-        if let Some(cid) = conv_to_drop { let _ = db::delete_conversation(&dbc, &cid); }
+        if let Some(cid) = conv_to_drop {
+            let _ = db::delete_conversation(&dbc, &cid);
+        }
         Ok(())
     })
     .await
@@ -633,27 +697,43 @@ pub async fn bot_get_publish_url(
 ) -> Result<String, String> {
     let s = state.inner().clone();
     let bid = bot_id.clone();
-    let (server, client_token) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        let rec = db::load_bot(&dbc, &bid)
-            .map_err(|e| format!("读取机器人失败：{e}"))?
-            .ok_or_else(|| crate::error_codes::coded(crate::error_codes::BOT_NOT_FOUND, "机器人不存在"))?;
-        Ok((rec.server_url, rec.client_token))
-    })
-    .await
-    .map_err(|e| format!("读取任务中断：{e}"))??;
+    let (server, client_token) =
+        tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = db::load_bot(&dbc, &bid)
+                .map_err(|e| format!("读取机器人失败：{e}"))?
+                .ok_or_else(|| {
+                    crate::error_codes::coded(crate::error_codes::BOT_NOT_FOUND, "机器人不存在")
+                })?;
+            Ok((rec.server_url, rec.client_token))
+        })
+        .await
+        .map_err(|e| format!("读取任务中断：{e}"))??;
     if client_token.is_empty() {
-        return Err(crate::error_codes::coded(crate::error_codes::BOT_NO_CREDENTIAL, "这个机器人已被撤销"));
+        return Err(crate::error_codes::coded(
+            crate::error_codes::BOT_NO_CREDENTIAL,
+            "这个机器人已被撤销",
+        ));
     }
     let client = bot_client()?;
     let url = format!("{}/v1/bot/{}", server.trim_end_matches('/'), client_token);
-    let resp = client.get(&url).send().await.map_err(|e| format!("连不上通知服务：{e}"))?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("连不上通知服务：{e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("通知服务没找到这个机器人（HTTP {}）", resp.status()));
+        return Err(format!(
+            "通知服务没找到这个机器人（HTTP {}）",
+            resp.status()
+        ));
     }
     let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap_or_default())
         .map_err(|e| format!("解析通知服务响应失败：{e}"))?;
-    let path = body.get("publish_url").and_then(|v| v.as_str()).unwrap_or("");
+    let path = body
+        .get("publish_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if path.is_empty() {
         return Err("通知服务没返回发送链接".into());
     }
@@ -707,7 +787,9 @@ pub async fn bot_set_profile(
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut rec = db::load_bot(&dbc, &bid)
             .map_err(|e| format!("读取机器人失败：{e}"))?
-            .ok_or_else(|| crate::error_codes::coded(crate::error_codes::BOT_NOT_FOUND, "机器人不存在"))?;
+            .ok_or_else(|| {
+                crate::error_codes::coded(crate::error_codes::BOT_NOT_FOUND, "机器人不存在")
+            })?;
         rec.name = clean_name;
         if let Some(a) = avatar {
             rec.avatar = a.chars().take(8192).collect();
@@ -733,7 +815,11 @@ pub async fn bot_set_profile(
                 &dbc,
                 &format!("bot:{bid}"),
                 &rec.name,
-                if rec.avatar.is_empty() { None } else { Some(&rec.avatar) },
+                if rec.avatar.is_empty() {
+                    None
+                } else {
+                    Some(&rec.avatar)
+                },
             )
             .map_err(|e| format!("更新机器人会话资料失败：{e}"))?;
         }
@@ -751,17 +837,17 @@ pub async fn bot_set_profile(
 /// 远端 token 可能仍有效（谁拿着旧 hook 还能发），而本地已经没有记录了，
 /// 用户既看不到也重试不了。现在顺序反过来：远端失败 ⇒ 报错 + 本地保留 ⇒ 可重试。
 #[tauri::command(async)]
-pub async fn bot_delete(
-    state: State<'_, Arc<AppState>>,
-    bot_id: String,
-) -> Result<(), String> {
+pub async fn bot_delete(state: State<'_, Arc<AppState>>, bot_id: String) -> Result<(), String> {
     let s = state.inner().clone();
     let record = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         db::load_bot(&dbc, &bot_id).map_err(|e| format!("读取机器人失败：{e}"))?
     };
     let Some(rec) = record else {
-        return Err(crate::error_codes::coded(crate::error_codes::BOT_NOT_FOUND, "机器人不存在"));
+        return Err(crate::error_codes::coded(
+            crate::error_codes::BOT_NOT_FOUND,
+            "机器人不存在",
+        ));
     };
 
     // 群机器人：只有群主/管理员能删（用户 2026-11-18；前端隐藏不算权限，命令 fail-closed）。
@@ -806,7 +892,8 @@ pub async fn bot_delete(
         // 删除是幂等的：「远端不存在」已经达成撤销目标，必须继续清本地，
         // 否则这条记录永远删不掉（线上 7.1.2 用户 2026-11-18 报的正是这个）。
         let st = resp.status();
-        let already_gone = st == reqwest::StatusCode::NOT_FOUND || st == reqwest::StatusCode::UNAUTHORIZED;
+        let already_gone =
+            st == reqwest::StatusCode::NOT_FOUND || st == reqwest::StatusCode::UNAUTHORIZED;
         if !st.is_success() && !already_gone {
             return Err(crate::error_codes::coded(
                 crate::error_codes::BOT_STATUS_FAILED,
@@ -856,7 +943,11 @@ pub async fn bot_pull_once(
 /// 为什么要拆成内部函数：后台 worker 不走 Tauri 命令通道，拿不到 `State`；
 /// 两边共用同一份内核 ⇒ 「手动立即取件」与「自动轮询」的语义**必然一致**
 /// （顺序反了 = 消息永久丢失，这是这一族最贵的错）。
-async fn pull_bot_once(s: &Arc<AppState>, bot_id: &str, wait_secs: u64) -> Result<BotPullOutcome, String> {
+async fn pull_bot_once(
+    s: &Arc<AppState>,
+    bot_id: &str,
+    wait_secs: u64,
+) -> Result<BotPullOutcome, String> {
     let s = s.clone();
     let bot_id = bot_id.to_string();
     // 读机器人：进阻塞池（R-18）。
@@ -889,20 +980,19 @@ async fn pull_bot_once(s: &Arc<AppState>, bot_id: &str, wait_secs: u64) -> Resul
     // GET /pull/<client_token>?wait=N，认证在 URL，不要 header/body。
     // 后台轮询传 15（长轮询：新消息一到立刻返回）；手动取件传 0（立即返回）。
     let pull_url = if wait_secs > 0 {
-        format!("{}/pull/{}?wait={}", record.server_url, record.client_token, wait_secs)
+        format!(
+            "{}/pull/{}?wait={}",
+            record.server_url, record.client_token, wait_secs
+        )
     } else {
         format!("{}/pull/{}", record.server_url, record.client_token)
     };
-    let resp = client
-        .get(&pull_url)
-        .send()
-        .await
-        .map_err(|e| {
-            crate::error_codes::coded(
-                crate::error_codes::BOT_PULL_FAILED,
-                format!("取件失败：{e}"),
-            )
-        })?;
+    let resp = client.get(&pull_url).send().await.map_err(|e| {
+        crate::error_codes::coded(
+            crate::error_codes::BOT_PULL_FAILED,
+            format!("取件失败：{e}"),
+        )
+    })?;
     let st = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !st.is_success() {
@@ -920,6 +1010,7 @@ async fn pull_bot_once(s: &Arc<AppState>, bot_id: &str, wait_secs: u64) -> Resul
 
     let mut outcome = BotPullOutcome {
         pulled: pulled.events.len() as u32,
+        do_not_disturb: record.do_not_disturb,
         ..Default::default()
     };
     for ev in pulled.events {
@@ -927,7 +1018,11 @@ async fn pull_bot_once(s: &Arc<AppState>, bot_id: &str, wait_secs: u64) -> Resul
         let entry = BotInboxEntry {
             event_id: ev.event_id.clone(),
             text: ev.text.clone(),
-            format: if ev.format.is_empty() { "text".into() } else { ev.format.clone() },
+            format: if ev.format.is_empty() {
+                "text".into()
+            } else {
+                ev.format.clone()
+            },
             source: ev.source.clone(),
             images: ev.images.clone(),
             received_at: db::now_ms(),
@@ -940,8 +1035,10 @@ async fn pull_bot_once(s: &Arc<AppState>, bot_id: &str, wait_secs: u64) -> Resul
         if !ok {
             outcome.failed += 1;
             if let Err(e) = &delivered {
-                s.logger
-                    .info("bot", format!("投递失败 event={} err={}", entry.event_id, e));
+                s.logger.info(
+                    "bot",
+                    format!("投递失败 event={} err={}", entry.event_id, e),
+                );
             }
         } else {
             outcome.delivered += 1;
@@ -960,7 +1057,10 @@ async fn pull_bot_once(s: &Arc<AppState>, bot_id: &str, wait_secs: u64) -> Resul
                     // ack 失败不是灾难：服务端留存 ⇒ 下轮重投，本地幂等挡重复。
                     s.logger.info(
                         "bot",
-                        format!("event={} ack 未确认（{other:?}），下轮靠本地幂等兜底", entry.event_id),
+                        format!(
+                            "event={} ack 未确认（{other:?}），下轮靠本地幂等兜底",
+                            entry.event_id
+                        ),
                     );
                 }
             }
@@ -974,15 +1074,31 @@ async fn pull_bot_once(s: &Arc<AppState>, bot_id: &str, wait_secs: u64) -> Resul
         let pulled = outcome.pulled;
         let failed = outcome.failed;
         let last_ev = if pulled > 0 { Some(db::now_ms()) } else { None };
-        let last_err = if failed > 0 { Some(format!("{failed} 条投递失败")) } else { None };
-        let stats_changed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let last_err = if failed > 0 {
+            Some(format!("{failed} 条投递失败"))
+        } else {
+            None
+        };
+        let stats_changed = tokio::task::spawn_blocking(move || -> Result<(bool, bool), String> {
             let dbc = sd.db.lock().unwrap_or_else(|e| e.into_inner());
-            db::update_bot_poll_stats(&dbc, &bid, pulled, failed, last_ev, last_err)
-                .map_err(|e| format!("保存机器人统计失败：{e}"))
+            let changed = db::update_bot_poll_stats(&dbc, &bid, pulled, failed, last_ev, last_err)
+                .map_err(|x| format!("保存机器人统计失败：{x}"))?;
+            let dnd = db::load_bot(&dbc, &bid)
+                .map_err(|x| format!("读取机器人免打扰状态失败：{x}"))?
+                .map(|bot| bot.do_not_disturb)
+                .unwrap_or(false);
+            Ok((changed, dnd))
         })
         .await;
-        if matches!(stats_changed, Ok(Ok(true))) {
-            publish_bot_change(&s.app, &bot_id);
+        match stats_changed {
+            Ok(Ok((changed, dnd))) => {
+                outcome.do_not_disturb = dnd;
+                if changed {
+                    publish_bot_change(&s.app, &bot_id);
+                }
+            }
+            Ok(Err(e)) => s.logger.warn("bot", e),
+            Err(e) => s.logger.warn("bot", format!("机器人统计任务中断: {e}")),
         }
     }
     Ok(outcome)
@@ -998,6 +1114,9 @@ pub struct BotPullOutcome {
     pub delivered: u32,
     /// 失败多少条（已 NACK，服务端会重投）。
     pub failed: u32,
+    /// 事件通知使用的权威免打扰快照；与统计回写同一把 DB 锁读出，不交给前端点查。
+    #[serde(skip)]
+    pub do_not_disturb: bool,
 }
 
 /// 把一条事件投递到目标（收件箱 or 群）。
@@ -1026,46 +1145,76 @@ async fn deliver_event(
             let bot_name = record.name.clone();
             let e = entry.clone();
             let sd = s.clone();
-            let emitted = tokio::task::spawn_blocking(move || -> Result<Option<crate::state::MessageRecord>, String> {
-                let dbc = sd.db.lock().unwrap_or_else(|e| e.into_inner());
-                // ⚠️ 审计：去重标记、消息行、会话行必须**同一事务**。
-                // 此前 append_inbox 成功但消息写失败时，重投会命中「已去重」直接 ACK
-                // ⇒ 聊天消息永久缺失（用户永远看不到那条通知）。
-                let tx = dbc.unchecked_transaction()
-                    .map_err(|x| format!("开启机器人投递事务失败：{x}"))?;
-                if !db::append_inbox(&tx, &bot_id, &e)
-                    .map_err(|x| format!("写入收件箱失败：{x}"))? { return Ok(None); }
-                let conv_id = format!("bot:{bot_id}");
-                // msg_id 前缀携带 format（messages 表 schema 属 Frozen Core 不能加列）：
-                // `botmsg-md-*` = Markdown 正文，其它 = 纯文本。前端据此选渲染方式。
-                let msg_id = if e.format == "markdown" {
-                    format!("botmsg-md-{}", e.event_id)
-                } else {
-                    format!("botmsg-{}", e.event_id)
-                };
-                let ts = e.received_at;
-                let seq: i64 = tx.query_row(
-                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE conv_id = ?1",
-                    rusqlite::params![conv_id], |r| r.get(0),
-                ).unwrap_or(1);
-                // 审计：消息体必须存**全文**（服务端已限 8192 字节），
-                // 会话列表的「显示几行」交给 UI 的 line-clamp —— 不能在落库时截断，
-                // 否则用户永远看不到全文（此前截 240 字且无全文入口）。
-                let content: String = e.text.clone();
-                let rec = crate::state::MessageRecord {
-                    id: 0, msg_id: msg_id.clone(), conv_id: conv_id.clone(),
-                    sender_id: conv_id.clone(), receiver_id: sd.device_id.clone(),
-                    kind: "text".into(), content, ts, seq, status: "delivered".into(),
-                    mention_targets: None, local_id: Some(msg_id), fail_code: None,
-                };
-                // ⚠️ 只写本地消息表，**不**写 outbox（Frozen Core 红线，勿加可靠发送队列）。
-                db::insert_message(&tx, &rec).map_err(|x| format!("写入机器人消息失败：{x}"))?;
-                db::touch_conversation(&tx, &conv_id, "single", &format!("{} · 机器人", bot_name), None, &rec.content, 1)
+            let emitted = tokio::task::spawn_blocking(
+                move || -> Result<Option<crate::state::MessageRecord>, String> {
+                    let dbc = sd.db.lock().unwrap_or_else(|e| e.into_inner());
+                    // ⚠️ 审计：去重标记、消息行、会话行必须**同一事务**。
+                    // 此前 append_inbox 成功但消息写失败时，重投会命中「已去重」直接 ACK
+                    // ⇒ 聊天消息永久缺失（用户永远看不到那条通知）。
+                    let tx = dbc
+                        .unchecked_transaction()
+                        .map_err(|x| format!("开启机器人投递事务失败：{x}"))?;
+                    if !db::append_inbox(&tx, &bot_id, &e)
+                        .map_err(|x| format!("写入收件箱失败：{x}"))?
+                    {
+                        return Ok(None);
+                    }
+                    let conv_id = format!("bot:{bot_id}");
+                    // msg_id 前缀携带 format（messages 表 schema 属 Frozen Core 不能加列）：
+                    // `botmsg-md-*` = Markdown 正文，其它 = 纯文本。前端据此选渲染方式。
+                    let msg_id = if e.format == "markdown" {
+                        format!("botmsg-md-{}", e.event_id)
+                    } else {
+                        format!("botmsg-{}", e.event_id)
+                    };
+                    let ts = e.received_at;
+                    let seq: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE conv_id = ?1",
+                            rusqlite::params![conv_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(1);
+                    // 审计：消息体必须存**全文**（服务端已限 8192 字节），
+                    // 会话列表的「显示几行」交给 UI 的 line-clamp —— 不能在落库时截断，
+                    // 否则用户永远看不到全文（此前截 240 字且无全文入口）。
+                    let content: String = e.text.clone();
+                    let rec = crate::state::MessageRecord {
+                        id: 0,
+                        msg_id: msg_id.clone(),
+                        conv_id: conv_id.clone(),
+                        sender_id: conv_id.clone(),
+                        receiver_id: sd.device_id.clone(),
+                        kind: "text".into(),
+                        content,
+                        ts,
+                        seq,
+                        status: "delivered".into(),
+                        mention_targets: None,
+                        local_id: Some(msg_id),
+                        fail_code: None,
+                    };
+                    // ⚠️ 只写本地消息表，**不**写 outbox（Frozen Core 红线，勿加可靠发送队列）。
+                    db::insert_message(&tx, &rec)
+                        .map_err(|x| format!("写入机器人消息失败：{x}"))?;
+                    db::touch_conversation(
+                        &tx,
+                        &conv_id,
+                        "single",
+                        &format!("{} · 机器人", bot_name),
+                        None,
+                        &rec.content,
+                        1,
+                    )
                     .map_err(|x| format!("更新机器人会话失败：{x}"))?;
-                // 三处全成功才提交 ⇒ 任何一步失败整体回滚，重投能重新走完整路径。
-                tx.commit().map_err(|x| format!("提交机器人投递事务失败：{x}"))?;
-                Ok(Some(rec))
-            }).await.map_err(|x| format!("写入任务中断：{x}"))??;
+                    // 三处全成功才提交 ⇒ 任何一步失败整体回滚，重投能重新走完整路径。
+                    tx.commit()
+                        .map_err(|x| format!("提交机器人投递事务失败：{x}"))?;
+                    Ok(Some(rec))
+                },
+            )
+            .await
+            .map_err(|x| format!("写入任务中断：{x}"))??;
             // ⚠️ 必须 emit `message-received`：**只有** `bot-inbox-updated` 的话消息虽然
             // 落了库，已打开的聊天窗口不会插入新气泡（要手动切走再切回才看得到）。
             // 载荷是完整的 MessageRecord（与正常入站消息同形）；前端 onMessage 只把它
@@ -1121,10 +1270,11 @@ async fn deliver_event(
             } else {
                 format!("bot:{}#{}", record.bot_id, entry.event_id)
             };
-            let sent = send_group_payload(s, &group_id, "text", content, None, Some(&bot_marker), None)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("发进群失败：{e}"));
+            let sent =
+                send_group_payload(s, &group_id, "text", content, None, Some(&bot_marker), None)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("发进群失败：{e}"));
             if sent.is_ok() {
                 // **只在真发出去之后**记去重标记；失败不留标记 ⇒ 重投能重试。
                 let sd = s.clone();
@@ -1140,7 +1290,8 @@ async fn deliver_event(
                 .await;
                 if let Err(e) = marked {
                     // 已发出但去重没记上 ⇒ 重申风险可观测（不能假装 exactly-once）。
-                    s.logger.error("bot", format!("event={eid_for_log} {e}：去重记录失败"));
+                    s.logger
+                        .error("bot", format!("event={eid_for_log} {e}：去重记录失败"));
                 }
                 // ★ Webhook action（建任务）必须与投递幂等**同一单元**（2026-11-20 审计修）：
                 // 过去 emit 在发消息之前，若发消息失败 → 返回 Err → 服务端重投 → action 再 emit
@@ -1149,47 +1300,64 @@ async fn deliver_event(
                 //   · 发消息成功 ⇒ emit 一次，随后函数返回 Ok(ACK)，服务端不再重投 ⇒ 不会重复。
                 // ⚠️ 条件必须是「消息发出」而非「去重也记上」：去重 mark 失败时本函数仍返回 Ok
                 // （已 ACK、不会重投），若把它当门槛就会让任务永久丢失（2026-11-20 自审修）。
-                    if let Some(action) = entry.action.as_ref() {
-                        let kind = action.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if kind == "create_todo" {
-                            // 双重校验：机器人 scope=group + 本机仍是该群管理员（权限撤销后立即失效）。
-                            let permitted = {
-                                let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-                                match db::get_group(&dbc, &group_id) {
-                                    Some(g) => g.is_manager(&s.device_id),
-                                    None => false,
-                                }
-                            };
-                            if permitted {
-                                let title = action.get("title").and_then(|v| v.as_str())
-                                    .filter(|t| !t.trim().is_empty())
-                                    .map(|t| t.chars().take(120).collect::<String>())
-                                    .unwrap_or_else(|| entry.text.chars().take(60).collect());
-                                // 发内部事件让前端调既有 send_group_todo（不复制建任务逻辑）。
-                                // 带 botId：前端建任务失败时据此把原因写回 last_error（详情页可见）。
-                                let _ = s.app.emit("bot-group-action", serde_json::json!({
+                if let Some(action) = entry.action.as_ref() {
+                    let kind = action.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if kind == "create_todo" {
+                        // 双重校验：机器人 scope=group + 本机仍是该群管理员（权限撤销后立即失效）。
+                        let permitted = {
+                            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+                            match db::get_group(&dbc, &group_id) {
+                                Some(g) => g.is_manager(&s.device_id),
+                                None => false,
+                            }
+                        };
+                        if permitted {
+                            let title = action
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .filter(|t| !t.trim().is_empty())
+                                .map(|t| t.chars().take(120).collect::<String>())
+                                .unwrap_or_else(|| entry.text.chars().take(60).collect());
+                            // 发内部事件让前端调既有 send_group_todo（不复制建任务逻辑）。
+                            // 带 botId：前端建任务失败时据此把原因写回 last_error（详情页可见）。
+                            let _ = s.app.emit(
+                                "bot-group-action",
+                                serde_json::json!({
                                     "type": "create_todo",
                                     "groupId": group_id,
                                     "title": title,
                                     "botName": record.name,
                                     "botId": record.bot_id,
-                                }));
-                                s.logger.info("bot", format!("群机器人 {} 触发建任务：{title}", record.bot_id));
-                            } else {
-                                // 权限被拒不能只写日志（用户只会看到「没建成」却不知为什么）：写 last_error。
-                                let sd = s.clone();
-                                let bid = record.bot_id.clone();
-                                let wrote = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                                }),
+                            );
+                            s.logger.info(
+                                "bot",
+                                format!("群机器人 {} 触发建任务：{title}", record.bot_id),
+                            );
+                        } else {
+                            // 权限被拒不能只写日志（用户只会看到「没建成」却不知为什么）：写 last_error。
+                            let sd = s.clone();
+                            let bid = record.bot_id.clone();
+                            let wrote =
+                                tokio::task::spawn_blocking(move || -> Result<(), String> {
                                     let dbc = sd.db.lock().unwrap_or_else(|e| e.into_inner());
-                                    write_bot_last_error(&dbc, &bid, "建任务被拒：本机已不是该群管理员")
-                                }).await;
-                                if matches!(wrote, Ok(Ok(()))) {
-                                    publish_bot_change(&s.app, &record.bot_id);
-                                }
-                                s.logger.info("bot", format!("群机器人 {} 的建任务被拒（已非管理员）", record.bot_id));
+                                    write_bot_last_error(
+                                        &dbc,
+                                        &bid,
+                                        "建任务被拒：本机已不是该群管理员",
+                                    )
+                                })
+                                .await;
+                            if matches!(wrote, Ok(Ok(()))) {
+                                publish_bot_change(&s.app, &record.bot_id);
                             }
+                            s.logger.info(
+                                "bot",
+                                format!("群机器人 {} 的建任务被拒（已非管理员）", record.bot_id),
+                            );
                         }
                     }
+                }
             }
             sent
         }
@@ -1207,48 +1375,76 @@ async fn purge_tombstoned_events(s: &Arc<AppState>) -> u32 {
         match tokio::task::spawn_blocking(move || -> Result<Vec<db::BotTombstone>, String> {
             let dbc = sd.db.lock().unwrap_or_else(|e| e.into_inner());
             db::list_bot_tombstones(&dbc).map_err(|e| format!("读取墓碑失败：{e}"))
-        }).await {
+        })
+        .await
+        {
             Ok(Ok(v)) => v,
             _ => return 0,
         }
     };
-    if tombstones.is_empty() { return 0; }
+    if tombstones.is_empty() {
+        return 0;
+    }
     let Ok(client) = bot_client() else { return 0 };
     let mut dropped = 0u32;
     for t in tombstones {
-        let url = format!("{}/pull/{}", t.server_url.trim_end_matches('/'), t.client_token);
+        let url = format!(
+            "{}/pull/{}",
+            t.server_url.trim_end_matches('/'),
+            t.client_token
+        );
         let events: Vec<serde_json::Value> = match client.get(&url).send().await {
             Ok(r) if r.status().is_success() => {
-                let body: serde_json::Value = serde_json::from_str(&r.text().await.unwrap_or_default())
-                    .unwrap_or_default();
-                body.get("events").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                let body: serde_json::Value =
+                    serde_json::from_str(&r.text().await.unwrap_or_default()).unwrap_or_default();
+                body.get("events")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default()
             }
             // 401 = 服务端 token 已被删（正常收敛）⇒ 墓碑可以清掉。
             Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                let sd = s.clone(); let tok = t.client_token.clone();
+                let sd = s.clone();
+                let tok = t.client_token.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let dbc = sd.db.lock().unwrap_or_else(|e| e.into_inner());
                     db::remove_bot_tombstone(&dbc, &tok)
-                }).await;
+                })
+                .await;
                 continue;
             }
             _ => continue, // 网络抖动 ⇒ 下轮再试，不误删墓碑
         };
         for ev in &events {
             let id = ev.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if id.is_empty() { continue; }
-            let ack = format!("{}/ack/{}/{}", t.server_url.trim_end_matches('/'), t.client_token, id);
-            if client.get(&ack).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
+            if id.is_empty() {
+                continue;
+            }
+            let ack = format!(
+                "{}/ack/{}/{}",
+                t.server_url.trim_end_matches('/'),
+                t.client_token,
+                id
+            );
+            if client
+                .get(&ack)
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
                 dropped += 1;
             }
         }
         // 这个 token 已清空 ⇒ 删墓碑（下次不再拉）。
         if events.is_empty() {
-            let sd = s.clone(); let tok = t.client_token.clone();
+            let sd = s.clone();
+            let tok = t.client_token.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let dbc = sd.db.lock().unwrap_or_else(|e| e.into_inner());
                 db::remove_bot_tombstone(&dbc, &tok)
-            }).await;
+            })
+            .await;
         }
     }
     dropped
@@ -1281,8 +1477,10 @@ pub fn spawn_bot_poller(state: &Arc<AppState>) -> tauri::async_runtime::JoinHand
         tokio::time::sleep(Duration::from_secs(BOT_PULL_FIRST_DELAY_SECS)).await;
         // 这一行是「为什么收不到机器人通知」的第一个分岔点：有它 ⇒ 轮询任务真跑起来了；
         // 没有它 ⇒ 任务根本没起来（setup 没调到 / 任务一开始就死了），与「取件失败」是两回事。
-        st.logger
-            .info("bot", "取件轮询已启动（首轮延迟已过，此后长轮询 + 2s 间隔）".to_string());
+        st.logger.info(
+            "bot",
+            "取件轮询已启动（首轮延迟已过，此后长轮询 + 2s 间隔）".to_string(),
+        );
         // 启用中的数量**变化时**才记一行。每 2s 记一次会把这个 target 淹掉，而排障只需要知道
         // 「读到几个」以及「这个数什么时候变过」——0 个 = 记录没读到或被停用。
         let mut last_active: Option<usize> = None;
@@ -1298,7 +1496,8 @@ pub fn spawn_bot_poller(state: &Arc<AppState>) -> tauri::async_runtime::JoinHand
                 {
                     Ok(Ok(list)) => list,
                     Ok(Err(e)) => {
-                        st.logger.error("bot", format!("轮询：读取机器人列表失败：{e}"));
+                        st.logger
+                            .error("bot", format!("轮询：读取机器人列表失败：{e}"));
                         Vec::new()
                     }
                     Err(e) => {
@@ -1315,13 +1514,17 @@ pub fn spawn_bot_poller(state: &Arc<AppState>) -> tauri::async_runtime::JoinHand
             if last_active != Some(active) {
                 st.logger.info(
                     "bot",
-                    format!("取件轮询：本轮可取的机器人 {active} 个（库里共 {} 个记录）", bots.len()),
+                    format!(
+                        "取件轮询：本轮可取的机器人 {active} 个（库里共 {} 个记录）",
+                        bots.len()
+                    ),
                 );
                 last_active = Some(active);
             }
             let purged = purge_tombstoned_events(&st).await;
             if purged > 0 {
-                st.logger.info("bot", format!("已丢弃 {purged} 条已删除机器人的孤儿通知"));
+                st.logger
+                    .info("bot", format!("已丢弃 {purged} 条已删除机器人的孤儿通知"));
             }
             // 并发拉取（用户 2026-11-18）：串行时长轮询会把每个机器人的 15s 窗口排成队，
             // 后面的机器人要等前一个超时才轮到 —— 表现正是「个人机器人秒收、群机器人要手动拉」。
@@ -1355,29 +1558,33 @@ pub fn spawn_bot_poller(state: &Arc<AppState>) -> tauri::async_runtime::JoinHand
                         // **不放正文与图片**（正文是外部来的不可信内容，见计划 §1.4）。
                         let _ = sd.app.emit(
                             "bot-inbox-updated",
-                            serde_json::json!({ "bot_id": bid, "count": o.delivered }),
+                            serde_json::json!({ "bot_id": bid, "count": o.delivered, "do_not_disturb": o.do_not_disturb }),
                         );
                     }
                     Ok(_) => {}
                     Err(e) => {
                         // 失败不轰炸：日志 + 把原因写进 bot.last_error（详情可见）。
                         // 否则用户只会「一直收不到」却不知道为什么（审计 P2）。
-                        sd.logger.info("bot", format!("轮询取件失败 bot={bid}：{e}"));
+                        sd.logger
+                            .info("bot", format!("轮询取件失败 bot={bid}：{e}"));
                         let sd2 = sd.clone();
                         let bid2 = bid.clone();
                         let reason = e.clone();
-                        let error_saved = tokio::task::spawn_blocking(move || -> Result<bool, String> {
-                            let dbc = sd2.db.lock().unwrap_or_else(|x| x.into_inner());
-                            let mut rec = match db::load_bot(&dbc, &bid2) {
-                                Ok(Some(r)) => r,
-                                _ => return Ok(false),
-                            };
-                            let reason = reason.chars().take(200).collect::<String>();
-                            let changed = rec.last_error.as_deref() != Some(reason.as_str());
-                            rec.last_error = Some(reason);
-                            db::save_bot(&dbc, &rec).map_err(|x| format!("记录轮询错误失败：{x}"))?;
-                            Ok(changed)
-                        }).await;
+                        let error_saved =
+                            tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                                let dbc = sd2.db.lock().unwrap_or_else(|x| x.into_inner());
+                                let mut rec = match db::load_bot(&dbc, &bid2) {
+                                    Ok(Some(r)) => r,
+                                    _ => return Ok(false),
+                                };
+                                let reason = reason.chars().take(200).collect::<String>();
+                                let changed = rec.last_error.as_deref() != Some(reason.as_str());
+                                rec.last_error = Some(reason);
+                                db::save_bot(&dbc, &rec)
+                                    .map_err(|x| format!("记录轮询错误失败：{x}"))?;
+                                Ok(changed)
+                            })
+                            .await;
                         if matches!(error_saved, Ok(Ok(true))) {
                             publish_bot_change(&sd.app, &bid);
                         }
@@ -1488,15 +1695,18 @@ mod bot_cmd_tests {
     #[test]
     fn server_url_rejects_tricky_shapes() {
         for bad in [
-            "https://user:pass@hooks.example.com",     // userinfo（凭证会被塞进 URL）
-            "https://hooks.example.com?token=abc",     // query（密钥会进日志）
-            "https://hooks.example.com/#frag",         // fragment
-            "https://hooks.example.com:99999",         // 非法端口
-            "https://hooks.example.com/v1/hooks",      // 带路径（endpoint 由客户端拼）
-            "not-a-url",                                // 没 scheme
-            "ftp://hooks.example.com",                  // 不支持的协议
+            "https://user:pass@hooks.example.com", // userinfo（凭证会被塞进 URL）
+            "https://hooks.example.com?token=abc", // query（密钥会进日志）
+            "https://hooks.example.com/#frag",     // fragment
+            "https://hooks.example.com:99999",     // 非法端口
+            "https://hooks.example.com/v1/hooks",  // 带路径（endpoint 由客户端拼）
+            "not-a-url",                           // 没 scheme
+            "ftp://hooks.example.com",             // 不支持的协议
         ] {
-            assert!(normalize_bot_server(bad).is_err(), "危险地址不该通过：{bad}");
+            assert!(
+                normalize_bot_server(bad).is_err(),
+                "危险地址不该通过：{bad}"
+            );
         }
         // 合法带端口 / IPv6 回环仍要过
         assert!(normalize_bot_server("https://hooks.example.com:8443").is_ok());
@@ -1563,7 +1773,9 @@ mod bot_cmd_tests {
         let conn = test_db();
         let rec = sample_bot();
         crate::db::save_bot(&conn, &rec).unwrap();
-        let got = crate::db::load_bot(&conn, "bot_1").unwrap().expect("机器人应能读回");
+        let got = crate::db::load_bot(&conn, "bot_1")
+            .unwrap()
+            .expect("机器人应能读回");
         assert_eq!(got.name, "CI 通知");
         assert_eq!(got.client_token, "super-token");
         assert_eq!(crate::db::list_bots(&conn).unwrap().len(), 1);
@@ -1601,29 +1813,42 @@ mod bot_cmd_tests {
         let ack = prod
             .find("client.get(&ack_url)")
             .expect("没有 ACK 调用（GET /ack/<client_token>/<id>）");
-        assert!(
-            deliver < ack,
-            "ACK 必须写在投递之后（先落本地、再 ACK）",
-        );
+        assert!(deliver < ack, "ACK 必须写在投递之后（先落本地、再 ACK）",);
     }
 
     #[test]
     fn personal_bots_never_enter_the_network_outbox() {
         let src = include_str!("bots.rs");
         let prod = &src[..src.find("mod bot_cmd_tests").unwrap_or(src.len())];
-        let at = prod.find("\"inbox\" | \"personal\" =>").expect("没有个人投递分支");
+        let at = prod
+            .find("\"inbox\" | \"personal\" =>")
+            .expect("没有个人投递分支");
         let personal = &prod[at..];
-        assert!(personal.contains("db::insert_message"), "个人 bot 消息必须落本机 messages 表");
-        assert!(!personal.contains("insert_message_and_outbox"), "个人 bot 绝不能写 outbox（Frozen Core 红线）");
-        assert!(personal.contains("db::touch_conversation("), "个人 bot 必须有会话行");
+        assert!(
+            personal.contains("db::insert_message"),
+            "个人 bot 消息必须落本机 messages 表"
+        );
+        assert!(
+            !personal.contains("insert_message_and_outbox"),
+            "个人 bot 绝不能写 outbox（Frozen Core 红线）"
+        );
+        assert!(
+            personal.contains("db::touch_conversation("),
+            "个人 bot 必须有会话行"
+        );
     }
 
     #[test]
     fn group_bot_creation_checks_group_admin() {
         let src = include_str!("bots.rs");
         let prod = &src[..src.find("mod bot_cmd_tests").unwrap_or(src.len())];
-        let at = prod.find("只有群主或管理员可以在群里添加机器人").expect("没有群权限校验");
-        assert!(prod[..at].contains("g.creator == me || g.admins.contains(&me)"), "群权限判定错了");
+        let at = prod
+            .find("只有群主或管理员可以在群里添加机器人")
+            .expect("没有群权限校验");
+        assert!(
+            prod[..at].contains("g.creator == me || g.admins.contains(&me)"),
+            "群权限判定错了"
+        );
     }
 
     #[test]
@@ -1644,7 +1869,9 @@ mod bot_cmd_tests {
     fn bot_list_cross_window_calls_share_one_backend_cache() {
         let src = include_str!("bots.rs");
         let prod = &src[..src.find("mod bot_cmd_tests").unwrap_or(src.len())];
-        let start = prod.find("pub async fn bot_list(").expect("缺机器人列表命令");
+        let start = prod
+            .find("pub async fn bot_list(")
+            .expect("缺机器人列表命令");
         let rest = &prod[start..];
         let end = rest.find("/// 免打扰").expect("列表命令边界漂移");
         let list = &rest[..end];
@@ -1653,31 +1880,56 @@ mod bot_cmd_tests {
             .expect("跨窗口并发列表必须持有单飞闸直到 DB 读完成");
         let db_read = list.find("db::list_bots(").expect("缓存未命中必须真读库");
         assert!(gate < db_read, "单飞闸必须在 DB 读之前取得");
-        assert!(!list[gate..db_read].contains("drop(_gate)"), "DB 读完成前不得释放单飞闸");
+        assert!(
+            !list[gate..db_read].contains("drop(_gate)"),
+            "DB 读完成前不得释放单飞闸"
+        );
         assert!(list.contains("state.cached(now)"), "缓存命中必须走统一状态");
-        assert!(list.contains("store_if_current(generation"), "旧 DB 读不得在失效后回填缓存");
-        assert_eq!(prod.matches("publish_bot_change(&").count(), 9,
-            "创建/DND/状态/动作错误/资料/删除/轮询统计/轮询错误九条写路径必须广播");
+        assert!(
+            list.contains("store_if_current(generation"),
+            "旧 DB 读不得在失效后回填缓存"
+        );
+        assert_eq!(
+            prod.matches("publish_bot_change(&").count(),
+            9,
+            "创建/DND/状态/动作错误/资料/删除/轮询统计/轮询错误九条写路径必须广播"
+        );
     }
 
     #[test]
     fn polling_writes_invalidate_and_broadcast_visible_bot_changes() {
         let src = include_str!("bots.rs");
         let prod = &src[..src.find("mod bot_cmd_tests").unwrap_or(src.len())];
-        let pull_start = prod.find("async fn pull_bot_once(").expect("缺单次取件函数");
+        let pull_start = prod
+            .find("async fn pull_bot_once(")
+            .expect("缺单次取件函数");
         let pull_end = prod[pull_start..].find("/// 一次取件的计数").unwrap() + pull_start;
         let pull = &prod[pull_start..pull_end];
         let write = pull.find("db::update_bot_poll_stats(").unwrap();
         let publish = pull.find("publish_bot_change(&s.app").unwrap();
         assert!(write < publish, "统计写成功后才允许失效列表缓存并广播");
-        assert!(prod.contains("fn publish_bot_change("), "缺统一失效与广播出口");
-        assert!(prod.contains("invalidate_bot_list_cache();"), "统一出口必须失效后端缓存");
-        assert!(prod.contains("emit(\"bot-changed\""), "统一出口必须广播给所有 Query 消费者");
+        assert!(
+            prod.contains("fn publish_bot_change("),
+            "缺统一失效与广播出口"
+        );
+        assert!(
+            prod.contains("invalidate_bot_list_cache();"),
+            "统一出口必须失效后端缓存"
+        );
+        assert!(
+            prod.contains("emit(\"bot-changed\""),
+            "统一出口必须广播给所有 Query 消费者"
+        );
 
-        let poll_start = prod.find("pub fn spawn_bot_poller(").expect("缺轮询 worker");
+        let poll_start = prod
+            .find("pub fn spawn_bot_poller(")
+            .expect("缺轮询 worker");
         let poll_end = prod[poll_start..].find("/// 长轮询等待上限").unwrap() + poll_start;
         let poll = &prod[poll_start..poll_end];
-        assert!(poll.contains("publish_bot_change(&sd.app"), "轮询错误写库后必须失效列表缓存并广播");
+        assert!(
+            poll.contains("publish_bot_change(&sd.app"),
+            "轮询错误写库后必须失效列表缓存并广播"
+        );
     }
 
     #[test]
@@ -1688,6 +1940,30 @@ mod bot_cmd_tests {
         assert!(
             prod.contains("db::set_bot_dnd("),
             "免打扰必须走字段级原子更新（同一把锁内读改写，不与轮询统计互相覆盖）",
+        );
+    }
+
+    #[test]
+    fn bot_inbox_event_carries_dnd_snapshot_from_the_stats_write_lock() {
+        let src = include_str!("bots.rs");
+        let prod = &src[..src.find("mod bot_cmd_tests").unwrap_or(src.len())];
+        let update = prod.find("db::update_bot_poll_stats(&dbc, &bid").unwrap();
+        let snapshot = prod.find("let dnd = db::load_bot(&dbc, &bid)").unwrap();
+        let payload = prod.find("\"do_not_disturb\": o.do_not_disturb").unwrap();
+        assert!(
+            update < snapshot && snapshot < payload,
+            "DND 必须与统计回写同一锁读出并随事件交付"
+        );
+        let outcome = super::BotPullOutcome {
+            pulled: 1,
+            delivered: 1,
+            failed: 0,
+            do_not_disturb: true,
+        };
+        let json = serde_json::to_value(outcome).unwrap();
+        assert!(
+            json.get("doNotDisturb").is_none(),
+            "内部快照不得改变手动取件 API"
         );
     }
 
@@ -1756,8 +2032,10 @@ mod bot_cmd_tests {
         );
         // 失败只记一条日志，不在同一轮里立刻重试（记在 Err 分支里的 logger 之后没有 sleep/retry）。
         assert!(
-            !body.contains("BOT_PULL_INTERVAL_SECS).await;
-            for rec in bots"),
+            !body.contains(
+                "BOT_PULL_INTERVAL_SECS).await;
+            for rec in bots"
+            ),
             "轮询节奏写错了（不该在循环里套两遍 sleep）",
         );
     }
@@ -1780,14 +2058,23 @@ mod bot_cmd_tests {
     fn webhook_action_emits_after_send_not_after_dedup_mark() {
         let src = include_str!("bots.rs");
         let prod = &src[..src.find("mod bot_cmd_tests").unwrap_or(src.len())];
-        let send_at = prod.find("if sent.is_ok()").expect("找不到消息发送成功分支");
-        let emit_at = prod.find("\"bot-group-action\"").expect("找不到 action emit");
-        assert!(emit_at > send_at, "建任务 emit 必须在消息发出成功分支内（否则发消息失败重投会重复建任务）");
+        let send_at = prod
+            .find("if sent.is_ok()")
+            .expect("找不到消息发送成功分支");
+        let emit_at = prod
+            .find("\"bot-group-action\"")
+            .expect("找不到 action emit");
+        assert!(
+            emit_at > send_at,
+            "建任务 emit 必须在消息发出成功分支内（否则发消息失败重投会重复建任务）"
+        );
         // 不能以去重标记成功为门槛：mark 失败仍 ACK、不会重投，门槛会让任务丢失。
-        assert!(!prod.contains("mark_ok"), "不许用去重 mark 成功当 action emit 门槛");
+        assert!(
+            !prod.contains("mark_ok"),
+            "不许用去重 mark 成功当 action emit 门槛"
+        );
         // 但也不能在 mark 之前就 emit（那会回到老bug）——靠上面的 send_at < emit_at 保证在 sent 块内。
         let delivered_at = prod.find("mark_delivered(&dbc").expect("找不到去重标记");
         assert!(delivered_at > send_at, "去重标记必须在发送成功之后");
     }
-
 }

@@ -2,7 +2,7 @@
 import Icon from "@/components/ui/Icon.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { t } from "@/i18n";
-import { computed, defineAsyncComponent, ref, onMounted, onUnmounted, watch, watchEffect } from "vue";
+import { computed, defineAsyncComponent, defineComponent, h, ref, onMounted, onUnmounted, watch, watchEffect, type Component } from "vue";
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router";
 import { navigationDirection } from "@/router/main";
 import { motion, useReducedMotion } from "@/utils/motion";
@@ -25,28 +25,41 @@ import ChatWindow from "@/components/ChatWindow.vue";
 import UnreadBadge from "@/components/UnreadBadge.vue";
 import FriendProfile from "@/components/FriendProfile.vue";
 import FriendRequestList from "@/components/conversation/FriendRequestList.vue";
-import SettingsPanel from "@/components/SettingsPanel.vue";
 import NavIcon from "@/components/ui/NavIcon.vue";
 import AddFriendModal from "@/components/AddFriendModal.vue";
-import ChatSearchDialog from "@/components/search/ChatSearchDialog.vue";
 import GroupCreateModal from "@/components/GroupCreateModal.vue";
-import ShareDirectory from "@/components/ShareDirectory.vue";
-import LogViewer from "@/components/LogViewer.vue";
-import FavoritePanel from "@/components/FavoritePanel.vue";
 import ToastHud from "@/components/ToastHud.vue";
-// 拓扑图整包（force-graph）只在打开时加载，不把主 bundle 拖大。
-const NetworkTopology = defineAsyncComponent(() => import("@/components/NetworkTopology.vue"));
 import ImageLightbox from "@/components/message/ImageLightbox.vue";
 import { useImagePreviewStore } from "@/stores/useImagePreview";
-import LinksList from "@/components/LinksList.vue";
 import MobilePageFrame from "@/components/MobilePageFrame.vue";
-import ProfileSection from "@/components/settings/ProfileSection.vue";
+import StateBlock from "@/components/ui/StateBlock.vue";
 import type { ExternalLink, Friend, OutgoingFriendRequest, PendingRequest } from "@/types";
 import { selfFriendOf } from "@/utils/selfChat";
 import appMark from "@/assets/app-mark.png";
 import { locateFailureReason } from "@/utils/chatSearch";
 import { isMac } from "@/utils/platform";
 import { storageGet, storageSet } from "../utils/safeStorage.ts";
+
+const AsyncPanelLoading = defineComponent({
+  setup: () => () => h(StateBlock, { kind: "loading", title: t("common.loading"), compact: true }),
+});
+const lazyPanel = (loader: () => Promise<{ default: Component }>) =>
+  defineAsyncComponent({ loader, loadingComponent: AsyncPanelLoading, delay: 120 });
+
+const SettingsPanel = lazyPanel(() => import("@/components/SettingsPanel.vue"));
+const ChatSearchDialog = lazyPanel(() => import("@/components/search/ChatSearchDialog.vue"));
+const ShareDirectory = lazyPanel(() => import("@/components/ShareDirectory.vue"));
+const LogViewer = lazyPanel(() => import("@/components/LogViewer.vue"));
+const FavoritePanel = lazyPanel(() => import("@/components/FavoritePanel.vue"));
+const LinksList = lazyPanel(() => import("@/components/LinksList.vue"));
+const ProfileSection = lazyPanel(() => import("@/components/settings/ProfileSection.vue"));
+// 拓扑图整包（force-graph）只在打开时加载，不把主 bundle 拖大。
+const NetworkTopology = defineAsyncComponent({
+  loader: () => import("@/components/NetworkTopology.vue"),
+  loadingComponent: AsyncPanelLoading,
+  delay: 120,
+});
+
 const app = useAppStore();
 const chat = useChatStore();
 /** 全局图片预览的宿主（实例只有一个，见模板末尾那处 `<ImageLightbox>`）。 */

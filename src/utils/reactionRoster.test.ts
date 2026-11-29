@@ -92,6 +92,8 @@ test("揭示方式两端都有出口：hover 只在有指针的设备启用", ()
   assert.match(src, /@focus="canHover && reveal\(c\.emoji, \$event\.currentTarget\)"/);
   assert.match(src, /HoverCardContent/, "Esc/外点由 Reka DismissableLayer 接管（不再手写 keydown.esc）");
   assert.match(src, /aria-expanded="openEmoji === c\.emoji"/);
+  assert.match(src, /:aria-disabled="!interactive"/, "只读胶囊仍须可聚焦/悬停，才能正确计算名单朝向");
+  assert.doesNotMatch(src, /:disabled="!interactive"/, "原生 disabled 会吞掉 hover/focus，退回错误朝向");
   // ⚠️ "开着哪一颗"必须是**库回写那两份 ref 的派生值**，组件不许自己另记一份：
   // 上一版在 mouseenter 那一拍就把 openEmoji 点亮，而 Reka 要等 open-delay(120ms) 才真展开 ⇒
   // 指针快速进出后名单从未出现，`aria-expanded` 与 `data-open-emoji` 却停在 true。

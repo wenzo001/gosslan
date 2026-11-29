@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { tsFnBody } from "./tsSource.ts";
 
 /**
  * 图片预览的**宿主契约**（用户 2026-11-06 改回独立窗口后的版本）。
@@ -59,6 +60,17 @@ test("关闭按钮只有一颗，且三条出口都先播回缩再收场", () =>
     false,
     "模板里还有直接 emit('close') 的出口 ⇒ 那条路关掉时不播回缩",
   );
+});
+
+test("缩略图任务按世代记账，快速重开不会漏掉旧世代尚未完成的索引", () => {
+  assert.match(LIGHTBOX, /const activeThumbs = new Map<number, number>\(\);/,
+    "active 必须记录世代，否则重开时旧在途会挡住新请求");
+  assert.match(LIGHTBOX, /const gen = thumbGen;\s*activeThumbs\.set\(i, gen\);/,
+    "启动缩略图任务时必须绑定当前世代");
+  assert.match(LIGHTBOX, /activeThumbs\.get\(i\) !== thumbGen/,
+    "旧世代的 active 不得阻止当前世代重新入队");
+  assert.match(LIGHTBOX, /if \(activeThumbs\.get\(i\) === gen\) activeThumbs\.delete\(i\);/,
+    "旧任务结束时不得误删新一代同索引任务");
 });
 
 test("两个会点图的文档都挂了覆盖层，且窗口宿主时让位", () => {
@@ -428,6 +440,64 @@ test("独立预览窗口不播开场/收场动画（图与窗口一起呈现）"
   // 反例自证：把门控去掉，上面两条正面判据必须不再成立（证明它们不是在读注释）
   const broken = LIGHTBOX.replace(/!props\.noEnterAnimation && /g, "");
   assert.doesNotMatch(broken, /pendingFlip\.value = !props\.noEnterAnimation &&/, "反例自证：门控去掉后仍匹配 ⇒ 判据空转");
+});
+
+test("PEF-18：缩略条走 loadThumbPreview，当前大图仍只走一次原图 IPC 入口", () => {
+  assert.equal((LIGHTBOX.match(/loadFilePreview\(/g) ?? []).length, 1, "缩略条不得绕开 thumb 缓存直接读原图");
+  assert.equal((LIGHTBOX.match(/loadThumbPreview\(/g) ?? []).length, 1, "聊天缩略图必须走 loadThumbPreview");
+  const mainLoader = /function loadImageSrc\([\s\S]*?\n\}/.exec(LIGHTBOX)?.[0] ?? "";
+  const thumbLoader = /function loadThumbSrc\([\s\S]*?\n\}/.exec(LIGHTBOX)?.[0] ?? "";
+  assert.match(mainLoader, /loadFilePreview\(img\.msgId, "image", img\.name\)/);
+  assert.match(thumbLoader, /loadThumbPreview\(img\.msgId, img\.name\)/);
+  assert.doesNotMatch(thumbLoader, /loadFilePreview\(/);
+  assert.match(LIGHTBOX, /watch\(\[\(\) => props\.open, galleryKey, \(\) => props\.index\]/);
+  assert.match(LIGHTBOX, /function loadThumbWindow\(\) \{\s*if \(!props\.open\) return;/);
+  const broken = LIGHTBOX.replace("loadThumbPreview(img.msgId, img.name)", "loadFilePreview(img.msgId, \"image\", img.name)");
+  assert.equal((broken.match(/loadFilePreview\(/g) ?? []).length, 2, "反例：缩略条退回原图后必须多出一个入口");
+});
+
+test("PEF-18：切图保留旧缩略条，只有换相册才清空", () => {
+  const galleryWatch = /watch\(galleryKey, \(\) => \{[\s\S]*?\n\}\);/.exec(LIGHTBOX)?.[0] ?? "";
+  const indexWatch = /watch\(\(\) => props\.index, \(\) => \{\s*naturalSize\.value = null;\s*\}\);/.exec(LIGHTBOX)?.[0] ?? "";
+  assert.match(galleryWatch, /thumbSrc\.value = \{\};/);
+  assert.ok(indexWatch.length > 0, "下标 watcher 锚点缺失");
+  assert.doesNotMatch(indexWatch, /thumbSrc\.value = \{\};/, "切图清空会造成缩略条闪空");
+});
+
+test("PEF-18：缩略加载跨切图共享 3 个 active 槽，不并发爆炸", async () => {
+  const body = tsFnBody(LIGHTBOX, "function pumpThumbs(");
+  assert.ok(body.includes("activeThumbs.size < THUMB_CONCURRENCY"), "有界并发锚点缺失");
+  const executable = body.replace(" as number", "").replace("pendingThumbs.get(i)!", "pendingThumbs.get(i)");
+  const factory = new Function(
+    "props", "pendingThumbs", "activeThumbs", "loadThumbSrc", "THUMB_CONCURRENCY", "thumbSrc",
+    `let thumbGen = 0; ${executable}; return { pumpThumbs, setGen: (value) => { thumbGen = value; } };`,
+  );
+  const pending = new Map<number, { name: string }>();
+  const active = new Map<number, number>();
+  for (let i = 0; i < 10; i += 1) pending.set(i, { name: `${i}.png` });
+  const releases: Array<() => void> = [];
+  let calls = 0;
+  let peak = 0;
+  const load = () => {
+    calls += 1;
+    peak = Math.max(peak, active.size);
+    return new Promise<{ url: string }>((resolve) => releases.push(() => resolve({ url: `blob:${calls}` })));
+  };
+  const props = { open: true, images: [] as { name: string }[], index: 0 };
+  const runner = factory(props, pending, active, load, 3, { value: {} });
+  runner.pumpThumbs();
+  assert.equal(calls, 3);
+  assert.equal(active.size, 3);
+  // 模拟关闭后重开：旧 3 个仍占槽，当前世代必须能把同索引重新入队。
+  runner.setGen(1);
+  for (let i = 0; i < 3; i += 1) pending.set(i, { name: `reopen-${i}.png` });
+  runner.pumpThumbs();
+  assert.equal(calls, 3, "重开不得绕过 3 个并发槽");
+  releases[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 4, "旧任务完成后必须启动当前世代的同索引缩略图");
+  assert.equal(active.size, 3);
+  assert.equal(peak, 3);
 });
 
 test("放大态下左右切换仍可点：控件上的 pointerdown 必须让路给按钮自己", () => {

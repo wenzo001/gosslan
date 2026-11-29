@@ -11,21 +11,29 @@
  */
 async function bootMainWindow() {
   try {
-    const [boot, appMod, routerMod, updaterMod, scheduleMod] = await Promise.all([
-      import("@/boot/boot"),
+    const boot = await import("@/boot/boot");
+    boot.installFrontendErrorReporting();
+    boot.startupPhases.mark("imported");
+    const [appMod, routerMod] = await Promise.all([
       import("@/App.vue"),
       import("@/router/main"),
-      import("@/updater/instance"),
-      import("@/updater/schedule"),
     ]);
-    boot.installFrontendErrorReporting();
     const app = boot.createWindowApp(appMod.default);
     app.use(routerMod.mainRouter);
-    boot.mountMainWindow(app);
-    const { updater } = updaterMod;
-    const { scheduleAutoUpdateCheck } = scheduleMod;
-    // 主界面已可操作后再异步检查一次；失败静默、无弹窗、无重试（离线零打扰）。
-    scheduleAutoUpdateCheck(updater);
+    await boot.mountMainWindow(app);
+    try {
+      const [updaterMod, scheduleMod] = await Promise.all([
+        import("@/updater/instance"),
+        import("@/updater/schedule"),
+      ]);
+      const { updater } = updaterMod;
+      const { scheduleAutoUpdateCheck } = scheduleMod;
+      // 主界面已可操作后再异步检查一次；失败静默、无弹窗、无重试（离线零打扰）。
+      scheduleAutoUpdateCheck(updater);
+    } catch (e) {
+      const detail = e instanceof Error ? `${e.message}\n${e.stack ?? ""}` : String(e);
+      boot.reportFrontendError("updater-init", detail);
+    }
   } catch (e) {
     const detail =
       e instanceof Error ? `${e.message}\n${e.stack ?? ""}` : String(e);

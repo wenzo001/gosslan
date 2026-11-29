@@ -101,7 +101,7 @@ test("机器人消息能自动进来：后端有轮询 worker，前端订阅它�
   // ② 前端：订阅事件 ⇒ 收件箱会刷新。
   const api = read("api/index.ts");
   assert.ok(
-    api.includes('listen<{ bot_id?: string; count?: number }>("bot-inbox-updated"'),
+    api.includes('listen<{ bot_id?: string; count?: number; do_not_disturb?: boolean | null }>("bot-inbox-updated"'),
     "前端没有订阅 bot-inbox-updated ⇒ 收件箱不会自动刷新",
   );
   const wizard = read("components/BotSetupWizard.vue");
@@ -311,8 +311,9 @@ test("v7 撤销用 client_token（BotRecord 不存 send_token；服务端两种�
   // 这里不能读外部仓路径 —— 本地绿 CI 红的经典坑）。
   assert.ok(!rust.includes('/v1/bots/{bot_id}'), "还有用 bot_id 撤销 ⇒ 远端 404，删除失败");
   assert.ok(rust.includes('format!("{server}/v1/bots/{}", created.client_token)'), "创建回滚没传 client_token");
-  assert.ok(rust.includes('format!("{}/v1/bots/{}", record.server_url, record.client_token)'), "撤销没传 client_token");
-  assert.ok(rust.includes('format!("{}/v1/bots/{}", rec.server_url, rec.client_token)'), "删除没传 client_token");
+  const flat = rust.split(/\s+/).join("");
+  assert.ok(flat.includes('format!("{}/v1/bots/{}",record.server_url,record.client_token)'), "撤销没传 client_token");
+  assert.ok(flat.includes('format!("{}/v1/bots/{}",rec.server_url,rec.client_token)'), "删除没传 client_token");
 });
 
 test("机器人会话展示：无在线状态、头像常亮、通讯录可见、资料可编辑", () => {

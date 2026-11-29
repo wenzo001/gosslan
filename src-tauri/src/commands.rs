@@ -89,8 +89,16 @@ pub struct CacheInfo {
 
 #[derive(Serialize)]
 pub struct GroupReadInfo {
+    pub group_id: String,
     pub reader_id: String,
     pub last_read_ts: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupReadsBatchView {
+    pub reads: Vec<GroupReadInfo>,
+    pub errors: std::collections::HashMap<String, String>,
 }
 
 // ---- system.rs ----

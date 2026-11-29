@@ -24,36 +24,53 @@ pub fn create_group(
 }
 
 pub fn list_groups(conn: &Connection) -> Result<Vec<Group>> {
-    let mut groups = Vec::new();
     let mut stmt = conn.prepare("SELECT id, name, creator FROM groups ORDER BY created_at")?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
+    let groups: Vec<(String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat("?").take(groups.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let ids = groups.iter().map(|g| g.0.as_str()).collect::<Vec<_>>();
+    let mut members = std::collections::HashMap::<String, Vec<String>>::new();
+    let sql = format!(
+        "SELECT group_id, device_id FROM group_members WHERE group_id IN ({placeholders}) ORDER BY group_id, device_id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter().copied()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     for row in rows {
-        let (id, name, creator) = row?;
-        let members: Vec<String> = conn
-            .prepare("SELECT device_id FROM group_members WHERE group_id = ?1")?
-            .query_map(params![id], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-        let admins: Vec<String> = conn
-            .prepare("SELECT device_id FROM group_admins WHERE group_id = ?1")?
-            .query_map(params![id], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-        groups.push(Group {
+        let (group_id, device_id) = row?;
+        members.entry(group_id).or_default().push(device_id);
+    }
+    drop(stmt);
+    let mut admins = std::collections::HashMap::<String, Vec<String>>::new();
+    let sql = format!(
+        "SELECT group_id, device_id FROM group_admins WHERE group_id IN ({placeholders}) ORDER BY group_id, device_id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter().copied()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (group_id, device_id) = row?;
+        admins.entry(group_id).or_default().push(device_id);
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(id, name, creator)| Group {
+            members: members.remove(&id).unwrap_or_default(),
+            admins: admins.remove(&id).unwrap_or_default(),
             id,
             name,
             creator,
-            members,
-            admins,
-        });
-    }
-    Ok(groups)
+        })
+        .collect())
 }
 
 /// 成员端建立/更新本地群记录（收到 `GroupKey` / 群消息携带成员表时调用）。
@@ -320,12 +337,82 @@ pub fn upsert_group_read(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+pub struct GroupReadsBatch {
+    pub reads: Vec<(String, String, i64)>,
+    pub errors: std::collections::HashMap<String, String>,
+}
+
+/// 一次取多个群的已读水位；坏行只拖累自己那一群，其它群照常返回。
+pub fn get_group_reads_batch(conn: &Connection, group_ids: &[String]) -> Result<GroupReadsBatch> {
+    let mut out = GroupReadsBatch::default();
+    if group_ids.is_empty() {
+        return Ok(out);
+    }
+    let placeholders = std::iter::repeat("?").take(group_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT group_id, reader_id, last_read_ts FROM group_reads WHERE group_id IN ({placeholders}) ORDER BY group_id, reader_id"
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(stmt) => stmt,
+        Err(e) => {
+            for id in group_ids {
+                out.errors.insert(id.clone(), e.to_string());
+            }
+            return Ok(out);
+        }
+    };
+    let rows = match stmt.query_map(rusqlite::params_from_iter(group_ids.iter()), |r| {
+        Ok((
+            r.get::<_, String>(0),
+            r.get::<_, String>(1),
+            r.get::<_, i64>(2),
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            for id in group_ids {
+                out.errors.insert(id.clone(), e.to_string());
+            }
+            return Ok(out);
+        }
+    };
+    for row in rows {
+        match row {
+            Ok((Ok(group_id), Ok(reader_id), Ok(ts))) => out.reads.push((group_id, reader_id, ts)),
+            Ok((Ok(group_id), _, _)) => {
+                out.errors
+                    .insert(group_id, "已读行字段读取失败".to_string());
+            }
+            Ok(_) => {
+                for id in group_ids {
+                    out.errors.insert(id.clone(), "群标识读取失败".to_string());
+                }
+            }
+            Err(e) => {
+                for id in group_ids {
+                    out.errors.insert(id.clone(), e.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 pub fn list_group_reads(conn: &Connection, group_id: &str) -> Result<Vec<(String, i64)>> {
-    let mut stmt = conn.prepare(
-        "SELECT reader_id, last_read_ts FROM group_reads WHERE group_id = ?1 ORDER BY reader_id",
-    )?;
-    let rows = stmt.query_map(params![group_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    rows.collect()
+    let ids = [group_id.to_string()];
+    let batch = get_group_reads_batch(conn, &ids)?;
+    if batch.errors.contains_key(group_id) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(batch
+        .reads
+        .into_iter()
+        .filter_map(|(gid, reader, ts)| (gid == group_id).then_some((reader, ts)))
+        .collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,7 +488,9 @@ pub fn apply_group_gossip_snapshot(
     let first_membership = known.is_none();
     let is_manager = known
         .as_ref()
-        .map_or(sender_id == declared_creator, |group| group.is_manager(sender_id));
+        .map_or(sender_id == declared_creator, |group| {
+            group.is_manager(sender_id)
+        });
     let removes_owner = known
         .as_ref()
         .is_some_and(|group| !members.iter().any(|m| m == &group.creator));
@@ -413,7 +502,9 @@ pub fn apply_group_gossip_snapshot(
     }
     let is_owner = known
         .as_ref()
-        .map_or(sender_id == declared_creator, |group| group.creator == sender_id);
+        .map_or(sender_id == declared_creator, |group| {
+            group.creator == sender_id
+        });
     let effective_name = known
         .as_ref()
         .filter(|_| !is_owner)
@@ -483,7 +574,10 @@ pub fn delete_group(conn: &Connection, group_id: &str) -> Result<()> {
         "DELETE FROM group_recalled_messages WHERE conv_id = ?1",
         params![conv_id],
     )?;
-    tx.execute("DELETE FROM mention_receipts WHERE conv_id = ?1", params![conv_id])?;
+    tx.execute(
+        "DELETE FROM mention_receipts WHERE conv_id = ?1",
+        params![conv_id],
+    )?;
     delete_pending_group_recalls(&tx, &conv_id)?;
     tx.execute(
         "DELETE FROM settings WHERE key = ?1",
@@ -989,8 +1083,136 @@ mod group_admin_tests {
         add_group_admin(&conn, "g1", "a").unwrap();
         delete_group(&conn, "g1").unwrap();
         let left: i64 = conn
-            .query_row("SELECT COUNT(*) FROM group_admins WHERE group_id='g1'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM group_admins WHERE group_id='g1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(left, 0, "删群必须连带清管理员表（否则留下无主残留）");
+    }
+}
+
+#[cfg(test)]
+mod group_batch_tests {
+    use super::{get_group_reads_batch, list_group_reads, list_groups};
+    use crate::db::SCHEMA;
+    use crate::state::Group;
+    use rusqlite::Connection;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    static SELECTS: AtomicUsize = AtomicUsize::new(0);
+    static COUNT_LOCK: Mutex<()> = Mutex::new(());
+    fn count_select(sql: &str) {
+        if sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
+            SELECTS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn mem() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn
+    }
+
+    fn legacy_list_groups(conn: &Connection) -> Vec<Group> {
+        let mut stmt = conn
+            .prepare("SELECT id, name, creator FROM groups ORDER BY created_at")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap();
+        rows.map(|row| {
+            let (id, name, creator) = row.unwrap();
+            let members = conn
+                .prepare("SELECT device_id FROM group_members WHERE group_id=?1")
+                .unwrap()
+                .query_map([&id], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let admins = conn
+                .prepare("SELECT device_id FROM group_admins WHERE group_id=?1")
+                .unwrap()
+                .query_map([&id], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            Group {
+                id,
+                name,
+                creator,
+                members,
+                admins,
+            }
+        })
+        .collect()
+    }
+
+    fn count_selects(conn: &RefCell<Connection>, f: impl FnOnce()) -> usize {
+        let _guard = COUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        SELECTS.store(0, Ordering::SeqCst);
+        conn.borrow_mut().trace(Some(count_select));
+        f();
+        conn.borrow_mut().trace(None);
+        SELECTS.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn hundred_groups_match_legacy_field_for_field_and_order_with_three_selects() {
+        let conn = RefCell::new(mem());
+        for i in 0..100 {
+            let id = format!("g{i:03}");
+            conn.borrow().execute(
+                "INSERT INTO groups(id,name,creator,created_at) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![id, format!("群{i}"), "owner", 1000 - i],
+            )
+            .unwrap();
+            conn.borrow().execute("INSERT INTO group_members VALUES(?1,'z'),(?1,'a')", [&id])
+                .unwrap();
+            conn.borrow().execute("INSERT INTO group_admins VALUES(?1,'z')", [&id])
+                .unwrap();
+        }
+        let expected = legacy_list_groups(&conn.borrow());
+        let selects = count_selects(&conn, || {
+            let actual = list_groups(&conn.borrow()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&actual).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+        });
+        assert_eq!(selects, 3, "逐群点查会变成 201 条 SELECT，必须红");
+    }
+
+    #[test]
+    fn reads_batch_is_one_select_and_a_bad_row_only_fails_its_group() {
+        let conn = RefCell::new(mem());
+        conn.borrow().execute_batch(
+            "INSERT INTO group_reads VALUES ('good','reader',7),('bad','reader','not-an-int');",
+        )
+        .unwrap();
+        let ids = vec!["good".to_string(), "bad".to_string(), "empty".to_string()];
+        let selects = count_selects(&conn, || {
+            let batch = get_group_reads_batch(&conn.borrow(), &ids).unwrap();
+            assert_eq!(batch.reads, vec![("good".into(), "reader".into(), 7)]);
+            assert!(batch.errors.contains_key("bad"));
+            assert!(!batch.errors.contains_key("good"));
+            assert!(!batch.errors.contains_key("empty"));
+        });
+        assert_eq!(selects, 1, "循环 list_group_reads 会打 3 条 SELECT，必须红");
+        assert_eq!(
+            list_group_reads(&conn.borrow(), "good").unwrap(),
+            vec![("reader".into(), 7)]
+        );
+        assert!(list_group_reads(&conn.borrow(), "bad").is_err());
+        assert!(get_group_reads_batch(&conn.borrow(), &[]).unwrap().reads.is_empty());
     }
 }

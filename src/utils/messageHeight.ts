@@ -164,22 +164,78 @@ export interface TodoCardLiveMetrics {
 }
 
 /**
- * 气泡高度缓存：键 = 字号 + msg_id。
- *
- * 为什么必须有：VirtualList 的 offsets 是**全表前缀和**（O(n)），任何时候有行的实测高度与估算
- * 不一致，就会触发整表重算 → 重算里对每条消息都要调一次估算。50 万条的会话一重算就是
- * 50 万次估算，而估算对 file 类消息还要 `JSON.parse(content)`（10% 的消息命中）。
- *
- * 为什么只缓存「气泡」这一段：整体的高度还包含昵称行与时间分割线，而**分割线取决于上一条消息
- * 的时间**（`prev.ts`），所以整函数的结果随下标变化、不能按 msg_id 缓存。气泡段只依赖
- * (kind, content, 字号)，这三者对同一条消息是不变的（本应用没有「编辑消息」功能）。
- *
- * 为什么把字号放进键里：唯一会变的就是设置页的字号——放进去之后改字号自然全部失效，
- * 不需要任何手动清理逻辑。
+ * 气泡高度缓存：键必须覆盖**所有会改变布局的输入**，不能只钉 msg_id/字号。
+ * 宽度、像素量具世代、kind/content、媒体 w/h 与 todo 实时尺寸都可能让同一条消息变高。
+ * VirtualList 确认真实布局变化时调用 advanceBubbleCacheGeneration()，旧键自然失效。
  */
 const bubbleCache = new Map<string, number>();
 /** 缓存上限：超出后按插入顺序淘汰最早的一条（Map 保序，O(1)）。 */
-const BUBBLE_CACHE_MAX = 50_000;
+export const BUBBLE_CACHE_MAX = 50_000;
+let bubbleCacheGeneration = 0;
+export function advanceBubbleCacheGeneration(): number {
+  bubbleCacheGeneration += 1;
+  return bubbleCacheGeneration;
+}
+export function bubbleCacheEntryCount(): number {
+  return bubbleCache.size;
+}
+
+/** 同一 content 字符串只解析/哈希一次；对象内容被原地替换时仍能发现并重建指纹。 */
+type ContentLayoutInput = { kind: string; content: string; fingerprint: string; media: string };
+const contentLayoutInputs = new WeakMap<MessageRecord, ContentLayoutInput>();
+const measureGenerations = new WeakMap<(s: string) => number, number>();
+let nextMeasureGeneration = 1;
+
+function hashContent(content: string): string {
+  // 双 32 位 FNV；只为缓存键做紧凑指纹，不用于安全/持久化身份。
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9;
+  for (let i = 0; i < content.length; i += 1) {
+    const code = content.charCodeAt(i);
+    a = Math.imul(a ^ code, 0x01000193) >>> 0;
+    b = Math.imul(b ^ code, 0x85ebca6b) >>> 0;
+  }
+  return `${a.toString(36)}:${b.toString(36)}`;
+}
+
+function contentLayoutInput(m: MessageRecord): ContentLayoutInput {
+  const hit = contentLayoutInputs.get(m);
+  if (hit && hit.kind === m.kind && hit.content === m.content) return hit;
+  const meta = m.kind === "image" || m.kind === "file" ? parseFileMeta(m.content) : null;
+  const value: ContentLayoutInput = {
+    kind: m.kind,
+    content: m.content,
+    fingerprint: hashContent(m.content),
+    media: meta ? `${meta.sticker ? 1 : 0}:${meta.subtype ?? ""}:${meta.w ?? 0}:${meta.h ?? 0}:${meta.path ? 1 : 0}` : "",
+  };
+  contentLayoutInputs.set(m, value);
+  return value;
+}
+
+/** 公开给契约测试：删掉任一真实布局维度都必须改变键。 */
+export function bubbleCacheKey(
+  m: MessageRecord,
+  fontSize: FontSizeKey,
+  live?: TodoCardLiveMetrics,
+  textColumns?: number,
+  textPx?: { width: number; measure: (s: string) => number },
+): string {
+  const input = contentLayoutInput(m);
+  let measureGeneration = 0;
+  if (textPx?.measure) {
+    measureGeneration = measureGenerations.get(textPx.measure) ?? 0;
+    if (measureGeneration === 0) {
+      measureGeneration = nextMeasureGeneration++;
+      measureGenerations.set(textPx.measure, measureGeneration);
+    }
+  }
+  return JSON.stringify([
+    fontSize, bubbleCacheGeneration, textColumns ?? 0,
+    textPx?.width ?? 0, measureGeneration,
+    m.msg_id, input.kind, input.fingerprint, input.media,
+    live ? `${live.images}:${live.hasDescription ? 1 : 0}` : "",
+  ]);
+}
 
 function bubbleHeightCached(
   m: MessageRecord,
@@ -188,11 +244,7 @@ function bubbleHeightCached(
   textColumns?: number,
   textPx?: { width: number; measure: (s: string) => number },
 ): number {
-  // 任务卡片的实时尺寸会变（用户补图/补描述）⇒ 键里带上实时输入，变了自然失效。
-  // 列数也进键：窗口宽度变了（列数变）⇒ 同一条消息的估算跟着变。
-  const key = `${fontSize}|c${textColumns ?? 0}|${m.msg_id}${live
-    ? `|t${live.images}:${live.hasDescription ? 1 : 0}`
-    : ""}`;
+  const key = bubbleCacheKey(m, fontSize, live, textColumns, textPx);
   const hit = bubbleCache.get(key);
   if (hit !== undefined) return hit;
   const v = computeBubbleHeight(m, fontSize, live, textColumns, textPx);

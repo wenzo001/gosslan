@@ -41,21 +41,25 @@ pub const RECEIVE: Keys = Keys {
 
 /// 启动期决策（**纯函数**）。
 ///
-/// 规则只有两条，但顺序很关键：
-/// 1. **书签优先**：沙盒里它是唯一重启后仍有效的东西；而且书签记的是"资源"本身，
-///    用户在 Finder 里移动/重命名目录后，解析出来的路径**比数据库里那条更新**；
-/// 2. 书签没有 / 解析失败 / 解析出空路径 ⇒ **退回数据库里的路径**。
-///    绝不能因为书签坏了就让用户重新选一次 —— 未沙盒的构建（开发模式）本来就靠这条。
+/// 规则：
+/// 1. 书签优先，并跟随 Finder 中的移动/重命名；
+/// 2. 沙盒内书签缺失/损坏时 fail-closed，不能把一条没有访问权的路径当成可用目录；
+/// 3. 未沙盒开发构建才允许退回数据库路径。
 pub fn pick(
     stored: Option<String>,
     from_bookmark: Option<Result<String, String>>,
+    sandboxed: bool,
 ) -> Option<String> {
     if let Some(Ok(path)) = from_bookmark {
         if !path.is_empty() {
             return Some(path);
         }
     }
-    stored
+    if sandboxed {
+        None
+    } else {
+        stored
+    }
 }
 
 /// 接收目录的**历史**：`files_present` 的存在性白名单必须认它。
@@ -94,49 +98,95 @@ pub fn parse_history(raw: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 启动时读该目录。macOS 上会顺带解析书签（**解析即开始访问**）、
-/// 过期则续期写回、失效则清掉（免得每次启动都白试一次）。
-pub fn load(conn: &Connection, keys: Keys) -> Option<String> {
+/// 书签注册与释放都按规范化路径记账；比较旧路径时也必须用同一身份。
+#[cfg(target_os = "macos")]
+fn same_directory(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// 启动时读该目录。macOS 上显式开始安全作用域访问，过期则续期写回，
+/// 失效则清掉；沙盒内不再用裸路径兜底。
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub fn load(conn: &Connection, keys: Keys, logger: &crate::logging::Logger) -> Option<String> {
     let stored = db::get_setting(conn, keys.path);
 
     #[cfg(target_os = "macos")]
-    let from_bookmark = db::get_setting(conn, keys.bookmark).map(|b64| {
-        match crate::macos_bookmark::resolve(&b64) {
-            Ok(resolved) => {
-                if let Some(new_bookmark) = &resolved.refreshed {
-                    // 续期成功：写回，下次启动不用再续
-                    let _ = db::set_setting(conn, keys.bookmark, new_bookmark);
+    let (from_bookmark, sandboxed) = {
+        let sandboxed = crate::macos_bookmark::is_sandboxed();
+        let from_bookmark = db::get_setting(conn, keys.bookmark).map(|b64| {
+            match crate::macos_bookmark::resolve(&b64) {
+                Ok(resolved) => {
+                    if !std::path::Path::new(&resolved.path).is_dir() {
+                        crate::macos_bookmark::release_access(&resolved.path);
+                        if let Err(e) = db::delete_setting(conn, keys.bookmark) {
+                            crate::logging::log_write_failure(logger, "delete_setting", e);
+                        }
+                        return Err("书签指向的目录不存在".to_string());
+                    }
+                    if let Some(new_bookmark) = &resolved.refreshed {
+                        if let Err(e) = db::set_setting(conn, keys.bookmark, new_bookmark) {
+                            crate::logging::log_write_failure(logger, "set_setting", e);
+                        }
+                    }
+                    if stored.as_deref() != Some(resolved.path.as_str())
+                        && !stored
+                            .as_deref()
+                            .is_some_and(|old| same_directory(old, &resolved.path))
+                    {
+                        if let Some(old) = &stored {
+                            crate::macos_bookmark::release_access(old);
+                        }
+                    }
+                    Ok(resolved.path)
                 }
-                Ok(resolved.path)
+                Err(e) => {
+                    if let Err(delete_error) = db::delete_setting(conn, keys.bookmark) {
+                        crate::logging::log_write_failure(logger, "delete_setting", delete_error);
+                    }
+                    Err(e)
+                }
             }
-            Err(_) => {
-                // 失效/损坏：清掉。否则每次启动都拿一条坏书签去试
-                let _ = db::delete_setting(conn, keys.bookmark);
-                Err("目录书签已失效".to_string())
-            }
-        }
-    });
+        });
+        (from_bookmark, sandboxed)
+    };
     #[cfg(not(target_os = "macos"))]
-    let from_bookmark: Option<Result<String, String>> = None;
+    let (from_bookmark, sandboxed): (Option<Result<String, String>>, bool) = (None, false);
 
-    pick(stored, from_bookmark)
+    pick(stored, from_bookmark, sandboxed)
 }
 
-/// 用户选好目录后落库：先写路径，再（macOS）尽力写书签。
-///
-/// 书签建不出来**不能**让"设置目录"这个动作失败：未沙盒的构建会创建失败，
-/// 而那时路径本来就能用。失败时清掉旧书签，避免下次启动拿一条与当前目录不匹配的书签
-/// 去解析（那会把这个目录指回**上一个**目录）。
+/// 用户选好目录后落库。macOS 先创建书签再写路径，避免沙盒内留下
+/// “路径已更新、授权书签缺失”的半状态；未沙盒才允许仅路径降级。
 pub fn store(conn: &Connection, keys: Keys, path: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let old = db::get_setting(conn, keys.path);
+
+    #[cfg(target_os = "macos")]
+    let bookmark = match crate::macos_bookmark::create(path) {
+        Ok(bookmark) => Some(bookmark),
+        Err(e) if crate::macos_bookmark::is_sandboxed() => return Err(e),
+        Err(_) => None,
+    };
+
     db::set_setting(conn, keys.path, path).map_err(|e| e.to_string())?;
 
     #[cfg(target_os = "macos")]
-    match crate::macos_bookmark::create(path) {
-        Ok(bookmark) => {
+    match bookmark {
+        Some(bookmark) => {
             db::set_setting(conn, keys.bookmark, &bookmark).map_err(|e| e.to_string())?;
         }
-        Err(_) => {
-            let _ = db::delete_setting(conn, keys.bookmark);
+        None => {
+            db::delete_setting(conn, keys.bookmark).map_err(|e| e.to_string())?;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if old.as_deref() != Some(path) {
+        if let Some(old) = old {
+            crate::macos_bookmark::release_access(&old);
         }
     }
     Ok(())
@@ -150,6 +200,16 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(db::SCHEMA).unwrap();
         conn
+    }
+
+    fn test_logger() -> (tempfile::TempDir, crate::logging::Logger) {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = crate::logging::Logger::new(
+            dir.path().to_path_buf(),
+            "user-dirs-test",
+            "[dev:test]".to_string(),
+        );
+        (dir, logger)
     }
 
     /// 书签解析出的是**规范化路径**（macOS 上 `/var` 是符号链接 ⇒ `/private/var/...`），
@@ -173,41 +233,39 @@ mod tests {
     #[test]
     fn bookmark_wins_over_the_stored_path() {
         assert_eq!(
-            pick(Some("/old/path".to_string()), ok("/moved/here")),
+            pick(Some("/old/path".to_string()), ok("/moved/here"), false),
             Some("/moved/here".to_string()),
             "书签解析出的路径更新，必须盖过数据库里那条"
         );
     }
 
-    /// 书签坏了要退回路径，而不是把共享目录清空（否则用户会莫名其妙要重选一次）。
+    /// 未沙盒才允许书签损坏时退回路径；沙盒内必须 fail-closed。
     #[test]
-    fn broken_bookmark_falls_back_to_the_stored_path() {
+    fn broken_bookmark_falls_back_only_outside_the_sandbox() {
         assert_eq!(
-            pick(Some("/stored".to_string()), err()),
+            pick(Some("/stored".to_string()), err(), false),
             Some("/stored".to_string())
         );
-        assert_eq!(
-            pick(Some("/stored".to_string()), None),
-            Some("/stored".to_string())
-        );
+        assert_eq!(pick(Some("/stored".to_string()), None, true), None);
+        assert_eq!(pick(Some("/stored".to_string()), err(), true), None);
     }
 
     /// 书签解析出空路径等同于失败（不能把空串当目录）。
     #[test]
     fn empty_resolved_path_is_not_accepted() {
         assert_eq!(
-            pick(Some("/stored".to_string()), ok("")),
+            pick(Some("/stored".to_string()), ok(""), false),
             Some("/stored".to_string()),
             "空路径必须被拒绝并退回"
         );
-        assert_eq!(pick(None, ok("")), None);
+        assert_eq!(pick(None, ok(""), false), None);
     }
 
     /// 都没配就是没配（设置页据此显示"未设置"）。
     #[test]
     fn nothing_configured_stays_none() {
-        assert_eq!(pick(None, None), None);
-        assert_eq!(pick(None, err()), None);
+        assert_eq!(pick(None, None, false), None);
+        assert_eq!(pick(None, err(), true), None);
     }
 
     /// 端到端：`store` 之后 `load` 必须拿到同一个目录 ——
@@ -216,6 +274,7 @@ mod tests {
     #[test]
     fn store_then_load_returns_the_same_directory_in_both_modes() {
         let conn = mem();
+        let (_logs, logger) = test_logger();
         let dir = std::env::temp_dir();
         let dir = dir.to_string_lossy().trim_end_matches('/').to_string();
 
@@ -226,7 +285,7 @@ mod tests {
             "路径必须无条件落库（书签只是附加信息）"
         );
         assert!(
-            same_dir(load(&conn, SHARE), &dir),
+            same_dir(load(&conn, SHARE, &logger), &dir),
             "load 必须拿回同一个目录"
         );
     }
@@ -236,6 +295,7 @@ mod tests {
     #[test]
     fn the_two_user_directories_do_not_interfere() {
         let conn = mem();
+        let (_logs, logger) = test_logger();
         let a = std::env::temp_dir();
         let a = a.to_string_lossy().trim_end_matches('/').to_string();
         let b = format!("{a}/gosslan-user-dirs-test");
@@ -245,10 +305,13 @@ mod tests {
         store(&conn, RECEIVE, &b).unwrap();
 
         assert!(
-            same_dir(load(&conn, SHARE), &a),
+            same_dir(load(&conn, SHARE, &logger), &a),
             "共享目录不能被接收目录覆盖"
         );
-        assert!(same_dir(load(&conn, RECEIVE), &b), "接收目录必须各自独立");
+        assert!(
+            same_dir(load(&conn, RECEIVE, &logger), &b),
+            "接收目录必须各自独立"
+        );
         assert_ne!(SHARE.path, RECEIVE.path, "两处路径键必须不同");
         assert_ne!(SHARE.bookmark, RECEIVE.bookmark, "两处书签键必须不同");
         let _ = std::fs::remove_dir_all(&b);
@@ -258,10 +321,11 @@ mod tests {
     #[test]
     fn corrupted_bookmark_is_cleared_and_path_still_used() {
         let conn = mem();
+        let (_logs, logger) = test_logger();
         db::set_setting(&conn, SHARE.path, "/stored/dir").unwrap();
         db::set_setting(&conn, SHARE.bookmark, "这不是书签!!").unwrap();
 
-        assert_eq!(load(&conn, SHARE), Some("/stored/dir".to_string()));
+        assert_eq!(load(&conn, SHARE, &logger), Some("/stored/dir".to_string()));
         #[cfg(target_os = "macos")]
         assert_eq!(
             db::get_setting(&conn, SHARE.bookmark),
@@ -362,18 +426,33 @@ mod tests {
         );
     }
 
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn symlink_and_canonical_paths_are_the_same_access_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_directory(
+            &link.to_string_lossy(),
+            &real.to_string_lossy(),
+        ));
+    }
+
     /// 书签与路径不匹配时以书签为准（模拟"用户在 Finder 里移动了目录"）。
     #[cfg(target_os = "macos")]
     #[test]
     fn moved_directory_is_followed_through_the_bookmark() {
         let conn = mem();
+        let (_logs, logger) = test_logger();
         let dir = std::env::temp_dir();
         let dir = dir.to_string_lossy().trim_end_matches('/').to_string();
         if let Ok(bookmark) = crate::macos_bookmark::create(&dir) {
             db::set_setting(&conn, SHARE.path, "/somewhere/else").unwrap();
             db::set_setting(&conn, SHARE.bookmark, &bookmark).unwrap();
             assert!(
-                same_dir(load(&conn, SHARE), &dir),
+                same_dir(load(&conn, SHARE, &logger), &dir),
                 "书签指向的目录才是真目录"
             );
         }

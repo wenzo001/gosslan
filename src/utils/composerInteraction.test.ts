@@ -60,6 +60,8 @@ test("粘贴图片格式/体积校验给出具名原因（删掉校验会红）"
   assert.equal(pastedImageRejection("image/png", 1024, maxBytes), null);
   assert.equal(pastedImageRejection("IMAGE/WEBP", 1024, maxBytes), null);
   assert.equal(pastedImageRejection("image/gif", maxBytes, maxBytes), null);
+  assert.equal(pastedImageRejection("image/heic", 1024, maxBytes), "heic-needs-native-conversion");
+  assert.equal(pastedImageRejection("IMAGE/HEIF", 1024, maxBytes), "heic-needs-native-conversion");
   // 反例前提：没有这道校验时下面两种都会返回 null，界面就会静默吞掉。
   assert.equal(pastedImageRejection("image/svg+xml", 1, maxBytes), "unsupported");
   assert.equal(pastedImageRejection("image/png", maxBytes + 1, maxBytes), "too-large");
@@ -238,6 +240,61 @@ test("Shift+Enter 换行后把 caret 滚进可视区（删掉这句会红）", (
  * ② 用 rect 差值做「居中」，不碰外层聊天流；③ ↑↓ 两个分支都在 nextTick 后调用。
  * 删掉任意一条，用户能选到看不见的候选人。
  */
+test("PEF-11：连续 N 次视觉测高只排一帧，强制 flush 立即结清且可取消", () => {
+  const body = tsFnBody(composerSrc, "function createComposerResizeBatcher(");
+  assert.ok(body.includes("requestAnimationFrame"), "测高批处理器锚点缺失");
+  const factory = new Function(
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    `${body.replace("flush: () => void", "flush").replace("frame: number | null", "frame")}; return createComposerResizeBatcher;`,
+  );
+  let cancelled = 0;
+  const frames = new Map<number, () => void>();
+  let id = 0;
+  const makeBatcher = factory(
+    (callback: () => void) => { const frame = ++id; frames.set(frame, callback); return frame; },
+    (frame: number) => { cancelled += 1; frames.delete(frame); },
+  );
+  let measured = 0;
+  const batcher = makeBatcher(() => { measured += 1; });
+  for (let i = 0; i < 20; i += 1) batcher.schedule();
+  assert.equal(frames.size, 1, "N 次 input 排了 N 帧 ⇒ 没有合批");
+  assert.equal(measured, 0);
+  const firstFrame = frames.keys().next().value!;
+  frames.get(firstFrame)!();
+  frames.delete(firstFrame);
+  assert.equal(measured, 1);
+  batcher.schedule();
+  batcher.flush();
+  assert.equal(measured, 2, "发送/恢复可见不能等 rAF");
+  assert.equal(cancelled, 1, "强制 flush 必须取消旧帧，避免同一帧再测一次");
+  batcher.schedule();
+  batcher.cancel();
+  assert.equal(frames.size, 0);
+  assert.equal(measured, 2);
+});
+
+test("PEF-11：草稿仍逐 input 同步保存，视觉测高才进 rAF", () => {
+  const body = tsFnBody(composerSrc, "function onInput(");
+  assert.ok(body.length > 100);
+  assert.equal((body.match(/persistDraft\(\);/g) ?? []).length, 1, "每个 input 都必须同步保存草稿");
+  assert.equal((body.match(/scheduleComposerResize\(\);/g) ?? []).length, 1);
+  assert.doesNotMatch(body, /requestAnimationFrame\(persistDraft\)/, "草稿保存被错误延到帧后");
+  const broken = body.replace("persistDraft();", "");
+  assert.doesNotMatch(broken, /persistDraft\(\);/, "反例：删掉逐事件保存后仍命中");
+});
+
+test("PEF-11：IME 不发送；发送前同步 flush，切会话/恢复/卸载也结清", () => {
+  const keydown = tsFnBody(composerSrc, "function onKeydown(");
+  assert.ok(keydown.indexOf("if (imeKey(e)) return;") < keydown.indexOf("send();"), "IME 放行必须早于发送判定");
+  const send = tsFnBody(composerSrc, "function send(");
+  assert.ok(send.indexOf("flushComposerResize();") >= 0);
+  assert.ok(send.indexOf("flushComposerResize();") < send.indexOf('emit("send"'), "发送高度不能等 rAF");
+  assert.match(composerSrc, /restoreDraft\(props\.convId\);\s*draftOwnership = completeComposerDraftTransition[\s\S]*?flushComposerResize\(true\);/);
+  assert.match(tsFnBody(composerSrc, "function restorePasteUndo("), /flushComposerResize\(\);/);
+  assert.ok(composerSrc.includes("onUnmounted(() => {\n  flushComposerResize();\n  composerResizeBatcher.cancel();"), "卸载必须结清并取消待测帧");
+});
+
 test("@ 候选列表：↑↓ 选中项必须居中跟随滚动", () => {
   const src = readFileSync(
     join(import.meta.dirname, "..", "components/chat/MessageComposer.vue"),

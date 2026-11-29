@@ -13,7 +13,7 @@ import { useEventListener } from "@vueuse/core";
 import { FocusScope, DropdownMenuItem } from "reka-ui";
 import ContextMenu from "@/components/ContextMenu.vue";
 import { useAppStore } from "@/stores/useAppStore";
-import { loadContentPreview, loadFilePreview, type PreviewResult } from "@/utils/filePreview";
+import { loadContentPreview, loadFilePreview, loadThumbPreview, type PreviewResult } from "@/utils/filePreview";
 import { loadFavoritePreview } from "@/utils/favoritePreview";
 import { PREVIEW_FAILURE_KEYS } from "@/utils/mediaAvailability";
 import { api } from "@/api";
@@ -128,7 +128,13 @@ async function resolveCurrent() {
   }
 }
 
-watch(current, () => void resolveCurrent(), { immediate: true });
+watch([current, () => props.open], ([, open]) => {
+  if (open) void resolveCurrent();
+  else {
+    resolveGuard.begin("current"); // 关闭后晚到的原图也不得回填
+    resolving.value = false;
+  }
+}, { immediate: true });
 
 function go(delta: number) {
   if (props.images.length === 0) return;
@@ -188,8 +194,13 @@ const sizeText = computed(() => (naturalSize.value
  * 翻到别处时窗口跟着滚过去，旧缓存留着（回翻不用再取）。
  */
 const THUMB_WINDOW = 6;
+const THUMB_CONCURRENCY = 3;
 const thumbSrc = ref<Record<number, string>>({});
 let thumbGen = 0;
+/** 数组引用变化但内容相同时不清旧条；只有真的换相册才按索引作废。 */
+const galleryKey = computed(() => JSON.stringify(props.images.map((img) => [
+  img.msgId ?? "", img.cid ?? "", img.favoriteId ?? "", img.dataSrc ?? "", img.name,
+])));
 
 /** 三种来源（dataSrc / cid / msgId / favoriteId）共用同一份取字节口径，灯箱本体与缩略图都走它。 */
 function loadImageSrc(img: PreviewImage | null): Promise<PreviewResult> {
@@ -201,9 +212,10 @@ function loadImageSrc(img: PreviewImage | null): Promise<PreviewResult> {
   return Promise.resolve({});
 }
 
-// 换了一整个相册（独立窗口被替换内容 / 灯箱换入口）：旧索引的缩略图与尺寸都作废。
-// 注册顺序在下面的加载 watcher 之前 ⇒ 同一轮里先清空再取新的。
-watch(() => props.images, () => {
+// 换了一整个相册：旧索引的缩略图与尺寸都作废。同内容的新数组不清条，避免闪空。
+watch(galleryKey, () => {
+  thumbGen += 1;
+  pendingThumbs.clear();
   thumbSrc.value = {};
   naturalSize.value = null;
 });
@@ -212,17 +224,56 @@ watch(() => props.index, () => {
   naturalSize.value = null;
 });
 
-watch([() => props.images, () => props.index], async () => {
-  const gen = ++thumbGen;
+/** 缩略条专用：聊天图片走 208px 缩略图，绝不把当前大图降级成缩略图。 */
+function loadThumbSrc(img: PreviewImage | null): Promise<PreviewResult> {
+  if (!img) return Promise.resolve({});
+  if (img.msgId) return loadThumbPreview(img.msgId, img.name);
+  return loadImageSrc(img); // dataSrc / 待办内容图 / 收藏没有独立 thumb IPC，保留原来源
+}
+
+const pendingThumbs = new Map<number, PreviewImage>();
+const activeThumbs = new Map<number, number>();
+function pumpThumbs() {
+  // active 跨切图复用：快速连切也不会每次各开 3 个 worker，实际并发始终 ≤3。
+  while (props.open && activeThumbs.size < THUMB_CONCURRENCY && pendingThumbs.size !== 0) {
+    const i = pendingThumbs.keys().next().value as number;
+    const img = pendingThumbs.get(i)!;
+    pendingThumbs.delete(i);
+    const gen = thumbGen;
+    activeThumbs.set(i, gen);
+    void loadThumbSrc(img).then((result) => {
+      if (gen === thumbGen && props.open && result.url) {
+        thumbSrc.value = { ...thumbSrc.value, [i]: result.url };
+      }
+    }, () => {
+      // 单张失败不阻塞其余缩略图；重试由用户切图/再次打开触发。
+    }).finally(() => {
+      if (activeThumbs.get(i) === gen) activeThumbs.delete(i);
+      pumpThumbs(); // 旧世代完成也只负责腾位，不得回填新相册
+    });
+  }
+}
+
+function loadThumbWindow() {
+  if (!props.open) return;
   const from = Math.max(0, props.index - THUMB_WINDOW);
   const to = Math.min(props.images.length, props.index + THUMB_WINDOW + 1);
+  const wanted: Array<{ i: number; img: PreviewImage }> = [];
   for (let i = from; i < to; i += 1) {
-    if (thumbSrc.value[i]) continue;
-    const src = (await loadImageSrc(props.images[i] ?? null)).url;
-    if (gen !== thumbGen) return;
-    if (src) thumbSrc.value = { ...thumbSrc.value, [i]: src };
+    const img = props.images[i];
+    if (img && !thumbSrc.value[i] && activeThumbs.get(i) !== thumbGen) wanted.push({ i, img });
   }
-}, { immediate: true });
+  // 当前图优先；同角标只排一份，切换时保留已加载的旧条，不清空重闪。
+  for (const { i, img } of wanted) {
+    if (!pendingThumbs.has(i)) pendingThumbs.set(i, img);
+  }
+  const ordered = [...pendingThumbs.entries()].sort((a, b) => Math.abs(a[0] - props.index) - Math.abs(b[0] - props.index));
+  pendingThumbs.clear();
+  for (const [i, img] of ordered) pendingThumbs.set(i, img);
+  pumpThumbs();
+}
+
+watch([() => props.open, galleryKey, () => props.index], () => void loadThumbWindow(), { immediate: true });
 
 /**
  * 打开/关闭的 FLIP 缩放（用户 2026-11-05：「点图片应该放大缩小，现在只有一下位移感」）。
@@ -413,6 +464,8 @@ function requestClose() {
 }
 
 onUnmounted(() => {
+  thumbGen += 1;
+  pendingThumbs.clear();
   stopFlipAnims();
   clearFlipTimer();
   clearCloseTimer();
@@ -685,6 +738,8 @@ watch(
     closing.value = false;
     clearCloseTimer();
     if (!open) {
+      thumbGen += 1;
+      pendingThumbs.clear();
       menu.value = null;
       // ⚠️ 这里**不**把 scaleX/scaleY 复位：收场已经把图钉在原图大小，
       // Transition 退场那 100ms 保持这个姿态淡出。复位成 1 会让图先跳回终态大小

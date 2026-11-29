@@ -59,6 +59,8 @@ mod logging;
 /// macOS App Sandbox 的安全作用域书签（共享目录重启后不失访，见该文件注释）。
 #[cfg(target_os = "macos")]
 mod macos_bookmark;
+#[cfg(target_os = "macos")]
+mod macos_heic;
 /// macOS 窗口外观：运行时加 squircle 圆角 + 关掉与圆角不兼容的系统阴影。
 /// 见 macos_window.rs 注释（与自绘标题栏的取舍）。
 #[cfg(target_os = "macos")]
@@ -644,7 +646,8 @@ fn finish_boot(app: &tauri::AppHandle, state: std::sync::Arc<state::AppState>) {
     // 计数被吞、60s 窗口被切成两段、日志级别随谁先 tick 而变。
     // 唯一生产读者是 `state::AppState::spawn_db_hold_reporter`（下面第 426 行那一处启动点，
     // warn 级、带阈值、空窗口不产行）；跨文件数总量的那条判据在 `db_hold.rs`。
-    // 定期清扫过期的 .part 断点前缀（审计 §7 风险 2）：启动后立即一次，之后每小时一次。
+    // 定期清扫过期的 .part 断点前缀（审计 §7 风险 2）：首轮延后 30 秒，之后每小时一次。
+    // 身份、恢复与备份安全扫描不在这条延迟链上，仍按各自启动时序执行。
     spawn_part_sweeper(&state);
     {
         let st = state.clone();
@@ -878,6 +881,7 @@ pub fn run() {
 
     let built = builder
         .setup(|app| {
+            crate::notifications::warm_permission_cache();
             state_mark("boot", "AppState::init 之前");
             let state = match state::AppState::init(app.handle().clone()) {
                 Ok(state) => state,
@@ -1044,7 +1048,7 @@ pub fn run() {
             commands::transfer_group_creator,
             commands::leave_group,
             commands::get_groups,
-            commands::get_group_reads,
+            commands::get_group_reads_batch,
             commands::sync_group_history_now,
             commands::cancel_group_history,
             commands::window_minimize,
@@ -1093,6 +1097,8 @@ pub fn run() {
             commands::copy_file,
             commands::copy_file_to_clipboard,
             commands::read_clipboard_file_paths,
+            commands::normalize_heic_path,
+            commands::convert_heic_data_url,
             commands::save_data_file,
             commands::save_media_as,
             commands::delete_file,
@@ -1254,13 +1260,18 @@ pub fn run() {
 /// 永久留着，因为协议里没有 cancel 帧）。抽出来之后它有了名字，也就进得了
 /// 「每个常驻循环都必须登记」那条判据；**仍然不进监督名单**：一小时一趟、无状态，
 /// 拉起一个已经跑完一轮的它没有意义（登记在 `worker_supervisor::UNSUPERVISED_LOOPS`）。
+const PART_SWEEP_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+const PART_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
 fn spawn_part_sweeper(state: &std::sync::Arc<crate::state::AppState>) {
     let st = state.clone();
     tauri::async_runtime::spawn(async move {
+        // 只延后首轮；不阻塞启动，也不把身份/恢复/备份安全扫描排到这条链后面。
+        tokio::time::sleep(PART_SWEEP_INITIAL_DELAY).await;
         loop {
             // spawn_blocking（对照缓存自动清理的用法，审计 2.3o）：sweep_stale_parts
             // 是同步 read_dir/删除 + 抢 3 把锁，直接在 async 任务里跑会占住一个
-            // tokio worker（慢盘上整套消息收发一起挨饿），且启动时立刻跑一轮。
+            // tokio worker（慢盘上整套消息收发一起挨饿）。
             let removed = match tauri::async_runtime::spawn_blocking({
                 let st = st.clone();
                 move || crate::network::file::sweep_stale_parts(&st)
@@ -1293,7 +1304,7 @@ fn spawn_part_sweeper(state: &std::sync::Arc<crate::state::AppState>) {
                 st.logger
                     .info("file", format!("回收静默接收器：{stalled} 个"));
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            tokio::time::sleep(PART_SWEEP_INTERVAL).await;
         }
     });
 }

@@ -5728,7 +5728,9 @@ test("预览失败有 10 秒负缓存，避免群历史缺文件时重试风暴"
   assert.match(fp, /NEGATIVE_TTL_MS/, "filePreview 没有失败负缓存");
   assert.match(fp, /negativeBlocked\(msgId\)/, "loadFilePreview 没先查负缓存");
   assert.match(fp, /markNegative\(msgId\)/, "transient 失败没有被挡住");
-  assert.match(fp, /invalidateFilePreview[\s\S]{0,200}clearNegative\(msgId\)/,
+  assert.match(fp, /invalidateFilePreview[\s\S]{0,120}dropFilePreview\(msgId\)/,
+    "文件落盘失效时必须走统一 drop 入口");
+  assert.match(fp, /dropFilePreview[\s\S]{0,200}clearNegative\(msgId\)/,
     "文件落盘失效时没有清负缓存（会把后来到的字节挡住）");
 });
 
@@ -6865,7 +6867,7 @@ const A_TIER_SITES: Array<{ file: string; fn: string; code: string }> = [
   { file: "commands/friends.rs", fn: "pub async fn get_friends(", code: "FRIENDS_LIST_READ_FAILED" },
   { file: "commands/chat.rs", fn: "pub async fn get_group_todo_messages(", code: "TODO_BADGE_READ_FAILED" },
   { file: "commands/files.rs", fn: "pub async fn get_transfers(", code: "TRANSFER_LEDGER_READ_FAILED" },
-  { file: "commands/groups.rs", fn: "pub async fn get_group_reads(", code: "GROUP_READS_LIST_READ_FAILED" },
+  { file: "commands/groups.rs", fn: "pub async fn get_group_reads_batch(", code: "GROUP_READS_LIST_READ_FAILED" },
   { file: "commands/relay.rs", fn: "pub async fn get_relay_config(", code: "RELAY_CONFIG_READ_FAILED" },
 ];
 /** 取 `pub async fn NAME(` 到下一个顶层 `pub ` 之间的正文（粗糙但够钉这一对文案锚）。 */
@@ -6879,10 +6881,14 @@ function rustFnBody(src: string, sig: string): string {
 test("A 档读失败的界面错误档必须接上（后端不许折回空 + 前端要有错误档与重试）", () => {
   const CMD = join(import.meta.dirname, "..", "..", "src-tauri", "src");
   for (const site of A_TIER_SITES) {
-    const body = rustFnBody(readFileSync(join(CMD, site.file), "utf8"), site.fn);
-    assert.ok(body.includes(site.code), `${site.file} 的 ${site.code} 留痕不见了`);
+    const source = readFileSync(join(CMD, site.file), "utf8");
+    const body = rustFnBody(source, site.fn);
     assert.ok(
-      body.includes("上抛给界面"),
+      (site.file === "commands/groups.rs" ? source : body).includes(site.code),
+      `${site.file} 的 ${site.code} 留痕不见了`,
+    );
+    assert.ok(
+      body.includes("上抛给界面") || body.includes("group_reads_batch_blocking(s, group_ids)"),
       `${site.file}：读失败必须上抛给界面，不许再折成空值（界面会把它画成"没有数据"）`,
     );
     assert.ok(
@@ -7742,7 +7748,11 @@ test("AC-15 反例自证：摘掉 pane-under-chat / 改回 visible / 删延迟 /
     "mobileView === 'chat' || favoritesOpen\n            ? 'pane-under-chat'",
     "mobileView === 'chat'\n            ? 'pane-under-chat'",
   );
-  const toVisible = src.styleCss.replace("visibility: hidden;", "visibility: visible;");
+  const underRule = src.styleCss.match(/html\.is-mobile\s*\.pane-under-chat\s*\{[\s\S]*?\}/)?.[0] || "";
+  const toVisible = src.styleCss.replace(
+    underRule,
+    underRule.replace("visibility: hidden;", "visibility: visible;"),
+  );
   const noDelay = src.styleCss.replace(
     "transition-delay: 0s, var(--gosslan-duration), 0s;",
     "transition-delay: 0s, 0s, 0s;",

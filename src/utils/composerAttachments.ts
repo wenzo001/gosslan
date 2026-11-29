@@ -12,9 +12,9 @@
  * 也避免用户按了 Ctrl+V 却什么提示都没有。
  */
 
-export type PastedImageRejection = "unsupported" | "too-large";
+export type PastedImageRejection = "unsupported" | "too-large" | "heic-needs-native-conversion";
 
-/** 后端能落盘的图片格式（小写比较）。 */
+/** 无需额外转换即可交给现有图片发送链路的格式（小写比较）。 */
 export const SUPPORTED_PASTED_IMAGE_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -22,10 +22,14 @@ export const SUPPORTED_PASTED_IMAGE_TYPES = new Set([
   "image/webp",
 ]);
 
+/** macOS 选定策略：HEIC 先转 JPEG，并保留原文件。 */
+export const HEIC_PASTED_IMAGE_TYPES = new Set(["image/heic", "image/heif"]);
+
 /**
  * 判一张候选图片的归宿：
  * - `null` = 可以入框；
- * - `"unsupported"` = 格式不支持（如 SVG / HEIC / BMP）；
+ * - `"heic-needs-native-conversion"` = HEIC/HEIF 可接收，但必须调用 macOS 原生转换；
+ * - `"unsupported"` = 格式不支持（如 SVG / BMP）；
  * - `"too-large"` = 超过字节上限。
  */
 export function pastedImageRejection(
@@ -33,7 +37,9 @@ export function pastedImageRejection(
   sizeBytes: number,
   maxBytes: number,
 ): PastedImageRejection | null {
-  if (!SUPPORTED_PASTED_IMAGE_TYPES.has(type.toLowerCase())) return "unsupported";
+  const normalized = type.toLowerCase();
   if (!Number.isFinite(sizeBytes) || sizeBytes > maxBytes) return "too-large";
-  return null;
+  if (SUPPORTED_PASTED_IMAGE_TYPES.has(normalized)) return null;
+  if (HEIC_PASTED_IMAGE_TYPES.has(normalized)) return "heic-needs-native-conversion";
+  return "unsupported";
 }

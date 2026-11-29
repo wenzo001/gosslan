@@ -33,9 +33,9 @@ pub fn create_group(
         for member in &all {
             if db::get_friend(&dbc, member).is_none() {
                 return Err(crate::error_codes::coded(
-            crate::error_codes::GROUP_INVITE_FRIENDS_ONLY,
-            "只能把好友加入群聊",
-        ));
+                    crate::error_codes::GROUP_INVITE_FRIENDS_ONLY,
+                    "只能把好友加入群聊",
+                ));
             }
         }
     }
@@ -95,11 +95,9 @@ pub async fn distribute_group_key(
     group_id: String,
 ) -> Result<(), String> {
     let s = state.inner();
-    let key = get_group_key(s, &group_id)
-        .await
-        .ok_or_else(|| {
-            crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
-        })?;
+    let key = get_group_key(s, &group_id).await.ok_or_else(|| {
+        crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
+    })?;
     // 同时取群名与成员：成员端靠它建立/刷新本地群记录（含成员表）
     let (group_name, members, admins) = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -144,7 +142,10 @@ pub async fn distribute_group_key(
                         format!("code=GROUP_KEY_MEMBER_KEY_READ_FAILED group={group_id} member={m} err={e}"),
                     );
                 }
-                let mut pending = s.pending_group_keys.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pending = s
+                    .pending_group_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 mark_pending_group_key(&mut pending, m, &group_id);
                 continue;
             }
@@ -212,41 +213,51 @@ pub async fn get_groups(state: State<'_, Arc<AppState>>) -> Result<Vec<Group>, S
     .map_err(|e| format!("群列表读取被线程池中断: {e}"))?
 }
 
-#[tauri::command(async)]
-pub async fn get_group_reads(
-    state: State<'_, Arc<AppState>>,
-    group_id: String,
-) -> Result<Vec<GroupReadInfo>, String> {
-    let s = state.inner().clone();
-    tokio::task::spawn_blocking(move || -> Result<Vec<GroupReadInfo>, String> {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        // A 档（INV-P36）：已读名单变空 ⇒ 所有人的绿勾一起消失，看起来像"没人读过"——
-        // 那是把一次 IO 失败说成关于阅读行为的事实。2026-11-02 拍板上抛（留痕照打）。
-        let rows: Vec<GroupReadInfo> = match db::list_group_reads(&dbc, &group_id) {
-            Ok(rows) => rows,
-            Err(e) => {
-                if crate::logging::log_throttled("group_reads_list_read_failed", 300_000) {
-                    s.logger.warn(
-                        "group",
-                        format!("code=GROUP_READS_LIST_READ_FAILED 已读名单读取失败，上抛给界面 group={group_id}：{e}"),
-                    );
-                }
-                return Err(crate::error_codes::coded(
-                    crate::error_codes::GROUP_READS_LIST_READ_FAILED,
-                    format!("已读名单读不出来：{e}"),
-                ));
-            }
+fn group_reads_batch_blocking(
+    s: Arc<AppState>,
+    group_ids: Vec<String>,
+) -> Result<GroupReadsBatchView, String> {
+    let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    let batch = db::get_group_reads_batch(&dbc, &group_ids).map_err(|e| {
+        crate::error_codes::coded(
+            crate::error_codes::GROUP_READS_LIST_READ_FAILED,
+            format!("已读名单读不出来：{e}"),
+        )
+    })?;
+    for (group_id, error) in &batch.errors {
+        if crate::logging::log_throttled("group_reads_list_read_failed", 300_000) {
+            s.logger.warn(
+                "group",
+                format!(
+                    "code={} 已读名单读取失败 group={group_id}：{error}",
+                    crate::error_codes::GROUP_READS_LIST_READ_FAILED
+                ),
+            );
         }
-        .into_iter()
-        .map(|(reader_id, last_read_ts)| GroupReadInfo {
-            reader_id,
-            last_read_ts,
-        })
-        .collect();
-        Ok(rows)
+    }
+    Ok(GroupReadsBatchView {
+        reads: batch
+            .reads
+            .into_iter()
+            .map(|(group_id, reader_id, last_read_ts)| GroupReadInfo {
+                group_id,
+                reader_id,
+                last_read_ts,
+            })
+            .collect(),
+        errors: batch.errors,
     })
-    .await
-    .map_err(|e| format!("群已读名单读取被线程池中断: {e}"))?
+}
+
+#[tauri::command(async)]
+pub async fn get_group_reads_batch(
+    state: State<'_, Arc<AppState>>,
+    group_ids: Vec<String>,
+) -> Result<GroupReadsBatchView, String> {
+    let s = state.inner().clone();
+    tokio::task::spawn_blocking(move || group_reads_batch_blocking(s, group_ids))
+        .await
+        .map_err(|e| format!("群已读名单读取被线程池中断: {e}"))?
 }
 
 /// 重命名群：仅创建者可操作。本地改名 + 同步会话标题后，广播给全部成员。
@@ -297,7 +308,8 @@ pub async fn rename_group(
 }
 
 /// 向成员列表里的每一位重发当前群密钥（携带群名 + 最新成员表）。
-async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], key: [u8; 32]) {    let (group_name, admins) = {
+async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], key: [u8; 32]) {
+    let (group_name, admins) = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         // 群名是**装饰性**字段（成员表由调用方传进来），折成空不改变任何行为 ⇒ 同一口径只留痕。
         match db::get_group_checked(&dbc, group_id) {
@@ -335,7 +347,10 @@ async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], k
                         format!("code=GROUP_KEY_MEMBER_KEY_READ_FAILED group={group_id} member={m} err={e}"),
                     );
                 }
-                let mut pending = s.pending_group_keys.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pending = s
+                    .pending_group_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 mark_pending_group_key(&mut pending, m, group_id);
                 continue;
             }
@@ -426,20 +441,18 @@ pub async fn group_add_member(
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         if db::get_friend(&dbc, &device_id).is_none() {
             return Err(crate::error_codes::coded(
-            crate::error_codes::GROUP_ADD_FRIEND_MEMBER_ONLY,
-            "只能添加好友入群",
-        ));
+                crate::error_codes::GROUP_ADD_FRIEND_MEMBER_ONLY,
+                "只能添加好友入群",
+            ));
         }
     }
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         db::add_group_member(&dbc, &group_id, &device_id).map_err(|e| e.to_string())?;
     }
-    let key = get_group_key(s, &group_id)
-        .await
-        .ok_or_else(|| {
-            crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
-        })?;
+    let key = get_group_key(s, &group_id).await.ok_or_else(|| {
+        crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
+    })?;
     let current = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         // 同 `distribute_group_key` 那一处（只留痕）：折成空 ⇒ 这一次加人只给**新成员**发了密钥，
@@ -518,7 +531,11 @@ pub async fn group_remove_member(
         db::remove_group_member(&dbc, &group_id, &device_id).map_err(|e| e.to_string())?;
         // 被移除者不再属于该群：清掉仍指向它的待补发群消息，避免重连时向群外成员投递。
         if let Err(e) = db::delete_group_outbox_for_peer_in_group(&dbc, &group_id, &device_id) {
-            crate::logging::log_write_failure(&s.logger, "delete_group_outbox_for_peer_in_group", e);
+            crate::logging::log_write_failure(
+                &s.logger,
+                "delete_group_outbox_for_peer_in_group",
+                e,
+            );
         }
     }
     // 轮换群密钥：被移除者失去解密能力
@@ -658,39 +675,39 @@ pub async fn group_appoint_admin(
     let members = tokio::task::spawn_blocking({
         let s = s.clone();
         move || -> Result<Option<Vec<String>>, String> {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        let group = db::get_group(&dbc, &gid).ok_or_else(|| {
-            crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
-        })?;
-        if group.creator != s.device_id {
-            return Err(crate::error_codes::coded(
-                crate::error_codes::GROUP_APPOINT_ADMIN_OWNER_ONLY,
-                "只有群主可以任命管理员",
-            ));
-        }
-        if did == s.device_id {
-            return Err(crate::error_codes::coded(
-                crate::error_codes::GROUP_APPOINT_ADMIN_SELF,
-                "群主无需任命自己为管理员",
-            ));
-        }
-        if !group.members.contains(&did) {
-            return Err(crate::error_codes::coded(
-                crate::error_codes::GROUP_APPOINT_ADMIN_NOT_MEMBER,
-                "只能任命群成员为管理员",
-            ));
-        }
-        if group.admins.contains(&did) {
-            return Ok(None); // 幂等：已是管理员
-        }
-        if group.admins.len() >= crate::state::MAX_GROUP_ADMINS {
-            return Err(crate::error_codes::coded(
-                crate::error_codes::GROUP_ADMIN_LIMIT,
-                "管理员最多 3 个",
-            ));
-        }
-        db::add_group_admin(&dbc, &gid, &did).map_err(|e| e.to_string())?;
-        Ok(Some(group.members))
+            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            let group = db::get_group(&dbc, &gid).ok_or_else(|| {
+                crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
+            })?;
+            if group.creator != s.device_id {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::GROUP_APPOINT_ADMIN_OWNER_ONLY,
+                    "只有群主可以任命管理员",
+                ));
+            }
+            if did == s.device_id {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::GROUP_APPOINT_ADMIN_SELF,
+                    "群主无需任命自己为管理员",
+                ));
+            }
+            if !group.members.contains(&did) {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::GROUP_APPOINT_ADMIN_NOT_MEMBER,
+                    "只能任命群成员为管理员",
+                ));
+            }
+            if group.admins.contains(&did) {
+                return Ok(None); // 幂等：已是管理员
+            }
+            if group.admins.len() >= crate::state::MAX_GROUP_ADMINS {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::GROUP_ADMIN_LIMIT,
+                    "管理员最多 3 个",
+                ));
+            }
+            db::add_group_admin(&dbc, &gid, &did).map_err(|e| e.to_string())?;
+            Ok(Some(group.members))
         }
     })
     .await
@@ -698,11 +715,9 @@ pub async fn group_appoint_admin(
     let Some(members) = members else {
         return Ok(());
     };
-    let key = get_group_key(&s, &group_id)
-        .await
-        .ok_or_else(|| {
-            crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
-        })?;
+    let key = get_group_key(&s, &group_id).await.ok_or_else(|| {
+        crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
+    })?;
     // 重发当前密钥携带新管理员名单（resend 内部从库里读最新 admins）。
     resend_group_key_to(&s, &group_id, &members, key).await;
     let name = resolve_nickname(&s, &device_id);
@@ -734,33 +749,31 @@ pub async fn group_remove_admin(
     let members = tokio::task::spawn_blocking({
         let s = s.clone();
         move || -> Result<Vec<String>, String> {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        let group = db::get_group(&dbc, &gid).ok_or_else(|| {
-            crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
-        })?;
-        if group.creator != s.device_id {
-            return Err(crate::error_codes::coded(
-                crate::error_codes::GROUP_REMOVE_ADMIN_OWNER_ONLY,
-                "只有群主可以撤销管理员",
-            ));
-        }
-        if !group.admins.contains(&did) {
-            return Err(crate::error_codes::coded(
-                crate::error_codes::GROUP_REMOVE_ADMIN_NOT_ADMIN,
-                "该成员不是管理员",
-            ));
-        }
-        db::remove_group_admin(&dbc, &gid, &did).map_err(|e| e.to_string())?;
-        Ok(group.members)
+            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            let group = db::get_group(&dbc, &gid).ok_or_else(|| {
+                crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
+            })?;
+            if group.creator != s.device_id {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::GROUP_REMOVE_ADMIN_OWNER_ONLY,
+                    "只有群主可以撤销管理员",
+                ));
+            }
+            if !group.admins.contains(&did) {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::GROUP_REMOVE_ADMIN_NOT_ADMIN,
+                    "该成员不是管理员",
+                ));
+            }
+            db::remove_group_admin(&dbc, &gid, &did).map_err(|e| e.to_string())?;
+            Ok(group.members)
         }
     })
     .await
     .map_err(|e| format!("撤销管理员被线程池中断: {e}"))??;
-    let key = get_group_key(&s, &group_id)
-        .await
-        .ok_or_else(|| {
-            crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
-        })?;
+    let key = get_group_key(&s, &group_id).await.ok_or_else(|| {
+        crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
+    })?;
     resend_group_key_to(&s, &group_id, &members, key).await;
     let name = resolve_nickname(&s, &device_id);
     send_group_payload(
@@ -833,10 +846,12 @@ pub async fn sync_group_history_now(
     state: State<'_, Arc<AppState>>,
     group_id: String,
 ) -> Result<String, String> {
-    Ok(crate::network::group_history::request_manual_sync(state.inner(), &group_id)
-        .await
-        .as_str()
-        .to_string())
+    Ok(
+        crate::network::group_history::request_manual_sync(state.inner(), &group_id)
+            .await
+            .as_str()
+            .to_string(),
+    )
 }
 
 /// 任务中心「停止同步」：协作式取消（当前页处理完就停，已拉到的部分保留）。
@@ -848,7 +863,9 @@ pub async fn cancel_group_history(
     state: State<'_, Arc<AppState>>,
     group_id: String,
 ) -> Result<String, String> {
-    Ok(crate::network::group_history::request_cancel(state.inner(), &group_id)
-        .as_str()
-        .to_string())
+    Ok(
+        crate::network::group_history::request_cancel(state.inner(), &group_id)
+            .as_str()
+            .to_string(),
+    )
 }

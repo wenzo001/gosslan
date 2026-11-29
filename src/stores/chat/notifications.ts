@@ -171,10 +171,15 @@ export function createNotificationsModule(ctx: ChatContext) {
    * 没有会话 id ⇒ 没有可路由的会话，必须显式说清去处。
    */
   function subscribeBotEvents(): Promise<() => void> {
-    return api.onBotInboxUpdated((botId, count) => {
+    return api.onBotInboxUpdated((botId, count, doNotDisturb) => {
       if (!app.notifyEnabled || count <= 0) return;
-      // 免打扰只压**系统通知/任务栏闪烁**，不挡消息进会话与未读角标。
-      // 事件载荷带 bot_id ⇒ 查这个 bot 的 dnd（列表里不含密钥，安全）。
+      // Rust 在投递统计的同一把 DB 锁里读出权威 DND；已知 false 直接发，零列表 IPC。
+      if (doNotDisturb === true) return;
+      if (doNotDisturb === false) {
+        void emitBotSystemNotice(count);
+        return;
+      }
+      // 只有旧后端缺字段时才保留 botList 兜底；列表不含密钥。
       void api.botList().then((bots) => {
         const self = bots.find((b) => b.botId === botId);
         if (self?.doNotDisturb) return;

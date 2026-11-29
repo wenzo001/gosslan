@@ -1857,12 +1857,12 @@ impl StartupError {
 /// 下一轮会看到"文件非空、一条业务数据也没有"。把它当已有安装 ⇒ `IdentityIncomplete`
 /// 永久拒启，用户只能手工删库（等于换身份）。
 fn looks_like_existing_install(
-    messages: i64,
-    friends: i64,
-    conversations: i64,
-    groups: i64,
+    messages_present: bool,
+    friends_present: bool,
+    conversations_present: bool,
+    groups_present: bool,
 ) -> bool {
-    messages + friends + conversations + groups > 0
+    messages_present || friends_present || conversations_present || groups_present
 }
 
 /// 「主库在本轮启动前不可用」= 文件不存在，或存在但 0 字节。
@@ -1880,12 +1880,15 @@ mod install_probe_tests {
     /// 只有 schema、没有任何业务行 ⇒ **首次安装**（可以生成新身份）。
     #[test]
     fn schema_only_database_is_still_a_fresh_install() {
-        assert!(!looks_like_existing_install(0, 0, 0, 0));
+        assert!(!looks_like_existing_install(false, false, false, false));
         assert!(
-            looks_like_existing_install(1, 0, 0, 0),
+            looks_like_existing_install(true, false, false, false),
             "有一条消息就是老库"
         );
-        assert!(looks_like_existing_install(0, 1, 0, 0), "有好友就是老库");
+        assert!(
+            looks_like_existing_install(false, true, false, false),
+            "有好友就是老库"
+        );
     }
 
     /// 判据里**不许**再把"库文件非空"算进去：那条正是"崩溃后永久拒启"的来源。
@@ -1895,8 +1898,8 @@ mod install_probe_tests {
     fn install_probe_does_not_use_file_size() {
         let src = include_str!("state.rs");
         assert!(
-            src.contains("looks_like_existing_install(messages, friends, conversations, groups)"),
-            "existing_install 必须只看业务行数（签名变了就同步这条护栏）"
+            src.contains("looks_like_existing_install(messages_present, friends_present, conversations_present, groups_present)"),
+            "existing_install 必须只看四表是否存在业务行（签名变了就同步这条护栏）"
         );
         assert!(
             !src.contains(concat!("db_preexisting", " ||")),
@@ -1911,7 +1914,10 @@ mod install_probe_tests {
     /// 迁移刚生成的备份，且下一轮不再生成新备份、那份旧备份却仍在 ⇒ 每轮都拒启。
     #[test]
     fn recovery_gate_ignores_zero_business_rows_on_a_healthy_db() {
-        assert!(!looks_like_existing_install(0, 0, 0, 0), "四张业务表全空");
+        assert!(
+            !looks_like_existing_install(false, false, false, false),
+            "四张业务表全空"
+        );
         assert!(
             !main_db_unusable_before_init(Some(4096)),
             "init 前主库非空 ⇒ 合法安装形态，不得拒启"
@@ -2425,32 +2431,37 @@ impl AppState {
 
         // ---- 启动数据完整性快照（2026-10-20 P0 的现场证据）----
         // 这一行必须早于身份加载：下一次"崩溃后变成默认新用户"的现场，要能一眼分开
-        // 「还是原来那份库（计数在）」与「换了一份空库（计数全 0、路径不同）」。
-        let (messages, friends, conversations, groups) = match db::boot_data_counts(&conn) {
-            Ok(v) => v,
-            Err(source) => {
-                logger.error(
+        // 「还是原来那份库（有业务行）」与「换了一份空库（四表皆空、路径不同）」。
+        let (messages_present, friends_present, conversations_present, groups_present) =
+            match db::boot_data_presence(&conn) {
+                Ok(v) => v,
+                Err(source) => {
+                    logger.error(
                     "boot",
                     format!("code=DB_DATA_PROBE_FAILED db={} err={source} —— 无法确认库内数据，停止启动", db_path.display()),
                 );
-                crate::logging::crash_note(&format!(
+                    crate::logging::crash_note(&format!(
                     "code=DB_DATA_PROBE_FAILED 数据库探测失败，停止启动：{source}（未写入任何业务数据）"
                 ));
-                return Err(Box::new(StartupError::BusinessDataProbe { source }));
-            }
-        };
+                    return Err(Box::new(StartupError::BusinessDataProbe { source }));
+                }
+            };
         // 判据只看**真实业务行数**：库文件非空不代表装过东西 —— 首次启动若在建表提交与
         // 写身份之间被杀（或磁盘满），下一轮会看到"文件非空、一条业务数据也没有"，
         // 旧判据把它当"已有安装" ⇒ `IdentityIncomplete` 永久拒启，用户只能手工删库。
         // `db_preexisting` 只用来留日志（下面那行 BOOT_DB_STATE）。
-        let existing_install =
-            looks_like_existing_install(messages, friends, conversations, groups);
+        let existing_install = looks_like_existing_install(
+            messages_present,
+            friends_present,
+            conversations_present,
+            groups_present,
+        );
         logger.info(
             "boot",
             format!(
                 "code=BOOT_DB_STATE data_dir={} db={} existed={db_preexisting} \
-                 pre_init_bytes={} install={existing_install} messages={messages} \
-                 friends={friends} conversations={conversations} groups={groups} \
+                 pre_init_bytes={} install={existing_install} messages_present={messages_present} \
+                 friends_present={friends_present} conversations_present={conversations_present} groups_present={groups_present} \
                  user_version={} migrated={}",
                 app_data.display(),
                 db_path.display(),
@@ -2575,7 +2586,7 @@ impl AppState {
         // 文件接收目录：默认 app_data/downloads，允许用户在设置里改（持久化到 settings）。
         // 与共享目录同理：用户自选的目录在沙盒里重启后会失访，必须靠书签把权限带回来，
         // 否则"收到的文件写不进去"（而且同样没有报错弹窗）。
-        let downloads_dir = crate::user_dirs::load(&conn, crate::user_dirs::RECEIVE)
+        let downloads_dir = crate::user_dirs::load(&conn, crate::user_dirs::RECEIVE, &logger)
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(default_downloads);
@@ -2645,7 +2656,7 @@ impl AppState {
         let avatar = db::get_setting(&conn, "avatar");
         // 共享目录：macOS 沙盒里**必须**先解析安全作用域书签（解析即开始访问），
         // 否则重启后目录还在、权限没了 —— 现象是"共享目录列表变空"，且没有任何报错。
-        let share_dir = crate::user_dirs::load(&conn, crate::user_dirs::SHARE);
+        let share_dir = crate::user_dirs::load(&conn, crate::user_dirs::SHARE, &logger);
 
         // 启动时从 DB 恢复待发已读回执（进程重启后 pending_reads 内存丢失的恢复路径）
         let mut pending_reads_map = HashMap::new();

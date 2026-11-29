@@ -57,8 +57,8 @@ fn todo_read_returns_only_todo_kinds() {
 #[test]
 fn todo_read_is_not_a_paged_read() {
     let conn = fresh();
-    // 250 条任务行：任何"按页取"的实现（100 / 200 都试得过）都会在这里露出来。
-    for i in 0..250 {
+    // 251 条任务行：超过 SQLite 旧版默认变量上限，也超过任何"按页取"的实现。
+    for i in 0..251 {
         put(
             &conn,
             &format!("t-{i:03}"),
@@ -75,11 +75,11 @@ fn todo_read_is_not_a_paged_read() {
     let rows = get_todo_messages_for_conns(&conn, &["group:g1".to_string()]).unwrap();
     assert_eq!(
         rows.len(),
-        250,
+        251,
         "任务行必须全量返回；这条读一旦被改成分页取，徽标就会与看板一起漏"
     );
     assert_eq!(rows.first().unwrap().msg_id, "t-000");
-    assert_eq!(rows.last().unwrap().msg_id, "t-249");
+    assert_eq!(rows.last().unwrap().msg_id, "t-250");
     assert!(
         rows.windows(2).all(|w| w[0].seq < w[1].seq),
         "必须按 seq 严格递增"
@@ -133,4 +133,42 @@ fn todo_read_keeps_conversations_apart() {
     assert_eq!(ids(&rows), vec!["a1".to_string(), "c1".to_string()]);
     let empty = get_todo_messages_for_conns(&conn, &[]).unwrap();
     assert!(empty.is_empty(), "没给会话就什么都不能回");
+}
+
+#[test]
+fn todo_batch_preserves_input_order_and_seq_id_tiebreak_with_one_select() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SELECTS: AtomicUsize = AtomicUsize::new(0);
+    fn count_select(sql: &str) {
+        if sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
+            SELECTS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let mut conn = fresh();
+    put(&conn, "b2", "group:gb", "todo", 7, "{}");
+    put(&conn, "a2", "group:ga", "todo_reply", 7, "{}");
+    put(&conn, "c1", "group:gc", "todo", 2, "{}");
+    put(&conn, "a1", "group:ga", "todo", 7, "{}");
+    put(&conn, "b1", "group:gb", "todo_update", 1, "{}");
+    SELECTS.store(0, Ordering::SeqCst);
+    conn.trace(Some(count_select));
+    let rows = get_todo_messages_for_conns(
+        &conn,
+        &["group:gc".into(), "group:ga".into(), "group:gb".into()],
+    )
+    .unwrap();
+    conn.trace(None);
+    assert_eq!(ids(&rows), vec!["c1", "a2", "a1", "b1", "b2"]);
+    assert_eq!(
+        SELECTS.load(Ordering::SeqCst),
+        1,
+        "恢复逐会话循环会打 3 条 SELECT，必须红"
+    );
+    let before = SELECTS.load(Ordering::SeqCst);
+    assert!(get_todo_messages_for_conns(&conn, &[]).unwrap().is_empty());
+    assert_eq!(
+        SELECTS.load(Ordering::SeqCst),
+        before,
+        "空输入不许探测数据库"
+    );
 }

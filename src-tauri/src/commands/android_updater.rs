@@ -33,6 +33,8 @@ use tokio::io::AsyncWriteExt;
 
 #[cfg(target_os = "android")]
 use crate::android_update_core as core;
+#[cfg(target_os = "android")]
+use crate::commands::DownloadProgressGate;
 
 const GITEE_MANIFEST: &str =
     "https://gitee.com/fwdq/gosslan-releases/raw/master/updates/latest.json";
@@ -380,13 +382,8 @@ async fn fetch_from_github(
     app: &AppHandle,
     state: &AndroidUpdaterSession,
 ) -> Result<Option<AndroidUpdateInfo>, String> {
-    let body = fetch_manifest_body(
-        client,
-        RELEASE_API,
-        "application/vnd.github+json",
-        current,
-    )
-    .await?;
+    let body =
+        fetch_manifest_body(client, RELEASE_API, "application/vnd.github+json", current).await?;
     let release = core::parse_release_json(&body)?;
     prepare_update(app, state, current, release)
 }
@@ -623,6 +620,7 @@ async fn download_inner(
     let _ = on_event.send(AndroidDownloadEvent::Started {
         content_length: Some(info.size),
     });
+    let mut progress_gate = DownloadProgressGate::default();
 
     let client = reqwest::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
@@ -684,9 +682,13 @@ async fn download_inner(
         }
         hasher.update(&bytes);
         downloaded += bytes.len() as u64;
-        let _ = on_event.send(AndroidDownloadEvent::Progress {
-            chunk_length: bytes.len() as u64,
-        });
+        if let Some(frame) = progress_gate.push(bytes.len() as u64, total, crate::db::now_ms()) {
+            if frame.chunk_length > 0 {
+                let _ = on_event.send(AndroidDownloadEvent::Progress {
+                    chunk_length: frame.chunk_length,
+                });
+            }
+        }
         publish_progress(app, state, downloaded, total, false);
     }
 
@@ -737,6 +739,11 @@ async fn download_inner(
             path: final_path,
             version: info.version.clone(),
             expected_sha256: info.sha256.clone(),
+        });
+    }
+    if let Some(frame) = progress_gate.finish() {
+        let _ = on_event.send(AndroidDownloadEvent::Progress {
+            chunk_length: frame.chunk_length,
         });
     }
     publish_progress(app, state, downloaded, total, true);

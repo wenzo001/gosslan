@@ -185,24 +185,91 @@ fn orphan_sending_is_recovered_but_queued_and_terminal_rows_are_untouched() {
 }
 
 #[test]
-fn boot_counts_ignore_default_settings_but_see_real_rows() {
+fn boot_presence_ignores_settings_and_detects_each_business_table() {
     fn has_data(conn: &Connection) -> bool {
-        let (messages, friends, conversations, groups) = boot_data_counts(conn).unwrap();
-        messages + friends + conversations + groups > 0
+        let (messages, friends, conversations, groups) = boot_data_presence(conn).unwrap();
+        messages || friends || conversations || groups
     }
     let conn = db();
-    assert!(!has_data(&conn), "空库不算已有安装");
+    assert_eq!(
+        boot_data_presence(&conn).unwrap(),
+        (false, false, false, false)
+    );
     conn.execute(
         "INSERT INTO settings(key, value) VALUES('device_id','d')",
         [],
     )
     .unwrap();
-    assert!(
-        !has_data(&conn),
-        "只有 settings 默认键（设备标识）时仍可能是首次安装，不能算业务数据"
-    );
+    assert!(!has_data(&conn), "只有 settings 默认键时仍可能是首次安装");
     insert_msg(&conn, "m", "sent");
-    assert!(has_data(&conn), "有消息行就是已有安装");
+    assert_eq!(
+        boot_data_presence(&conn).unwrap(),
+        (true, false, false, false)
+    );
+    conn.execute(
+        "INSERT INTO friends(device_id,nickname,added_at) VALUES('f','好友',1)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        boot_data_presence(&conn).unwrap(),
+        (true, true, false, false)
+    );
+    conn.execute(
+        "INSERT INTO conversations(id,kind,name) VALUES('c','single','会话')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        boot_data_presence(&conn).unwrap(),
+        (true, true, true, false)
+    );
+    conn.execute(
+        "INSERT INTO groups(id,name,creator,created_at) VALUES('g','群','me',1)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(boot_data_presence(&conn).unwrap(), (true, true, true, true));
+}
+
+#[test]
+fn boot_presence_fails_closed_when_any_table_probe_is_denied() {
+    for blocked in ["messages", "friends", "conversations", "groups"] {
+        let conn = db();
+        conn.execute(&format!("DROP TABLE {blocked}"), []).unwrap();
+        assert!(
+            boot_data_presence(&conn).is_err(),
+            "{blocked} 探测失败不许折叠成 false"
+        );
+    }
+}
+
+#[test]
+fn boot_presence_sql_cannot_regress_to_counts_or_constant_true_probes() {
+    let src = include_str!("../db.rs");
+    let body = src
+        .split("pub fn boot_data_presence")
+        .nth(1)
+        .unwrap()
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(!body.contains("COUNT(*)"), "启动存在性探测退回全表 COUNT");
+    for table in ["messages", "friends", "conversations", "groups"] {
+        assert!(
+            body.contains(&format!("EXISTS(SELECT 1 FROM {table} LIMIT 1)")),
+            "{table} 必须是真存在性探针"
+        );
+    }
+    let mut without_exists = body.to_string();
+    for table in ["messages", "friends", "conversations", "groups"] {
+        without_exists =
+            without_exists.replace(&format!("EXISTS(SELECT 1 FROM {table} LIMIT 1)"), "");
+    }
+    assert!(
+        !without_exists.contains("SELECT 1"),
+        "恒真 SELECT 1 会让空库假装有数据"
+    );
 }
 
 #[test]

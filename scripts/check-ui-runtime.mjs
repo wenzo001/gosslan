@@ -191,6 +191,14 @@ const STATE_COUNTS = { PASS: 0, FAIL: 0, UNSUPPORTED: 0, UNKNOWN: 0 };
  */
 const UNSUPPORTED_ALLOWLIST = [
   {
+    id: "software-renderer-idle-cpu",
+    matches: (name) => name === "ambient：空闲 30 s 渲染进程 CPU < 1%（30 s 内 ≤300 ms）",
+    reason: "默认探针显式 --disable-gpu，软件渲染不能代表 WKWebView/WebView2 的合成器空闲成本；GPU 模式必须真跑同一阈值。",
+    engineLimit: "SwiftShader/软件光栅化会逐帧重绘大尺寸径向渐变；TaskDuration 升高不代表硬件合成器成本。",
+    precondition: ({ actual }) => process.env.GOSSLAN_PROBE_GPU !== "1"
+      && typeof actual === "string" && actual.includes("idleCpuMs"),
+  },
+  {
     id: "headed-visible-blank",
     matches: (name) => name === "切到已缓存会话：可见空白总时长这一格需要 headed（headless 不推动画时钟）",
     reason: "同一段 headed 分支有等价判据（可见空白总时长 ≤34ms）；白名单只免掉 headless 那一趟。",
@@ -2763,6 +2771,7 @@ window.__probe = (() => {
     return {
       ok: true,
       left: Math.round(b.left), right: Math.round(b.right), width: Math.round(b.width),
+      align: r.getAttribute('data-align'), side: r.getAttribute('data-side'),
       clipTag: clip ? String(clip.className).slice(0, 36) : 'viewport',
       clipLeft: cr ? Math.round(cr.left) : 0,
       clipRight: cr ? Math.round(cr.right) : vw,
@@ -3279,6 +3288,16 @@ window.__probe = (() => {
     const m = await import('/src/stores/useImagePreview.ts');
     const st = m.useImagePreviewStore();
     return { open: st.open, source: st.source, index: st.index, n: (st.images || []).length };
+  };
+  H.previewOverlay = async () => {
+    const piniaUrl = performance.getEntriesByType('resource')
+      .map((e) => e.name || '').find((u) => u.includes('/node_modules/.vite/deps/pinia.js?v='));
+    if (!piniaUrl) throw new Error('页面里没有 pinia 资源 —— 挂载那一步没成功');
+    const P = await import(piniaUrl);
+    P.setActivePinia(window.__pinia);
+    const m = await import('/src/stores/useImagePreview.ts');
+    m.useImagePreviewStore().overlayMounted = true;
+    return true;
   };
   H.text = () => document.body.innerText || '';
   H.el = (sel) => {
@@ -4132,7 +4151,8 @@ async function runAccent(cdp, url) {
   const read = await cdp.eval(
     "(() => {" +
       "  const root = document.documentElement;" +
-      "  const prev = root.style.getPropertyValue('--gosslan-primary');" +
+      "  const tokenKeys = ['--gosslan-primary','--gosslan-primary-hover','--gosslan-primary-active','--gosslan-primary-light','--gosslan-on-primary'];" +
+      "  const savedTokens = tokenKeys.map((k) => [k, root.style.getPropertyValue(k)]);" +
       // ⚠️ 先把外观钉到浅色再量：首帧深色由 theme-boot.js 的 matchMedia 决定
       //    （深色系统，或前一段在 localStorage 里留下的 dark 模式）—— 不钉住时
       //    before/active 读到的就是暗档，「亮色：填充…」与「两档外观不会撞成同一个数」
@@ -4158,6 +4178,7 @@ async function runAccent(cdp, url) {
       "  for (const k of ['--gosslan-primary', '--gosslan-primary-hover', '--gosslan-primary-active', '--gosslan-primary-light']) {" +
       "    inline[k] = root.style.getPropertyValue(k);" +
       "  }" +
+      "  for (const k of tokenKeys) { if (k !== '--gosslan-primary') root.style.removeProperty(k); }" +
       "  const out = {" +
       "    wasDark," +
       "    inline," +
@@ -4195,7 +4216,7 @@ async function runAccent(cdp, url) {
       "    })()," +
       "  };" +
       "  if (wasDark) root.classList.add('dark');" +
-      "  root.style.setProperty('--gosslan-primary', prev);" +
+      "  for (const [k, v] of savedTokens) { if (v) root.style.setProperty(k, v); else root.style.removeProperty(k); }" +
       "  return out;" +
       "})()",
   );
@@ -4677,7 +4698,9 @@ async function main() {
      * （macOS overlay=0 / headless=正数，:1062/:4918）。
      */
     const headless = process.env.GOSSLAN_PROBE_HEADLESS !== "0";
+    const gpu = process.env.GOSSLAN_PROBE_GPU === "1";
     if (!headless) console.log("· 启动参数：headed（GOSSLAN_PROBE_HEADLESS=0）—— 可量真实动画，但会弹窗口");
+    if (gpu) console.log("· 启动参数：GPU 合成（GOSSLAN_PROBE_GPU=1）—— 用于空闲 CPU 与动画成本读数");
     // 桌面口径：imgzoom 要求 ≥1440×900（覆盖层按视口定位），默认 1200×900 不够宽。
     // 只影响 headed 的窗口尺寸；headless 仍由 Emulation.setDeviceMetricsOverride 定视口。
     const windowSize = process.env.GOSSLAN_PROBE_WINDOW || "1200,900";
@@ -4685,7 +4708,7 @@ async function main() {
       ...(headless ? ["--headless=new"] : [`--window-size=${windowSize}`]),
       ...(noSandbox ? ["--no-sandbox"] : []),
       `--remote-debugging-port=${CDP_PORT}`, `--user-data-dir=${profile}`,
-      "--no-first-run", "--no-default-browser-check", "--disable-gpu", "about:blank",
+      "--no-first-run", "--no-default-browser-check", ...(gpu ? [] : ["--disable-gpu"]), "about:blank",
       // 反后台化四件（2026-11-03 工具层修复）：headless=new 在 macOS 上是真窗口，宿主切换
       // 激活后第 3 次加载起整页 vis=hidden ⇒ rAF 停发 ⇒ 所有 await rAF 的判据 45s 假红
       // （实测：单段跑全绿、作第二段必红、死点随段内 rAF 位置漂移）。这四个旗标让渲染层
@@ -7192,6 +7215,15 @@ async function runScrollSwitch(cdp, url) {
   );
   check("ChatWindow 挂得起来（切换段的入口）",
     !!mounted && mounted.ok === true, "install ok", JSON.stringify(mounted));
+  await cdp.eval(`(async () => {
+    const piniaUrl = performance.getEntriesByType('resource')
+      .map((e) => e.name || '').find((u) => u.includes('/node_modules/.vite/deps/pinia.js?v='));
+    const P = await import(piniaUrl);
+    P.setActivePinia(window.__pinia);
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    useAppStore().chatStyle.fontSize = 'md';
+  })()`);
+  await sleep(300);
   await cdp.eval("window.__probe.seedDevice('dev-me')");
 
   const ready = await cdp.eval(`(async () => {
@@ -10688,6 +10720,7 @@ async function rosterChecks(cdp, url) {
       await cdp.hover(pt.x, pt.y);
       await sleep(150);
       if (await cdp.eval("!!document.querySelector('[data-reaction-roster]')")) {
+        await sleep(250); // 等 gosslan-popover-in 入场缩放收尾，再量最终几何
         return { pt, tries: k, via: "mouse", log: await cdp.eval("window.__probe.chipLog()") };
       }
     }
@@ -10896,6 +10929,9 @@ async function rosterChecks(cdp, url) {
   }
   // ⚠️ 位置有讲究：必须排在上面那两组**反向对照**之后 —— mount() 会重新导航，
   //   插在中途会把对照赖以生存的「右列那一页」换掉（实测：撤平移那条读成 -473px）。
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 800, height: 800, deviceScaleFactor: 1, mobile: false,
+  });
   check("多颗：挂出一条带 12 颗回应的消息", await mount("peer-a", false, MANY), "install 成功");
   // 长名字必须**先在 store 的名字表里**：`nicknameOf` 查不到会把 id 落成
   // 「未知成员 + 后四位」，下面三条量的就会是那段短兜底文案（探针失真，不是界面错）。
@@ -10954,7 +10990,8 @@ async function rosterChecks(cdp, url) {
   check("多颗：贴右那颗的名单**往左长**（名单右缘就是胶囊右缘，右缘不越界）",
     r2.ok === true && !!chipR && Math.abs(r2.right - chipR.right) <= 2 && r2.overRight <= 0,
     "|名单.right - 胶囊.right| <= 2 且 右溢 <= 0",
-    "名单 right=" + r2.right + " 胶囊 right=" + (chipR && chipR.right) + " 右溢 " + r2.overRight);
+    "名单 right=" + r2.right + " 胶囊 right=" + (chipR && chipR.right) + " 右溢 " + r2.overRight
+      + " align=" + r2.align + " side=" + r2.side + " width=" + r2.width);
   // 宽度按名字长短**伸缩**（用户 2026-10-07：「框框是固定长度，名字不够长后面有空白」）。
   // 这一条是**两颗互证**的：同一块面板、短名字那颗必须明显窄于长名字那颗 ——
   // 只要宽度是写死的，两个读数就相等，这条当场红。所以它不需要额外的反面对照。
@@ -14058,7 +14095,10 @@ async function runFlicker(cdp, url) {
     const T = await import('/src/i18n/index.ts');
     const want = T.t('msg.cleaned');
     const host = document.getElementById('probe-host');
-    const leaves = [...host.querySelectorAll('*')].filter((el) => el.children.length === 0 && el.textContent.trim() === want);
+    // MessageFileBubble 把提示渲染成 "· {{ note }}"（元信息行用中点分隔）：
+    // 只等值比 want 会漏掉**真实存在**的那行字 ⇒ 判据红、后面两条一起假红（实测踩过）。
+    const norm = (s) => s.trim().replace(/^[\u00b7\u2022-]+/, '').trim();
+    const leaves = [...host.querySelectorAll('*')].filter((el) => el.children.length === 0 && norm(el.textContent) === want);
     return { want, found: leaves.length };
   })()`);
   check("闪烁探针：「已被清理」已经出现在文件卡片里（说明探测确实跑过）",
@@ -14067,7 +14107,8 @@ async function runFlicker(cdp, url) {
     const T = await import('/src/i18n/index.ts');
     const want = T.t('msg.cleaned');
     const host = document.getElementById('probe-host');
-    const find = () => [...host.querySelectorAll('*')].find((el) => el.children.length === 0 && el.textContent.trim() === want);
+    const norm = (s) => s.trim().replace(/^[\u00b7\u2022-]+/, '').trim();
+    const find = () => [...host.querySelectorAll('*')].find((el) => el.children.length === 0 && norm(el.textContent) === want);
     const leaf = find();
     if (!leaf) return { ok: false, why: 'note-not-found' };
     // 只观测**元信息那一行**（扩展名 · 体积 · 已被清理）：无关刷新不该动它一个字。
@@ -16309,6 +16350,11 @@ async function runAmbient(cdp, url) {
     surfaces && surfaces.ok === true && surfaces.items.every((i) => i.alpha >= 0.95),
     "至少 2 个承载面 / 全部 ≥0.95", JSON.stringify(surfaces));
 
+  const inactiveSpinnerAnimations = await cdp.eval(`(() => [...document.querySelectorAll('.receipt-layer[data-active="false"] .spinner-icon')]
+    .filter((el) => el.getAnimations().length > 0).length)()`);
+  check("ambient：非当前回执层的隐藏 spinner 不运行", inactiveSpinnerAnimations === 0,
+    "inactive receipt spinner animations=0", JSON.stringify({ inactiveSpinnerAnimations }));
+
   // ── ⑨ 空闲 30 s CPU（渲染进程 TaskDuration 增量）──────────────
   await cdp.send("Performance.enable").catch(() => {});
   const task = async () => {
@@ -16325,6 +16371,15 @@ async function runAmbient(cdp, url) {
   check("ambient：空闲 30 s 渲染进程 CPU < 1%（30 s 内 ≤300 ms）",
     idleMs != null && idleMs <= 300, "≤300 ms / 30 s（<1%）",
     JSON.stringify({ idleCpuMs: idleMs, idlePct }));
+
+  await setAmbient("off", null);
+  await sleep(500);
+  const offBefore = await task();
+  await sleep(30_000);
+  const offAfter = await task();
+  const offIdleMs = offBefore == null || offAfter == null ? null : Math.round(offAfter - offBefore);
+  console.log("  ℹ ambient 关闭档空闲 30 s → " + JSON.stringify({ idleCpuMs: offIdleMs,
+    idlePct: offIdleMs == null ? null : Number((offIdleMs / 30_000 * 100).toFixed(2)) }));
 
   // ── ⑩ 滚动 1.2 s：drift vs off（p50 不得比 baseline 差超 2 ms）────
   const scrollRun = async (label) => {
@@ -16829,18 +16884,26 @@ async function runLogs(cdp, url) {
   const shotWide = await cdp.send("Page.captureScreenshot", { format: "png" });
   fs.writeFileSync(path.join(logsShots, "desktop-1200x760-detail.png"), Buffer.from(shotWide.data, "base64"));
 
-  // 窄窗回退：同一份详情在窄档（≤ 767px）落到画板的底部条
+  // 详情断点是「360px 列表 + 300px 详情能否并排」=660px，不是全站移动断点 767px。
+  // 700~767px 仍应保留右侧详情；只有真正放不下时才退底部条。
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 720, height: 760, deviceScaleFactor: 1, mobile: false });
+  await sleep(400);
+  const medium = await cdp.eval(`(() => {
+    const d = document.querySelector('[data-log-detail]');
+    return { placement: d ? d.getAttribute('data-log-detail') : null, w: window.innerWidth };
+  })()`);
+  check("日志详情面板 720px：仍可并排，不退底部条", medium.placement === "side" && medium.w === 720,
+    "placement=side @720", JSON.stringify(medium));
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 640, height: 760, deviceScaleFactor: 1, mobile: false });
   await sleep(400);
   const narrow = await cdp.eval(`(() => {
     const d = document.querySelector('[data-log-detail]');
     return { placement: d ? d.getAttribute('data-log-detail') : null, w: window.innerWidth };
   })()`);
-  check("日志详情面板窄窗回退：窄档（720px ≤ 767）从右侧改为底部条，不把日志列挤到不可用",
-    narrow.placement === "bottom" && narrow.w === 720,
-    "placement=bottom @720", JSON.stringify(narrow));
+  check("日志详情面板窄窗回退：640px 放不下并排时落底部条", narrow.placement === "bottom" && narrow.w === 640,
+    "placement=bottom @640", JSON.stringify(narrow));
   const shotNarrow = await cdp.send("Page.captureScreenshot", { format: "png" });
-  fs.writeFileSync(path.join(logsShots, "mobile-720x760-detail.png"), Buffer.from(shotNarrow.data, "base64"));
+  fs.writeFileSync(path.join(logsShots, "mobile-640x760-detail.png"), Buffer.from(shotNarrow.data, "base64"));
   await cdp.send("Emulation.clearDeviceMetricsOverride");
   await sleep(300);
 
@@ -18136,8 +18199,8 @@ async function runGroupFiles(cdp, url) {
     const q = window.__qc && window.__qc.getQueryCache().find({ queryKey: ['groupFiles', ${JSON.stringify(gid)}] });
     return q ? { status: q.state.status, hasData: Array.isArray(q.state.data) && q.state.data.length > 0 } : null;
   })()`);
-  const fire = async () => {
-    await cdp.eval("window.__gf.emit()");
+  const fire = async (gid = "g2") => {
+    await cdp.eval(`window.__gf.emit({ conv_id: ${JSON.stringify(`group:${gid}`)} })`);
     await sleep(700);
   };
 
@@ -18188,6 +18251,13 @@ async function runGroupFiles(cdp, url) {
     s.calls.length === before + 1 && s.calls[s.calls.length - 1] === "g2",
     `calls +1（${before} → ${before + 1}）且最后一条是 g2`,
     JSON.stringify({ calls: s.calls }));
+
+  const beforeUnattributed = s.calls.length;
+  await cdp.eval("window.__gf.emit()");
+  await sleep(100);
+  check("无载荷文件事件不抛错，也不盲刷当前群",
+    (await info()).calls.length === beforeUnattributed,
+    "calls 不变", JSON.stringify({ calls: (await info()).calls }));
 
   // 刷新失败：旧清单必须留着（走 warning banner），缓存状态变 error。
   await cdp.eval("window.__gf.fail = true");
@@ -18609,6 +18679,13 @@ async function runContactFilter(cdp, url) {
   await cdp.settled();
   await sleep(3_000);
   await cdp.eval(PAGE_FIXTURE);
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = window.__TAURI_INTERNALS__ || {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = window.__TAURI_EVENT_PLUGIN_INTERNALS__ || { unregisterListener: () => {} };
+  })()`);
   const mounted = await cdp.eval(
     "window.__probe.install(" + JSON.stringify("/src/components/ConversationList.vue") + ", '', "
     + JSON.stringify(JSON.stringify({ view: "contacts" })) + ")");
@@ -19969,18 +20046,8 @@ async function runPaneFade(cdp, url) {
     "html.is-mobile", String(isMobile));
   if (!isMobile) return;
 
-  const animIds = [];
-  cdp.on("Animation.animationStarted", (p) => {
-    const a = p && p.animation;
-    if (a && a.type === "CSSTransition") animIds.push(a.id);
-  });
   await cdp.send("Animation.enable").catch(() => {});
 
-  const pushConv = `(async () => {
-    const R = await import('/src/router/main.ts');
-    void R.mainRouter.push({ name: 'conversation', params: { convId: 'peer-demo' } });
-    return true;
-  })()`;
   const backToChats = `(async () => {
     const host = document.getElementById('probe-host');
     const aside = host.querySelector('aside.ambient-canvas'), main = host.querySelector('main');
@@ -19994,26 +20061,39 @@ async function runPaneFade(cdp, url) {
 
   /** 起一次真实转场，把过渡按**平移进度** e 冻住（缓动前段很快，按时间来会偏到 0.95）。 */
   const freezeAt = async (e) => {
-    let ids = [];
-    for (let attempt = 0; attempt < 2 && ids.length === 0; attempt++) {
-      animIds.length = 0;
-      await cdp.send("Animation.setPlaybackRate", { playbackRate: 0.05 }).catch(() => {});
-      await cdp.eval(pushConv);
-      for (let i = 0; i < 40 && animIds.length === 0; i++) await sleep(50);
-      await sleep(600);
-      ids = [...new Set(animIds)];
-      if (ids.length === 0) {
-        await cdp.send("Animation.setPlaybackRate", { playbackRate: 1 }).catch(() => {});
-        await cdp.eval(backToChats);
+    const found = await cdp.eval(`(async () => {
+      const targetAnimations = () => {
+        const host = document.getElementById('probe-host');
+        const aside = host && host.querySelector('aside.ambient-canvas');
+        const main = host && host.querySelector('main');
+        return document.getAnimations().filter((a) => a.effect &&
+          (a.effect.target === aside || a.effect.target === main));
+      };
+      for (const a of document.getAnimations()) a.playbackRate = 0.05;
+      await (async () => {
+        const R = await import('/src/router/main.ts');
+        void R.mainRouter.push({ name: 'conversation', params: { convId: 'peer-demo' } });
+      })();
+      let animations = [];
+      for (let i = 0; i < 100 && animations.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        animations = targetAnimations();
       }
+      window.__paneAnimations = animations;
+      for (const a of animations) a.pause();
+      return animations.length;
+    })()`);
+    if (!found) {
+      await cdp.eval(backToChats);
+      return null;
     }
-    if (ids.length === 0) return null;
-    await cdp.send("Animation.setPaused", { animations: ids, paused: true }).catch(() => {});
     let lo = 0;
     let hi = DUR;
     for (let i = 0; i < 9; i++) {
       const mid = (lo + hi) / 2;
-      await cdp.send("Animation.seekAnimations", { animations: ids, currentTime: mid }).catch(() => {});
+      await cdp.eval(`(() => {
+        for (const a of window.__paneAnimations || []) a.currentTime = ${mid};
+      })()`);
       await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       const p = await cdp.eval(`(() => {
         const aside = document.getElementById('probe-host').querySelector('aside.ambient-canvas');
@@ -20045,7 +20125,7 @@ async function runPaneFade(cdp, url) {
         pts,
       };
     })()`);
-    return { pose, ids };
+    return { pose, count: found };
   };
 
   const sample = async (points) => {
@@ -20106,8 +20186,10 @@ async function runPaneFade(cdp, url) {
     await sleep(120);
     const b = await sample(fr.pose.pts);
     const d = diffOf(a.hexes, b.hexes);
-    await cdp.send("Animation.setPlaybackRate", { playbackRate: 1 }).catch(() => {});
-    await cdp.send("Animation.releaseAnimations", { animations: fr.ids }).catch(() => {});
+    await cdp.eval(`(() => {
+      for (const a of window.__paneAnimations || []) { a.playbackRate = 1; a.play(); }
+      window.__paneAnimations = [];
+    })()`);
     await cdp.eval(backToChats);
     return { ...fr.pose, ...d, shot: shotName };
   };
@@ -20752,7 +20834,7 @@ async function runListMetrics(cdp, url) {
     await sleep(700);
   };
 
-  const bootPanel = async (cmp, stubExpr, width, height) => {
+  const bootPanel = async (cmp, stubExpr, width, height, readyText) => {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: width + 60, height: height + 60, deviceScaleFactor: 1, mobile: false }).catch(() => {});
     await cdp.send("Page.navigate", { url });
     await cdp.settled();
@@ -20769,7 +20851,17 @@ async function runListMetrics(cdp, url) {
       h.style.overflow = 'hidden';
       return true;
     })()`);
-    await sleep(500);
+    const ready = await cdp.eval(`(async () => {
+      const host = document.getElementById('probe-host');
+      const expected = ${JSON.stringify(readyText)};
+      for (let i = 0; i < 100; i++) {
+        if (host && host.innerText.includes(expected)) return true;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return false;
+    })()`);
+    if (!ready) throw new Error(`${cmp} 数据行未在 10s 内就绪：${readyText}`);
+    await sleep(200);
     return mounted;
   };
 
@@ -20895,7 +20987,7 @@ async function runListMetrics(cdp, url) {
       { id: "l2", name: "产品文档", url: "https://docs.example.com", source: "url:https://backup.example.com/links.json", remoteUrl: "https://docs.example.com" },
       { id: "l3", name: "设计规范", url: "https://design.example.com", source: "user", remoteUrl: "" },
     ];
-    const mountedLinks = await bootPanel("/src/components/LinksList.vue", `window.__probe.linksStore(${JSON.stringify(links)})`, 360, 700);
+    const mountedLinks = await bootPanel("/src/components/LinksList.vue", `window.__probe.linksStore(${JSON.stringify(links)})`, 360, 700, "公司内网");
     out.links = await page(MEASURE_PANEL);
     fs.writeFileSync(outFile, JSON.stringify(out, null, 2));
     const L = out.links;
@@ -20925,7 +21017,7 @@ async function runListMetrics(cdp, url) {
       { id: "f1", msg_id: "m1", conv_id: "c0", sender_id: "peer-1", kind: "text", content: "收藏的文本：核对列表排版。", ts: now - 90_000, favorited_at: now - 60_000, media_path: null, media_size: 0, available: true },
       { id: "f2", msg_id: "m2", conv_id: "c0", sender_id: "peer-1", kind: "file", content: JSON.stringify({ name: "季度报告.pdf", path: "/tmp/a.pdf", size: 2048, subtype: "file" }), ts: now - 120_000, favorited_at: now - 120_000, media_path: "/tmp/a.pdf", media_size: 2048, available: true },
     ];
-    const mountedFav = await bootPanel("/src/components/FavoritePanel.vue", `window.__probe.stubApi('listFavorites', ${JSON.stringify(favs)})`, 420, 700);
+    const mountedFav = await bootPanel("/src/components/FavoritePanel.vue", `window.__probe.stubApi('listFavorites', ${JSON.stringify(favs)})`, 420, 700, "收藏的文本");
     out.favorites = await page(MEASURE_PANEL);
     fs.writeFileSync(outFile, JSON.stringify(out, null, 2));
     const F = out.favorites;
@@ -23761,7 +23853,8 @@ async function runSettingsMobile(cdp, url) {
           });
         }
       }
-      const inner = card.closest('[data-settings-scroll]');
+      const settingsScroll = card.closest('[data-settings-scroll]');
+      const inner = settingsScroll?.querySelector('.n-scrollbar-container') ?? settingsScroll;
       const readAt = () => +card.getBoundingClientRect().left.toFixed(1);
       const atTop = readAt();
       // ⚠️ 非空转：隔离安装里网络段的异步数据是桩，页面可能根本不够高 ⇒ 滚不动 ⇒
@@ -25901,25 +25994,48 @@ async function runContextGuard(cdp, url) {
      */
     const clipReady = await cdp.eval(`(() => {
       window.__copied = null;
+      // 三个替身各自往这里记一笔：判据红的时候能分清"应用没调复制"与"调了但替身没接住"。
+      window.__copyRoute = [];
       const c = navigator.clipboard;
       if (c && typeof c.write === 'function') {
         c.write = async (items) => {
           try {
             const item = items && items[0];
-            if (item && item.types && item.types.indexOf('text/plain') >= 0) {
-              const blob = await item.getType('text/plain');
-              window.__copied = await blob.text();
+            const types = (item && item.types) ? [...item.types] : [];
+            window.__copyRoute.push({ api: 'write', types });
+            if (types.indexOf('text/plain') >= 0) {
+              const raw = await item.getType('text/plain');
+              // VueUse 走 new ClipboardItem({ "text/plain": 字符串 })，这引擎里 getType
+              // 回的不一定是带 .text() 的 Blob（实测 TypeError: blob.text is not a function
+              // 被下面的 catch 静默吞掉 ⇒ 六条复制判据假红，红的是替身不是应用）。
+              const ctor = Object.prototype.toString.call(raw);
+              let text = null;
+              if (typeof raw === 'string') text = raw;
+              else if (raw && typeof raw.text === 'function') text = await raw.text();
+              else if (raw && typeof raw.arrayBuffer === 'function') text = new TextDecoder().decode(await raw.arrayBuffer());
+              window.__copyRoute.push({ api: 'write', resolved: ctor, got: text !== null });
+              if (text !== null) window.__copied = text;
             }
-          } catch (_e) { /* 读不到就保持 null，让判据红 */ }
+          } catch (e) {
+            window.__copyRoute.push({ api: 'write', error: String(e && e.message || e) });
+          }
           return undefined;
         };
       }
       if (c && typeof c.writeText === 'function') {
-        c.writeText = async (text) => { window.__copied = String(text); };
+        c.writeText = async (text) => {
+          window.__copyRoute.push({ api: 'writeText' });
+          window.__copied = String(text);
+        };
       }
       document.execCommand = (cmd) => {
         if (String(cmd).toLowerCase() === 'copy') {
-          const ta = document.querySelector('textarea');
+          // VueUse legacyCopy 把临时 textarea **追加到 body 末尾**再删掉；页面里另有
+          // 常驻 textarea（输入框/其它浮层）时 querySelector 取到的是**第一个**，
+          // 记录的就是别人的内容（实测：__copied 恒为 null/空 ⇒ 六条复制判据全红）。
+          const all = [...document.querySelectorAll('textarea')];
+          const ta = all[all.length - 1];
+          window.__copyRoute.push({ api: 'execCommand', textareas: all.length });
           if (ta) window.__copied = ta.value;
         }
         return true;
@@ -26010,7 +26126,12 @@ async function runContextGuard(cdp, url) {
       if ((await menuState()).open) await closeMenu();
       return hit;
     };
-    const copied = () => cdp.eval("window.__copied");
+    let lastCopyRoute = [];
+    const copied = async () => {
+      const r = await cdp.eval(`(() => ({ text: window.__copied, route: (window.__copyRoute || []).slice() }))()`);
+      lastCopyRoute = r.route;
+      return r.text;
+    };
     const selectText = (mode) => cdp.eval(`(() => {
       const root = document.querySelector('#probe-host .gosslan-selectable');
       if (!root) return null;
@@ -26154,7 +26275,7 @@ async function runContextGuard(cdp, url) {
     const selValue = await copied();
     check("点「复制选中内容」：剪贴板里只有选中的那段，不是整条消息",
       copiedSel === true && selValue === part.text && selValue !== dmProps.message.content,
-      "copied == 选中文本", JSON.stringify({ copiedSel, selValue, part: part && part.text }));
+      "copied == 选中文本", JSON.stringify({ copiedSel, selValue, route: lastCopyRoute, part: part && part.text }));
 
     await clearSel();
     const bubbleDm = await rectOf("#probe-host .gosslan-bubble-text");
@@ -26167,7 +26288,7 @@ async function runContextGuard(cdp, url) {
     const msgValue = await copied();
     check("无选区时「复制消息」仍复制整条内容",
       copiedMsg === true && msgValue === dmProps.message.content,
-      "copied == 整条内容", JSON.stringify({ copiedMsg, msgValue }));
+      "copied == 整条内容", JSON.stringify({ copiedMsg, msgValue, route: lastCopyRoute }));
 
     // 选区在打开菜单后被清掉：点入口仍复制右键那一刻的快照。
     await mountOne(dmProps);
@@ -26178,7 +26299,7 @@ async function runContextGuard(cdp, url) {
     const snapValue = await copied();
     check("打开菜单后选区被改写/清空：仍复制右键那一刻的快照（不读 live 选区）",
       copiedSnap === true && snapValue === snap.text,
-      "copied == 右键时快照", JSON.stringify({ snapValue, snap: snap && snap.text }));
+      "copied == 右键时快照", JSON.stringify({ snapValue, snap: snap && snap.text, route: lastCopyRoute }));
 
     // 跨节点选区（正文 + 链接 + 正文）：toString 仍是完整文本。
     const linkProps = {
@@ -26198,7 +26319,7 @@ async function runContextGuard(cdp, url) {
     const crossValue = await copied();
     check("跨节点选区复制：链接前后两段都在，不丢不重",
       copiedCross === true && crossValue === linkProps.message.content,
-      "copied == 完整文本", JSON.stringify({ copiedCross, crossValue }));
+      "copied == 完整文本", JSON.stringify({ copiedCross, crossValue, route: lastCopyRoute }));
 
     // ── 3) 连续右键不同消息：菜单上下文与选区归属不串 ──
     if ((await menuState()).open) await closeMenu();
@@ -26247,7 +26368,7 @@ async function runContextGuard(cdp, url) {
     const bValue = await copied();
     check("连续右键·消息 B 的「复制消息」复制的是 B（上下文没有串到 A）",
       copiedB === true && bValue === "第二条消息：也右键我。",
-      "copied == B 的内容", JSON.stringify({ bValue }));
+      "copied == B 的内容", JSON.stringify({ bValue, route: lastCopyRoute }));
     // 在 B 里选中 → 右键 B：出现复制选中，且复制的是 B 的那段。
     const bSel = await cdp.eval(`(() => {
       const root = document.querySelectorAll('#probe-host .gosslan-selectable')[1];
@@ -26270,7 +26391,7 @@ async function runContextGuard(cdp, url) {
     const bSelValue = await copied();
     check("连续右键·消息 B 选中后复制选中：结果是 B 的选区",
       copiedBSel === true && bSelValue === bSel.text && bSelValue !== bValue,
-      "copied == B 选区", JSON.stringify({ bSelValue, bSelText: bSel && bSel.text, bValue }));
+      "copied == B 选区", JSON.stringify({ bSelValue, bSelText: bSel && bSel.text, bValue, route: lastCopyRoute }));
 
     // ───────────────────────── 移动端视口 ─────────────────────────
     await clearSel();
@@ -27760,7 +27881,12 @@ async function runPreviewWindow(cdp, url) {
     });
     await sleep(45);
   }
-  await sleep(700);
+  const sampleDeadline = Date.now() + 3_000;
+  while (Date.now() < sampleDeadline) {
+    const ticks = await cdp.eval("window.__pwTick || 0");
+    if (ticks >= 30) break;
+    await sleep(50);
+  }
   await cdp.eval("window.__pwRun = false; true");
   const trace = await cdp.eval("window.__pwTrace");
   console.log("  · previewwin ticks:", await cdp.eval("window.__pwTick || 0"));
@@ -28963,6 +29089,7 @@ async function runLeak(cdp, url) {
     const seed = await cdp.eval(`(async () => {
       const { useChatStore } = await import('/src/stores/useChatStore.ts');
       const chat = useChatStore();
+      window.__leak.store = chat;
       const makeRows = (conv, seedN, n) => {
         const out = [];
         for (let i = 0; i < n; i += 1) {
@@ -29004,10 +29131,8 @@ async function runLeak(cdp, url) {
       // 不同会话上，DOM 509 vs 528、监听器 313 vs 322 —— 差的 9 个是"这个会话渲染了更多行"，
       // 不是泄漏（2026-11-05 真红过一次）。终点不一致时，"监听器不增长"量到的是更换会话的内容差。
       const idx = 1 + (i % 5);
-      await cdp.eval(`(async () => {
-        const { useChatStore } = await import('/src/stores/useChatStore.ts');
-        useChatStore().activeConv = window.__leak.convs[${idx}];
-      })()`);
+      // 复用已加载的 store；每次返回未引用的动态 import Promise 会被长跑 GC 回收。
+      await cdp.eval(`window.__leak.store.activeConv = window.__leak.convs[${idx}];`);
       await sleep(120);
     }
     await sleep(400);
@@ -29390,6 +29515,7 @@ async function runTaskCard(cdp, url) {
 
   const mount = async (props) => {
     await cdp.eval(`window.__probe.install('/src/components/TodoCardBubble.vue', '', ${JSON.stringify(JSON.stringify(props))})`);
+    await cdp.eval("window.__probe.previewOverlay()");
     await sleep(1_200); // 缩略图那一族是"字节后到"的：先 mount 再等一次取字节的 promise
   };
   const text = () => cdp.eval("window.__probe.text()");
@@ -30989,7 +31115,7 @@ async function runInputPanels(cdp, url) {
   await realClick(emojiBtn);
   await sleep(250);
   const pick = await cdp.eval(`(() => {
-    const b = document.querySelector('[data-emoji-panel] button');
+    const b = document.querySelector('[data-emoji-panel] [data-emoji-cell]');
     if (!b) return null;
     const r = b.getBoundingClientRect();
     return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };

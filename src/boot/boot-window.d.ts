@@ -10,5 +10,7 @@ declare global {
     __gosslan_app_ready?: boolean;
     /** 是否已经显示过错误卡（避免内联兜底与 TS 版重复渲染）。 */
     __gosslan_boot_failed?: boolean;
+    /** 主窗口启动分段读数，供生产诊断核对 coreReady/routeReady/fullReady。 */
+    __gosslan_startup_phases__?: Array<{ phase: string; atMs: number }>;
   }
 }

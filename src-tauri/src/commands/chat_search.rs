@@ -165,39 +165,37 @@ struct SearchMeta {
 
 impl SearchMeta {
     fn prefetch(s: &AppState, conv_ids: &[String], sender_ids: &[String]) -> Self {
-        let mut conv = std::collections::HashMap::new();
-        let mut sender = std::collections::HashMap::new();
-        {
+        let nickname = s.nickname.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut meta = {
             let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-            for c in conv_ids {
-                conv.insert(c.clone(), conversation_meta_locked(&dbc, s, c));
-            }
-            for sid in sender_ids {
-                if sid == &s.device_id {
-                    sender.insert(
-                        sid.clone(),
-                        s.nickname.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                    );
-                } else if let Some((name, _)) = db::get_friend(&dbc, sid) {
-                    sender.insert(sid.clone(), name);
-                }
-            }
-        }
+            prefetch_meta_from_db(
+                &dbc,
+                &s.device_id,
+                &s.self_display_name(),
+                s.self_avatar(),
+                &nickname,
+                conv_ids,
+                sender_ids,
+            )
+        };
         // 非好友（群内陌生人 / 已删好友）回落 peers 昵称 —— db 锁已释放，两锁不叠加。
         {
             let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
             for sid in sender_ids {
-                if sender.contains_key(sid) {
+                if meta.sender.contains_key(sid) {
                     continue;
                 }
                 if let Some(p) = peers.get(sid) {
                     if !p.nickname.is_empty() {
-                        sender.insert(sid.clone(), p.nickname.clone());
+                        meta.sender.insert(sid.clone(), p.nickname.clone());
                     }
                 }
             }
         }
-        Self { conv, sender }
+        Self {
+            conv: meta.conv,
+            sender: meta.sender,
+        }
     }
 
     fn conv_meta(&self, conv_id: &str) -> (String, String, Option<String>) {
@@ -216,25 +214,181 @@ impl SearchMeta {
     }
 }
 
-/// 会话的显示名 / 类型 / 头像（群聊与单聊各取一处，与其它列表口径一致）。
-/// 锁内版：Connection 由调用方（批量预取）提供，本函数不再自己抢锁。
-fn conversation_meta_locked(
+fn prefetch_meta_from_db(
     dbc: &rusqlite::Connection,
-    s: &AppState,
-    conv_id: &str,
-) -> (String, String, Option<String>) {
-    // 「和自己聊天」的会话 id 就是本机 device_id（见 `insert_self_message`）
-    if conv_id == s.device_id {
-        return (s.self_display_name(), "single".to_string(), s.self_avatar());
-    }
-    if let Some(group_id) = conv_id.strip_prefix("group:") {
-        if let Some(g) = db::get_group(dbc, group_id) {
-            return (g.name, "group".to_string(), None);
+    device_id: &str,
+    self_name: &str,
+    self_avatar: Option<String>,
+    nickname: &str,
+    conv_ids: &[String],
+    sender_ids: &[String],
+) -> SearchMeta {
+    let mut conv = std::collections::HashMap::new();
+    let mut sender = std::collections::HashMap::new();
+    let mut friend_ids: Vec<String> = conv_ids
+        .iter()
+        .filter(|id| id.as_str() != device_id && !id.starts_with("group:"))
+        .cloned()
+        .chain(
+            sender_ids
+                .iter()
+                .filter(|id| id.as_str() != device_id)
+                .cloned(),
+        )
+        .collect();
+    friend_ids.sort();
+    friend_ids.dedup();
+    let group_ids: Vec<String> = conv_ids
+        .iter()
+        .filter_map(|id| id.strip_prefix("group:").map(str::to_string))
+        .collect();
+    if !friend_ids.is_empty() {
+        let marks = std::iter::repeat("?").take(friend_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Ok(mut stmt) = dbc.prepare(&format!(
+            "SELECT device_id, nickname, avatar FROM friends WHERE device_id IN ({marks})"
+        )) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(friend_ids.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (id, name, avatar) = row;
+                    if sender_ids.contains(&id) {
+                        sender.insert(id.clone(), name.clone());
+                    }
+                    if conv_ids.contains(&id) {
+                        conv.insert(id, (name, "single".into(), avatar));
+                    }
+                }
+            }
         }
-        return (conv_id.to_string(), "group".to_string(), None);
     }
-    match db::get_friend(dbc, conv_id) {
-        Some((name, avatar)) => (name, "single".to_string(), avatar),
-        None => (conv_id.to_string(), "single".to_string(), None),
+    if !group_ids.is_empty() {
+        let marks = std::iter::repeat("?").take(group_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Ok(mut stmt) = dbc.prepare(&format!(
+            "SELECT id, name FROM groups WHERE id IN ({marks})"
+        )) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(group_ids.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    let (id, name) = row;
+                    conv.insert(format!("group:{id}"), (name, "group".into(), None));
+                }
+            }
+        }
+    }
+    for id in conv_ids {
+        if conv.contains_key(id) {
+            continue;
+        }
+        if id == device_id {
+            conv.insert(id.clone(), (self_name.into(), "single".into(), self_avatar.clone()));
+        } else {
+            let kind = if id.starts_with("group:") {
+                "group"
+            } else {
+                "single"
+            };
+            conv.insert(id.clone(), (id.clone(), kind.into(), None));
+        }
+    }
+    for sid in sender_ids {
+        if sid == device_id {
+            sender.insert(sid.clone(), nickname.into());
+        }
+    }
+    SearchMeta { conv, sender }
+}
+
+#[cfg(test)]
+mod search_meta_batch_tests {
+    use super::prefetch_meta_from_db;
+    use rusqlite::Connection;
+
+    #[test]
+    fn batched_search_meta_matches_point_lookups_with_two_in_queries() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        conn.execute_batch(
+            "
+            INSERT INTO friends(device_id,nickname,avatar,added_at)
+              VALUES ('friend','好友','avatar',1),('stranger','陌生人',NULL,1);
+            INSERT INTO groups(id,name,creator,created_at)
+              VALUES ('g','群名','me',1),('unused','没命中','me',1);
+        ",
+        )
+        .unwrap();
+        let convs = vec![
+            "me".into(),
+            "friend".into(),
+            "group:g".into(),
+            "missing".into(),
+            "group:gone".into(),
+        ];
+        let senders = vec![
+            "me".into(),
+            "friend".into(),
+            "stranger".into(),
+            "unknown".into(),
+        ];
+        let meta = prefetch_meta_from_db(
+            &conn,
+            "me",
+            "我",
+            Some("self-avatar".into()),
+            "昵称",
+            &convs,
+            &senders,
+        );
+        assert_eq!(
+            meta.conv_meta("me"),
+            ("我".into(), "single".into(), Some("self-avatar".into()))
+        );
+        assert_eq!(
+            meta.conv_meta("friend"),
+            ("好友".into(), "single".into(), Some("avatar".into()))
+        );
+        assert_eq!(
+            meta.conv_meta("group:g"),
+            ("群名".into(), "group".into(), None)
+        );
+        assert_eq!(
+            meta.conv_meta("missing"),
+            ("missing".into(), "single".into(), None)
+        );
+        assert_eq!(
+            meta.conv_meta("group:gone"),
+            ("group:gone".into(), "group".into(), None)
+        );
+        assert_eq!(meta.sender_name("me"), "昵称");
+        assert_eq!(meta.sender_name("friend"), "好友");
+        assert_eq!(meta.sender_name("stranger"), "陌生人");
+        assert_eq!(meta.sender_name("unknown"), "unknown");
+        let src = include_str!("chat_search.rs");
+        let body = src
+            .split("fn prefetch_meta_from_db(")
+            .nth(1)
+            .unwrap()
+            .split(
+                "
+}
+",
+            )
+            .next()
+            .unwrap();
+        assert!(
+            !body.contains("db::get_group"),
+            "批量预取不许退回重型 get_group"
+        );
+        assert_eq!(body.matches(" WHERE device_id IN (").count(), 1);
+        assert_eq!(body.matches(" WHERE id IN (").count(), 1);
     }
 }

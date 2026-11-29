@@ -79,6 +79,32 @@ pub fn use_native_titlebar(window: &tauri::WebviewWindow) {
         }
     }
     center_traffic_lights(ns_window);
+    install_traffic_light_observers(window);
+}
+
+/// Tauri 的窗口事件由 AppKit 主线程派发；resize/move 已覆盖全屏切换引起的布局变化。
+#[cfg(target_os = "macos")]
+fn install_traffic_light_observers(window: &tauri::WebviewWindow) {
+    let event_window = window.clone();
+    let callback_window = window.clone();
+    event_window.on_window_event(move |event| {
+        if !matches!(
+            event,
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_)
+        ) {
+            return;
+        }
+        let Ok(raw) = callback_window.ns_window() else {
+            return;
+        };
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: 回调来自仍存活的 NSWindow，AppKit 要求在主线程访问。
+        let ns_window: &objc2_app_kit::NSWindow =
+            unsafe { &*(raw as *mut objc2_app_kit::NSWindow) };
+        center_traffic_lights(ns_window);
+    });
 }
 
 /// AppKit 标准标题栏高度（points）。macOS 11+ 三颗键默认在这个 28pt 条里居中 ⇒ 中心距顶 14pt。
@@ -103,13 +129,16 @@ const APP_TITLEBAR_H: f64 = 40.0;
 /// 调用时机：`use_native_titlebar` 设完 styleMask 后一次；`set_traffic_lights_hidden(false)`
 /// 重新显示时再一次 —— AppKit 在 resize / 重新布局后会把键的 frame 复位到默认位置。
 #[cfg(target_os = "macos")]
+fn traffic_light_y(frame_height: f64) -> Option<f64> {
+    (APP_TITLEBAR_H > APPKIT_TITLEBAR_H)
+        .then(|| APPKIT_TITLEBAR_H - APP_TITLEBAR_H / 2.0 - frame_height / 2.0)
+}
+
+#[cfg(target_os = "macos")]
 fn center_traffic_lights(ns_window: &objc2_app_kit::NSWindow) {
     use objc2_app_kit::NSWindowButton;
     use objc2_foundation::NSPoint;
 
-    if APP_TITLEBAR_H <= APPKIT_TITLEBAR_H {
-        return;
-    }
     for button in [
         NSWindowButton::CloseButton,
         NSWindowButton::MiniaturizeButton,
@@ -117,8 +146,9 @@ fn center_traffic_lights(ns_window: &objc2_app_kit::NSWindow) {
     ] {
         if let Some(btn) = ns_window.standardWindowButton(button) {
             let frame = btn.frame();
-            let y = APPKIT_TITLEBAR_H - APP_TITLEBAR_H / 2.0 - frame.size.height / 2.0;
-            btn.setFrameOrigin(NSPoint::new(frame.origin.x, y));
+            if let Some(y) = traffic_light_y(frame.size.height) {
+                btn.setFrameOrigin(NSPoint::new(frame.origin.x, y));
+            }
         }
     }
 }
@@ -189,4 +219,37 @@ pub fn apply_rounded_corners(window: &tauri::WebviewWindow, dark: bool) -> Resul
     }
 
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traffic_light_layout_is_absolute_and_idempotent() {
+        let first = traffic_light_y(14.0).expect("当前标题栏高于 AppKit 默认条");
+        assert_eq!(traffic_light_y(14.0), Some(first));
+        assert_eq!(first, APPKIT_TITLEBAR_H - APP_TITLEBAR_H / 2.0 - 7.0);
+    }
+
+    #[test]
+    fn every_decorated_window_observes_resize_and_fullscreen() {
+        let src = include_str!("macos_window.rs");
+        let prod = src
+            .split_once("#[cfg(all(test")
+            .map(|(p, _)| p)
+            .unwrap_or(src);
+        assert!(prod.contains("window.on_window_event"));
+        assert!(prod.contains("tauri::WindowEvent::Resized(_)"));
+        assert!(prod.contains("tauri::WindowEvent::Moved(_)"));
+        assert!(prod.contains("install_traffic_light_observers(window)"));
+        let center = prod
+            .split("fn center_traffic_lights")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .unwrap_or_default();
+        assert!(!center.contains("setHidden"), "重排不许改变 hidden 状态");
+        let gutted = prod.replace("install_traffic_light_observers(window)", "");
+        assert!(!gutted.contains("install_traffic_light_observers(window)"));
+    }
 }

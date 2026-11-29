@@ -104,12 +104,31 @@ test("图片按载荷 w/h 预留，且预览 URL 到达前不先渲染文件卡"
   assert.match(bubble, /imageBubbleBox\(props\.width, props\.height\)/);
 });
 
-test("窗口 resize 防抖到拖完，并按锚点恢复（滚动内容不跳）", () => {
+test("窗口 resize 与容器 RO 共用防抖锚点恢复器（滚动内容不跳、不双恢复）", () => {
   const src = read("src/components/VirtualList.vue");
-  assert.match(src, /RESIZE_SETTLE_MS/, "resize 必须防抖");
-  assert.match(src, /if \(!resizeAnchor\) resizeAnchor = getAnchor\(\)/, "拖动开始时记锚点");
-  assert.match(src, /scrollToAnchor\(anchor\.key, anchor\.offset, anchor\.top\)/, "trailing 后按锚点恢复");
-  assert.match(src, /if \(resizeTimer\) window\.clearTimeout\(resizeTimer\)/, "卸载要清计时器");
+  assert.match(src, /createRemeasurePreservingAnchor\(\{/, "真实宽度变化必须走公共恢复器");
+  assert.match(src, /readAnchor: getAnchor/, "拖动开始时记锚点");
+  assert.match(src, /restoreAnchor: \(anchor\) => \{\s*void nextTick\(\(\) => \{\s*let attempts = 0;/, "估算落位后必须按真实 DOM 校正，并允许锚点行晚一到两帧渲染");
+  assert.match(src, /if \(\+\+attempts < 3\) requestAnimationFrame\(correct\)/, "校正最多三帧，不得留下长期轮询");
+  assert.match(src, /node\.getBoundingClientRect\(\)\.top - el\.getBoundingClientRect\(\)\.top - anchor\.offset/, "变高消息按真实 DOM 偏移恢复，不能只信估算值");
+  assert.doesNotMatch(src, /restoreAnchor:[\s\S]*?scrollToAnchor\(/, "重测恢复不得留下长期轮询抢滚动");
+  assert.match(src, /remeasure\.observeWidth\(el\.clientWidth\)/, "容器 RO 必须把真实宽度交给恢复器");
+  assert.match(src, /function onWindowResize\(\) \{\s*suppressTransient\(\);\s*remeasure\.schedule\(\);/, "window resize 与 RO 共用同一入口");
+  assert.match(src, /remeasure\.cancel\(\)/, "卸载要清公共计时器");
+  assert.doesNotMatch(src, /resizeTimer|resizeAnchor/, "不得保留第二套双恢复实现");
+});
+
+test("原地前插仍触发边缘监听，并用变化前锚点做一次 post-flush 校正", () => {
+  const src = read("src/components/VirtualList.vue");
+  assert.match(src, /function itemsEdgeSource\(\)[\s\S]*?props\.items\.length[\s\S]*?props\.items\[0\][\s\S]*?props\.items\[props\.items\.length - 1\]/,
+    "数组身份不变时也要感知长度与首尾变化");
+  assert.match(src, /watch\(\s*itemsEdgeSource,/, "pre-flush 必须监听边缘而不是数组引用");
+  assert.match(src, /watch\(itemsEdgeSource, onItemsChanged, \{ flush: "post" \}\)/, "post-flush 必须接住同一次前插");
+  assert.match(src, /pendingPrependAnchor = anchor \? \{ key: anchor\.key, offset: anchor\.offset \} : null/,
+    "必须在库改写 scrollTop 前留住变化前锚点");
+  assert.match(src, /reissuePrependAnchor\(pendingPrependAnchor\.key, pendingPrependAnchor\.offset\)/,
+    "spacer 提交后必须按原消息身份再校正一次");
+  assert.doesNotMatch(src, /watch\(\s*\(\) => props\.items,/, "不能退回只监听数组引用");
 });
 
 test("代码高亮移出首帧：Worker + 纯文本兜底 + 主题全局一份", () => {

@@ -87,24 +87,232 @@ pub async fn copy_file_to_clipboard(path: String) -> Result<(), String> {
 /// 读取剪贴板里的文件路径列表（CF_HDROP）。空列表表示剪贴板里没有真实文件
 /// （截图 / 网页图片是位图数据，不是文件）。供输入框粘贴时区分「粘贴文件」与「粘贴图片」。
 #[tauri::command(async)]
-pub async fn read_clipboard_file_paths() -> Result<Vec<String>, String> {
+pub async fn read_clipboard_file_paths(
+    app: tauri::AppHandle,
+) -> Result<Vec<String>, String> {
     // 同 `copy_file_to_clipboard`：读剪贴板也可能被别的程序占住（这条在粘贴路径上，每按一次 Ctrl+V 打一次）。
-    tokio::task::spawn_blocking(read_clipboard_file_paths_blocking)
+    tokio::task::spawn_blocking(move || read_clipboard_file_paths_blocking(app))
         .await
         .map_err(|e| format!("剪贴板读取被线程池中断: {e}"))
 }
 
-fn read_clipboard_file_paths_blocking() -> Vec<String> {
+fn read_clipboard_file_paths_blocking(app: tauri::AppHandle) -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
+        let _ = app;
         // 读不到（格式不符 / 被占用）一律按"无文件"处理，前端回退到图片粘贴分支。
         let paths: Vec<String> =
             clipboard_win::get_clipboard(clipboard_win::formats::FileList).unwrap_or_default();
         paths
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
+        macos_clipboard_file_paths_on_main_thread(&app)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = app;
         Vec::new()
+    }
+}
+
+/// 纯解析：只接受存在且 canonicalize 后仍是普通文件的 URL 路径，去重并保持首次顺序。
+/// 目录、失效路径、非 file URL 都在这里被剔除。
+#[cfg(any(target_os = "macos", test))]
+fn normalize_clipboard_file_paths(paths: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(file) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !file.is_file() {
+            continue;
+        }
+        let Some(key) = file.to_str().map(str::to_string) else {
+            continue;
+        };
+        if seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn macos_clipboard_file_paths_on_main_thread(app: &tauri::AppHandle) -> Vec<String> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let read_urls = || {
+        // SAFETY: generalPasteboard/pasteboardItems 只在 AppKit 主线程读取。
+        unsafe {
+            let pasteboard: objc2::rc::Retained<objc2::runtime::NSObject> =
+                objc2::msg_send![objc2::class!(NSPasteboard), generalPasteboard];
+            let items: objc2::rc::Retained<objc2_foundation::NSArray<objc2::runtime::NSObject>> =
+                objc2::msg_send![&*pasteboard, pasteboardItems];
+            let file_type = objc2_foundation::NSString::from_str("public.file-url");
+            let mut paths = Vec::new();
+            for index in 0..items.count() {
+                let item = items.objectAtIndex(index);
+                let Some(data): Option<objc2::rc::Retained<objc2_foundation::NSData>> =
+                    objc2::msg_send![&*item, dataForType: &*file_type]
+                else {
+                    continue;
+                };
+                let bytes = data.to_vec();
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                let Some(url) = objc2_foundation::NSURL::URLWithString(
+                    &objc2_foundation::NSString::from_str(text),
+                ) else {
+                    continue;
+                };
+                if url.isFileURL() {
+                    if let Some(path) = url.path() {
+                        paths.push(path.to_string());
+                    }
+                }
+            }
+            paths
+        }
+    };
+
+    let is_main = unsafe { objc2::msg_send![objc2::class!(NSThread), isMainThread] };
+    if is_main {
+        return normalize_clipboard_file_paths(read_urls());
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let app = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let _ = tx.send(read_urls());
+        })
+        .is_err()
+    {
+        return Vec::new();
+    }
+    rx.recv_timeout(Duration::from_secs(3))
+        .ok()
+        .map(normalize_clipboard_file_paths)
+        .unwrap_or_default()
+}
+
+#[tauri::command(async)]
+pub async fn normalize_heic_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || normalize_heic_path_blocking(app, path))
+        .await
+        .map_err(|e| format!("HEIC 转换被线程池中断: {e}"))?
+}
+
+fn normalize_heic_path_blocking(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let source = std::path::Path::new(&path);
+        if !crate::macos_heic::is_heic_path(source) {
+            return Ok(path);
+        }
+        let cache = heic_cache_dir(&app)?;
+        let output = crate::macos_heic::convert_heic_to_jpeg(source, &cache)
+            .map_err(|e| e.to_string())?;
+        Ok(output.to_string_lossy().into_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        let is_heic = std::path::Path::new(&path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "heic" | "heif"));
+        if is_heic {
+            Err("当前系统不支持 HEIC/HEIF 转码，请先转换为 JPEG/PNG".into())
+        } else {
+            Ok(path)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn heic_cache_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("无法定位应用缓存目录: {e}"))?
+        .join("heic-conversions");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建 HEIC 缓存目录: {e}"))?;
+    Ok(dir)
+}
+
+#[tauri::command(async)]
+pub async fn convert_heic_data_url(
+    app: tauri::AppHandle,
+    data_url: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || convert_heic_data_url_blocking(app, data_url))
+        .await
+        .map_err(|e| format!("HEIC 转换被线程池中断: {e}"))?
+}
+
+fn convert_heic_data_url_blocking(
+    app: tauri::AppHandle,
+    data_url: String,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    let (meta, payload) = data_url
+        .split_once(',')
+        .ok_or_else(|| "HEIC data URL 格式无效".to_string())?;
+    let meta = meta.to_ascii_lowercase();
+    if !(meta.starts_with("data:image/heic") || meta.starts_with("data:image/heif"))
+        || !meta.ends_with(";base64")
+    {
+        return Err("不是 HEIC/HEIF base64 data URL".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|e| format!("HEIC base64 解码失败: {e}"))?;
+    if bytes.len() as u64 > MAX_OUTGOING_IMAGE_BYTES {
+        return Err(crate::error_codes::coded(
+            crate::error_codes::IMAGE_TOO_LARGE,
+            format!("HEIC 图片过大（{} 字节）", bytes.len()),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let root = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("无法定位应用数据目录: {e}"))?;
+        let cache = heic_cache_dir(&app)?;
+        let dir = root
+            .join("heic-tmp")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("无法创建 HEIC 临时目录: {e}"))?;
+        let result = (|| {
+            let source = dir.join("input.heic");
+            std::fs::write(&source, &bytes)
+                .map_err(|e| format!("无法写入 HEIC 临时文件: {e}"))?;
+            let output = crate::macos_heic::convert_heic_to_jpeg(&source, &cache)
+                .map_err(|e| format!("HEIC 转 JPEG 失败: {e}"))?;
+            let jpeg = std::fs::read(output)
+                .map_err(|e| format!("无法读取转换后的 JPEG: {e}"))?;
+            Ok(format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(jpeg)
+            ))
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, bytes);
+        Err("当前系统不支持 HEIC/HEIF 转码，请先转换为 JPEG/PNG".into())
     }
 }
 

@@ -30,6 +30,9 @@ import { installAmbient } from "@/utils/ambient";
 import { installReducedTransparency } from "@/utils/reducedTransparency";
 import NaiveRoot from "@/components/ui/NaiveRoot";
 import { vPressRipple } from "@/directives/pressRipple";
+import { startupPhases } from "./startupPhases";
+
+export { startupPhases } from "./startupPhases";
 
 // ---------------- 前端异常上报（必须在挂载之前注册） ----------------
 // 为什么需要它：界面上"点了没反应"最常见的原因就是**一次 JS 异常** —— 渲染或事件处理里
@@ -92,9 +95,8 @@ export function installDocumentTitle() {
 let bootDismissed = false;
 
 /**
- * 撤掉首屏骨架（淡出后移除）。三处触发：入口挂载完成（见 `mountAuxWindow`）、
- * 主窗口 `App.vue` 在真实数据就绪后派发的 `gosslan:app-ready`、以及兜底定时器。
- * 兜底必须留着：初始化异常时也不能把骨架永久挡在界面上。
+ * 撤掉首屏骨架（淡出后移除）。主窗口在 routeReady 撤除，独立窗口在挂载后撤除，
+ * 启动失败窗口在降级内容就绪后撤除。10 秒兜底只覆盖外壳从未挂上的情况。
  */
 export function dismissBoot() {
   if (bootDismissed) return;
@@ -235,12 +237,16 @@ export function revealMainWindow() {
   });
 }
 
-/** 主窗口：挂载 + 显示。骨架由 `App.vue` 在数据就绪后派发 `gosslan:app-ready` 撤除。 */
-export function mountMainWindow(app: App) {
+/** 主窗口：外壳挂载即可交互，骨架在 routeReady 撤除，不再等全量历史。 */
+export async function mountMainWindow(app: App) {
   installBootDismissal();
   installDocumentTitle();
   app.mount("#app");
   revealMainWindow();
+  await nextTick();
+  startupPhases.mark("routeReady");
+  window.dispatchEvent(new Event("gosslan:route-ready"));
+  dismissBoot();
 }
 
 /**

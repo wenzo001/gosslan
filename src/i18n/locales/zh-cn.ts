@@ -806,6 +806,7 @@ export const zhCN: MessageDict = {
   "chat.composer.imageUnsupported": "不支持这种图片格式（{type}），请改用 PNG/JPEG/GIF/WebP",
   "chat.composer.imageDuplicate": "这张图片已经在待发送列表里",
   "chat.composer.imageReadFail": "读取粘贴的图片失败",
+  "chat.composer.heicConvertFail": "HEIC/HEIF 转 JPEG 失败，请先手动转换后再发送",
 
   // ---- 消息 ----
   "msg.image": "[图片]",

@@ -237,7 +237,10 @@ pub fn message_gating(conn: &Connection, msg_id: &str) -> Option<(String, u32)> 
         .ok()
         .flatten();
     let (kind, content) = row?;
-    Some((kind.clone(), crate::protocol::extra_required_features(&kind, &content)))
+    Some((
+        kind.clone(),
+        crate::protocol::extra_required_features(&kind, &content),
+    ))
 }
 
 pub fn count_messages(conn: &Connection, conv_id: &str) -> i64 {
@@ -272,8 +275,8 @@ pub fn get_messages(
             seq: r.get(8)?,
             status: r.get(9)?,
             mention_targets: decode_mention_targets(r.get(10)?),
-                local_id: r.get(11)?,
-                fail_code: r.get(12)?,
+            local_id: r.get(11)?,
+            fail_code: r.get(12)?,
         })
     })?;
     Ok(rows.filter_map(|r| r.ok()).collect())
@@ -292,33 +295,45 @@ pub fn get_todo_messages_for_conns(
     conn: &Connection,
     conv_ids: &[String],
 ) -> Result<Vec<MessageRecord>> {
-    let mut out = Vec::new();
-    for conv_id in conv_ids {
-        let mut stmt = conn.prepare(
-            "SELECT id, msg_id, conv_id, sender_id, receiver_id, kind, content, ts, seq, status, mention_targets, local_id, fail_code
-             FROM messages WHERE conv_id = ?1 AND kind IN ('todo', 'todo_update', 'todo_reply')
-             ORDER BY seq ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![conv_id], |r| {
-            Ok(MessageRecord {
-                id: r.get(0)?,
-                msg_id: r.get(1)?,
-                conv_id: r.get(2)?,
-                sender_id: r.get(3)?,
-                receiver_id: r.get(4)?,
-                kind: crate::protocol::display_kind(&r.get::<_, String>(5)?),
-                content: r.get(6)?,
-                ts: r.get(7)?,
-                seq: r.get(8)?,
-                status: r.get(9)?,
-            mention_targets: decode_mention_targets(r.get(10)?),
-                local_id: r.get(11)?,
-                fail_code: r.get(12)?,
-            })
-        })?;
-        out.extend(rows.filter_map(|r| r.ok()));
+    if conv_ids.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    let placeholders = std::iter::repeat("?").take(conv_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT id, msg_id, conv_id, sender_id, receiver_id, kind, content, ts, seq, status, mention_targets, local_id, fail_code
+         FROM messages WHERE conv_id IN ({placeholders}) AND kind IN ('todo', 'todo_update', 'todo_reply')
+         ORDER BY seq ASC, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(conv_ids.iter()), |r| {
+        Ok(MessageRecord {
+            id: r.get(0)?,
+            msg_id: r.get(1)?,
+            conv_id: r.get(2)?,
+            sender_id: r.get(3)?,
+            receiver_id: r.get(4)?,
+            kind: crate::protocol::display_kind(&r.get::<_, String>(5)?),
+            content: r.get(6)?,
+            ts: r.get(7)?,
+            seq: r.get(8)?,
+            status: r.get(9)?,
+            mention_targets: decode_mention_targets(r.get(10)?),
+            local_id: r.get(11)?,
+            fail_code: r.get(12)?,
+        })
+    })?;
+    let mut by_input = vec![Vec::new(); conv_ids.len()];
+    for row in rows.flatten() {
+        for (position, id) in conv_ids.iter().enumerate() {
+            if id == &row.conv_id {
+                by_input[position].push(row.clone());
+            }
+        }
+    }
+    // 与旧逐会话版本一致：重复输入会重复返回该会话的全量任务行。
+    Ok(by_input.into_iter().flatten().collect())
 }
 
 /// 取「最新一页」：一次查询拿到会话尾部的 `limit` 条，返回顺序与 `get_messages` 一致（正序）。
@@ -357,8 +372,8 @@ pub fn get_latest_messages(
             seq: r.get(8)?,
             status: r.get(9)?,
             mention_targets: decode_mention_targets(r.get(10)?),
-                local_id: r.get(11)?,
-                fail_code: r.get(12)?,
+            local_id: r.get(11)?,
+            fail_code: r.get(12)?,
         })
     })?;
     let mut out: Vec<MessageRecord> = rows.filter_map(|r| r.ok()).collect();
@@ -710,7 +725,11 @@ pub fn list_pending_message_operations(
 
     // 两个队列各按自己的时间倒序取过前 `limit` 条，合并后必须再按全局时间倒序截一次，
     // 否则"最近 200 条"会变成"最近的 200 条单聊 + 最近的 200 条群聊"（口径不同）。
-    ops.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.msg_id.cmp(&b.msg_id)));
+    ops.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.msg_id.cmp(&b.msg_id))
+    });
     ops.truncate(limit.max(0) as usize);
     Ok(ops)
 }
@@ -781,16 +800,29 @@ mod message_ops_tests {
         assert_eq!(dm.peer_id.as_deref(), Some("p1"), "1:1 的目标是对端");
         assert!(dm.group_id.is_none());
         assert_eq!(dm.waiting_for, 1, "1:1 恒为一个人在等");
-        assert_eq!(dm.preview.as_deref(), Some("晚上七点老地方见"), "文本给正文截断");
+        assert_eq!(
+            dm.preview.as_deref(),
+            Some("晚上七点老地方见"),
+            "文本给正文截断"
+        );
         assert!(dm.can_cancel, "还在队列里的单聊行必须可取消");
         assert!(!dm.some_delivered, "单聊没有「部分成员」这回事");
 
         let grp = ops.iter().find(|o| o.msg_id == "m2").unwrap();
         assert_eq!(grp.group_id.as_deref(), Some("g1"), "群消息的目标是群");
-        assert!(grp.peer_id.is_none(), "群消息没有单个对端（按成员各自一行队列）");
-        assert_eq!(grp.waiting_for, 1, "只剩 b 一个人没收到（c/d 已是 delivered）");
+        assert!(
+            grp.peer_id.is_none(),
+            "群消息没有单个对端（按成员各自一行队列）"
+        );
+        assert_eq!(
+            grp.waiting_for, 1,
+            "只剩 b 一个人没收到（c/d 已是 delivered）"
+        );
         assert!(grp.can_cancel, "还有 pending 行 ⇒ 取消剩余成员必须成立");
-        assert!(grp.some_delivered, "c/d 的 delivered 行必须被数出来（不能恒为 false）");
+        assert!(
+            grp.some_delivered,
+            "c/d 的 delivered 行必须被数出来（不能恒为 false）"
+        );
         assert!(
             grp.preview.is_none(),
             "merge 的 content 是 JSON 载荷 ⇒ 宁可不给，让界面按 kind 说类型，别把机器格式上屏"
@@ -807,8 +839,11 @@ mod message_ops_tests {
     fn group_partial_delivery_is_listed_and_the_rest_can_be_cancelled() {
         let conn = mem();
         ins_msg(&conn, "gm", "group:g1", "text", "群里等回复", 10);
-        conn.execute("UPDATE messages SET status='delivered' WHERE msg_id='gm'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE messages SET status='delivered' WHERE msg_id='gm'",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO group_outbox(msg_id, group_id, peer_id, payload, created_at, status)
              VALUES('gm', 'g1', 'a', '{}', 10, 'delivered')",
@@ -820,7 +855,10 @@ mod message_ops_tests {
         let ops = list_pending_message_operations(&conn, MESSAGE_OPS_LIMIT).unwrap();
         let row = ops.iter().find(|o| o.msg_id == "gm").unwrap();
         assert_eq!(row.waiting_for, 1, "还剩 1 个成员没收到");
-        assert!(row.can_cancel, "还有 pending 行 ⇒ 取消必须成立（旧实现答「已送达」是真缺陷）");
+        assert!(
+            row.can_cancel,
+            "还有 pending 行 ⇒ 取消必须成立（旧实现答「已送达」是真缺陷）"
+        );
         assert!(row.some_delivered, "状态要能说「部分成员已收到」");
 
         assert_eq!(
@@ -831,7 +869,9 @@ mod message_ops_tests {
             }
         );
         let status: String = conn
-            .query_row("SELECT status FROM messages WHERE msg_id='gm'", [], |r| r.get(0))
+            .query_row("SELECT status FROM messages WHERE msg_id='gm'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(status, "partial_cancelled");
         assert!(
@@ -848,8 +888,11 @@ mod message_ops_tests {
     fn delivered_dm_with_stale_outbox_row_is_not_listed() {
         let conn = mem();
         ins_msg(&conn, "dm", "p1", "text", "已经送达", 10);
-        conn.execute("UPDATE messages SET status='delivered' WHERE msg_id='dm'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE messages SET status='delivered' WHERE msg_id='dm'",
+            [],
+        )
+        .unwrap();
         ins_dm(&conn, "dm", 11);
         let ops = list_pending_message_operations(&conn, MESSAGE_OPS_LIMIT).unwrap();
         assert!(ops.is_empty(), "状态已终态的单聊行必须从任务列表里消失");
@@ -862,9 +905,15 @@ mod message_ops_tests {
         ins_dm(&conn, "orphan", 30);
         let ops = list_pending_message_operations(&conn, MESSAGE_OPS_LIMIT).unwrap();
         assert_eq!(ops.len(), 1, "消息行没了也要看得见这条还堵着");
-        assert_eq!(ops[0].kind, "text", "读不到 kind 时退回最中性的取值，不编一个图标");
+        assert_eq!(
+            ops[0].kind, "text",
+            "读不到 kind 时退回最中性的取值，不编一个图标"
+        );
         assert!(ops[0].preview.is_none(), "没有正文可给");
-        assert!(!ops[0].can_cancel, "取消命令会回 NotFound，不许给一颗注定失败的按钮");
+        assert!(
+            !ops[0].can_cancel,
+            "取消命令会回 NotFound，不许给一颗注定失败的按钮"
+        );
     }
 
     /// 合并后的排序与截断必须是**全局**的：各队列自己取前 N 条再拼起来，
@@ -892,7 +941,9 @@ mod message_ops_tests {
             "limit 截的是全局最近的行"
         );
         assert!(
-            list_pending_message_operations(&conn, 0).unwrap().is_empty(),
+            list_pending_message_operations(&conn, 0)
+                .unwrap()
+                .is_empty(),
             "limit=0 必须是空集，不能忽略参数返回全量"
         );
     }
@@ -915,7 +966,10 @@ mod message_ops_tests {
             PREVIEW_MAX_CHARS + 1,
             "恰好 40 个字 + 一个省略号（窗口取 41 是为了知道「后面还有没有」）：{p:?}"
         );
-        assert!(p.ends_with('…'), "被截断必须说出来，不能看起来像原文：{p:?}");
+        assert!(
+            p.ends_with('…'),
+            "被截断必须说出来，不能看起来像原文：{p:?}"
+        );
         assert!(
             !p.contains('\u{FFFD}'),
             "不该出现替换符（出现了就说明切在字符中间）：{p:?}"
@@ -923,13 +977,15 @@ mod message_ops_tests {
     }
 }
 
-
 /// 按 msg_id 取完整消息记录（需要跨字段判断时用；今天只有 `network/file/receive.rs::resume_receive` 认领续传用它）。
 pub fn get_message_record(conn: &Connection, msg_id: &str) -> Option<MessageRecord> {
     get_message_record_checked(conn, msg_id).ok().flatten()
 }
 
-pub fn get_message_record_checked(conn: &Connection, msg_id: &str) -> Result<Option<MessageRecord>> {
+pub fn get_message_record_checked(
+    conn: &Connection,
+    msg_id: &str,
+) -> Result<Option<MessageRecord>> {
     conn.query_row(
         "SELECT id, msg_id, conv_id, sender_id, receiver_id, kind, content, ts, seq, status, mention_targets, local_id, fail_code
          FROM messages WHERE msg_id = ?1",
@@ -1113,9 +1169,7 @@ pub fn cancel_queued_message(conn: &Connection, msg_id: &str) -> Result<MessageC
         .optional()?;
     match direct_cancel_verdict(status.as_deref()) {
         DirectCancelVerdict::NotFound => return Ok(MessageCancelOutcome::NotFound),
-        DirectCancelVerdict::AlreadyDelivered => {
-            return Ok(MessageCancelOutcome::AlreadyDelivered)
-        }
+        DirectCancelVerdict::AlreadyDelivered => return Ok(MessageCancelOutcome::AlreadyDelivered),
         DirectCancelVerdict::Allowed => {}
     }
     // 队列行必须在**状态之前**删：先写 cancelled 再删的话，中间那一刻的 Ack 仍能命中
@@ -1573,7 +1627,10 @@ mod ack_delivery_tests {
         // ① 重复 Ack（1:1）：第二次没有队列行可命中 ⇒ false，状态不回退、不重复 emit。
         seed(&conn, "m1", "peer-a");
         assert!(ack_delivered(&conn, "m1", "peer-a").unwrap());
-        assert!(!ack_delivered(&conn, "m1", "peer-a").unwrap(), "重复 Ack 必须返回 false");
+        assert!(
+            !ack_delivered(&conn, "m1", "peer-a").unwrap(),
+            "重复 Ack 必须返回 false"
+        );
         assert_eq!(status(&conn, "m1"), "delivered");
         assert_eq!(outbox_rows(&conn, "m1"), 0);
 
@@ -1722,7 +1779,6 @@ pub fn fill_message_sha256(conn: &Connection, msg_id: &str, sha256: &str) -> Res
     )?;
     Ok(true)
 }
-
 
 /// 发送文件气泡的 `size` 回填为**实际发出去的字节数**。
 ///
@@ -1928,16 +1984,26 @@ mod resend_requeue_tests {
             [],
         )
         .unwrap();
-        assert_eq!(requeue_message_for_resend(&conn, "f2", "p1", "{}").unwrap(), 1);
+        assert_eq!(
+            requeue_message_for_resend(&conn, "f2", "p1", "{}").unwrap(),
+            1
+        );
         assert_eq!(status_of(&conn, "f2"), "sending");
-        assert_eq!(outbox_n(&conn, "f2"), 1, "outbox.msg_id 是 UNIQUE：重发不许插第二行");
+        assert_eq!(
+            outbox_n(&conn, "f2"),
+            1,
+            "outbox.msg_id 是 UNIQUE：重发不许插第二行"
+        );
     }
 
     /// 一条不存在的消息：0，不报错（调用方据此说"已经不在了"）。
     #[test]
     fn an_unknown_message_writes_nothing() {
         let conn = mem();
-        assert_eq!(requeue_message_for_resend(&conn, "nope", "p1", "{}").unwrap(), 0);
+        assert_eq!(
+            requeue_message_for_resend(&conn, "nope", "p1", "{}").unwrap(),
+            0
+        );
         assert_eq!(outbox_n(&conn, "nope"), 0);
     }
 }
@@ -2023,14 +2089,7 @@ mod fail_code_tests {
     }
 
     /// 带自定内容与时间戳的插入（抖动要靠 content 才看得出来，`seed` 的 'hi' 不够）。
-    fn ins_gated(
-        conn: &Connection,
-        msg_id: &str,
-        conv: &str,
-        kind: &str,
-        content: &str,
-        ts: i64,
-    ) {
+    fn ins_gated(conn: &Connection, msg_id: &str, conv: &str, kind: &str, content: &str, ts: i64) {
         conn.execute(
             "INSERT INTO messages(msg_id, conv_id, sender_id, receiver_id, kind, content, ts, seq, status)
              VALUES(?1, ?2, 'me', 'peer', ?3, ?4, ?5, 1, 'sending')",
@@ -2063,7 +2122,10 @@ mod fail_code_tests {
         );
         assert_eq!(
             pair(&conn, "m1"),
-            ("failed".to_string(), Some(error_codes::SEND_RETRY_EXPIRED.to_string())),
+            (
+                "failed".to_string(),
+                Some(error_codes::SEND_RETRY_EXPIRED.to_string())
+            ),
             "failed 与原因必须同一次写落地，缺一个界面就只能猜"
         );
 
@@ -2097,7 +2159,10 @@ mod fail_code_tests {
         );
         assert_eq!(
             pair(&conn, "m2"),
-            ("failed".to_string(), Some(error_codes::SEND_PEER_DELETED.to_string())),
+            (
+                "failed".to_string(),
+                Some(error_codes::SEND_PEER_DELETED.to_string())
+            ),
             "0 行的写不许顺手动过那一格"
         );
     }
@@ -2115,13 +2180,8 @@ mod fail_code_tests {
 
         // Block 3：失败码由调用方给 —— 这里刻意用**另一个**码，证明它是实参而不是
         // 被落库层写死的 SEND_RETRY_EXPIRED（写死时这条断言就红）。
-        finalize_expired_message(
-            &conn,
-            "m3",
-            false,
-            error_codes::SEND_PEER_OFFLINE_EXPIRED,
-        )
-        .unwrap();
+        finalize_expired_message(&conn, "m3", false, error_codes::SEND_PEER_OFFLINE_EXPIRED)
+            .unwrap();
         assert_eq!(
             pair(&conn, "m3"),
             (
@@ -2130,7 +2190,9 @@ mod fail_code_tests {
             ),
         );
         let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM outbox WHERE msg_id = 'm3'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM outbox WHERE msg_id = 'm3'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(rows, 0, "同一事务里删行这一步不许因为加列而漏掉");
     }
@@ -2149,13 +2211,10 @@ mod fail_code_tests {
         )
         .unwrap();
 
-        assert!(finalize_blocked_message(
-            &conn,
-            "m5",
-            error_codes::SEND_KIND_UNSUPPORTED,
-            false
-        )
-        .unwrap());
+        assert!(
+            finalize_blocked_message(&conn, "m5", error_codes::SEND_KIND_UNSUPPORTED, false)
+                .unwrap()
+        );
         assert_eq!(
             pair(&conn, "m5"),
             (
@@ -2164,9 +2223,14 @@ mod fail_code_tests {
             ),
         );
         let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM outbox WHERE msg_id = 'm5'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM outbox WHERE msg_id = 'm5'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
-        assert_eq!(rows, 0, "判死后队列行必须同一事务删掉，否则 flush 会继续硬发");
+        assert_eq!(
+            rows, 0,
+            "判死后队列行必须同一事务删掉，否则 flush 会继续硬发"
+        );
     }
 
     /// 对偶：已经送达的行不许被"能力判死"改写（`WHERE status NOT IN (...)` 的硬终态语义
@@ -2175,13 +2239,10 @@ mod fail_code_tests {
     fn blocked_settlement_cannot_rewrite_an_already_terminal_row() {
         let conn = mem();
         seed(&conn, "m6", "reaction", "delivered");
-        assert!(!finalize_blocked_message(
-            &conn,
-            "m6",
-            error_codes::SEND_KIND_UNSUPPORTED,
-            false
-        )
-        .unwrap());
+        assert!(
+            !finalize_blocked_message(&conn, "m6", error_codes::SEND_KIND_UNSUPPORTED, false)
+                .unwrap()
+        );
         assert_eq!(
             pair(&conn, "m6"),
             ("delivered".to_string(), None),
@@ -2208,7 +2269,10 @@ mod fail_code_tests {
             .iter()
             .find(|o| o.msg_id == "r1")
             .expect("判死的静默动作必须进任务中心快照");
-        assert!(row.failed, "这一行必须标记为 failed，否则界面会把它说成排队中");
+        assert!(
+            row.failed,
+            "这一行必须标记为 failed，否则界面会把它说成排队中"
+        );
         assert_eq!(
             row.fail_code.as_deref(),
             Some(error_codes::SEND_KIND_UNSUPPORTED),
@@ -2224,19 +2288,23 @@ mod fail_code_tests {
     fn failed_remind_and_merge_are_visible_and_nudge_is_flagged() {
         let conn = mem();
         let ts = now_ms();
-        ins_gated(&conn, "n1", "peer", "remind", r#"{"target":"","nudge":true}"#, ts);
+        ins_gated(
+            &conn,
+            "n1",
+            "peer",
+            "remind",
+            r#"{"target":"","nudge":true}"#,
+            ts,
+        );
         ins_gated(&conn, "r1", "peer", "remind", r#"{"target":"m1"}"#, ts);
         ins_gated(&conn, "g1", "peer", "merge", "{}", ts);
         ins_gated(&conn, "x1", "group:g", "remind", r#"{"target":"m1"}"#, ts);
 
         for id in ["n1", "r1", "g1"] {
-            assert!(finalize_blocked_message(
-                &conn,
-                id,
-                error_codes::SEND_KIND_UNSUPPORTED,
-                false
-            )
-            .unwrap());
+            assert!(
+                finalize_blocked_message(&conn, id, error_codes::SEND_KIND_UNSUPPORTED, false)
+                    .unwrap()
+            );
         }
 
         let ops = list_pending_message_operations(&conn, 100).unwrap();
@@ -2245,11 +2313,17 @@ mod fail_code_tests {
         assert_eq!(nudge.kind, "remind");
         assert!(nudge.nudge, "抖动位必须单独带出来，界面才能说「窗口抖动」");
 
-        let plain = ops.iter().find(|o| o.msg_id == "r1").expect("强提醒必须可见");
+        let plain = ops
+            .iter()
+            .find(|o| o.msg_id == "r1")
+            .expect("强提醒必须可见");
         assert!(plain.failed);
         assert!(!plain.nudge, "普通强提醒不该被说成抖动");
 
-        let merge = ops.iter().find(|o| o.msg_id == "g1").expect("合并转发必须可见");
+        let merge = ops
+            .iter()
+            .find(|o| o.msg_id == "g1")
+            .expect("合并转发必须可见");
         assert!(merge.failed);
 
         assert!(
@@ -2262,7 +2336,14 @@ mod fail_code_tests {
     #[test]
     fn message_gating_reports_the_nudge_bit_and_tolerates_missing_rows() {
         let conn = mem();
-        ins_gated(&conn, "n2", "peer", "remind", r#"{"target":"","nudge":true}"#, 1);
+        ins_gated(
+            &conn,
+            "n2",
+            "peer",
+            "remind",
+            r#"{"target":"","nudge":true}"#,
+            1,
+        );
         assert_eq!(
             message_gating(&conn, "n2"),
             Some(("remind".to_string(), crate::protocol::CONTENT_FEATURE_NUDGE))
@@ -2293,13 +2374,23 @@ mod fail_code_tests {
         {
             let conn = Connection::open(&path).unwrap();
             let rows: i64 = conn
-                .query_row("SELECT COUNT(*) FROM outbox WHERE msg_id = 'q1'", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM outbox WHERE msg_id = 'q1'", [], |r| {
+                    r.get(0)
+                })
                 .unwrap();
-            assert_eq!(rows, 1, "重启后待发行必须还在（否则只能在内存里假装能补发）");
+            assert_eq!(
+                rows, 1,
+                "重启后待发行必须还在（否则只能在内存里假装能补发）"
+            );
             let kind: String = conn
-                .query_row("SELECT kind FROM messages WHERE msg_id = 'q1'", [], |r| r.get(0))
+                .query_row("SELECT kind FROM messages WHERE msg_id = 'q1'", [], |r| {
+                    r.get(0)
+                })
                 .unwrap();
-            assert_eq!(kind, "reaction", "kind 也必须跨重启读得回来，flush 协商靠它");
+            assert_eq!(
+                kind, "reaction",
+                "kind 也必须跨重启读得回来，flush 协商靠它"
+            );
         }
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
@@ -2321,8 +2412,14 @@ mod fail_code_tests {
         let by_id = get_message_record(&conn, "m4").expect("m4");
 
         for (name, rec) in [
-            ("get_messages", by_page.iter().find(|r| r.msg_id == "m4").unwrap()),
-            ("get_latest_messages", by_tail.iter().find(|r| r.msg_id == "m4").unwrap()),
+            (
+                "get_messages",
+                by_page.iter().find(|r| r.msg_id == "m4").unwrap(),
+            ),
+            (
+                "get_latest_messages",
+                by_tail.iter().find(|r| r.msg_id == "m4").unwrap(),
+            ),
             ("get_message_record", &by_id),
         ] {
             assert_eq!(
@@ -2349,15 +2446,14 @@ mod fail_code_tests {
         assert_eq!(
             error_codes::MESSAGE_FAIL_CODES.len(),
             19,
-            "档位变了要同步三处：前端表 `src/utils/fileFailReason.ts`、中英词典、以及这条长度钉"
-            // Block 3：`SEND_PEER_OFFLINE_EXPIRED` 与 `SEND_RETRY_EXPIRED` 拆开
-            //（真离线 vs 在线但送不到），前端各自一条带下一步的文案。
-            // 5.15.31 加了 `FILE_SEND_EXPIRED` / `FILE_SEND_GIVEUP`（原先只活在事件载荷里，
-            // 现在也会落进这一列，`FileJobEnd::fail_code`）；5.15.32 加了群文件那六格；
-            // 5.15.35 加接收收尾那四格（`FILE_RECEIVE_INCOMPLETE` / `FILE_INTEGRITY_FAILED`
-            // / `FILE_RECEIVE_WRITE_FAILED` / `FILE_RECEIVE_PLACE_FAILED`）—— 其中
-            // `FILE_INTEGRITY_FAILED` 是从 `logging.rs` **搬过来**的：中继与直连收的是同一个事实，
-            // 一个事实只许一个名字。按本仓口径，能落进这一列的码**必须**在这张表里。
+            "档位变了要同步三处：前端表 `src/utils/fileFailReason.ts`、中英词典、以及这条长度钉" // Block 3：`SEND_PEER_OFFLINE_EXPIRED` 与 `SEND_RETRY_EXPIRED` 拆开
+                                                                                                 //（真离线 vs 在线但送不到），前端各自一条带下一步的文案。
+                                                                                                 // 5.15.31 加了 `FILE_SEND_EXPIRED` / `FILE_SEND_GIVEUP`（原先只活在事件载荷里，
+                                                                                                 // 现在也会落进这一列，`FileJobEnd::fail_code`）；5.15.32 加了群文件那六格；
+                                                                                                 // 5.15.35 加接收收尾那四格（`FILE_RECEIVE_INCOMPLETE` / `FILE_INTEGRITY_FAILED`
+                                                                                                 // / `FILE_RECEIVE_WRITE_FAILED` / `FILE_RECEIVE_PLACE_FAILED`）—— 其中
+                                                                                                 // `FILE_INTEGRITY_FAILED` 是从 `logging.rs` **搬过来**的：中继与直连收的是同一个事实，
+                                                                                                 // 一个事实只许一个名字。按本仓口径，能落进这一列的码**必须**在这张表里。
         );
         for code in error_codes::MESSAGE_FAIL_CODES {
             assert!(

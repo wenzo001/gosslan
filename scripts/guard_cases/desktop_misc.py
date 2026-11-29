@@ -194,16 +194,16 @@ pub fn guard_case_fixture_db(
             return Some(path);
         }
     }
-    stored""",
-            """    if stored.is_some() {
-        return stored;
+    if sandboxed {""",
+            """    if let Some(stored) = stored {
+        return Some(stored);
     }
     if let Some(Ok(path)) = from_bookmark {
         if !path.is_empty() {
             return Some(path);
         }
     }
-    None""",
+    if sandboxed {""",
         )],
         cmd=cargo("test", "--lib", "user_dirs"),
         cwd=TAURI,

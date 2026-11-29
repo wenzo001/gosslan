@@ -21,6 +21,8 @@ import { classifyItemsChange } from "@/utils/scrollIntent";
 import { deferLayoutReadsFor, invalidatePreviewLayout } from "@/composables/usePreviewColumns";
 import { computeListBuffer } from "@/utils/listBuffer";
 import { gapAtBottom, shouldShowBackToLatest } from "@/utils/backToLatest";
+import { advanceBubbleCacheGeneration } from "@/utils/messageHeight";
+import { createRemeasurePreservingAnchor } from "@/utils/remeasurePreservingAnchor";
 
 const props = withDefaults(
   defineProps<{
@@ -619,22 +621,32 @@ let prevEdges: { first: string; last: string } | null = null;
  * 改为在 `computeScrollState`（每帧滚动/写入后都会跑）里持续更新，前插时直接用**变化前**那一份。
  */
 let topAnchor: { key: string; offset: number } | null = null;
+/** pre-flush 捕获的变化前锚点；post-flush 的库内读数可能已被第一次错误写入覆盖。 */
+let pendingPrependAnchor: { key: string; offset: number } | null = null;
 
 /** 上一次 items 变化时属于哪个会话（切会话检测，见 `conversationKey`）。 */
 let prevItemsConv: string | null = null;
-/** 上一次用于判"布局宽度变了"的 clientWidth；首帧初始化，滚动条出现/消失（~15px）不算。 */
-let lastWidth = 0;
 
 let keysCacheArr: any[] | null = null;
 let keysCache: string[] = [];
 function keysOfItems(): string[] {
   const arr = props.items;
-  if (arr === keysCacheArr) return keysCache;
+  if (
+    arr === keysCacheArr
+    && arr.length === keysCache.length
+    && keyOf(arr[0]) === keysCache[0]
+    && keyOf(arr[arr.length - 1]) === keysCache[keysCache.length - 1]
+  ) return keysCache;
   const out = new Array<string>(arr.length);
   for (let i = 0; i < arr.length; i++) out[i] = keyOf(arr[i]);
   keysCacheArr = arr;
   keysCache = out;
   return out;
+}
+
+function itemsEdgeSource() {
+  // 消息数组会原地 splice；只监听数组引用会漏掉前插与追加。
+  return [props.items.length, props.items[0], props.items[props.items.length - 1]] as const;
 }
 
 function onItemsChanged() {
@@ -674,6 +686,7 @@ function onItemsChanged() {
       scrollToBottom();
       armSettleHold();
     }
+    pendingPrependAnchor = null;
     return;
   }
 
@@ -684,9 +697,10 @@ function onItemsChanged() {
   if (change.kind === "swap" && Date.now() < pinHoldHardUntil) armSettleHold();
 
   // 前插：post-flush 此刻 spacer 已是新高度 ⇒ 把库刚才被 clamp 的那一笔按同一目标重发一次。
-  if (change.kind === "prepend" && topAnchor) {
-    reissuePrependAnchor(topAnchor.key, topAnchor.offset);
+  if (change.kind === "prepend" && pendingPrependAnchor) {
+    reissuePrependAnchor(pendingPrependAnchor.key, pendingPrependAnchor.offset);
   }
+  pendingPrependAnchor = null;
 
 }
 
@@ -694,8 +708,8 @@ function onItemsChanged() {
 // 只靠 post 钩子的话，换会话那一帧会先被 totalSize 的贴底写一次（实测 4502→4607），
 // 随后实测修正再写一次 ⇒ 十几像素的来回抖。
 watch(
-  () => props.items,
-  (arr) => {
+  itemsEdgeSource,
+  () => {
     // 切会话的第一帧就要用收紧的 overscan（见 `tightOverscan` 那段注释）：
     // `prevItemsConv` 在 post 的 `onItemsChanged` 里才更新，所以这里读到的是**上一个会话**，
     // 比较即可判出"这一帧是不是切换帧"。必须在任何 early return 之前做 —— 收敛窗口里
@@ -711,8 +725,11 @@ watch(
       return;
     }
     if (!prevEdges) return;
-    const keys = arr === keysCacheArr ? keysCache : arr.map(keyOf);
-    if (classifyItemsChange(prevEdges, keys).kind === "swap") {
+    const keys = keysOfItems();
+    const change = classifyItemsChange(prevEdges, keys);
+    const anchor = change.kind === "prepend" ? topAnchor : null;
+    pendingPrependAnchor = anchor ? { key: anchor.key, offset: anchor.offset } : null;
+    if (change.kind === "swap") {
       // 同会话重载也可能走到这里；真正"切会话"由 onItemsChanged 的 conversationKey 判定。
       programmaticTop = true;
     }
@@ -720,7 +737,7 @@ watch(
   { flush: "pre" },
 );
 
-watch(() => props.items, onItemsChanged, { flush: "post" });
+watch(itemsEdgeSource, onItemsChanged, { flush: "post" });
 
 // 布局签名（字号）变化：清测量缓存，按消息身份/底部恢复，下一次渲染重新实测。
 watch(
@@ -732,6 +749,7 @@ watch(
     suppressTransient();
     // 字号变了 ⇒ 行里共享的「内容宽 + 字体」世代作废，下一批行必须重新量。
     invalidatePreviewLayout();
+    advanceBubbleCacheGeneration();
     virtualizer.value.measure();
     // 真实度量变化（字号）：按身份而不是像素恢复 —— 底部就回底部，否则回到同一消息同一偏移。
     void nextTick(() => {
@@ -875,62 +893,52 @@ function scrollToOffset(offset: number) {
 }
 
 /**
- * 窗口 resize 才清测量缓存（字号由 `layoutKey` 管；主题只改颜色，不走测量）。
- *
- * ⚠️ **不能**把 `measure()` 挂在容器 RO 的宽度变化上：内容变高/变矮会让滚动条出现或消失，
- * clientWidth 随之变化 ⇒ 清缓存 ⇒ 高度重估 ⇒ 滚动条再变，形成 18px 级抖动环
- * （走查实测切会话出现 5 次方向反转）。容器 RO 只负责 nearBottom。
+ * 窗口 resize 与容器 RO 共用一个防抖恢复器：第一次事件先存锚点，160ms 安静后
+ * 失效共享布局/气泡缓存 → measure → 贴底或恢复同一消息。两个来源不会各恢复一次。
+ * RO 宽度保留 ≤24px 滚动条死区；主题只改颜色，不走测量；字号由 layoutKey 管。
  */
-/**
- * 窗口拖动缩放（2026-11-10 用户）：拖动过程中每个 resize 事件都 measure 会让整列
- * 反复重估、滚动位置乱跳。这里**防抖到拖完**再测量一次：期间只压住瞬态吸附，
- * 记录当前锚点（key + 行内偏移）；trailing 时先 measure，再按锚点恢复
- * （贴底态则重新贴底）⇒ 内容在窗口里"位置不变"。
- */
-const RESIZE_SETTLE_MS = 160;
-let resizeTimer = 0;
-let resizeAnchor: { key: string; offset: number; top: number } | null = null;
+const remeasure = createRemeasurePreservingAnchor({
+  getWidth: () => container.value?.clientWidth ?? 0,
+  readAnchor: getAnchor,
+  isPinned: () => pinned,
+  invalidate: () => {
+    invalidatePreviewLayout();
+    advanceBubbleCacheGeneration();
+  },
+  measure: () => virtualizer.value.measure(),
+  restoreAnchor: (anchor) => {
+    void nextTick(() => {
+      let attempts = 0;
+      const correct = () => {
+        reissuePrependAnchor(anchor.key, anchor.offset);
+        const el = container.value;
+        const node = el?.querySelector<HTMLElement>(`[data-vlist-key="${CSS.escape(anchor.key)}"]`);
+        if (el && node) {
+          const delta = node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset;
+          if (Math.abs(delta) > 0.5) setScrollTop(Math.max(0, el.scrollTop + delta));
+        }
+        if (++attempts < 3) requestAnimationFrame(correct);
+      };
+      requestAnimationFrame(correct);
+    });
+  },
+  restoreBottom: scrollToBottom,
+  after: computeScrollState,
+});
 function onWindowResize() {
-  if (!resizeAnchor) resizeAnchor = getAnchor();
   suppressTransient();
-  if (resizeTimer) window.clearTimeout(resizeTimer);
-  resizeTimer = window.setTimeout(() => {
-    resizeTimer = 0;
-    const anchor = resizeAnchor;
-    resizeAnchor = null;
-    virtualizer.value.measure();
-    if (pinned) {
-      scrollToBottom();
-    } else if (anchor && anchor.key) {
-      scrollToAnchor(anchor.key, anchor.offset, anchor.top);
-    } else if (anchor) {
-      scrollToOffset(anchor.top);
-    }
-    computeScrollState();
-  }, RESIZE_SETTLE_MS);
+  remeasure.schedule();
 }
 useEventListener(window, "resize", onWindowResize);
 
-/** 容器尺寸：只补 nearBottom/瞬态（宽度失效由 window resize 负责）。隐藏时 clientHeight=0 不处理。 */
+/** 容器尺寸：真实宽度变化走公共恢复器；高度变化只补 nearBottom/瞬态。 */
 let containerResizeObserver: ResizeObserver | null = null;
 function observeContainerSize() {
   const el = container.value;
   if (!el) return;
   containerResizeObserver?.disconnect();
   containerResizeObserver = new ResizeObserver(() => {
-    const w = el.clientWidth;
-    if (w > 0) {
-      if (lastWidth === 0) {
-        lastWidth = w;
-      } else if (Math.abs(w - lastWidth) > 24) {
-        // 面板开合/侧栏折叠这类真实布局变化（>24px）才清测量缓存；
-        // 滚动条出现/消失只差 ~15px，清缓存会形成"高度↔滚动条"反馈环（实测 5 次反转）。
-        lastWidth = w;
-        // 真实布局变化 ⇒ 正文内容宽变了，共享的那份读数作废（否则列数停在旧宽度）。
-        invalidatePreviewLayout();
-        virtualizer.value.measure();
-      }
-    }
+    remeasure.observeWidth(el.clientWidth);
     if (el.clientHeight > 0) onResize();
   });
   containerResizeObserver.observe(el);
@@ -942,7 +950,7 @@ onMounted(() => {
     : null;
   prevItemsConv = props.conversationKey ?? "";
   const el0 = container.value;
-  if (el0) lastWidth = el0.clientWidth;
+  if (el0) remeasure.observeWidth(el0.clientWidth);
   resetBuffer();
   onResize();
   observeContainerSize();
@@ -953,7 +961,7 @@ onBeforeUnmount(() => {
   containerResizeObserver?.disconnect();
   containerResizeObserver = null;
   if (raf) cancelAnimationFrame(raf);
-  if (resizeTimer) window.clearTimeout(resizeTimer);
+  remeasure.cancel();
   if (settleTimer) window.clearTimeout(settleTimer);
   if (pinRaf) cancelAnimationFrame(pinRaf);
   if (jumpTimer) {

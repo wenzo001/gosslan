@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import test from "node:test";
 
 import { createSingleFlight } from "./singleFlight.ts";
@@ -9,6 +10,11 @@ import { readChatStoreSrc } from "../../scripts/chatStoreSrc.ts";
 // 尾部分隔符两种平台都要剥：Windows 的 fileURLToPath 以 "\" 结尾，/\/$/ 剥不掉
 // ⇒ slice(srcDir.length + 1) 全体错位（2026-11-18 Windows 实测）。
 const SRC = fileURLToPath(new URL(".", import.meta.url)).replace(/[\\/]+$/, "");
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => { resolve = res; });
+  return { promise, resolve };
+}
 
 function prodFiles(dir: string): string[] {
   const out: string[] = [];
@@ -73,6 +79,27 @@ test("remove 只摘那一个键，reset 清全部", async () => {
   // a 被 remove 后仍可再次发起；reset 不影响已经结束的条目
   fly.reset();
   assert.equal(await fly.run("a", async () => "a-again"), "a-again");
+});
+
+test("remove 后旧 Promise 结算不得摘掉新一代同键任务（deferred 竞态）", async () => {
+  const fly = createSingleFlight<string>();
+  const oldGate = deferred<string>();
+  const newGate = deferred<string>();
+  const old = fly.run("k", () => oldGate.promise);
+  fly.remove("k");
+  const fresh = fly.run("k", () => newGate.promise);
+  oldGate.resolve("old");
+  assert.equal(await old, "old");
+  assert.equal(fly.run("k", async () => "must-not-run"), fresh, "旧 finally 把新一代在途摘掉了");
+  newGate.resolve("fresh");
+  assert.equal(await fresh, "fresh");
+});
+
+test("反例：finally 若无条件 delete 就会误删新一代", async () => {
+  const src = readFileSync(join(import.meta.dirname, "singleFlight.ts"), "utf8");
+  const broken = src.replace("if (inflight.get(key) === p) inflight.delete(key);", "inflight.delete(key);");
+  assert.notEqual(broken, src, "身份守卫锚点没命中 ⇒ 反例空转");
+  assert.doesNotMatch(broken, /if \(inflight\.get\(key\) === p\) inflight\.delete\(key\);/, "删掉自身身份守卫后仍命中 ⇒ 判据失效");
 });
 
 test("公共层不许再手抄单飞：这些入口在 src/utils 下只有一个家", () => {

@@ -2,7 +2,7 @@
 
 import { Channel, invoke as rawInvoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppSettings, BotCreatedView, BotPullOutcome, BotView,CacheInfo, CleanupReport, ContentAudience, ContentCancelResult, ContentTransfer, Conversation, DeviceAuthOutcome, DeviceAuthPrompt, DeviceInfo, DiscoveryDiag, ExportSummary, ExternalLink, ExternalLinkImportPreview, ExternalLinkImportResult, FavoriteEntry, FileDoneInfo, FileFailedInfo, FileProgress, FileStalledInfo, Friend, FriendKeyRotation, Group, GroupDeliverySummary, GroupHistoryProgress, GroupReadInfo, GroupResendResult, InterfaceInfo, LinkState, LogEntry, MessageCancelResult, MessageFailedInfo, MessageRecord, Peer, PeerReadInfo, PendingMessageOp, PendingRequest, OutgoingFriendRequest, PreviousRunReport, PreviewGallery, PreviewImage, RelayConfig, RelayProbe, DeviceAuthRevokeOutcome, RpBindingInfo, RoutedEndpoint, RuntimeDiag, RuntimeSnapshot, SharePrompt, StickerEntry, TransferInfo, TodoFocus, TodoFocusMode, DropPathInfo, SentUsage } from "@/types";
+import type { AppSettings, BotCreatedView, BotPullOutcome, BotView,CacheInfo, CleanupReport, ContentAudience, ContentCancelResult, ContentTransfer, Conversation, DeviceAuthOutcome, DeviceAuthPrompt, DeviceInfo, DiscoveryDiag, ExportSummary, ExternalLink, ExternalLinkImportPreview, ExternalLinkImportResult, FavoriteEntry, FileDoneInfo, FileFailedInfo, FileProgress, FileStalledInfo, Friend, FriendKeyRotation, Group, GroupDeliverySummary, GroupHistoryProgress, GroupReadInfo, GroupReadsBatch, GroupResendResult, InterfaceInfo, LinkState, LogEntry, MessageCancelResult, MessageFailedInfo, MessageRecord, Peer, PeerReadInfo, PendingMessageOp, PendingRequest, OutgoingFriendRequest, PreviousRunReport, PreviewGallery, PreviewImage, RelayConfig, RelayProbe, DeviceAuthRevokeOutcome, RpBindingInfo, RoutedEndpoint, RuntimeDiag, RuntimeSnapshot, SharePrompt, StickerEntry, TransferInfo, TodoFocus, TodoFocusMode, DropPathInfo, SentUsage } from "@/types";
 import type { TodoImage } from "@/utils/todos";
 import {
   chatSearchGroupSchema,
@@ -160,10 +160,10 @@ export const api = {
   /** 机器人资料变化（改名/换头像/换地址）：通讯录与群成员列表据此重拉。 */
   onBotChanged: (cb: (botId: string) => void) =>
     listen<{ bot_id?: string }>("bot-changed", (e) => cb(String(e.payload?.bot_id ?? ""))),
-  onBotInboxUpdated: (cb: (botId: string, count: number) => void) =>
-    listen<{ bot_id?: string; count?: number }>("bot-inbox-updated", (e) => {
-      const p = (e.payload ?? {}) as { bot_id?: string; count?: number };
-      cb(String(p.bot_id ?? ""), Number(p.count ?? 0));
+  onBotInboxUpdated: (cb: (botId: string, count: number, doNotDisturb?: boolean | null) => void) =>
+    listen<{ bot_id?: string; count?: number; do_not_disturb?: boolean | null }>("bot-inbox-updated", (e) => {
+      const p = (e.payload ?? {}) as { bot_id?: string; count?: number; do_not_disturb?: boolean | null };
+      cb(String(p.bot_id ?? ""), Number(p.count ?? 0), p.do_not_disturb);
     }),
   /**
    * 只订阅 `message-received`（**窄**封装）。
@@ -362,7 +362,7 @@ export const api = {
     invoke<string>("cancel_group_history", { groupId }),
   leaveGroup: (groupId: string) => invoke<void>("leave_group", { groupId }),
   getGroups: () => invoke<Group[]>("get_groups"),
-  getGroupReads: (groupId: string) => invoke<GroupReadInfo[]>("get_group_reads", { groupId }),
+  getGroupReadsBatch: (groupIds: string[]) => invoke<GroupReadsBatch>("get_group_reads_batch", { groupIds }),
   /**
    * 发群消息（文本 / 代码 / 合并）。
    *
@@ -690,6 +690,12 @@ export const api = {
     }),
   /** 剪贴板里的文件路径（粘贴发图那条路）。 */
   readClipboardFilePaths: () => invoke<string[]>("read_clipboard_file_paths"),
+  /** macOS 在发送边界把 HEIC/HEIF 转 JPEG；其它平台明确拒绝。 */
+  normalizeHeicPath: (path: string) =>
+    invoke<string>("normalize_heic_path", { path: pathArg(path, "normalize_heic_path.path") }),
+  /** 粘贴的 HEIC File 先在后端转码，再复用现有 JPEG 发送链。 */
+  convertHeicDataUrl: (dataUrl: string) =>
+    invoke<string>("convert_heic_data_url", { dataUrl }),
   /** 群文件每收件人进度汇总（气泡上「3/5 已收到」）。null = 这条 transfer 没有群投递记录。 */
   getGroupFileDeliverySummary: (transferId: string) =>
     invoke<{ completed: number; failed: number; waiting: number; cancelled: number } | null>(

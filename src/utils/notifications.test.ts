@@ -127,3 +127,18 @@ test("回队：空批次不动队列", () => {
   mergeNoticesInto(q, []);
   assert.equal(q.size, 1);
 });
+
+
+test("机器人 DND 权威快照为 true/false 时零 botList IPC，仅缺字段兜底", () => {
+  const store = readFileSync(ROOT + "/stores/chat/notifications.ts", "utf8");
+  const body = store.split("function subscribeBotEvents()")[1]?.split("function emitBotSystemNotice")[0] ?? "";
+  const suppress = body.indexOf("if (doNotDisturb === true) return;");
+  const send = body.indexOf("if (doNotDisturb === false)");
+  const fallback = body.indexOf("void api.botList()");
+  assert.ok(suppress >= 0 && send > suppress && fallback > send, "已知快照必须先判完，不能仍打列表 IPC");
+  assert.equal((body.match(/api\.botList\(\)/gu) ?? []).length, 1);
+  assert.match(body.slice(send, fallback), /emitBotSystemNotice\(count\);[\s\S]*return;/u);
+  const api = readFileSync(ROOT + "/api/index.ts", "utf8");
+  assert.match(api, /do_not_disturb\?: boolean \| null/u);
+  assert.match(api, /p\.do_not_disturb/u);
+});

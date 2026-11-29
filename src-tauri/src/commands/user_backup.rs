@@ -28,8 +28,8 @@ use tokio::task::spawn_blocking;
 
 use crate::user_backup::{self, KdfParams};
 
-/// 导入与取消共享同一个临界区；启动恢复发生在单线程启动段，不需要 Tokio 锁。
-static RESTORE_IO_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// 导出、导入与取消共享同一个临界区；启动恢复发生在单线程启动段，不需要 Tokio 锁。
+static BACKUP_IO_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 导出结果（界面展示用）。
 #[derive(serde::Serialize)]
@@ -103,12 +103,24 @@ fn unseal_bindings_in_snapshot(
     Ok((total, kept))
 }
 
+/// SQLite 官方快照 API：源连接只读，WAL 并发写不会被 AppState 的 Mutex 拦住。
+fn snapshot_database_readonly(source: &Path, destination: &Path) -> Result<(), rusqlite::Error> {
+    let conn =
+        rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute(
+        "VACUUM INTO ?1",
+        rusqlite::params![destination.to_string_lossy().as_ref()],
+    )?;
+    Ok(())
+}
+
 #[tauri::command(async)]
 pub async fn export_user_backup(
     state: State<'_, Arc<AppState>>,
     password: String,
     destination: String,
 ) -> Result<ExportReport, String> {
+    let _io_guard = BACKUP_IO_LOCK.lock().await;
     let s = state.inner().clone();
     let dest = PathBuf::from(&destination);
     spawn_blocking(move || -> Result<ExportReport, String> {
@@ -120,21 +132,14 @@ pub async fn export_user_backup(
         // 都会把它删掉（里面有明文私钥，见 `TempFile` 的注释）。
         let tmp = TempFile::new(
             s.db_path
-                .with_extension(format!("backup-{}.tmp", crate::db::now_ms())),
+                .with_extension(format!("backup-{}.tmp", uuid::Uuid::new_v4())),
         );
-        // ① 一致性快照：VACUUM INTO 在主连接上执行（读写都停一瞬，秒级）。
-        {
-            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-            dbc.execute(
-                "VACUUM INTO ?1",
-                rusqlite::params![tmp.path().to_string_lossy().as_ref()],
-            )
-            .map_err(|e| {
-                let msg = format!("生成快照失败（数据目录所在磁盘可写？空间够？）: {e}");
-                s.logger.error("backup", format!("code={} {msg}", error_codes::USER_BACKUP_SNAPSHOT_FAILED));
-                error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, msg)
-            })?;
-        }
+        // ① 一致性快照：独立只读连接执行 VACUUM INTO，不抢 AppState.db 的排他锁。
+        snapshot_database_readonly(&s.db_path, tmp.path()).map_err(|e| {
+            let msg = format!("生成快照失败（数据目录所在磁盘可写？空间够？）: {e}");
+            s.logger.error("backup", format!("code={} {msg}", error_codes::USER_BACKUP_SNAPSHOT_FAILED));
+            error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, msg)
+        })?;
         // ② 副本上的信封明文化（主库不动 —— 用户拍板「私钥进备份」，明文只活在
         //    密文层内；恢复端启动时按既有逻辑重新封）。
         let (binding_rows, bindings_kept_sealed) = {
@@ -209,11 +214,19 @@ pub async fn export_user_backup(
 
 fn read_snapshot_for_archive(path: &Path) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| {
-        error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, format!("读快照失败: {e}"))
+        error_codes::coded(
+            error_codes::USER_BACKUP_SNAPSHOT_FAILED,
+            format!("读快照失败: {e}"),
+        )
     })?;
     let len = file
         .metadata()
-        .map_err(|e| error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, format!("读快照失败: {e}")))?
+        .map_err(|e| {
+            error_codes::coded(
+                error_codes::USER_BACKUP_SNAPSHOT_FAILED,
+                format!("读快照失败: {e}"),
+            )
+        })?
         .len();
     if len > user_backup::MAX_DB_BYTES {
         return Err(error_codes::coded(
@@ -229,7 +242,12 @@ fn read_snapshot_for_archive(path: &Path) -> Result<Vec<u8>, String> {
         .map_err(|_| error_codes::coded(error_codes::RP_KEY_BACKUP_IO, "快照内存分配失败"))?;
     std::io::Read::take(file, user_backup::MAX_DB_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, format!("读快照失败: {e}")))?;
+        .map_err(|e| {
+            error_codes::coded(
+                error_codes::USER_BACKUP_SNAPSHOT_FAILED,
+                format!("读快照失败: {e}"),
+            )
+        })?;
     if bytes.len() as u64 > user_backup::MAX_DB_BYTES {
         return Err(error_codes::coded(
             error_codes::RP_KEY_BACKUP_TOO_LARGE,
@@ -243,11 +261,9 @@ fn read_snapshot_for_archive(path: &Path) -> Result<Vec<u8>, String> {
 fn read_snapshot_sticker_rows(
     db_path: &Path,
 ) -> Result<Vec<(String, String, String, String)>, String> {
-    let conn = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|e| error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, e))?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, e))?;
     let mut stmt = conn
         .prepare("SELECT id, sha256, path, thumb_path FROM custom_stickers")
         .map_err(|e| {
@@ -473,7 +489,7 @@ pub async fn import_user_backup(
     archive_path: String,
     password: String,
 ) -> Result<ImportPreview, String> {
-    let _io_guard = RESTORE_IO_LOCK.lock().await;
+    let _io_guard = BACKUP_IO_LOCK.lock().await;
     let s = state.inner().clone();
     let archive = PathBuf::from(&archive_path);
     spawn_blocking(move || -> Result<ImportPreview, String> {
@@ -753,16 +769,14 @@ fn import_v2_backup(
     })?;
     tmp.keep();
     staging_guard.keep();
-    let conn = rusqlite::Connection::open_with_flags(
-        &pending,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|e| {
-        error_codes::coded(
-            error_codes::RP_KEY_BACKUP_UNREADABLE,
-            format!("读取恢复库失败: {e}"),
-        )
-    })?;
+    let conn =
+        rusqlite::Connection::open_with_flags(&pending, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| {
+                error_codes::coded(
+                    error_codes::RP_KEY_BACKUP_UNREADABLE,
+                    format!("读取恢复库失败: {e}"),
+                )
+            })?;
     let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
     let friends = count("SELECT COUNT(*) FROM friends");
     let messages = count("SELECT COUNT(*) FROM messages");
@@ -953,7 +967,7 @@ pub async fn apply_user_backup_restore(state: State<'_, Arc<AppState>>) -> Resul
 /// 取消待恢复（用户在确认框点了放弃）：删掉 pending 文件。
 #[tauri::command(async)]
 pub async fn cancel_user_backup_restore(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let _io_guard = RESTORE_IO_LOCK.lock().await;
+    let _io_guard = BACKUP_IO_LOCK.lock().await;
     let s = state.inner().clone();
     spawn_blocking(move || {
         let pending = pending_restore_path(&s.db_path);
@@ -1246,6 +1260,107 @@ mod unseal_snapshot_tests {
         assert!(
             staging.join("stickers/cid1").exists(),
             "回滚后 staging 必须仍可重试"
+        );
+    }
+}
+
+#[cfg(test)]
+mod backup_io_tests {
+    use super::{snapshot_database_readonly, TempFile, BACKUP_IO_LOCK};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    #[test]
+    fn readonly_vacuum_succeeds_while_wal_writer_keeps_committing() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let writer = rusqlite::Connection::open(&source).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v INTEGER);")
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let start = barrier.clone();
+        let handle = std::thread::spawn(move || {
+            start.wait();
+            for i in 0..200 {
+                writer.execute("INSERT INTO t VALUES(?1)", [i]).unwrap();
+                std::thread::yield_now();
+            }
+        });
+        barrier.wait();
+        let snapshot = dir.path().join("snapshot.db");
+        snapshot_database_readonly(&source, &snapshot).unwrap();
+        handle.join().unwrap();
+        let snap = rusqlite::Connection::open(&snapshot).unwrap();
+        let captured: i64 = snap
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        let source = rusqlite::Connection::open(&source).unwrap();
+        let final_count: i64 = source
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(final_count, 200);
+        assert!(
+            (0..=200).contains(&captured),
+            "快照必须是一致视图：{captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_import_and_cancel_share_one_async_io_lock() {
+        async fn simulated_io(_label: &str, active: Arc<AtomicUsize>, peak: Arc<AtomicUsize>) {
+            let _guard = BACKUP_IO_LOCK.lock().await;
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            active.fetch_sub(1, Ordering::SeqCst);
+        }
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (a, b) = tokio::join!(
+            simulated_io("export", active.clone(), peak.clone()),
+            simulated_io("import", active.clone(), peak.clone())
+        );
+        let _ = (a, b);
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "导出/导入并发会互相换库，必须串行"
+        );
+        let src = include_str!("user_backup.rs");
+        for name in [
+            "pub async fn export_user_backup(",
+            "pub async fn import_user_backup(",
+            "pub async fn cancel_user_backup_restore(",
+        ] {
+            let start = src.find(name).unwrap_or_else(|| panic!("找不到 {name}"));
+            let rest = &src[start..];
+            let end = rest
+                .find("\npub async fn ")
+                .unwrap_or(rest.len());
+            assert!(
+                rest[..end].contains("BACKUP_IO_LOCK.lock().await"),
+                "{name} 必须接同一把备份 IO 锁"
+            );
+        }
+        assert!(
+            !src.contains("backup-{}.tmp\", crate::db::now_ms()"),
+            "快照临时名必须 UUID，不能时钟碰撞"
+        );
+    }
+
+    #[test]
+    fn failed_snapshot_cleans_plaintext_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = TempFile::new(dir.path().join("snapshot.tmp"));
+        std::fs::write(tmp.path(), b"plaintext-secret").unwrap();
+        let result = snapshot_database_readonly(&dir.path().join("missing.db"), tmp.path());
+        assert!(result.is_err());
+        drop(tmp);
+        assert!(
+            !dir.path().join("snapshot.tmp").exists(),
+            "失败路径不许留明文快照"
         );
     }
 }

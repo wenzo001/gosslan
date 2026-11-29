@@ -217,7 +217,7 @@ onUnmounted(clearPress);
             :title="chipTitle(c)"
             :aria-label="t('msg.reactionToggle', { emoji: c.emoji })"
             :aria-expanded="openEmoji === c.emoji"
-            :disabled="!interactive"
+            :aria-disabled="!interactive"
             @click="onClick(c, $event.currentTarget)"
             @pointerdown="onPressStart(c.emoji, $event.currentTarget)"
             @pointerup="clearPress"

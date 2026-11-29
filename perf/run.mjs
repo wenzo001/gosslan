@@ -2,23 +2,32 @@
 // 用法：node perf/run.mjs 50000   （需要先用 `npx vite --port 5199` 起 dev server）
 //      另开一个终端跑："Brave Browser" --headless=new --remote-debugging-port=9223
 
+import { assertProbeSelfcheck, PROBE_SELFCHECK_EXPRESSION, selectProbePage, waitForProbe } from "./probe.mjs";
+
 const CDP = "http://127.0.0.1:9223";
 const PORT = process.env.PERF_PORT ?? "5199";
+const READY_TIMEOUT_MS = Number(process.env.PROBE_READY_TIMEOUT_MS ?? 30_000);
 
 async function pickPage() {
-  for (let i = 0; i < 30; i++) {
-    try {
-      const list = await (await fetch(`${CDP}/json`)).json();
-      const page = list.find((t) => t.type === "page" && t.url.includes("vlist.html"));
+  try {
+    return await waitForProbe(async () => {
+      let list;
+      try {
+        const response = await fetch(`${CDP}/json`, { signal: AbortSignal.timeout(5000) });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        list = await response.json();
+      } catch {
+        return null; // 调试端口还没起来
+      }
+      // 唯一匹配失败必须立即冒泡，不能 catch 后继续开页/采样。
+      const page = selectProbePage(list);
       if (page) return page;
-      // 没有目标页就新开一个
       await fetch(`${CDP}/json/new?${encodeURIComponent(`http://127.0.0.1:${PORT}/perf/vlist.html?n=${process.argv[2] ?? 50000}`)}`, { method: "PUT" });
-    } catch {
-      /* 调试端口还没起来 */
-    }
-    await new Promise((r) => setTimeout(r, 500));
+      return null;
+    }, { timeoutMs: READY_TIMEOUT_MS, label: "CDP vlist.html 目标页" });
+  } catch (error) {
+    throw new Error(`找不到唯一 CDP 目标页：${error.message}`, { cause: error });
   }
-  throw new Error("找不到 CDP 目标页（Brave 是否带 --remote-debugging-port=9223 启动？）");
 }
 
 const page = await pickPage();
@@ -32,7 +41,11 @@ ws.addEventListener("message", (ev) => {
     pending.delete(msg.id);
   }
 });
-await new Promise((r) => ws.addEventListener("open", r));
+await new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error("CDP WebSocket 连接超时，拒绝采样")), 30_000);
+  ws.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
+  ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("CDP WebSocket 连接失败，拒绝采样")); }, { once: true });
+});
 function send(method, params = {}) {
   const mid = ++id;
   ws.send(JSON.stringify({ id: mid, method, params }));
@@ -54,12 +67,13 @@ async function evalJs(expression) {
   return r.result.value;
 }
 
-// 等页面就绪
-for (let i = 0; i < 60; i++) {
-  const ok = await evalJs("!!(window.__perf && window.__perf.scrollTest)");
-  if (ok) break;
-  await new Promise((r) => setTimeout(r, 500));
-}
+// 等页面就绪；超时立即非零退出，绝不拿半挂载的页面采数。
+await waitForProbe(() => evalJs("!!(window.__perf && window.__perf.scrollTest)"), {
+  timeoutMs: READY_TIMEOUT_MS,
+  label: "window.__perf.scrollTest",
+});
+// 所有档位（calib/mem/resize/throttle/默认）共用同一道采数前自检。
+assertProbeSelfcheck(await evalJs(PROBE_SELFCHECK_EXPRESSION));
 
 // PERF_ONLY=calib ⇒ 只跑"整表估算一遍"的计时，跳过 660 帧滚动与 accuracy。
 // 为什么要这条出口：n=100000 那一档整条链在 Runtime.evaluate 的 180s 超时里跑不完（历史归因未定），
@@ -217,11 +231,10 @@ if (ONLY === "throttle") {
    */
   const coldStart = async (rate) => {
     await send("Page.reload", { ignoreCache: true });
-    for (let i = 0; i < 120; i++) {
-      const ok = await evalJs("!!(window.__perf && window.__perf.scrollTest && window.__perf.calibrate)");
-      if (ok) break;
-      await new Promise((r) => setTimeout(r, 500));
-    }
+    await waitForProbe(() => evalJs("!!(window.__perf && window.__perf.scrollTest && window.__perf.calibrate)"), {
+      timeoutMs: READY_TIMEOUT_MS,
+      label: "降频冷启动量具",
+    });
     await setRate(rate);
     await new Promise((r) => setTimeout(r, 300));
   };

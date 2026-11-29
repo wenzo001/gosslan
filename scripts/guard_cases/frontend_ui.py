@@ -726,10 +726,8 @@ CASES: list[Case] = [
             "之后，文件落地也不会再读（真机那条「图片时好时坏」的形状）。",
         file=ROOT / "src" / "utils" / "singleFlight.ts",
         injections=[(
-            "        try {\n          return await make();\n        } finally {\n"
-            "          // \u5148\u6458\u518d\u843d\uff1a`make` \u91cc\u82e5\u53c8\u53d1\u8d77\u540c\u952e\u4efb\u52a1\uff0c\u8fd9\u91cc\u4e0d\u8be5\u628a\u5b83\u4e00\u8d77\u5220\u6389\u3002\n"
-            "          inflight.delete(key);\n        }",
-            "        return await make();",
+            "        if (inflight.get(key) === p) inflight.delete(key);",
+            "        // guard mutation: keep the settled entry pinned",
         )],
         cmd=["node", "--test", "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
              "src/utils/singleFlight.test.ts"],

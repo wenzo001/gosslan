@@ -241,31 +241,32 @@ export function createConversationsModule(ctx: ChatContext) {
     if (!refreshGuard.isCurrent("groups", tok)) return;
     groups.value = list;
     groupsLoaded.value = true;
-    const entries = await Promise.all(
-      list.map(async (group) => {
-        try {
-          const reads = await api.getGroupReads(group.id);
-          if (groupReadsErrors.value[group.id]) {
-            const next = { ...groupReadsErrors.value };
-            delete next[group.id];
-            groupReadsErrors.value = next;
-          }
-          return [group.id, reads] as const;
-        } catch (e) {
-          // `.catch(() => [])` 会把"读不到名单"画成"没人读过"（绿勾一起消失）。
-          // 现在仍给空表（不牵连别的群），但按群记下原因 ⇒ 这一格从此能分清两种"空"。
-          groupReadsErrors.value = { ...groupReadsErrors.value, [group.id]: asReadError(e) };
-          return [group.id, [] as Awaited<ReturnType<typeof api.getGroupReads>>] as const;
-        }
-      }),
-    );
+    let batch: Awaited<ReturnType<typeof api.getGroupReadsBatch>>;
+    try {
+      batch = await api.getGroupReadsBatch(list.map((group) => group.id));
+    } catch (e) {
+      // 传输失败不是“没人读过”：仍按群记错误，但不能把旧水位说成新事实。
+      const error = asReadError(e);
+      groupReadsErrors.value = Object.fromEntries(list.map((group) => [group.id, error]));
+      if (!refreshGuard.isCurrent("groups", tok)) return;
+      groupReads.value = {};
+      return;
+    }
     const next: Record<string, Record<string, number>> = {};
-    for (const [groupId, reads] of entries) {
-      next[groupId] = Object.fromEntries(reads.map((read) => [read.reader_id, read.last_read_ts]));
+    for (const group of list) next[group.id] = {};
+    for (const read of batch.reads) {
+      if (next[read.group_id]) next[read.group_id][read.reader_id] = read.last_read_ts;
+    }
+    const nextErrors = { ...groupReadsErrors.value };
+    for (const group of list) {
+      const error = batch.errors[group.id];
+      if (error) nextErrors[group.id] = asReadError(error);
+      else delete nextErrors[group.id];
     }
     // 读名单是**第二次 await** 之后才写的，必须再过一次闸：把已退群成员的绿勾写回来，
     // 比群列表旧一帧难看得多。
     if (!refreshGuard.isCurrent("groups", tok)) return;
+    groupReadsErrors.value = nextErrors;
     groupReads.value = next;
   }
 

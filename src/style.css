@@ -509,8 +509,7 @@
   --gosslan-scrollbar-thumb: 72%;
   --gosslan-scrollbar-thumb-active: 88%;
   --gosslan-scrollbar-track: 12%;
-  /* 自绘滑块的**唯一取色点**（naive 的 themeOverrides 也读这两个变量）。
-     亮/暗各一档：`.dark` 里同名覆盖。滑块样式与 naive token 因此不会出现两套颜色。 */
+  /* 自绘滑块的**唯一取色点**；亮/暗各一档，`.dark` 里同名覆盖。 */
   --gosslan-os-thumb: rgba(77, 79, 81, 0.42);
   --gosslan-os-thumb-hover: rgba(77, 79, 81, 0.72);
 
@@ -1632,6 +1631,11 @@ progress {
 .receipt-layer[data-active="true"] {
   opacity: 1;
 }
+/* 非当前回执层只是交叉淡入的隐藏副本；隐藏的 spinner 必须停止，否则离线队列的每条消息
+   都会留下一个不可见的 1s 循环动画，长时间空闲也持续耗 CPU。 */
+.receipt-layer[data-active="false"] .spinner-icon {
+  animation: none;
+}
 
 /* Toast 进出场：Reka 负责生命周期，这里只补观感。 */
 /* @motion-origin: 50% 0% —— toast 从屏幕顶沿的挂点往下落，回程沿原路收回去 */
@@ -2136,34 +2140,18 @@ html.is-mobile {
   }
 }
 
-/* ---------------- 统一滚动容器（naive-ui Scrollbar 内核，2026-11-26 第四版） ----------------
-   入口是 `components/ui/OverlayScroll.vue`。上面那套 `::-webkit-scrollbar` 仍是
-   **尚未迁移**的容器的兜底；已迁移的容器（会话列表 / 消息列表 …）走下面这一族。
-   结构（naive 的真实 DOM，改样式前必读）：
-     .n-scrollbar           ← 宿主（height:100%; overflow:hidden；本仓 class 落这里）
-       .n-scrollbar-container ← **真正的滚动元素**（overflow:scroll）
-         .n-scrollbar-content ← 内容盒（高度 = 内容高度；内边距由组件从宿主搬来）
+/* ---------------- 统一滚动容器（原生 DOM + ResizeObserver） ----------------
+   入口是 `components/ui/OverlayScroll.vue`。上面那套 `::-webkit-scrollbar` 是尚未迁移
+   容器的兜底；已迁移容器走下面这一族。保留 n-scrollbar-* DOM 类名作为稳定契约：
+     .n-scrollbar           ← 宿主（本仓 class 落这里；overflow:hidden）
+       .n-scrollbar-container ← 真正的滚动元素（overflow:scroll）
+         .n-scrollbar-content ← 内容盒（内边距由组件从宿主搬来）
        .n-scrollbar-rail      ← 轨道（absolute；默认透明）
          .n-scrollbar-rail__scrollbar ← 滑块
-   四条口径（用户 2026-11-20 拍板，2026-11-26 改为 naive 实现）：
-     ① 轨道**完全不可见**（`--n-scrollbar-rail-color: transparent`），只画滑块；
-     ② 默认隐藏，hover 或滚动时淡入，停手 1s 淡出（`is-scrolling` 由组件加，见下）；
-     ③ true overlay：不写 `scrollbar-gutter`、不吃内容宽度 ⇒ 三边距才可能相等；
-     ④ 出现时不挤压内容：滑块是 absolute，内容盒宽度逐像素不变。
-   颜色用实色 rgba（亮 #4d4f51 / 暗 #cdced1 手算），不依赖 `color-mix()` 的引擎支持。
-
-   ⚠️ **关键前提：naive 的样式在生产包里一定不生效** —— 它的 CSS 是 css-render 运行时
-   用 `document.createElement("style")` 注入的（inline style），而生产 CSP 是严格策略
-   （`style-src 'self'`）⇒ 整块被拒。放宽 CSP 也不行：Tauri 会给构建产物里的 `<style>`
-   注入 nonce，CSP3 下一旦有 nonce，`'unsafe-inline'` 就被忽略
-   （见 `docs/notes/csp-candidate-2026-10-16.md` §五）。
-   ⇒ 所以 naive 只当**滚动内核**（测量 / thumb 尺寸 / 拖拽），**几何全部由本仓外部 CSS 提供**
-   （下面「naive Scrollbar 的几何：本仓唯一来源」那一节），主题色与显隐本来就是我们的规则。
-   2026-11-26 线上 7.3 的 Windows 整块崩掉，就是因为当时以为"注入是可靠的"：
-   宿主没有 `height:100%`（被内容撑开 ⇒ "列表穿到输入框下面"）、滚动元素没有 `overflow`
-   （滚不动）、rail 没有 `position:absolute`（退化成被裁掉的静态块 ⇒ "能滚但看不到条"）。
-   **dev 环境 `devCsp` 是 null（不施加 CSP），所以本地怎么测都正常** —— 差异是
-   「开发 vs 安装包」，不是「macOS vs Windows」。 */
+   ① 轨道不可见，只画滑块；② 默认隐藏，hover/滚动时淡入，停手 1s 淡出；
+   ③ true overlay，不占内容宽度；④ 滑块 absolute，出现时不挤压内容。
+   所有布局样式只来自本外部 CSS。组件仅用动态 style 属性写 thumb 的尺寸/位置，
+   不创建运行时 style 标签，因此兼容生产 CSP 的 style-src 'self'。 */
 
 /* 短内容也撑满视口（空态居中依赖 `flex-1`），与旧包裹层语义一致。
    ⚠️ `flex-shrink: 0`：虚拟列表的 sizer 是普通块，不能让 flex 容器把它压缩。 */
@@ -2177,8 +2165,8 @@ html.is-mobile {
      clientHeight === scrollHeight ⇒ 滑块都不渲染（"滚不动"）。
      现在高度全部由**两级 flex** 传递（见下面 container 那段），不依赖任何百分比。 */
   flex: 1 0 auto;
-  /* 与 naive 同值（生产包里只有这两条在）：`border-box` 让内容盒宽度按 padding 内缩，
-     `min-width: 100%` 保证短内容也占满视口宽（否则居中/右对齐的元素会贴左）。 */
+  /* `border-box` 让内容盒宽度按 padding 内缩，`min-width: 100%` 保证短内容也占满
+     视口宽（否则居中/右对齐的元素会贴左）。 */
   box-sizing: border-box;
   min-width: 100%;
 }
@@ -2197,21 +2185,10 @@ html.is-mobile {
   overscroll-behavior: contain;
 }
 
-/* ---------------- naive Scrollbar 的几何：本仓**唯一来源**（2026-11-26 线上 7.3）
-   ⚠️ 先读这段再改：这不是"兜底副本"，生产包里它就是**唯一**生效的那份。
-   naive 的组件样式由 css-render 在渲染时用 `document.createElement("style")` 注入，
-   属于 inline style；生产包 CSP 是严格策略（`style-src 'self'`），**必然拒绝**它。
-   而"放宽 CSP"是假解：Tauri 打包时会给构建产物里的 `<style>` 注入 nonce
-   （`tauri-utils` 的 `inject_nonce_token`），CSP3 规定**一旦有 nonce，`'unsafe-inline'`
-   就被忽略** ⇒ 加 `'unsafe-inline'` 既不放宽、还把配置写得不诚实
-   （见 `docs/notes/csp-candidate-2026-10-16.md` §五，Rust 侧有守卫钉着）。
-   ⇒ 唯一与严格 CSP 兼容的路：**把用到的几何自己写在外部 .css 里**，
-   naive 只当滚动内核（测量 / thumb 尺寸计算 / 拖拽），样式归本仓。
-   dev 环境不施加 CSP，两份会同时存在；下面每一行都与 naive 同值，所以逐像素一致。
-   ⚠️ 特异性要比 naive 高（0,2,0 vs 0,1,0）：同值时后注入的 naive 会赢，而生产里它根本
-   不存在 —— 保持高特异性是为了 dev 与生产看起来是同一个东西。
-   ⚠️ 升级 naive 版本时要对照它的 `_internal/scrollbar/src/styles/index.cssr.mjs` 重核本段，
-   判据在 `platform.test.ts`（少一条就红）。 */
+/* ---------------- 原生滚动内核的几何：本仓唯一来源 ----------------
+   宿主/container/content 的两级 flex 高度链、overflow 与 rail 定位必须齐全。
+   少一条就会复现「列表穿到输入框 / 滚不动 / 看不到条」，判据在 platform.test.ts。
+   thumb 尺寸与位置由 OverlayScroll.vue 的纯几何函数计算，只写必要的内联几何属性。 */
 .gosslan-os.n-scrollbar {
   height: 100%;
   width: 100%;
@@ -2222,12 +2199,8 @@ html.is-mobile {
   /* 把 rail 的 `z-index: 40` 关在容器自己的层叠上下文里：只有这一步能让"滚动条盖住
      sticky 分组行"与"滚动条不许盖页面浮层"两件事同时成立（见下面 rail 那段注释）。 */
   isolation: isolate;
-  /* ⚠️ 为什么宿主是 flex 容器（2026-11-26「新增/编辑任务滚不动」的根因修法）：
-     宿主里的滚动元素只能用**百分比**（naive 的 `height: 100%`）填满它，而百分比高度
-     要求宿主的 height 是确定值；宿主自己常常是 `height: 100%` + `flex-1`，在"父高 auto、
-     只有 max-height"的卡片里解析成 auto（高度来自 flex 拉伸）⇒ 百分比**逐级失效**。
-     改成 flex 传递后，container 的 `flex: 1 1 auto` 相对的是宿主**已经算出来的**
-     used height（644px 这种），与父级 height 是 auto 还是 100% 无关。 */
+  /* 两级 flex 传递高度：container 的 `flex: 1 1 auto` 相对宿主已经算出来的 used height，
+     不依赖百分比高度，因此父高 auto + max-height 的卡片也能正常收缩滚动。 */
   display: flex;
   flex-direction: column;
 }
@@ -2246,23 +2219,23 @@ html.is-mobile {
   min-height: inherit;
   /* `max-height: inherit` 是 `max-h-72` 那类容器能滚的前提（宿主被限高，滚动元素要跟着）。 */
   max-height: inherit;
-  /* 与 naive 同值（`scroll` 而非 `auto`）：`auto` 会在"内容刚好不满"时改变
-     overflow-x 的计算值，代码块那种横向溢出会多出一条原生横条。 */
+  /* 固定为 scroll 而非 auto，避免内容刚好不满时 overflow-x 计算值变化。 */
   overflow: scroll;
   scrollbar-width: none;
 }
 
-/* rail：naive 只在 needYBar 时才渲染它，渲染出来就必须有确定的盒子。
-   ⚠️ 层级（用户 2026-11-26 截图）：通讯录的「C」「F」「H」分组行是
-   `sticky top-0 z-10`，滑块只有 `z-index: 1` ⇒ 被分组行盖住、切成几段。
-   口径：**滚动条在容器内永远最高**（内容最高到 z-30，真正的浮层从 z-[60] 起且在更外层）。
-   宿主上的 `isolation: isolate` 把这条 40 号限制在容器自己的层叠上下文里 ——
-   没有它，40 会跑到页面级去和别的浮层比大小（那才是真事故）。 */
+/* rail 常驻 DOM 以便量轨道；无溢出时仅 visibility:hidden。
+   z-index 40 压在 sticky 分组行之上，宿主 isolation 把它限制在容器层叠上下文内。 */
 .gosslan-os .n-scrollbar-rail {
   position: absolute;
   pointer-events: none;
   user-select: none;
+  visibility: hidden;
   z-index: 40;
+}
+
+.gosslan-os .n-scrollbar-rail--visible {
+  visibility: visible;
 }
 
 .gosslan-os .n-scrollbar-rail--vertical {
@@ -2276,18 +2249,39 @@ html.is-mobile {
   left: var(--n-scrollbar-rail-left-vertical-right);
 }
 
-/* 滑块：height / top 由 naive 用内联 style 写（不受 CSP 的 style-src 影响），
-   位置与尺寸的"容器"由下面三条钉住。 */
+.gosslan-os .n-scrollbar-rail--horizontal {
+  left: 2px;
+  right: 2px;
+  bottom: 2px;
+  height: var(--n-scrollbar-width);
+}
+
+.gosslan-os .n-scrollbar-rail--horizontal--bottom {
+  top: auto;
+}
+
+/* thumb 的 height/top 或 width/left 是组件写入的动态几何属性；其余全在外部 CSS。 */
 .gosslan-os .n-scrollbar-rail--vertical .n-scrollbar-rail__scrollbar {
   position: absolute;
   z-index: 1;
+  top: 0;
+  right: 0;
   width: var(--n-scrollbar-width);
   border-radius: var(--n-scrollbar-border-radius);
-  bottom: 0;
+  touch-action: none;
 }
 
-/* 原生条兜底：naive 已生成同义规则（width/height 0 + display:none），
-   这里再钉一次，防止上面的全局 `::-webkit-scrollbar` 在 WebView2 里插进来。 */
+.gosslan-os .n-scrollbar-rail--horizontal .n-scrollbar-rail__scrollbar {
+  position: absolute;
+  z-index: 1;
+  left: 0;
+  bottom: 0;
+  height: var(--n-scrollbar-width);
+  border-radius: var(--n-scrollbar-border-radius);
+  touch-action: none;
+}
+
+/* 关闭原生条，防止与自绘滑块同时出现。 */
 .gosslan-os .n-scrollbar-container::-webkit-scrollbar {
   width: 0;
   height: 0;
@@ -2295,10 +2289,8 @@ html.is-mobile {
 }
 
 /* ---------------- 滑块：微信桌面端观感 ----------------
-   naive 的 `trigger="none"` 让滑块常驻 DOM（只在 needYBar 时渲染），所以显隐完全由
-   下面两条 CSS 决定：默认 opacity 0，容器 hover 或组件标记 `is-scrolling` 时 1。
-   停手一秒后由组件撤掉 `is-scrolling`，CSS transition 负责淡出。
-   颜色用 `!important` 压过 naive 内联的 `--n-scrollbar-color` 与它自己的 `:hover`。 */
+   默认 opacity 0，容器 hover 或组件标记 `is-scrolling` 时 1；停手一秒由组件撤标记。
+   没有运行时样式参与，亮/暗主题只读 --gosslan-os-thumb 两个变量。 */
 .gosslan-os {
   /* 轨道不可见；上下/右侧各留 2px，滑块贴右缘但不顶死边角。 */
   --n-scrollbar-rail-color: transparent !important;
@@ -2312,7 +2304,7 @@ html.is-mobile {
 .gosslan-os .n-scrollbar-rail__scrollbar {
   background-color: var(--gosslan-os-thumb) !important;
   opacity: 0;
-  /* naive 的运行时样式里有 `pointer-events: all`（同特异性但晚注入）⇒ 必须 !important。 */
+  /* 隐藏时不吞右缘内容点击；hover/滚动/拖拽时由下面恢复。 */
   pointer-events: none !important;
   transition:
     opacity var(--gosslan-duration-fast) var(--gosslan-ease),
@@ -2336,8 +2328,7 @@ html.is-mobile {
    与触摸屏笔记本的 WebView2 都会把主指针报成 `none` ⇒ 桌面用户被当成手机，滚动条被整块
    `display: none` 掉，怎么 hover 都没有（用户实测："能滚动了，但滚动条还是没有"）。
    正确口径：可见性只由**交互状态**驱动 —— 默认 0，`:hover` / `.is-scrolling` / `:active`
-   时 1。触屏没有 hover 也有 `is-scrolling`（滚动事件驱动），所以照样能看到条；
-   iOS 由 naive 自己不渲染 rail，不需要媒体查询兜底。 */
+   时 1。触屏保留原生滚动，滚动事件同样会驱动 `is-scrolling`，不按平台整块隐藏。 */
 
 /* 档位：一档 = 一条视觉重量。`--n-scrollbar-width` 是整条带宽；
    `--gosslan-os-lane` 是给宿主预留的"车道"（内容要让开滑块，见下）。两者同源。 */
@@ -3202,7 +3193,7 @@ html.is-mobile .pane-under-chat--instant {
 }
 
 /* ⚠️ `overflow-anchor` 不继承：宿主上写了不等于滚动根上也有。
-   naive 内核下真正滚动的是 `.n-scrollbar-container`，必须显式再落一次，
+   真正滚动的是 `.n-scrollbar-container`，必须显式再落一次，
    否则浏览器会拿"原生的锚定"和 TanStack 的锚定同时改 scrollTop（scrollreact 判据测的就是它）。 */
 .vlist-no-anchor .n-scrollbar-container {
   overflow-anchor: none;

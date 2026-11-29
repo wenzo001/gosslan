@@ -391,6 +391,34 @@ Android 真机仍 **BLOCKED**（本机无对应设备）；采集步骤见
 | Smoke-13 | 桌面窗口 chrome 与浮层层级（预览遮罩 × 标题栏 / 表情入口 / 任务编号列） | ① 独立预览窗口开着图时，标题栏那一条 ✕ / − 与整窗唯一拖拽区**必须看得见也点得着**；② 悬停一条**多行**消息，那颗「添加表情回复」应贴着气泡底边、比从前小一圈且不误触相邻项；③ 看板与聊天卡片上那串编号：类型字母跟着当前类型（需求改成缺陷 ⇒ `R` 变 `B` 而数字不变），数字超过 4 位时列表里只显后四位、悬停或进详情看得到完整码。**机器已判到的那一半只到浏览器内**（`scripts/check-ui-runtime.mjs`，入口 `npm run test:ui-runtime`，分段跑 `--only=caption` / `--only=reaction` / `--only=task`）：caption × 遮罩＝`elementFromPoint` 在标题栏中点命中标题栏，且带可逆反面对照（把层级按回修之前 ⇒ 同一个点被遮罩吃掉）；表情入口＝真 `Input.dispatchMouseEvent` 悬停后量到 24×24、底边与气泡那一列差 0px、`tap-safe` 仍在；任务编号＝类型 bug、号 12345 时可见文本恰为 `B2345`，`title` 与 `aria-label` 都含 `B12345`，不传实时表时那一格一个字都不出现。⚠️ 等级没有往上改：真 WKWebView 的**窗口遮挡与 hover、WebView2 一律未证**（那两样读的是几何与命中，控件树里没有）。**编号那一格已经从「浏览器内」升级成真窗口读数**：`node scripts/check-ui-runtime-ax.mjs --fixture todo` ⇒ 真 App 的控件树里读到 `AXStaticText=R2345` 与 `AXGroup=任务编号 R12345`（各 1 个）；反面对照档 `--fixture todo-nonumber` ⇒ 带编号字样的名字 **0 个** ⇒ 那两条不是探针自己造的。夹具是**读数前置、有意不判红**（`scripts/axTodoFixture.mjs` 两档 + 五条用例：载荷键集合现读自 `protocol.rs` 的 `TodoPayload`，生产加字段而夹具没跟上就红；参数只认空格写法，`--fixture=todo` 会被拒跑而不是被静默忽略）。 | 未做（三处的**观感**仍等你本机看一眼；编号那一格今天已有真窗口读数，遮挡与 hover 仍只有浏览器内） |
 | Smoke-15 | **F-06 Windows WebView2 生产态滚动** | `npm run test:ui-scroll:win`：真实 release exe（内嵌 `dist/`、Tauri CSP）、smoke 配置下的临时 app 数据目录、两个 `GOSSLAN_INSTANCE` 隔离实例与独立 WebView2 UDF；经 IPC 交好友/建群/种长会话、任务、群文件；量首尾可达、意外横条、嵌套浮层裁切、rail/thumb 几何与 360×640 矮窗。`npm run test:ui-scroll:win:selfproof` 对 dev 空 CSP、源码入口、百分比高度回退、rail 降层做反例自证 | **NOT RUN**（2026-11-27 在 macOS 编写，未启动 Windows GUI）；Windows `build.yml` 已接入口并上传 `test-results/ui-scroll-win/**`，但尚无运行读数。移动软键盘、实体 line-mode 滚轮、ARM64/多屏 DPI 明列 `NOT RUN`，不进入通过结论 |
 
+## 2026-11-28 跨端性能与平台行为验收（v7.6.0）
+
+这一节登记 PEF-01～PEF-22 与 macOS 专项优化后的**真实证据边界**。单测、Chromium 开发探针、
+Windows self-proof 与四平台编译各自只证明注明的层次，任何一项都不能替代真 WebView 或真机读数。
+
+本轮按实施前确认的“高置信全量”执行：PEF-12/14/15/19 与 App Nap 属于缺少生产读数的条件项，
+保留现状并移到测量后二期；PEF-16 只保留已存在的稳定空数组，不做全仓统一重构。Backup v2 本轮收口独立只读快照与共享 I/O 锁，流式加密留待后续专项。
+
+| 项目 | 可复跑入口 | 当前证据与未覆盖边界 |
+|---|---|---|
+| 启动分段与按需页面 | `npm test` 中的 `startupPhases`、`startupContract`；`npm run build` | 机器判据覆盖阶段顺序、骨架撤除、更新检查不挡首屏与重页面懒加载；WKWebView/WebView2 冷启动耗时和首帧观感仍为 **NOT RUN** |
+| 滚动、锚点与 CSP | `npm run test:ui-runtime`；`npm run test:ui-scroll:win:selfproof` | Chromium 开发探针覆盖滚动几何、历史前插锚点、宽度重测与阅读锚点；`listmetrics` 11/11、`panefade` 8/8（含反面对照）；self-proof 覆盖 Windows smoke 的隔离、CSP、入口、时间线真实首尾、群文件内层滚动器、overlay 轨道宿主几何、Win32 短窗口缩放与布局反例（27/27 controls，沿用 main 上 CI 实证的那份 harness）。**self-proof 不是本机 Windows 生产 WebView2 实跑**；origin/main 记录的 CI 读数为 x64 `PASS: 42/42 checks`（run 46165515734），Windows 真机人工验收仍为 **NOT RUN** |
+| 历史前插与悬浮输入区 | `npm run test:ui-runtime -- --only=scrollhist`；`npm run test:ui-runtime -- --only=composerfloat` | 两段各 6/6 通过：原地 splice 前插仍按变化前消息身份恢复；390/360px 亮暗与特效档位下末条消息不被输入卡遮挡，反面对照成立 |
+| 回执隐藏动画与空闲 CPU | `npm run test:ui-runtime -- --only=ambient` | 非当前回执层 spinner 停止后全局运行动画 12→3；空闲 30s TaskDuration 116ms（0.39%），关闭档 47ms（0.16%）；动效段 33/33，含滚动与反面对照 |
+| 消息高度与预览竞态 | `npm test` 中的 `filePreview`、`messageHeight`、`singleFlight` | 机器覆盖旧请求不得回填新缓存、共享 object URL 不得被误撤销、布局键变化与单飞换代；真实长会话帧率仍为 **NOT RUN** |
+| 群列表 / 群已读 / 群任务 / 搜索批量化 | `cargo test --features bluetooth --lib` | Rust 用例覆盖批量结果语义、错误隔离、排序与空输入；Windows/Android 真机 IPC 耗时为 **NOT RUN** |
+| 群文件事件归属 | `npm run test:ui-runtime -- --only=files` | headed Chromium 17/17：有归属事件只刷新对应群，无载荷事件不抛错且不盲刷，失败保留旧清单并可恢复 |
+| 更新下载进度合并 | `cargo test --features bluetooth --lib` 中 updater 用例 | 机器覆盖首帧、时间/百分比合并、尾帧冲刷与非递减总量；真实慢网与系统下载面板为 **NOT RUN** |
+| 全量备份独立快照与 I/O 锁 | `cargo test --features bluetooth --lib` 中 backup 用例 | 机器覆盖 v1/v2 往返、表情媒体、Windows 路径与共享锁接线；真实大库并发导入/导出与断电恢复为 **NOT RUN** |
+| macOS 通知权限 | `cargo test --features bluetooth --lib` 中 notifications 用例 | 机器覆盖未询问 / 拒绝 / 授权映射、异步回调、冷缓存等待、世代防旧回填与回前台失效接线；真实系统授权弹窗、通知点击跳转为 **NOT RUN** |
+| Finder 文件粘贴与书签 | Rust 单测 + macOS 本机手工 Smoke | 机器覆盖纯函数与接线；Finder 复制文件后粘贴、移动目录、重启后仍可写、替换目录后旧访问释放均为 **NOT RUN** |
+| HEIC/HEIF 转 JPEG | `cargo test --features bluetooth --lib` 中 `macos_heic` 用例 | ImageIO 用例覆盖真实 HEIC、EXIF 方向、最长边 2048px、ISO BMFF 品牌校验、损坏/伪装输入、缓存复用与原文件保留；缓存命中不重编码有反例自证；真实 Finder HEIC 粘贴 / 拖拽与 WKWebView 内存峰值为 **NOT RUN** |
+| macOS 红绿灯布局 | Rust 单测 + macOS 本机手工 Smoke | 机器覆盖 resize / 全屏事件接线；真实多显示器、1× 外接屏与全屏切换观感为 **NOT RUN** |
+| 四平台发布构建 | GitHub Actions `build.yml` | 以本版 tag 对应的工作流运行和资产清单为最终事实；未全绿前不得写 PASS |
+
+复跑完整工程门禁：`npm run verify:full`。发布前还必须现跑 `npm run verify:release`，
+并核对 tag、Release 资产、updater manifest 与 Gitee 同步结果；本表中的 **NOT RUN** 不得因编译通过而消除。
+
 ## 这张表怎么维护（否则三周内又会漂）
 
 1. **新写一条测试就改一行**：等级列只能向上走（MANUAL→SIMULATED→AUTOMATED），不许静默降级。

@@ -10,26 +10,34 @@
 // 退码 1 只有一种形状：量具自检不过（容器没滚、虚拟化没生效、覆盖率量具看不见空白）。
 // 业务读数本身不判红 —— 这台只报数。
 
+import { assertProbeSelfcheck, selectProbePage, waitForProbe } from "./probe.mjs";
+
 const CDP = process.env.PROBE_CDP ?? "http://127.0.0.1:9223";
 const PORT = process.env.PERF_PORT ?? "5199";
 const N = process.argv[2] ?? "1200";
 
 async function findOrOpen() {
   const want = "scrollprobe.html";
-  for (let i = 0; i < 40; i++) {
-    try {
-      const list = await (await fetch(`${CDP}/json`)).json();
-      const pages = list.filter((t) => t.type === "page" && t.url.includes(want));
-      const page = pages[pages.length - 1];
+  try {
+    return await waitForProbe(async () => {
+      let list;
+      try {
+        const response = await fetch(`${CDP}/json`, { signal: AbortSignal.timeout(5000) });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        list = await response.json();
+      } catch {
+        return null; // 调试端口还没起来
+      }
+      // 与量具一共用精确选择器；重名/近似路径立即失败，不能悄悄选最后一个。
+      const page = selectProbePage(list, want);
       if (page) return page;
       const url = `http://127.0.0.1:${PORT}/perf/${want}?n=${N}`;
       await fetch(`${CDP}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
-    } catch {
-      /* 调试端口还没起来 */
-    }
-    await new Promise((r) => setTimeout(r, 500));
+      return null;
+    }, { timeoutMs: Number(process.env.PROBE_READY_TIMEOUT_MS ?? 20_000), label: "CDP scrollprobe.html 目标页" });
+  } catch (error) {
+    throw new Error(`找不到唯一 CDP 目标页：${error.message}`, { cause: error });
   }
-  throw new Error("找不到 CDP 目标页（浏览器是否带 --remote-debugging-port=9223 启动？）");
 }
 
 const page = await findOrOpen();
@@ -43,7 +51,11 @@ ws.addEventListener("message", (ev) => {
     pending.delete(m.id);
   }
 });
-await new Promise((r) => ws.addEventListener("open", r));
+await new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error("CDP WebSocket 连接超时，拒绝采样")), 30_000);
+  ws.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
+  ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("CDP WebSocket 连接失败，拒绝采样")); }, { once: true });
+});
 
 function send(method, params = {}) {
   const mid = ++id;
@@ -71,10 +83,10 @@ try { await send("Page.bringToFront"); } catch {}
 await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/perf/scrollprobe.html?n=${N}` });
 await new Promise((r) => setTimeout(r, 900));
 
-for (let i = 0; i < 120; i++) {
-  if (await evalJs("!!(window.__probe && window.__probe.scan)")) break;
-  await new Promise((r) => setTimeout(r, 500));
-}
+await waitForProbe(() => evalJs("!!(window.__probe && window.__probe.scan)"), {
+  timeoutMs: Number(process.env.PROBE_READY_TIMEOUT_MS ?? 60_000),
+  label: "window.__probe.scan",
+});
 
 // 引擎侧计数（CDP `Performance.getMetrics`）——「重测 / 重排」的**引擎**那一面：
 // `LayoutCount / RecalcStyleCount` 在页面里拿不到，而往页面里加钩子又会改变被量对象 ⇒ 只放在驱动侧，
@@ -91,6 +103,24 @@ async function perfMetrics() {
     scriptS: g("ScriptDuration"),
   };
 }
+// 先单独完成全部自检；失败时连 Performance 采样都不会开始。
+const selfcheck = await evalJs(`(async () => {
+  const p = window.__probe;
+  const el = document.querySelector("#probe-scroll .overflow-y-auto");
+  if (!p || !el) return { scrollerReal: false, virtualizationOK: false, control: { ok: false } };
+  el.scrollTop = 1234;
+  const scrollerReal = Math.round(el.scrollTop) === 1234;
+  el.scrollTop = 0;
+  const rows = el.querySelectorAll("[data-vlist-key]").length;
+  return {
+    scrollerReal,
+    virtualizationOK: rows > 0 && rows < 200,
+    control: await p.blankControl(),
+  };
+})()`);
+assertProbeSelfcheck({ scrollerReal: selfcheck?.scrollerReal, virtualizationOK: selfcheck?.virtualizationOK });
+if (selfcheck?.control?.ok !== true) throw new Error(`量具覆盖率自检失败：${JSON.stringify(selfcheck?.control)}，拒绝采样`);
+
 await send("Performance.enable");
 const metricsBefore = await perfMetrics();
 
@@ -100,21 +130,11 @@ const result = await evalJs(`(async () => {
   const el = document.querySelector("#probe-scroll .overflow-y-auto");
   if (!el) return { error: "找不到滚动容器" };
 
-  // 自检 1：容器真的是滚动容器（否则所有 scrollTop 写入被忽略）
-  el.scrollTop = 1234;
-  const scrollerReal = Math.round(el.scrollTop) === 1234;
-  el.scrollTop = 0;
-  // 自检 2：虚拟化生效（不是全量渲染）
-  const virtualizationOK = el.querySelectorAll("[data-vlist-key]").length > 0 &&
-    el.querySelectorAll("[data-vlist-key]").length < 200;
-  // 自检 3：覆盖率量具能看见空白（摘一行 → 必须读到空白；放回 → 必须归零）
-  const control = await p.blankControl();
-
   const out = {
     n: p.n,
     mix: p.kinds,
     allKindsKnown: p.knownKinds,
-    selfcheck: { scrollerReal, virtualizationOK, control },
+    selfcheck,
     snapshot: p.snapshot(),
     scans: {},
     reversal: null,

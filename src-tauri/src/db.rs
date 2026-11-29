@@ -199,18 +199,14 @@ impl InitError {
     }
 }
 
-/// 启动期业务数据计数（只用于诊断：日志/诊断包，不参与任何功能判断）。
-///
-/// 为什么必须留这个读数：2026-10-20 的 P0 是「崩溃后变成默认新用户、好友丢失」。
-/// 下一次现场要能一眼分开两种成因 —— ① 还是原来那份库（计数在、身份读失败）；
-/// ② 换了一份空库（计数全 0、路径不同）。没有这行读数，两者在日志里长得一样。
-pub fn boot_data_counts(conn: &Connection) -> Result<(i64, i64, i64, i64)> {
+/// 启动期四张业务表的存在性探针。只判“有没有行”，不在启动路径上全表 COUNT。
+pub fn boot_data_presence(conn: &Connection) -> Result<(bool, bool, bool, bool)> {
     conn.query_row(
         "SELECT
-            (SELECT COUNT(*) FROM messages),
-            (SELECT COUNT(*) FROM friends),
-            (SELECT COUNT(*) FROM conversations),
-            (SELECT COUNT(*) FROM groups)",
+            EXISTS(SELECT 1 FROM messages LIMIT 1),
+            EXISTS(SELECT 1 FROM friends LIMIT 1),
+            EXISTS(SELECT 1 FROM conversations LIMIT 1),
+            EXISTS(SELECT 1 FROM groups LIMIT 1)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )

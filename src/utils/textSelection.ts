@@ -26,6 +26,19 @@ export function isSelectableTextTarget(target: EventTarget | null): boolean {
   return !!target.closest(".gosslan-selectable");
 }
 
+/** 可编辑控件必须放行系统右键菜单，空的输入框也有粘贴/拼写/Services。 */
+export function isEditableTextTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  const input = target.closest("input, textarea");
+  if (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) {
+    return !input.readOnly && !input.disabled;
+  }
+  const editable = target.closest("[contenteditable]");
+  if (!editable) return false;
+  const value = editable.getAttribute("contenteditable")?.toLowerCase();
+  return value === "" || value === "true" || value === "plaintext-only";
+}
+
 /**
  * 当前选区里与 `root`（本次右键所在的消息内容列）**相交**的那段文本。
  *
