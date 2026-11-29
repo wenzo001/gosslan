@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-10-04T12:17:40Z",
-  "updated_at": "2026-11-29T02:38:37Z",
+  "updated_at": "2026-11-29T04:21:08Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -107,9 +107,9 @@
     },
     "CHANGELOG.md": {
       "role": "index",
-      "sha256": "1ad591b1c54dcf1475266ac319eeceae2584168be8efb36dcc97ec7f4646ca85",
-      "size": 110966,
-      "normalized_sha256": "1ad591b1c54dcf1475266ac319eeceae2584168be8efb36dcc97ec7f4646ca85"
+      "sha256": "9e89e1e9ac136fb4742fc7f8b1fbf6fd926f029499ce212dcb876173ce33c6ac",
+      "size": 111386,
+      "normalized_sha256": "9e89e1e9ac136fb4742fc7f8b1fbf6fd926f029499ce212dcb876173ce33c6ac"
     },
     "CONTEXT.md": {
       "role": "index",
@@ -137,9 +137,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "09833b5fce8b781b8f186136d6264b534a87a58fcc339a8b618915164a18e4af",
-      "size": 573993,
-      "normalized_sha256": "09833b5fce8b781b8f186136d6264b534a87a58fcc339a8b618915164a18e4af"
+      "sha256": "8dc78343d2a9b79653f604de82bfd9483869c2d9d1456b8708d68c9dc830d11d",
+      "size": 574131,
+      "normalized_sha256": "8dc78343d2a9b79653f604de82bfd9483869c2d9d1456b8708d68c9dc830d11d"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -1655,9 +1655,9 @@
     },
     "docs/acceptance/stability-smoke-matrix.md": {
       "role": "index",
-      "sha256": "57194d066aba61a87907b5a197801850a79ffb4baaba34c7369dc9cbb9547684",
-      "size": 114864,
-      "normalized_sha256": "57194d066aba61a87907b5a197801850a79ffb4baaba34c7369dc9cbb9547684"
+      "sha256": "02929b46db9b2cd3078f978e2fd53621c2bbbee9027fe828e4698531c6d71e94",
+      "size": 115527,
+      "normalized_sha256": "02929b46db9b2cd3078f978e2fd53621c2bbbee9027fe828e4698531c6d71e94"
     },
     "docs/acceptance/strong-reminder-final.md": {
       "role": "index",
@@ -5146,9 +5146,9 @@
     },
     "src-tauri/src/macos_heic.rs": {
       "role": "index",
-      "sha256": "5fa2313e9c6198db14fcde3c09b0f88f2efe0550e11fe12d9b66df2438440234",
-      "size": 20411,
-      "normalized_sha256": "5fa2313e9c6198db14fcde3c09b0f88f2efe0550e11fe12d9b66df2438440234"
+      "sha256": "fc4b0ce9b7033f0f2db523c1901ef13b79d8fd2da03932aa7b6af881bc33e99c",
+      "size": 20363,
+      "normalized_sha256": "fc4b0ce9b7033f0f2db523c1901ef13b79d8fd2da03932aa7b6af881bc33e99c"
     },
     "src-tauri/src/macos_window.rs": {
       "role": "index",
