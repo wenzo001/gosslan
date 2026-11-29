@@ -296,7 +296,7 @@ jobs:
       - name: 发布目录只留安装包与签名（smoke 诊断和 updater 中间产物不进 Release）
         # v7.6.0 实跑：scroll-smoke 的日志/截图也被这个 glob 取回，
         # 发布脚本逐个上传时撞 GitHub 的 Bad Content-Length，随后重试全变成「同名已存在」。
-        run: find assets -type f ! -name '*.exe' ! -name '*.sig' -delete
+        run: find assets -type f ! -name 'Gosslan_*-setup*.exe' ! -name '*.sig' -delete
       # ★ 发布逻辑不在这里抄第三份：三份内联 shell 是同一件事的三个家（2026-09-30 那条并发红
       # 就是这样被复制三遍的）。唯一的一份在 `scripts/publish-release-assets.sh`，
       # 它的七种结局由 `scripts/publishRelease.test.ts` 用假 `gh` 在本地判（不需要凭据）。
