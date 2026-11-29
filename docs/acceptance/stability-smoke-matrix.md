@@ -419,6 +419,32 @@ Windows self-proof 与四平台编译各自只证明注明的层次，任何一�
 复跑完整工程门禁：`npm run verify:full`。发布前还必须现跑 `npm run verify:release`，
 并核对 tag、Release 资产、updater manifest 与 Gitee 同步结果；本表中的 **NOT RUN** 不得因编译通过而消除。
 
+### 2026-11-29 rebase 到远端 main 之后复跑（含负载边界）
+
+远端 `main` 这中间并进了 Windows 生产 smoke 的 16 笔热修（merge `c57b01ec`）。本轮按
+「commit → rebase → 重编 → 重测」的顺序复跑，下面每一条都是本次实跑读数：
+
+| 层 | 可复跑入口 | 实测读数 |
+|---|---|---|
+| 全量工程门禁 | `npm run verify:full` | 32/32 步通过（706.6s）；Rust 单测 `1877 passed / 0 failed / 4 ignored`；护栏非空转 315.0s；Android aarch64 + armv7 ×（默认 / bluetooth）均 0 warning |
+| Windows smoke 结构自证 | `npm run test:ui-scroll:win:selfproof` | `PASS static/structural self-proof: 27/27 controls`；沿用 main 上 CI 实证的那份 harness，本轮未改它 |
+| Mac 产物 | `npm run dist:mac` | `src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Gosslan.app` + `…/bundle/dmg/Gosslan_7.6.0_aarch64.dmg`（7.95 MB） |
+| 双实例跨进程 | `npm run test:e2e:multi-instance` | 7 步 / 18 断言全 PASS（送达 + Ack 回收、1 MB 文件两端 sha256 一致、重启不二次投递）。**这一条同时是 macOS 通知 bundle 门的实测**：修之前 25 步全卡在「等 TCP 可连」的 ~61.5s 超时 |
+| 群 / 群文件 / 表情 / 回应轮次 | `test:e2e:group`、`:group-ackdrop`、`:gfile`、`:sticker`、`:dmreaction` | 均 exit 0（group 37 条 ✅、group-ackdrop 39 条 ✅、sticker 24 条 ✅） |
+| 轮次自证（lie 档） | `test:e2e:group-selfproof`、`test:e2e:gfile-selfproof` | 均 exit 1，且红的正是预期那几条（撤回必须物化 + G-Set 留行、群文件逐字段与盘上 sha256）⇒ 这些门禁不是空转 |
+| 发版层 | `npm run verify:release` | `--group release` 4 步通过（158.3s） |
+
+**没收口的一格（负载下的测量，判据不动）**：`npm run test:ui-runtime -- --only=ambient`
+在本机 `load ≈ 5` 时首趟滚动样本红 —— `drift#1 long=11 / p50=50ms / max=83ms`，同轮对照组
+`off#1 long=0 / p50=17ms`，而第 2、3 趟 drift 已回到 `p50=18 / 17ms`；空闲 CPU 复测
+`102ms / 0.34%` 过。该判据只看第一趟 ⇒ 这一格当前状态是**待机器安静后复测**，
+不能写成已通过；把判据改成"取中位样本"属于放宽阈值，本轮不做。
+
+**本轮修掉的三处探针测量口径**（红的是量具，不是产品）：剪贴板替身读不出
+`ClipboardItem` 的载荷、文件卡片提示行的 `· ` 前缀导致等值漏检、键盘 PageDown 趟在
+没有 rAF 帧时读数缺 `moved` 键。第三处修完 `--only=scrollinput` 段 exit 0；修前全量探针
+读数为 `2473 绿 / 3 白名单内 UNSUPPORTED / 白名单外 1`。
+
 ## 这张表怎么维护（否则三周内又会漂）
 
 1. **新写一条测试就改一行**：等级列只能向上走（MANUAL→SIMULATED→AUTOMATED），不许静默降级。
