@@ -402,6 +402,8 @@ pub struct StickerManifest {
     pub cid: String,
     pub original: FileManifest,
     pub thumbnail: Option<FileManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<FileManifest>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -415,6 +417,7 @@ pub struct StickerInput {
     pub cid: String,
     pub data: Vec<u8>,
     pub thumbnail: Option<Vec<u8>>,
+    pub runtime: Option<Vec<u8>>,
     /// custom_stickers.sha256；导出时再次核对，防止磁盘损坏被静默打包。
     pub sha256: String,
 }
@@ -423,6 +426,7 @@ pub struct StickerInput {
 #[derive(Debug)]
 pub struct RestoredSticker {
     pub original_path: std::path::PathBuf,
+    pub runtime_path: Option<std::path::PathBuf>,
     pub thumbnail_path: Option<std::path::PathBuf>,
     pub original: FileManifest,
     pub thumbnail: Option<FileManifest>,
@@ -569,6 +573,14 @@ where
             &format!("stickers/{}.enc", sticker.cid),
             &seal_sticker(&sticker.cid, &sticker.data, &key)?,
         )?;
+        if let Some(data) = &sticker.runtime {
+            total = add_sticker_total(total, data.len() as u64, MAX_STICKER_TOTAL_BYTES)?;
+            append_tar_file(
+                &mut ar,
+                &format!("stickers/{}.runtime.enc", sticker.cid),
+                &seal_sticker(&sticker.cid, data, &key)?,
+            )?;
+        }
         if let Some(data) = &sticker.thumbnail {
             append_tar_file(
                 &mut ar,
@@ -580,6 +592,7 @@ where
             cid: sticker.cid.clone(),
             original: file_manifest(&sticker.data),
             thumbnail: sticker.thumbnail.as_ref().map(|data| file_manifest(data)),
+            runtime: sticker.runtime.as_ref().map(|data| file_manifest(data)),
         });
     }
     let manifest = BackupManifest {
@@ -623,6 +636,7 @@ fn build_v2_archive(
                 cid: s.cid.clone(),
                 data: s.data.clone(),
                 thumbnail: s.thumbnail.clone(),
+                runtime: s.runtime.clone(),
                 sha256: s.sha256.clone(),
             })
         },
@@ -773,6 +787,22 @@ pub fn open_v2_archive_file(
         std::fs::write(&original_path, &original)
             .map_err(|e| backup_error(format!("写入表情 {} 失败: {e}", sticker.cid)))?;
         let _ = std::fs::remove_file(&original_enc);
+        let runtime_path = if let Some(meta) = &sticker.runtime {
+            let encrypted_path = encrypted
+                .remove(&format!("stickers/{}.runtime.enc", sticker.cid))
+                .ok_or_else(|| backup_error(format!("缺少表情运行文件：{}", sticker.cid)))?;
+            let data = decrypt_sticker_file(&encrypted_path, &sticker.cid, &key)?;
+            check_sticker_size_and_hash(meta, &data, "表情运行文件")?;
+            sticker_total =
+                add_sticker_total(sticker_total, data.len() as u64, MAX_STICKER_TOTAL_BYTES)?;
+            let path = staged_stickers.join(format!("{}.runtime", sticker.cid));
+            std::fs::write(&path, &data)
+                .map_err(|e| backup_error(format!("写入表情运行文件 {} 失败: {e}", sticker.cid)))?;
+            let _ = std::fs::remove_file(&encrypted_path);
+            Some(path)
+        } else {
+            None
+        };
         let thumbnail = if let Some(meta) = &sticker.thumbnail {
             let encrypted_path = encrypted
                 .remove(&format!("stickers/{}.thumb.enc", sticker.cid))
@@ -795,6 +825,7 @@ pub fn open_v2_archive_file(
             sticker.cid.clone(),
             RestoredSticker {
                 original_path,
+                runtime_path,
                 thumbnail_path: sticker.thumbnail.as_ref().map(|_| {
                     staged_stickers
                         .join("thumbs")
@@ -963,13 +994,33 @@ pub fn rewrite_restored_database(
     if !has_table {
         return Err(backup_error("v2 备份数据库缺少 custom_stickers 表"));
     }
-    let rows: Vec<(String, String, i64, String, String)> = {
+    let has_original_path: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('custom_stickers') WHERE name='original_path'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| backup_error(format!("读取表情表结构失败: {e}")))?
+        > 0;
+    let row_sql = if has_original_path {
+        "SELECT id, sha256, size, path, COALESCE(original_path, path), thumb_path FROM custom_stickers"
+    } else {
+        "SELECT id, sha256, size, path, path, thumb_path FROM custom_stickers"
+    };
+    let rows: Vec<(String, String, i64, String, String, Option<String>)> = {
         let mut stmt = conn
-            .prepare("SELECT id, sha256, size, path, thumb_path FROM custom_stickers")
+            .prepare(row_sql)
             .map_err(|e| backup_error(format!("读取 custom_stickers 失败: {e}")))?;
         let it = stmt
             .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
             })
             .map_err(|e| backup_error(format!("读取 custom_stickers 失败: {e}")))?;
         it.collect::<Result<_, _>>()
@@ -979,7 +1030,7 @@ pub fn rewrite_restored_database(
         return Err(backup_error("custom_stickers 与 tar 表情条目集合不一致"));
     }
     let mut extensions = std::collections::BTreeMap::new();
-    for (cid, sha256, size, old_path, _thumb_path) in rows {
+    for (cid, sha256, size, old_path, original_path, _thumb_path) in rows {
         validate_cid(&cid)?;
         let sticker = stickers
             .get(&cid)
@@ -993,39 +1044,81 @@ pub fn rewrite_restored_database(
         if sticker.thumbnail.is_none() {
             return Err(backup_error(format!("表情 {cid} 缺少缩略图条目")));
         }
-        let ext = std::path::Path::new(&old_path)
+        let ext = std::path::Path::new(&original_path)
             .extension()
             .and_then(|e| e.to_str())
-            .filter(|ext| matches!(*ext, "png" | "gif" | "webp"))
+            .filter(|ext| {
+                matches!(
+                    *ext,
+                    "png"
+                        | "gif"
+                        | "webp"
+                        | "jpg"
+                        | "jpeg"
+                        | "bmp"
+                        | "tif"
+                        | "tiff"
+                        | "heic"
+                        | "heif"
+                )
+            })
             .ok_or_else(|| backup_error(format!("表情 {cid} 的原件扩展名无效")))?;
-        extensions.insert(cid.clone(), ext.to_string());
+        let runtime_ext = std::path::Path::new(&old_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(ext)
+            .to_string();
+        extensions.insert(
+            cid.clone(),
+            (ext.to_string(), runtime_ext, old_path.clone()),
+        );
     }
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| backup_error(format!("改写路径事务失败: {e}")))?;
     for cid in stickers.keys().cloned().collect::<Vec<_>>() {
-        let ext = extensions
+        let (ext, runtime_ext, _old_path) = extensions
             .get(&cid)
             .ok_or_else(|| backup_error(format!("表情 {cid} 缺少扩展名")))?;
-        let path = final_stickers_dir
-            .join(format!("{cid}.{ext}"))
-            .to_string_lossy()
-            .into_owned();
+        let original_final = final_stickers_dir.join(format!("{cid}.{ext}"));
+        let has_runtime = stickers
+            .get(&cid)
+            .is_some_and(|sticker| sticker.runtime_path.is_some());
+        let path = if has_runtime {
+            final_stickers_dir.join(format!("{cid}.runtime.{runtime_ext}"))
+        } else {
+            original_final.clone()
+        };
+        let path = path.to_string_lossy().into_owned();
+        let original_final = original_final.to_string_lossy().into_owned();
         let thumb_path = stickers
             .get(&cid)
             .and_then(|sticker| sticker.thumbnail_path.as_ref())
             .map(|path| path.to_string_lossy().into_owned());
-        tx.execute(
-            "UPDATE custom_stickers SET path=?1, thumb_path=?2 WHERE id=?3",
-            rusqlite::params![path, thumb_path, cid],
-        )
+        let changed = (if has_original_path {
+            tx.execute(
+                "UPDATE custom_stickers SET path=?1, thumb_path=?2, original_path=?3 WHERE id=?4",
+                rusqlite::params![path, thumb_path, original_final, cid],
+            )
+        } else {
+            tx.execute(
+                "UPDATE custom_stickers SET path=?1, thumb_path=?2 WHERE id=?3",
+                rusqlite::params![path, thumb_path, cid],
+            )
+        })
         .map_err(|e| backup_error(format!("改写表情路径失败: {e}")))?;
+        let _ = changed;
         let sticker = stickers
             .get_mut(&cid)
             .ok_or_else(|| backup_error(format!("表情 {cid} 缺少暂存文件")))?;
-        std::fs::rename(&sticker.original_path, &path)
-            .map_err(|e| backup_error(format!("落定表情 {cid} 失败: {e}")))?;
-        sticker.original_path = std::path::PathBuf::from(&path);
+        std::fs::rename(&sticker.original_path, &original_final)
+            .map_err(|e| backup_error(format!("落定表情原件 {cid} 失败: {e}")))?;
+        sticker.original_path = std::path::PathBuf::from(&original_final);
+        if let Some(runtime_path) = sticker.runtime_path.clone() {
+            std::fs::rename(&runtime_path, &path)
+                .map_err(|e| backup_error(format!("落定表情运行文件 {cid} 失败: {e}")))?;
+            sticker.runtime_path = Some(std::path::PathBuf::from(&path));
+        }
     }
     tx.commit()
         .map_err(|e| backup_error(format!("提交表情路径失败: {e}")))?;
@@ -1197,7 +1290,8 @@ mod tests {
 
     #[test]
     fn v2_roundtrip_restores_database_original_thumb_and_paths() {
-        let original = b"original-webp";
+        let original = b"original-jpeg";
+        let runtime = b"runtime-webp";
         let thumb = b"thumb-webp";
         let db = test_db(&hash(original), original.len() as i64, true);
         let archive = build_v2_archive(
@@ -1206,6 +1300,7 @@ mod tests {
                 cid: "cid1".into(),
                 data: original.to_vec(),
                 thumbnail: Some(thumb.to_vec()),
+                runtime: Some(runtime.to_vec()),
                 sha256: hash(original),
             }],
             PW,
@@ -1215,7 +1310,7 @@ mod tests {
         .unwrap();
         assert!(open_snapshot(&archive, PW).is_err(), "旧版必须拒绝 v2 tar");
         let names = archive_entries(&archive);
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 5);
         assert!(names.contains_key("database.enc"));
         assert_eq!(
             tar::Archive::new(&archive[..])
@@ -1232,6 +1327,7 @@ mod tests {
         );
         assert!(names.contains_key("stickers/cid1.enc"));
         assert!(names.contains_key("stickers/cid1.thumb.enc"));
+        assert!(names.contains_key("stickers/cid1.runtime.enc"));
         assert!(
             open_snapshot(&names["database.enc"], PW).is_ok(),
             "database.enc 必须沿用 v1 外壳"
@@ -1241,6 +1337,10 @@ mod tests {
         assert_eq!(
             std::fs::read(&restored.stickers["cid1"].original_path).unwrap(),
             original
+        );
+        assert_eq!(
+            std::fs::read(restored.stickers["cid1"].runtime_path.as_ref().unwrap()).unwrap(),
+            runtime
         );
         assert_eq!(
             std::fs::read(restored.stickers["cid1"].thumbnail_path.as_ref().unwrap()).unwrap(),
@@ -1256,7 +1356,7 @@ mod tests {
             .unwrap();
         assert!(
             std::path::Path::new(&path)
-                .ends_with(std::path::Path::new("stickers").join("cid1.webp")),
+                .ends_with(std::path::Path::new("stickers").join("cid1.runtime.webp")),
             "{path}"
         );
         assert!(thumb_path.as_deref().is_some_and(|p| {
@@ -1279,6 +1379,7 @@ mod tests {
                     cid: "cid1".into(),
                     data: original.to_vec(),
                     thumbnail: Some(b"thumb".to_vec()),
+                    runtime: None,
                     sha256: hash(original),
                 }],
                 PW,
@@ -1315,6 +1416,7 @@ mod tests {
                 cid: "cid1".into(),
                 data: original.to_vec(),
                 thumbnail: Some(b"thumb".to_vec()),
+                runtime: None,
                 sha256: hash(original),
             }],
             PW,
@@ -1333,6 +1435,7 @@ mod tests {
                     cid: "cid1".into(),
                     data: original.to_vec(),
                     thumbnail: Some(Vec::new()),
+                    runtime: None,
                     sha256: "0".repeat(64),
                 }],
                 PW,
@@ -1357,6 +1460,7 @@ mod tests {
                 cid: "cid1".into(),
                 data: original.to_vec(),
                 thumbnail: Some(Vec::new()),
+                runtime: None,
                 sha256: hash(original),
             }],
             PW,
@@ -1395,6 +1499,7 @@ mod tests {
                 cid: "cid1".into(),
                 data: original.to_vec(),
                 thumbnail: Some(Vec::new()),
+                runtime: None,
                 sha256: hash(original),
             }],
             PW,
@@ -1410,6 +1515,7 @@ mod tests {
                 cid: "cid1".into(),
                 data: too_big,
                 thumbnail: Some(Vec::new()),
+                runtime: None,
                 sha256: hash(original),
             }],
             PW,

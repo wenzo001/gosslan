@@ -172,10 +172,17 @@ pub async fn export_user_backup(
                 rand_salt(),
                 count,
                 |index| {
-                    let (cid, sha256, path, thumb_path) = &rows[index];
+                    let (cid, sha256, path, original_path, thumb_path) = &rows[index];
+                    let data = read_sticker_file(&app_data.join("stickers"), original_path, cid)?;
+                    let runtime = if path != original_path {
+                        Some(read_sticker_file(&app_data.join("stickers"), path, cid)?)
+                    } else {
+                        None
+                    };
                     Ok(user_backup::StickerInput {
                         cid: cid.clone(),
-                        data: read_sticker_file(&app_data.join("stickers"), path, cid)?,
+                        data,
+                        runtime,
                         thumbnail: Some(read_sticker_file(
                             &app_data.join("stickers/thumbs"),
                             thumb_path,
@@ -258,14 +265,16 @@ fn read_snapshot_for_archive(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// 导出端只读快照中的表情台账；图片内容不在这里读取，更不整包驻留内存。
+type SnapshotStickerRow = (String, String, String, String, String);
+
 fn read_snapshot_sticker_rows(
     db_path: &Path,
-) -> Result<Vec<(String, String, String, String)>, String> {
+) -> Result<Vec<SnapshotStickerRow>, String> {
     let conn =
         rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| error_codes::coded(error_codes::USER_BACKUP_SNAPSHOT_FAILED, e))?;
     let mut stmt = conn
-        .prepare("SELECT id, sha256, path, thumb_path FROM custom_stickers")
+        .prepare("SELECT id, sha256, path, COALESCE(original_path, path), thumb_path FROM custom_stickers")
         .map_err(|e| {
             error_codes::coded(
                 error_codes::USER_BACKUP_SNAPSHOT_FAILED,
@@ -279,6 +288,7 @@ fn read_snapshot_sticker_rows(
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })
         .map_err(|e| {
@@ -299,7 +309,7 @@ fn read_snapshot_sticker_rows(
             "表情数量超过上限",
         ));
     }
-    for (cid, _, _, _) in &rows {
+    for (cid, _, _, _, _) in &rows {
         user_backup::validate_cid(cid)?;
     }
     Ok(rows)

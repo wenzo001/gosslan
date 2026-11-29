@@ -451,6 +451,16 @@ x64 生产 smoke 的 PASS 读数由此前那一次给出）。首推曾红两处
 没有 rAF 帧时读数缺 `moved` 键。第三处修完 `--only=scrollinput` 段 exit 0；修前全量探针
 读数为 `2473 绿 / 3 白名单内 UNSUPPORTED / 白名单外 1`。
 
+### 2026-11-29 自定义表情“宽进严出”（v7.6.1）
+
+| 项目 | 可复跑入口 | 实测证据与边界 |
+|---|---|---|
+| 常见格式导入 | `cargo test --features bluetooth sticker` | 13 条通过；JPEG/BMP/TIFF 能解码并归一化为 WebP，SVG 拒绝；GIF/WebP 保留原动画 |
+| 原件与运行文件分存 | Rust 单测 + Backup v2 roundtrip | `custom_stickers.original_path`（DB v19）区分原件与 WebP；备份 tar 增加可选 `stickers/<cid>.runtime.enc`；v18 旧库恢复仍通过 |
+| HEIC/HEIF | macOS ImageIO + Rust 单测 | macOS 走刚完成的 HEIC→JPEG 转换后再归一化；Windows/Android 明确拒绝，不假装支持 |
+| 前端入口 | `npm test` + `npm run build` | 文件选择器开放 png/jpg/jpeg/gif/webp/bmp/tif/tiff/heic/heif；前端测试与构建通过 |
+| 全量 Rust | `cargo test --features bluetooth --lib` | 1878 passed / 0 failed / 4 ignored |
+
 ## 这张表怎么维护（否则三周内又会漂）
 
 1. **新写一条测试就改一行**：等级列只能向上走（MANUAL→SIMULATED→AUTOMATED），不许静默降级。

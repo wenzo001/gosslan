@@ -1221,8 +1221,8 @@ fn every_early_migration_column_check_goes_through_ensure_column() {
     let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
     assert_eq!(
         prod.matches("ensure_column(").count(),
-        9,
-        "一处定义 + 八处调用（v1→v2 / v2→v3 / v3→v4 / v4→v5 / v15→v16 / v17→v18 三列）"
+        10,
+        "一处定义 + 九处调用（v1→v2 / v2→v3 / v3→v4 / v4→v5 / v15→v16 / v17→v18 三列 / v18→v19）"
     );
     for bad in [
         "skip {col}",

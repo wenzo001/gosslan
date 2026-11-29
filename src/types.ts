@@ -333,6 +333,7 @@ export interface StickerEntry {
   size: number;
   sortAt: number;
   sourceMsgId: string | null;
+  originalPath?: string | null;
 }
 
 /** 统一内容传输状态（ADR-0019）：前端气泡据此显示发送中/等待/重试/完成。 */

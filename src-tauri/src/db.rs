@@ -19,7 +19,7 @@ use crate::state::{
 /// 建表 / 建索引不需要 step：`init()` 在版本分支**之前**跑 `execute_batch(SCHEMA)`，
 /// 而 SCHEMA 全是 `IF NOT EXISTS` ⇒ 新老库每次启动都会被补齐。
 /// 同一条索引同时写在 SCHEMA 与 MIGRATIONS 里 = 两个家（历史上有过，v8→v9 起收敛）。
-pub const DB_VERSION: u32 = 18;
+pub const DB_VERSION: u32 = 19;
 
 /// 迁移 step：(from_version, to_version, 迁移闭包)。
 struct Migration {
@@ -835,6 +835,22 @@ const MIGRATIONS: &[Migration] = &[
             tx.commit()
         },
     },
+    // v18 → v19：表情库区分「运行时文件」与「导入原件」。宽进严出后 JPEG/BMP/TIFF/HEIC
+    // 会归一化成 WebP；NULL 表示老数据原件就是 path，不能回填猜测。
+    Migration {
+        from: 18,
+        to: 19,
+        description: "custom_stickers 加 original_path（原件与归一化运行时分存）",
+        run: |conn| {
+            ensure_column(
+                conn,
+                "custom_stickers",
+                "original_path",
+                "ALTER TABLE custom_stickers ADD COLUMN original_path TEXT",
+            )?;
+            Ok(())
+        },
+    },
 ];
 
 /// 建表脚本 —— 表结构的**唯一真源**（另有一张 `content` 表由
@@ -1169,7 +1185,8 @@ CREATE TABLE IF NOT EXISTS custom_stickers (
     frame_count   INTEGER NOT NULL DEFAULT 1,
     size          INTEGER NOT NULL,
     sort_at       INTEGER NOT NULL,
-    source_msg_id TEXT
+    source_msg_id TEXT,
+    original_path TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_custom_stickers_sort ON custom_stickers(sort_at DESC, id DESC);
 

@@ -142,7 +142,7 @@ async function importSticker() {
   try {
     const picked = await openDialog({
       multiple: false,
-      filters: [{ name: t("sticker.importFilter"), extensions: ["png", "gif", "webp"] }],
+      filters: [{ name: t("sticker.importFilter"), extensions: ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif"] }],
     });
     const path = Array.isArray(picked) ? picked[0] : picked;
     if (!path) return;

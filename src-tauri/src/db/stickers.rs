@@ -13,6 +13,7 @@ pub struct StickerEntry {
     pub size: i64,
     pub sort_at: i64,
     pub source_msg_id: Option<String>,
+    pub original_path: Option<String>,
 }
 
 fn row_to_sticker(r: &rusqlite::Row<'_>) -> rusqlite::Result<StickerEntry> {
@@ -29,12 +30,13 @@ fn row_to_sticker(r: &rusqlite::Row<'_>) -> rusqlite::Result<StickerEntry> {
         size: r.get(9)?,
         sort_at: r.get(10)?,
         source_msg_id: r.get(11)?,
+        original_path: r.get(12)?,
     })
 }
 
 pub fn list_stickers(conn: &Connection) -> rusqlite::Result<Vec<StickerEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT id, sha256, path, thumb_path, name, mime, width, height, frame_count, size, sort_at, source_msg_id
+        "SELECT id, sha256, path, thumb_path, name, mime, width, height, frame_count, size, sort_at, source_msg_id, original_path
          FROM custom_stickers ORDER BY sort_at DESC, id DESC",
     )?;
     let rows = stmt.query_map([], row_to_sticker)?;
@@ -43,7 +45,7 @@ pub fn list_stickers(conn: &Connection) -> rusqlite::Result<Vec<StickerEntry>> {
 
 pub fn get_sticker(conn: &Connection, id: &str) -> rusqlite::Result<Option<StickerEntry>> {
     conn.query_row(
-        "SELECT id, sha256, path, thumb_path, name, mime, width, height, frame_count, size, sort_at, source_msg_id
+        "SELECT id, sha256, path, thumb_path, name, mime, width, height, frame_count, size, sort_at, source_msg_id, original_path
          FROM custom_stickers WHERE id = ?1",
         params![id],
         row_to_sticker,
@@ -53,7 +55,7 @@ pub fn get_sticker(conn: &Connection, id: &str) -> rusqlite::Result<Option<Stick
 
 pub fn get_sticker_by_sha(conn: &Connection, sha256: &str) -> rusqlite::Result<Option<StickerEntry>> {
     conn.query_row(
-        "SELECT id, sha256, path, thumb_path, name, mime, width, height, frame_count, size, sort_at, source_msg_id
+        "SELECT id, sha256, path, thumb_path, name, mime, width, height, frame_count, size, sort_at, source_msg_id, original_path
          FROM custom_stickers WHERE sha256 = ?1",
         params![sha256],
         row_to_sticker,
@@ -73,8 +75,8 @@ pub fn next_sticker_sort_at(conn: &Connection) -> rusqlite::Result<i64> {
 pub fn insert_sticker(conn: &Connection, sticker: &StickerEntry) -> rusqlite::Result<bool> {
     let changed = conn.execute(
         "INSERT OR IGNORE INTO custom_stickers
-         (id, sha256, path, thumb_path, name, mime, width, height, frame_count, size, sort_at, source_msg_id)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         (id, sha256, path, thumb_path, name, mime, width, height, frame_count, size, sort_at, source_msg_id, original_path)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             sticker.id,
             sticker.sha256,
@@ -87,7 +89,8 @@ pub fn insert_sticker(conn: &Connection, sticker: &StickerEntry) -> rusqlite::Re
             sticker.frame_count,
             sticker.size,
             sticker.sort_at,
-            sticker.source_msg_id
+            sticker.source_msg_id,
+            sticker.original_path
         ],
     )?;
     Ok(changed > 0)
@@ -184,6 +187,7 @@ mod sticker_db_tests {
             size: 10,
             sort_at,
             source_msg_id: None,
+            original_path: None,
         }
     }
 

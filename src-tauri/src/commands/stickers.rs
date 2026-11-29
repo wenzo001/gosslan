@@ -55,26 +55,107 @@ fn read_limited_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn detect_format(bytes: &[u8]) -> Result<(image::ImageFormat, &'static str, &'static str), String> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Ok((image::ImageFormat::Png, "image/png", "png"));
-    }
-    if bytes.starts_with(b"GIF8") {
-        return Ok((image::ImageFormat::Gif, "image/gif", "gif"));
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Ok((image::ImageFormat::WebP, "image/webp", "webp"));
-    }
-    Err(sticker_error("STICKER_FORMAT_UNSUPPORTED", "仅支持 PNG、GIF 和 WebP 表情"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceKind {
+    Png,
+    Gif,
+    WebP,
+    Jpeg,
+    Bmp,
+    Tiff,
+    Heic,
 }
 
-fn validate_and_decode(bytes: &[u8]) -> Result<(image::DynamicImage, u32, u32, i64, &'static str, &'static str), String> {
-    let (format, mime, ext) = detect_format(bytes)?;
+struct DecodedSticker {
+    img: image::DynamicImage,
+    width: u32,
+    height: u32,
+    frame_count: i64,
+    kind: SourceKind,
+    mime: &'static str,
+    ext: &'static str,
+}
+
+fn detect_format(bytes: &[u8]) -> Result<SourceKind, String> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(SourceKind::Png);
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Ok(SourceKind::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok(SourceKind::WebP);
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Ok(SourceKind::Jpeg);
+    }
+    if bytes.starts_with(b"BM") {
+        return Ok(SourceKind::Bmp);
+    }
+    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        return Ok(SourceKind::Tiff);
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"heif" | b"mif1" | b"msf1") {
+            return Ok(SourceKind::Heic);
+        }
+    }
+    Err(sticker_error(
+        "STICKER_FORMAT_UNSUPPORTED",
+        "支持 PNG、JPEG、GIF、WebP、BMP、TIFF；HEIC/HEIF 目前仅 macOS 可导入",
+    ))
+}
+
+fn source_metadata(kind: SourceKind) -> (&'static str, &'static str, image::ImageFormat) {
+    match kind {
+        SourceKind::Png => ("image/png", "png", image::ImageFormat::Png),
+        SourceKind::Gif => ("image/gif", "gif", image::ImageFormat::Gif),
+        SourceKind::WebP => ("image/webp", "webp", image::ImageFormat::WebP),
+        SourceKind::Jpeg => ("image/jpeg", "jpg", image::ImageFormat::Jpeg),
+        SourceKind::Bmp => ("image/bmp", "bmp", image::ImageFormat::Bmp),
+        SourceKind::Tiff => ("image/tiff", "tiff", image::ImageFormat::Tiff),
+        SourceKind::Heic => ("image/heic", "heic", image::ImageFormat::Jpeg),
+    }
+}
+
+fn validate_and_decode(bytes: &[u8], _source_path: Option<&std::path::Path>) -> Result<DecodedSticker, String> {
+    let detected = detect_format(bytes)?;
+    #[cfg(target_os = "macos")]
+    let decode_bytes: std::borrow::Cow<'_, [u8]> = if detected == SourceKind::Heic {
+        let source = _source_path.ok_or_else(|| sticker_error(
+            "STICKER_HEIC_SOURCE_REQUIRED",
+            "HEIC/HEIF 导入需要原始文件路径",
+        ))?;
+        let converted = crate::macos_heic::convert_heic_to_jpeg(source, &std::env::temp_dir())
+            .map_err(|e| sticker_error("STICKER_DECODE_FAILED", format!("HEIC/HEIF 解码失败：{e}")))?;
+        std::borrow::Cow::Owned(std::fs::read(converted).map_err(|e| sticker_error(
+            "STICKER_DECODE_FAILED",
+            format!("读取 HEIC/HEIF 转换结果失败：{e}"),
+        ))?)
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
+    #[cfg(target_os = "macos")]
+    let kind = if detected == SourceKind::Heic { SourceKind::Jpeg } else { detected };
+    #[cfg(not(target_os = "macos"))]
+    let decode_bytes = std::borrow::Cow::Borrowed(bytes);
+    #[cfg(not(target_os = "macos"))]
+    if detected == SourceKind::Heic {
+        return Err(sticker_error(
+            "STICKER_HEIC_PLATFORM_UNSUPPORTED",
+            "HEIC/HEIF 表情目前只在 macOS 支持导入；Windows/Android 请先转成 JPEG/PNG/WebP",
+        ));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let kind = detected;
+    let (mime, ext, format) = source_metadata(kind);
     let mut limits = image::io::Limits::default();
     limits.max_image_width = Some(MAX_STICKER_EDGE);
     limits.max_image_height = Some(MAX_STICKER_EDGE);
     limits.max_alloc = Some(256 * 1024 * 1024);
-    let mut reader = image::io::Reader::with_format(Cursor::new(bytes), format);
+    let mut reader = image::io::Reader::with_format(Cursor::new(&decode_bytes[..]), format);
     reader.limits(limits);
     let (width, height) = reader
         .into_dimensions()
@@ -89,11 +170,11 @@ fn validate_and_decode(bytes: &[u8]) -> Result<(image::DynamicImage, u32, u32, i
     if width as u64 * height as u64 > MAX_STICKER_PIXELS {
         return Err(sticker_error("STICKER_PIXELS", "表情像素总量不能超过 16 MP"));
     }
-    let img = image::load_from_memory(bytes)
+    let img = image::load_from_memory_with_format(&decode_bytes, format)
         .map_err(|e| sticker_error("STICKER_DECODE_FAILED", format!("图片解码失败：{e}")))?;
     let mut frame_count = 1i64;
-    if format == image::ImageFormat::Gif {
-        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
+    if kind == SourceKind::Gif {
+        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&decode_bytes[..]))
             .map_err(|e| sticker_error("STICKER_DECODE_FAILED", format!("GIF 解码失败：{e}")))?;
         let mut frames = 0u32;
         let mut total_pixels = 0u64;
@@ -107,7 +188,15 @@ fn validate_and_decode(bytes: &[u8]) -> Result<(image::DynamicImage, u32, u32, i
         }
         frame_count = frames as i64;
     }
-    Ok((img, width, height, frame_count, mime, ext))
+    Ok(DecodedSticker { img, width, height, frame_count, kind: detected, mime, ext })
+}
+
+fn encode_webp(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    let mut out = Cursor::new(Vec::new());
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+        .encode(img.as_bytes(), img.width(), img.height(), img.color())
+        .map_err(|e| sticker_error("STICKER_ENCODE_FAILED", format!("转换为 WebP 失败：{e}")))?;
+    Ok(out.into_inner())
 }
 
 fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -150,6 +239,7 @@ fn import_bytes(
     bytes: &[u8],
     suggested_name: Option<String>,
     source_msg_id: Option<String>,
+    source_path: Option<&std::path::Path>,
 ) -> Result<db::StickerEntry, String> {
     if bytes.len() as u64 > MAX_STICKER_BYTES {
         return Err(sticker_error("STICKER_TOO_LARGE", "表情文件不能超过 8 MiB"));
@@ -161,13 +251,28 @@ fn import_bytes(
             return Ok(existing);
         }
     }
-    let (img, width, height, frame_count, mime, ext) = validate_and_decode(bytes)?;
-    let thumb = img.thumbnail(128, 128);
+    let decoded = validate_and_decode(bytes, source_path)?;
+    let keep_original = matches!(decoded.kind, SourceKind::Gif | SourceKind::WebP);
+    let (runtime_bytes, mime, ext) = if keep_original {
+        (bytes.to_vec(), decoded.mime, decoded.ext)
+    } else {
+        (encode_webp(&decoded.img)?, "image/webp", "webp")
+    };
+    let thumb = decoded.img.thumbnail(128, 128);
     let mut thumb_bytes = Cursor::new(Vec::new());
     thumb
         .write_to(&mut thumb_bytes, image::ImageFormat::Png)
         .map_err(|e| sticker_error("STICKER_THUMB_FAILED", format!("生成表情缩略图失败：{e}")))?;
-    let path = atomic_write(&state.stickers_dir, &format!("{sha256}.{ext}"), bytes)?;
+    let path = atomic_write(&state.stickers_dir, &format!("{sha256}.{ext}"), &runtime_bytes)?;
+    let original_path = if keep_original {
+        path.clone()
+    } else {
+        atomic_write(
+            &state.stickers_dir.join("originals"),
+            &format!("{sha256}.{}", decoded.ext),
+            bytes,
+        )?
+    };
     let thumb_path = atomic_write(&state.stickers_dir.join("thumbs"), &format!("{sha256}.png"), thumb_bytes.get_ref())?;
     let name = suggested_name
         .map(|n| crate::commands::rewrite_file_name_chars(&n))
@@ -182,12 +287,13 @@ fn import_bytes(
         thumb_path: thumb_path.to_string_lossy().to_string(),
         name,
         mime: mime.to_string(),
-        width: width as i64,
-        height: height as i64,
-        frame_count,
+        width: decoded.width as i64,
+        height: decoded.height as i64,
+        frame_count: decoded.frame_count,
         size: bytes.len() as i64,
         sort_at,
         source_msg_id,
+        original_path: Some(original_path.to_string_lossy().to_string()),
     };
     db::insert_sticker(&dbc, &entry).map_err(|e| e.to_string())?;
     db::get_sticker_by_sha(&dbc, &sha256)
@@ -216,7 +322,8 @@ pub async fn import_sticker(
     let s = state.inner().clone();
     tokio::task::spawn_blocking(move || {
         let bytes = read_source_bytes(&app, &path)?;
-        import_bytes(&s, &bytes, suggested_name, None)
+        let source = if path.starts_with("content://") { None } else { Some(std::path::Path::new(&path)) };
+        import_bytes(&s, &bytes, suggested_name, None, source)
     })
     .await
     .map_err(|e| format!("导入表情失败：{e}"))?
@@ -236,7 +343,7 @@ pub async fn add_sticker_from_message(
         };
         let bytes = read_limited_file(&path)?;
         let name = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string());
-        import_bytes(&s, &bytes, name, Some(msg_id))
+        import_bytes(&s, &bytes, name, Some(msg_id), Some(&path))
     })
     .await
     .map_err(|e| format!("添加到表情失败：{e}"))?
@@ -278,6 +385,11 @@ pub async fn delete_custom_sticker(state: State<'_, Arc<AppState>>, id: String) 
         };
         if let Some(entry) = removed {
             let _ = std::fs::remove_file(&entry.path);
+            if let Some(original) = entry.original_path.as_deref() {
+                if original != entry.path {
+                    let _ = std::fs::remove_file(original);
+                }
+            }
             let _ = std::fs::remove_file(&entry.thumb_path);
         }
         Ok(())
@@ -423,9 +535,25 @@ mod sticker_command_tests {
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
-        let (_, w, h, frames, mime, ext) = validate_and_decode(bytes.get_ref()).unwrap();
-        assert_eq!((w, h, frames, mime, ext), (32, 32, 1, "image/png", "png"));
-        assert!(validate_and_decode(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_err());
+        let decoded = validate_and_decode(bytes.get_ref(), None).unwrap();
+        assert_eq!((decoded.width, decoded.height, decoded.frame_count, decoded.mime, decoded.ext),
+            (32, 32, 1, "image/png", "png"));
+        assert!(validate_and_decode(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", None).is_err());
+    }
+
+    #[test]
+    fn accepts_common_raster_formats_and_normalizes_static_images_to_webp() {
+        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 128]));
+        for format in [image::ImageFormat::Jpeg, image::ImageFormat::Bmp, image::ImageFormat::Tiff] {
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(img.clone())
+                .write_to(&mut bytes, format)
+                .unwrap();
+            let decoded = validate_and_decode(bytes.get_ref(), None).unwrap();
+            assert_eq!((decoded.width, decoded.height), (32, 32));
+            let webp = encode_webp(&decoded.img).unwrap();
+            assert_eq!(detect_format(&webp).unwrap(), SourceKind::WebP);
+        }
     }
 
     #[test]
@@ -442,6 +570,6 @@ mod sticker_command_tests {
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
-        assert!(validate_and_decode(bytes.get_ref()).is_err());
+        assert!(validate_and_decode(bytes.get_ref(), None).is_err());
     }
 }
