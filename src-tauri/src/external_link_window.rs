@@ -232,10 +232,7 @@ impl BridgeRuntime {
             return false;
         }
         let mut used = self.used_nonces.lock().unwrap_or_else(|e| e.into_inner());
-        if used.len() >= 128 || !used.insert(nonce.to_string()) {
-            return false;
-        }
-        true
+        used.len() < 128 && used.insert(nonce.to_string())
     }
 
     /// Called from `WindowEvent::Destroyed`. Pending confirmation tasks and late
