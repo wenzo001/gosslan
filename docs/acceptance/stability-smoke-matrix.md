@@ -434,6 +434,12 @@ Windows self-proof 与四平台编译各自只证明注明的层次，任何一�
 | 轮次自证（lie 档） | `test:e2e:group-selfproof`、`test:e2e:gfile-selfproof` | 均 exit 1，且红的正是预期那几条（撤回必须物化 + G-Set 留行、群文件逐字段与盘上 sha256）⇒ 这些门禁不是空转 |
 | 发版层 | `npm run verify:release` | `--group release` 4 步通过（158.3s） |
 
+**四平台 CI（推送后实跑）**：`338e52a4` 的 Verify run 46222838907 **success**、Build macOS / Android / Linux 均 success；
+Windows 生产滚动 smoke 在上一笔同内容树 `a89c2eac` 的 run 46220623166 已 **success**（这一轮 Windows job 仍在跑，
+x64 生产 smoke 的 PASS 读数由此前那一次给出）。首推曾红两处并已定位修掉：CI 工具链自动升到 rustc/clippy 1.100.1
+后 `clippy::needless_bool` 命中 HEIC 校验尾判（本机是 1.98 看不见，已用 1.100.1 复跑证明 0 error）；
+文档引用对账引了 `src-tauri/target/...` 构建产物路径（CI 上没有该目录 ⇒ 改为不引产物路径）。
+
 **没收口的一格（负载下的测量，判据不动）**：`npm run test:ui-runtime -- --only=ambient`
 在本机 `load ≈ 5` 时首趟滚动样本红 —— `drift#1 long=11 / p50=50ms / max=83ms`，同轮对照组
 `off#1 long=0 / p50=17ms`，而第 2、3 趟 drift 已回到 `p50=18 / 17ms`；空闲 CPU 复测

@@ -53,6 +53,7 @@
 - 新增启动阶段、缓存竞态、滚动锚点、文本右键、HEIC 方向/尺寸、批量查询、更新进度与备份锁等回归判据。
 - Windows WebView2 滚动 smoke 沿用 main 上 CI 实证过的那份 harness（27 条反证 self-proof、x64 实测 `PASS: 42/42 checks`，条目见上面 `[Unreleased]` 段）：本轮不再改它。我这侧另写的三条（真实输入前恢复前台焦点、轨道按宿主 padding box 判定、群文件弹窗等可视态）在 rebase 时按 CI 实证版本让路、**未采用**；结构自证仍不等于 Windows 真机人工验收。
 - Chromium 开发探针、Rust 单测与四平台 CI 均不能替代 WKWebView、WebView2、Android 真机的最终人工验收。
+- 四平台 CI 实跑：Verify 与 macOS / Android / Linux 构建通过；Windows 生产滚动 smoke 在同一内容树的前一笔提交上已 success。首推曾红两处并已修：CI 工具链升到 rustc/clippy 1.100.1 后 `needless_bool` 命中 HEIC 尾判（本机 1.98 看不见，已用 1.100.1 复跑证明 0 error）；验收文档引了 `src-tauri/target` 下的构建产物路径导致引用对账断链。
 - PEF-12/14/15/19 与 App Nap 因缺少生产读数，按实施前确认保留现状并移到测量后二期；PEF-16 不做全仓统一重构。
 
 ## [7.5.0] - 2026-11-28
