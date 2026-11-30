@@ -11,23 +11,18 @@
 // ⚠️ 搬家同批必须做的两件事：`network/mod.rs::file_src_for_guards()` 登记本册（漏了=形状守卫看不见这段生产码，假绿），
 //   以及 `docs/domains.data.mjs` 的 transport/file 领域 paths（漏了=判据 D 报无主文件）。
 
-/// 一次共享目录树最多回多少条（审计 PERF-02）。
-///
-/// 条数由**对端的共享根**决定：一个几十万文件的目录会让本机在遍历、序列化、
-/// 单帧发送三处各付一次内存峰值，而 `MAX_FRAME`（64MiB）只保证"帧写得出去"，
-/// 不保证"分配得起"。2000 条按每条 250B 估约 500KB，远低于帧上限；
-/// 对"弹窗里滚动浏览并点下载"这个唯一用法来说也早已超过可读范围。
+/// 一次目录树分页最多回多少条；超过后按 offset 继续加载。
 pub const SHARE_TREE_MAX_ENTRIES: usize = 2000;
-/// 归档与目录树共用的最大相对深度（根为 0）。
+/// 旧递归树协议的最大相对深度（根为 0）；新分页树与 ZIP 归档不受它限制。
 pub const SHARE_TREE_MAX_DEPTH: usize = 8;
 
-/// 旧目录树协议适配结果。
+/// 一页目录树。
 pub struct ShareTree {
     pub entries: Vec<ShareEntry>,
     pub truncated: bool,
 }
 
-/// 遍历结论。`Limit` 与 `Depth` 都必须能让调用方给出可行动的分批路径。
+/// 遍历结论。`Limit` 用于归档条目安全上限；`Depth` 只用于旧递归树协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareWalkStatus {
     Complete,
@@ -49,6 +44,139 @@ pub struct ShareWalk {
     pub excluded: Vec<ShareExclusion>,
     pub status: ShareWalkStatus,
     pub error: Option<String>,
+}
+
+/// 新目录树协议：只枚举一个相对目录的直接子项，并按偏移分页。
+/// 单层 2000 条只是响应帧上限，不再是“还能不能看到其余文件”的边界。
+pub fn list_share_dir(root: &Path, rel: &str, offset: u64) -> ShareTree {
+    let Some(dir) = crate::network::file::share_archive::resolve_dir_pub(root, rel) else {
+        return ShareTree { entries: Vec::new(), truncated: false };
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return ShareTree { entries: Vec::new(), truncated: false };
+    };
+    let mut all = Vec::new();
+    for e in rd.flatten() {
+        let path = e.path();
+        let Ok(file_type) = e.file_type() else { continue };
+        let name = e.file_name().to_string_lossy().to_string();
+        if file_type.is_symlink()
+            || crate::private_fs::is_hidden_by_name(&name)
+            || std::fs::metadata(&path).is_ok_and(|m| crate::private_fs::is_hidden_by_attributes(&m))
+            || (!file_type.is_dir() && !file_type.is_file())
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let is_dir = file_type.is_dir();
+        all.push(ShareEntry {
+            name,
+            path: if rel.is_empty() { e.file_name().to_string_lossy().to_string() } else { format!("{rel}/{}", e.file_name().to_string_lossy()) },
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            mtime_ms: Some(meta.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64).unwrap_or(0)),
+        });
+    }
+    all.sort_by(|a, b| a.path.cmp(&b.path));
+    let start = usize::try_from(offset).unwrap_or(usize::MAX).min(all.len());
+    let end = start.saturating_add(SHARE_TREE_MAX_ENTRIES).min(all.len());
+    let truncated = end < all.len();
+    ShareTree { entries: all[start..end].to_vec(), truncated }
+}
+
+/// 归档专用完整遍历：不受目录树响应上限与深度 8 限制，仍受归档条目/字节上限保护。
+/// 用显式栈避免深层目录递归耗尽调用栈。
+pub fn walk_share_archive(root: &Path) -> ShareWalk {
+    let mut out = ShareWalk {
+        entries: Vec::new(),
+        excluded: Vec::new(),
+        status: ShareWalkStatus::Complete,
+        error: None,
+    };
+    let mut pending = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = pending.pop() {
+        let mut rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                out.status = ShareWalkStatus::IoError;
+                out.error = Some(e.to_string());
+                break;
+            }
+        };
+        loop {
+            let e = match rd.next() {
+                Some(Ok(e)) => e,
+                Some(Err(e)) => {
+                    out.status = ShareWalkStatus::IoError;
+                    out.error = Some(e.to_string());
+                    break;
+                }
+                None => break,
+            };
+            let path = e.path();
+            let file_type = match e.file_type() {
+                Ok(t) => t,
+                Err(e) => {
+                    out.status = ShareWalkStatus::IoError;
+                    out.error = Some(e.to_string());
+                    break;
+                }
+            };
+            let name = e.file_name().to_string_lossy().to_string();
+            let rel_path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            if file_type.is_symlink() {
+                out.excluded.push(ShareExclusion { path: rel_path, reason: "symlink".into() });
+                continue;
+            }
+            let hidden = crate::private_fs::is_hidden_by_name(&name)
+                || std::fs::metadata(&path).is_ok_and(|m| crate::private_fs::is_hidden_by_attributes(&m));
+            if hidden {
+                out.excluded.push(ShareExclusion { path: rel_path, reason: "hidden".into() });
+                continue;
+            }
+            if !file_type.is_dir() && !file_type.is_file() {
+                out.excluded.push(ShareExclusion { path: rel_path, reason: "special".into() });
+                continue;
+            }
+            if crate::private_fs::unusable_on_windows(&name, true) {
+                out.excluded.push(ShareExclusion { path: rel_path, reason: "unsafe_name".into() });
+                continue;
+            }
+            if out.entries.len() >= crate::protocol::SHARE_ARCHIVE_MAX_ENTRIES {
+                out.status = ShareWalkStatus::Limit;
+                break;
+            }
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    out.status = ShareWalkStatus::IoError;
+                    out.error = Some(e.to_string());
+                    break;
+                }
+            };
+            let is_dir = file_type.is_dir();
+            out.entries.push(ShareEntry {
+                name,
+                path: rel_path.clone(),
+                is_dir,
+                size: if is_dir { 0 } else { meta.len() },
+                mtime_ms: Some(meta.modified().ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64).unwrap_or(0)),
+            });
+            if is_dir {
+                pending.push((path, rel_path));
+            }
+        }
+        if out.status != ShareWalkStatus::Complete {
+            break;
+        }
+    }
+    out.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    out.excluded.sort_by(|a, b| a.path.cmp(&b.path));
+    out
 }
 
 /// 旧树协议适配器：只保留 entries + truncated。

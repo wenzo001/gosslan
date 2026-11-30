@@ -1,4 +1,4 @@
-# 更新日志归档（0.1.0 ~ 7.2.11）
+# 更新日志归档（0.1.0 ~ 7.4.8）
 
 从 `CHANGELOG.md` 分卷而来：2026-10-07 迁入 4.31.41 及更早；2026-11-03 由 `scripts/compress-changelog.mjs` 再把 4.32.0 ~ 5.16.89 逐字搬入。下面所有小节的内容与搬入前**逐字相同**，没有改写、没有补全、没有删掉任何一条。未发布小节与最近 12 个版本的全文仍在 [`../../../CHANGELOG.md`](../../../CHANGELOG.md)。
 
@@ -12,6 +12,352 @@
 
 > 2026-11-07 发布 v5.18.71 时，5.18.47 ~ 5.18.70 的逐笔明细被合并成对外的一段说明；
 > 下面这一块是合并前那些小节的**原文逐字**保留（顺序仍是新→旧），供追溯，不代表对外口径。
+
+## [7.4.8] - 2026-11-28
+
+### 修复：远程 CI 可诊断性
+- Windows smoke 启动前预建 `appDirectoriesOverride` 目录，重定向 stdout/stderr，并在失败报告中保留
+  进程退出状态、应用日志与 WebView2 启动现场，避免只看到 CDP 超时。
+- Android 构建失败不再把 Gradle 真错误截断到 200 字符，同时上传完整构建日志 artifact。
+
+## [7.4.7] - 2026-11-28
+
+### 修复：Windows 生产滚动 smoke 发布阻断
+- Tauri CLI 升级到 2.12.4，恢复 `tauri.scroll-smoke.conf.json` 的 `appDirectoriesOverride`；
+  smoke 继续要求全部 app data 位于临时目录，不再用放宽断言掩盖隔离缺失。
+- self-proof 精确检查 smoke 构建确实加载专用配置，CI 继续执行真实 WebView2 滚动验收。
+
+## [7.4.6] - 2026-11-28
+
+### 修复：权限、广播与发布门禁
+- GroupKey/Gossip 群快照仅允许群主改名；管理员仍可同步成员与轮换密钥，但不能借快照篡改群名。
+- 机器人建任务权限被拒并写入 `last_error` 后，立即失效列表缓存并广播 `bot-changed`。
+- Windows 生产滚动 smoke 移除当前 Tauri CLI 不支持的临时目录覆盖配置，改用既有实例号隔离
+  数据库、设备身份与 WebView2 配置；自证改为精确匹配真实 smoke 入口，并纳入 self-proof 基线。
+- 群聊与丢首 Ack 轮分别按条件分支现算为 37/39 条断言，避免把条件断言算进普通群聊轮。
+
+### 测试与文档：补齐有效性判据
+- 补强 pending recall 的指数退避、每群/每发送者容量断言；
+- 补强机器人缓存时效、代际与单飞闸持有期判据；
+- 钉住群快照成功后才广播的顺序，并删除一处恒真引用断言；
+- 新增管理员 GroupKey/Gossip 改名拒绝回归，同步提及持久化、CI 触发范围与 23 张表架构事实。
+
+## [7.4.5] - 2026-11-28
+
+### 修复：消息可靠性与身份、启动、群一致性
+- Gossip 的 Mesh/业务两层重复路径都会核对 `sender_id + conv_id + receiver_id` 后补 Ack；
+  数据库错误、身份不匹配、验签失败、非成员与错误目标一律零 Ack，重复副本不再产生通知/未读/摘要副作用。
+- 安全码使用同源完整身份束，群密钥发送、待发、收端与文件链统一好友锚点；部分密钥不再拼成混合身份。
+- 新增 durable mention receipt：消息同事务登记、打开/已读同事务清除；启动只恢复未清除徽标，
+  历史 @ 不回填，系统通知不重放。
+- 群资料快照改为单事务，事务内复核管理者身份；GroupKey 与 Gossip 两条路径共用原子边界，
+  `gk:` 持久化与快照同事务，DB 提交与内存回填在同一次持锁内完成；
+  管理员快照不得移除群主，提交成功后才发 `groups-updated` 与历史同步标记。
+- 群主/管理员撤回新增有界签名意图重放：权限追上后重新裁决，覆盖启动、转让/任免和目标到货；
+  全局/每群/每发送者容量、信封大小、TTL 与退避均有上限，老版本仍为尽力而为。
+- 好友显示名统一为“跟随远端昵称”，不新增本地 alias 或数据库迁移。
+
+### 优化：发现预算与前端重复工作
+- announce 拨号预算按现有窗口回收，时钟回拨不会误清，正常 60/min 限流不变。
+- 冷启动只由 store 恢复 last；草稿增加会话所有权与代次守卫；群文件事件按群归属失效；
+  收藏预览只扫描当前筛选；机器人列表同窗 Query 去重并由后端跨窗单飞缓存，
+  所有可见写路径统一广播 `bot-changed`，缓存用代次阻止失效前旧读回填，已开详情跟随 Query 更新；
+  Ack 只局部更新目标行；任务徽标复用 150ms 尾沿合并。
+
+### 文档：事实与门禁
+- 修正领域图过期规模、`discovery/` 配置层状态、中继分片落盘与 CI 覆盖口径；
+  新增语义事实反例自证，旧锚点同批搬迁。
+
+### 验证：F-06 Windows WebView2 生产态滚动入口
+- 新增 `npm run test:ui-scroll:win`：启动真实 release exe，使用内嵌 `dist/`、Tauri CSP、
+  两个隔离实例与真实 IPC 种子，覆盖长会话、群文件、任务看板、矮窗和嵌套浮层的滚动几何。
+- Windows 出包工作流执行该入口并上传截图/JSON；`npm run test:ui-scroll:win:selfproof`
+  用反例自证拦截 dev 空 CSP、源码入口、flex 高度链回退与滚动条降层。
+- `test:ui-runtime` 明确标注为 DEV 探针，不再作为生产态证据。Windows GUI 实跑、
+  移动软键盘、实体 line-mode 滚轮、ARM64/多屏 DPI 仍为 **NOT RUN**。
+
+## [7.4.3] - 2026-11-27
+
+### 修复：Gitee 更新线路（线上 7.4.2 二进制缺失）
+- Gitee 只承载 **Windows/macOS 正常版（≤10MB）与 Android APK（≤20MB）**；
+  WebView2 内置包（177–189MB）与 Linux 包只走 GitHub，单版占用从约 245MB 降到约 75MB。
+- **先校验资产、后提交 `latest.json`**：资产没传全时保留上一版清单，客户端最多「暂无更新」，
+  不会拿到指向 404 的清单（7.4.2 的根因）。
+- 工作流用 `sync-gitee.mjs::skipReason` 同一份白名单预筛下载，并拦下 gh api 的 0 字节文件。
+
+### 修复：更新选源与提示
+- 「自动」改为**等两个源都有结论再挑**：有可升级版本者胜、取版本最高、同版本取先回的；
+  `Ok(None)` 不再抢跑（Gitee 镜像延迟时不会误报「已是最新」）。
+- 显式选源**严格按该源查**：GitHub 失败不再静默改查 Gitee；下载失败也不自动换源，
+  界面给「换到另一源重试」按钮。已切 Gitee 时不再提示「切到 Gitee」。
+- 更新面板的下载/安装按钮移到更新说明**之前**；说明仍在 144px 内自行滚动。
+- 开启 reqwest 的 `socks` feature（系统 SOCKS5 代理生效）；错误码区分
+  `asset-missing / proxy / source-unavailable`；检查/下载忙碌位加 Drop 守卫。
+
+### 修复：离线补发与长期待补发
+- 离线 outbox 行**不再按 7 天判死**，一直保留到真正 Ack（INV-P04 例外）；
+  可达但 120s/30min 无 Ack 仍按原判据放弃。
+- 每轮 flush 每对端最多 200 条（`OUTBOX_FLUSH_BATCH` / `GROUP_OUTBOX_FLUSH_BATCH`），
+  避免长期离线后重连瞬间全量重投。
+- 发送端新增「长期待补发」档：超过 7 天的 `sending` 用警示色时钟 + 专属文案，
+  不再谎称「最多保留 7 天」。
+- 群聊离线成员的 `group_outbox` 行保留到真正送达；Hello 重连的群历史补拉继续覆盖缺口。
+- 修正群重发 `already_failed` 被说成「都已送达」的文案错位。
+
+### 修复：群聊 @ 候选列表键盘滚动
+- ↑↓ 切换选中成员时，列表用 `OverlayScroll.scrollElement()` 取真正滚动层，
+  按 rect 差值把选中项居中；新开/重置 @ 时回顶。
+
+## [7.4.2] - 2026-11-26
+
+### 修复：新增/编辑任务等弹层「内容超出却滚不动」
+- **现场**（用户 2026-11-26）：新增/编辑任务弹层上下滚不动；此前 7.3.1 的设置页「更新说明」
+  也是同一症状。
+- **根因**：滚动容器的高度链用了百分比。宿主常是 `height: 100%` + `flex-1`，而父级是
+  「高度 auto、只有 `max-height`」的卡片（`BaseModal`）；百分比高度要求**父的 height 属性**
+  是确定值，在这里逐级静默失效 ⇒ 滚动元素被内容撑到与 `scrollHeight` 相等，
+  既没有可滚距离，滑块也不渲染。
+- **修法**：宿主 → 滚动元素 → 内容盒改为两级 flex 传高（`flex: 1 1 auto` / `flex: 1 0 auto`，
+  basis 用 `auto` 而不是 `0%`，否则「宿主高度也由内容决定」的浮层会塌成 0）。
+  全仓 `<OverlayScroll>` 调用点共用这一份几何，`max-h-72/80/36/40`、`h-full`、`flex-1`
+  这些宿主形态逐一实测可滚；内容没超出时不渲染滑块也自动成立。
+- **判据**：`platform.test.ts` 的否定断言（这两层再出现 `height: 100%` / `min-height: 100%`
+  就红），运行时探针覆盖内容异步变高后的滚动行程与「拖到底真到底」。
+
+### 优化：本地 3 万条长列表切会话「顿一下」
+- **现场**（用户 2026-11-26）：dev 库造了单聊 / 群聊各 3 万条消息后，点左侧列表切换，
+  右侧聊天框要明显顿一下。
+- **拆解**：不是 IPC 慢（索引查询毫秒级），也不是虚拟化失效（上千条只渲染十几行），
+  是同一批消息被渲染了两遍：快照回来后每条都是新对象、数组也是新引用 ⇒ 已有行全量 patch；
+  再加上切换首帧按 `overscan=6` 双向预渲染了 12 行用户还没滚到的消息；
+  而每行挂载时又要逐层读 cap / 祖先的样式，一次切换就是十几次强制样式重算。
+- **修法**：① `messageListEqual` 内容没变就保留旧数组引用（与任务台账同一纪律）；
+  ② 切会话首帧 overscan 6→2，且只在用户真的开始滚动时恢复 —— 定时恢复会在忙窗口里
+  把那 12 行再挂一遍（实测反而多花 150~400ms）；③ 同一聊天视口复用一次布局实测
+  （内容宽 + 字体 + class 链 + 世代），剩余读取合批到 patch 后的同一个微任务，
+  在绘制前完成，行高不晚一帧。
+- **对照**：12 行挂载 66ms→37ms，挂载期 `getComputedStyle` 600→0 次；
+  切换首帧渲染行数 22→5~14；内容不变时第二次渲染消失。
+- **守卫**：`platform.test.ts` 钉住 overscan 收口、pre-flush 时机、用户输入恢复、
+  布局读取复用与世代作废；运行时探针的「切会话位置收敛」reversals 保持为 0。
+
+## [7.4.1] - 2026-11-26
+
+### 修复：日志详情从「右侧分屏」退化成整屏、且关不掉
+- **现场**（用户 2026-11-26，桌面端）：点一条日志本该在右侧分屏出详情，结果变成整屏详情，
+  而且没有返回入口，只能再点一次同一行才能收起。
+- **根因**：日志页用**全站移动断点**（`max-width: 767px`）判「要不要并排」—— 这两件事不是
+  一回事。窗口一旦被拖到 660~767 这段，明明放得下「列表 360 + 详情 300」，却退化成底部
+  详情条（横跨整屏 ⇒ 看着像整屏）；而 `LogDetailPanel` 从来没有关闭按钮。
+- **修法**：① 判据换成 `SIDE_DETAIL_QUERY`（`min-width: 660`，= 列表最小可用宽 + 详情宽），
+  由 `platform.ts` 统一给出，生产码不手抄宽度串；② `LogDetailPanel` 新增关闭键
+  （`data-log-detail-close`，`aria-label` 走 `common.close`），三处挂载都接
+  `clearSelection`。
+- **默认仍是分屏**：日志窗初始尺寸取主窗设计宽（1000），所以正常打开就是右侧分屏；
+  这条只影响被拖窄之后。
+
+### 修复：滚动条粗细不统一、且被列表的分组标题遮住
+- **现场**（用户 2026-11-26，7.4.0 Windows）：条终于出来了，但「消息列表」明显很粗、
+  「设置页面」感觉不对，只有聊天界面合理；通讯录用截图指出分组行（「C」「F」「H」）
+  把滑块切成几段。另反馈 7.3.1 时「更新说明」那块区域滚不动。
+- **粗细**：默认档位是 `normal`(10px)，而聊天界面显式传了 `thin`(8px) ⇒ 会话列表
+  （`ConversationList` 显式写了 `normal`）与设置页（吃默认值）比聊天粗一档。
+  现在**默认 `thin`(8px)**、删掉会话列表那处 `normal`；全仓不再有 `normal`/`thick` 的调用点，
+  粗细只有一处来源（`--n-scrollbar-width`）。要更粗必须显式传。
+- **被遮**：分组标题是 `sticky top-0 z-10`，而 naive 的滑块只有 `z-index: 1` ⇒ 分组行
+  盖在滑块上。现在 `rail` 给 `z-index: 40`，宿主加 `isolation: isolate` 把这条层级关在
+  容器自己的层叠上下文里（容器内内容最高 z-30，真正的浮层从 z-[60] 起且在更外层
+  ⇒ 既压住分组行、又不会跑到页面级去盖弹窗）。
+- **更新说明滚不动**：那是 7.3.x 的连带症状（naive 样式被 CSP 拒 ⇒ 宿主没有高度约束）。
+  7.4.0 的 `max-height: inherit` 已修，本次实测 `max-h-36` 容器：视口 144 / 内容 1460、
+  `scrollTop` 真的从 0 变成 60。
+- **判据**：`platform.test.ts` 新增「默认档位必须是 thin」与「rail 必须 `z-index: 40` +
+  宿主 `isolation: isolate`」（把 40 压回 1 必须红的反例自证）。
+- **验证**：生产构建 + 生产包同款 CSP + 真 Chromium：分组行覆盖的位置
+  `elementFromPoint` 命中的是滑块（`thumbIsTopMost: true`）、`railWidth = 8`、
+  `hostIsolation = isolate`。
+
+## [7.4.0] - 2026-11-26
+
+### 修复（线上 7.3 的 Windows）：滚动条不见了、长列表空白、列表盖住输入框
+- **现场**（用户 2026-11-26，Windows 安装 7.3 后）：长群聊点进去"刷一下就空白"；单聊列表
+  "穿到输入框下面、无法滚动"；7.3.1 之后"能滚了，但滚动条还是没有"。
+- **根因（一条，不是三条）**：naive-ui 的组件样式不是外部 .css，而是 css-render 在渲染时用
+  `document.createElement("style")` 注入的 —— 属于 inline style，**生产包的严格 CSP
+  （`style-src 'self'`）必然拒绝**。于是 naive 的规则一条都不在：宿主没有 `height:100%`
+  （被内容撑开 ⇒ 盖住输入框）、滚动元素没有 `overflow`（滚不动）、rail 没有
+  `position:absolute`（退化成被裁掉的静态块 ⇒ 能滚但看不到条）、虚拟列表按错误
+  `clientHeight` 算可见行（长列表空白）。
+  **dev 环境 `devCsp` 是 null（不施加 CSP），所以本地怎么测都正常** —— 差异是
+  「开发 vs 安装包」，不是「macOS vs Windows」。
+- **为什么不能靠放宽 CSP**：Tauri 打包时会给构建产物里的 `<style>` 注入 nonce，CSP3 规定
+  一旦存在 nonce，`'unsafe-inline'` 就被忽略（`docs/notes/csp-candidate-2026-10-16.md` §五，
+  Rust 侧有守卫钉着）。加它既不放宽、还把配置写得不诚实。
+- **修法（三层，缺一层都会复发）**：
+  1. 定位改为「**naive 当滚动内核，样式归本仓**」：`style.css` 补齐 Scrollbar 的**全部**
+     几何 —— 宿主 `height/overflow/position`、滚动元素 `overflow: scroll` + `max-height:
+     inherit`、内容盒 `box-sizing/min-width`、rail 的 `absolute` + 四边 inset、
+     滑块 `position/width`。每行与 naive 同值，dev 里两份并存逐像素一致。
+     ⇒ 「条存在」不再依赖任何运行时行为。
+  2. 删掉 `@media (hover: none) { .n-scrollbar-rail { display:none } }`：`hover` 是
+     **输入能力**，不是平台身份 —— 远程桌面（RDP）与触摸屏笔记本都报 `none`，桌面用户被
+     当成手机、条被整块隐藏。这是 7.3.1 "能滚但没条"的直接原因。
+  3. 保留 7.3.1 的整列揭示兜底（1.2s 无条件揭示），rAF 在 WebView2 节流时不再永久空白。
+- **判据**：`platform.test.ts` 新增「naive Scrollbar 的几何全部写在外部 CSS 里」
+  （7 个选择器逐条断言 + 删任一条必须红的反例自证）；「不许用 `@media (hover: none)`
+  隐藏滚动条」；删除旧判据「触屏必须隐藏滚动条」（前提本身是错的）。
+- **验证**：生产构建 + 生产包同款 CSP，三组对照 ——
+  改前：注入被拒 4~7 条、`sheetsWithScrollbar: 0`、宿主 `static`/2582px、rail 高 0、
+  滑块不渲染（复现用户全部症状）；改后：严格 CSP 下几何完整（宿主 360×420、
+  rail 8×416 贴右缘、滑块 89px），放宽 CSP 时两套样式并存且几何一致（滑块 94px）。
+  滚动运行时探针 74 绿 / 0 FAIL。
+
+### 新增：按电源与锁屏状态自适应降档（插电全速 / 电池降一档 / 锁屏只保活）
+- **现场**（用户 2026-11-26）：长期挂机的桌面端在电池上掉电快、机器温热；人不在跟前时
+  仍在全速广播/扫描/打洞。要求"无感知、不影响收发消息"。
+- **三级档位**：`active`（插电+前台）/ `saver`（电池或后台，周期 ×3）/ `dormant`（锁屏，
+  主动行为近似停）。判据合成是纯函数，**锁屏优先**（锁屏时窗口往往仍是"前台"）。
+- **倍数是唯一事实来源**（`runtime_profile::multiplier`）：保活类 1/3/12（心跳 5s→15s→60s）、
+  主动类 1/3/60（广播/扫描/打洞）、**送达类 1/1/20**（outbox 对账在电池下**不降** ——
+  降了就是"电池模式下发消息变慢"）。
+- **无感知三件事**：只改"下一轮等多久"不碰协议语义；档位稳定 3s 才切（电源抖动不驱动节奏）；
+  恢复 Active 时各循环**立刻补一轮**（`generation` + `applied_notify`），不等被拉长的周期。
+- **平台**：macOS 走 IOKit + `CGSessionCopyCurrentDictionary`（本机实测）；Windows 走
+  `GetSystemPowerStatus` + WTS `SessionFlags`（判定语义抽纯函数单测，FFI 用独立 scratch crate
+  交叉 `cargo check --target x86_64-pc-windows-msvc` 验证）；其它平台恒 `active`，
+  行为与改造前完全一致；移动端不接（系统自己冻结后台）。
+- **新增常驻 worker** `power_profile`（受 `worker_supervisor` 监督）：它死了就再也没有降档，
+  必须能被发现与拉起。
+- **验证**：`cargo test --lib runtime_profile` 7 条 + `power` 7 条（含真机探针、连采 50 次
+  不崩）；`verify:local` 31 步全绿；领域图/依赖方向守门绿。文档见
+  `docs/architecture/runtime-profile.md`。
+
+## [7.3.1] - 2026-11-26
+
+### 修复（线上 7.3）：长群聊点进去空白、单聊列表盖住输入框且滚不动
+- **现场**（用户 2026-11-26，Windows 安装 7.3 后）：很长的群聊聊天记录点进去"一开始刷了一下，
+  然后就空白了"；单聊的列表位置不对、"穿到输入框下面去了，并且无法滚动"。
+- **空白**：整列揭示靠双 `requestAnimationFrame` —— 在 WebView2 节流 / 渲染线程繁忙时可能
+  一直不跑，列表就永久停在 `opacity-0`（看到的是"刷一下然后空白，只剩输入框"）。
+  现在补 1.2s 兜底：到点无条件揭示，宁可早一帧也不要空着。
+- **盖住输入框 + 滚不动**：naive 的基础布局（宿主 `height:100%; overflow:hidden`、滚动元素
+  `overflow:scroll`）是**运行时注入**的，不进构建产物 CSS；一旦这次注入没生效，宿主高度被
+  内容撑开（盖住输入框的悬浮层）、滚动元素没有 overflow（滚不动）、虚拟列表按错误视口算
+  可见行（长列表空白）。`style.css` 现在自带一份**同值**副本兜底（特异性更高，
+  只在注入缺失时接管，正常路径逐像素不变）。
+- **验证**：`verify:local` 31 步全绿；滚动运行时探针 `overlay/scrollstable/scrollreact/listmetrics`
+  共 69 条全绿（防御规则不改变任何几何）。
+
+### 修复：移动端窄卡片里元信息被词内折行
+- **现场**（用户 2026-11-26 截图）：手机上文件气泡的 `LOG · 1.9 MB` 被断成「1.9 / MB」，
+  「已验证完整」被断成「已验证完 / 整」，卡片再窄一点（155px）直接竖排成 5 行；
+  合并转发卡片固定 `w-60` 没跟 `max-w-full`，比父容器还宽。
+- **口径**：一个信息块（类型·大小、`· 已验证完整`、`· N 人待上线`）**永不词内断开**，
+  放不下就在**块之间**换行 —— 换行位置整齐；`·` 前缀跟着后一块走，不会有一行只剩一个点。
+  文件名从 `break-all`（任意字符硬断，`gosslan-cr / ash.log`）改成 `break-words`
+  （优先在连字符/句点后断，`gosslan- / crash.log`，超长无断点串照样能断）。
+- **验证**：隔离页真浏览器实测 264 / 220 / 180 / 160px 四档，全部单段单行、无溢出；
+  合并卡加 `max-w-full min-w-0`。`verify:local` 31 步全绿。
+
+## [7.3.0] - 2026-11-26
+
+### 重构：滚动条换成 naive-ui 的 Scrollbar（官方主题接入，全站统一）
+- **现场**（用户 2026-11-26）：聊天界面滚动条「滑块长度/位置不对」，远程用 Windows 鼠标时
+  方向感也不对；要求「多端一致、像素级像微信桌面端」，并把旧实现与旧依赖清干净。
+- **内核**：`OverlayScrollbars` 整包退场（依赖已从 `package.json` 删除）。滚动、几何、
+  拖拽交给 `naive-ui` 的 `Scrollbar`；命名导入 + `sideEffects:false` ⇒ 产物里只有
+  `n-scrollbar`，button/data-table 等未用组件**不进包**。
+- **观感**：`trigger="none"` + 纯 CSS 显隐 —— 默认不可见、hover 或滚动淡入、停手一秒淡出；
+  轨道透明；触屏不显示；三档带宽 8/10/12；长列表滑块最小 24px（主题宽度与视觉宽度解耦）。
+- **主题融合**：`boot.createWindowApp` 统一挂 `NConfigProvider`，`naiveTheme.ts` 把
+  `common` / `Scrollbar` token 指向本仓语义变量（`--gosslan-primary/text/panel/…`），
+  亮暗跟随 `html.dark`；滑块颜色唯一来源 `--gosslan-os-thumb[-hover]`（亮/暗各一档）。
+- **修掉的错乱**：内边距从宿主搬到内容盒（滚动区与轨道等高，贴底不再差 24px）；
+  原生锚定关到真正的滚动元素（`overflow-anchor` 不继承）；补回「点轨道翻页」
+  （naive 的轨道是 `pointer-events:none`，只支持拖滑块）。
+- **发版审查又抓到一个**：清零 padding 的类原先只靠手工 `classList.add`，切主题 /
+  `is-scrolling` 变化时被 Vue 重算的 class 串整串覆盖 ⇒ 宿主 16px 复活、与内容盒的 16px
+  叠成 32px，表现为「暗色下内容比标题多缩进一截」（设置窗口卡片与标题竖线错开 16px、
+  视口高度还矮 8px）。现在该类纳入 `:class` 绑定（`hasPad`）为权威来源，手工写只负责同帧就位；
+  探针读数同时改为「滚动元素 + 内容盒」两层相加 —— 只有相加才抓得出这类双份 padding。
+- **无限滚动**：新增 `components/ui/InfiniteScroll.vue`（官方 `NInfiniteScroll` 薄封装，
+  样式复用 `.gosslan-os`，`trigger="none"` 常驻滑块）。⚠️ 它是**向下**触底加载；
+  聊天消息流是**向上**加载历史，语义相反、不接这里。当前无向下分页数据源，故暂无消费者。
+- **验证**：`--only=overlay,scrollbar,listmetrics,emojiscroll,scrollreact,scrollswitch,
+  scrollhist,scrollrestore,scrollshake,scrollstable,backjump,scrollinput` 全绿（含反例自证）；
+  `npm test` 2353/2353；`vue-tsc --noEmit` 0。
+
+## [7.2.14] - 2026-11-26
+
+### 修复：滚动条改成本仓自绘 —— 不再把「有没有条」交给第三方库
+- **现场**（用户 2026-11-26 第三轮，附 Windows 截图）：装了 7.2.12、又试了 7.2.13 的
+  「CSS 强制可见」，Windows 上**仍然没有滚动条**；要求「各平台一致，不要有区别」。
+- **三轮为什么都没修好**：条能不能看见，取决于 OverlayScrollbars 给 `.os-scrollbar`
+  加的一串类名（`-visible` / `-auto-hide-hidden` …），而那串类名由库的 JS 状态机决定，
+  还叠加引擎差异 —— Chromium 在 Windows 上**默认用 overlay 滚动条**（连"还回去的原生条"
+  都是滚动时才出现、静止不显示），WKWebView 又画系统条。这条路上没有一处是我们能控制的。
+- **改法：把职责切开**。滚动仍交给 OverlayScrollbars（原生滚动、尺寸测量、虚拟列表
+  兼容都靠它），**条改由本组件用两个 div 自己画**：实色 rgba、常驻、高度按
+  `clientHeight / scrollHeight` 现算，`ResizeObserver` 跟住内容变化，支持拖动与点轨道跳转。
+  库自带的条用官方 `os-theme-none` 主题隐藏（库 CSS 里是 `display:none !important`），
+  不会出现两套。两端同一份 DOM + 同一份 CSS ⇒ **逐像素一致，且不依赖任何库状态**。
+- 顺手把「细/中/粗」三档从库的 `--os-size` 换成本仓的 `--gosslan-os-bar-w`（8/10/12），
+  档位语义不变；`designGuards` 的 SC-02 锚点同步搬过去（守的仍是"三档存在且是这个宽度"）。
+- **实测（真实前端 dev server + Chromium）**：塞入 2400px 内容后，条 10px 宽、
+  滑块 124px（= 543 × 547/2400），`scrollTop=1000` ⇒ `translateY(226px)`（理论 226.1），
+  滚到底 ⇒ `translateY(419px)`（= 轨道减滑块）。库的条 `display:none`。
+- 判据 2 条：自绘结构 + 实色/亮暗两档/不许按平台分档；`npm test` 2353 全绿。
+
+## [7.2.13] - 2026-11-26
+
+### 修复：滚动条在 Windows 上仍然不出现 —— 显隐改由我们的 CSS 接管，两端同一份规则
+- **现场**（用户 2026-11-26）：装上 7.2.12 后 Windows 仍然没有滚动条；要求「各平台一致、
+  不要有区别」。
+- **为什么上一版没修好**：`autoHide` 只是让库决定**加不加 `os-scrollbar-auto-hide-hidden`
+  这个类**，而这个类在库自带样式里排在 `.os-scrollbar-visible` **之后**（v2.17.1 的 443 行
+  vs 437 行），同特异性下把后者盖掉 ⇒ 条隐藏。也就是说"有没有条"最终是一串类名的 CSS
+  胜负，而那一串由库的 JS 状态机（指针事件 / 初始化时机 / 引擎差异）决定 —— 不受我们控制。
+  上一版赌 `isWindows → never` 就输在这里。
+- **现在**：显隐由 `style.css` 接管 —— `.gosslan-os .os-scrollbar-vertical:not(.os-scrollbar-unusable)
+  { opacity: 1; visibility: visible }`，特异性 0,3,0 压过库的 0,1,0，且本文件整体晚于
+  `@import` 的库样式 ⇒ 稳定赢。**所有平台统一常驻、同一份规则**，不再按平台分档
+  （`scrollbarAutoHideForUA` 已删除，避免留成第二份口径）。
+- **兜底**：`:has(.os-scrollbar)` 判断宿主里有没有自绘条，没有就把原生 8px 条还回去 ——
+  防的是"静态预隐藏 + 库只完成半截接管 = 能滚却没有任何视觉入口"。
+- **实测**（Chromium，复刻 7.2.12 的真实类名组合）：`autoHide: "move"` 时条上确实带着
+  `os-scrollbar-auto-hide-hidden`，新规则仍算出 `opacity: 1 / visibility: visible`；
+  `never` 同样可见。
+- 判据 2 条（不许再按平台分档、CSS 两层必须在），变异检验两向精确红
+  （强制可见改成 0 / 默认改回 `move`）。
+
+## [7.2.12] - 2026-11-25
+
+### 修复：Windows 上滚动条「直接没了」（原生条归零后没人接手）
+- **现场**（用户 2026-11-25 第二轮）：上一版把 OS 视口的原生条归零后，Windows 上滚动条彻底看不见。
+- **根因是两层叠加，不是样式没生效**：① 我们的条是 OverlayScrollbars 自绘的 overlay 条，
+  `autoHide: "move"` —— 只有指针在容器内移动或正在滚动时才出现（Chromium 实测：静止时
+  `.os-scrollbar` 同时带 `os-scrollbar-visible` 与 `os-scrollbar-auto-hide-hidden`，`opacity: 0`）；
+  ② 上一版为了消掉 Windows 多画的那层原生条，把它归零了。于是 Windows = 原生条没了 +
+  自绘条静止不显 = **一条都没有**；macOS 本来就没那层原生条，所以那边没变化。
+- **口径改成按平台**：**Windows 常驻（`never`）**，其余平台仍是 hover/滚动才显（`move`）。
+  Windows 桌面惯例就是常驻（资源管理器 / VS Code 都靠它提示"还能往下"），macOS 惯例是
+  overlay ⇒ 视觉同一套（同宽 / 同圆角 / 同色令牌），出现时机随平台习惯。调用点显式传
+  `autoHide` 仍优先（某个面板要更安静时有出口）。
+- 常驻条比 hover 条**淡一截**（新增 `--gosslan-scrollbar-thumb-idle: 42%`，hover/拖动升到
+  72% / 88%），避免一条 72% 的深竖线整天压在内容右缘。
+- 判据：`platform.test.ts` 2 条（平台口径真值表 + 「组件真的接在这个口径上」的形状判据），
+  变异检验两头都咬得住（把函数改成恒 `move` / 把组件写死 `move` 各精确红一条）。
+
+### 修复：发布门禁只等 Verify 10 分钟，而 Verify 现在要 24 分钟
+- **v7.2.11 现场**：Linux 腿的「挂资产」11:29 开始等 Verify 结论，11:38:54 判「仍是
+  in_progress」拒发，而 Verify 实际 11:39 才绿 —— **差一分半**。后果不是缺包（两个架构的
+  编译产物都在），而是这次运行的资产要重跑一次才挂上 Release；而 Gitee 同步已经在 11:41
+  取过资产快照（只看到 14 个文件），缺的正好是 Linux 的 2 个 AppImage + 2 个 `.sig` +
+  2 个 `.deb` ⇒ finalize 对账判红，同步又得再跑一遍。
+- `GOSSLAN_VERIFY_GATE_ATTEMPTS` 默认 **20 → 60**（60×30s = 30 分钟，给 24 分钟的 Verify
+  留 6 分钟余量；该 job 自身 timeout 60 分钟，够）。
+- finalize 的「两仓资产不一致」补一句归因提示：缺口正好是**某个平台的全套**时，先去查
+  那个平台的「挂资产」有没有重跑过，再跑一次同步即可补齐（已存在的不重传）。
 
 ## [7.2.11] - 2026-11-25
 

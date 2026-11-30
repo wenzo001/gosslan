@@ -1028,6 +1028,8 @@ async fn main() {
                 request_id: SHARE_REQ_ID.into(),
                 from: PEER_ID.into(),
                 to: app_id.clone(),
+                path: None,
+                offset: None,
             },
         )
         .await;

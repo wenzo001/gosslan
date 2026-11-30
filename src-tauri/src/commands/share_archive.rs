@@ -44,7 +44,10 @@ pub async fn request_share_archive_plan(
         .unwrap_or_else(|e| e.into_inner())
         .get(&friend_id)
         .copied();
-    if caps.is_some_and(|c| c & crate::protocol::CONTENT_FEATURE_SHARE_ARCHIVE == 0) {
+    if caps.is_none() {
+        return Err("code=SHARE_ARCHIVE_CAPABILITY_UNKNOWN：尚未确认对方下载能力，请稍后重试".into());
+    }
+    if !crate::protocol::share_archive_zip_supported(caps) {
         return Err("code=SHARE_ARCHIVE_UNSUPPORTED：对方版本较旧，将逐文件批量下载".into());
     }
     let request_id = Uuid::new_v4().to_string();

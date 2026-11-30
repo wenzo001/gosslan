@@ -5,6 +5,7 @@ import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
 import { computed, ref, watch } from "vue";
+import { save } from "@tauri-apps/plugin-dialog";
 import { useQuery } from "@tanstack/vue-query";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
@@ -19,6 +20,7 @@ import { formatBytes } from "@/utils/format";
 import { detailText } from "@/composables/useErrorText";
 import { shareTreeQueryOptions } from "@/utils/shareTreeQuery";
 import { storageGet, storageSet } from "@/utils/safeStorage";
+import { isDialogCancelled, saveDestinationOf } from "@/utils/saveDestination";
 import type { ShareArchiveBatch, ShareArchiveEntry, ShareArchivePlan, ShareDownloadEvent, ShareEntry } from "@/types";
 
 const props = defineProps<{ open: boolean }>();
@@ -72,13 +74,72 @@ function depth(p: string) {
  * 一行标题；点一下才展开该层（子目录仍折叠）。
  */
 const expanded = ref<Set<string>>(new Set());
+const loadedChildren = ref<Record<string, ShareEntry[]>>({});
+const loadingDirs = ref<Set<string>>(new Set());
+const dirErrors = ref<Record<string, string>>({});
+const nextOffsets = ref<Record<string, number>>({});
+const hasMoreDirs = ref<Record<string, boolean>>({});
+/** 旧端忽略 path/offset 时会回整树；识别到后仍按完整树展示，不破坏兼容。 */
+const legacyFullTree = ref<ShareEntry[] | null>(null);
+const legacyTruncated = ref(false);
+let treeGeneration = 0;
+
 function isExpanded(p: string) {
   return expanded.value.has(p);
 }
-function toggleDir(p: string) {
+function hasMore(path: string) {
+  if (legacyFullTree.value) return false;
+  if (path in hasMoreDirs.value) return hasMoreDirs.value[path];
+  return path === "" && (snapshot.value?.truncated ?? false);
+}
+function nextOffset(path: string) {
+  if (path in nextOffsets.value) return nextOffsets.value[path];
+  return path === "" ? (snapshot.value?.entries.length ?? 0) : 0;
+}
+async function loadDir(path: string, append = false) {
+  const owner = snapshot.value?.friendId;
+  if (!owner || legacyFullTree.value || loadingDirs.value.has(path) || (append && !hasMore(path))) return;
+  const generation = treeGeneration;
+  const offset = append ? nextOffset(path) : 0;
+  loadingDirs.value = new Set(loadingDirs.value).add(path);
+  dirErrors.value = { ...dirErrors.value, [path]: "" };
+  try {
+    const tree = await api.requestShareTree(owner, path, offset);
+    if (snapshot.value?.friendId !== owner || generation !== treeGeneration) return;
+    if (tree.path !== path || tree.offset !== offset) {
+      legacyFullTree.value = tree.entries;
+      legacyTruncated.value = tree.truncated;
+      loadedChildren.value = {};
+      return;
+    }
+    const previous = append ? (loadedChildren.value[path] ?? (path === "" ? snapshot.value?.entries ?? [] : [])) : [];
+    const merged = [...previous];
+    const seen = new Set(merged.map((entry) => entry.path));
+    for (const entry of tree.entries) {
+      if (seen.has(entry.path)) continue;
+      seen.add(entry.path);
+      merged.push(entry);
+    }
+    loadedChildren.value = { ...loadedChildren.value, [path]: merged };
+    nextOffsets.value = { ...nextOffsets.value, [path]: offset + tree.entries.length };
+    hasMoreDirs.value = { ...hasMoreDirs.value, [path]: tree.truncated };
+  } catch (err) {
+    if (snapshot.value?.friendId === owner && generation === treeGeneration) dirErrors.value = { ...dirErrors.value, [path]: detailText(err, { log: true }) };
+  } finally {
+    if (generation === treeGeneration) {
+      const next = new Set(loadingDirs.value);
+      next.delete(path);
+      loadingDirs.value = next;
+    }
+  }
+}
+async function toggleDir(p: string) {
   const next = new Set(expanded.value);
   if (next.has(p)) next.delete(p);
-  else next.add(p);
+  else {
+    next.add(p);
+    if (!(p in loadedChildren.value)) void loadDir(p);
+  }
   expanded.value = next;
 }
 
@@ -95,15 +156,18 @@ const visibleEntries = computed<ShareEntry[]>(() => {
   });
 });
 
-/** 该目录下还有没有内容（决定是否显示展开箭头 / 下载按钮）。 */
+/** 未加载或还有下一页的目录默认可展开；加载完后按真实子项决定箭头。 */
 function hasChild(dirPath: string) {
-  return entries.value.some((e) => e.path.startsWith(`${dirPath}/`));
+  if (legacyFullTree.value) return legacyFullTree.value.some((e) => e.path.startsWith(`${dirPath}/`));
+  if (hasMore(dirPath) || !(dirPath in loadedChildren.value)) return true;
+  return loadedChildren.value[dirPath].length > 0;
 }
-/** 目录下所有文件（递归）。 */
+/** 目录下所有文件（递归）；新协议仅在旧端整树降级路径使用。 */
 function filesUnder(dirPath: string) {
-  const exact = entries.value.find((e) => !e.is_dir && e.path === dirPath);
+  const all = legacyFullTree.value ?? entries.value;
+  const exact = all.find((e) => !e.is_dir && e.path === dirPath);
   if (exact) return [exact];
-  return entries.value.filter((e) => !e.is_dir && (dirPath === "" || e.path.startsWith(`${dirPath}/`)));
+  return all.filter((e) => !e.is_dir && (dirPath === "" || e.path.startsWith(`${dirPath}/`)));
 }
 
 /** 整目录下载的进度（按目录 path 记；同时只允许少量并发，避免把对端打满）。 */
@@ -140,19 +204,40 @@ const treeQuery = useQuery(
   }),
 );
 const snapshot = computed(() => treeQuery.data.value ?? null);
-// 组件跨会话不销毁：切到另一个好友时，展开态与下载进度必须跟着清掉（2026-11-20 审计修）。
-// 树数据本身按 friendId 分键是一对的，但这两个本地 UI 状态过去只按 path 索引，切人后会串台
-// （同名目录继承旧展开态、旧下载进度禁用新好友的下载按钮）。
-watch(friendId, () => {
+function resetTreeState() {
+  treeGeneration += 1;
   expanded.value = new Set();
+  loadedChildren.value = {};
+  loadingDirs.value = new Set();
+  dirErrors.value = {};
+  nextOffsets.value = {};
+  hasMoreDirs.value = {};
+  legacyFullTree.value = null;
+  legacyTruncated.value = false;
+}
+// 组件跨会话不销毁：切到另一个好友时，展开态与下载进度必须跟着清掉（2026-11-20 审计修）。
+// 树数据本身按 friendId 分键是一对的，但本地 UI 状态按 path 索引，切人后会串台。
+watch(friendId, () => {
+  resetTreeState();
   dirTasks.value = new Map();
   archivePlan.value = null;
   pendingArchivePath.value = null;
   showPrivacy.value = false;
 });
-const entries = computed<ShareEntry[]>(() => snapshot.value?.entries ?? []);
-/** 共享方有条数上限：截断时必须提示，否则用户会把"前 N 条"读成"对方就这些文件"。 */
-const truncated = computed(() => snapshot.value?.truncated ?? false);
+watch(snapshot, (next) => {
+  if (!next) return;
+  resetTreeState();
+  if (next.offset === undefined) {
+    legacyFullTree.value = next.entries;
+    legacyTruncated.value = next.truncated;
+  }
+}, { immediate: true });
+const entries = computed<ShareEntry[]>(() => legacyFullTree.value ?? [
+  ...(loadedChildren.value[""] ?? snapshot.value?.entries ?? []),
+  ...Object.entries(loadedChildren.value).filter(([path]) => path !== "").flatMap(([, rows]) => rows),
+]);
+/** 只有旧端无法继续分页时才显示截断警告；新端的“还有下一页”用加载更多按钮。 */
+const truncated = computed(() => legacyTruncated.value);
 const loading = computed(
   // ⚠️ 必须带上 peerOnline：query 被 disable 时 TanStack 的 `isPending` 仍为 true，
   // 不门住就会在"离线不读"的分支上永远转圈 —— 比原来的超时更糟。
@@ -165,18 +250,75 @@ const error = computed(() =>
 function load() {
   // 离线时刷新是空动作（query 被 disable）—— 明确不装样子。
   if (!peerOnline.value) return;
+  resetTreeState();
   void treeQuery.refetch();
 }
 
 /** 超限/超深时明确展示分批目录；旧对端走逐文件批量，不让用户碰死路。 */
 const archivePlan = ref<ShareArchivePlan | null>(null);
 const archiveBusy = ref(false);
+const archiveTransferId = ref("");
+const archiveDestination = ref("");
+const archiveSaving = ref(false);
+const archiveSaveFailed = ref(false);
+const archiveTransfer = computed(() => chat.transfers.find((row) => row.id === archiveTransferId.value) ?? null);
+const archiveInFlight = computed(() =>
+  !!archiveDestination.value && !["failed", "cancelled", "rejected"].includes(archiveTransfer.value?.status ?? ""),
+);
+const archiveProgress = computed(() => {
+  const row = archiveTransfer.value;
+  if (!row) return 0;
+  return Math.max(0, Math.min(1, row.progress ?? 0));
+});
+async function saveArchiveTransfer() {
+  const row = archiveTransfer.value;
+  const destination = archiveDestination.value;
+  const transferId = archiveTransferId.value;
+  if (!row?.path || row.status !== "done" || !destination || archiveSaving.value) return;
+  archiveSaving.value = true;
+  archiveSaveFailed.value = false;
+  try {
+    await api.copyFile(row.path, destination);
+    app.toast(t("share.toast.archiveSaved", { path: destination }), "success");
+    if (archiveTransferId.value === transferId) {
+      archiveDestination.value = "";
+      archiveTransferId.value = "";
+    }
+  } catch (err) {
+    archiveSaveFailed.value = true;
+    app.toastError(err, t("share.toast.archiveSaveFail"));
+  } finally {
+    archiveSaving.value = false;
+  }
+}
+function abandonArchiveSave() {
+  archiveDestination.value = "";
+  archiveTransferId.value = "";
+  archiveSaveFailed.value = false;
+}
+watch(
+  () => archiveTransfer.value?.status,
+  async (status) => {
+    const row = archiveTransfer.value;
+    if (status === "failed" || status === "cancelled" || status === "rejected") {
+      abandonArchiveSave();
+      return;
+    }
+    if (status === "done") {
+      if (!row?.path) {
+        archiveSaveFailed.value = true;
+        return;
+      }
+      await saveArchiveTransfer();
+    }
+  },
+);
 const archiveReason = computed(() => {
   const status = archivePlan.value?.status;
   return status ? t(`share.archiveReason.${status}`) : "";
 });
 function exclusionReason(reason: string) {
-  if (reason === "symlink" || reason === "hidden" || reason === "special" || reason === "depth") {
+  if (reason === "symlink" || reason === "hidden" || reason === "special" || reason === "depth" || reason === "unsafe_name") {
     return t(`share.exclusion.${reason}`);
   }
   return reason;
@@ -279,7 +421,7 @@ async function confirmRemoveHistory() {
 }
 async function requestArchivePlan(path: string) {
   const owner = snapshot.value?.friendId;
-  if (!owner || archiveBusy.value) return;
+  if (!owner || archiveBusy.value || archiveInFlight.value) return;
   if (!privacyAcknowledged.value) {
     pendingArchivePath.value = path;
     showPrivacy.value = true;
@@ -288,8 +430,11 @@ async function requestArchivePlan(path: string) {
   archiveBusy.value = true;
   try {
     // complete 也只落预览，必须由用户明确确认后才提交归档计划。
-    archivePlan.value = await api.requestShareArchivePlan(owner, path);
+    const plan = await api.requestShareArchivePlan(owner, path);
+    if (snapshot.value?.friendId !== owner) return;
+    archivePlan.value = plan;
   } catch (err) {
+    if (snapshot.value?.friendId !== owner) return;
     const text = detailText(err, { log: true });
     if (text.includes("SHARE_ARCHIVE_UNSUPPORTED")) {
       archivePlan.value = null;
@@ -300,7 +445,7 @@ async function requestArchivePlan(path: string) {
 }
 async function downloadBatch(batch: ShareArchiveBatch) {
   const plan = archivePlan.value;
-  if (!plan || archiveBusy.value) return;
+  if (!plan || archiveBusy.value || archiveInFlight.value) return;
   const exact = entries.value.find((entry) => entry.path === batch.path);
   if (batch.path === plan.rootPath || (exact && !exact.is_dir)) {
     archivePlan.value = null;
@@ -311,11 +456,20 @@ async function downloadBatch(batch: ShareArchiveBatch) {
 }
 async function confirmArchive() {
   const plan = archivePlan.value;
-  if (!plan || plan.status !== "complete" || archiveBusy.value) return;
+  if (!plan || plan.status !== "complete" || archiveBusy.value || archiveInFlight.value) return;
   archiveBusy.value = true;
   const commitScope = createInitScope();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let commitAttempted = false;
   try {
+    const baseName = plan.rootPath.split("/").filter(Boolean).pop() || friendName() || "shared";
+    const picked: unknown = await save({
+      defaultPath: `${baseName}.zip`,
+      filters: [{ name: "ZIP", extensions: ["zip"] }],
+    });
+    const destination = saveDestinationOf(picked);
+    if (!destination) return;
+    archiveDestination.value = destination;
     let settled = false;
     let finish!: (value: { accepted: boolean; timedOut?: boolean; error?: string | null }) => void;
     const response = new Promise<{ accepted: boolean; timedOut?: boolean; error?: string | null }>((resolve) => { finish = resolve; });
@@ -331,16 +485,21 @@ async function confirmArchive() {
       settled = true;
       finish({ accepted: false, timedOut: true });
     }, 15_000);
-    await api.commitShareArchive(plan.ownerId, plan);
+    commitAttempted = true;
+    const committed = await api.commitShareArchive(plan.ownerId, plan);
+    archiveTransferId.value = committed.transferId;
+    chat.refreshTransfers();
     const result = await response;
     archivePlan.value = null;
     void loadHistory();
     if (result.timedOut) app.toast(t("share.toast.archiveQueued"), "info");
-    else if (!result.accepted) throw new Error(result.error ?? "archive_rejected");
-    else app.toast(t("share.toast.archiveQueued"), "success");
-    chat.refreshTransfers();
+    else if (!result.accepted) {
+      abandonArchiveSave();
+      throw new Error(result.error ?? "archive_rejected");
+    } else app.toast(t("share.toast.archiveQueued"), "success");
   } catch (err) {
-    app.toastError(err, t("share.toast.archiveFail"));
+    if (!commitAttempted) abandonArchiveSave();
+    if (!isDialogCancelled(err)) app.toastError(err, t("share.toast.archiveFail"));
   } finally {
     if (timer) clearTimeout(timer);
     commitScope.dispose();
@@ -349,7 +508,7 @@ async function confirmArchive() {
 }
 async function downloadDir(e: ShareEntry) {
   const owner = snapshot.value?.friendId;
-  if (!owner || !peerOnline.value || archiveBusy.value || dirTasks.value.has(e.path)) return;
+  if (!owner || !peerOnline.value || archiveBusy.value || archiveInFlight.value || dirTasks.value.has(e.path)) return;
   await requestArchivePlan(e.path);
 }
 async function legacyDownloadDir(e: ShareEntry) {
@@ -525,6 +684,28 @@ async function download(e: ShareEntry) {
     </div>
 
     <div
+      v-if="archiveDestination"
+      data-share-archive-progress
+      class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] p-3 text-xs"
+      role="status"
+    >
+      <div class="mb-1 flex items-center justify-between gap-2">
+        <span>{{ archiveSaving ? t("share.archiveSaving") : !archiveTransfer ? t("share.archivePending") : t("share.archiveProgress", { percent: Math.round(archiveProgress * 100), received: formatBytes(Math.round((archiveTransfer?.size ?? 0) * archiveProgress)), total: formatBytes(archiveTransfer?.size ?? 0) }) }}</span>
+        <span class="font-mono text-[var(--gosslan-text-2)]">{{ Math.round(archiveProgress * 100) }}%</span>
+      </div>
+      <div class="h-1.5 overflow-hidden rounded-full bg-[var(--gosslan-border)]" role="progressbar" :aria-valuemin="0" :aria-valuemax="100" :aria-valuenow="Math.round(archiveProgress * 100)">
+        <div class="h-full origin-left bg-[var(--gosslan-primary)] transition-transform" :style="{ transform: `scaleX(${archiveProgress})` }"></div>
+      </div>
+      <div v-if="!archiveTransfer || archiveSaveFailed" class="mt-2 flex items-center justify-between gap-2" role="alert">
+        <span :class="archiveSaveFailed ? 'text-[var(--gosslan-danger-ink)]' : 'text-[var(--gosslan-text-2)]'">{{ archiveSaveFailed ? t("share.toast.archiveSaveFail") : t("share.archivePending") }}</span>
+        <span class="flex shrink-0 gap-2">
+          <button v-if="archiveSaveFailed" type="button" data-share-archive-retry-save class="underline" :disabled="archiveSaving" @click="saveArchiveTransfer">{{ t("common.retry") }}</button>
+          <button type="button" data-share-archive-abandon-save class="underline" :disabled="archiveSaving" @click="abandonArchiveSave">{{ t("share.archiveAbandonSave") }}</button>
+        </span>
+      </div>
+    </div>
+
+    <div
       v-if="error"
       class="mb-2 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-danger-soft)] px-2 py-1 text-caption text-[var(--gosslan-danger-ink)]"
       role="alert"
@@ -581,29 +762,42 @@ async function download(e: ShareEntry) {
             :title="isExpanded(e.path) ? t('share.collapseDir') : t('share.expandDir')"
             @click="toggleDir(e.path)"
           >
-            <Icon :name="isExpanded(e.path) ? 'chevron-down' : 'chevron-right'" class="h-4 w-4" />
+            <Spinner v-if="loadingDirs.has(e.path)" size-class="h-3.5 w-3.5" decorative />
+            <Icon v-else :name="isExpanded(e.path) ? 'chevron-down' : 'chevron-right'" class="h-4 w-4" />
           </button>
           <span v-else class="w-6 shrink-0" aria-hidden="true"></span>
           <Icon name="folder" class="h-4 w-4 shrink-0 text-[var(--gosslan-warning-ink)]" />
           <button
             type="button"
             class="min-w-0 flex-1 truncate text-left text-sm"
-            :title="e.name"
+            :title="dirErrors[e.path] || e.name"
             @click="hasChild(e.path) ? toggleDir(e.path) : undefined"
           >{{ e.name }}</button>
-          <!-- 整目录下载：进度 = 已发起/总数（协议仍是一个文件一条流）。 -->
+          <button
+            v-if="isExpanded(e.path) && hasMore(e.path)"
+            type="button"
+            data-share-load-more
+            :data-path="e.path"
+            class="tap-safe shrink-0 rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-caption text-[var(--gosslan-accent-ink)] hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+            :disabled="loadingDirs.has(e.path) || !peerOnline"
+            @click.stop="loadDir(e.path, true)"
+          >
+            <Spinner v-if="loadingDirs.has(e.path)" size-class="h-3.5 w-3.5" decorative />
+            <span v-else>{{ t("share.loadMore") }}</span>
+          </button>
+          <Icon v-if="dirErrors[e.path]" name="alert-circle" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-danger-ink)]" :title="dirErrors[e.path]" />
+          <!-- 整目录下载：ZIP 归档，真实字节进度由 file-progress 驱动。 -->
           <span v-if="dirTasks.get(e.path)" class="shrink-0 text-caption text-[var(--gosslan-text-2)]">
             {{ t("share.dirProgress", { done: dirTasks.get(e.path)!.done, total: dirTasks.get(e.path)!.total }) }}
           </span>
           <button
-            v-if="hasChild(e.path)"
             type="button"
             class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
-            :disabled="dirTasks.has(e.path) || !peerOnline || archiveBusy"
+            :disabled="dirTasks.has(e.path) || !peerOnline || archiveBusy || archiveInFlight"
             :title="t('share.downloadDir')" :aria-label="t('share.downloadDir')"
             @click.stop="downloadDir(e)"
           >
-            <Spinner v-if="dirTasks.has(e.path) || archiveBusy" size-class="h-3.5 w-3.5" decorative />
+            <Spinner v-if="dirTasks.has(e.path) || archiveBusy || archiveInFlight" size-class="h-3.5 w-3.5" decorative />
             <Icon v-else name="download" class="h-4 w-4" />
           </button>
         </template>
@@ -622,6 +816,17 @@ async function download(e: ShareEntry) {
           </button>
         </template>
       </div>
+      <button
+        v-if="hasMore('')"
+        type="button"
+        data-share-load-more-root
+        class="tap-safe mx-2 my-1 rounded-[var(--gosslan-radius-sm)] px-3 py-1.5 text-caption text-[var(--gosslan-accent-ink)] hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        :disabled="loadingDirs.has('') || !peerOnline"
+        @click="loadDir('', true)"
+      >
+        <Spinner v-if="loadingDirs.has('')" size-class="h-3.5 w-3.5" decorative />
+        <span v-else>{{ t("share.loadMore") }}</span>
+      </button>
     </OverlayScroll>
   </BaseModal>
 </template>

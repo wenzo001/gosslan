@@ -457,6 +457,8 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
             request_id,
             from,
             to: _to,
+            path,
+            offset,
         } => {
             // 定向中继已在 handle_message 顶部处理（不是给我的帧不会走到这里）。
             if from == state.device_id {
@@ -474,7 +476,10 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
             if !allowed {
                 return;
             }
-            let (entries, truncated) = {
+            let legacy_tree = path.is_none();
+            let requested_path = path.unwrap_or_default();
+            let requested_offset = if legacy_tree { 0 } else { offset.unwrap_or_default() };
+            let (entries, truncated, response_path) = {
                 let share = state
                     .share_dir
                     .lock()
@@ -487,36 +492,46 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
                         // 占住它，而同一个 worker 上还挂着别的链路的入站帧读取 —— 表现是"有人来浏览
                         // 我的共享目录时，整个 App 的消息一起顿一下"。
                         // `share_dir` 的守卫在 clone 之后就已经释放，这里不跨 await 持任何锁。
-                        match tokio::task::spawn_blocking(move || file::walk_share_dir(Path::new(&dir)))
+                        let walk_path = requested_path.clone();
+                        let walk_offset = requested_offset;
+                        let legacy = legacy_tree;
+                        match tokio::task::spawn_blocking(move || {
+                            if legacy {
+                                let tree = file::walk_share_dir(Path::new(&dir));
+                                (tree.entries, tree.truncated, String::new())
+                            } else {
+                                let tree = file::list_share_dir(Path::new(&dir), &walk_path, walk_offset);
+                                (tree.entries, tree.truncated, walk_path)
+                            }
+                        })
                             .await
                         {
                             Ok(tree) => {
-                                if tree.truncated {
-                                    // 截断必须留痕（审计 PERF-02）：请求方只能拿到前
-                                    // `SHARE_TREE_MAX_ENTRIES` 条，而"为什么少了"的答案
-                                    // 也在这行日志里（响应帧同时带 `truncated` 位，界面会提示）。
+                                let (entries, truncated, response_path) = tree;
+                                if truncated {
+                                    // 本页仍有下一页；前端按 offset 继续取，不能把“还有”误读成“总共只有这些”。
                                     state.logger.warn(
                                         "share",
                                         format!(
-                                            "code=SHARE_TREE_TRUNCATED entries={} limit={} from={from} —— 共享目录条目超过上限，只回了前 {} 条",
-                                            tree.entries.len(),
+                                            "code=SHARE_TREE_TRUNCATED entries={} limit={} offset={} from={from} —— 共享目录本层还有下一页",
+                                            entries.len(),
                                             file::SHARE_TREE_MAX_ENTRIES,
-                                            file::SHARE_TREE_MAX_ENTRIES
+                                            requested_offset
                                         ),
                                     );
                                 }
-                                (tree.entries, tree.truncated)
+                                (entries, truncated, response_path)
                             }
                             Err(e) => {
                                 state.logger.warn(
                                     "share",
                                     format!("code=SHARE_TREE_WALK_FAILED err={e} —— 本次共享目录树按空处理"),
                                 );
-                                (Vec::new(), false)
+                                (Vec::new(), false, requested_path)
                             }
                         }
                     }
-                    None => (Vec::new(), false),
+                    None => (Vec::new(), false, requested_path),
                 }
             };
             let resp = Message::ShareTreeResponse {
@@ -525,6 +540,8 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
                 to: Some(from.clone()),
                 entries,
                 truncated,
+                path: response_path,
+                offset: if legacy_tree { None } else { Some(requested_offset) },
             };
             // 有直连直接回；没有则借一跳中继送回（与请求路径对称）。
             if state.has_link(&from).await {
@@ -538,6 +555,8 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
             request_id,
             entries,
             truncated,
+            path,
+            offset,
             ..
         } => {
             if let Some(tx) = state
@@ -546,8 +565,8 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&request_id)
             {
-                // 连 `truncated` 一起交出去：命令层要把它回给前端（界面提示"仅显示前 N 项"）。
-                let _ = tx.send((entries, truncated));
+                // 连“还有下一页”与页偏移一起交出去：命令层原样回给前端。
+                let _ = tx.send((entries, truncated, path, offset));
             }
         }
         Message::ShareFileRequest {

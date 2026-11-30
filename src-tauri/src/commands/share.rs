@@ -166,20 +166,26 @@ pub async fn open_downloads_dir(state: State<'_, Arc<AppState>>) -> Result<(), S
 
 /// 共享目录树的读取结果（`request_share_tree`）。
 ///
-/// 为什么不再直接返回 `Vec<ShareEntry>`（审计 PERF-02）：共享方有条数上限，
-/// 截断时前端必须能说"只显示前 N 项"，否则用户会把半个目录读成"对方就这些文件"。
+/// `truncated` 表示还有下一页；前端按 `offset` 继续加载，不能把半页读成完整目录。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareTreeView {
     pub entries: Vec<ShareEntry>,
     pub truncated: bool,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
 }
 
 #[tauri::command(async)]
 pub async fn request_share_tree(
     state: State<'_, Arc<AppState>>,
     friend_id: String,
+    path: Option<String>,
+    offset: Option<u64>,
 ) -> Result<ShareTreeView, String> {
+    let requested_path = path.unwrap_or_default();
+    let requested_offset = offset.unwrap_or_default();
     let s = state.inner();
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -201,6 +207,8 @@ pub async fn request_share_tree(
         request_id: request_id.clone(),
         from: s.device_id.clone(),
         to: friend_id.clone(),
+        path: Some(requested_path.clone()),
+        offset: Some(requested_offset),
     };
     // 有直连就精确发；没有直连则借**一跳中继**（邻居需与目标有直连）。
     // 这是「即使在桥接状态下，共享目录也要能用」的入口（真机 2026-09-14 全 Windows 局域网）。
@@ -222,9 +230,11 @@ pub async fn request_share_tree(
     }
 
     match tokio::time::timeout(Duration::from_secs(10), rx).await {
-        Ok(Ok((entries, truncated))) => Ok(ShareTreeView {
+        Ok(Ok((entries, truncated, response_path, response_offset))) => Ok(ShareTreeView {
             entries,
             truncated,
+            path: response_path,
+            offset: response_offset,
         }),
         _ => {
             s.pending_share_tree

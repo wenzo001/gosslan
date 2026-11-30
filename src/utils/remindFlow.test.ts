@@ -143,7 +143,7 @@ test("点击路由：桌面事件与移动端 actionPerformed 都把 msg_id 送�
   );
   assert.match(
     store,
-    /const r = await locateMessageInConv\(convId, msgId\);/,
+    /const r = await locateInLoaded\(convId, msgId\);/,
     "打开会话后必须继续翻页定位原消息",
   );
 });

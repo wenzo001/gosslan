@@ -82,6 +82,20 @@ test("表情面板接线：直发、最新排序、右键/长按管理与 reacti
   assert.match(item, /appearance="sticker"/);
 });
 
+test("自定义表情悬停预览：零延迟放大、移开立即关闭，点击发送不变", () => {
+  const picker = readFileSync(new URL("../components/EmojiPicker.vue", import.meta.url), "utf8");
+  assert.match(picker, /@mouseenter="showStickerPreview\(\$event, sticker\)"/);
+  assert.match(picker, /@mouseleave="hideStickerPreview"/);
+  assert.match(picker, /if \(!canHover \|\| !stickerUrls\.value\[sticker\.id\]\) return/);
+  assert.match(picker, /data-sticker-preview/);
+  assert.match(picker, /pointer-events-none/);
+  assert.match(picker, /h-36 w-36/);
+  assert.match(picker, /@click="pickSticker\(sticker\)"/);
+  const broken = picker.replace('@mouseleave="hideStickerPreview"', "");
+  assert.notEqual(broken, picker, "反例 fixture 没替换成功");
+  assert.equal(broken.includes('@mouseleave="hideStickerPreview"'), false);
+});
+
 /**
  * 批量导入（用户 2026-11-30：「现在导入只能一个一个加」）：
  * 文件对话框一次多选、逐个走同一个后端校验，单张失败只汇总、不打断整批。

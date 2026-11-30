@@ -22,6 +22,7 @@ import { dropStickerPreview, loadStickerPreview } from "@/utils/filePreview";
 import { t } from "@/i18n";
 import { api } from "@/api";
 import type { StickerEntry } from "@/types";
+import { canHover } from "@/utils/platform";
 
 const props = withDefaults(
   defineProps<{ open: boolean; mode?: "compose" | "react" }>(),
@@ -136,6 +137,30 @@ function pickSticker(sticker: StickerEntry) {
   }
   emit("send-sticker", sticker.id);
 }
+
+const previewStickerId = ref<string | null>(null);
+const previewSticker = computed(() => visibleStickers.value.find((s) => s.id === previewStickerId.value) ?? null);
+const previewPos = ref({ left: 0, top: 0 });
+
+function hideStickerPreview() {
+  previewStickerId.value = null;
+}
+
+function showStickerPreview(event: MouseEvent, sticker: StickerEntry) {
+  if (!canHover || !stickerUrls.value[sticker.id]) return;
+  const rect = (event.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+  if (!rect) return;
+  const size = 144;
+  const gap = 8;
+  const left = rect.right + gap + size <= window.innerWidth - gap
+    ? rect.right + gap
+    : Math.max(gap, rect.left - size - gap);
+  const top = Math.min(Math.max(gap, rect.top), window.innerHeight - size - gap);
+  previewPos.value = { left, top };
+  previewStickerId.value = sticker.id;
+}
+
+watch([() => props.open, activeTab], hideStickerPreview);
 
 const importLabel = computed(() => {
   if (!importing.value) return t("sticker.import");
@@ -288,6 +313,7 @@ watch(
 
 onBeforeUnmount(() => {
   clearLongPress();
+  hideStickerPreview();
   disposed = true;
   loadGeneration += 1;
   for (const id of Object.keys(stickerUrls.value)) dropStickerPreview(id);
@@ -405,9 +431,12 @@ onBeforeUnmount(() => {
                 <button
                   data-emoji-cell
                   class="tap-safe flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)]"
-                  :title="sticker.name"
+                  :title="previewStickerId === sticker.id ? undefined : sticker.name"
                   :aria-label="sticker.name"
                   @click="pickSticker(sticker)"
+                  @mouseenter="showStickerPreview($event, sticker)"
+                  @mouseleave="hideStickerPreview"
+                  @contextmenu="hideStickerPreview"
                   @pointerdown="startLongPress($event, sticker)"
                   @pointerup="clearLongPress"
                   @pointercancel="clearLongPress"
@@ -440,4 +469,16 @@ onBeforeUnmount(() => {
       </div>
     </OverlayScroll>
   </div>
+  <Teleport to="body">
+    <div
+      v-if="previewSticker && stickerUrls[previewSticker.id]"
+      data-sticker-preview
+      :data-sticker-preview-id="previewSticker.id"
+      class="surface-float pointer-events-none fixed z-[80] flex h-36 w-36 items-center justify-center rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2 shadow-[var(--gosslan-surface-float-shadow)]"
+      :style="{ left: `${previewPos.left}px`, top: `${previewPos.top}px` }"
+      aria-hidden="true"
+    >
+      <img :src="stickerUrls[previewSticker.id]" alt="" class="h-full w-full object-contain" draggable="false" />
+    </div>
+  </Teleport>
 </template>

@@ -206,8 +206,13 @@ pub const CONTENT_FEATURE_FILE_RECEIPT: u32 = 1 << 11;
 /// "有 N 人的版本还不认管理员"，而不假装全群生效。不进 `kind_required_feature`。
 pub const CONTENT_FEATURE_GROUP_ADMINS: u32 = 1 << 12;
 
-/// 能力位：支持共享目录 TAR 归档计划与签名完成回执。没有这一位时逐文件批量下载。
+/// 旧能力位：支持共享目录 TAR（格式 v1）归档计划与签名完成回执。
+/// 新端不再发布此位；旧端看到缺位会走逐文件批量下载。
 pub const CONTENT_FEATURE_SHARE_ARCHIVE: u32 = 1 << 13;
+
+/// 能力位：支持共享目录 ZIP（格式 v2）归档计划与签名完成回执。
+/// 与旧 TAR 位分开，避免格式变更后旧端误判支持并等待超时。
+pub const CONTENT_FEATURE_SHARE_ARCHIVE_ZIP: u32 = 1 << 14;
 
 /// 群历史一页的**条数**上限（服务端一页最多交几条消息）。
 /// 与下面那个字节上限同住 `protocol.rs`：一条页的预算只有一个家（INV-P23），
@@ -243,7 +248,12 @@ pub fn content_features() -> u32 {
         | CONTENT_FEATURE_FRIEND_WITHDRAW
         | CONTENT_FEATURE_FILE_RECEIPT
         | CONTENT_FEATURE_GROUP_ADMINS
-        | CONTENT_FEATURE_SHARE_ARCHIVE
+        | CONTENT_FEATURE_SHARE_ARCHIVE_ZIP
+}
+
+/// 是否能安全发起 ZIP 归档计划；未知能力必须 fail closed。
+pub fn share_archive_zip_supported(features: Option<u32>) -> bool {
+    features.is_some_and(|f| f & CONTENT_FEATURE_SHARE_ARCHIVE_ZIP != 0)
 }
 
 /// 「哪个 kind 需要对端具备哪一点能力」的**唯一**答案。`None` = V1 词表内、对所有对端安全。
@@ -1906,13 +1916,15 @@ pub struct ShareEntry {
 }
 
 /// 归档格式版本；只新增可选能力，不破坏旧文件流。
-pub const SHARE_ARCHIVE_FORMAT: u32 = 1;
+pub const SHARE_ARCHIVE_FORMAT: u32 = 2;
 /// 计划 TTL：足够用户确认，但不让陈旧快照无限占用内存。
 pub const SHARE_ARCHIVE_PLAN_TTL_MS: i64 = 2 * 60 * 1000;
-/// 单个归档文件 / 总明文 / TAR 容器上限。
+/// 单个归档文件 / 总明文 / ZIP 容器上限。
 pub const SHARE_ARCHIVE_MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const SHARE_ARCHIVE_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const SHARE_ARCHIVE_MAX_TAR_BYTES: u64 = SHARE_ARCHIVE_MAX_TOTAL_BYTES + 64 * 1024 * 1024;
+/// 归档快照的条目安全上限；与目录树分页上限无关，达到后明确返回分批计划。
+pub const SHARE_ARCHIVE_MAX_ENTRIES: usize = 100_000;
+pub const SHARE_ARCHIVE_MAX_CONTAINER_BYTES: u64 = SHARE_ARCHIVE_MAX_TOTAL_BYTES + 64 * 1024 * 1024;
 /// 打包任务墙钟上限；阻塞线程内也逐文件检查同一 deadline。
 pub const SHARE_ARCHIVE_BUILD_TIMEOUT_SECS: u64 = 10 * 60;
 
@@ -1925,7 +1937,7 @@ pub enum ShareArchivePlanStatus {
     IoError,
 }
 
-/// 超限时明确给出的下一批目录；空目录也可单独打成 TAR。
+/// 超限时明确给出的下一批目录；空目录也可单独打成 ZIP。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareArchiveBatch {
@@ -2576,6 +2588,12 @@ pub enum Message {
         request_id: String,
         from: String,
         to: String,
+        /// 空串/缺省 = 旧协议整树；新协议按该相对目录只枚举直接子项。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// 单层目录的下一页偏移；旧端缺省为 0。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
     },
     ShareTreeResponse {
         request_id: String,
@@ -2584,12 +2602,17 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
         entries: Vec<ShareEntry>,
-        /// 共享方是否因为条数上限只回了前 N 条（审计 PERF-02）。
+        /// 是否还有下一页；新端按 offset 继续取，旧端缺省 false。
         ///
-        /// `#[serde(default)]`：旧版本没有这个字段，默认 false（旧端确实没截断能力）。
-        /// 界面据此提示"仅显示前 N 项"，而不是让用户以为目录就这么点东西。
+        /// `#[serde(default)]`：旧版本没有这个字段，默认 false。
         #[serde(default)]
         truncated: bool,
+        /// 本次枚举的相对目录；旧端缺省为空串。
+        #[serde(default)]
+        path: String,
+        /// 本次页的起始偏移；旧端缺省 None，新端一定回显 Some(offset)。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
     },
     /// 请求对方共享目录中的文件（触发对方向我方发起文件传输）
     ShareFileRequest {

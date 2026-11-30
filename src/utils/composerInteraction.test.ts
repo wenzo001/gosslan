@@ -30,6 +30,13 @@ const composerSrc = readFileSync(join(srcDir, "components/chat/MessageComposer.v
 const chatWindowSrc = readFileSync(join(srcDir, "components/ChatWindow.vue"), "utf8");
 const backToLatestSrc = readFileSync(join(srcDir, "components/chat/BackToLatestButton.vue"), "utf8");
 
+test("引用条出现后自动聚焦输入框，不移动已有光标", () => {
+  assert.match(composerSrc, /watch\(\s*\(\) => props\.quote,\s*\(quote, previous\) => \{\s*if \(quote && quote !== previous\) void nextTick\(\(\) => focusEditor\(false\)\);/);
+  const broken = composerSrc.replace("focusEditor(false)", "focusEditor(true)");
+  assert.notEqual(broken, composerSrc, "反例 fixture 没替换成功");
+  assert.equal(broken.includes("focusEditor(false)"), false);
+});
+
 test("输入框 5 行封顶后高度恒定（删掉 clamp 会红）", () => {
   assert.equal(COMPOSER_MAX_LINES, 5);
   const lineHeight = 14 * COMPOSER_LINE_HEIGHT;
@@ -102,6 +109,14 @@ test("输入框表情渲染成图片 token（改回纯文字短码会红）", ()
 
   const syncBody = tsFnBody(composerSrc, "function syncDraftState(");
   assert.ok(syncBody.includes('querySelector(".emoji-token")'), "只有表情时也要判定为有草稿");
+});
+
+test("当前会话离底时只提示新消息，点击定位第一条未读", () => {
+  assert.ok(chatWindowSrc.includes("exactAtBottom.value"), "自动贴底仍使用 150px nearBottom 容差");
+  assert.ok(chatWindowSrc.includes("addNewMessageNotice(convId"), "离底 append 没有记录新消息");
+  assert.ok(chatWindowSrc.includes("data-new-messages"), "没有用户可见的新消息标签");
+  assert.ok(chatWindowSrc.includes("locateFirstNewMessage"), "标签没有接第一未读定位");
+  assert.ok(chatWindowSrc.includes('@at-bottom="'), "精确回底没有清除提示");
 });
 
 test("回到最新按钮纯圆无文字且水平居中（回退成文字胶囊会红）", () => {

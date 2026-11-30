@@ -1,6 +1,6 @@
 [package]
 name = "gosslan"
-version = "7.10.1"
+version = "7.11.0"
 description = "Gosslan — 无服务器 P2P 局域网即时通讯"
 authors = ["wd.f"]
 edition = "2021"
@@ -60,6 +60,8 @@ thiserror = "2"
 walkdir = "2"
 # 用户全量备份 v2 的单一 tar 容器；此前仅作为间接依赖存在，这里声明直接依赖。
 tar = "0.4"
+# 共享目录下载使用 ZIP；关闭默认压缩算法，只保留 deflate-flate2，避免带入无关编解码器。
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 time = { version = "0.3", default-features = false, features = ["std", "parsing", "formatting"] }
 socket2 = { version = "0.5", features = ["all"] }
 # `hooks` feature：给 SQLite 装 `sqlite3_progress_handler`（决策 2 的 VACUUM 时间预算靠它

@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   buildQuoteHeader,
   localizeQuoteHeader,
@@ -73,6 +75,25 @@ test("stripQuoteMsgId: 复制时剥掉内部 msg_id，其余原样", () => {
 test("stripQuoteMsgId: 不碰正文里长得像 id 的内容", () => {
   const content = build("张三", "片段", "正文里也有|竖线", "m_10");
   assert.equal(stripQuoteMsgId(content), build("张三", "片段", "正文里也有|竖线"));
+});
+
+/** 群任务引用要走任务标题与任务面板，不能把 JSON 截进引用块。 */
+test("群任务引用：标题回显、冷加载定位、highlight 模式透传", () => {
+  const root = join(import.meta.dirname, "..");
+  const item = readFileSync(join(root, "components", "MessageItem.vue"), "utf8");
+  const chat = readFileSync(join(root, "components", "ChatWindow.vue"), "utf8");
+  assert.match(item, /if \(kind === "todo" \|\| kind === "todo_update"\) return shortenQuoteText\(todoTitle\)/);
+  assert.match(item, /const todo = parseTodo\(orig\);\s*if \(todo\) \{\s*emit\("open-tasks", todo\.todoId, "highlight"\)/);
+  assert.match(item, /emit\("resolve-quote", id\)/);
+  assert.match(chat, /async function resolveQuotedMessage\(id: string\)/);
+  assert.match(chat, /await chat\.ensureGroupTodoRows\(convId\);\s*if \(chat\.activeConv !== convId\) return;/);
+  assert.match(chat, /async function locateMessage\(id: string \| number\) \{\s*const convId = chat\.activeConv;/);
+  assert.match(chat, /await chat\.loadMoreMessages\(convId\);\s*if \(chat\.activeConv !== convId\) return;/);
+  assert.match(chat, /openTasks\(todo\.todoId, "highlight"\)/);
+  assert.match(chat, /@open-tasks="openTasks"/, "第二个 mode 参数不能被 $event 吃掉");
+  const broken = chat.replace('@open-tasks="openTasks"', '@open-tasks="openTasks($event)"');
+  assert.notEqual(broken, chat, "反例 fixture 没替换成功");
+  assert.equal(broken.includes('@open-tasks="openTasks"'), false);
 });
 
 /**

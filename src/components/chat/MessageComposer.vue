@@ -535,6 +535,13 @@ watch(
   { immediate: true },
 );
 
+watch(
+  () => props.quote,
+  (quote, previous) => {
+    if (quote && quote !== previous) void nextTick(() => focusEditor(false));
+  },
+);
+
 /** 聚焦编辑器；atEnd 时把 caret 挪到内容末尾（发送后/切会话用）。 */
 function focusEditor(atEnd = true) {
   const el = editorRef.value;

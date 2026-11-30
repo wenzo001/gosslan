@@ -31,7 +31,7 @@ import type { ChatContext } from "./runtime";
 
 export function createNotificationsModule(ctx: ChatContext) {
   const { app, activeConv, totalUnread, groups, myDeviceId, nicknameOf, groupTodoRows, conversations } = ctx.state;
-  const { send, openConversation, locateMessageInConv } = ctx.api;
+  const { send, openConversation, locateInLoaded } = ctx.api;
 
   let notifSeq = 1;
   // ⚠️ 只加不删（审计阶段 4 · 4.2 顺带发现）：删除点只有"通知被点击"和"动作按钮命中"两处，
@@ -63,7 +63,7 @@ export function createNotificationsModule(ctx: ChatContext) {
       q.directlyMentionsMe ||= directlyMentionsMe;
       q.urgent ||= urgent;
     } else {
-      notifyQueue.set(rec.conv_id, { count: 1, last: rec, directlyMentionsMe, urgent });
+      notifyQueue.set(rec.conv_id, { count: 1, first: rec, last: rec, directlyMentionsMe, urgent });
     }
     if (notifyTimer !== null) return;
     notifyTimer = window.setTimeout(() => {
@@ -88,7 +88,7 @@ export function createNotificationsModule(ctx: ChatContext) {
       // 合并、被"正在看该会话"跳过时，用户不该被闪。循环后统一触发一次，
       // 同一批多个会话也只闪一次（逐条调用是同一次视觉事件的重复请求）。
       let anyReminded = false;
-      for (const { count, last } of sendable) {
+      for (const { count, first, last } of sendable) {
         // 窗口期间用户已切到该会话且**可见**前台 → 该会话跳过通知
         if (!document.hidden && document.hasFocus() && activeConv.value === last.conv_id) continue;
         // 群消息标题 = 「群名 · 发送者昵称」（审计 2026-11-03 第 2 项；唯一口径在 utils/notifyTitle）。
@@ -117,7 +117,7 @@ export function createNotificationsModule(ctx: ChatContext) {
             autoCancel: true,
             // 「标记已读」动作按钮：见 init 里 registerActionTypes；桌面端 Web Notification 不支持按钮
             actionTypeId: "chat",
-            extra: { type: "chat", conv_id: convId },
+            extra: { type: "chat", conv_id: convId, msg_id: first.msg_id ?? String(first.id) },
           });
         } else {
           // 桌面端：统一走 notify_desktop 命令（Rust → notify-rust）。
@@ -128,7 +128,9 @@ export function createNotificationsModule(ctx: ChatContext) {
           // toast 错误 spawn 掉丢了 —— Windows 上“收不到通知”完全没有线索。
           // 现在由后端发送：失败会返回并记日志，设置页还能“发送测试通知”自检。
           // `convId` 是**点击定位**的依据：点击发生在后端，前端补不了这个信息。
-          void api.notifyDesktop(title, body, convId).catch(() => {
+          void api.notifyDesktop(title, body, convId, {
+            msgId: first.msg_id ?? String(first.id),
+          }).catch(() => {
             /* 通知失败不影响聊天本身；后端已记日志 */
           });
         }
@@ -584,7 +586,11 @@ export function createNotificationsModule(ctx: ChatContext) {
   }
 
   async function handleNotificationClick(convId: string, msgId?: string) {
-    await api.focusWindow();
+    try {
+      await api.focusWindow();
+    } catch {
+      // 聚焦失败不应阻止打开会话；窗口不可见时定位仍会照常执行。
+    }
     // 翻页排在加载之前（用户 2026-09-24 #29）：`focusWindow` 必须先行（窗口还在托盘里时
     // 切，用户会在浮出瞬间看到一次跳变），但 `openConversation` 不能等 —— 它内部是
     // 同步写下 `activeConv` + 骨架 + 两轮 IPC 拉消息，await 它等于让移动端
@@ -593,7 +599,7 @@ export function createNotificationsModule(ctx: ChatContext) {
     await openConversation(convId);
     // 强提醒：打开会话后继续翻页定位到**被提醒的原消息**；失败提示而不是静默。
     if (msgId) {
-      const r = await locateMessageInConv(convId, msgId);
+      const r = await locateInLoaded(convId, msgId);
       if (r === "not-found" || r === "error") {
         app.toast(t("remind.locateFail"), "info");
       }

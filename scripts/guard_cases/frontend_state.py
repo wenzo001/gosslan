@@ -46,8 +46,8 @@ CASES: list[Case] = [
         # `src/stores/chat/notifications.ts`；锚点跟着搬（否则注入注不上去、这条用例空转）。
         file=ROOT / "src" / "stores" / "chat" / "notifications.ts",
         injections=[(
-            "void api.notifyDesktop(title, body, convId).catch(() => {",
-            "void Promise.resolve().catch(() => {",
+            "void api.notifyDesktop(title, body, convId, {",
+            "void Promise.resolve({",
         )],
         cmd=["node", "--test", "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
              "src/utils/channelState.test.ts"],

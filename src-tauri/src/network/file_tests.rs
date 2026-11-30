@@ -3717,6 +3717,73 @@ mod send_complete_guard_tests {
         );
     }
 
+    /// 新协议按目录懒加载：深层目录只回直接子项，文件不再被全局 2000 条/深度 8 截掉。
+    #[test]
+    fn share_tree_lists_one_directory_level_without_global_truncation() {
+        use super::list_share_dir;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let deep = tmp.path().join("a/b/c/d/e/f/g/h/i");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("visible.txt"), b"payload").unwrap();
+        std::fs::write(deep.join("other.rs"), b"fn main() {}").unwrap();
+        std::fs::write(tmp.path().join("root.txt"), b"root").unwrap();
+
+        let root = list_share_dir(tmp.path(), "", 0);
+        assert_eq!(root.entries.len(), 2, "根层只返回 root.txt 与 a 目录");
+        let level = list_share_dir(tmp.path(), "a/b/c/d/e/f/g/h/i", 0);
+        assert_eq!(level.entries.len(), 2);
+        assert!(level.entries.iter().any(|e| e.path.ends_with("visible.txt") && !e.is_dir));
+        assert!(!level.truncated, "深层文件没有撞到旧全局上限");
+    }
+
+    /// 旧请求没有 path/offset，必须继续回递归整树；不能退化成只回根层。
+    #[test]
+    fn legacy_share_tree_request_without_path_keeps_descendants() {
+        use super::walk_share_dir;
+        let old: crate::protocol::Message = serde_json::from_str(
+            r#"{"type":"share_tree_request","request_id":"r","from":"a","to":"b"}"#,
+        ).unwrap();
+        assert!(matches!(old, crate::protocol::Message::ShareTreeRequest { path: None, .. }));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let deep = tmp.path().join("one/two/three");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("visible.txt"), b"payload").unwrap();
+        let tree = walk_share_dir(tmp.path());
+        assert!(tree.entries.iter().any(|e| e.path == "one/two/three/visible.txt"));
+
+        let handler = include_str!("transport/handle_share.rs");
+        assert!(handler.contains("let legacy_tree = path.is_none();"));
+        assert!(handler.contains("file::walk_share_dir"));
+    }
+
+    /// 单层超过 2000 条时，offset 下一页必须取到第 2001 条；归档也不能再撞旧深度/全局上限。
+    #[test]
+    fn share_tree_pagination_and_archive_keep_large_deep_trees_complete() {
+        use super::{list_share_dir, walk_share_archive, SHARE_TREE_MAX_ENTRIES};
+        let tmp = tempfile::TempDir::new().unwrap();
+        for i in 0..=SHARE_TREE_MAX_ENTRIES {
+            std::fs::File::create(tmp.path().join(format!("f{i:04}.txt"))).unwrap();
+        }
+        let deep = tmp.path().join("a/b/c/d/e/f/g/h/i");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("visible.txt"), b"payload").unwrap();
+
+        let first = list_share_dir(tmp.path(), "", 0);
+        assert_eq!(first.entries.len(), SHARE_TREE_MAX_ENTRIES);
+        assert!(first.truncated, "第一页满时必须明确还有下一页");
+        let second = list_share_dir(tmp.path(), "", SHARE_TREE_MAX_ENTRIES as u64);
+        assert_eq!(second.entries.len(), 2, "第二页应包含第 2001 个文件");
+        assert!(!second.truncated);
+        assert!(second.entries.iter().any(|e| e.path == "f1999.txt"));
+        assert!(first.entries.iter().any(|e| e.path == "a"));
+
+        let archive = walk_share_archive(tmp.path());
+        assert_eq!(archive.status, super::ShareWalkStatus::Complete);
+        assert!(archive.entries.len() > SHARE_TREE_MAX_ENTRIES);
+        assert!(archive.entries.iter().any(|e| e.path == "a/b/c/d/e/f/g/h/i/visible.txt"));
+    }
+
     /// 截断必须留痕，而且只在真的截断时记。
     ///
     /// 请求方只拿到前 N 条，协议里没有截断位 ⇒ 这一行日志是唯一的现场读数；
@@ -3729,7 +3796,7 @@ mod send_complete_guard_tests {
             .expect("handle_share 的遍历结果分支必须存在");
         let arm = &src[at..at + src[at..].find("Err(e) =>").unwrap()];
         assert!(
-            arm.contains("if tree.truncated"),
+            arm.contains("if truncated"),
             "日志必须在 truncated 为真时才记 —— 无条件记录会让日志失去判据价值"
         );
         assert!(

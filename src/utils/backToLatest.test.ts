@@ -5,6 +5,21 @@ import {
   gapAtBottom,
   shouldShowBackToLatest,
 } from "./backToLatest.ts";
+import {
+  addNewMessageNotice,
+  clearNewMessageNotice,
+  getNewMessageNotice,
+} from "./newMessageNotice.ts";
+
+test("新消息提示：累计条数但保留第一条未读，回底/点击后清除", () => {
+  addNewMessageNotice("group:g", "m1", 2);
+  addNewMessageNotice("group:g", "m3", 1);
+  assert.deepEqual(getNewMessageNotice("group:g"), { convId: "group:g", firstMsgId: "m1", count: 3 });
+  clearNewMessageNotice("group:g");
+  assert.equal(getNewMessageNotice("group:g"), null);
+  addNewMessageNotice("group:g", "bad", 0);
+  assert.equal(getNewMessageNotice("group:g"), null, "空批次不能制造提示");
+});
 
 test("离底判据只认真的离底（删掉阈值比较会红）", () => {
   // 阈值与 VirtualList 的 NEAR_BOTTOM_THRESHOLD 同口径：按钮出现时机保持旧行为。

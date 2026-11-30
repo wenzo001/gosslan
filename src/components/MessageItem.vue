@@ -51,7 +51,7 @@ import MessageReactionBar from "@/components/message/MessageReactionBar.vue";
 import BubbleTail from "@/components/message/BubbleTail.vue";
 import EmojiPicker from "@/components/EmojiPicker.vue";
 import type { ReactionChip } from "@/utils/reactions";
-import type { TodoLive } from "@/utils/todos";
+import { parseTodo, type TodoLive } from "@/utils/todos";
 import MessageContentModal from "@/components/message/MessageContentModal.vue";
 import TodoCardBubble from "@/components/TodoCardBubble.vue";
 import UnsupportedKindBubble from "@/components/message/UnsupportedKindBubble.vue";
@@ -763,7 +763,12 @@ async function viewQuoted() {
   const convId = props.message.conv_id;
   const orig = chat.messages[convId]?.find((m) => m.msg_id === id);
   if (!orig) {
-    app.toast(t("msg.quoteOriginalMissing"), "info");
+    emit("resolve-quote", id);
+    return;
+  }
+  const todo = parseTodo(orig);
+  if (todo) {
+    emit("open-tasks", todo.todoId, "highlight");
     return;
   }
   if (orig.kind === "image") {
@@ -881,7 +886,13 @@ async function saveImage() {
 }
 
 /** 引用片段：文本取前 40 字，其它类型用占位标签。 */
-function quoteSnippet(kind: MsgKind, content: string): string {
+function shortenQuoteText(text: string): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length > 40 ? `${oneLine.slice(0, 40)}…` : oneLine;
+}
+
+function quoteSnippet(kind: MsgKind, content: string, todoTitle = ""): string {
+  if (kind === "todo" || kind === "todo_update") return shortenQuoteText(todoTitle);
   if (kind === "image") return isStickerMeta(parseFileMeta(content)) ? t("sticker.preview") : t("msg.image");
   if (kind === "code") return t("msg.code");
   if (kind === "file") return t("msg.file");
@@ -889,14 +900,21 @@ function quoteSnippet(kind: MsgKind, content: string): string {
   if (kind === "merge") return t("merge.title");
   // 本机不认识的 kind（对端版本更新）：载荷通常是 JSON，截进引用块等于把 JSON 露出来
   if (!isKnownKind(kind)) return t("msg.preview.unsupported");
-  const oneLine = content.replace(/\s+/g, " ").trim();
-  return oneLine.length > 40 ? `${oneLine.slice(0, 40)}…` : oneLine;
+  return shortenQuoteText(content);
+}
+
+function todoQuoteTitle(message: MessageRecord): string {
+  const todo = parseTodo(message);
+  if (!todo) return "";
+  return props.todoLive.get(todo.todoId)?.title || todo.title;
 }
 
 const emit = defineEmits<{
   (e: "quote", payload: { sender: string; snippet: string; msgId: string | number }): void;
   (e: "forward", payload: { kind: MsgKind; content: string; snippet: string; filePath?: string; msgId?: string }): void;
   (e: "locate", msgId: string): void;
+  /** 原消息未加载时交给 ChatWindow 冷加载；任务引用会转成任务面板定位。 */
+  (e: "resolve-quote", msgId: string): void;
   /** 点了某个表情 chip（已点过则是取消） */
   (e: "react", emoji: string): void;
   /** 切换置顶（群聊） */
@@ -1336,7 +1354,7 @@ function doQuote() {
   const msg = props.message;
   emit("quote", {
     sender: mine.value ? app.device?.nickname || t("common.me") : props.senderName || chat.nicknameOf(msg.sender_id),
-    snippet: quoteSnippet(msg.kind, msg.content),
+    snippet: quoteSnippet(msg.kind, msg.content, todoQuoteTitle(msg)),
     msgId: msg.msg_id ?? msg.id,
   });
 }
@@ -1349,7 +1367,7 @@ function doForward() {
   const payload = {
     kind: msg.kind as MsgKind,
     content: msg.content,
-    snippet: quoteSnippet(msg.kind, msg.content),
+    snippet: quoteSnippet(msg.kind, msg.content, todoQuoteTitle(msg)),
     // 文件转发按本地路径重走传输链路（内容里的 JSON 只是元信息）。
     // `msgId` 随行：后端用它要求「这条路径归这条消息」，堵住对端写 path 的越权（SEC-01）。
     filePath: transfer ? (fileMeta.value?.path ?? "") : undefined,

@@ -99,6 +99,7 @@ function rec(convId: string, ts: number, over: Partial<MessageRecord> = {}): Mes
 }
 const notice = (convId: string, ts: number, count: number): QueuedNotice => ({
   count,
+  first: rec(convId, ts),
   last: rec(convId, ts),
   directlyMentionsMe: false,
   urgent: false,
@@ -109,6 +110,7 @@ test("回队：队列是空的 ⇒ 原样放回", () => {
   mergeNoticesInto(q, [notice("c1", 10, 2)]);
   assert.equal(q.get("c1")?.count, 2);
   assert.equal(q.get("c1")?.last.ts, 10);
+  assert.equal(q.get("c1")?.first.ts, 10);
 });
 
 test("回队：窗口期内该会话又来了新消息 ⇒ 条数累加、last 取更新的那条", () => {
@@ -116,6 +118,7 @@ test("回队：窗口期内该会话又来了新消息 ⇒ 条数累加、last �
   mergeNoticesInto(q, [notice("c1", 10, 2)]); // 放回的是更早的一批
   assert.equal(q.get("c1")?.count, 3, "两段条数必须合并");
   assert.equal(q.get("c1")?.last.ts, 30, "旧批次不许把更新的 last 覆盖回去");
+  assert.equal(q.get("c1")?.first.ts, 10, "点击定位仍要指向合并窗口的第一条");
 });
 
 test("回队：last 更新时按新的走（通知正文与点击跳转都读它）", () => {

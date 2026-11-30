@@ -5,6 +5,7 @@ import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
 import { safeStorageBackend } from "../utils/safeStorage.ts";
 import { computed, nextTick, onBeforeUnmount, onMounted, onScopeDispose, ref, watch } from "vue";
+import { addNewMessageNotice, clearNewMessageNotice, getNewMessageNotice } from "@/utils/newMessageNotice";
 import { progressAdvanced, progressHasStalled } from "@/utils/transferProgressWatch";
 import {
   rememberScrollPosition,
@@ -57,7 +58,7 @@ import { EMPTY_REACTION_CHIPS, EMPTY_STRING_LIST } from "@/utils/emptyList";
 import { foldReactions, hasMyReaction, type ReactionChip } from "@/utils/reactions";
 import { foldReminders, type ReminderState } from "@/utils/reminders";
 import { foldPinned, isPinned } from "@/utils/pins";
-import { foldTodos, todoLiveMap, todoTombstoneIds } from "@/utils/todos";
+import { foldTodos, parseTodo, todoLiveMap, todoTombstoneIds } from "@/utils/todos";
 import { groupSide, isRenderedInTimeline, isTransferKind } from "@/utils/messageKinds";
 import { recallTargetOf } from "@/utils/recall";
 import { shouldShowTimeDivider } from "@/utils/previewMetrics";
@@ -920,6 +921,11 @@ async function openSenderProfile(senderId: string) {
   openProfile(senderId);
 }
 
+function startMemberChat(id: string) {
+  membersOpen.value = false;
+  void chat.openConversation(id);
+}
+
 function openTasks(todoId?: string, mode: "detail" | "highlight" = "detail") {
   const gid = activeGroupId.value;
   if (!gid) return;
@@ -1238,6 +1244,8 @@ function groupSideAt(index: number) {
 
 // ---------------- 滚动 ----------------
 const nearBottom = ref(true);
+const exactAtBottom = ref(true);
+const newMessageNotice = ref(getNewMessageNotice(chat.activeConv ?? ""));
 /**
  * 「回到最新」按钮可见性：来自 VirtualList 的 `offBottom`（现算几何，跨阈值才发一次）。
  * 与 `nearBottom`（要不要贴底）分开 —— 后者在收敛窗口里会故意滞后（见 VirtualList 注释）。
@@ -1295,7 +1303,9 @@ watch(
     if (convId !== oldConvId) {
       // 这里还是旧会话的 DOM（消息尚未换），是保存"离开时看到的那一屏"的唯一时机。
       saveScrollPosition(oldConvId);
+      if (oldConvId && oldConvId !== convId) clearNewMessageNotice(oldConvId);
       restoreScrollFor(convId);
+      newMessageNotice.value = getNewMessageNotice(convId ?? "");
       lastMsgId = messages.value.at(-1)?.msg_id ?? null;
       // 有保存位置：等新消息到达后恢复；期间 VirtualList 的 swap 贴底被关掉。
       if (restoreScroll.value !== null) return;
@@ -1332,7 +1342,18 @@ watch(
       // 自己发的消息无论 nearBottom 都贴底；对方的消息仅在用户已在底部附近时贴底。
       // 用户 1.2s 内主动向上滚动过则不打扰（否则新消息会反复把人拽回底部）
       const isMine = newLast?.sender_id === app.device?.device_id;
-      const willBeVisible = (isMine || nearBottom.value) && !listRef.value?.recentScrollUp?.();
+      const willBeVisible = (isMine || exactAtBottom.value) && !listRef.value?.recentScrollUp?.();
+      if (!isMine && !willBeVisible) {
+        const first = messages.value[oldLen];
+        const firstId = first?.msg_id ?? first?.id;
+        if (firstId !== undefined && firstId !== null) {
+          addNewMessageNotice(convId ?? "", String(firstId), messages.value.length - oldLen);
+          newMessageNotice.value = getNewMessageNotice(convId ?? "");
+        }
+      } else if (willBeVisible && convId) {
+        clearNewMessageNotice(convId);
+        newMessageNotice.value = null;
+      }
       // 进入动画与贴底用**同一个**可见性判定：看不见的行不做动效，也不许被拽回底部
       const entering = computeEnteringId({
         prevLastId,
@@ -1419,6 +1440,24 @@ const quote = ref<{ sender: string; snippet: string; msgId: string | number } | 
 /** 转发弹窗状态（MessageItem 右键"转发"设置）。文件消息带本地路径，转发即重发文件。 */
 const forward = ref<{ kind: MsgKind; content: string; snippet: string; filePath?: string; msgId?: string } | null>(null);
 
+/** 引用原消息未加载：任务引用冷加载后打开任务面板，其它消息仍走时间线定位。 */
+async function resolveQuotedMessage(id: string) {
+  const convId = chat.activeConv;
+  if (!convId) return;
+  let orig = messages.value.find((m) => String(m.msg_id ?? m.id) === id) ?? null;
+  if (!orig && isGroup.value) {
+    await chat.ensureGroupTodoRows(convId);
+    if (chat.activeConv !== convId) return;
+    orig = chat.groupTodoRows[convId]?.find((m) => String(m.msg_id ?? m.id) === id) ?? null;
+  }
+  const todo = orig ? parseTodo(orig) : null;
+  if (todo) {
+    openTasks(todo.todoId, "highlight");
+    return;
+  }
+  await locateMessage(id);
+}
+
 /** 点击引用块定位原消息：滚动 + 短暂高亮 */
 const highlightId = ref<string | number | null>(null);
 let highlightTimer = 0;
@@ -1431,6 +1470,8 @@ let highlightTimer = 0;
  * "原消息在更早的历史里"，用户看到的就是"定位不对/点了没反应"（用户 2026-09-21）。
  */
 async function locateMessage(id: string | number) {
+  const convId = chat.activeConv;
+  if (!convId) return;
   const target = String(id);
   const find = () => messages.value.findIndex((m) => String(m.msg_id ?? m.id) === target);
   let idx = find();
@@ -1440,7 +1481,8 @@ async function locateMessage(id: string | number) {
     while (idx < 0 && guard < 20) {
       guard += 1;
       const before = messages.value.length;
-      await chat.loadMoreMessages(chat.activeConv ?? "");
+      await chat.loadMoreMessages(convId);
+      if (chat.activeConv !== convId) return;
       if (messages.value.length === before) break; // 没有更早的历史了
       loaded = true;
       idx = find();
@@ -1451,6 +1493,7 @@ async function locateMessage(id: string | number) {
     app.toast(t("chat.history.loadFail"), "info");
     return;
   }
+  if (chat.activeConv !== convId) return;
   if (idx < 0) {
     app.toast(t("chat.toast.originalEarlier"), "info");
     return;
@@ -1467,6 +1510,14 @@ async function locateMessage(id: string | number) {
   highlightId.value = id;
   window.clearTimeout(highlightTimer);
   highlightTimer = window.setTimeout(() => (highlightId.value = null), 1600);
+}
+
+function locateFirstNewMessage() {
+  const notice = newMessageNotice.value;
+  if (!notice) return;
+  clearNewMessageNotice(notice.convId);
+  newMessageNotice.value = null;
+  void locateMessage(notice.firstMsgId);
 }
 
 // 搜索命中定位：store 侧已把会话打开并（必要时逐页）把目标消息加载进来，
@@ -2274,6 +2325,7 @@ function retryHistory() {
         :layout-key="app.chatStyle.fontSize"
         @load-more="onLoadMore"
         @near-bottom="nearBottom = $event"
+        @at-bottom="(value) => { exactAtBottom = value; if (value && chat.activeConv) { clearNewMessageNotice(chat.activeConv); newMessageNotice = null; } }"
         @off-bottom="showBackToLatest = $event"
       >
         <template #default="{ item, index }">
@@ -2306,8 +2358,9 @@ function retryHistory() {
             @toggle-select="toggleSelect(item.msg_id)"
             @open-merge="openMerge = $event"
             @locate="locateMessage"
+            @resolve-quote="resolveQuotedMessage"
             @open-image="openImageAt"
-            @open-tasks="openTasks($event)"
+            @open-tasks="openTasks"
             @open-profile="openSenderProfile"
             :todo-live="todoLive"
             :todo-deleted-ids="todoDeletedIds"
@@ -2363,6 +2416,19 @@ function retryHistory() {
         :bottom-offset="composerH"
         @press="showBackToLatest = false; listRef?.scrollToBottom()"
       />
+      <button
+        v-if="newMessageNotice"
+        type="button"
+        data-new-messages
+        :data-count="newMessageNotice.count"
+        class="surface-float absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs text-[var(--gosslan-accent-ink)] shadow-[var(--gosslan-surface-float-shadow)] transition hover:bg-[var(--gosslan-hover)] active:scale-[0.97]"
+        :style="{ bottom: `calc(${composerH}px + 3.5rem)` }"
+        :aria-label="t('chat.newMessages', { n: newMessageNotice.count })"
+        @click="locateFirstNewMessage"
+      >
+        <Icon name="arrow-down" class="h-3.5 w-3.5" aria-hidden="true" />
+        {{ t("chat.newMessages", { n: newMessageNotice.count }) }}
+      </button>
     </div>
 
     <!-- 输入区：浅灰底上放一个白底圆角卡片，无顶部分割线。
@@ -2476,6 +2542,7 @@ function retryHistory() {
       @close="membersOpen = false"
       @mention="onMemberMention"
       @open-profile="onMemberProfile"
+      @start-chat="startMemberChat"
       @open-tasks="membersOpen = false; openTasks()"
       :tasks-opening="tasksOpening"
     />

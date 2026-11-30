@@ -1,4 +1,4 @@
-//! 共享目录 TAR 归档：计划快照、私有临时包、manifest、签名完成回执。
+//! 共享目录 ZIP 归档：计划快照、私有临时包、manifest、签名完成回执。
 //! 字节传输仍复用 file::send_file_from_path_for_archive；本册不实现第二套文件状态机。
 
 use std::io::Write;
@@ -14,8 +14,8 @@ use crate::db;
 use crate::protocol::{
     Message, ShareArchiveBatch, ShareArchiveCommitRequest, ShareArchiveCommitResponse,
     ShareArchivePlan, ShareArchivePlanStatus, ShareDownloadReceipt, ShareEntry, ShareReceiptAck,
-    SHARE_ARCHIVE_BUILD_TIMEOUT_SECS, SHARE_ARCHIVE_FORMAT, SHARE_ARCHIVE_MAX_FILE_BYTES,
-    SHARE_ARCHIVE_MAX_TAR_BYTES, SHARE_ARCHIVE_MAX_TOTAL_BYTES, SHARE_ARCHIVE_PLAN_TTL_MS,
+    SHARE_ARCHIVE_BUILD_TIMEOUT_SECS, SHARE_ARCHIVE_FORMAT, SHARE_ARCHIVE_MAX_CONTAINER_BYTES,
+    SHARE_ARCHIVE_MAX_FILE_BYTES, SHARE_ARCHIVE_MAX_TOTAL_BYTES, SHARE_ARCHIVE_PLAN_TTL_MS,
 };
 use crate::state::{AppState, MAX_SHARE_ARCHIVE_PLANS};
 
@@ -158,7 +158,7 @@ pub fn make_plan(state: &AppState, from: &str, peer_id: &str, rel: &str) -> Shar
         p.error = Some("root_unavailable".into());
         return p;
     };
-    let walk = crate::network::file::walk_share_dir_result(&root);
+    let walk = crate::network::file::walk_share_archive(&root);
     let file_count = walk.entries.iter().filter(|e| !e.is_dir).count();
     let total_bytes = walk
         .entries
@@ -296,19 +296,19 @@ pub fn sweep_temp_archives(state: &AppState) -> usize {
     removed
 }
 
-fn append_manifest<W: Write>(
-    builder: &mut tar::Builder<W>,
-    manifest: &ArchiveManifest,
-) -> Result<(), String> {
-    let bytes = serde_json::to_vec(manifest).map_err(|e| e.to_string())?;
-    let mut header = tar::Header::new_gnu();
-    header.set_size(bytes.len() as u64);
-    header.set_mode(0o600);
-    header.set_mtime(0);
-    header.set_cksum();
-    builder
-        .append_data(&mut header, "manifest.json", bytes.as_slice())
-        .map_err(|e| e.to_string())
+const ARCHIVE_MANIFEST_DIR: &str = ".gosslan-archive";
+const ARCHIVE_MANIFEST_PATH: &str = ".gosslan-archive/manifest.json";
+
+fn zip_options() -> zip::write::SimpleFileOptions {
+    zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .unix_permissions(0o600)
+}
+
+fn zip_dir_options() -> zip::write::SimpleFileOptions {
+    zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .unix_permissions(0o700)
 }
 
 fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
@@ -357,7 +357,75 @@ fn open_verified_source(
     Ok(file)
 }
 
-/// 流式写 TAR。每个文件重新检查类型/canonical 路径/大小/mtime，杜绝符号链接与源变化。
+fn append_zip_entry<W: Write + std::io::Seek>(
+    writer: &mut zip::ZipWriter<W>,
+    root: &Path,
+    e: &ShareEntry,
+    event_id: &str,
+) -> Result<crate::db::share_archive::ShareArchiveEntry, String> {
+    let full = root.join(&e.path);
+    let meta = std::fs::symlink_metadata(&full).map_err(|_| "source_changed".to_string())?;
+    if meta.is_symlink() {
+        return Err("source_changed".into());
+    }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|_| "source_changed".to_string())?;
+    let canonical = full
+        .canonicalize()
+        .map_err(|_| "source_changed".to_string())?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err("source_changed".into());
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if e.mtime_ms != Some(mtime) || (!e.is_dir && meta.len() != e.size) {
+        return Err("source_changed".into());
+    }
+    if e.is_dir {
+        writer
+            .add_directory(format!("{}/", e.path), zip_dir_options())
+            .map_err(|e| e.to_string())?;
+        return Ok(crate::db::share_archive::ShareArchiveEntry {
+            event_id: event_id.into(),
+            path: e.path.clone(),
+            is_dir: true,
+            size: 0,
+            mtime_ms: mtime,
+            sha256: None,
+        });
+    }
+    if e.size > SHARE_ARCHIVE_MAX_FILE_BYTES {
+        return Err("file_limit".into());
+    }
+    let mut src =
+        open_verified_source(&full, root, &meta).map_err(|_| "source_changed".to_string())?;
+    writer
+        .start_file(&e.path, zip_options())
+        .map_err(|e| e.to_string())?;
+    std::io::copy(&mut src, writer).map_err(|e| e.to_string())?;
+    let after = src.metadata().map_err(|_| "source_changed".to_string())?;
+    if after.len() != e.size
+        || after.modified().ok() != meta.modified().ok()
+        || !same_file_identity(&meta, &after)
+    {
+        return Err("source_changed".into());
+    }
+    Ok(crate::db::share_archive::ShareArchiveEntry {
+        event_id: event_id.into(),
+        path: e.path.clone(),
+        is_dir: false,
+        size: e.size as i64,
+        mtime_ms: mtime,
+        sha256: None,
+    })
+}
+
+/// 流式写 ZIP。每个文件重新检查类型/canonical 路径/大小/mtime，杜绝符号链接与源变化。
 pub fn build_archive(
     state: &AppState,
     owner: &OwnerArchivePlan,
@@ -366,7 +434,7 @@ pub fn build_archive(
 ) -> Result<BuiltArchive, String> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(SHARE_ARCHIVE_BUILD_TIMEOUT_SECS);
-    let current = crate::network::file::walk_share_dir_result(&owner.root);
+    let current = crate::network::file::walk_share_archive(&owner.root);
     if current.status != crate::network::file::ShareWalkStatus::Complete
         || snapshot_hash(&current.entries, &current.excluded) != owner.plan.snapshot_sha256
     {
@@ -383,104 +451,34 @@ pub fn build_archive(
     let dir = archive_temp_dir(state);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     crate::private_fs::restrict_dir_to_owner(&dir);
-    let path = dir.join(format!("{}.tar", safe_id(event_id)?));
+    let path = dir.join(format!("{}.zip", safe_id(event_id)?));
     let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
     crate::private_fs::restrict_to_owner(&path);
     let mut temp_archive = TempArchive(path.clone());
-    let mut builder = tar::Builder::new(file);
-    append_manifest(&mut builder, &manifest)?;
-    let mut ledger = Vec::new();
-    // 空目录也保留根目录项。
-    let mut root_header = tar::Header::new_gnu();
-    root_header.set_entry_type(tar::EntryType::Directory);
-    root_header.set_size(0);
-    root_header.set_mode(0o700);
-    root_header.set_mtime(0);
-    root_header.set_cksum();
-    builder
-        .append_data(&mut root_header, "./", std::io::empty())
+    let mut writer = zip::ZipWriter::new(file);
+    writer
+        .add_directory(format!("{ARCHIVE_MANIFEST_DIR}/"), zip_dir_options())
         .map_err(|e| e.to_string())?;
+    writer
+        .start_file(ARCHIVE_MANIFEST_PATH, zip_options())
+        .map_err(|e| e.to_string())?;
+    writer
+        .write_all(&manifest_bytes)
+        .map_err(|e| e.to_string())?;
+    writer
+        .add_directory("./", zip_dir_options())
+        .map_err(|e| e.to_string())?;
+    let mut ledger = Vec::new();
     for e in &current.entries {
         if Instant::now() >= deadline {
-            drop(builder);
+            drop(writer);
             let _ = std::fs::remove_file(&path);
             return Err("archive_timeout".into());
         }
-        let full = owner.root.join(&e.path);
-        let meta = std::fs::symlink_metadata(&full).map_err(|_| "source_changed".to_string())?;
-        if meta.is_symlink() {
-            return Err("source_changed".into());
-        }
-        let canonical = full
-            .canonicalize()
-            .map_err(|_| "source_changed".to_string())?;
-        if !canonical.starts_with(
-            owner
-                .root
-                .canonicalize()
-                .map_err(|_| "source_changed".to_string())?,
-        ) {
-            return Err("source_changed".into());
-        }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        if e.mtime_ms != Some(mtime) || (!e.is_dir && meta.len() != e.size) {
-            return Err("source_changed".into());
-        }
-        let mut header = tar::Header::new_gnu();
-        header.set_mtime(mtime.max(0) as u64);
-        if e.is_dir {
-            header.set_entry_type(tar::EntryType::Directory);
-            header.set_size(0);
-            header.set_mode(0o700);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, format!("{}/", e.path), std::io::empty())
-                .map_err(|e| e.to_string())?;
-            ledger.push(crate::db::share_archive::ShareArchiveEntry {
-                event_id: event_id.into(),
-                path: e.path.clone(),
-                is_dir: true,
-                size: 0,
-                mtime_ms: mtime,
-                sha256: None,
-            });
-        } else {
-            if e.size > SHARE_ARCHIVE_MAX_FILE_BYTES {
-                return Err("file_limit".into());
-            }
-            let mut src = open_verified_source(&full, &owner.root, &meta)
-                .map_err(|_| "source_changed".to_string())?;
-            header.set_size(e.size);
-            header.set_mode(0o600);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, &e.path, &mut src)
-                .map_err(|e| e.to_string())?;
-            let after = src.metadata().map_err(|_| "source_changed".to_string())?;
-            if after.len() != e.size
-                || after.modified().ok() != meta.modified().ok()
-                || !same_file_identity(&meta, &after)
-            {
-                return Err("source_changed".into());
-            }
-            ledger.push(crate::db::share_archive::ShareArchiveEntry {
-                event_id: event_id.into(),
-                path: e.path.clone(),
-                is_dir: false,
-                size: e.size as i64,
-                mtime_ms: mtime,
-                sha256: None,
-            });
-        }
+        ledger.push(append_zip_entry(&mut writer, &owner.root, e, event_id)?);
     }
-    builder.finish().map_err(|e| e.to_string())?;
-    drop(builder);
-    let after = crate::network::file::walk_share_dir_result(&owner.root);
+    writer.finish().map_err(|e| e.to_string())?;
+    let after = crate::network::file::walk_share_archive(&owner.root);
     if after.status != crate::network::file::ShareWalkStatus::Complete
         || snapshot_hash(&after.entries, &after.excluded) != owner.plan.snapshot_sha256
     {
@@ -488,7 +486,7 @@ pub fn build_archive(
         return Err("source_changed".into());
     }
     let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-    if size > SHARE_ARCHIVE_MAX_TAR_BYTES {
+    if size > SHARE_ARCHIVE_MAX_CONTAINER_BYTES {
         let _ = std::fs::remove_file(&path);
         return Err("archive_size_limit".into());
     }
@@ -1021,6 +1019,56 @@ mod tests {
         assert!(batches.iter().any(|b| b.path == "flat.bin"));
         assert!(batches.iter().any(|b| b.path == "nested"));
     }
+    #[test]
+    fn zip_archive_preserves_directories_and_file_bytes() {
+        use super::{append_zip_entry, zip_options, ARCHIVE_MANIFEST_PATH};
+        use std::io::Read;
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/file.txt"), b"payload").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(root.join("nested/bad\\name.txt"), b"unsafe").unwrap();
+            std::fs::write(root.join("nested/CON.txt"), b"reserved").unwrap();
+        }
+        let walk = crate::network::file::walk_share_archive(&root);
+        assert_eq!(walk.status, crate::network::file::ShareWalkStatus::Complete);
+        #[cfg(unix)]
+        assert_eq!(
+            walk.excluded
+                .iter()
+                .filter(|e| e.reason == "unsafe_name")
+                .count(),
+            2
+        );
+        let output = base.path().join("archive.zip");
+        let file = std::fs::File::create(&output).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file(ARCHIVE_MANIFEST_PATH, zip_options())
+            .unwrap();
+        writer.write_all(b"{}").unwrap();
+        for entry in &walk.entries {
+            append_zip_entry(&mut writer, &root, entry, "event").unwrap();
+        }
+        writer.finish().unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
+        assert!(archive
+            .file_names()
+            .any(|n| n.unwrap().as_ref() == "nested/"));
+        assert!(archive
+            .file_names()
+            .any(|n| n.unwrap().as_ref() == ARCHIVE_MANIFEST_PATH));
+        let mut content = String::new();
+        archive
+            .by_name("nested/file.txt")
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        assert_eq!(content, "payload");
+    }
+
     #[test]
     fn receipt_signature_binds_every_security_field() {
         let id = crate::crypto::Identity::generate();

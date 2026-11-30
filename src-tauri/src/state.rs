@@ -938,8 +938,8 @@ pub struct RelayFileReceive {
     pub size: u64,
 }
 
-/// 共享目录树的应答内容：条目 + 共享方是否因上限截断（审计 PERF-02）。
-pub type ShareTreeReply = (Vec<crate::protocol::ShareEntry>, bool);
+/// 共享目录树的应答内容：条目 + 是否还有下一页 + 相对目录 + 页起始偏移。
+pub type ShareTreeReply = (Vec<crate::protocol::ShareEntry>, bool, String, Option<u64>);
 
 /// 共享目录树的待应答表（键 = request_id）。
 pub type PendingShareTree = Mutex<HashMap<String, tokio::sync::oneshot::Sender<ShareTreeReply>>>;

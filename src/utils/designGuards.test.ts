@@ -5606,9 +5606,27 @@ test("移动端全屏搜索/群任务只留一层滚动，搜索时底栏不挂�
   assert.match(layout, /!searchOpen\.value/, "搜索打开时底栏仍显示/可点");
 });
 
-test("群成员弹窗只有一层滚动（成员列表不再自造 max-h + overflow）", () => {
+test("群成员弹窗：头尾固定、仅 BaseModal 内容层滚动", () => {
   const panel = readFileSync(join(import.meta.dirname, "..", "components", "GroupMemberPanel.vue"), "utf8");
+  assert.match(panel, /<template #header>/, "群名/免打扰/公告没有移到固定头部");
+  assert.match(panel, /<template #footer>/, "任务/添加/退出没有移到固定底部");
   assert.ok(!/max-h-56\s+overflow-y-auto/.test(panel), "群成员列表又加了内层滚动");
+  const broken = panel.replace("<template #footer>", "");
+  assert.notEqual(broken, panel, "反例 fixture 没替换成功");
+  assert.equal(broken.includes("<template #footer>"), false);
+});
+
+test("群成员头像：侧边简洁浮窗，不替换背景；仅好友可发起聊天", () => {
+  const panel = readFileSync(join(import.meta.dirname, "..", "components", "GroupMemberPanel.vue"), "utf8");
+  const chat = readFileSync(join(import.meta.dirname, "..", "components", "ChatWindow.vue"), "utf8");
+  assert.match(panel, /<PopoverRoot/);
+  assert.match(panel, /data-member-popover/);
+  assert.match(panel, /side="right"/);
+  assert.match(panel, /canStartMemberChat\(row\.id\)/);
+  assert.match(panel, /startMemberChat\(row\.id\)/);
+  assert.doesNotMatch(panel, /@click="row\.isBot \? openBotDetail\(row\.bot!\) : openProfile\(row\.id\)"/);
+  assert.match(chat, /function startMemberChat\(id: string\)/);
+  assert.match(chat, /@start-chat="startMemberChat"/);
 });
 
 test("聊天头像进入好友资料，且群内非好友有兜底", () => {
@@ -5630,14 +5648,16 @@ test("聊天头像进入好友资料，且群内非好友有兜底", () => {
   );
   assert.match(opener, /router\.push\(\{ name: "friend", params: \{ friendId: id \} \}\)/,
     "头像没有进入通讯录同一个好友资料路由");
-  // 全应用只有这一个入口：别的地方不许再自己写一份「跳资料」的逻辑。
+  // 群成员行不再跳整页资料：头像/名字打开侧边浮窗，右键资料入口仍上抛统一 open-profile。
   const members = readFileSync(
     join(import.meta.dirname, "..", "components", "GroupMemberPanel.vue"),
     "utf8",
   );
-  assert.match(members, /useOpenProfile\(\)/, "群成员面板没有用统一的那个入口（点了会没反应）");
-  // 机器人行走 openBotDetail（用户 2026-11-18：混排但点开机器人详情），真人仍走 openProfile。
-  assert.match(members, /:\s*openProfile\(row\.id\)/, "群成员的头像/名字点了没反应");
+  assert.match(members, /data-member-popover/, "群成员头像没有侧边浮窗");
+  assert.match(members, /toggleMemberPopover\(row\.id\)/, "群成员名字没有接浮窗");
+  assert.match(members, /emit\("open-profile", id\)/, "右键查看资料没有走统一入口");
+  // 机器人行走 openBotDetail（用户 2026-11-18：混排但点开机器人详情）。
+  assert.match(members, /openBotDetail\(row\.bot!\)/, "群机器人头像没有打开详情");
 });
 
 test("预览失败有 10 秒负缓存，避免群历史缺文件时重试风暴", () => {

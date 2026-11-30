@@ -65,6 +65,8 @@ const emit = defineEmits<{
    * 而且它的语义是"要不要贴底"。按钮需要的是"此刻到底离底多远"，两者不能混用。
    */
   (e: "offBottom", v: boolean): void;
+  /** 精确贴底（gap≤1px），用于清除“N 条新消息”提示；不受 150px nearBottom 容差影响。 */
+  (e: "atBottom", v: boolean): void;
 }>();
 
 /**
@@ -311,6 +313,7 @@ let pinned = true;
  * 初始 false：首帧还没量，先不给按钮（避免"贴着底部却先闪一下按钮"）。
  */
 let offBottom = false;
+let atBottom = true;
 let prevScrollTop = 0;
 let lastScrollUpAt = 0;
 let suppressNearBottomUntil = 0;
@@ -469,6 +472,11 @@ function computeScrollState() {
   // 它不该冻结按钮的可见性。否则用户滚回底部后按钮仍留在原地、压住最新那条图片
   //（用户 2026-11-05 报的"点击区域有时候不生效"，截图里按钮 tooltip 正压在图上）。
   const gap = gapAtBottom(el);
+  const bottom = gap <= 1;
+  if (bottom !== atBottom) {
+    atBottom = bottom;
+    emit("atBottom", bottom);
+  }
   const off = shouldShowBackToLatest(gap);
   if (off !== offBottom) {
     offBottom = off;
@@ -979,6 +987,10 @@ defineExpose({
   setPinned,
   getScrollTop,
   scrollToOffset,
+  isAtBottom: () => {
+    const el = container.value;
+    return !!el && gapAtBottom(el) <= 1;
+  },
 });
 </script>
 

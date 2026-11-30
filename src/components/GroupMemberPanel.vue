@@ -15,7 +15,7 @@ import DangerBtn from "@/components/ui/DangerBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import { useMemberProfile } from "@/composables/useMemberProfile";
 import { adoptRemoteDraft } from "@/utils/draftGuard";
-import { DropdownMenuItem } from "reka-ui";
+import { DropdownMenuItem, PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from "reka-ui";
 import ContextMenu from "@/components/ContextMenu.vue";
 import {
   TODO_STATUSES, TODO_STATUS_CLASS, TODO_STATUS_LABEL_KEY, foldTodos, isEffectivelyArchived, todoRowsLoadState, } from "@/utils/todos";
@@ -30,9 +30,9 @@ import BotSetupWizard from "@/components/BotSetupWizard.vue";
 import BotDetailModal from "@/components/BotDetailModal.vue";
 import { api } from "@/api";
 import type { BotView } from "@/types";
-import { useOpenProfile } from "@/composables/useOpenProfile";
 import { createInitScope } from "@/utils/initScope";
 import SettingsToggle from "@/components/settings/SettingsToggle.vue";
+import { POPOVER_EDGE } from "@/utils/popoverBounds";
 
 // ⚠️ defineProps 必须在所有读取 props 的逻辑**之前**（审计 P1）：
 // 此前 watch(..., {immediate:true}) 在 defineProps 之前执行 ⇒ setup 期间 TDZ ReferenceError
@@ -43,7 +43,6 @@ const props = defineProps<{
   /** 群任务窗口正在打开（桌面端）：按钮要给出"这一下点到了"的反馈。 */
   tasksOpening?: boolean;
 }>();
-const { openProfile } = useOpenProfile();
 /** 群机器人向导（仅群主/管理员看得到入口，后端还会再挡一道）。 */
 const botWizardOpen = ref(false);
 /** 本群机器人列表 + 详情弹窗（群主/管理员可点进去改配置/删除）。 */
@@ -85,6 +84,8 @@ const emit = defineEmits<{
   (e: "mention", id: string): void;
   /** N6-2：「查看资料」—— 复用聊天头那条 `openSenderProfile`（本机/好友/在线节点同一套解析）。 */
   (e: "open-profile", id: string): void;
+  /** 成员浮窗「发起聊天」：父组件关闭面板并打开该好友会话。 */
+  (e: "start-chat", id: string): void;
 }>();
 
 const app = useAppStore();
@@ -323,6 +324,30 @@ const memberRows = computed<MemberRow[]>(() => {
   return rows;
 });
 
+/** 同一时刻只开一个成员资料浮窗；Reka 负责外点/Esc/再次点击关闭。 */
+const activeMemberId = ref<string | null>(null);
+function onMemberPopoverOpenChange(id: string, open: boolean) {
+  activeMemberId.value = open ? id : null;
+}
+function toggleMemberPopover(id: string) {
+  activeMemberId.value = activeMemberId.value === id ? null : id;
+}
+function canStartMemberChat(id: string): boolean {
+  return chat.friends.some((f) => f.device_id === id);
+}
+function startMemberChat(id: string) {
+  activeMemberId.value = null;
+  emit("close");
+  emit("start-chat", id);
+}
+
+watch(
+  () => [props.open, props.groupId] as const,
+  ([open]) => {
+    if (!open) activeMemberId.value = null;
+  },
+);
+
 /** N6-2（2026-11-01 用户拍板）：成员行右键 →「@他」「查看资料」。
  *  面板只把意图交给父组件：@ 需要写输入框、资料需要走既有的 `openSenderProfile`，
  *  面板自己不该持有编辑器引用（否则面板与输入框会互相耦合）。 */
@@ -465,7 +490,8 @@ async function confirmAction() {
   <!-- 群管理面板比一般弹窗内容多（群名/公告/成员/添加/转让），用更宽的一档：
        默认 max-w-md 会挤成"瘦高"一条（用户 2026-09-17）。 -->
   <BaseModal :open="open" width="max-w-lg" :title="group ? t('group.manageTitle', { n: group.members.length }) : t('group.members')" @close="emit('close')">
-    <div v-if="group" class="space-y-3">
+    <template #header>
+    <div v-if="group" class="space-y-3" data-group-header>
       <!-- 群名称：群主可改（用户 2026-09-17：改名并入本弹窗）。
            非群主**只读文本** —— 没权限就不给一个灰掉的输入框（改不了还长得像能改）。 -->
       <div>
@@ -549,95 +575,144 @@ async function confirmAction() {
         </p>
         <p v-else class="px-3 py-2 text-sm text-[var(--gosslan-text-2)]">{{ t("group.announceEmpty") }}</p>
       </div>
+    </div>
+    </template>
 
+    <div v-if="group">
       <!-- 当前成员：移除成员后该行淡出，余下成员平滑补位（规范：删除要有出场） -->
       <TransitionGroup name="list-row" tag="div" class="space-y-0.5">
         <div
           v-for="row in memberRows"
           :key="row.id"
-          class="flex items-center gap-2.5 rounded-[var(--gosslan-radius-md)] px-2 py-2"
+          data-member-row
+          :data-member-id="row.id"
+          class="flex items-center gap-2 rounded-[var(--gosslan-radius-md)] px-2 py-1"
           @contextmenu="onContextMenu(row, $event)"
         >
-          <!-- 头像 / 名字 ⇒ 跳那个人的资料（用户 2026-11-16：点了要有反应） -->
-          <button
-            type="button"
-            class="relative shrink-0 rounded-full"
-            :aria-label="row.isBot ? t('bot.openDetail', { name: row.name }) : t('group.member.viewProfile', { name: row.name })"
-            @click="row.isBot ? openBotDetail(row.bot!) : openProfile(row.id)"
+          <PopoverRoot
+            :open="!row.isBot && activeMemberId === row.id"
+            @update:open="(open) => { if (!row.isBot) onMemberPopoverOpenChange(row.id, open) }"
           >
-            <AvatarBox
-              class="h-9 w-9"
-              :class="!row.isBot && !row.online ? 'grayscale opacity-70' : ''"
-              :id="row.id"
-              :src="row.avatar ?? null"
-            />
-            <span
-              v-if="row.isBot"
-              class="pointer-events-none absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border-2 border-[var(--gosslan-panel)] bg-[var(--gosslan-primary-active)] text-micro leading-none text-[var(--gosslan-on-primary)]"
-              :title="t('bot.listBadge')"
-              aria-hidden="true"
-            >{{ t("bot.badgeShort") }}</span>
-            <span
-              v-else
-              class="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[var(--gosslan-panel)]"
-              :class="row.online ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
-              aria-hidden="true"
-            ></span>
-          </button>
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-1.5">
+            <PopoverTrigger as-child>
               <button
                 type="button"
-                class="truncate text-left text-sm font-medium hover:underline"
-                :title="row.name"
-                :aria-label="t('group.member.viewProfile', { name: row.name })"
-                @click="row.isBot ? openBotDetail(row.bot!) : openProfile(row.id)"
+                data-member-avatar
+                class="relative shrink-0 rounded-full"
+                :aria-label="row.isBot ? t('bot.openDetail', { name: row.name }) : t('group.member.viewProfile', { name: row.name })"
+                @click="row.isBot ? openBotDetail(row.bot!) : undefined"
               >
-                {{ row.name }}
+                <AvatarBox
+                  class="h-8 w-8"
+                  :class="!row.isBot && !row.online ? 'grayscale opacity-70' : ''"
+                  :id="row.id"
+                  :src="row.avatar ?? null"
+                />
+                <span
+                  v-if="row.isBot"
+                  class="pointer-events-none absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border-2 border-[var(--gosslan-panel)] bg-[var(--gosslan-primary-active)] text-micro leading-none text-[var(--gosslan-on-primary)]"
+                  :title="t('bot.listBadge')"
+                  aria-hidden="true"
+                >{{ t("bot.badgeShort") }}</span>
+                <span
+                  v-else
+                  class="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[var(--gosslan-panel)]"
+                  :class="row.online ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
+                  aria-hidden="true"
+                ></span>
               </button>
-              <Icon name="crown" v-if="group.creator === row.id" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-warning-ink)]" :title="t('group.owner')" />
-              <Icon name="shield" v-else-if="group.admins.includes(row.id)" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-accent-ink)]" :title="t('group.admin')" />
-              <span v-if="row.id === myId" class="shrink-0 text-caption text-[var(--gosslan-text-2)]">{{ t("group.me") }}</span>
-            </div>
-            <div class="text-xs text-[var(--gosslan-text-2)]">
+            </PopoverTrigger>
+            <PopoverPortal v-if="!row.isBot">
+              <PopoverContent
+                side="right"
+                align="start"
+                :side-offset="6"
+                :collision-padding="POPOVER_EDGE"
+                hide-when-detached
+                class="gosslan-popover-in z-[80] w-56 border-0 bg-transparent p-0 shadow-none"
+              >
+                <div
+                  data-member-popover
+                  :data-member-id="row.id"
+                  class="surface-float gosslan-pop-clamp rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] p-3 shadow-[var(--gosslan-surface-float-shadow)]"
+                >
+                  <div class="flex items-center gap-2.5">
+                    <AvatarBox class="h-10 w-10 shrink-0" :id="row.id" :src="row.avatar ?? null" />
+                    <div class="min-w-0 flex-1">
+                      <div class="truncate text-sm font-semibold" :title="row.name">{{ row.name }}</div>
+                      <div class="mt-0.5 text-caption text-[var(--gosslan-text-2)]">
+                        {{ row.online ? t("common.online") : t("common.offline") }}
+                      </div>
+                    </div>
+                    <Icon v-if="group.creator === row.id" name="crown" class="h-4 w-4 shrink-0 text-[var(--gosslan-warning-ink)]" :title="t('group.owner')" />
+                    <Icon v-else-if="group.admins.includes(row.id)" name="shield" class="h-4 w-4 shrink-0 text-[var(--gosslan-accent-ink)]" :title="t('group.admin')" />
+                  </div>
+                  <button
+                    v-if="canStartMemberChat(row.id)"
+                    type="button"
+                    data-member-start-chat
+                    class="tap-safe mt-3 flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary)] px-3 py-2 text-sm text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+                    @click="startMemberChat(row.id)"
+                  >
+                    <Icon name="message-circle" class="h-4 w-4" />
+                    {{ t("conv.startChat") }}
+                  </button>
+                  <p v-else class="mt-2 text-caption text-[var(--gosslan-text-2)]">{{ t("chat.notFriend") }}</p>
+                </div>
+              </PopoverContent>
+            </PopoverPortal>
+          </PopoverRoot>
+          <div class="flex min-w-0 flex-1 items-center gap-1.5">
+            <button
+              type="button"
+              class="truncate text-left text-sm font-medium hover:underline"
+              :title="row.name"
+              :aria-label="row.isBot ? t('bot.openDetail', { name: row.name }) : t('group.member.viewProfile', { name: row.name })"
+              @click="row.isBot ? openBotDetail(row.bot!) : toggleMemberPopover(row.id)"
+            >
+              {{ row.name }}
+            </button>
+            <Icon name="crown" v-if="group.creator === row.id" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-warning-ink)]" :title="t('group.owner')" />
+            <Icon name="shield" v-else-if="group.admins.includes(row.id)" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-accent-ink)]" :title="t('group.admin')" />
+            <span v-if="row.id === myId" class="shrink-0 text-caption text-[var(--gosslan-text-2)]">{{ t("group.me") }}</span>
+            <span class="shrink-0 text-caption text-[var(--gosslan-text-2)]">
               {{ row.isBot ? t("bot.listBadge") : row.online ? t("common.online") : t("common.offline") }}
-            </div>
+            </span>
           </div>
           <!-- 管理操作：转让群主**仅群主**；任免管理员**仅群主**；踢人群主/管理员皆可。
                三者都不能操作自己，踢人/任免还不能操作群主本人（群主是最终权威）。 -->
           <button
             v-if="!row.isBot && isOwner && row.id !== myId"
-            class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-warning-soft)] hover:text-[var(--gosslan-warning-ink)]"
+            class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-warning-soft)] hover:text-[var(--gosslan-warning-ink)]"
             :title="t('group.transferOwner', { name: row.name })" :aria-label="t('group.transferOwner', { name: row.name })"
             @click="transferOwner(row.id)"
           >
-            <Icon name="arrow-right-left" class="h-4 w-4" />
+            <Icon name="arrow-right-left" class="h-3.5 w-3.5" />
           </button>
           <button
             v-if="!row.isBot && isOwner && row.id !== myId && row.id !== group.creator && group.admins.includes(row.id)"
-            class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-warning-soft)] hover:text-[var(--gosslan-warning-ink)]"
+            class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-warning-soft)] hover:text-[var(--gosslan-warning-ink)]"
             :title="t('group.removeAdmin', { name: row.name })" :aria-label="t('group.removeAdmin', { name: row.name })"
             @click="removeAdmin(row.id)"
           >
-            <Icon name="shield-alert" class="h-4 w-4" />
+            <Icon name="shield-alert" class="h-3.5 w-3.5" />
           </button>
           <button
             v-else-if="!row.isBot && canAppointAdmin && row.id !== myId && row.id !== group.creator"
-            class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-accent-ink)]"
+            class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-accent-ink)]"
             :title="t('group.appointAdmin', { name: row.name })" :aria-label="t('group.appointAdmin', { name: row.name })"
             @click="appointAdmin(row.id)"
           >
-            <Icon name="shield" class="h-4 w-4" />
+            <Icon name="shield" class="h-3.5 w-3.5" />
           </button>
           <!-- 机器人也走这个入口（用户 2026-11-18）：对它来说「移除」= 删除机器人。 -->
           <button
             v-if="canManage && (row.isBot || (row.id !== myId && row.id !== group.creator))"
-            class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-danger-soft)] hover:text-[var(--gosslan-danger-ink)]"
+            class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-danger-soft)] hover:text-[var(--gosslan-danger-ink)]"
             :title="row.isBot ? t('bot.action.delete') : t('group.removeMember', { name: row.name })"
             :aria-label="row.isBot ? t('bot.action.delete') : t('group.removeMember', { name: row.name })"
             @click="row.isBot ? askRemoveBot(row.bot!) : askRemoveMember(row.id)"
           >
-            <Icon name="user-minus" class="h-4 w-4" />
+            <Icon name="user-minus" class="h-3.5 w-3.5" />
           </button>
         </div>
         </TransitionGroup>
@@ -647,7 +722,10 @@ async function confirmAction() {
           compact
           :title="t('group.noMembers')"
         />
+    </div>
 
+    <template #footer>
+    <div v-if="group" class="space-y-3" data-group-footer>
       <!-- 群任务分区：只给"有几项、各什么状态"+入口，完整列表在 GroupTasksPanel
            （成员面板已经装了成员列表 + 添加成员，再塞一张任务清单会把两个用途挤在一起） -->
       <div class="rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] p-2.5">
@@ -785,6 +863,7 @@ async function confirmAction() {
         {{ t("group.leaveHint") }}
       </p>
     </div>
+    </template>
   </BaseModal>
 
   <!-- N6-2 成员行右键菜单：整表一个实例，用 `ctx` 记住是那一行 -->

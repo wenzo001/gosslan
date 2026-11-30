@@ -11,6 +11,8 @@ import type { MessageRecord } from "@/types";
 /** 通知去抖队列里的一项：同一会话在窗口期内合并成一条。 */
 export interface QueuedNotice {
   count: number;
+  /** 合并窗口内的第一条消息；通知点击要定位到它，而不是只打开会话。 */
+  first: MessageRecord;
   last: MessageRecord;
   directlyMentionsMe: boolean;
   urgent: boolean;
@@ -38,6 +40,7 @@ export function mergeNoticesInto(
       continue;
     }
     cur.count += en.count;
+    if (en.first.ts < cur.first.ts) cur.first = en.first;
     cur.directlyMentionsMe ||= en.directlyMentionsMe;
     cur.urgent ||= en.urgent;
     if (en.last.ts > cur.last.ts) cur.last = en.last;

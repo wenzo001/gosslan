@@ -1357,7 +1357,7 @@ window.__probe = (() => {
       const key = 'on' + name.split('-').map((s) => s[0].toUpperCase() + s.slice(1)).join('');
       // 只有 mention 带上载荷（N6-2 要断言 @ 的是哪一个人）：其余 emit 的记录形状不变，
       // 免得动到别的段已经在数的账本。
-      handlers[key] = (...args) => events.push(name === "mention" && args.length ? [name, String(args[0])] : [name]);
+      handlers[key] = (...args) => events.push((name === "mention" || name === "start-chat") && args.length ? [name, String(args[0])] : [name]);
     }
     const app = V.createApp({
       setup() {
@@ -3330,10 +3330,12 @@ window.__probe = (() => {
    */
   H.shareBus = async () => {
     const m = await import('/src/api/index.ts');
-    window.__share = { calls: [], downloads: [], pending: {} };
-    m.api.requestShareTree = (fid) => {
+    window.__share = { calls: [], pages: [], downloads: [], pending: {} };
+    m.api.requestShareTree = (fid, path = "", offset = 0) => {
       window.__share.calls.push(fid);
-      return new Promise((resolve) => { window.__share.pending[fid] = resolve; });
+      window.__share.pages.push([fid, path, offset]);
+      const key = fid + "|" + path + "|" + offset;
+      return new Promise((resolve) => { window.__share.pending[key] = resolve; });
     };
     m.api.downloadSharedFile = async (fid, path) => {
       window.__share.downloads.push([fid, path]);
@@ -3342,18 +3344,24 @@ window.__probe = (() => {
     return true;
   };
   H.resolveShare = (fid, names) => {
-    const r = window.__share.pending[fid];
+    const key = fid + "||0";
+    const r = window.__share.pending[key];
     if (!r) return false;
-    delete window.__share.pending[fid];
-    // 契约是 entries + truncated 的对象（PERF-02：截断位随树一起回来，界面才有东西可提示）。
-    // 还返回裸数组的话，parseIpcValue 会在边界直接拒绝 ⇒ 面板永远显示"目录为空"，
-    // 这不是产品缺陷、是夹具过期（2026-10-24 复跑时实测）。
+    delete window.__share.pending[key];
     r({
-      // 根级文件的 path 就是文件名本身（后端 share_walk 的 rel 从空串开始拼）——
-      // 曾经在这里加 fid 前缀，等于把每个条目都塞进一层假目录，默认折叠 ⇒ 4 条判据全红。
       entries: names.map((name) => ({ name, path: name, is_dir: false, size: 10 })),
       truncated: false,
+      path: "",
+      offset: 0,
     });
+    return true;
+  };
+  H.resolveShareDir = (fid, path, entries, offset = 0, truncated = false) => {
+    const key = fid + "|" + path + "|" + offset;
+    const r = window.__share.pending[key];
+    if (!r) return false;
+    delete window.__share.pending[key];
+    r({ entries, truncated, path, offset });
     return true;
   };
   /** 切当前会话（共享目录按好友分键的驱动）。 */
@@ -6362,6 +6370,34 @@ async function runScrollShake(cdp, url) {
   check("种子消息把群聊撑出可滚动高度（否则量不到任何位移）",
     !!seeded && seeded.scrollH > seeded.clientH + 600, "scrollHeight > clientHeight + 600",
     JSON.stringify(seeded));
+
+  const incoming = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const chat = useChatStore();
+    const conv = 'group:g1';
+    const el = window.__probe.scroller();
+    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 600);
+    el.dispatchEvent(new Event('scroll', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 350));
+    const before = el.scrollTop;
+    const rows = chat.messages[conv] || [];
+    chat.messages[conv] = [...rows, {
+      conv_id: conv, sender_id: 'peer-new', sender_name: '新消息', ts: 1700009990000,
+      msg_id: 'm-new-message', local_id: 'm-new-message', kind: 'text', content: '这条不应把用户拽到底部',
+      status: 'sent', seq: rows.length + 1,
+    }];
+    await window.__probe.vue.nextTick();
+    await new Promise((r) => setTimeout(r, 250));
+    const label = document.querySelector('[data-new-messages]');
+    return { before: Math.round(before), after: Math.round(el.scrollTop), count: label ? label.getAttribute('data-count') : null };
+  })()`);
+  check("离底时来新消息：不自动滚动，只显示 N 条新消息标签",
+    incoming.before === incoming.after && incoming.count === "1",
+    "scrollTop 不变 / count=1", JSON.stringify(incoming));
+  await cdp.eval("document.querySelector('[data-new-messages]').click()");
+  await sleep(300);
+  const located = await cdp.eval("document.querySelectorAll('[data-new-messages]').length === 0");
+  check("点击新消息标签：定位第一条未读并清除提示", located === true, "标签消失", String(located));
 
   const inst = await installScrollLedger(cdp);
   if (inst && inst.hooked && inst.hooked.off === true) {
@@ -11986,6 +12022,30 @@ async function runStickers(cdp, url) {
     JSON.stringify(firstOrder) === JSON.stringify(['New', 'Old']),
     "New, Old", JSON.stringify(firstOrder));
 
+  const hoverPoint = await cdp.eval(`(() => {
+    const cell = document.querySelector('[data-emoji-cell]');
+    if (!cell) return null;
+    const r = cell.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  })()`);
+  if (hoverPoint) {
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hoverPoint.x, y: hoverPoint.y, buttons: 0 });
+    await sleep(80);
+  }
+  const stickerPreview = await cdp.eval(`(() => {
+    const p = document.querySelector('[data-sticker-preview]');
+    if (!p) return { count: 0 };
+    const r = p.getBoundingClientRect();
+    return { count: document.querySelectorAll('[data-sticker-preview]').length, w: Math.round(r.width), h: Math.round(r.height), pointer: getComputedStyle(p).pointerEvents };
+  })()`);
+  check("自定义表情 hover 立即显示唯一 144×144 放大预览",
+    !!hoverPoint && stickerPreview.count === 1 && stickerPreview.w === 144 && stickerPreview.h === 144
+      && stickerPreview.pointer === 'none', "1 份 / 144×144 / pointer-events=none", JSON.stringify(stickerPreview));
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2, buttons: 0 });
+  await sleep(30);
+  const previewAfterLeave = await cdp.eval("document.querySelectorAll('[data-sticker-preview]').length");
+  check("鼠标移开立即关闭表情预览", previewAfterLeave === 0, "0 份预览", String(previewAfterLeave));
+
   await cdp.eval("window.__probe.reset(); document.querySelector('[data-emoji-cell]').click()");
   await sleep(100);
   const sent = await cdp.eval("window.__probe.events");
@@ -16132,7 +16192,7 @@ async function runCtxMenu(cdp, url) {
     //    否则挂的还是默认的 MessageContextMenu（第一版就是这么错的：菜单读出「引用/多选」）。
     await cdp.eval(`window.__probe.installMenu(${JSON.stringify(JSON.stringify({ open: true, groupId: "g1" }))}, ${JSON.stringify(JSON.stringify({
       path: "/src/components/GroupMemberPanel.vue",
-      emits: ["close", "open-tasks", "mention", "open-profile"],
+      emits: ["close", "open-tasks", "mention", "open-profile", "start-chat"],
     }))})`);
     await sleep(400);
     // seed 必须在**挂载之后**、并且显式用页面那份 pinia：`useChatStore()` 在别处调会绑到
@@ -16140,26 +16200,83 @@ async function runCtxMenu(cdp, url) {
     const seededGroup = await cdp.eval(`(async () => {
       const { useChatStore } = await import('/src/stores/useChatStore.ts');
       const chat = useChatStore(window.__pinia);
-      chat.groups = [{ id: 'g1', name: '探针群', creator: 'dev-me', members: ['dev-me', 'bob'], admins: [], avatar: null }];
+      chat.groups = [{ id: 'g1', name: '探针群', creator: 'dev-me', members: ['dev-me', ...Array.from({ length: 28 }, (_, i) => 'member-' + i), 'bob'], admins: [], avatar: null }];
+      chat.friends = [{ device_id: 'bob', nickname: 'Bob', avatar: null, online: true }];
       window.__probe.vue && await window.__probe.vue.nextTick();
       return { ok: true, groups: chat.groups.length, members: chat.groups[0].members.length };
     })()`);
     await sleep(300);
+    const memberScroll = await cdp.eval(`(async () => {
+      const modal = document.querySelector('.surface-modal');
+      const scroller = modal && modal.querySelector('.n-scrollbar-container');
+      const header = document.querySelector('[data-group-header]');
+      const footer = document.querySelector('[data-group-footer]');
+      if (!scroller || !header || !footer) return { ok: false };
+      if (modal) modal.style.maxHeight = '520px';
+      await window.__probe.vue.nextTick();
+      const headerTop = header.getBoundingClientRect().top;
+      const footerTop = footer.getBoundingClientRect().top;
+      scroller.scrollTop = 120;
+      return {
+        ok: true,
+        overflow: scroller.scrollHeight > scroller.clientHeight,
+        rows: document.querySelectorAll('[data-member-row]').length,
+        clientHeight: Math.round(scroller.clientHeight),
+        scrollHeight: Math.round(scroller.scrollHeight),
+        scrollTop: Math.round(scroller.scrollTop),
+        headerFixed: Math.abs(header.getBoundingClientRect().top - headerTop) < 0.5,
+        footerFixed: Math.abs(footer.getBoundingClientRect().top - footerTop) < 0.5,
+      };
+    })()`);
+    check("群成员弹窗只有列表滚动，头部与底部操作区固定",
+      memberScroll.ok === true && memberScroll.overflow && memberScroll.scrollTop > 0
+        && memberScroll.headerFixed && memberScroll.footerFixed,
+      "列表溢出且可滚 / header/footer 不动", JSON.stringify(memberScroll));
+    await cdp.eval(`(() => {
+      const modal = document.querySelector('.surface-modal');
+      const scroller = modal && modal.querySelector('.n-scrollbar-container');
+      if (scroller) scroller.scrollTop = 0;
+    })()`);
+    const memberPopover = await cdp.eval(`(() => {
+      const row = document.querySelector('[data-member-row][data-member-id="bob"]');
+      const avatar = row && row.querySelector('[data-member-avatar]');
+      if (!avatar) return { ok: false };
+      avatar.click();
+      return { ok: true };
+    })()`);
+    await sleep(180);
+    const popoverState = await cdp.eval(`(() => {
+      const pop = document.querySelector('[data-member-popover][data-member-id="bob"]');
+      const start = pop && pop.querySelector('[data-member-start-chat]');
+      return {
+        visible: !!pop && pop.getBoundingClientRect().width > 0,
+        hasStart: !!start,
+        background: (document.body.innerText || '').includes('探针群'),
+      };
+    })()`);
+    check("群成员头像弹出简洁侧边浮窗，背景群信息不被替换",
+      memberPopover.ok === true && popoverState.visible && popoverState.background,
+      "浮窗可见 + 群信息仍在", JSON.stringify(popoverState));
+    await cdp.eval(`(() => {
+      const start = document.querySelector('[data-member-popover][data-member-id="bob"] [data-member-start-chat]');
+      if (start) start.click();
+    })()`);
+    await sleep(120);
+    const memberChatEvents = await cdp.eval("window.__probe.events");
+    check("成员浮窗发起聊天：发出 start-chat(bob) 并关闭面板",
+      popoverState.hasStart && memberChatEvents.some((e) => e[0] === 'start-chat' && e[1] === 'bob')
+        && memberChatEvents.some((e) => e[0] === 'close'),
+      "start-chat(bob) + close", JSON.stringify(memberChatEvents));
+    await cdp.eval("window.__probe.reset()");
     const rowHit = await cdp.eval(`(() => {
-      // ⚠️ BaseModal 走 Teleport ⇒ 面板内容**不在** #probe-host 里，得在全文档找。
-      // ⚠️ 别写死 span：成员行的名字可能被拆成「未知成员」+ 昵称两个节点，或者换了标签
-      //（2026-11-22 实测：body 文本里有 bob，但没有任何 span 包含它 ⇒ 判据读成 no-row）。
-      // 取"包含 bob 且子元素里不再包含 bob"的最深那个节点，才是真正那一行。
-      const all = [...document.querySelectorAll('body *')]
-        .filter((el) => (el.textContent || '').includes('bob'));
-      const nameEl = all.filter((el) => ![...el.children].some((c) => (c.textContent || '').includes('bob'))).pop();
-      if (!nameEl) return { ok: false, why: 'no-row', text: (document.body.innerText || '').slice(0, 120) };
-      const r = nameEl.getBoundingClientRect();
-      nameEl.dispatchEvent(new MouseEvent('contextmenu', {
+      const row = document.querySelector('[data-member-row][data-member-id="bob"]');
+      if (!row) return { ok: false, why: 'no-row' };
+      const r = row.getBoundingClientRect();
+      row.dispatchEvent(new MouseEvent('contextmenu', {
         bubbles: true, cancelable: true,
         clientX: Math.round(r.left + 8), clientY: Math.round(r.top + 4),
       }));
-      return { ok: true, text: (nameEl.textContent || '').trim() };
+      return { ok: true, text: (row.textContent || '').trim() };
     })()`);
     await sleep(250);
     const mm = await menu();
@@ -24132,6 +24249,7 @@ async function runShareDirectory(cdp, url) {
       dialog: !!dlg,
       text: dlg ? dlg.innerText : '',
       calls: window.__share.calls.slice(),
+      pages: window.__share.pages.slice(),
       downloads: window.__share.downloads.slice(),
       pending: Object.keys(window.__share.pending),
     };
@@ -24184,6 +24302,47 @@ async function runShareDirectory(cdp, url) {
   check("切回已缓存的好友：旧快照立刻可见，同时按 staleTime 0 重新请求",
     s.text.includes("a.txt") && s.calls.filter((x) => x === "A").length >= 2,
     "a.txt 在 / calls 里 A≥2", JSON.stringify({ calls: s.calls, text: s.text.slice(0, 80) }));
+
+  await cdp.eval("window.__probe.setConv('C')");
+  await sleep(250);
+  await cdp.eval("window.__probe.resolveShareDir('C', '', [{ name: 'deep', path: 'deep', is_dir: true, size: 0 }])");
+  await sleep(250);
+  const expandedDeep = await cdp.eval(`(() => {
+    const name = document.querySelector('[data-share-entry][title="deep"]') || document.querySelector('[title="deep"]');
+    if (!name) return false;
+    name.click();
+    return true;
+  })()`);
+  await sleep(150);
+  const deepRequested = await cdp.eval("window.__share.calls.filter((x) => x === 'C').length");
+  await cdp.eval("window.__probe.resolveShareDir('C', 'deep', [{ name: 'file.txt', path: 'deep/file.txt', is_dir: false, size: 10 }])");
+  await sleep(250);
+  s = await info();
+  check("共享目录懒加载：展开 deep 才请求子层，深层文件可见",
+    expandedDeep === true && deepRequested === 2 && s.text.includes("file.txt"),
+    "C 请求 2 次 / deep/file.txt 可见", JSON.stringify({ calls: s.calls, text: s.text.slice(0, 120) }));
+
+  await cdp.eval("window.__probe.setConv('D')");
+  await sleep(250);
+  await cdp.eval("window.__probe.resolveShareDir('D', '', [{ name: 'first.txt', path: 'first.txt', is_dir: false, size: 10 }], 0, true)");
+  await sleep(250);
+  const clickedMore = await cdp.eval(`(() => {
+    const button = document.querySelector('[data-share-load-more-root]');
+    if (!button) return false;
+    button.click();
+    return true;
+  })()`);
+  await sleep(150);
+  s = await info();
+  check("共享目录分页：第一页未截断理解，点击加载更多才请求 offset=1",
+    clickedMore && s.pages.some((p) => p[0] === 'D' && p[1] === '' && p[2] === 1),
+    "pages 含 [D,'',1]", JSON.stringify(s.pages));
+  await cdp.eval("window.__probe.resolveShareDir('D', '', [{ name: 'second.txt', path: 'second.txt', is_dir: false, size: 10 }], 1, false)");
+  await sleep(250);
+  s = await info();
+  check("共享目录分页：第二页合并且不重复第一页",
+    s.text.includes("first.txt") && s.text.includes("second.txt") && (s.text.match(/first\.txt/g) ?? []).length === 1,
+    "first.txt 与 second.txt 同时可见", JSON.stringify({ text: s.text.slice(0, 160), pages: s.pages }));
 }
 
 /**

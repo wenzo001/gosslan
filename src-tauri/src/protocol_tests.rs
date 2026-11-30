@@ -645,11 +645,34 @@ mod tests {
         let legacy = r#"{"type":"share_tree_response","request_id":"r","from":"a","entries":[]}"#;
         let back: Message = serde_json::from_str(legacy).unwrap();
         match back {
-            Message::ShareTreeResponse { truncated, .. } => {
+            Message::ShareTreeResponse { truncated, offset, .. } => {
                 assert!(!truncated, "旧端没有截断能力 ⇒ 默认 false");
+                assert_eq!(offset, None, "旧端没有分页能力 ⇒ offset 缺省 None");
             }
             _ => panic!("expect share_tree_response"),
         }
+    }
+
+    #[test]
+    fn share_archive_zip_capability_is_distinct_and_fail_closed() {
+        assert_ne!(
+            content_features() & CONTENT_FEATURE_SHARE_ARCHIVE_ZIP,
+            0,
+            "新端必须声明 ZIP 能力，否则新端之间永远走不了归档"
+        );
+        assert_eq!(
+            content_features() & CONTENT_FEATURE_SHARE_ARCHIVE,
+            0,
+            "新端不再支持 TAR v1，不能继续发布旧能力位"
+        );
+        assert_eq!(CONTENT_FEATURE_SHARE_ARCHIVE_ZIP & CONTENT_FEATURE_SHARE_ARCHIVE, 0);
+        assert!(super::share_archive_zip_supported(Some(CONTENT_FEATURE_SHARE_ARCHIVE_ZIP)));
+        assert!(!super::share_archive_zip_supported(Some(CONTENT_FEATURE_SHARE_ARCHIVE)));
+        assert!(!super::share_archive_zip_supported(None), "未知能力必须 fail closed");
+        let command = include_str!("commands/share_archive.rs");
+        assert!(command.contains("if caps.is_none()"));
+        assert!(command.contains("SHARE_ARCHIVE_CAPABILITY_UNKNOWN"));
+        assert!(command.contains("share_archive_zip_supported(caps)"));
     }
 
     #[test]

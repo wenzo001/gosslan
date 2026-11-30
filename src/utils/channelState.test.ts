@@ -325,7 +325,7 @@ test("桌面通知必须走后端 notify_desktop（不再依赖被插件替换�
   // （点击是后端 notify-rust 的 handle 捕获的，前端补不了这个信息）。
   assert.match(
     store,
-    /api\.notifyDesktop\(title, body, convId\)/,
+    /api\.notifyDesktop\(title, body, convId/,
     "桌面分支必须调后端 notify_desktop 命令，并把 conv_id 一起传过去",
   );
   assert.ok(

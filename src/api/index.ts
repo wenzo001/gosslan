@@ -784,8 +784,8 @@ export const api = {
   getDownloadsDir: () => invoke<string>("get_downloads_dir"),
   setDownloadsDir: (path: string) => invoke<void>("set_downloads_dir", { path }),
   openDownloadsDir: () => invoke<void>("open_downloads_dir"),
-  requestShareTree: (friendId: string) =>
-    invoke<unknown>("request_share_tree", { friendId }).then((v) =>
+  requestShareTree: (friendId: string, path = "", offset = 0) =>
+    invoke<unknown>("request_share_tree", { friendId, path, offset }).then((v) =>
       parseIpcValue(shareTreeSchema, v, "request_share_tree"),
     ),
   /** 下载单个共享文件；`silent` 供整目录批量下载用（不逐文件插系统消息）。 */

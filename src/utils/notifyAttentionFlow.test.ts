@@ -172,6 +172,11 @@ test("托盘闪烁：实现了、接在提醒出口、用户回来收手", () =>
   );
 });
 
+test("普通桌面通知携带首条 msg_id，点击后只定位不重复打开会话", () => {
+  assert.match(store, /msgId: first\.msg_id \?\? String\(first\.id\)/, "普通通知没有携带首条消息 id");
+  assert.match(store, /await openConversation\(convId\);[\s\S]*?const r = await locateInLoaded\(convId, msgId\)/, "点击后又走 locateMessageInConv 重复打开/重载会话");
+});
+
 /**
  * 桌面端点通知：**只留一条路**（2026-11-21，含一次自我纠正）。
  *

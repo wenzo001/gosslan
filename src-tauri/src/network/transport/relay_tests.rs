@@ -15,12 +15,16 @@
             request_id: "r".into(),
             from: "a".into(),
             to: "b".into(),
+            path: None,
+            offset: None,
         };
         assert_eq!(directed_relay_target(&tree_to_other, me), Some("b"));
         let tree_to_me = Message::ShareTreeRequest {
             request_id: "r".into(),
             from: "a".into(),
             to: me.into(),
+            path: None,
+            offset: None,
         };
         assert_eq!(
             directed_relay_target(&tree_to_me, me),
@@ -33,6 +37,8 @@
             to: None,
             entries: vec![],
             truncated: false,
+            path: String::new(),
+            offset: None,
         };
         assert_eq!(
             directed_relay_target(&resp_legacy, me),
@@ -45,6 +51,8 @@
             to: Some("b".into()),
             entries: vec![],
             truncated: false,
+            path: String::new(),
+            offset: None,
         };
         assert_eq!(directed_relay_target(&resp_relay, me), Some("b"));
         let file_req = Message::ShareFileRequest {

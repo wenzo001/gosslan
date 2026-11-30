@@ -13,16 +13,19 @@ export const SHARE_TREE_QUERY = "shareTree";
 export interface ShareTreeSnapshot {
   friendId: string;
   entries: ShareEntry[];
-  /** 共享方是否因条数上限只回了前 N 条（界面要提示，不能把半个目录当成全部）。 */
+  /** 是否还有下一页；新端可按 offset 继续加载，旧端可能只能提示截断。 */
   truncated: boolean;
+  path: string;
+  /** 缺省 = 旧端不支持分页；新端一定回显本次 offset。 */
+  offset?: number;
 }
 
 export function shareTreeQueryOptions(
   friendId: string,
-  fetcher: (friendId: string) => Promise<{ entries: ShareEntry[]; truncated: boolean }>,
+  fetcher: (friendId: string, path?: string, offset?: number) => Promise<{ entries: ShareEntry[]; truncated: boolean; path?: string; offset?: number }>,
 ) {
   return panelQueryOptions<ShareTreeSnapshot>(SHARE_TREE_QUERY, friendId, async (id) => {
     const tree = await fetcher(id);
-    return { friendId: id, entries: tree.entries, truncated: tree.truncated };
+    return { friendId: id, entries: tree.entries, truncated: tree.truncated, path: tree.path ?? "", offset: tree.offset };
   });
 }

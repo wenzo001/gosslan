@@ -89,10 +89,12 @@ export const shareEntrySchema = z.object({
   size: z.int().check(z.nonnegative()),
 });
 
-/** 共享目录树的读取结果（`request_share_tree`）：条目 + 是否被共享方截断。 */
+/** 共享目录树的读取结果（`request_share_tree`）：条目 + 是否还有下一页 + 相对目录 + 页偏移。 */
 export const shareTreeSchema = z.object({
   entries: z.array(shareEntrySchema),
   truncated: z.boolean(),
+  path: z.optional(z.string()),
+  offset: z.optional(z.int().check(z.nonnegative())),
 });
 
 /**

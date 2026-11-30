@@ -26,6 +26,46 @@ test("共享目录：默认折叠、可展开收起、整目录下载有并发�
   assert.ok(src.includes("downloadSharedFile(owner, f.path, true)"), "批量下载没有静默");
 });
 
+test("共享目录：按目录懒加载，深层文件不再被全局截断", () => {
+  const src = read("src/components/ShareDirectory.vue");
+  assert.ok(src.includes("async function loadDir(path: string, append = false)"), "没有按目录加载入口");
+  assert.match(src, /api\.requestShareTree\(owner, path, offset\)/, "展开目录没有把相对路径与页偏移发给后端");
+  assert.ok(src.includes("loadedChildren.value = { ...loadedChildren.value, [path]: merged }"), "子层结果没有按目录缓存并合并分页");
+  assert.ok(src.includes("legacyFullTree.value = tree.entries"), "旧端忽略 path/offset 时没有整树兼容");
+  assert.ok(src.includes("loadingDirs.value.has(path)"), "子层加载没有独立 loading");
+  assert.ok(src.includes("dirErrors.value = { ...dirErrors.value, [path]:"), "子层失败没有独立错误");
+  assert.ok(src.includes('data-share-load-more-root'), "根目录超过一页时没有加载更多入口");
+  assert.match(src, /data-share-load-more\s+:data-path="e\.path"/, "子目录超过一页时没有加载更多入口");
+  assert.ok(src.includes("nextOffsets.value = { ...nextOffsets.value, [path]: offset + tree.entries.length }"), "下一页 offset 没有按真实页长度前进");
+});
+
+test("共享目录：ZIP 下载先选保存位置，并显示真实字节进度", () => {
+  const src = read("src/components/ShareDirectory.vue");
+  const start = src.indexOf("async function confirmArchive(");
+  const body = src.slice(start, src.indexOf("async function downloadDir(", start));
+  assert.match(body, /defaultPath: `\$\{baseName\}\.zip`/, "没有默认 ZIP 文件名");
+  assert.ok(body.includes("saveDestinationOf(picked)"), "没有归一化系统保存对话框返回值");
+  assert.ok(body.includes("archiveDestination.value = destination"), "保存位置没有绑定到本次归档");
+  assert.ok(body.includes("archiveTransferId.value = committed.transferId"), "提交后没有接上真实传输进度");
+  assert.ok(src.includes("data-share-archive-progress"), "下载进度没有用户可见出口");
+  assert.ok(src.includes('role="progressbar"'), "进度条缺少可访问语义");
+  assert.ok(src.includes("api.copyFile(row.path, destination)"), "下载完成后没有保存到用户所选位置");
+  const friendWatch = src.slice(src.indexOf("watch(friendId,"), src.indexOf("watch(snapshot,"));
+  assert.ok(!friendWatch.includes("archiveTransferId.value = \"\""), "切会话清掉了在途 ZIP，下载完成后不会保存");
+  assert.ok(!friendWatch.includes("archiveDestination.value = \"\""), "切会话清掉了用户选择的保存位置");
+  assert.ok(src.includes("const archiveInFlight = computed"), "在途 ZIP 没有独占门");
+  assert.ok(src.includes("data-share-archive-retry-save"), "保存失败后没有重试入口");
+  assert.ok(src.includes("data-share-archive-abandon-save"), "保存失败后没有放弃入口");
+  assert.ok(src.includes("if (!commitAttempted) abandonArchiveSave()"), "提交前的失败没有释放保存任务");
+  assert.ok(src.includes('v-if="archiveDestination"'), "提交结果未知时没有可见的待确认状态");
+  assert.ok(src.includes("data-share-archive-abandon-save"), "未知状态没有放弃出口");
+  for (const locale of ["zh-cn", "en-us"]) {
+    const dict = read(`src/i18n/locales/${locale}.ts`);
+    assert.ok(dict.includes('"share.archiveProgress"'), `${locale} 缺下载进度文案`);
+    assert.ok(dict.includes('"share.toast.archiveSaved"'), `${locale} 缺保存成功文案`);
+  }
+});
+
 test("群文件面板：可定位到聊天，并给出聊天记录里的时间", () => {
   const panel = read("src/components/GroupFilesPanel.vue");
   const win = read("src/components/ChatWindow.vue");
@@ -72,7 +112,8 @@ test("共享归档：complete 先展示数量、大小、排除项，确认后�
   const confirmStart = src.indexOf("async function confirmArchive(");
   assert.ok(requestStart >= 0 && confirmStart > requestStart, "缺少计划请求/确认两段流程");
   const requestBody = src.slice(requestStart, confirmStart);
-  assert.ok(requestBody.includes("archivePlan.value = await api.requestShareArchivePlan"), "计划结果没有进入预览态");
+  assert.ok(requestBody.includes("const plan = await api.requestShareArchivePlan(owner, path)"), "计划结果没有进入预览态");
+  assert.ok(requestBody.includes("if (snapshot.value?.friendId !== owner) return"), "慢计划响应没有会话归属守卫");
   assert.ok(!requestBody.includes("commitShareArchive"), "请求计划成功就自动 commit，绕过用户确认");
 
   const confirmBody = src.slice(confirmStart, src.indexOf("async function downloadDir(", confirmStart));
