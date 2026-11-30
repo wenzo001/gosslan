@@ -162,6 +162,7 @@ export function createUpdaterService(
   let attempt = 0;
   let checkInFlight: Promise<void> | null = null;
   let downloadInFlight: Promise<void> | null = null;
+  let lastCheckReachable: boolean | null = null;
   let cancelRequested = false;
   let slowTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -216,9 +217,13 @@ export function createUpdaterService(
       try {
         const info = await withTimeout(adapter.check(), checkTimeoutMs);
         if (id !== attempt) return;
+        lastCheckReachable = true;
         // 后端会把实际命中的源带回（自动模式尤其需要）：界面不能「写着 GitHub、实际用 Gitee」。
         if (info?.source) state.source = info.source;
-        if (info && info.version !== state.currentVersion) {
+        const showInfo = info
+          && info.version !== state.currentVersion
+          && (manual || info.version !== state.dismissedVersion);
+        if (showInfo) {
           state.info = info;
           state.dismissedVersion = null;
           state.phase = "available";
@@ -228,6 +233,7 @@ export function createUpdaterService(
         }
       } catch (e) {
         if (id !== attempt) return;
+        lastCheckReachable = false;
         state.info = null;
         // 自动检查失败是离线环境的正常结果：静默回到 idle，不弹窗、不留错误。
         state.phase = manual ? "error" : "idle";
@@ -248,6 +254,7 @@ export function createUpdaterService(
     // 顺带作废在途结果（attempt++），避免一个早就发出去的请求回来把状态改花。
     if (offline()) {
       attempt += 1;
+      lastCheckReachable = false;
       state.phase = manual ? "error" : "idle";
       state.error = manual ? "network" : null;
       state.checkedAt = Date.now();
@@ -519,6 +526,7 @@ export function createUpdaterService(
     restore,
     switchSource,
     chooseSource,
+    lastCheckReachable: () => lastCheckReachable,
   };
 }
 

@@ -28,7 +28,7 @@ async function bootMainWindow() {
       ]);
       const { updater } = updaterMod;
       const { scheduleAutoUpdateCheck } = scheduleMod;
-      // 主界面已可操作后再异步检查一次；失败静默、无弹窗、无重试（离线零打扰）。
+      // 主界面可操作后启动持续低优先级检查；公网可达时积极探测，失败退避，全程不自动下载。
       scheduleAutoUpdateCheck(updater);
     } catch (e) {
       const detail = e instanceof Error ? `${e.message}\n${e.stack ?? ""}` : String(e);

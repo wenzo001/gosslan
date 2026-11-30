@@ -6064,7 +6064,17 @@ test("自动更新：端点/公钥/插件/命令/单飞/取消/发布链都真�
 
   const entry = readFileSync(join(root, "entries", "main.ts"), "utf8");
   assert.equal((entry.match(/scheduleAutoUpdateCheck\(updater\)/g) ?? []).length, 1, "启动检查必须只在主入口调度一次");
-  assert.doesNotMatch(entry, /setInterval/, "启动检查不许轮询");
+  assert.doesNotMatch(entry, /setInterval/, "启动检查不许高频轮询");
+  const schedule = readFileSync(join(root, "updater", "schedule.ts"), "utf8");
+  assert.match(schedule, /setTimeout\(\(\) => void run\(false\)/, "自动检查必须递归调度，不能只启动一次");
+  assert.match(schedule, /lastCheckReachable\(\) === false \? offlineIntervalMs : onlineIntervalMs/, "公网与离线必须使用不同退避");
+  assert.match(schedule, /window\.addEventListener\("focus", onWake\)/, "回到主窗口必须补查");
+  assert.match(schedule, /window\.addEventListener\("online", onWake\)/, "网络恢复必须补查");
+  assert.doesNotMatch(schedule, /setInterval/, "低频递归检查也不许换成高频轮询");
+  const rail = readFileSync(join(root, "components", "NavRail.vue"), "utf8");
+  assert.match(rail, /watch\(\s*\(\) => chat\.updaterStatus/, "主窗口必须同步设置窗发现的更新");
+  assert.match(rail, /api\.updaterStatus\(\)/, "主窗口首次挂载必须补拉后端更新快照");
+  assert.match(rail, /storageSet\("gosslan:settings-section", "about"\)/, "左下角更新入口必须直达关于/更新设置页");
 
   const workflows = ["build-macos.yml", "build.yml"]
     .map((f) => readFileSync(join(repo, ".github", "workflows", f), "utf8"))

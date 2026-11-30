@@ -9,6 +9,12 @@ import {
   type UpdateInfo,
   type UpdaterAdapter,
 } from "../updater/service.ts";
+import {
+  ONLINE_CHECK_INTERVAL_MS,
+  OFFLINE_CHECK_INTERVAL_MS,
+  autoUpdateDelayMs,
+  shouldAutoCheck,
+} from "../updater/schedule.ts";
 
 const INFO: UpdateInfo = {
   currentVersion: "5.4.1",
@@ -115,6 +121,46 @@ test("手动检查无更新 → up-to-date；自动检查无更新 → 静默 id
   await auto.check(false);
   assert.equal(auto.state.phase, "idle");
   assert.equal(auto.state.error, null);
+});
+
+test("自动策略：公网 30 分钟检查，明确离线退避 6 小时；忙碌/已有卡片不重复查", () => {
+  assert.equal(autoUpdateDelayMs(true), ONLINE_CHECK_INTERVAL_MS);
+  assert.equal(autoUpdateDelayMs(null), ONLINE_CHECK_INTERVAL_MS);
+  assert.equal(autoUpdateDelayMs(false), OFFLINE_CHECK_INTERVAL_MS);
+  for (const phase of ["idle", "up-to-date", "error"] as const) assert.equal(shouldAutoCheck(phase), true);
+  for (const phase of ["checking", "available", "downloading", "ready", "installing"] as const) {
+    assert.equal(shouldAutoCheck(phase), false, `${phase} 时不该再发起自动检查`);
+  }
+});
+
+test("公网探测结果：清单请求成功记为可达，失败/明确离线记为不可达", async () => {
+  const ok = service(fake({ check: async () => null }).adapter);
+  assert.equal(ok.lastCheckReachable(), null);
+  await ok.check(false);
+  assert.equal(ok.lastCheckReachable(), true);
+
+  const bad = service(fake({ check: async () => { throw new Error("network"); } }).adapter);
+  await bad.check(false);
+  assert.equal(bad.lastCheckReachable(), false);
+
+  const offline = service(fake().adapter, 100, { isOffline: () => true });
+  await offline.check(false);
+  assert.equal(offline.lastCheckReachable(), false);
+});
+
+test("稍后：自动周期检查不把同一版本重新弹出来，手动检查仍可重新查看", async () => {
+  const { adapter, calls } = fake({ check: async () => INFO });
+  const s = service(adapter);
+  await s.check(true);
+  s.dismiss();
+  await s.check(false);
+  assert.equal(calls.check, 2);
+  assert.equal(s.state.phase, "idle");
+  assert.equal(s.state.info, null);
+  assert.equal(s.state.dismissedVersion, INFO.version);
+  await s.check(true);
+  assert.equal(s.state.phase, "available");
+  assert.equal(s.state.dismissedVersion, null);
 });
 
 test("离线/网络失败：手动给可读错误，自动检查静默（不弹窗、不写 error）", async () => {

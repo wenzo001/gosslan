@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import {
   DropdownMenuContent,
   DropdownMenuItem,
@@ -16,6 +16,7 @@ import UnreadBadge from "@/components/UnreadBadge.vue";
 import NavIcon from "@/components/ui/NavIcon.vue";
 import { t } from "@/i18n";
 import { updater } from "@/updater/instance";
+import { api } from "@/api";
 import { storageSet } from "@/utils/safeStorage";
 
 const NAV_STATES = ["chats", "contacts", "links", "favorites", "me"] as const;
@@ -56,10 +57,23 @@ const pillIndex = computed(() => RAIL_ORDER.indexOf(props.navState));
 const morePopup = useExclusivePopup("rail-more");
 const moreOpen = ref(false);
 
-/** 主窗口启动时已做过一次后台检查；有可升级版本时在侧栏底部提示。 */
+/** 主窗口也消费后端更新状态：设置窗查到/下载到更新时，左下角入口立即同步。 */
+watch(
+  () => chat.updaterStatus,
+  (st) => {
+    if (st) updater.restore(st);
+  },
+  { immediate: true },
+);
+onMounted(() => {
+  if (chat.updaterStatus) return;
+  void api.updaterStatus().then((st) => updater.restore(st)).catch(() => undefined);
+});
+
+/** 有可升级版本或下载任务时在侧栏左下角提示，点击只打开设置页，不自动下载。 */
 const updateInfo = computed(() => {
   const state = updater.state;
-  if (state.phase !== "available" && state.phase !== "ready") return null;
+  if (!["available", "ready", "downloading", "installing"].includes(state.phase)) return null;
   if (!state.info || state.dismissedVersion === state.info.version) return null;
   return state.info;
 });
