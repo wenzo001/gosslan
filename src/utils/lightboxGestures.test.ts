@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   MAX_SCALE,
@@ -74,6 +75,22 @@ test("当前缩略图：切图后自动滚入可视区，已在视口内不抖�
   assert.equal(keepThumbVisible({ ...base, current: 50, thumbStart: 20, thumbEnd: 110, viewportStart: 100, viewportEnd: 500 }), 0);
   assert.equal(keepThumbVisible({ ...base, thumbStart: 450, thumbEnd: 540, viewportStart: 100, viewportEnd: 500 }), 152);
   assert.equal(keepThumbVisible({ ...base, thumbStart: 150, thumbEnd: 240, viewportStart: 100, viewportEnd: 500 }), 100);
+});
+
+/**
+ * 挂载即定位（用户 2026-11-30 实报）：独立预览窗是"取到相册后才挂载 `<ImageLightbox>`"，
+ * 挂载那一刻 `index` 已经是最终值，`open/index` 的 watcher 一次都不会触发 ⇒
+ * 缩略图条停在最前面、选中框在屏幕外。行为由 `--only=lightbox` 的真浏览器探针背书；
+ * 这里钉接线形状，避免"删掉 onMounted 那一次"时整套单测仍然全绿。
+ */
+test("预览窗挂载即定位：首帧也要把当前缩略图滚进来", () => {
+  const src = readFileSync(new URL("../components/message/ImageLightbox.vue", import.meta.url), "utf8");
+  assert.match(src, /function revealActiveThumb/, "revealActiveThumb 被删了，判据要跟着改");
+  assert.match(
+    src,
+    /onMounted\(\(\) => \{\s*if \(props\.open\) void revealActiveThumb\(\);\s*\}\);/,
+    "挂载路径不再补一次定位 ⇒ 预览窗首帧的缩略图条会停在最前面",
+  );
 });
 
 test("灯箱导航：非循环，第一张/最后一张/单图各有边界反馈", () => {

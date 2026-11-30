@@ -81,3 +81,16 @@ test("表情面板接线：直发、最新排序、右键/长按管理与 reacti
   assert.match(item, /message\.kind === 'image' && isSticker/);
   assert.match(item, /appearance="sticker"/);
 });
+
+/**
+ * 批量导入（用户 2026-11-30：「现在导入只能一个一个加」）：
+ * 文件对话框一次多选、逐个走同一个后端校验，单张失败只汇总、不打断整批。
+ * 锚点认三件事：多选开关、逐条 await 同一条命令、失败汇总键。
+ */
+test("表情批量导入接线：一次多选、逐个导入、单张失败不打断整批", () => {
+  const picker = readFileSync(new URL("../components/EmojiPicker.vue", import.meta.url), "utf8");
+  assert.match(picker, /multiple: true/, "仍是一次只选一个文件");
+  assert.match(picker, /for \(const path of paths\)/, "没有逐条导入的循环");
+  assert.match(picker, /await api\.importSticker\(path\)/, "批量路径绕开了同一条导入命令");
+  assert.match(picker, /sticker\.importPartial/, "批量失败没有汇总出口");
+});

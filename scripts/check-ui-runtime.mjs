@@ -1382,7 +1382,7 @@ window.__probe = (() => {
    * 图片预览的专用挂载：先聚焦一颗真按钮当 opener，再按 open/index 受控挂载。
    * 普通 install 的 onClose 只记账、不翻 open ⇒ 量不到"关闭后焦点归还"与"卸载后 DOM 撤净"。
    */
-  H.lightboxMount = async () => {
+  H.lightboxMount = async (startIndex = 0) => {
     // 这一段没有别的 install 先垫场：先借 install 拿到页面那份 vue/pinia（关着渲染），
     // 再换成"opener + 受控 open/index"的专用宿主。
     if (!window.__probe.vue) {
@@ -1396,7 +1396,9 @@ window.__probe = (() => {
     const host = document.createElement('div');
     host.id = 'probe-host';
     document.body.appendChild(host);
-    const st = V.reactive({ open: true, index: 0 });
+    // startIndex 用来复现"独立预览窗取到相册后才挂载"那一档：挂载时 index 已经是终值，
+    // 组件看不到 open/index 的变化 —— 首帧定位必须是挂载路径自己负责的。
+    const st = V.reactive({ open: true, index: startIndex });
     window.__lbState = st;
     const pixel = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
     const images = Array.from({ length: 16 }, (_, i) => ({
@@ -25297,6 +25299,34 @@ async function runLightbox(cdp, url) {
   check("图片预览：关后同源立刻重开被抑制（异源/冷却窗后照常开）",
     !!reopen && reopen.openedFirst && reopen.suppressed && reopen.otherOpens && reopen.afterCooldown,
     "openedFirst/suppressed/otherOpens/afterCooldown 全 true", JSON.stringify(reopen));
+
+  /*
+   * 挂载即定位（用户 2026-11-30 实报）：独立预览窗是"取到相册才挂载 `<ImageLightbox>`"，
+   * 挂载那一刻 index 已经是最终值（点的是最后一张），组件看不到 open/index 的变化 ⇒
+   * 底部缩略图条停在最前面、选中框在屏幕外。判据必须**重新挂载**并让 index 从终值开始，
+   * 旧实现（只在 open/index/length 变化时滚）会红；只改 index 的用例测不到这条。
+   */
+  const deepMount = await cdp.eval("window.__probe.lightboxMount(15)");
+  await sleep(350);
+  const deepThumb = await cdp.eval(`(() => {
+    const bar = document.querySelector('[data-lightbox-bottom]');
+    const thumb = bar && bar.querySelector('[data-lightbox-thumb][aria-current="true"]');
+    if (!bar || !thumb) return { ok: false };
+    const b = bar.getBoundingClientRect();
+    const t = thumb.getBoundingClientRect();
+    return {
+      ok: true,
+      index: window.__lbState ? window.__lbState.index : -1,
+      visible: t.left >= b.left - 0.5 && t.right <= b.right + 0.5,
+      scrollLeft: Math.round(bar.scrollLeft),
+      thumb: [Math.round(t.left), Math.round(t.right)],
+      bar: [Math.round(b.left), Math.round(b.right)],
+    };
+  })()`);
+  check("打开即停在第 16 张（挂载时 index 已是终值）：缩略图条首帧就把当前项滚入可视区",
+    !!deepMount && deepMount.ok === true && !!deepThumb && deepThumb.ok === true
+      && deepThumb.index === 15 && deepThumb.visible && deepThumb.scrollLeft > 0,
+    "index=15 / active thumb visible / scrollLeft>0", JSON.stringify(deepThumb));
 }
 
 /**

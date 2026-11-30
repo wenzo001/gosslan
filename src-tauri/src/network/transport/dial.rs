@@ -161,7 +161,20 @@ fn generation_is_current(captured: u64, current: u64) -> bool {
 /// 正常拓扑一个 peer 最多 4 条（LAN + Routed + Relay + BLE），取 6 留余量（例如换网瞬间新旧并存）。
 pub(crate) const MAX_LINKS_PER_PEER: usize = 6;
 
-/// **入站去重判据**（D6-2/D6-3 的核心，纯函数便于钉住）。
+/// 已有入站里是否存在**同路径且健康**的连接。
+///
+/// BLE central 在镜像/满链拒收后需要它决定是否把当前外设地址记入短期退避，
+/// 避免同 peer 每轮扫描都重复连一次再断开。
+pub(crate) fn has_healthy_path(
+    existing: &[(MeshEndpoint, PathKind, bool)],
+    incoming: PathKind,
+) -> bool {
+    existing
+        .iter()
+        .any(|(_, kind, healthy)| *kind == incoming && *healthy)
+}
+
+/// 入站去重判据（D6-2/D6-3 的核心，纯函数便于钉住）。
 ///
 /// 背景：接受侧原先**无条件**把新连接 append 进 `links`，于是——
 /// * 任意已验签对端可以反复建链，链条无界增长（每条 2 个 1024 容量信道 + 2 个任务）；
@@ -192,11 +205,7 @@ fn should_accept_inbound(
     // `has_lan_path` 仍为真也不会重拨（`ensure_link` 以为 LAN 已连通），于是双方
     // 要等 watchdog（最长 45s）拆掉死链路才能恢复。加了这个条件，新鲜连接立刻接管，
     // 恢复时间从"最长 45s"变成"这一次握手"。
-    if my_id > peer_id
-        && existing
-            .iter()
-            .any(|(_, k, healthy)| *k == incoming && *healthy)
-    {
+    if my_id > peer_id && has_healthy_path(existing, incoming) {
         return false;
     }
     true

@@ -35,9 +35,9 @@ use tokio::task::JoinHandle;
 use crate::mesh::{BleEndpoint, Endpoint as MeshEndpoint, PathKind};
 use crate::network::transport::{
     build_signed_hello, flush_group_outbox, flush_outbox, flush_pending_group_keys,
-    flush_pending_group_reads, flush_pending_reads, handle_message, link_snapshot, mark_conn_seen,
-    mark_file_wire_progress, mark_peer_offline, register_connection, should_accept_inbound_public,
-    unregister_connection,
+    flush_pending_group_reads, flush_pending_reads, handle_message, has_healthy_path,
+    link_snapshot, mark_conn_seen, mark_file_wire_progress, mark_peer_offline, register_connection,
+    should_accept_inbound_public, unregister_connection,
 };
 use crate::protocol::Message;
 use crate::state::{AppState, Link};

@@ -890,6 +890,24 @@ async fn finish_dial(
 
     // ---- 去重：与 TCP 入站**同一个判据**（不要在这里复制第二份"有没有同路径连接"）----
     if !should_accept_inbound_public(&state.device_id, &peer_id, PathKind::Bluetooth, &existing) {
+        // 同 peer 已有健康蓝牙链路时，当前外设地址每轮扫描都会被当成新候选：
+        // 完整握手成功后再按去重拒收并断开，15s 后重来一遍。把地址记入短期退避，
+        // 让扫描侧直接跳过；TTL 到期后仍会放行，不会变成永久黑名单。
+        if has_healthy_path(&existing, PathKind::Bluetooth) {
+            let now = crate::db::now_ms();
+            state
+                .ble_no_dial
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(ble_id.clone(), no_dial_expiry(now));
+            state.logger.info(
+                "ble",
+                format!(
+                    "对端 {peer_id} 已有健康蓝牙链路 ⇒ 记下 {}s 内不再拨地址 {ble_id}，避免每轮扫描重复握手",
+                    BLE_NO_DIAL_TTL_MS / 1000
+                ),
+            );
+        }
         return Err("已有蓝牙链路（或该 peer 链路数已满），不重复建链".to_string());
     }
 

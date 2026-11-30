@@ -56,6 +56,12 @@
             "退让时必须把『now + TTL』写进名单 —— 只写地址 = 又退回永久黑名单"
         );
         assert!(
+            flat.contains("has_healthy_path(&existing,PathKind::Bluetooth)")
+                && flat.contains("insert(ble_id.clone(),no_dial_expiry(now))"),
+            "同 peer 已有健康蓝牙链路而拒收时，必须把当前地址记入 120s 退避，\
+             否则每轮扫描都会重复握手一次再断开"
+        );
+        assert!(
             flat.contains("map.remove(&adv_id)"),
             "扫描循环在放行前必须剪掉过期记录（否则表只增不减，过期判据形同虚设）"
         );

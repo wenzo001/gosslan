@@ -28,6 +28,11 @@ fn inbound_dedup_truth_table() {
     let with_lan = [(lan_ep.clone(), PathKind::Lan, true)];
     assert!(!should_accept_inbound("b", "a", PathKind::Lan, &with_lan));
     assert!(should_accept_inbound("b", "a", PathKind::Routed, &with_lan));
+    assert!(
+        has_healthy_path(&with_lan, PathKind::Lan),
+        "BLE central 靠这个判据决定是否把重复地址记入短期退避"
+    );
+    assert!(!has_healthy_path(&with_lan, PathKind::Bluetooth));
     // ②b 已有同路径但**已不健康**（半开待拆）⇒ 必须接受对端的新鲜连接，
     //     否则双方要干等 watchdog（最长 45s）才能恢复
     let with_dead_lan = [(lan_ep.clone(), PathKind::Lan, false)];

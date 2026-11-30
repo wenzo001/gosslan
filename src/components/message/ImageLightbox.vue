@@ -8,7 +8,7 @@ import { clampScale, keepThumbVisible, lightboxNavigation, pinchScale, swipeDire
 import { flipTransform, type ImageRect } from "@/utils/imageZoom";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
-import { computed, nextTick, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useEventListener } from "@vueuse/core";
 import { FocusScope, DropdownMenuItem } from "reka-ui";
 import ContextMenu from "@/components/ContextMenu.vue";
@@ -340,6 +340,15 @@ async function revealActiveThumb() {
 watch([() => props.open, () => props.index, () => props.images.length], () => {
   if (props.open) void revealActiveThumb();
 }, { flush: "post" });
+
+/**
+ * 挂载即定位：独立预览窗是**取到相册后才挂载**组件（`v-if`），挂载时 `index` 已经是最终值，
+ * 上面那个 watcher 一次都不会触发 ⇒ 缩略图条停在最前面（用户 2026-11-30 实报：
+ * 点最新一张图，底部选中的是最后一张，但滚动条没跟过去）。这里补首帧那一次。
+ */
+onMounted(() => {
+  if (props.open) void revealActiveThumb();
+});
 
 /**
  * 打开/关闭的 FLIP 缩放（用户 2026-11-05：「点图片应该放大缩小，现在只有一下位移感」）。

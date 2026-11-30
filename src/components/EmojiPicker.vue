@@ -48,6 +48,8 @@ const stickersLoading = ref(false);
 const stickersError = ref("");
 const stickerPreviewError = ref("");
 const importing = ref(false);
+const importTotal = ref(0);
+const importDone = ref(0);
 const stickerUrls = ref<Record<string, string>>({});
 const menuOpen = ref<Record<string, boolean>>({});
 let pressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -135,23 +137,61 @@ function pickSticker(sticker: StickerEntry) {
   emit("send-sticker", sticker.id);
 }
 
+const importLabel = computed(() => {
+  if (!importing.value) return t("sticker.import");
+  return importTotal.value > 1
+    ? t("sticker.importProgress", { done: importDone.value, total: importTotal.value })
+    : t("sticker.importing");
+});
+
+/**
+ * 批量导入：文件对话框一次可多选，逐个走同一套后端校验（格式 / 尺寸 / 去重都在 `import_sticker`）。
+ * 串行而不是并发：每次导入都要抢同一条 SQLite 连接并写三份文件，并发只会互相排队；
+ * 串行还能给出「已导入 n/总数」的真实进度。单张失败不打断整批，最后汇总一次。
+ */
 async function importSticker() {
   if (importing.value) return;
   importing.value = true;
   stickersError.value = "";
+  importTotal.value = 0;
+  importDone.value = 0;
   try {
     const picked = await openDialog({
-      multiple: false,
+      multiple: true,
       filters: [{ name: t("sticker.importFilter"), extensions: ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif"] }],
     });
-    const path = Array.isArray(picked) ? picked[0] : picked;
-    if (!path) return;
-    await api.importSticker(path);
+    const paths = (Array.isArray(picked) ? picked : [picked])
+      .filter((path): path is string => typeof path === "string" && path.length > 0);
+    if (!paths.length) return;
+    importTotal.value = paths.length;
+    let imported = 0;
+    let failed = 0;
+    let firstError = "";
+    for (const path of paths) {
+      try {
+        await api.importSticker(path);
+        imported += 1;
+      } catch (e) {
+        failed += 1;
+        if (!firstError) firstError = String(e);
+      } finally {
+        importDone.value += 1;
+      }
+    }
+    // loadStickers 会先清错误再拉列表 ⇒ 汇总信息必须写在这之后。
     await loadStickers();
+    if (failed > 0) {
+      const summary = imported > 0
+        ? t("sticker.importPartial", { done: imported, failed })
+        : t("sticker.importFailed");
+      stickersError.value = firstError ? `${summary} ${firstError}` : summary;
+    }
   } catch (e) {
     stickersError.value = String(e);
   } finally {
     importing.value = false;
+    importTotal.value = 0;
+    importDone.value = 0;
   }
 }
 
@@ -267,38 +307,49 @@ onBeforeUnmount(() => {
     @click.stop
     @keydown="onKey"
   >
-    <div v-if="mode === 'compose'" class="flex items-center gap-1 border-b border-[var(--gosslan-divider)] px-2 pt-2" role="tablist">
-      <button
-        data-emoji-tab
-        class="tap-safe rounded-[var(--gosslan-radius-sm)] px-3 py-2 text-caption transition"
-        :class="activeTab === 'all' ? 'bg-[var(--gosslan-hover)] text-[var(--gosslan-text)]' : 'text-[var(--gosslan-text-2)]'"
-        role="tab"
-        :aria-selected="activeTab === 'all'"
-        @click="activeTab = 'all'"
-      >
-        {{ t("emoji.all") }}
-      </button>
-      <button
-        data-emoji-tab
-        class="tap-safe rounded-[var(--gosslan-radius-sm)] px-3 py-2 text-caption transition"
-        :class="activeTab === 'custom' ? 'bg-[var(--gosslan-hover)] text-[var(--gosslan-text)]' : 'text-[var(--gosslan-text-2)]'"
-        role="tab"
-        :aria-selected="activeTab === 'custom'"
-        @click="activeTab = 'custom'"
-      >
-        {{ t("sticker.title") }}
-      </button>
+    <!-- 页签用「轨道 + 滑块」的分段控件形态（与设置页 SegmentedControl 同一视觉语言），
+         不再用横贯面板的 border-b：那条线会从圆角边一路切到另一侧，和浮层外壳的圆角、
+         主体网格的留白都不在同一个节奏里（用户 2026-11-30：「那条线……不和谐」）。
+         轨道底色用 bg（比浮层表面低一档），激活块回到 surface-float + shadow-sm ⇒
+         亮暗两档都只靠"表面高一档"表达选中，不额外引入第二种强调色。 -->
+    <div v-if="mode === 'compose'" class="px-2 pt-2" role="tablist">
+      <div class="flex items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] p-0.5">
+        <button
+          data-emoji-tab
+          class="tap-safe flex flex-1 items-center justify-center rounded-[var(--gosslan-radius-sm)] px-3 py-1.5 text-caption transition-colors"
+          :class="activeTab === 'all'
+            ? 'bg-[var(--gosslan-surface-float)] font-medium text-[var(--gosslan-text)] shadow-sm'
+            : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
+          role="tab"
+          :aria-selected="activeTab === 'all'"
+          @click="activeTab = 'all'"
+        >
+          {{ t("emoji.all") }}
+        </button>
+        <button
+          data-emoji-tab
+          class="tap-safe flex flex-1 items-center justify-center rounded-[var(--gosslan-radius-sm)] px-3 py-1.5 text-caption transition-colors"
+          :class="activeTab === 'custom'
+            ? 'bg-[var(--gosslan-surface-float)] font-medium text-[var(--gosslan-text)] shadow-sm'
+            : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
+          role="tab"
+          :aria-selected="activeTab === 'custom'"
+          @click="activeTab = 'custom'"
+        >
+          {{ t("sticker.title") }}
+        </button>
+      </div>
     </div>
 
     <OverlayScroll
       size="thin"
-      class="my-2 pr-[var(--gosslan-os-lane)]"
+      class="my-1.5 pr-[var(--gosslan-os-lane)]"
       :style="{ height: 'min(300px, calc(100dvh - var(--gosslan-pop-edge) * 2 - 18px))' }"
     >
       <div v-if="activeTab === 'all'" class="grid grid-cols-8 content-start gap-2.5 p-2">
         <div
           v-if="grid.frequentCount"
-          class="col-span-8 border-b border-[var(--gosslan-divider)] pb-1 text-caption leading-none text-[var(--gosslan-text-2)]"
+          class="col-span-8 px-0.5 pb-0.5 text-caption leading-none text-[var(--gosslan-text-2)]"
         >
           {{ t("emoji.frequent") }}
         </div>
@@ -306,7 +357,7 @@ onBeforeUnmount(() => {
           <div
             v-if="i === grid.frequentCount"
             data-emoji-all-title
-            class="col-span-8 text-caption leading-none text-[var(--gosslan-text-2)]"
+            class="col-span-8 px-0.5 pt-1 text-caption leading-none text-[var(--gosslan-text-2)]"
           >
             {{ t("emoji.all") }}
           </div>
@@ -326,9 +377,14 @@ onBeforeUnmount(() => {
 
       <div v-else class="p-2">
         <div class="mb-2 flex items-center justify-between gap-2">
-          <span class="text-caption text-[var(--gosslan-text-2)]">{{ t("sticker.orderHint") }}</span>
-          <button class="tap-safe rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-hover)] px-3 py-1.5 text-caption text-[var(--gosslan-text)]" :disabled="importing" @click="importSticker">
-            {{ importing ? t("sticker.importing") : t("sticker.import") }}
+          <span class="min-w-0 truncate text-caption text-[var(--gosslan-text-2)]" :title="t('sticker.orderHint')">{{ t("sticker.orderHint") }}</span>
+          <button
+            class="tap-safe shrink-0 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-hover)] px-3 py-1.5 text-caption text-[var(--gosslan-text)] transition-colors disabled:opacity-60"
+            :disabled="importing"
+            :aria-busy="importing ? 'true' : undefined"
+            @click="importSticker"
+          >
+            {{ importLabel }}
           </button>
         </div>
         <div v-if="stickerPreviewError" class="mb-2 flex items-center justify-between gap-2 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-hover)] px-3 py-2 text-caption text-[var(--gosslan-danger)]">
