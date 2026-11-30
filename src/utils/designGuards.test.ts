@@ -9606,6 +9606,21 @@ test("PG-04 light/iOS 母版必须真实接入生成链，不能只是文档摆�
   assert.equal(broken.includes(iosCall), false, "删掉 iOS 母版调用后判据仍为绿");
 });
 
+test("PG-04 前端 app-mark 必须与 D3.2 light 256px 母版逐字节一致", () => {
+  const root = join(PG_SRC, "..");
+  const script = readFileSync(join(root, "scripts", "build-app-icons.mjs"), "utf8");
+  const copyCall = 'cpSync(join(brand, "png", "app-icon-256.png"), join(root, "src", "assets", "app-mark.png"));';
+  assert.ok(script.includes(copyCall), "npm run icon 没有同步前端 app-mark");
+  const broken = script.replace(copyCall, "");
+  assert.notEqual(broken, script, "反例 fixture 没替换成功");
+  assert.equal(broken.includes(copyCall), false, "删掉同步后判据仍为绿");
+  assert.deepEqual(
+    readFileSync(join(root, "src", "assets", "app-mark.png")),
+    readFileSync(join(root, "designs", "gosslan-redesign", "brand", "png", "app-icon-256.png")),
+    "app-mark 仍是旧资源，或没有从 D3.2 light 母版生成",
+  );
+});
+
 test("PG-04 Android 三层必须从 D3.2 派生并保留主题图标门洞", () => {
   const brand = join(PG_SRC, "..", "designs", "gosslan-redesign", "brand");
   const fg = readFileSync(join(brand, "app-icon-android-fg.svg"), "utf8");

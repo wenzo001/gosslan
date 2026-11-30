@@ -52,6 +52,8 @@ try {
   for (const size of [16, 32, 64, 128, 256, 512, 1024]) {
     resizePng(join(lightDir, "ios", "AppIcon-512@2x.png"), join(brand, "png", `app-icon-${size}.png`), size, size);
   }
+  // 前端空态的品牌标记也必须有同一真源；否则会再次出现应用图标已更新、空态仍是旧图。
+  cpSync(join(brand, "png", "app-icon-256.png"), join(root, "src", "assets", "app-mark.png"));
 } finally {
   rmSync(lightDir, { recursive: true, force: true });
 }
