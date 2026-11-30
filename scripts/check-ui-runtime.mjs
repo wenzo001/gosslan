@@ -15258,7 +15258,9 @@ async function runLogs(cdp, url) {
     ts: 1_700_000_000_000 + i * 1000,
     level: i % 31 === 0 ? "error" : i % 17 === 0 ? "warn" : "info",
     target: `probe-${i}`,
-    message: `日志行 ${String(i).padStart(3, "0")}`,
+    message: i === 199
+      ? `日志行 199\n${Array.from({ length: 48 }, (_, n) => `详情第 ${n + 1} 行：用于验证移动端详情区独立滚动。`).join("\n")}`
+      : `日志行 ${String(i).padStart(3, "0")}`,
   }));
   await cdp.eval(`window.__probe.stubApi('getLogs', ${JSON.stringify(LOGS)})`);
   // ★ 把「页面在前台」钉成夹具的一部分。`load()`（LogViewer.vue:148）第一句就是
@@ -15397,6 +15399,53 @@ async function runLogs(cdp, url) {
     hit.found && side.placement === "side" && /probe-\d+/.test(side.text),
     "placement=side 且含 probe-N", JSON.stringify({ hit, side }));
 
+  const controls = await cdp.eval(`(() => {
+    const detail = document.querySelector('[data-log-detail="side"]');
+    const close = document.querySelector('[data-log-detail-close]');
+    const back = document.querySelector('[data-log-back-to-top]');
+    if (!detail || !close || !back) return { found: false };
+    const cr = close.getBoundingClientRect();
+    const br = back.getBoundingClientRect();
+    const cx = cr.left + cr.width / 2;
+    const cy = cr.top + cr.height / 2;
+    const bx = br.left + br.width / 2;
+    const by = br.top + br.height / 2;
+    const overlap = !(cr.right <= br.left || cr.left >= br.right || cr.bottom <= br.top || cr.top >= br.bottom);
+    const closeHit = document.elementFromPoint(cx, cy);
+    const backHit = document.elementFromPoint(bx, by);
+    return {
+      found: true,
+      overlap,
+      close: { x: cx, y: cy, w: cr.width, h: cr.height },
+      back: { x: bx, y: by, w: br.width, h: br.height },
+      closeHit: closeHit === close || close.contains(closeHit),
+      backHit: backHit === back || back.contains(backHit),
+    };
+  })()`);
+  check("日志详情宽窗：关闭键与「回到顶部」不重叠，且两颗按钮都通过真实命中测试",
+    controls.found && !controls.overlap && controls.closeHit && controls.backHit,
+    "矩形不相交 + elementFromPoint 分别命中关闭键与回顶键", JSON.stringify(controls));
+  if (controls.found) await cdp.click(controls.close.x, controls.close.y);
+  await sleep(250);
+  const closeWorked = await cdp.eval("!document.querySelector('[data-log-detail]')");
+  check("日志详情宽窗：真实鼠标点击关闭键能收起详情（不是被回顶按钮挡住）",
+    controls.found && closeWorked, "点击后无 [data-log-detail]", JSON.stringify({ controls, closeWorked }));
+  await cdp.eval("document.querySelector('[data-log-detail-close]')?.click()");
+  await sleep(150);
+  const reselected = await cdp.eval(`(() => {
+    const rows = [...document.querySelectorAll('[data-log-key]')];
+    const row = rows.find((el) => (el.textContent || '').includes('probe-198'))
+      || rows.find((el) => !(el.textContent || '').includes('probe-199'))
+      || rows[0];
+    if (!row) return { found: false };
+    const r = row.getBoundingClientRect();
+    const x = r.left + Math.min(24, r.width / 2);
+    const y = r.top + Math.min(10, r.height / 2);
+    return { found: true, x, y };
+  })()`);
+  if (reselected.found) await cdp.click(reselected.x, reselected.y);
+  await sleep(300);
+
   const logsShots = path.join(ROOT, "test-results", "logs-shots");
   fs.mkdirSync(logsShots, { recursive: true });
   const shotWide = await cdp.send("Page.captureScreenshot", { format: "png" });
@@ -15420,21 +15469,41 @@ async function runLogs(cdp, url) {
   })()`);
   check("日志详情面板窄窗回退：640px 放不下并排时落底部条", narrow.placement === "bottom" && narrow.w === 640,
     "placement=bottom @640", JSON.stringify(narrow));
+  const shortDetail = await cdp.eval(`(() => {
+    const detail = document.querySelector('[data-log-detail="bottom"]');
+    const content = detail && detail.querySelector('.n-scrollbar-content');
+    if (!detail || !content) return { found: false };
+    return {
+      found: true,
+      hostH: detail.clientHeight,
+      contentH: content.clientHeight,
+      parentH: detail.parentElement.clientHeight,
+      text: (detail.innerText || '').slice(0, 80),
+    };
+  })()`);
+  check("日志详情窄窗：短正文按内容收缩，不强行占满 40% 留下一大片空白滚动区",
+    shortDetail.found && shortDetail.hostH > 0
+      && shortDetail.hostH <= shortDetail.contentH + 2
+      && shortDetail.hostH < shortDetail.parentH * 0.4 - 2,
+    "hostHeight≈contentHeight 且小于 parentHeight×40%", JSON.stringify(shortDetail));
   const shotNarrow = await cdp.send("Page.captureScreenshot", { format: "png" });
   fs.writeFileSync(path.join(logsShots, "mobile-640x760-detail.png"), Buffer.from(shotNarrow.data, "base64"));
   await cdp.send("Emulation.clearDeviceMetricsOverride");
   await sleep(300);
 
-  // 再点同一行 ⇒ 详情收起（不新增关闭按钮；关闭键仍由共用标题栏承担）
+  // 再点同一行 ⇒ 详情收起（关闭键是另一条等价入口）。
   const toggleOff = await cdp.eval(`(() => {
-    const row = document.querySelector('[data-log-key]');
+    const detail = document.querySelector('[data-log-detail]');
+    const key = detail && detail.getAttribute('data-log-detail-key');
+    const row = [...document.querySelectorAll('[data-log-key]')]
+      .find((el) => el.getAttribute('data-log-key') === key) || document.querySelector('[data-log-key]');
     if (!row) return { found: false };
     row.click();
     return { found: true };
   })()`);
   await sleep(300);
   const gone = await cdp.eval("!!document.querySelector('[data-log-detail]')");
-  check("日志详情面板：再点同一行即收起（不新增重复的关闭按钮）",
+  check("日志详情面板：再点同一行即收起（关闭键是另一条等价入口）",
     toggleOff.found && gone === false, "再次点击后无 [data-log-detail]", JSON.stringify({ toggleOff, gone }));
 
   // ── §6.79 归因段：LogViewer.vue:174 那条 `useEventListener(document, "visibilitychange", onVisibility)`
@@ -15534,6 +15603,91 @@ async function runLogs(cdp, url) {
     check("移动端日志页：仍渲染虚拟行，滚动容器有真实高度",
       mob.rows > 0 && mob.scrollH > mob.clientH,
       "rows>0 且 scrollHeight>clientHeight", JSON.stringify(mob));
+
+    const mobileRow = await cdp.eval(`(() => {
+      const row = [...document.querySelectorAll('[data-log-key]')]
+        .find((el) => (el.textContent || '').includes('probe-199')) || document.querySelector('[data-log-key]');
+      if (!row) return { found: false };
+      row.click();
+      return { found: true };
+    })()`);
+    await sleep(350);
+    const mobileDetail = await cdp.eval(`(() => {
+      const detail = document.querySelector('[data-log-detail="bottom"]');
+      const viewport = detail && detail.querySelector('.n-scrollbar-container');
+      const content = detail && detail.querySelector('.n-scrollbar-content');
+      const row = document.querySelector('[data-index]');
+      const list = row && (row.closest('.n-scrollbar-container') || row.closest('.overflow-y-auto'));
+      if (!detail || !viewport || !content) return {
+        found: false,
+        detailCount: document.querySelectorAll('[data-log-detail]').length,
+        bodyText: (document.body.innerText || '').slice(0, 240),
+      };
+      const dr = detail.getBoundingClientRect();
+      const pr = detail.parentElement.getBoundingClientRect();
+      const close = detail.querySelector('[data-log-detail-close]');
+      const cr = close && close.getBoundingClientRect();
+      return {
+        found: true,
+        hostH: detail.clientHeight,
+        parentH: detail.parentElement.clientHeight,
+        hostMaxH: getComputedStyle(detail).maxHeight,
+        viewportH: viewport.clientHeight,
+        viewportScrollH: viewport.scrollHeight,
+        contentH: content.clientHeight,
+        bodyScrollTop: document.scrollingElement.scrollTop,
+        listScrollTop: list ? list.scrollTop : -1,
+        close: cr ? { x: cr.left + cr.width / 2, y: cr.top + cr.height / 2 } : null,
+        rect: { top: dr.top, bottom: dr.bottom, height: dr.height, parentHeight: pr.height },
+      };
+    })()`);
+    check("移动端日志详情：底部详情高度受 40% 上限约束，不长成整屏滚动区",
+      mobileDetail.found && mobileDetail.hostH > 0
+        && mobileDetail.hostH <= mobileDetail.parentH * 0.4 + 2,
+      "0 < hostHeight <= parentHeight × 40% + 2", JSON.stringify({ mobileRow, mobileDetail }));
+    check("移动端日志详情：长正文由详情自己的滚动容器承载",
+      mobileDetail.found && mobileDetail.viewportH > 0
+        && mobileDetail.viewportScrollH > mobileDetail.viewportH,
+      "viewportHeight>0 且 scrollHeight>clientHeight", JSON.stringify(mobileDetail));
+    await cdp.eval(`(() => {
+      const viewport = document.querySelector('[data-log-detail="bottom"] .n-scrollbar-container');
+      if (!viewport) return false;
+      viewport.scrollTop = viewport.scrollHeight;
+      viewport.dispatchEvent(new Event('scroll', { bubbles: true }));
+      return true;
+    })()`);
+    await sleep(300);
+    const mobileScrolled = await cdp.eval(`(() => {
+      const viewport = document.querySelector('[data-log-detail="bottom"] .n-scrollbar-container');
+      const row = document.querySelector('[data-index]');
+      const list = row && (row.closest('.n-scrollbar-container') || row.closest('.overflow-y-auto'));
+      return {
+        viewportTop: viewport ? viewport.scrollTop : -1,
+        bodyScrollTop: document.scrollingElement.scrollTop,
+        listScrollTop: list ? list.scrollTop : -1,
+      };
+    })()`);
+    check("移动端日志详情：滚动只发生在详情内部，不带动页面或日志列表",
+      mobileDetail.found && mobileScrolled.viewportTop > 0
+        && mobileScrolled.bodyScrollTop === mobileDetail.bodyScrollTop
+        && mobileScrolled.listScrollTop === mobileDetail.listScrollTop,
+      "详情 scrollTop>0，页面与列表 scrollTop 不变", JSON.stringify({ before: mobileDetail, after: mobileScrolled }));
+    await cdp.eval(`(() => {
+      const viewport = document.querySelector('[data-log-detail="bottom"] .n-scrollbar-container');
+      if (viewport) viewport.scrollTop = 0;
+    })()`);
+    await sleep(150);
+    const mobileClose = await cdp.eval(`(() => {
+      const close = document.querySelector('[data-log-detail-close]');
+      if (!close) return null;
+      const r = close.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (mobileClose) await cdp.click(mobileClose.x, mobileClose.y);
+    await sleep(250);
+    const mobileClosed = await cdp.eval("!document.querySelector('[data-log-detail]')");
+    check("移动端日志详情：关闭键可真实点击", mobileClosed, "点击后无 [data-log-detail]", String(mobileClosed));
+
     if (SHOT_PATH) {
       const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
       const p = SHOT_PATH.replace(/\.png$/, "-logsmobile.png");

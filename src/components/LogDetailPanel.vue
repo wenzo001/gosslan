@@ -60,8 +60,8 @@ function copyRow() {
   <OverlayScroll
     class="gosslan-selectable shrink-0 bg-[var(--gosslan-app-bg)]"
     :class="placement === 'side'
-      ? 'w-[300px] border-l border-[var(--gosslan-divider)] px-3.5 py-3'
-      : 'max-h-[40%] border-t border-[var(--gosslan-divider)] px-3.5 py-2.5'"
+      ? 'gosslan-os--detail-side border-l border-[var(--gosslan-divider)] px-3.5 py-3'
+      : 'gosslan-os--detail-bottom max-h-[40%] border-t border-[var(--gosslan-divider)] px-3.5 py-2.5'"
     :data-log-detail="placement"
     :data-log-detail-key="row.key"
     :data-log-detail-line="row.lineNumber"

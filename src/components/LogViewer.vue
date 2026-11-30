@@ -767,50 +767,52 @@ function close() {
     </div>
 
     <!-- 日志区：宽窗（≥ Tailwind md）右侧常驻详情面板；窄窗退回画板的底部详情条。 -->
-    <div class="relative flex min-h-0 flex-1">
-      <OverlayScroll
-        ref="logOs"
-        class="gosslan-scroll gosslan-selectable min-h-0 flex-1 py-2 font-mono text-caption leading-relaxed"
-        :data-log-follow="following ? 'latest' : 'paused'"
-        :data-log-anchor-key="scrollAnchor?.key ?? ''"
-        :data-log-scroll-top="Math.round(scrollTopProbe * 100) / 100"
-        @scroll="onScroll"
-        @wheel.passive="onUserScrollIntent"
-        @touchstart.passive="onUserScrollIntent"
-        @pointerdown.capture="onPointerScrollIntent"
-        @keydown="onKeyScrollIntent"
-      >
-        <StateBlock
-          v-if="logs.length === 0 && loadError"
-          kind="error"
-          :title="t('logs.loadFail')"
-          :detail="loadError"
-          :retry-label="t('common.retry')"
-          @retry="load()"
-        />
-        <StateBlock v-else-if="logs.length === 0" kind="empty" :title="t('logs.empty')" />
-        <StateBlock v-else-if="mergedRows.length === 0" kind="empty" :title="t('logs.filterEmpty')" />
-        <!-- 虚拟行模板只有一份（`LogRows.vue`）：桌面与移动两种外壳在同一时刻只挂一个，
-             行内容、级别配色与 `v-memo` 判据必须完全一致（2026-10-29 审计 DUP-05）。 -->
-        <LogRows
-          v-else
-          :items="virtualRows"
-          :total-size="totalSize"
-          :measure="measureRow"
-          :selected-key="selectedKey"
-          @select="onSelect"
-        />
-      </OverlayScroll>
-      <button
-        v-if="!following"
-        type="button"
-        class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
-        data-log-back-to-top
-        @click="backToTop"
-      >
-        <Icon name="arrow-up-circle" class="h-4 w-4" />
-        {{ t("logs.backToTop") }}
-      </button>
+    <div class="flex min-h-0 flex-1">
+      <div class="relative min-h-0 min-w-0 flex-1">
+        <OverlayScroll
+          ref="logOs"
+          class="gosslan-scroll gosslan-selectable min-h-0 flex-1 py-2 font-mono text-caption leading-relaxed"
+          :data-log-follow="following ? 'latest' : 'paused'"
+          :data-log-anchor-key="scrollAnchor?.key ?? ''"
+          :data-log-scroll-top="Math.round(scrollTopProbe * 100) / 100"
+          @scroll="onScroll"
+          @wheel.passive="onUserScrollIntent"
+          @touchstart.passive="onUserScrollIntent"
+          @pointerdown.capture="onPointerScrollIntent"
+          @keydown="onKeyScrollIntent"
+        >
+          <StateBlock
+            v-if="logs.length === 0 && loadError"
+            kind="error"
+            :title="t('logs.loadFail')"
+            :detail="loadError"
+            :retry-label="t('common.retry')"
+            @retry="load()"
+          />
+          <StateBlock v-else-if="logs.length === 0" kind="empty" :title="t('logs.empty')" />
+          <StateBlock v-else-if="mergedRows.length === 0" kind="empty" :title="t('logs.filterEmpty')" />
+          <!-- 虚拟行模板只有一份（`LogRows.vue`）：桌面与移动两种外壳在同一时刻只挂一个，
+               行内容、级别配色与 `v-memo` 判据必须完全一致（2026-10-29 审计 DUP-05）。 -->
+          <LogRows
+            v-else
+            :items="virtualRows"
+            :total-size="totalSize"
+            :measure="measureRow"
+            :selected-key="selectedKey"
+            @select="onSelect"
+          />
+        </OverlayScroll>
+        <button
+          v-if="!following"
+          type="button"
+          class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
+          data-log-back-to-top
+          @click="backToTop"
+        >
+          <Icon name="arrow-up-circle" class="h-4 w-4" />
+          {{ t("logs.backToTop") }}
+        </button>
+      </div>
       <LogDetailPanel
         v-if="selectedSnapshot && wide"
         :row="selectedSnapshot"
@@ -987,7 +989,7 @@ function close() {
         </button>
       </div>
 
-      <div class="relative min-h-0 flex-1">
+      <div class="relative min-h-0 min-w-0 flex-1">
         <OverlayScroll
           ref="logOs"
           class="gosslan-scroll gosslan-selectable h-full py-2 font-mono text-body leading-relaxed"

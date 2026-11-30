@@ -1838,6 +1838,16 @@ html.is-mobile {
   flex-direction: column;
 }
 
+/* 日志详情是并排 flex 子项时必须有确定宽度；底部短正文则按内容收缩。 */
+.gosslan-os.n-scrollbar.gosslan-os--detail-side {
+  width: 300px;
+  flex: 0 0 300px;
+}
+
+.gosslan-os.n-scrollbar.gosslan-os--detail-bottom {
+  height: auto;
+}
+
 .gosslan-os .n-scrollbar-container {
   /* ⚠️ 这里同样不能写 `height: 100%`（同上，父的 height 是 auto 时它失效）。
      `flex-basis: auto` 是这套方案的关键：内容比宿主高 ⇒ shrink 到宿主高度（可滚）；

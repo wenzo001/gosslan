@@ -1138,49 +1138,27 @@ CASES: list[Case] = [
         "     「只有一份出事」的形状。判据钉的是「行渲染只许住在 LogRows.vue」，不是文案。",
         file=ROOT / "src" / "components" / "LogViewer.vue",
         injections=[(
-            """        <LogRows
-          v-else
-          :items="virtualRows"
-          :total-size="totalSize"
-          :measure="measureRow"
-          :selected-key="selectedKey"
-          @select="onSelect"
-        />
-      </OverlayScroll>
-      <button
-        v-if="!following"
-        type="button"
-        class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
-        data-log-back-to-top
-        @click="backToTop"
-      >
-        <Icon name="arrow-up-circle" class="h-4 w-4" />
-        {{ t("logs.backToTop") }}
-      </button>
-      <LogDetailPanel
-        v-if="selectedSnapshot && wide\"""",
-            """        <LogRows
-          v-else
-          :items="virtualRows"
-          :total-size="totalSize"
-          :measure="measureRow"
-          :selected-key="selectedKey"
-          @select="onSelect"
-          v-html="raw"
-        />
-      </OverlayScroll>
-      <button
-        v-if="!following"
-        type="button"
-        class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
-        data-log-back-to-top
-        @click="backToTop"
-      >
-        <Icon name="arrow-up-circle" class="h-4 w-4" />
-        {{ t("logs.backToTop") }}
-      </button>
-      <LogDetailPanel
-        v-if="selectedSnapshot && wide\"""",
+            """          <!-- 虚拟行模板只有一份（`LogRows.vue`）：桌面与移动两种外壳在同一时刻只挂一个，
+               行内容、级别配色与 `v-memo` 判据必须完全一致（2026-10-29 审计 DUP-05）。 -->
+          <LogRows
+            v-else
+            :items="virtualRows"
+            :total-size="totalSize"
+            :measure="measureRow"
+            :selected-key="selectedKey"
+            @select="onSelect"
+          />""",
+            """          <!-- 虚拟行模板只有一份（`LogRows.vue`）：桌面与移动两种外壳在同一时刻只挂一个，
+               行内容、级别配色与 `v-memo` 判据必须完全一致（2026-10-29 审计 DUP-05）。 -->
+          <LogRows
+            v-else
+            :items="virtualRows"
+            :total-size="totalSize"
+            :measure="measureRow"
+            :selected-key="selectedKey"
+            @select="onSelect"
+            v-html="raw"
+          />""",
         )],
         cmd=["node", "--test", "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
              "src/utils/logViewerVirtual.test.ts"],
