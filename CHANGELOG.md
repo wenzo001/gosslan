@@ -17,6 +17,7 @@
 ### 修复：Gitee 发布同步
 - 旧 Release 清理前移到 `prepare`，先腾出附件配额再上传，避免占满 1GB 后二进制全部被拒且无法自愈。
 - Windows/macOS 正常版与 Android APK 统一按 20MB 上限同步；Linux 与 WebView2 内置包仍只走 GitHub。
+- 供应链审计登记 `RUSTSEC-2026-0620` 的精确风险接受：该公告仅影响 nightly + AVX-512 后端，本项目全用 stable 且未启用相关 feature/cfg，x25519 x-only 路径不受影响。
 
 ## [7.7.1] - 2026-11-29
 
