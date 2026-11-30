@@ -73,3 +73,6 @@ __pycache__/
 .qoder/
 
 .project-audit/
+
+# 本轮图标设计草稿与对比产物；生产品牌资产仍按路径入库
+/designs/gosslan-icon-options-2026-11-29/

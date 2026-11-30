@@ -9522,22 +9522,121 @@ test("PG-03 反例自证：子列表限高（max-h-48）也必须红", () => {
   assert.match(diagPanelProblems(fixture).join("\n"), /子列表/, "子列表限高必须被抓到");
 });
 
+function appleSquareIconProblems(svg: string) {
+  const problems: string[] = [];
+  if (/<rect\b[^>]*\brx=/.test(svg)) problems.push("Apple 母版不得预先画圆角");
+  if (!svg.includes('fill="#2450D6"')) problems.push("Apple 母版不是 D3.2 蓝色");
+  if (!svg.includes("M292 830V612C292 476")) problems.push("Apple 母版不是 D3.2 门型");
+  return problems;
+}
+
+function pngColorType(path: string) {
+  const png = readFileSync(path);
+  assert.equal(png.toString("latin1", 0, 8), "\x89PNG\r\n\x1a\n", `${path} 不是 PNG`);
+  return png[25];
+}
+
+function androidMipmapFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    return entry.isDirectory() ? androidMipmapFiles(path) : [path];
+  });
+}
+
 test("PG-04 Windows 的 icon.ico 必须走圆角源图（Windows 11 不会替你加圆角）", () => {
   const script = readFileSync(join(PG_SRC, "..", "scripts", "build-app-icons.mjs"), "utf8");
   assert.match(
     script,
-    /runIcon\(join\(brand, "app-icon-macos\.svg"\), macDir\);[\s\S]*?cpSync\(join\(macDir, "icon\.ico"\), join\(outDir, "icon\.ico"\)\);/,
+    /runIcon\(join\(brand, "app-icon-rounded\.svg"\), windowsDir\);[\s\S]*?cpSync\(join\(windowsDir, "icon\.ico"\), join\(outDir, "icon\.ico"\)\);/,
     "圆角源图那一趟没有复制 icon.ico ⇒ Windows 任务栏又是方块",
   );
 });
 
 test("PG-04 反例自证：删掉 icon.ico 的复制必须红", () => {
   const script = readFileSync(join(PG_SRC, "..", "scripts", "build-app-icons.mjs"), "utf8");
-  const broken = script.replace('cpSync(join(macDir, "icon.ico"), join(outDir, "icon.ico"));', "");
+  const broken = script.replace('cpSync(join(windowsDir, "icon.ico"), join(outDir, "icon.ico"));', "");
   assert.notEqual(broken, script, "fixture 没替换成功 ⇒ 这条在测空气");
   const re =
-    /runIcon\(join\(brand, "app-icon-macos\.svg"\), macDir\);[\s\S]*?cpSync\(join\(macDir, "icon\.ico"\), join\(outDir, "icon\.ico"\)\);/;
+    /runIcon\(join\(brand, "app-icon-rounded\.svg"\), windowsDir\);[\s\S]*?cpSync\(join\(windowsDir, "icon\.ico"\), join\(outDir, "icon\.ico"\)\);/;
   assert.equal(re.test(broken), false, "删掉 icon.ico 复制后判据仍为绿 ⇒ 判据空转");
+});
+
+test("PG-04 托盘默认图标必须走圆角母版", () => {
+  const brand = join(PG_SRC, "..", "designs", "gosslan-redesign", "brand");
+  const manifest = JSON.parse(readFileSync(join(brand, "icon-manifest.json"), "utf8"));
+  assert.equal(manifest.default, "app-icon-rounded.svg");
+  assert.match(readFileSync(join(brand, manifest.default), "utf8"), /<clipPath/);
+  assert.equal(pngColorType(join(PG_SRC, "..", "src-tauri", "icons", "icon.png")), 6);
+});
+
+test("PG-04 Apple 母版必须是 D3.2 方形不透明画布", () => {
+  for (const name of ["app-icon-light.svg", "app-icon-macos.svg", "app-icon-ios.svg"]) {
+    const svg = readFileSync(join(PG_SRC, "..", "designs", "gosslan-redesign", "brand", name), "utf8");
+    assert.deepEqual(appleSquareIconProblems(svg), [], name);
+  }
+  const macos = readFileSync(join(PG_SRC, "..", "designs", "gosslan-redesign", "brand", "app-icon-macos.svg"), "utf8");
+  const broken = macos.replace('fill="#2450D6"', 'rx="229" fill="#2450D6"');
+  assert.notEqual(broken, macos, "fixture 没替换成功 ⇒ 这条在测空气");
+  assert.match(appleSquareIconProblems(broken).join("\n"), /不得预先画圆角/);
+});
+
+test("PG-04 Android 三层必须从 D3.2 派生并保留主题图标门洞", () => {
+  const brand = join(PG_SRC, "..", "designs", "gosslan-redesign", "brand");
+  const fg = readFileSync(join(brand, "app-icon-android-fg.svg"), "utf8");
+  const bg = readFileSync(join(brand, "app-icon-android-bg.svg"), "utf8");
+  const mono = readFileSync(join(brand, "app-icon-android-mono.svg"), "utf8");
+  const manifest = JSON.parse(readFileSync(join(brand, "icon-manifest.json"), "utf8"));
+  assert.match(fg, /scale\(0\.66\)/);
+  assert.match(fg, /M292 830V612C292 476/);
+  assert.doesNotMatch(fg, /<rect\b/);
+  assert.match(bg, /fill="#2450D6"/);
+  assert.match(mono, /fill-rule="evenodd"/);
+  assert.match(mono, /M292 830V612C292 476/);
+  assert.doesNotMatch(mono, /url\(#(?:opening|innerShade)\)/);
+  assert.equal(manifest.bg_color, "#2450D6");
+});
+
+test("PG-04 iOS 产物必须是无 alpha 的 RGB PNG", () => {
+  const iosDir = join(PG_SRC, "..", "src-tauri", "icons", "ios");
+  const files = readdirSync(iosDir).filter((name) => name.endsWith(".png"));
+  assert.equal(files.length, 18);
+  for (const name of files) assert.equal(pngColorType(join(iosDir, name)), 2, name);
+});
+
+test("PG-04 Android 工程资源必须与图标生成产物一致", () => {
+  const source = join(PG_SRC, "..", "src-tauri", "icons", "android");
+  const generated = join(PG_SRC, "..", "src-tauri", "gen", "android", "app", "src", "main", "res");
+  const files = androidMipmapFiles(source).filter((path) => path.includes("mipmap-"));
+  assert.ok(files.length >= 26);
+  for (const path of files) {
+    const relative = path.slice(source.length + 1);
+    const png = readFileSync(path);
+    if (path.endsWith(".png")) {
+      const density = relative.match(/mipmap-(mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi)/)?.[1];
+      assert.ok(density, relative);
+      const base = { mdpi: 48, hdpi: 72, xhdpi: 96, xxhdpi: 144, xxxhdpi: 192 }[density];
+      const adaptiveLayer = /ic_launcher_(?:foreground|background|monochrome)\.png$/.test(relative);
+      const expected = adaptiveLayer ? base * 2.25 : base;
+      assert.equal(png.readUInt32BE(16), expected, `${relative}: width`);
+      assert.equal(png.readUInt32BE(20), expected, `${relative}: height`);
+    }
+    assert.deepEqual(readFileSync(path), readFileSync(join(generated, relative)), relative);
+  }
+});
+
+test("PG-04 生成器必须自动同步 Android 并去掉 iOS alpha", () => {
+  const script = readFileSync(join(PG_SRC, "..", "scripts", "build-app-icons.mjs"), "utf8");
+  assert.match(script, /cpSync\(androidDir, androidResDir, \{ recursive: true, force: true \}\);/);
+  const resizeCall = 'resizePng(join(androidDir, "mipmap-xhdpi", name), join(androidDir, "mipmap-hdpi", name), 72, 72);';
+  assert.ok(script.includes(resizeCall));
+  const withoutResize = script.replace(resizeCall, "");
+  assert.notEqual(withoutResize, script, "hdpi 归一化 fixture 没替换成功");
+  assert.equal(withoutResize.includes(resizeCall), false, "删掉 hdpi 归一化后判据仍为绿");
+  assert.match(script, /execFileSync\(process\.execPath, \[tauriCli, "icon", input, "-o", output\]/);
+  assert.match(script, /execFileSync\(process\.execPath, \[join\(root, "scripts", "archive", "flatten-ios-icons\.mjs"\)\]/);
+  const broken = script.replace('execFileSync(process.execPath, [join(root, "scripts", "archive", "flatten-ios-icons.mjs")]', "");
+  assert.notEqual(broken, script, "fixture 没替换成功 ⇒ 这条在测空气");
+  assert.doesNotMatch(broken, /execFileSync\(process\.execPath, \[join\(root, "scripts", "archive", "flatten-ios-icons\.mjs"\)\]/);
 });
 
 test("PG-05 「传输队列」改名与图标：中英文与入口一起换，旧名不许回流", () => {

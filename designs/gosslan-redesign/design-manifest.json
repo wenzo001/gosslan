@@ -236,13 +236,15 @@
     "mark": "brand/xiaoyuan-mark.svg",
     "appIconMaster": "brand/app-icon-light.svg",
     "appIconMacos": "brand/app-icon-macos.svg",
+    "appIconRounded": "brand/app-icon-rounded.svg",
     "appIconIos": "brand/app-icon-ios.svg",
     "appIconAndroid": "brand/app-icon-android.svg",
+    "appIconDark": "brand/app-icon-dark.svg",
     "appIconTinted": "brand/app-icon-tinted.svg",
     "appIconPng": "brand/png/",
     "interfaceIcons": "brand/icons.svg",
     "tauriIcons": "src-tauri/icons/",
-    "tauriIconCommand": "replace src-tauri/icons/icon.png with the 1024 master, then run npm run icon"
+    "tauriIconCommand": "run npm run icon to regenerate all platform icons from the brand SVGs"
   },
   "verification": {
     "commands": ["npm test", "npm run test:ui-runtime", "npm run verify:full"],

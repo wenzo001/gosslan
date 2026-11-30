@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none" role="img" aria-label="Gosslan 小院 tinted icon">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" role="img" aria-label="Gosslan 小院 tinted icon">
   <rect width="1024" height="1024" fill="#E5E6EB"/>
-  <path d="M342 944V640a170 170 0 0 1 340 0v304Z" fill="#1F2329"/>
-  <path d="M512 470v-50" stroke="#1F2329" stroke-width="28" stroke-linecap="round"/>
-  <path d="M512 442c-48 0-76-24-76-62 45 0 76 21 76 62Z" fill="#1F2329"/>
-  <path d="M512 416c48 0 76-24 76-62-45 0-76 21-76 62Z" fill="#1F2329"/>
+  <path d="M526 398C522 348 512 318 498 292" stroke="#1F2329" stroke-width="56" stroke-linecap="round"/>
+  <path d="M510 348C452 360 402 330 396 282C448 264 502 294 510 348Z" fill="#1F2329"/>
+  <path d="M520 322C516 262 568 218 634 222C640 280 582 324 520 322Z" fill="#1F2329"/>
+  <path fill-rule="evenodd" d="M292 830V612C292 476 386 382 512 382C638 382 732 476 732 612V830H584V676C584 626 552 594 512 594C472 594 440 626 440 676V830H292Z" fill="#1F2329"/>
 </svg>

@@ -139,7 +139,7 @@
 
 - 界面图标：按 IconSet.dc.html 与 brand/icons.svg 建本地图标注册表；桌面/移动/窗口共用一套 path，尺寸 rail 23 / tab 21 / header 20 / inline 16；16px 描边 1.8；点击热区 ≥44。
 - 收藏改书签，设置改两条滑杆；清理 lucide 混用。
-- 应用图标：用 brand/app-icon-light.svg（或 png/app-icon-1024.png）替换 src-tauri/icons/icon.png 后跑 npm run icon，生成 icns/ico/各尺寸；iOS 上架图需去 alpha。
+- 应用图标：以 brand/app-icon-light.svg 的 D3.2 为唯一视觉源，直接运行 npm run icon，生成 Apple 方形母版、Windows 圆角 ICO、Android 三层与各尺寸；脚本自动同步 Android 工程资源并去掉 iOS alpha。
 - 不改业务逻辑；完成后列出替换的图标、生成的文件、未替换的旧图标。
 ```
 

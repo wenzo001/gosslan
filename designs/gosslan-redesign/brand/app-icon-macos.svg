@@ -1,7 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none" role="img" aria-label="Gosslan 小院 macOS 应用图标">
-  <rect width="1024" height="1024" rx="229" fill="#2F6BFF"/>
-  <path d="M342 944V640a170 170 0 0 1 340 0v304Z" fill="#FFF8EA"/>
-  <path d="M512 470v-50" stroke="#07C160" stroke-width="28" stroke-linecap="round"/>
-  <path d="M512 442c-48 0-76-24-76-62 45 0 76 21 76 62Z" fill="#07C160"/>
-  <path d="M512 416c48 0 76-24 76-62-45 0-76 21-76 62Z" fill="#07C160"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" role="img" aria-label="Gosslan 小院 macOS 应用图标">
+  <defs>
+    <linearGradient id="door" x1="354" y1="404" x2="680" y2="830" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFDF7"/>
+      <stop offset=".52" stop-color="#FFF8EA"/>
+      <stop offset="1" stop-color="#DDC9A7"/>
+    </linearGradient>
+    <radialGradient id="opening" cx="0" cy="0" r="1" gradientTransform="translate(512 680) rotate(90) scale(178 96)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#071A50"/>
+      <stop offset=".52" stop-color="#12368F"/>
+      <stop offset="1" stop-color="#2C53C2"/>
+    </radialGradient>
+    <linearGradient id="innerShade" x1="512" y1="594" x2="512" y2="774" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#05163F" stop-opacity=".88"/>
+      <stop offset="1" stop-color="#05163F" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="#2450D6"/>
+  <path d="M526 398C522 348 512 318 498 292" stroke="#07C160" stroke-width="56" stroke-linecap="round"/>
+  <path d="M510 348C452 360 402 330 396 282C448 264 502 294 510 348Z" fill="#07C160"/>
+  <path d="M520 322C516 262 568 218 634 222C640 280 582 324 520 322Z" fill="#07C160"/>
+  <path d="M440 830V676C440 626 472 594 512 594C552 594 584 626 584 676V830H440Z" fill="url(#opening)"/>
+  <path d="M440 830V676C440 626 472 594 512 594C552 594 584 626 584 676V830H440Z" fill="url(#innerShade)"/>
+  <path fill-rule="evenodd" d="M292 830V612C292 476 386 382 512 382C638 382 732 476 732 612V830H584V676C584 626 552 594 512 594C472 594 440 626 440 676V830H292Z" fill="url(#door)"/>
 </svg>

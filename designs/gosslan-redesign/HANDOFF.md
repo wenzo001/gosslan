@@ -138,10 +138,10 @@
 
 ### 4.5 应用图标
 
-- 母版：`brand/app-icon-light.svg`（1024 满版蓝底 + 奶油拱门 + 绿苗）。
-- 平台：`app-icon-macos.svg`（22.37% 圆角）、`app-icon-ios.svg`（满版方图）、`app-icon-android.svg`（66% 安全区）、`app-icon-tinted.svg`。
+- 母版：`brand/app-icon-light.svg`（D3.2，1024 满版蓝底 + 奶油拱门 + 绿苗）。
+- 平台：`app-icon-macos.svg` / `app-icon-ios.svg`（Apple 方形不透明母版）、`app-icon-rounded.svg`（Windows 连续圆角）、`app-icon-android.svg`（66% 安全区）、`app-icon-tinted.svg`。
 - 尺寸梯：`brand/png/app-icon-16/32/64/128/256/512/1024.png`。
-- Tauri 打包图标：`src-tauri/icons/`。替换 `src-tauri/icons/icon.png` 为 1024 母版后跑 `npm run icon`，会生成各平台尺寸；iOS 上架图需按 Apple 要求去掉 alpha 通道。
+- Tauri 打包图标：`src-tauri/icons/`。运行 `npm run icon` 从品牌 SVG 生成各平台尺寸，脚本自动同步 Android 工程资源并去掉 iOS 上架图 alpha。
 - 现有 `tauri.conf.json` 的 `bundle.icon` 指向 `icons/32x32.png`、`128x128.png`、`icon.icns`、`icon.ico`，生成后不要漏掉这些文件。
 
 ---

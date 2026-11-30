@@ -158,8 +158,8 @@ Pulse 保留 v1 的信息架构与功能闭环，但不再用「设计感」压�
 - **标记（无表情）**：导航、角标、App 图标、16–32px。
 - **吉祥物（有表情）**：眼睛和微笑放在奶油门洞里，用于空态、欢迎页、成功/离线/出错，72–120px。
 - 16px 时去掉表情，小苗收成绿点；状态只改身体/表情/小徽标，不改变轮廓；出错时身体仍为蓝色，红点只做提示。
-- 应用图标：1024 满版蓝底 + 奶油拱门 + 绿苗；macOS 22.37% 连续圆角、iOS/Windows 满版、Android 66% 安全区、Tinted 单色。桌面/移动/各窗口共用同一图案。
-- 源文件在 `designs/gosslan-redesign/brand/`：`xiaoyuan-mark.svg`、`xiaoyuan-mascot.svg`、`app-icon-light.svg`、`app-icon-dark.svg`、`app-icon-macos.svg`、`app-icon-ios.svg`、`app-icon-android.svg`、`app-icon-tinted.svg` 与 `png/` 尺寸梯。
+- 应用图标：D3.2「清晰深景」，1024 方形不透明母版；Apple 由系统应用圆角，Windows 使用连续圆角母版，Android 前景位于 66% 安全区，Tinted 单色。桌面/移动/各窗口共用同一图案。
+- 源文件在 `designs/gosslan-redesign/brand/`：`xiaoyuan-mark.svg`、`xiaoyuan-mascot.svg`、`app-icon-light.svg`、`app-icon-dark.svg`、`app-icon-macos.svg`、`app-icon-ios.svg`、`app-icon-rounded.svg`、`app-icon-android.svg`、`app-icon-tinted.svg` 与 `png/` 尺寸梯。
 
 ---
 

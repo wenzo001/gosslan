@@ -10,12 +10,11 @@
  * 于是上传时必然被挡下来。iOS 侧不需要圆角/透明 —— 系统自己会按 squircle 遮罩裁切。
  *
  * ## 用法
- * 重新生成图标后（`npm run tauri icon src-tauri/icons/icon-source.png`）跑一次：
+ * `npm run icon` 会自动调用本脚本；单独重建 iOS 图标后也可执行：
  *
  *     node scripts/archive/flatten-ios-icons.mjs
  *
- * ⚠️ 本脚本已归档到 `scripts/archive/`，但**上线前仍需执行**：重新生成 iOS 图标后
- * 必须跑一次，否则 App Store Connect 会因为 alpha 通道拒收。
+ * 本脚本已归档到 `scripts/archive/`，但仍是 iOS 图标生成链的一部分。
  *
  * 它只做两件事：解 PNG（8 位、非交错）→ 白底合成 → 写成不透明 RGB PNG。
  * 尺寸与像素颜色都不变（alpha≥254 时合成结果与原色几乎逐位相同），
