@@ -11,6 +11,7 @@ import {
   checkAnonymous,
   compareVersions,
   giteeDownloadUrl,
+  GITEE_MAX_BYTES,
   prunePlan,
   redact,
   setToken,
@@ -120,7 +121,7 @@ test("Gitee 清单：版本不一致、缺桌面平台必须拒绝；Android 可
   for (const p of REQUIRED_PLATFORMS) assert.ok(noAndroid.platforms[p]?.url);
 });
 
-test("跳过策略：Gitee 只承载 Win/Mac 正常版（≤10MB）与 Android APK（≤20MB）", () => {
+test("跳过策略：Gitee 只承载 Win/Mac 正常版与 Android APK（统一 ≤20MB）", () => {
   const MB = 1024 * 1024;
   assert.match(String(skipReason("latest.json", 100)), /固定清单/);
   assert.match(
@@ -145,9 +146,12 @@ test("跳过策略：Gitee 只承载 Win/Mac 正常版（≤10MB）与 Android A
     String(skipReason("gosslan-7.4.2-arm64-v8a-release.apk", 21 * MB)),
     /20MB/,
   );
+  assert.equal(skipReason("Gosslan_7.4.2_x64-setup.exe", 11 * MB), null, "桌面也统一按 20MB");
+  assert.equal(skipReason("Gosslan_7.4.2_x64-setup.exe", GITEE_MAX_BYTES), null, "恰好 20MB 放行");
+  assert.equal(skipReason("gosslan-7.4.2-arm64-v8a-release.apk", GITEE_MAX_BYTES), null);
   assert.match(
-    String(skipReason("Gosslan_7.4.2_x64-setup.exe", 11 * MB)),
-    /10MB/,
+    String(skipReason("Gosslan_7.4.2_x64-setup.exe", GITEE_MAX_BYTES + 1)),
+    /20MB/,
   );
   // 白名单之外的一律不传（不再有「100MB 以内都传」那一档）
   assert.match(String(skipReason("big.bin", 100 * MB + 1)), /不在 Gitee 承载白名单/);
@@ -155,7 +159,7 @@ test("跳过策略：Gitee 只承载 Win/Mac 正常版（≤10MB）与 Android A
 
 test("桌面包超限时宁可失败，也不许清单指向 Gitee 的 404", () => {
   // v7.4.2 的形态：清单先推进、包没传上去 ⇒ 客户端「有更新」但下载 404。
-  // 现在即使某个桌面包涨到 >10MB 被白名单排除，也要在**提交清单之前**显式失败。
+  // 现在即使某个桌面包涨到 >20MB 被白名单排除，也要在**提交清单之前**显式失败。
   const src = readFileSync(new URL("./sync-gitee.mjs", import.meta.url), "utf8");
   assert.match(
     src,
@@ -167,6 +171,16 @@ test("桌面包超限时宁可失败，也不许清单指向 Gitee 的 404", () 
     /for \(const p of REQUIRED_PLATFORMS\) \{\s*const src = githubManifest/.test(src),
     true,
     "核对必须覆盖 REQUIRED_PLATFORMS 全部四个平台",
+  );
+});
+
+test("配额清理必须前移到 prepare，不能等全部上传成功后的 finalize", () => {
+  const src = readFileSync(new URL("./sync-gitee.mjs", import.meta.url), "utf8");
+  const prepare = src.slice(src.indexOf('if (mode === "prepare")'), src.indexOf('if (mode !== "finalize")'));
+  assert.match(prepare, /await pruneOldReleases\(repo, tag, keep, dryRun\)/);
+  assert.ok(
+    prepare.indexOf("await pruneOldReleases") < prepare.indexOf('console.log(`prepare 完成'),
+    "先清理再宣告 prepare 完成，后续 upload 才有空间",
   );
 });
 

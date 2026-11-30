@@ -12,12 +12,12 @@ name: Sync release to Gitee
 # 为什么要拆成 prepare / upload(分片) / finalize：
 # - 现场（2026-11-07 演练 v5.18.78）：GitHub runner 直连 Gitee 上传约 10KB/s，
 #   单个 release 74MB 串行要两个多小时；单进程 4 路并发只到 ~15KB/s，是 per-IP 限速。
-# - 所以上传按文件下标分片给 5 个 job（不同 runner IP），每个分片再并发 3 路；
-#   建 release、提交清单、匿名校验、清理各自只做一次。
+# - 所以上传按文件大小分片给 4 个 job（不同 runner IP），每个分片串行上传；
+#   建 release、提交清单、匿名校验各做一次；旧 release 在 prepare 先清理。
 #
 # 安全：
 # - GITEE_TOKEN 只从 secret 读，第一步就 ::add-mask::，脚本任何错误都会把 token 替换成 ***；
-# - Gitee 只承载 **Windows/macOS 正常版（≤10MB）与 Android APK（≤20MB）**；WebView2 内置包
+# - Gitee 只承载 **Windows/macOS 正常版（≤20MB）与 Android APK（≤20MB）**；WebView2 内置包
 #   （177–189MB）与 Linux 包（AppImage/deb）只走 GitHub。单版 Gitee 占用约 75MB，
 #   keep=3 约 225MB，远低于仓库 1G 配额；当前 tag 永不进入清理清单。
 #
@@ -26,7 +26,7 @@ name: Sync release to Gitee
 # finalize 先提交 latest.json 再校验，客户端看到「有更新」却下载 404。现在：
 # - 白名单由 `sync-gitee.mjs::skipReason` 单点定义，下载预筛与上传共用；
 # - 成功判据只看 4 个桌面正常版 + Android APK；Linux/WebView2 缺失不判红；
-# - finalize 先验资产、后提交清单，失败时保留上一版。
+# - finalize 先验资产、后提交清单，失败时保留上一版；prepare 先按 keep 清理旧 release 再上传。
 #
 # 历史上 4 路并发是探针验证过的上限（单路 7.8MB 18KB/s；4 路全部 201）；分片数不要调大。
 
@@ -146,7 +146,7 @@ jobs:
           done
           jq -r '.assets[] | [.id, .name, .size] | @tsv' /tmp/release.json > /tmp/assets.tsv
           # 与 sync-gitee.mjs 的 skipReason 共用同一份白名单：只下载 Gitee 承载的
-          # Win/Mac 正常版（≤10MB）、Android APK（≤20MB）与签名；Linux/WebView2 不拉。
+          # Win/Mac 正常版（≤20MB）、Android APK（≤20MB）与签名；Linux/WebView2 不拉。
           node --input-type=module -e '
             import fs from "node:fs";
             import { skipReason } from "./scripts/sync-gitee.mjs";
@@ -178,7 +178,7 @@ jobs:
   upload:
     needs: prepare
     runs-on: ubuntu-latest
-    # 白名单后单版只有 ~75MB（Win/Mac 正常版 + Android APK），4 片串行约 20 分钟；
+    # 先清理旧 release 腾配额，再上传；保留当前 tag 与最近 keep-1 个版本。
     # 留 90 分钟给 Gitee 限速抖动。
     timeout-minutes: 90
     strategy:
@@ -225,7 +225,7 @@ jobs:
           done
           jq -r '.assets[] | [.id, .name, .size] | @tsv' /tmp/release.json > /tmp/assets.tsv
           # 与 sync-gitee.mjs 的 skipReason 共用同一份白名单：只下载 Gitee 承载的
-          # Win/Mac 正常版（≤10MB）、Android APK（≤20MB）与签名；Linux/WebView2 不拉。
+          # Win/Mac 正常版（≤20MB）、Android APK（≤20MB）与签名；Linux/WebView2 不拉。
           node --input-type=module -e '
             import fs from "node:fs";
             import { skipReason } from "./scripts/sync-gitee.mjs";
@@ -297,7 +297,7 @@ jobs:
           done
           jq -r '.assets[] | [.id, .name, .size] | @tsv' /tmp/release.json > /tmp/assets.tsv
           # 与 sync-gitee.mjs 的 skipReason 共用同一份白名单：只下载 Gitee 承载的
-          # Win/Mac 正常版（≤10MB）、Android APK（≤20MB）与签名；Linux/WebView2 不拉。
+          # Win/Mac 正常版（≤20MB）、Android APK（≤20MB）与签名；Linux/WebView2 不拉。
           node --input-type=module -e '
             import fs from "node:fs";
             import { skipReason } from "./scripts/sync-gitee.mjs";

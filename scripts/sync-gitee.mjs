@@ -27,10 +27,8 @@ import { fileURLToPath } from "node:url";
 import { REQUIRED_PLATFORMS } from "./updater-manifest.mjs";
 
 const API = "https://gitee.com/api/v5";
-/** Gitee 只承载「桌面正常版」：Windows/macOS 的自动更新包都在 10MB 以内。 */
-export const GITEE_DESKTOP_MAX_BYTES = 10 * 1024 * 1024;
-/** Android APK 13–18MB，必须留在 Gitee，否则国内 Android 更新只能走 GitHub。 */
-export const GITEE_ANDROID_MAX_BYTES = 20 * 1024 * 1024;
+/** 安装包与 APK 共用 20MB 上限，避免桌面与 Android 两套阈值漂移。 */
+export const GITEE_MAX_BYTES = 20 * 1024 * 1024;
 const DEFAULT_KEEP = 3;
 const REQUIRED_ANDROID_PLATFORMS = ["android-aarch64", "android-armv7"];
 const MANIFEST_PATH = "updates/latest.json";
@@ -69,7 +67,7 @@ export function androidPlatformFor(name) {
  * Gitee 承载白名单（2026-11-27 用户拍板）。返回跳过原因，`null` 表示要上传。
  *
  * 只镜像：
- * - Windows / macOS **正常版**（≤10MB）：`*-setup.exe`、`*.app.tar.gz`、`*.dmg`；
+ * - Windows / macOS **正常版**（≤20MB）：`*-setup.exe`、`*.app.tar.gz`、`*.dmg`；
  * - Android APK（≤20MB）：13–18MB 的包必须留在 Gitee，否则国内 Android 更新只能走 GitHub；
  * - 对应的 `.sig` / `.sha256` 跟随主文件。
  *
@@ -91,12 +89,12 @@ export function skipReason(name, size) {
       : name;
 
   if (isDesktopNormal(base)) {
-    return size <= GITEE_DESKTOP_MAX_BYTES
+    return size <= GITEE_MAX_BYTES
       ? null
-      : `桌面正常版 ${(size / 1048576).toFixed(1)}MB 超过 Gitee 10MB 上限，只走 GitHub`;
+      : `桌面正常版 ${(size / 1048576).toFixed(1)}MB 超过 Gitee 20MB 上限，只走 GitHub`;
   }
   if (isAndroidApk(base)) {
-    return size <= GITEE_ANDROID_MAX_BYTES
+    return size <= GITEE_MAX_BYTES
       ? null
       : `Android APK ${(size / 1048576).toFixed(1)}MB 超过 Gitee 20MB 上限，只走 GitHub`;
   }
@@ -349,6 +347,22 @@ async function ensureRelease(repo, tag, branch, body) {
   return updated;
 }
 
+async function pruneOldReleases(repo, tag, keep, dryRun) {
+  const releases = await listAll(`/repos/${repo}/releases`);
+  const plan = prunePlan(releases, tag, keep);
+  console.log(`保留策略：最近 ${keep} 个 release，当前 ${tag} 永不删除`);
+  for (const r of plan.keep) console.log(`  保留 ${r.tag_name}（${r.created_at ?? "?"}）`);
+  for (const r of plan.remove) {
+    console.log(`  ${dryRun ? "[dry-run] 将删除" : "删除"} ${r.tag_name}（id ${r.id}，${r.created_at ?? "?"}）`);
+  }
+  if (!dryRun) {
+    for (const r of plan.remove) {
+      await api("DELETE", `/repos/${repo}/releases/${r.id}`);
+    }
+  }
+  return plan;
+}
+
 /**
  * 附件上传走 `curl`，不走 `fetch`。
  *
@@ -489,7 +503,7 @@ async function verifyPublic({ repo, tag, manifest, assetsDir }) {
 /**
  * **Gitee 白名单逐个文件对齐**（2026-11-27 策略调整）。
  *
- * 只核 `skipReason === null` 的文件：Win/Mac 正常版（≤10MB）+ Android APK（≤20MB）
+ * 只核 `skipReason === null` 的文件：Win/Mac 正常版（≤20MB）+ Android APK（≤20MB）
  * 及其签名。Linux 包、WebView2 内置包明确只走 GitHub，缺失不算失败，只记账。
  * 清单 `latest.json` 在 Gitee 是 commit 不是附件，跳过。
  */
@@ -628,7 +642,7 @@ async function main(argv) {
     else uploads.push(f);
   }
 
-  // 清单里的四个桌面平台必须**都在承载集合里**：包一旦超过 10MB 被白名单排除，
+  // 清单里的四个桌面平台必须**都在承载集合里**：包一旦超过 20MB 被白名单排除，
   // 清单还指向 Gitee 就等于把 404 推给客户端（v7.4.2 的形态）。这里提前失败，
   // 并说清是哪个包超限，而不是等到 finalize 的匿名 404 才红。
   const uploadNames = new Set(uploads.map((f) => f.name));
@@ -638,7 +652,7 @@ async function main(argv) {
     const name = basenameFromUrl(src);
     if (!uploadNames.has(name)) {
       throw new Error(
-        `桌面平台 ${p} 的包 ${name} 不在 Gitee 承载集合（超过 10MB？），清单不能指向 Gitee`,
+        `桌面平台 ${p} 的包 ${name} 不在 Gitee 承载集合（超过 20MB？），清单不能指向 Gitee`,
       );
     }
   }
@@ -660,7 +674,7 @@ async function main(argv) {
   // 无论本轮有没有跳过文件，都在 Gitee release 说明里写清承载范围 ——
   // CI 的下载预筛已经把 Linux/WebView2 排除了，`skipped` 在 CI 里通常是空的。
   const skippedNote =
-    "\n\n> Gitee 仅镜像 Windows/macOS 正常版（≤10MB）与 Android APK（≤20MB）；" +
+    "\n\n> Gitee 仅镜像 Windows/macOS 正常版（≤20MB）与 Android APK（≤20MB）；" +
     "Linux 包与 WebView2 内置版请从 GitHub Release 下载。";
   const body =
     `${String(githubManifest.notes ?? "").trim()}\n\n---\n\n` +
@@ -669,6 +683,9 @@ async function main(argv) {
   const release = await ensureRelease(repo, tag, branch, body);
 
   if (mode === "prepare") {
+    // 必须先腾空间再上传：旧版附件把 1GB 配额占满后，Gitee 会拒绝所有新二进制，
+    // 而 finalize 又依赖上传成功，把清理放在那里会形成永远无法自愈的死锁。
+    await pruneOldReleases(repo, tag, keep, dryRun);
     console.log(`prepare 完成：release ${tag}（id ${release.id}）就绪`);
     return;
   }
@@ -783,18 +800,7 @@ async function main(argv) {
   );
   await verifyPublic({ repo, tag, manifest, assetsDir });
 
-  const releases = await listAll(`/repos/${repo}/releases`);
-  const plan = prunePlan(releases, tag, keep);
-  console.log(`保留策略：最近 ${keep} 个 release，当前 ${tag} 永不删除`);
-  for (const r of plan.keep) console.log(`  保留 ${r.tag_name}（${r.created_at ?? "?"}）`);
-  for (const r of plan.remove) {
-    console.log(`  ${dryRun ? "[dry-run] 将删除" : "删除"} ${r.tag_name}（id ${r.id}，${r.created_at ?? "?"}）`);
-  }
-  if (!dryRun) {
-    for (const r of plan.remove) {
-      await api("DELETE", `/repos/${repo}/releases/${r.id}`);
-    }
-  }
+  const plan = await pruneOldReleases(repo, tag, keep, dryRun);
 
   console.log(
     `完成：${tag} 已同步到 Gitee；上传 ${uploads.length}，跳过 ${skipped.length}，清理 ${dryRun ? "0（dry-run）" : plan.remove.length}`,

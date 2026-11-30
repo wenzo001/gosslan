@@ -14,6 +14,10 @@
 
 ## [Unreleased]
 
+### 修复：Gitee 发布同步
+- 旧 Release 清理前移到 `prepare`，先腾出附件配额再上传，避免占满 1GB 后二进制全部被拒且无法自愈。
+- Windows/macOS 正常版与 Android APK 统一按 20MB 上限同步；Linux 与 WebView2 内置包仍只走 GitHub。
+
 ## [7.7.1] - 2026-11-29
 
 ### 修复：CI Rust 工具链兼容

@@ -94,7 +94,7 @@
    然后才 `--draft=false` 发布，最后用公开 URL 校验 200 与四平台齐全。
    草稿对 `releases/tags/<tag>` 会 404，所以这一步全程用列表 API 按 release id 读写。
 5. **Gitee 镜像**（`updater-manifest.yml` → `sync-gitee` job，或手工 `sync-gitee.yml`）：
-   - 只承载 **Windows/macOS 正常版（≤10MB）与 Android APK（≤20MB）**；WebView2 内置包
+   - 只承载 **Windows/macOS 正常版与 Android APK（统一 ≤20MB）**；WebView2 内置包
      （177–189MB）与 Linux 包（AppImage/deb）**只走 GitHub**，减少 Gitee 存储与上传压力；
    - 从 GitHub Release 只下载白名单内的资产（`sync-gitee.mjs::skipReason` 单点定义，
      下载预筛与上传共用同一份判据）；
@@ -106,6 +106,8 @@
      全部通过才把结果提交到固定路径 `updates/latest.json`（`master` 分支）；
      校验失败保留上一版清单，客户端最多「暂无更新」，不会拿到 404；
    - 完整下载一个桌面产物与一个 APK 并比对 sha256；
+   - 在 `prepare` 先按保留数清理旧 release，再上传新附件；避免历史附件占满 1GB 配额后，
+     新二进制全部被拒、而依赖上传成功的 `finalize` 永远走不到清理；
    - 清理更早的 Gitee release，只保留最近 `keep` 个（默认 3），**当前 tag 永不删**。
 6. 校验：
    ```bash
@@ -151,8 +153,8 @@ Gitee 侧的 `scripts/sync-gitee.mjs` 不重新生成桌面清单，而是**复�
 - `latest.json` 本身不重复上传为 release 附件，只提交固定路径；
 - 单元判据：`node --test scripts/sync-gitee.test.ts`。
 
-执行结构是 `prepare` → `upload`×5（matrix，每个分片一个独立 runner IP，片内 3 路并发）→
-`finalize`。原因：现场实测 GitHub runner 到 Gitee 上传被限速在 ~10KB/s，单 job 串行 74MB
+执行结构是 `prepare`（建 release 并先清理旧版）→ `upload`×4（matrix，每个分片一个独立 runner IP，
+片内串行）→ `finalize`。原因：现场实测 GitHub runner 到 Gitee 上传被限速在 ~10KB/s，单 job 串行 74MB
 要两个多小时，必定超过 job 超时。`GET/DELETE/PATCH` 遇 TLS 中断或 502-504 会重试 3 次；
 重跑时先匿名 HEAD 比对 `content-length`，已完整的附件直接跳过，不会把整包重传一遍。
 
@@ -161,12 +163,15 @@ Gitee 侧的 `scripts/sync-gitee.mjs` 不重新生成桌面清单，而是**复�
 - **单附件 100MB / 仓库附件总量 1G**（Gitee Help）。白名单收紧后单版约 **75MB**
   （Win/Mac 正常版约 43.5MB + Android APK 约 31MB），默认保留最近 3 个约 225MB，
   远低于 1G；GitHub 全量保留。
+- 2026-11-29 现场：历史同步失败使 `keep=3` 长期未执行，11 个 Release 附件累计约 **1.071GB**，
+  超出配额；小签名文件可传、6–20MB 二进制全部 HTTP 400。因此清理必须在 `prepare` 完成，
+  不能放在依赖上传成功的 `finalize`。
 - 清理前会打印完整 dry-run 计划；当前 tag 的 release 被硬编码排除，固定清单在仓库分支上，
   不在 release 附件里，所以清理不会碰 `latest.json`。
 - `workflow_dispatch` 默认 `dry_run=true`：**只跳过清理**，镜像、上传与清单提交照常执行；
   要真正删旧 release 时必须显式传 `dry_run=false`，并先看一遍 dry-run 打印的删除计划。
 - **只走 GitHub、Gitee 不承载**：WebView2 内置档（`*-webview2-bundled.exe`，177–189MB）、
-  Linux AppImage/deb、以及任何超过白名单上限（桌面 10MB / APK 20MB）的包。
+  Linux AppImage/deb、以及任何超过 20MB 上限的包。
   它们本来也不进入桌面更新清单；WebView2 档用户需手动从 GitHub 更新。
 
 ## 5. 过渡版本与老用户
