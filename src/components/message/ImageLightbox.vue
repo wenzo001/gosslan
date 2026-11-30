@@ -4,11 +4,11 @@ import Icon from "@/components/ui/Icon.vue";
    `tabindex="-1"`，只用于把焦点接进来），焦点指示由内部条目/控件承担；
    给整块容器画 2px 环在全屏遮罩/弹出菜单上只会变成噪声。
    ⇒ 按 `designGuards` ⑦ 的约定，用文件级逃生阀显式声明，而不是靠"没人发现"。 */
-import { clampScale, lightboxNavigation, pinchScale, swipeDirection } from "@/utils/lightboxGestures";
+import { clampScale, keepThumbVisible, lightboxNavigation, pinchScale, swipeDirection, thumbScrollLeft, wheelScrollDelta } from "@/utils/lightboxGestures";
 import { flipTransform, type ImageRect } from "@/utils/imageZoom";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useEventListener } from "@vueuse/core";
 import { FocusScope, DropdownMenuItem } from "reka-ui";
 import ContextMenu from "@/components/ContextMenu.vue";
@@ -293,6 +293,53 @@ function loadThumbWindow() {
 }
 
 watch([() => props.open, galleryKey, () => props.index], () => void loadThumbWindow(), { immediate: true });
+
+const thumbStripRef = ref<HTMLElement | null>(null);
+const activeThumbRef = ref<HTMLElement | null>(null);
+
+function setThumbStripRef(el: unknown) {
+  thumbStripRef.value = el instanceof HTMLElement ? el : null;
+}
+
+function setActiveThumbRef(el: unknown, index: number) {
+  if (index === props.index) activeThumbRef.value = el instanceof HTMLElement ? el : null;
+}
+
+/** 缩略图条自己消费滚轮：横向滚动列表，绝不冒泡成图片缩放。 */
+function onThumbWheel(e: WheelEvent) {
+  e.preventDefault();
+  e.stopPropagation();
+  const strip = thumbStripRef.value;
+  if (!strip) return;
+  const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
+  if (max === 0) return;
+  const delta = wheelScrollDelta(e.deltaX, e.deltaY, e.deltaMode, strip.clientWidth);
+  if (delta !== 0) strip.scrollLeft = thumbScrollLeft(strip.scrollLeft, delta, max);
+}
+
+/** 切图后只做最小滚动，把当前缩略图留在可视区内。 */
+async function revealActiveThumb() {
+  await nextTick();
+  const strip = thumbStripRef.value;
+  const thumb = activeThumbRef.value;
+  if (!props.open || !strip || !thumb) return;
+  const s = strip.getBoundingClientRect();
+  const t = thumb.getBoundingClientRect();
+  const next = keepThumbVisible({
+    current: strip.scrollLeft,
+    max: Math.max(0, strip.scrollWidth - strip.clientWidth),
+    padding: 12,
+    thumbStart: t.left,
+    thumbEnd: t.right,
+    viewportStart: s.left,
+    viewportEnd: s.right,
+  });
+  if (Math.abs(next - strip.scrollLeft) > 0.5) strip.scrollLeft = next;
+}
+
+watch([() => props.open, () => props.index, () => props.images.length], () => {
+  if (props.open) void revealActiveThumb();
+}, { flush: "post" });
 
 /**
  * 打开/关闭的 FLIP 缩放（用户 2026-11-05：「点图片应该放大缩小，现在只有一下位移感」）。
@@ -1065,13 +1112,16 @@ useEventListener(window, "keydown", onKey);
           v-if="hasMultiple"
           class="absolute inset-x-0 bottom-0 z-[6] flex items-center gap-2 overflow-x-auto px-4 pt-1"
           :style="{ paddingBottom: 'calc(var(--gosslan-inset-bottom, 0px) + 0.75rem)' }"
+          :ref="setThumbStripRef"
           data-lightbox-bottom
           @pointerdown.stop
           @click.stop
+          @wheel="onThumbWheel"
         >
           <button
             v-for="(img, i) in images"
             :key="i"
+            :ref="(el) => setActiveThumbRef(el, i)"
             type="button"
             class="tap-safe flex h-[62px] w-[90px] shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-black/40 p-0.5 transition-colors"
             :class="i === index

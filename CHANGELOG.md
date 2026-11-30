@@ -14,6 +14,15 @@
 
 ## [Unreleased]
 
+## [7.8.0] - 2026-11-30
+
+### 新增：全平台 D3.2 图标
+- Windows、macOS、Android 与 iOS 统一切换到 D3.2 品牌图标，补齐圆角、深色、tinted 与 Android 单色层资源。
+- 图标生成链统一消费 light、iOS、macOS、rounded 与 Android 母版，并同步 Android 工程资源、去除 iOS alpha。
+
+### 修复：图片预览缩略图滚动
+- 鼠标停在多图预览底部时，滚轮只横向滚动缩略图列表，不再触发图片缩放；切图后当前缩略图自动滚入可视区。
+
 ### 修复：Gitee 发布同步
 - 旧 Release 清理前移到 `prepare`，先腾出附件配额再上传，避免占满 1GB 后二进制全部被拒且无法自愈。
 - Windows/macOS 正常版与 Android APK 统一按 20MB 上限同步；Linux 与 WebView2 内置包仍只走 GitHub。

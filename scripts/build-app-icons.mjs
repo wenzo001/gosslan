@@ -45,6 +45,25 @@ for (const name of ["ic_launcher.png", "ic_launcher_round.png"]) {
 cpSync(androidDir, androidResDir, { recursive: true, force: true });
 rmSync(join(androidResDir, "drawable", "ic_launcher_background.xml"), { force: true });
 rmSync(join(androidResDir, "drawable-v24", "ic_launcher_foreground.xml"), { force: true });
+
+const lightDir = mkdtempSync(join(tmpdir(), "gosslan-light-icon-"));
+try {
+  runIcon(join(brand, "app-icon-light.svg"), lightDir);
+  for (const size of [16, 32, 64, 128, 256, 512, 1024]) {
+    resizePng(join(lightDir, "ios", "AppIcon-512@2x.png"), join(brand, "png", `app-icon-${size}.png`), size, size);
+  }
+} finally {
+  rmSync(lightDir, { recursive: true, force: true });
+}
+
+const iosDir = mkdtempSync(join(tmpdir(), "gosslan-ios-icon-"));
+try {
+  runIcon(join(brand, "app-icon-ios.svg"), iosDir);
+  rmSync(join(outDir, "ios"), { recursive: true, force: true });
+  cpSync(join(iosDir, "ios"), join(outDir, "ios"), { recursive: true, force: true });
+} finally {
+  rmSync(iosDir, { recursive: true, force: true });
+}
 execFileSync(process.execPath, [join(root, "scripts", "archive", "flatten-ios-icons.mjs")], { cwd: root, stdio: "inherit" });
 
 const macDir = mkdtempSync(join(tmpdir(), "gosslan-mac-icon-"));

@@ -1398,10 +1398,11 @@ window.__probe = (() => {
     document.body.appendChild(host);
     const st = V.reactive({ open: true, index: 0 });
     window.__lbState = st;
-    const images = [
-      { dataSrc: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', name: 'one.gif' },
-      { dataSrc: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', name: 'two.gif' },
-    ];
+    const pixel = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    const images = Array.from({ length: 16 }, (_, i) => ({
+      dataSrc: pixel,
+      name: i === 0 ? 'one.gif' : i === 1 ? 'two.gif' : 'image-' + (i + 1) + '.gif',
+    }));
     const app = V.createApp({
       setup() {
         return () => V.h(mod.default, {
@@ -24932,6 +24933,55 @@ async function runLightbox(cdp, url) {
       && !!s.navShadow && s.navShadow !== "none",
     "底色 alpha>=0.3 且 box-shadow 不为 none",
     JSON.stringify({ navBg: s.navBg, navAlpha, navShadow: s.navShadow }));
+
+  const thumbWheelTarget = await cdp.eval(`(() => {
+    const bar = document.querySelector('[data-lightbox-bottom]');
+    const thumb = bar && bar.querySelector('[data-lightbox-thumb]');
+    if (!bar || !thumb) return null;
+    const r = thumb.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  })()`);
+  if (thumbWheelTarget) {
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel", x: thumbWheelTarget.x, y: thumbWheelTarget.y,
+      deltaX: 0, deltaY: 120, pointerType: "mouse",
+    });
+    await sleep(180);
+  }
+  const thumbWheel = await cdp.eval(`(() => {
+    const bar = document.querySelector('[data-lightbox-bottom]');
+    const zoom = document.querySelector('[data-lightbox-zoom]');
+    return {
+      scrollLeft: bar ? Math.round(bar.scrollLeft) : -1,
+      zoom: zoom ? zoom.textContent.trim() : '',
+      index: window.__lbState ? window.__lbState.index : -1,
+    };
+  })()`);
+  check("缩略图条滚轮：纵向滚动只横向移动列表，不放大图片、不切图",
+    !!thumbWheelTarget && thumbWheel.scrollLeft > 0 && thumbWheel.zoom === "100%" && thumbWheel.index === 0,
+    "scrollLeft>0 / zoom=100% / index=0", JSON.stringify(thumbWheel));
+
+  await cdp.eval("window.__lbState.index = 15");
+  await sleep(220);
+  const activeThumb = await cdp.eval(`(() => {
+    const bar = document.querySelector('[data-lightbox-bottom]');
+    const thumb = bar && bar.querySelector('[data-lightbox-thumb][aria-current="true"]');
+    if (!bar || !thumb) return null;
+    const b = bar.getBoundingClientRect();
+    const t = thumb.getBoundingClientRect();
+    return {
+      index: window.__lbState.index,
+      visible: t.left >= b.left - 0.5 && t.right <= b.right + 0.5,
+      scrollLeft: Math.round(bar.scrollLeft),
+      thumb: [Math.round(t.left), Math.round(t.right)],
+      bar: [Math.round(b.left), Math.round(b.right)],
+    };
+  })()`);
+  check("切到最后一张：当前缩略图自动滚入可视区",
+    !!activeThumb && activeThumb.index === 15 && activeThumb.visible && activeThumb.scrollLeft > 0,
+    "index=15 / active thumb visible / scrollLeft>0", JSON.stringify(activeThumb));
+  await cdp.eval("window.__lbState.index = 0");
+  await sleep(180);
 
   /*
    * 顶部让位**只许算一遍**（2026-10-20，用户报「移动端弹窗上方被刘海/状态栏压住」时

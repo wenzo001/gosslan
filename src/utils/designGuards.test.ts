@@ -9580,6 +9580,22 @@ test("PG-04 Apple 母版必须是 D3.2 方形不透明画布", () => {
   assert.match(appleSquareIconProblems(broken).join("\n"), /不得预先画圆角/);
 });
 
+test("PG-04 light/iOS 母版必须真实接入生成链，不能只是文档摆设", () => {
+  const script = readFileSync(join(PG_SRC, "..", "scripts", "build-app-icons.mjs"), "utf8");
+  const lightCall = 'runIcon(join(brand, "app-icon-light.svg"), lightDir);';
+  const iosCall = 'runIcon(join(brand, "app-icon-ios.svg"), iosDir);';
+  const iosCopy = 'cpSync(join(iosDir, "ios"), join(outDir, "ios"), { recursive: true, force: true });';
+  for (const anchor of [lightCall, iosCall, iosCopy]) assert.ok(script.includes(anchor), `缺接线：${anchor}`);
+  assert.match(script, /resizePng\(join\(lightDir, "ios", "AppIcon-512@2x\.png"\), join\(brand, "png", `app-icon-\$\{size\}\.png`\), size, size\)/);
+  assert.ok(
+    script.indexOf(iosCopy) < script.indexOf('join(root, "scripts", "archive", "flatten-ios-icons.mjs")'),
+    "iOS 母版产物必须先覆盖，再去 alpha",
+  );
+  const broken = script.replace(iosCall, "");
+  assert.notEqual(broken, script, "反例 fixture 没替换成功");
+  assert.equal(broken.includes(iosCall), false, "删掉 iOS 母版调用后判据仍为绿");
+});
+
 test("PG-04 Android 三层必须从 D3.2 派生并保留主题图标门洞", () => {
   const brand = join(PG_SRC, "..", "designs", "gosslan-redesign", "brand");
   const fg = readFileSync(join(brand, "app-icon-android-fg.svg"), "utf8");

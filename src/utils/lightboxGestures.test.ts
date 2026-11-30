@@ -4,9 +4,12 @@ import {
   MAX_SCALE,
   MIN_SCALE,
   clampScale,
+  keepThumbVisible,
   lightboxNavigation,
   pinchScale,
   swipeDirection,
+  thumbScrollLeft,
+  wheelScrollDelta,
 } from "./lightboxGestures.ts";
 
 test("缩放夹取：上下限与非法值", () => {
@@ -47,6 +50,30 @@ test("滑动切图：阈值、主轴与边界意图", () => {
   assert.equal(swipeDirection(-200, 0, 1), 1);
   // 非有限值不处理
   assert.equal(swipeDirection(Number.NaN, 0, 1), null);
+});
+
+test("缩略图滚轮：纵向滚轮转横向，并按行/页归一化", () => {
+  assert.equal(wheelScrollDelta(0, 120, 0, 800), 120);
+  assert.equal(wheelScrollDelta(-150, 120, 0, 800), -150, "横向主轴优先");
+  assert.equal(wheelScrollDelta(0, 3, 1, 800), 48);
+  assert.equal(wheelScrollDelta(0, 1, 2, 800), 800);
+  assert.equal(wheelScrollDelta(0, 0, 0, 800), 0);
+  assert.equal(wheelScrollDelta(Number.NaN, 120, 0, 800), 120, "坏轴不掩盖另一条有效轴");
+  assert.equal(wheelScrollDelta(Number.NaN, Number.NaN, 0, 800), 0);
+});
+
+test("缩略图滚动：夹在两端，不把越界滚轮传给图片缩放", () => {
+  assert.equal(thumbScrollLeft(100, 120, 500), 220);
+  assert.equal(thumbScrollLeft(450, 120, 500), 500);
+  assert.equal(thumbScrollLeft(20, -120, 500), 0);
+  assert.equal(thumbScrollLeft(20, 120, 0), 0);
+});
+
+test("当前缩略图：切图后自动滚入可视区，已在视口内不抖动", () => {
+  const base = { current: 100, max: 500, padding: 12 };
+  assert.equal(keepThumbVisible({ ...base, current: 50, thumbStart: 20, thumbEnd: 110, viewportStart: 100, viewportEnd: 500 }), 0);
+  assert.equal(keepThumbVisible({ ...base, thumbStart: 450, thumbEnd: 540, viewportStart: 100, viewportEnd: 500 }), 152);
+  assert.equal(keepThumbVisible({ ...base, thumbStart: 150, thumbEnd: 240, viewportStart: 100, viewportEnd: 500 }), 100);
 });
 
 test("灯箱导航：非循环，第一张/最后一张/单图各有边界反馈", () => {

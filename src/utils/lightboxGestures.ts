@@ -73,6 +73,51 @@ export function lightboxNavigation(index: number, delta: -1 | 1, count: number):
   return { next, boundary: null };
 }
 
+/** 把纵向滚轮转成缩略图条的横向位移；横向主轴优先，行/页模式归一化成像素。 */
+export function wheelScrollDelta(deltaX: number, deltaY: number, deltaMode = 0, viewportWidth = 1): number {
+  const x = Number.isFinite(deltaX) ? deltaX : 0;
+  const y = Number.isFinite(deltaY) ? deltaY : 0;
+  const raw = Math.abs(x) > Math.abs(y) ? x : y;
+  if (!Number.isFinite(raw) || raw === 0) return 0;
+  const unit = deltaMode === 1 ? 16 : deltaMode === 2 ? Math.max(1, viewportWidth) : 1;
+  return raw * unit;
+}
+
+function clampScroll(value: number, max: number): number {
+  const limit = Number.isFinite(max) ? Math.max(0, max) : 0;
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(limit, Math.max(0, value));
+}
+
+export function thumbScrollLeft(current: number, delta: number, max: number): number {
+  return clampScroll(current + delta, max);
+}
+
+/** 当前缩略图切出可视区时给出最小滚动量；完全可见时保持原样，避免来回抖。 */
+export function keepThumbVisible({
+  current,
+  max,
+  padding = 0,
+  thumbStart,
+  thumbEnd,
+  viewportStart,
+  viewportEnd,
+}: {
+  current: number;
+  max: number;
+  padding?: number;
+  thumbStart: number;
+  thumbEnd: number;
+  viewportStart: number;
+  viewportEnd: number;
+}): number {
+  const inset = Number.isFinite(padding) ? Math.max(0, padding) : 0;
+  let next = current;
+  if (thumbStart < viewportStart + inset) next -= viewportStart + inset - thumbStart;
+  else if (thumbEnd > viewportEnd - inset) next += thumbEnd - (viewportEnd - inset);
+  return clampScroll(next, max);
+}
+
 /** 触发切图的最小水平位移（px）。太小会与"轻微抖动"混淆，太大则觉得划不动。 */
 export const SWIPE_THRESHOLD = 60;
 
