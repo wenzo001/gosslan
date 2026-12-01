@@ -11988,7 +11988,12 @@ async function runStickers(cdp, url) {
           window.__stickerCalls.push(['list']);
           return rows.slice().sort((x, y) => y.sortAt - x.sortAt || y.id.localeCompare(x.id));
         }
-        if (cmd === 'read_sticker_preview') return png;
+        if (cmd === 'read_sticker_preview') {
+          // 记录 thumb 档：hover 预览要动起来就必须补读**原图**（thumb=false），
+          // 只读首帧缩略图（true）在真机上就是一张不动的 PNG。
+          window.__stickerCalls.push(['preview', args.thumb === true]);
+          return png;
+        }
         if (cmd === 'move_custom_sticker_to_front') {
           const row = rows.find((r) => r.id === args.id);
           if (row) row.sortAt = Math.max(...rows.map((r) => r.sortAt)) + 1;
@@ -12046,6 +12051,21 @@ async function runStickers(cdp, url) {
   check("自定义表情 hover 立即显示唯一 144×144 放大预览",
     !!hoverPoint && stickerPreview.count === 1 && stickerPreview.w === 144 && stickerPreview.h === 144
       && stickerPreview.pointer === 'none', "1 份 / 144×144 / pointer-events=none", JSON.stringify(stickerPreview));
+  // 动图（2026-12-01 用户：「自定义表情 gif hover 应该动起来」）：首帧缩略图不会动，
+  // 预览必须补读**原图**（thumb=false）并按 sticker.mime 建 blob —— 这里量两件事：
+  // ① 真的打了 thumb=false 的那次读；② 预览 <img> 的 src 是 blob:URL（不是空的、不是缩略图的 data）。
+  await sleep(220);
+  const animated = await cdp.eval(`(() => {
+    const img = document.querySelector('[data-sticker-preview] img');
+    return {
+      previewCalls: (window.__stickerCalls || []).filter((c) => c[0] === 'preview').map((c) => c[1]),
+      src: img ? (img.getAttribute('src') || '') : '',
+    };
+  })()`);
+  check("自定义表情 hover 预览补读原图（thumb=false）并渲染成 blob ⇒ GIF 会播放",
+    animated.previewCalls.includes(false) && /^blob:/.test(animated.src),
+    "出现过 thumb=false 且 src 是 blob:",
+    JSON.stringify({ calls: animated.previewCalls, src: animated.src.slice(0, 24) }));
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2, buttons: 0 });
   await sleep(30);
   const previewAfterLeave = await cdp.eval("document.querySelectorAll('[data-sticker-preview]').length");

@@ -82,6 +82,7 @@ async function refreshStickerUrls() {
     if (!keep.has(id)) {
       dropStickerPreview(id);
       delete stickerUrls.value[id];
+      delete stickerAnimUrls.value[id];
     }
   }
   await Promise.all(
@@ -142,6 +143,24 @@ const previewStickerId = ref<string | null>(null);
 const previewSticker = computed(() => visibleStickers.value.find((s) => s.id === previewStickerId.value) ?? null);
 const previewPos = ref({ left: 0, top: 0 });
 
+/**
+ * hover 预览用的**动画**副本（用户 2026-12-01：「自定义表情 gif hover 应该动起来」）。
+ *
+ * 列表里的 `stickerUrls` 是后端给的 **PNG 首帧缩略图**（`readStickerPreview(id, true)`，
+ * 见 `utils/filePreview`）—— 它天生不会动。要动必须拿原图字节（`thumb=false`）并按
+ * `sticker.mime` 建 blob，浏览器才会按 GIF/WebP 播放。
+ *
+ * 两段式：hover 时先用已有缩略图**立刻**占位，原图到了再替换 —— 不让用户盯着空白等 IO。
+ * 拿不到原图就保持静态首帧（不报错、不影响挑选）。
+ */
+const stickerAnimUrls = ref<Record<string, string>>({});
+/** 预览实际渲染的 src：有动画副本就动，没有就首帧。 */
+const previewSrc = computed(() => {
+  const s = previewSticker.value;
+  if (!s) return undefined;
+  return stickerAnimUrls.value[s.id] ?? stickerUrls.value[s.id];
+});
+
 function hideStickerPreview() {
   previewStickerId.value = null;
 }
@@ -158,6 +177,18 @@ function showStickerPreview(event: MouseEvent, sticker: StickerEntry) {
   const top = Math.min(Math.max(gap, rect.top), window.innerHeight - size - gap);
   previewPos.value = { left, top };
   previewStickerId.value = sticker.id;
+  // 原图只在第一次 hover 时读一次（filePreview 里有缓存，`dropStickerPreview` 会一起清）。
+  if (stickerAnimUrls.value[sticker.id]) return;
+  void (async () => {
+    try {
+      const full = await loadStickerPreview(sticker.id, false, sticker.mime || "image/gif");
+      if (!full.url) return;
+      if (!stickers.value.some((s) => s.id === sticker.id)) return;
+      stickerAnimUrls.value[sticker.id] = full.url;
+    } catch {
+      // 原图拿不到 ⇒ 保持首帧静态预览（能挑、能发，只是不动）。
+    }
+  })();
 }
 
 watch([() => props.open, activeTab], hideStickerPreview);
@@ -478,7 +509,7 @@ onBeforeUnmount(() => {
       :style="{ left: `${previewPos.left}px`, top: `${previewPos.top}px` }"
       aria-hidden="true"
     >
-      <img :src="stickerUrls[previewSticker.id]" alt="" class="h-full w-full object-contain" draggable="false" />
+      <img :src="previewSrc" alt="" class="h-full w-full object-contain" draggable="false" />
     </div>
   </Teleport>
 </template>
