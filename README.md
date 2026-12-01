@@ -24,6 +24,8 @@ TCP. Messages are end-to-end encrypted and stored only on the devices that sent 
 - **Files, not just text.** Direct file transfer, group file fan-out, resumable transfers, shared
   folders, images and long-text/code messages.
 - **Group workspace.** Group chat, announcements, tasks, pins, reactions, read receipts and recall.
+- **Global search.** One box searches messages, people, favorites and tasks; hits jump straight to the
+  conversation, the message, the favorite or the task they belong to.
 - **Three platforms, one network.** Windows, macOS and Android can all see and message each other,
   over Wi-Fi or Bluetooth LE.
 

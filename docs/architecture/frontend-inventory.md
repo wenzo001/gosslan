@@ -23,279 +23,337 @@
 <!-- BEGIN:generated (node scripts/frontend-inventory.mjs) -->
 
 > 复跑：`node scripts/frontend-inventory.mjs`（本段与 `--check` 对账，手改本段数字没有意义）。
-> 现读：`src/` 共 466 份源码 = 生产 306 份 / 64,391 行 + 测试 160 份 / 33,904 行（不含 `src/assets/` 里的 215 个表情图）。
+> 现读：`src/` 共 614 份源码 = 生产 387 份 / 88,206 行 + 测试 227 份 / 48,689 行（不含 `src/assets/` 里的 215 个表情图）。
 
 ### 1.1 按职责分类（生产码，机器现算）
 
 | 类 | 文件 | 行 |
 |---|---:|---:|
-| D-业务组件 | 81 | 26,680 |
-| B-utils | 125 | 16,441 |
-| C-状态层 | 12 | 6,018 |
-| B-国际化 | 5 | 3,848 |
-| D-数据表 | 3 | 2,226 |
-| A-公共UI | 26 | 2,091 |
-| A-布局 | 2 | 1,624 |
-| B-composables | 18 | 1,442 |
-| 其他 | 13 | 1,323 |
-| E-IPC/事件 | 1 | 1,177 |
-| E-平台适配 | 11 | 781 |
-| E-入口/启动 | 9 | 740 |
-| **合计** | **306** | **64,391** |
+| D-业务组件 | 99 | 37,571 |
+| B-utils | 170 | 23,198 |
+| C-状态层 | 14 | 6,990 |
+| B-国际化 | 5 | 5,172 |
+| A-公共UI | 33 | 3,393 |
+| D-数据表 | 4 | 2,611 |
+| B-composables | 23 | 2,066 |
+| A-布局 | 2 | 1,890 |
+| 其他 | 13 | 1,578 |
+| E-IPC/事件 | 1 | 1,499 |
+| E-入口/启动 | 12 | 1,313 |
+| E-平台适配 | 11 | 925 |
+| **合计** | **387** | **88,206** |
 
 ### 1.2 已装库在生产码里的实际使用面（装了不等于用了）
 
 | 依赖 | 生产文件 | 行 |
 |---|---:|---:|
-| `vue` | 118 | 37,220 |
-| `lucide-vue-next` | 51 | 21,863 |
-| `reka-ui` | 28 | 12,554 |
-| `@vueuse/core` | 19 | 14,719 |
-| `vue-router` | 13 | 7,774 |
-| `@tanstack/vue-query` | 9 | 2,766 |
-| `@tauri-apps/api` | 7 | 6,700 |
-| `@tauri-apps/plugin-dialog` | 6 | 5,369 |
-| `@tauri-apps/plugin-opener` | 6 | 2,191 |
-| `pinia` | 4 | 2,528 |
-| `@tauri-apps/plugin-notification` | 3 | 2,734 |
-| `@tanstack/vue-virtual` | 2 | 1,543 |
-| `dayjs` | 2 | 256 |
-| `zod` | 2 | 382 |
+| `vue` | 143 | 50,682 |
+| `reka-ui` | 31 | 16,649 |
+| `@vueuse/core` | 20 | 19,591 |
+| `@tanstack/vue-query` | 15 | 11,525 |
+| `vue-router` | 14 | 9,848 |
+| `@tauri-apps/plugin-dialog` | 9 | 8,501 |
+| `@tauri-apps/api` | 8 | 8,992 |
+| `pinia` | 6 | 3,129 |
+| `@tauri-apps/plugin-opener` | 6 | 2,185 |
+| `naive-ui` | 3 | 140 |
+| `@tauri-apps/plugin-notification` | 3 | 3,080 |
+| `dayjs` | 3 | 1,732 |
+| `@tanstack/vue-virtual` | 2 | 2,098 |
+| `dompurify` | 2 | 264 |
+| `marked` | 2 | 264 |
+| `zod` | 2 | 380 |
+| `force-graph` | 1 | 1,040 |
+| `@tauri-apps/plugin-autostart` | 1 | 98 |
+| `lucide-vue-next` | 1 | 251 |
 | `vue-i18n` | 1 | 176 |
-| `mitt` | 1 | 51 |
+| `mitt` | 1 | 94 |
 | `highlight.js` | 1 | 117 |
-| `dompurify` | 1 | 74 |
-| `marked` | 1 | 74 |
 | `motion-v` | 1 | 20 |
 
 ### 1.3 全量生产文件索引
 
 | 文件 | 类 | 行 | 直接用到的库 |
 |---|---|---:|---|
-| `src/api/index.ts` | E-IPC/事件 | 1177 | `@tauri-apps/api` |
-| `src/App.vue` | A-布局 | 369 | `@vueuse/core` `vue` |
+| `src/api/index.ts` | E-IPC/事件 | 1499 | `@tauri-apps/api` |
+| `src/App.vue` | A-布局 | 390 | `@vueuse/core` `vue` |
 | `src/boot/boot-guard.js` | E-入口/启动 | 78 | — |
-| `src/boot/boot-window.d.ts` | E-入口/启动 | 14 | — |
-| `src/boot/boot.ts` | E-入口/启动 | 275 | `@tanstack/vue-query` `pinia` `vue` |
-| `src/boot/theme-boot.js` | E-入口/启动 | 111 | — |
-| `src/components/ActionSheet.vue` | A-公共UI | 194 | `reka-ui` `vue` |
-| `src/components/AddFriendModal.vue` | D-业务组件 | 569 | `@vueuse/core` `lucide-vue-next` `vue` |
-| `src/components/BaseModal.vue` | A-公共UI | 267 | `reka-ui` `vue` |
-| `src/components/chat/BackToLatestButton.vue` | D-业务组件 | 40 | `lucide-vue-next` |
-| `src/components/chat/ChatHeader.vue` | D-业务组件 | 222 | `lucide-vue-next` `vue` |
+| `src/boot/boot-window.d.ts` | E-入口/启动 | 16 | — |
+| `src/boot/boot.ts` | E-入口/启动 | 285 | `@tanstack/vue-query` `pinia` `vue` |
+| `src/boot/skeletonTokens.ts` | E-入口/启动 | 280 | — |
+| `src/boot/startupPhases.ts` | E-入口/启动 | 33 | — |
+| `src/boot/theme-boot.js` | E-入口/启动 | 314 | — |
+| `src/components/ActionSheet.vue` | A-公共UI | 195 | `reka-ui` `vue` |
+| `src/components/AddFriendModal.vue` | D-业务组件 | 586 | `@vueuse/core` `vue` |
+| `src/components/BaseModal.vue` | A-公共UI | 278 | `reka-ui` `vue` |
+| `src/components/BotDetailModal.vue` | D-业务组件 | 304 | `vue` |
+| `src/components/BotSetupWizard.vue` | D-业务组件 | 219 | `vue` |
+| `src/components/chat/BackToLatestButton.vue` | D-业务组件 | 64 | — |
+| `src/components/chat/ChatHeader.vue` | D-业务组件 | 224 | `vue` |
 | `src/components/chat/DropSendConfirm.vue` | D-业务组件 | 30 | — |
-| `src/components/chat/MessageComposer.vue` | D-业务组件 | 1391 | `@vueuse/core` `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/ChatWindow.vue` | D-业务组件 | 2345 | `@tauri-apps/api` `@tauri-apps/plugin-dialog` `@vueuse/core` `lucide-vue-next` `vue` `vue-router` |
-| `src/components/CodeBlock.vue` | D-业务组件 | 153 | `vue` |
-| `src/components/CodeLangMenu.vue` | D-业务组件 | 127 | `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/ContextMenu.vue` | A-公共UI | 98 | `reka-ui` `vue` |
-| `src/components/conversation/ConversationContextMenu.vue` | D-业务组件 | 43 | `lucide-vue-next` `reka-ui` |
-| `src/components/conversation/ConversationListItem.vue` | D-业务组件 | 278 | `lucide-vue-next` `vue` |
-| `src/components/conversation/FriendContextMenu.vue` | D-业务组件 | 41 | `lucide-vue-next` `reka-ui` |
+| `src/components/chat/MessageComposer.vue` | D-业务组件 | 1782 | `@vueuse/core` `reka-ui` `vue` |
+| `src/components/ChatWindow.vue` | D-业务组件 | 2726 | `@tanstack/vue-query` `@tauri-apps/api` `@tauri-apps/plugin-dialog` `@vueuse/core` `vue` `vue-router` |
+| `src/components/CodeBlock.vue` | D-业务组件 | 182 | `vue` |
+| `src/components/CodeLangMenu.vue` | D-业务组件 | 289 | `reka-ui` `vue` |
+| `src/components/ContextMenu.vue` | A-公共UI | 99 | `reka-ui` `vue` |
+| `src/components/conversation/BotContactMenu.vue` | D-业务组件 | 28 | `reka-ui` |
+| `src/components/conversation/ConversationContextMenu.vue` | D-业务组件 | 50 | `reka-ui` |
+| `src/components/conversation/ConversationListItem.vue` | D-业务组件 | 277 | `vue` |
+| `src/components/conversation/FriendContextMenu.vue` | D-业务组件 | 47 | `reka-ui` |
 | `src/components/conversation/FriendListItem.vue` | D-业务组件 | 149 | `vue` |
-| `src/components/conversation/FriendRequestList.vue` | D-业务组件 | 105 | — |
-| `src/components/ConversationList.vue` | D-业务组件 | 768 | `@tauri-apps/api` `@vueuse/core` `lucide-vue-next` `reka-ui` `vue` `vue-router` |
-| `src/components/CrashNotice.vue` | D-业务组件 | 178 | `vue` |
-| `src/components/DevDiagPanel.vue` | D-业务组件 | 499 | `@tanstack/vue-query` `lucide-vue-next` `vue` |
-| `src/components/EmojiPicker.vue` | D-业务组件 | 179 | `vue` |
-| `src/components/FavoritePanel.vue` | D-业务组件 | 1070 | `@vueuse/core` `lucide-vue-next` `reka-ui` `vue` `vue-router` |
-| `src/components/FriendProfile.vue` | D-业务组件 | 303 | `lucide-vue-next` `vue` `vue-router` |
+| `src/components/conversation/FriendRequestList.vue` | D-业务组件 | 139 | — |
+| `src/components/ConversationList.vue` | D-业务组件 | 1382 | `@tanstack/vue-query` `@tauri-apps/api` `@vueuse/core` `reka-ui` `vue` `vue-router` |
+| `src/components/CrashNotice.vue` | D-业务组件 | 232 | `vue` |
+| `src/components/DevDiagPanel.vue` | D-业务组件 | 507 | `@tanstack/vue-query` `vue` |
+| `src/components/DeviceAuthConfirmModal.vue` | D-业务组件 | 246 | `vue` |
+| `src/components/EmojiPicker.vue` | D-业务组件 | 515 | `@tauri-apps/plugin-dialog` `reka-ui` `vue` |
+| `src/components/FavoritePanel.vue` | D-业务组件 | 1129 | `@vueuse/core` `reka-ui` `vue` `vue-router` |
+| `src/components/FriendProfile.vue` | D-业务组件 | 489 | `vue` `vue-router` |
 | `src/components/GroupCreateModal.vue` | D-业务组件 | 130 | `vue` `vue-router` |
-| `src/components/GroupFilesPanel.vue` | D-业务组件 | 406 | `@tanstack/vue-query` `@tauri-apps/plugin-opener` `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/GroupMemberPanel.vue` | D-业务组件 | 559 | `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/GroupTasksBoard.vue` | D-业务组件 | 1858 | `@tauri-apps/api` `@tauri-apps/plugin-dialog` `@vueuse/core` `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/GroupTasksPanel.vue` | D-业务组件 | 73 | `vue` |
-| `src/components/GroupTodosWindow.vue` | D-业务组件 | 202 | `@tauri-apps/api` `vue` |
-| `src/components/HangNotice.vue` | D-业务组件 | 102 | `vue` |
-| `src/components/LinksList.vue` | D-业务组件 | 694 | `@tanstack/vue-query` `@tauri-apps/plugin-dialog` `lucide-vue-next` `vue` |
-| `src/components/LogRows.vue` | D-业务组件 | 88 | — |
-| `src/components/LogViewer.vue` | D-业务组件 | 612 | `@tanstack/vue-virtual` `@vueuse/core` `lucide-vue-next` `vue` |
-| `src/components/message/BubbleTail.vue` | D-业务组件 | 51 | — |
-| `src/components/message/ForwardModal.vue` | D-业务组件 | 165 | `@vueuse/core` `vue` |
-| `src/components/message/ImageLightbox.vue` | D-业务组件 | 786 | `@vueuse/core` `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/message/MentionText.vue` | D-业务组件 | 72 | `@tauri-apps/plugin-opener` |
-| `src/components/message/MergeCard.vue` | D-业务组件 | 74 | `lucide-vue-next` `vue` |
-| `src/components/message/MergeCardModal.vue` | D-业务组件 | 283 | `vue` |
+| `src/components/GroupFilesPanel.vue` | D-业务组件 | 467 | `@tanstack/vue-query` `reka-ui` `vue` |
+| `src/components/GroupMemberPanel.vue` | D-业务组件 | 1006 | `@tanstack/vue-query` `reka-ui` `vue` |
+| `src/components/GroupTasksBoard.vue` | D-业务组件 | 2564 | `@tanstack/vue-query` `@tauri-apps/api` `@tauri-apps/plugin-dialog` `@vueuse/core` `reka-ui` `vue` |
+| `src/components/GroupTasksPanel.vue` | D-业务组件 | 75 | `vue` |
+| `src/components/GroupTodosWindow.vue` | D-业务组件 | 233 | `@tauri-apps/api` `vue` |
+| `src/components/HangNotice.vue` | D-业务组件 | 104 | `vue` |
+| `src/components/LinksList.vue` | D-业务组件 | 722 | `@tanstack/vue-query` `@tauri-apps/plugin-dialog` `vue` |
+| `src/components/LogDetailPanel.vue` | D-业务组件 | 129 | `vue` |
+| `src/components/LogRows.vue` | D-业务组件 | 101 | — |
+| `src/components/LogViewer.vue` | D-业务组件 | 1062 | `@tanstack/vue-virtual` `@vueuse/core` `vue` |
+| `src/components/message/BubbleTail.vue` | D-业务组件 | 107 | `vue` |
+| `src/components/message/ForwardModal.vue` | D-业务组件 | 170 | `@vueuse/core` `vue` |
+| `src/components/message/ImageLightbox.vue` | D-业务组件 | 1176 | `@vueuse/core` `reka-ui` `vue` |
+| `src/components/message/MentionText.vue` | D-业务组件 | 70 | `@tauri-apps/plugin-opener` |
+| `src/components/message/MentionToken.vue` | D-业务组件 | 15 | — |
+| `src/components/message/MergeCard.vue` | D-业务组件 | 74 | `vue` |
+| `src/components/message/MergeCardModal.vue` | D-业务组件 | 291 | `vue` |
 | `src/components/message/MessageAvatar.vue` | D-业务组件 | 30 | — |
-| `src/components/message/MessageCodeBubble.vue` | D-业务组件 | 160 | `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/message/MessageContentModal.vue` | D-业务组件 | 123 | `@tauri-apps/plugin-opener` `lucide-vue-next` `vue` |
-| `src/components/message/MessageContextMenu.vue` | D-业务组件 | 202 | `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/message/MessageFileBubble.vue` | D-业务组件 | 223 | `lucide-vue-next` `vue` |
-| `src/components/message/MessageImageBubble.vue` | D-业务组件 | 224 | `lucide-vue-next` `vue` |
+| `src/components/message/MessageCodeBubble.vue` | D-业务组件 | 209 | `reka-ui` `vue` |
+| `src/components/message/MessageContentModal.vue` | D-业务组件 | 124 | `@tauri-apps/plugin-opener` `vue` |
+| `src/components/message/MessageContextMenu.vue` | D-业务组件 | 224 | `reka-ui` `vue` |
+| `src/components/message/MessageFileBubble.vue` | D-业务组件 | 247 | `vue` |
+| `src/components/message/MessageImageBubble.vue` | D-业务组件 | 297 | `vue` |
 | `src/components/message/MessageLinkText.vue` | D-业务组件 | 30 | `vue` |
-| `src/components/message/MessageReactionBar.vue` | D-业务组件 | 266 | `reka-ui` `vue` |
-| `src/components/message/MessageReceipt.vue` | D-业务组件 | 418 | `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/message/MessageTextBubble.vue` | D-业务组件 | 233 | `@tauri-apps/plugin-opener` `lucide-vue-next` `vue` |
-| `src/components/message/UnsupportedKindBubble.vue` | D-业务组件 | 44 | `vue` |
-| `src/components/MessageItem.vue` | D-业务组件 | 2309 | `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/MobilePageFrame.vue` | A-公共UI | 106 | — |
-| `src/components/NavRail.vue` | D-业务组件 | 250 | `lucide-vue-next` `reka-ui` `vue` |
-| `src/components/RecoveryNotice.vue` | D-业务组件 | 122 | `vue` |
-| `src/components/RemindAudienceDialog.vue` | D-业务组件 | 109 | `vue` |
-| `src/components/search/ChatSearchDialog.vue` | D-业务组件 | 637 | `@tanstack/vue-query` `@vueuse/core` `lucide-vue-next` `reka-ui` `vue` `vue-router` |
+| `src/components/message/MessageReactionBar.vue` | D-业务组件 | 272 | `reka-ui` `vue` |
+| `src/components/message/MessageReceipt.vue` | D-业务组件 | 424 | `reka-ui` `vue` |
+| `src/components/message/MessageTextBubble.vue` | D-业务组件 | 290 | `@tauri-apps/plugin-opener` `vue` |
+| `src/components/message/UnsupportedKindBubble.vue` | D-业务组件 | 48 | `vue` |
+| `src/components/MessageItem.vue` | D-业务组件 | 2524 | `reka-ui` `vue` |
+| `src/components/MobilePageFrame.vue` | A-公共UI | 117 | — |
+| `src/components/NavRail.vue` | D-业务组件 | 247 | `reka-ui` `vue` |
+| `src/components/NetworkTopology.vue` | D-业务组件 | 1040 | `@vueuse/core` `force-graph` `vue` |
+| `src/components/RecoveryNotice.vue` | D-业务组件 | 128 | `vue` |
+| `src/components/RemindAudienceDialog.vue` | D-业务组件 | 110 | `vue` |
+| `src/components/search/ChatSearchDialog.vue` | D-业务组件 | 885 | `@tanstack/vue-query` `@vueuse/core` `reka-ui` `vue` `vue-router` |
 | `src/components/SelfAvatar.vue` | D-业务组件 | 51 | `vue` |
-| `src/components/settings/AboutSection.vue` | D-业务组件 | 124 | `vue` |
-| `src/components/settings/AndroidUpdatePanel.vue` | D-业务组件 | 298 | `vue` |
-| `src/components/settings/AppearanceSection.vue` | D-业务组件 | 142 | `vue` |
-| `src/components/settings/AvatarPresetDialog.vue` | D-业务组件 | 198 | `lucide-vue-next` `vue` |
+| `src/components/settings/AboutSection.vue` | D-业务组件 | 126 | `vue` |
+| `src/components/settings/AndroidUpdatePanel.vue` | D-业务组件 | 329 | `vue` |
+| `src/components/settings/AppearanceSection.vue` | D-业务组件 | 215 | `vue` |
+| `src/components/settings/AuthorizedAppsSection.vue` | D-业务组件 | 160 | `vue` |
+| `src/components/settings/AvatarPresetDialog.vue` | D-业务组件 | 197 | `vue` |
 | `src/components/settings/ChatStyleSection.vue` | D-业务组件 | 254 | `reka-ui` `vue` |
-| `src/components/settings/FilesSection.vue` | D-业务组件 | 129 | `@tauri-apps/plugin-dialog` `lucide-vue-next` `vue` |
-| `src/components/settings/GeneralSection.vue` | D-业务组件 | 53 | `vue` |
-| `src/components/settings/NetworkSection.vue` | D-业务组件 | 728 | `vue` |
-| `src/components/settings/NotificationSection.vue` | D-业务组件 | 95 | `lucide-vue-next` `vue` |
-| `src/components/settings/ProfileSection.vue` | D-业务组件 | 297 | `lucide-vue-next` `vue` |
-| `src/components/settings/ResetSection.vue` | D-业务组件 | 131 | `vue` |
-| `src/components/settings/SecuritySection.vue` | D-业务组件 | 21 | `lucide-vue-next` |
+| `src/components/settings/ExternalShareSection.vue` | D-业务组件 | 70 | `vue` |
+| `src/components/settings/FilesSection.vue` | D-业务组件 | 129 | `@tauri-apps/plugin-dialog` `vue` |
+| `src/components/settings/GeneralSection.vue` | D-业务组件 | 98 | `@tauri-apps/plugin-autostart` `vue` |
+| `src/components/settings/IntegrationsSection.vue` | D-业务组件 | 70 | — |
+| `src/components/settings/NetworkSection.vue` | D-业务组件 | 744 | `vue` |
+| `src/components/settings/NotificationSection.vue` | D-业务组件 | 95 | `vue` |
+| `src/components/settings/ProfileSection.vue` | D-业务组件 | 326 | `vue` |
+| `src/components/settings/ResetSection.vue` | D-业务组件 | 560 | `@tauri-apps/plugin-dialog` `vue` |
+| `src/components/settings/resetSectionModel.ts` | D-业务组件 | 82 | — |
+| `src/components/settings/SecuritySection.vue` | D-业务组件 | 21 | — |
 | `src/components/settings/SettingsGroup.vue` | D-业务组件 | 20 | — |
 | `src/components/settings/SettingsRow.vue` | D-业务组件 | 41 | — |
-| `src/components/settings/SettingsToggle.vue` | D-业务组件 | 63 | `reka-ui` |
-| `src/components/settings/StorageSection.vue` | D-业务组件 | 273 | `@tauri-apps/plugin-dialog` `lucide-vue-next` `vue` |
-| `src/components/settings/UpdatePanel.vue` | D-业务组件 | 233 | `vue` |
-| `src/components/SettingsPanel.vue` | D-业务组件 | 291 | `lucide-vue-next` `vue` `vue-router` |
-| `src/components/SettingsWindow.vue` | D-业务组件 | 274 | `@vueuse/core` `lucide-vue-next` `vue` `vue-router` |
-| `src/components/ShareDirectory.vue` | D-业务组件 | 146 | `@tanstack/vue-query` `lucide-vue-next` `vue` |
-| `src/components/TaskCenter.vue` | D-业务组件 | 473 | `vue` `vue-router` |
-| `src/components/TitleBar.vue` | A-公共UI | 317 | `@tauri-apps/api` `@vueuse/core` `vue` |
-| `src/components/ToastHud.vue` | A-公共UI | 26 | `reka-ui` |
-| `src/components/ToastList.vue` | A-公共UI | 50 | `lucide-vue-next` `reka-ui` |
-| `src/components/TodoCardBubble.vue` | D-业务组件 | 380 | `lucide-vue-next` `vue` |
-| `src/components/TodoDetailDialog.vue` | D-业务组件 | 487 | `lucide-vue-next` `vue` |
-| `src/components/TodoIconPicker.vue` | D-业务组件 | 70 | — |
-| `src/components/TodoImageThumb.vue` | D-业务组件 | 184 | `vue` |
-| `src/components/TodoPickField.vue` | D-业务组件 | 112 | `lucide-vue-next` `reka-ui` `vue` |
+| `src/components/settings/SettingsToggle.vue` | D-业务组件 | 64 | `reka-ui` |
+| `src/components/settings/StorageSection.vue` | D-业务组件 | 354 | `@tauri-apps/plugin-dialog` `vue` |
+| `src/components/settings/UpdatePanel.vue` | D-业务组件 | 362 | `vue` |
+| `src/components/SettingsPanel.vue` | D-业务组件 | 299 | `vue` `vue-router` |
+| `src/components/SettingsWindow.vue` | D-业务组件 | 382 | `@vueuse/core` `vue` `vue-router` |
+| `src/components/ShareDirectory.vue` | D-业务组件 | 832 | `@tanstack/vue-query` `@tauri-apps/plugin-dialog` `vue` |
+| `src/components/SharePanel.vue` | D-业务组件 | 354 | `vue` |
+| `src/components/TaskCenter.vue` | D-业务组件 | 600 | `vue` `vue-router` |
+| `src/components/TitleBar.vue` | A-公共UI | 387 | `@tauri-apps/api` `@vueuse/core` `vue` |
+| `src/components/ToastHud.vue` | A-公共UI | 40 | `reka-ui` |
+| `src/components/ToastList.vue` | A-公共UI | 69 | `reka-ui` |
+| `src/components/TodoAttrDateField.vue` | D-业务组件 | 248 | `vue` |
+| `src/components/TodoAttrField.vue` | D-业务组件 | 89 | `reka-ui` `vue` |
+| `src/components/TodoAttrTagsField.vue` | D-业务组件 | 175 | `vue` |
+| `src/components/TodoAttrTypeField.vue` | D-业务组件 | 146 | `vue` |
+| `src/components/TodoCardBubble.vue` | D-业务组件 | 381 | `vue` |
+| `src/components/TodoDetailActions.vue` | D-业务组件 | 114 | `vue` |
+| `src/components/TodoDetailDialog.vue` | D-业务组件 | 216 | `vue` |
+| `src/components/TodoDetailFields.vue` | D-业务组件 | 576 | `vue` |
+| `src/components/TodoIconPicker.vue` | D-业务组件 | 71 | — |
+| `src/components/TodoImageThumb.vue` | D-业务组件 | 193 | `vue` |
+| `src/components/TodoPickField.vue` | D-业务组件 | 113 | `reka-ui` `vue` |
 | `src/components/ui/AppDateField.vue` | A-公共UI | 95 | `vue` |
 | `src/components/ui/AvatarBox.vue` | A-公共UI | 85 | `vue` |
-| `src/components/ui/BackArrow.vue` | A-公共UI | 30 | `lucide-vue-next` |
+| `src/components/ui/BackArrow.vue` | A-公共UI | 30 | — |
 | `src/components/ui/CharCounter.vue` | A-公共UI | 27 | `vue` |
-| `src/components/ui/ConfirmDialog.vue` | A-公共UI | 68 | — |
+| `src/components/ui/ConfirmDialog.vue` | A-公共UI | 69 | — |
 | `src/components/ui/DangerBtn.vue` | A-公共UI | 47 | — |
 | `src/components/ui/ErrorBoundary.vue` | A-公共UI | 47 | `vue` |
-| `src/components/ui/LinkIcon.vue` | A-公共UI | 28 | `lucide-vue-next` |
+| `src/components/ui/GroupAvatar.vue` | A-公共UI | 77 | `vue` |
+| `src/components/ui/Icon.vue` | A-公共UI | 46 | `vue` |
+| `src/components/ui/iconRegistry.ts` | A-公共UI | 251 | `lucide-vue-next` |
+| `src/components/ui/InfiniteScroll.vue` | A-公共UI | 43 | `naive-ui` |
+| `src/components/ui/LinkIcon.vue` | A-公共UI | 28 | — |
 | `src/components/ui/MarkdownText.vue` | A-公共UI | 102 | `@tauri-apps/plugin-opener` `vue` |
-| `src/components/ui/NavIcon.vue` | A-公共UI | 32 | — |
-| `src/components/ui/navIcons.ts` | A-公共UI | 22 | `lucide-vue-next` |
+| `src/components/ui/NaiveRoot.ts` | A-公共UI | 47 | `naive-ui` `vue` |
+| `src/components/ui/naiveTheme.ts` | A-公共UI | 50 | `naive-ui` |
+| `src/components/ui/NavIcon.vue` | A-公共UI | 30 | — |
+| `src/components/ui/navIcons.ts` | A-公共UI | 29 | — |
+| `src/components/ui/OverlayScroll.vue` | A-公共UI | 452 | `vue` |
 | `src/components/ui/PrimaryBtn.vue` | A-公共UI | 45 | — |
 | `src/components/ui/SecondaryBtn.vue` | A-公共UI | 59 | — |
 | `src/components/ui/SegmentedControl.vue` | A-公共UI | 86 | `reka-ui` |
-| `src/components/ui/SettingsSelect.vue` | A-公共UI | 73 | `lucide-vue-next` `reka-ui` `vue` |
+| `src/components/ui/SettingsSelect.vue` | A-公共UI | 73 | `reka-ui` `vue` |
 | `src/components/ui/Spinner.vue` | A-公共UI | 35 | — |
-| `src/components/ui/StateBlock.vue` | A-公共UI | 80 | `vue` |
+| `src/components/ui/StateBlock.vue` | A-公共UI | 120 | `vue` |
 | `src/components/UnreadBadge.vue` | D-业务组件 | 62 | — |
-| `src/components/VersionMismatchNotice.vue` | D-业务组件 | 94 | `vue` |
-| `src/components/VirtualList.vue` | D-业务组件 | 931 | `@tanstack/vue-virtual` `@vueuse/core` `vue` |
-| `src/components/window/AuxWindowShell.vue` | A-公共UI | 57 | `vue` |
+| `src/components/VersionMismatchNotice.vue` | D-业务组件 | 95 | `vue` |
+| `src/components/VirtualList.vue` | D-业务组件 | 1036 | `@tanstack/vue-virtual` `@vueuse/core` `vue` |
+| `src/components/window/AuxWindowShell.vue` | A-公共UI | 67 | `vue` |
+| `src/components/window/PreviewWindow.vue` | A-公共UI | 168 | `@tauri-apps/api` `vue` |
 | `src/composables/useAuxWindowFailureReport.ts` | B-composables | 33 | — |
 | `src/composables/useBackLayer.ts` | B-composables | 121 | `vue` |
+| `src/composables/useBotsQuery.ts` | B-composables | 9 | `@tanstack/vue-query` `vue` |
 | `src/composables/useClipboard.ts` | B-composables | 43 | `@vueuse/core` `vue` |
+| `src/composables/useCopyToast.ts` | B-composables | 18 | — |
 | `src/composables/useDocumentDark.ts` | B-composables | 27 | `vue` |
 | `src/composables/useDropSend.ts` | B-composables | 88 | `vue` |
-| `src/composables/useErrorText.ts` | B-composables | 46 | — |
+| `src/composables/useErrorText.ts` | B-composables | 62 | — |
 | `src/composables/useExclusivePopup.ts` | B-composables | 32 | `vue` |
 | `src/composables/useImeEnterGuard.ts` | B-composables | 62 | `vue` |
 | `src/composables/useMemberProfile.ts` | B-composables | 38 | `vue` |
 | `src/composables/useMentionContext.ts` | B-composables | 57 | `vue` |
-| `src/composables/useMessageDisplay.ts` | B-composables | 231 | `vue` |
-| `src/composables/useMessageFile.ts` | B-composables | 330 | `vue` |
+| `src/composables/useMessageDisplay.ts` | B-composables | 259 | `vue` |
+| `src/composables/useMessageFile.ts` | B-composables | 385 | `vue` |
 | `src/composables/useMessageSegments.ts` | B-composables | 65 | `vue` |
+| `src/composables/useOpenProfile.ts` | B-composables | 98 | `vue` `vue-router` |
+| `src/composables/usePathPresence.ts` | B-composables | 45 | `vue` |
 | `src/composables/usePressMenu.ts` | B-composables | 87 | `vue` |
-| `src/composables/useSearchKeyword.ts` | B-composables | 26 | `@vueuse/core` `vue` |
+| `src/composables/usePreviewColumns.ts` | B-composables | 309 | `vue` |
+| `src/composables/useSearchKeyword.ts` | B-composables | 48 | `@vueuse/core` `vue` |
 | `src/composables/useShortcuts.ts` | B-composables | 65 | `@vueuse/core` |
 | `src/composables/useSubmitGuard.ts` | B-composables | 24 | `vue` |
-| `src/composables/useWindowLauncher.ts` | B-composables | 67 | `vue` |
+| `src/composables/useWindowLauncher.ts` | B-composables | 91 | `vue` |
 | `src/data/emojis.ts` | D-数据表 | 1074 | — |
 | `src/data/hanInitials.ts` | D-数据表 | 115 | — |
-| `src/directives/pressRipple.ts` | 其他 | 63 | `vue` |
+| `src/data/hanPinyins.ts` | D-数据表 | 85 | — |
+| `src/directives/pressRipple.ts` | 其他 | 62 | `vue` |
 | `src/entries/logs.ts` | E-入口/启动 | 32 | `vue` |
-| `src/entries/main.ts` | E-入口/启动 | 36 | — |
+| `src/entries/main.ts` | E-入口/启动 | 44 | — |
+| `src/entries/preview.ts` | E-入口/启动 | 19 | — |
 | `src/entries/settings.ts` | E-入口/启动 | 33 | `@tauri-apps/api` |
-| `src/entries/startup-error.ts` | E-入口/启动 | 130 | — |
+| `src/entries/startup-error.ts` | E-入口/启动 | 148 | — |
 | `src/entries/todos.ts` | E-入口/启动 | 31 | — |
 | `src/i18n/index.ts` | B-国际化 | 176 | `vue` `vue-i18n` |
 | `src/i18n/locales.ts` | B-国际化 | 16 | — |
 | `src/i18n/locales/dict.ts` | B-国际化 | 7 | — |
-| `src/i18n/locales/en-us.ts` | B-国际化 | 1802 | — |
-| `src/i18n/locales/zh-cn.ts` | B-国际化 | 1847 | — |
-| `src/layouts/ResponsiveLayout.vue` | A-布局 | 1255 | `@tauri-apps/plugin-opener` `@vueuse/core` `lucide-vue-next` `vue` `vue-router` |
+| `src/i18n/locales/en-us.ts` | B-国际化 | 2461 | — |
+| `src/i18n/locales/zh-cn.ts` | B-国际化 | 2512 | — |
+| `src/layouts/ResponsiveLayout.vue` | A-布局 | 1500 | `@tauri-apps/plugin-opener` `@vueuse/core` `vue` `vue-router` |
 | `src/router/main.ts` | 其他 | 51 | `vue` `vue-router` |
 | `src/router/mainRoutes.ts` | 其他 | 141 | `vue` `vue-router` |
 | `src/router/settings.ts` | 其他 | 36 | `vue` `vue-router` |
-| `src/stores/chat/contacts.ts` | C-状态层 | 266 | `vue` |
-| `src/stores/chat/conversations.ts` | C-状态层 | 922 | `vue` |
-| `src/stores/chat/groups.ts` | C-状态层 | 207 | `vue` |
-| `src/stores/chat/media.ts` | C-状态层 | 243 | `vue` |
-| `src/stores/chat/messaging.ts` | C-状态层 | 883 | — |
-| `src/stores/chat/notifications.ts` | C-状态层 | 566 | `@tauri-apps/plugin-notification` `vue` |
-| `src/stores/chat/runtime.ts` | C-状态层 | 124 | `vue` |
-| `src/stores/chat/taskCenter.ts` | C-状态层 | 156 | — |
-| `src/stores/chat/todos.ts` | C-状态层 | 398 | `vue` |
+| `src/stores/chat/contacts.ts` | C-状态层 | 295 | `vue` |
+| `src/stores/chat/conversations.ts` | C-状态层 | 971 | `vue` |
+| `src/stores/chat/groups.ts` | C-状态层 | 268 | `vue` |
+| `src/stores/chat/media.ts` | C-状态层 | 287 | `vue` |
+| `src/stores/chat/messaging.ts` | C-状态层 | 894 | — |
+| `src/stores/chat/notifications.ts` | C-状态层 | 696 | `@tauri-apps/plugin-notification` `vue` |
+| `src/stores/chat/runtime.ts` | C-状态层 | 142 | `vue` |
+| `src/stores/chat/taskCenter.ts` | C-状态层 | 171 | — |
+| `src/stores/chat/todos.ts` | C-状态层 | 422 | `vue` |
 | `src/stores/useAppStore.ts` | C-状态层 | 1238 | `@tauri-apps/plugin-notification` `@vueuse/core` `pinia` `vue` |
-| `src/stores/useChatStore.ts` | C-状态层 | 930 | `@tauri-apps/plugin-notification` `pinia` `vue` |
-| `src/stores/useImagePreview.ts` | C-状态层 | 85 | `pinia` `vue` |
-| `src/types.ts` | D-数据表 | 1037 | — |
+| `src/stores/useChatStore.ts` | C-状态层 | 1146 | `@tauri-apps/plugin-notification` `pinia` `vue` |
+| `src/stores/useDeviceAuthStore.ts` | C-状态层 | 150 | `pinia` `vue` |
+| `src/stores/useImagePreview.ts` | C-状态层 | 224 | `pinia` `vue` |
+| `src/stores/useShareStore.ts` | C-状态层 | 86 | `pinia` `vue` |
+| `src/types.ts` | D-数据表 | 1337 | — |
 | `src/updater/androidAdapter.ts` | 其他 | 22 | — |
 | `src/updater/androidInstance.ts` | 其他 | 13 | — |
 | `src/updater/androidService.ts` | 其他 | 596 | `vue` |
 | `src/updater/instance.ts` | 其他 | 6 | — |
-| `src/updater/schedule.ts` | 其他 | 18 | — |
-| `src/updater/service.ts` | 其他 | 337 | `vue` |
-| `src/updater/tauriAdapter.ts` | 其他 | 12 | — |
-| `src/utils/a11yLabels.ts` | B-utils | 130 | — |
+| `src/updater/schedule.ts` | 其他 | 75 | — |
+| `src/updater/service.ts` | 其他 | 533 | `vue` |
+| `src/updater/tauriAdapter.ts` | 其他 | 15 | — |
+| `src/utils/a11yLabels.ts` | B-utils | 185 | — |
+| `src/utils/activeConvTrace.ts` | B-utils | 92 | `vue` |
 | `src/utils/addFriendProbe.ts` | B-utils | 30 | — |
 | `src/utils/announcementDismiss.ts` | B-utils | 73 | — |
-| `src/utils/appActions.ts` | B-utils | 51 | `mitt` |
+| `src/utils/appActions.ts` | B-utils | 94 | `mitt` |
 | `src/utils/appearance.ts` | B-utils | 57 | — |
 | `src/utils/auxWindowFailure.ts` | B-utils | 62 | — |
 | `src/utils/avatarImage.ts` | B-utils | 78 | — |
 | `src/utils/avatarSeed.ts` | B-utils | 182 | — |
 | `src/utils/backStack.ts` | B-utils | 123 | — |
-| `src/utils/backToLatest.ts` | B-utils | 33 | — |
+| `src/utils/backToLatest.ts` | B-utils | 39 | — |
 | `src/utils/bleAvailability.ts` | B-utils | 21 | — |
 | `src/utils/blobLru.ts` | B-utils | 156 | — |
+| `src/utils/botMessage.ts` | B-utils | 190 | `dompurify` `marked` |
+| `src/utils/botsQuery.ts` | B-utils | 31 | `@tanstack/vue-query` |
 | `src/utils/bounded.ts` | B-utils | 82 | — |
+| `src/utils/bubbleSkinPath.ts` | B-utils | 115 | — |
+| `src/utils/calendarGrid.ts` | B-utils | 46 | — |
 | `src/utils/cancelFeedback.ts` | B-utils | 132 | — |
 | `src/utils/cancelSend.ts` | B-utils | 51 | — |
 | `src/utils/cardText.ts` | B-utils | 61 | — |
+| `src/utils/caretScroll.ts` | B-utils | 29 | — |
 | `src/utils/chatSearch.ts` | B-utils | 152 | `dayjs` |
 | `src/utils/chatSearchQuery.ts` | B-utils | 50 | `@tanstack/vue-query` |
-| `src/utils/chatStyle.ts` | B-utils | 252 | — |
+| `src/utils/chatStyle.ts` | B-utils | 272 | — |
 | `src/utils/clipboard.ts` | E-平台适配 | 52 | — |
 | `src/utils/codeDetect.ts` | B-utils | 48 | — |
 | `src/utils/codeHighlight.ts` | B-utils | 127 | — |
 | `src/utils/codeHighlightCore.ts` | B-utils | 117 | `highlight.js` |
 | `src/utils/codeLanguages.ts` | B-utils | 89 | — |
-| `src/utils/color.ts` | B-utils | 128 | — |
-| `src/utils/composerAttachments.ts` | B-utils | 39 | — |
+| `src/utils/color.ts` | B-utils | 133 | — |
+| `src/utils/composerAttachments.ts` | B-utils | 45 | — |
+| `src/utils/composerDraftOwnership.ts` | B-utils | 51 | — |
 | `src/utils/composerDrafts.ts` | B-utils | 180 | — |
 | `src/utils/composerLayout.ts` | B-utils | 41 | — |
-| `src/utils/copyImage.ts` | B-utils | 40 | — |
 | `src/utils/concurrencyGate.ts` | B-utils | 31 | — |
 | `src/utils/configBool.ts` | B-utils | 19 | — |
-| `src/utils/contextMenu.ts` | B-utils | 44 | — |
+| `src/utils/contextMenu.ts` | B-utils | 45 | — |
+| `src/utils/copyImage.ts` | B-utils | 40 | — |
 | `src/utils/crashLoop.ts` | B-utils | 41 | — |
-| `src/utils/crashReport.ts` | B-utils | 61 | — |
+| `src/utils/crashReport.ts` | B-utils | 83 | — |
 | `src/utils/defer.ts` | B-utils | 71 | — |
-| `src/utils/designGuards.ts` | B-utils | 2866 | — |
+| `src/utils/designGuards.ts` | B-utils | 2684 | — |
+| `src/utils/designGuards/shared.ts` | B-utils | 71 | — |
+| `src/utils/designGuards/surface.ts` | B-utils | 1796 | — |
+| `src/utils/deviceAuth.ts` | B-utils | 146 | — |
+| `src/utils/draftGuard.ts` | B-utils | 57 | — |
 | `src/utils/dropPoint.ts` | B-utils | 20 | — |
 | `src/utils/emoji.ts` | B-utils | 68 | — |
 | `src/utils/emojiUsage.ts` | B-utils | 139 | — |
 | `src/utils/emptyList.ts` | B-utils | 26 | — |
-| `src/utils/errors.ts` | B-utils | 340 | — |
+| `src/utils/errors.ts` | B-utils | 446 | — |
 | `src/utils/escapeRe.ts` | B-utils | 13 | — |
-| `src/utils/externalLinks.ts` | E-平台适配 | 178 | `zod` |
+| `src/utils/externalLinks.ts` | E-平台适配 | 179 | `zod` |
 | `src/utils/favoritePreview.ts` | B-utils | 81 | — |
-| `src/utils/fileFailReason.ts` | B-utils | 148 | — |
-| `src/utils/fileKind.ts` | B-utils | 170 | `lucide-vue-next` `vue` |
-| `src/utils/fileMeta.ts` | B-utils | 56 | — |
-| `src/utils/filePreview.ts` | B-utils | 293 | — |
+| `src/utils/favoritePreviewQueue.ts` | B-utils | 27 | — |
+| `src/utils/fileFailReason.ts` | B-utils | 151 | — |
+| `src/utils/fileKind.ts` | B-utils | 165 | — |
+| `src/utils/fileMeta.ts` | B-utils | 61 | — |
+| `src/utils/filePreview.ts` | B-utils | 379 | — |
 | `src/utils/format.ts` | B-utils | 12 | — |
 | `src/utils/friendOnline.ts` | B-utils | 80 | — |
-| `src/utils/friendRequests.ts` | B-utils | 18 | — |
+| `src/utils/friendRequests.ts` | B-utils | 40 | — |
+| `src/utils/globalSearch.ts` | B-utils | 243 | — |
+| `src/utils/graphemes.ts` | B-utils | 90 | — |
+| `src/utils/groupAvatar.ts` | B-utils | 116 | — |
+| `src/utils/groupFileActivity.ts` | B-utils | 17 | — |
 | `src/utils/groupFileCancel.ts` | B-utils | 26 | — |
 | `src/utils/groupFilesQuery.ts` | B-utils | 18 | `@tanstack/vue-query` |
+| `src/utils/groupHistoryStart.ts` | B-utils | 33 | — |
 | `src/utils/groupSummaryCache.ts` | B-utils | 21 | — |
 | `src/utils/groupSummaryCacheCore.ts` | B-utils | 58 | — |
 | `src/utils/haptics.ts` | E-平台适配 | 55 | — |
 | `src/utils/highlight.ts` | B-utils | 57 | — |
+| `src/utils/imageAspect.ts` | B-utils | 55 | — |
 | `src/utils/imageBytes.ts` | B-utils | 114 | — |
 | `src/utils/imageMime.ts` | B-utils | 44 | — |
 | `src/utils/imageThumb.ts` | B-utils | 128 | — |
@@ -304,83 +362,110 @@
 | `src/utils/ime.ts` | E-平台适配 | 60 | — |
 | `src/utils/initScope.ts` | B-utils | 43 | — |
 | `src/utils/ipcTracker.ts` | B-utils | 80 | — |
-| `src/utils/lightboxGestures.ts` | B-utils | 81 | — |
+| `src/utils/keyboardInsets.ts` | B-utils | 70 | — |
+| `src/utils/lightboxGestures.ts` | B-utils | 146 | — |
 | `src/utils/linkify.ts` | B-utils | 205 | — |
 | `src/utils/listBuffer.ts` | B-utils | 61 | — |
-| `src/utils/localFile.ts` | E-平台适配 | 70 | `@tauri-apps/plugin-dialog` |
-| `src/utils/logFilter.ts` | B-utils | 129 | — |
+| `src/utils/localFile.ts` | E-平台适配 | 99 | `@tauri-apps/plugin-dialog` `@tauri-apps/plugin-opener` |
+| `src/utils/logFilter.ts` | B-utils | 144 | — |
 | `src/utils/logViewerState.ts` | B-utils | 113 | — |
-| `src/utils/longPress.ts` | B-utils | 87 | — |
+| `src/utils/longPress.ts` | B-utils | 79 | — |
 | `src/utils/markdown.ts` | B-utils | 74 | `dompurify` `marked` |
 | `src/utils/mediaAvailability.ts` | B-utils | 55 | — |
 | `src/utils/memberName.ts` | B-utils | 81 | — |
 | `src/utils/memberNameCache.ts` | B-utils | 109 | — |
-| `src/utils/mergeCard.ts` | B-utils | 174 | — |
+| `src/utils/mergeCard.ts` | B-utils | 175 | — |
 | `src/utils/messageEnter.ts` | B-utils | 42 | — |
-| `src/utils/messageHeight.ts` | B-utils | 272 | — |
-| `src/utils/messageKinds.ts` | B-utils | 306 | — |
-| `src/utils/messages.ts` | B-utils | 903 | — |
+| `src/utils/messageHeight.ts` | B-utils | 365 | — |
+| `src/utils/messageKinds.ts` | B-utils | 310 | — |
+| `src/utils/messages.ts` | B-utils | 947 | — |
 | `src/utils/motion/index.ts` | B-utils | 20 | `motion-v` |
+| `src/utils/motionTokens.ts` | B-utils | 41 | — |
 | `src/utils/msgConvIndex.ts` | B-utils | 40 | — |
 | `src/utils/nameGroup.ts` | B-utils | 90 | — |
 | `src/utils/newlines.ts` | B-utils | 12 | — |
-| `src/utils/notifications.ts` | E-平台适配 | 67 | — |
+| `src/utils/newMessageNotice.ts` | B-utils | 25 | — |
+| `src/utils/notifications.ts` | E-平台适配 | 85 | — |
 | `src/utils/notifyTitle.ts` | B-utils | 18 | — |
 | `src/utils/notifyUrgency.ts` | E-平台适配 | 37 | — |
 | `src/utils/nowTick.ts` | B-utils | 37 | `vue` |
 | `src/utils/nudge.ts` | B-utils | 7 | — |
 | `src/utils/optimistic.ts` | B-utils | 161 | — |
+| `src/utils/optimisticMutate.ts` | B-utils | 60 | — |
 | `src/utils/panelQuery.ts` | B-utils | 41 | `@tanstack/vue-query` |
 | `src/utils/payloadParseCache.ts` | B-utils | 42 | — |
 | `src/utils/peerConnectionInfo.ts` | B-utils | 146 | — |
-| `src/utils/peerMerge.ts` | B-utils | 102 | — |
+| `src/utils/peerFlips.ts` | B-utils | 47 | — |
+| `src/utils/peerMerge.ts` | B-utils | 136 | — |
 | `src/utils/pins.ts` | B-utils | 64 | — |
-| `src/utils/platform.ts` | E-平台适配 | 152 | — |
+| `src/utils/pinyinMatch.ts` | B-utils | 73 | — |
+| `src/utils/platform.ts` | E-平台适配 | 200 | — |
+| `src/utils/popoverBounds.ts` | B-utils | 35 | — |
 | `src/utils/popupRegistry.ts` | B-utils | 47 | — |
 | `src/utils/pressGesture.ts` | B-utils | 33 | — |
-| `src/utils/previewMetrics.ts` | B-utils | 205 | — |
+| `src/utils/previewGalleryState.ts` | B-utils | 87 | — |
+| `src/utils/previewMetrics.ts` | B-utils | 314 | — |
+| `src/utils/previewTruncate.ts` | B-utils | 133 | — |
+| `src/utils/queueCount.ts` | B-utils | 15 | — |
 | `src/utils/quote.ts` | B-utils | 100 | — |
-| `src/utils/quoteStyle.ts` | B-utils | 14 | — |
+| `src/utils/quoteStyle.ts` | B-utils | 22 | — |
+| `src/utils/raceWithFallback.ts` | B-utils | 22 | — |
 | `src/utils/reactions.ts` | B-utils | 175 | — |
+| `src/utils/readErrorFlags.ts` | B-utils | 25 | — |
 | `src/utils/recall.ts` | B-utils | 76 | — |
+| `src/utils/remeasureGate.ts` | B-utils | 109 | — |
+| `src/utils/remeasurePreservingAnchor.ts` | B-utils | 77 | — |
 | `src/utils/reminders.ts` | B-utils | 239 | — |
+| `src/utils/renderedMessages.ts` | B-utils | 28 | — |
 | `src/utils/resendChannel.ts` | B-utils | 64 | — |
 | `src/utils/safeStorage.ts` | B-utils | 99 | — |
+| `src/utils/safetyVerification.ts` | B-utils | 74 | — |
 | `src/utils/saveDestination.ts` | B-utils | 39 | — |
 | `src/utils/saveImageAs.ts` | E-平台适配 | 16 | — |
 | `src/utils/saveImageCore.ts` | E-平台适配 | 65 | — |
+| `src/utils/scrollbarGeometry.ts` | B-utils | 38 | — |
 | `src/utils/scrollIntent.ts` | B-utils | 45 | — |
 | `src/utils/scrollRestore.ts` | B-utils | 86 | — |
 | `src/utils/selfChat.ts` | B-utils | 48 | — |
-| `src/utils/sendWaiting.ts` | B-utils | 31 | — |
-| `src/utils/settingsManifest.ts` | B-utils | 218 | — |
-| `src/utils/shareTreeQuery.ts` | B-utils | 28 | — |
+| `src/utils/sendWaiting.ts` | B-utils | 80 | — |
+| `src/utils/settingsManifest.ts` | B-utils | 231 | — |
+| `src/utils/share.ts` | B-utils | 93 | — |
+| `src/utils/shareTreeQuery.ts` | B-utils | 31 | — |
 | `src/utils/shortcuts.ts` | B-utils | 40 | — |
-| `src/utils/singleFlight.ts` | B-utils | 42 | — |
+| `src/utils/singleFlight.ts` | B-utils | 44 | — |
 | `src/utils/staleGuard.ts` | B-utils | 43 | — |
 | `src/utils/stallWatch.ts` | B-utils | 123 | — |
-| `src/utils/taskCenter.ts` | B-utils | 497 | — |
+| `src/utils/startupConversation.ts` | B-utils | 10 | — |
+| `src/utils/taskCenter.ts` | B-utils | 598 | — |
 | `src/utils/templateBranches.ts` | B-utils | 169 | — |
-| `src/utils/textSelection.ts` | B-utils | 50 | — |
-| `src/utils/time.ts` | B-utils | 104 | `dayjs` |
-| `src/utils/toastManager.ts` | B-utils | 40 | `reka-ui` |
-| `src/utils/todoCustomIcons.ts` | B-utils | 53 | `lucide-vue-next` `vue` |
-| `src/utils/todos.ts` | B-utils | 1190 | — |
-| `src/utils/tokenContrast.ts` | B-utils | 527 | — |
+| `src/utils/text.ts` | B-utils | 22 | — |
+| `src/utils/textSelection.ts` | B-utils | 63 | — |
+| `src/utils/themePalette.ts` | B-utils | 540 | — |
+| `src/utils/time.ts` | B-utils | 115 | `dayjs` |
+| `src/utils/toastManager.ts` | B-utils | 69 | `reka-ui` |
+| `src/utils/todoCopy.ts` | B-utils | 17 | — |
+| `src/utils/todoCustomIcons.ts` | B-utils | 41 | — |
+| `src/utils/todoFilter.ts` | B-utils | 48 | — |
+| `src/utils/todoReplySeen.ts` | B-utils | 115 | — |
+| `src/utils/todos.ts` | B-utils | 1465 | `dayjs` |
+| `src/utils/tokenContrast.ts` | B-utils | 704 | — |
+| `src/utils/topologySemantics.ts` | B-utils | 381 | — |
+| `src/utils/trailingRefresh.ts` | B-utils | 24 | — |
 | `src/utils/transferProgressWatch.ts` | B-utils | 78 | — |
+| `src/utils/transferSnapshot.ts` | B-utils | 187 | — |
 | `src/utils/transferState.ts` | B-utils | 111 | — |
 | `src/utils/transferSummary.ts` | B-utils | 19 | — |
 | `src/utils/tsSource.ts` | B-utils | 44 | — |
 | `src/utils/uiStall.ts` | B-utils | 49 | — |
-| `src/utils/validation.ts` | B-utils | 204 | `zod` |
+| `src/utils/validation.ts` | B-utils | 201 | `zod` |
 | `src/utils/versionGuard.ts` | B-utils | 34 | — |
-| `src/utils/windowLaunch.ts` | E-平台适配 | 29 | — |
+| `src/utils/windowLaunch.ts` | E-平台适配 | 77 | — |
 | `src/vite-env.d.ts` | 其他 | 7 | `vue` |
 | `src/workers/highlight.worker.ts` | 其他 | 21 | — |
 
 ### 1.4 测试码（分列，不计进业务成果）
 
-共 160 份 / 33,904 行；由 `npm test` 的清单自己打印条数。
+共 227 份 / 48,689 行；由 `npm test` 的清单自己打印条数。
 <!-- END:generated -->
 
 ## 2. 能力域 × 替换结论

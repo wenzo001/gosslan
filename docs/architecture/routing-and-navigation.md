@@ -79,7 +79,7 @@ history 选择、导航方向与 router 实例。这样路由契约可以在 Nod
 | `friend` | `friendId` | — | 好友身份；首轮好友表读过仍找不到 ⇒ toast + 回 `/contacts` |
 | `favorite` | `favId` | — | 收藏身份；首轮收藏读过仍找不到 ⇒ toast + 回 `/favorites` |
 | `settings-section` | `key` | — | 分区身份；未知 key ⇒ toast + 归一 `/me/settings` |
-| `search` | — | `q` | 搜索词参与 URL；输入/回车用 `replace` 同步，刷新、分享、前进后退都恢复同一查询 |
+| `search` | — | `q` | 全局搜索（消息 / 人员 / 收藏 / 任务）。搜索词参与 URL；输入/回车用 `replace` 同步，刷新、分享、前进后退都恢复同一查询 |
 | `favorites` | — | — | 搜索词与类型筛选是**临时 UI 状态**，刻意不进 URL（不是声明了不消费的假契约） |
 | `chats` | — | — | `?at=` 未定义、未消费；出现也被忽略，不承诺行为 |
 
@@ -159,8 +159,27 @@ history 选择、导航方向与 router 实例。这样路由契约可以在 Nod
 - 从会话列表/会话进入时 `push`；同一关键词重复进入直接复用，不再加历史。
 - 输入与提交用 `replace` 更新 `?q=`，刷新/分享/前进后退可恢复；筛选条件（发送人/日期）是临时状态，换关键词时重置。
 - 结果「进入聊天」用 `router.replace('/chats/:id?msgId=…')`，不再同时 `emit('close')` 触发 `router.back()`（旧实现会与 replace 抢历史）。
+- 四类命中的出口各走各的正式路由（2026-12-01 起）：人员 → `/chats/:id`；消息 / 任务 → `/chats/:id?msgId=…`
+  （任务命中的 msgId 是那条任务行，进群后定位到它）；收藏 → `/favorites/:favId`。全部用 `replace` 离开 `/search`，
+  弹窗随导航关闭。
+- 人员 / 收藏 / 任务三类的匹配规则住在 `src/utils/globalSearch.ts` 的 provider 注册表（本地同步、限量、可单测）；
+  消息是后端 SQL 的逐句命中 + 分页 + 发送人与日期筛选，刻意不在 provider 体系内。
+- 打开 `/search` 时若收藏或任务行还没读过，会各补读一次（空表才读、失败静默），否则第一次打开搜不到这两类。
 - 直接打开 `/search`（无上一跳）关闭时 `replace('/chats')`，不会退出应用或形成往返循环。
 - 搜索请求以关键词+筛选为 query key；旧响应不会覆盖新查询。防抖句柄在卸载时取消。
+
+### 5.2 通知点击的落点（2026-12-01）
+
+点系统通知必须**落在通知里那条消息所在的会话**。链路是三段，缺任何一段都会出现"先跳到对方、一秒后又跳回原来的群"：
+
+1. 后端 `notification-clicked` → `routeNotificationClick(type, convId, msgId)`（桌面与移动共用一份路由）；
+2. `handleNotificationClick`：`focusWindow()` → `openConversation(convId)` → 定位 `msgId`；
+3. **显式导航**：store 够不到路由，所以经带载荷的 `openConversation` 事件交给布局层 `router.push('/chats/:id')`。
+
+为什么第 3 段不能省：`activeConv → 路由` 的 watcher 有深链保护（已经停在别的会话 URL 上就不切），
+只改 `activeConv` 会让 URL 停在旧会话；随后任何一次数据刷新（好友 / 群 / 初始化完成）都会让
+`路由 → 会话` 的 watcher 按旧 URL 把会话拉回去 —— 两条 watcher 互相拉扯，用户看到的就是一次来回跳。
+判据：`node scripts/check-ui-runtime.mjs --only=notifnav`（在群里 → 点通知 → 再触发一次刷新，仍停在目标会话）。
 
 ## 6. 状态保持
 

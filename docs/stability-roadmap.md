@@ -408,7 +408,7 @@ F2 大文件不上 BLE(16MiB)｜F4 fsync 出锁｜F5 群同步①②④｜`#40` 
 |---|---|---|
 | 移动端首屏（#27）真机首帧布局、转屏 | 需要真机 + 权限弹框时序 | MANUAL-HARDWARE |
 | BLE 真实收发（三端） | 无 BLE 硬件、无对端 peripheral | MANUAL-HARDWARE |
-| 系统通知点击跳转、桌面角标 | OS 通知中心不可读回 | MANUAL-HARDWARE |
+| 系统通知点击跳转、桌面角标 | OS 通知中心不可读回（浏览器内那半已有判据：`--only=notifnav` 判"点通知落在目标会话、刷新不回跳"；真机通知中心仍要人点） | MANUAL-HARDWARE |
 | 沙盒目录书签权限（macOS）/ 厂商后台限制 | 系统与厂商行为 | MANUAL-HARDWARE |
 | relay 大文件真链路（含断网/切换） | 依赖外部中继服务器与真网 | 待 A-2/A-3 转 SIMULATED |
 | 两台以上真设备联调（acceptance 第 15 条） | 物理设备 | MANUAL-HARDWARE（A-1 落地后同机双实例可转 AUTOMATED 覆盖大部分） |

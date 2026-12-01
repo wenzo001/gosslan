@@ -129,7 +129,8 @@ Compact 不是「一个把 UI 变小的开关」，而是 Modern UI 体系下的
 
 | 标准 | 唯一事实源 | 验收 |
 | --- | --- | --- |
-| 应用级动作走统一分发 `APP_ACTION`（设置 / 加好友 / 搜索 / 日志），原生菜单、快捷键、通知点击同源 | [`src/utils/appActions.ts`](../src/utils/appActions.ts) | `emitAction` 是唯一入口 |
+| 应用级动作走统一分发 `APP_ACTION`（设置 / 加好友 / 搜索 / 日志），原生菜单、快捷键、通知点击同源 | [`src/utils/appActions.ts`](../src/utils/appActions.ts) | `emitAction` 是唯一入口（**无载荷**事件） |
+| 需要携带数据的导航（目前只有"通知点击 → 打开某条会话"）走同文件的**带载荷总线** `appNavBus`（`emitOpenConversation` / `onOpenConversation`），不把 void 事件表整体放宽 | [`src/utils/appActions.ts`](../src/utils/appActions.ts)、`src/layouts/ResponsiveLayout.vue` 的 `onNavigateToConversation` | 会话与 URL 一起切到位；`--only=notifnav` |
 | **不引入 Command Palette / 命令注册表**：产品搜索就是搜索，不是命令面板 | [`docs/architecture/open-source-replacement-matrix.md`](architecture/open-source-replacement-matrix.md) 的 Reka `CommandRoot` 结论 | 无 cmdk 类新依赖（G-4） |
 | 自定义右键菜单保持现状，Webview 默认右键在有选区时放行 | [`src/App.vue`](../src/App.vue) 的全局右键处理 | 手动回归 |
 
