@@ -604,9 +604,14 @@ watch(
     if (!id || view !== "chats") return;
     nextTick(() => {
       requestAnimationFrame(() => {
-        const row = document.querySelector(`[data-conv-row="${id}"]`);
-        if (row instanceof HTMLElement && row.offsetParent !== null) {
+        // 同一个 convId 可能同时存在**两份**行：桌面双栏与移动端一级页各挂一处，
+        // 不在前台的那份同样有 DOM（只是被 hidden/裁掉）。只取第一个命中会在"第一份恰好
+        // 不可见"时静默不滚 ⇒ 这里按"可见的那一份"挑（offsetParent 为 null 即不可见）。
+        const rows = document.querySelectorAll<HTMLElement>(`[data-conv-row="${CSS.escape(id)}"]`);
+        for (const row of rows) {
+          if (row.offsetParent === null) continue;
           row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+          break;
         }
       });
     });
