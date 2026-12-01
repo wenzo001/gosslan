@@ -439,6 +439,11 @@ async function onOpenSearchHit(payload: { convId: string; msgId: string }) {
   toastLocateFailure(await chat.locateInLoaded(payload.convId, payload.msgId));
 }
 
+/** 全局搜索 → 收藏：跳到收藏详情页（replace 离开 /search，搜索弹窗随导航自动关闭）。 */
+function onOpenFavorite(favId: string) {
+  void router.replace({ name: "favorite", params: { favId } });
+}
+
 /**
  * 添加好友页里点「发起聊天」：直接进入与该好友的单聊。
  * 用户 2026-10-23：「如果已经是好友了，点发起聊天应该就是直接进入聊天窗口、可以发消息，
@@ -1415,6 +1420,7 @@ function onResizeEnd() {
       route-driven
       @close="closeSearch"
       @open-conversation="onOpenSearchHit"
+      @open-favorite="onOpenFavorite"
     />
 
     <AddFriendModal :open="addFriendOpen" @close="addFriendOpen = false" @chat="openChatFromFriend" />

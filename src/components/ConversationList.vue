@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
 import { currentLocale, t } from "@/i18n";
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useQueryClient } from "@tanstack/vue-query";
 import { useBotsQuery } from "@/composables/useBotsQuery";
@@ -593,6 +593,25 @@ function startChatWithFriend() {
   // 与通讯录点击（openFriend，J1-5）同一条链 —— 打开会话只有这一份实现。
   openFriend(f);
 }
+
+// 新 B：activeConv 被外部（通讯录点人、通知点击、搜索跳转等）改掉时，把选中的会话行
+// 滚进可视区。同时盯 props.view：从通讯录点人会先同步写 activeConv（此刻 view 还是
+// contacts），等路由落定 view 才翻成 chats、行才渲染出来 —— 那时再滚。
+// block:"nearest" 只在行不可见时滚，不打断用户手动浏览；行用 data-conv-row="<id>" 定位。
+watch(
+  () => [chat.activeConv, props.view] as const,
+  ([id, view]) => {
+    if (!id || view !== "chats") return;
+    nextTick(() => {
+      requestAnimationFrame(() => {
+        const row = document.querySelector(`[data-conv-row="${id}"]`);
+        if (row instanceof HTMLElement && row.offsetParent !== null) {
+          row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
+      });
+    });
+  },
+);
 
 // ---------------- 右键菜单：删除好友 ----------------
 // 参与全局浮层互斥：右键消息、或打开「已读成员」弹层时，本菜单会自动收起

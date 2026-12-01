@@ -822,6 +822,7 @@ window.__probe = (() => {
         onSendSticker: (v) => events.push(['send-sticker', String(v)]),
         onClose: () => events.push(['close']),
         onOpenConversation: (p) => events.push(['open', JSON.stringify(p)]),
+        onOpenFavorite: (id) => events.push(['open-favorite', String(id)]),
         // 任务卡底部那个入口 emit 的是 "open"（载荷是 todo_id）。tag 刻意叫 open-id：
         // 与上面那条 'open'（搜索弹窗的 open-conversation）区分开，免得两段互相污染判据。
         onOpen: (v) => events.push(['open-id', String(v)]),
@@ -4793,7 +4794,9 @@ async function main() {
     const stickers = want("stickers");
     const search = want("search");
     const ctxmenu = want("ctxmenu");
+    const convscroll = want("convscroll");
     const todopick = want("todopick");
+    const audit3 = want("audit3");
     const sw = want("switch");
     const seg = want("segmented");
     const slider = want("slider");
@@ -5053,7 +5056,9 @@ async function main() {
     await runSegment("stickers", stickers, () => runStickers(cdp, url));
     await runSegment("search", search, () => runSearch(cdp, url));
     await runSegment("ctxmenu", ctxmenu, () => runCtxMenu(cdp, url));
+    await runSegment("convscroll", convscroll, () => runConvScroll(cdp, url));
     await runSegment("todopick", todopick, () => runTodoPick(cdp, url));
+    await runSegment("audit3", audit3, () => runAudit3(cdp, url));
     await runSegment("sw", sw, () => runSwitch(cdp, url));
     await runSegment("seg", seg, () => runSegmented(cdp, url));
     await runSegment("slider", slider, () => runSlider(cdp, url));
@@ -16166,6 +16171,60 @@ async function runSearch(cdp, url) {
     "对照两次输入都成功 / fast=true / slow=false / input=快",
     JSON.stringify({ typedSlow, typedFast, outOfOrder }));
 
+  // ---------------- 新 A：全局搜索覆盖收藏 ----------------
+  // favoriteHits 读 chat.favorites（纯本地、不打 IPC），先种一条含专属词的收藏进 store。
+  await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const chat = useChatStore(window.__pinia);
+    chat.favorites = [{
+      id: 'fav-probe-1', msg_id: 'mf1', conv_id: 'conv-probe', sender_id: 'p1',
+      kind: 'text', content: '这是一条收藏的专属关键词紫云英', ts: 1, favorited_at: 2,
+      media_path: null, media_size: 0, available: true,
+    }];
+    await window.__probe.vue.nextTick();
+  })()`);
+  await cdp.eval("window.__probe.reset()");
+  await typeNow(""); // 清掉上一步停在「快」的关键词
+  await typeNow("紫云英");
+  await sleep(350); // 防抖 150 + 渲染
+  const favMeta = await cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const rows = dlg ? [...dlg.querySelectorAll('[data-favorite-hit]')] : [];
+    return {
+      n: rows.length,
+      section: !!(dlg && [...dlg.querySelectorAll('p')].some((p) => /收藏|Favorites/.test(p.textContent || ''))),
+    };
+  })()`);
+  check("新A·全局搜索：搜收藏专属词 → 左栏出现收藏分区命中行",
+    favMeta.n >= 1 && favMeta.section === true,
+    "收藏命中 ≥1 行且有「收藏」分区标题", JSON.stringify(favMeta));
+  // 点第一条收藏命中 → 必须 emit open-favorite，载荷是被点那条的 id。
+  // 收藏行是普通 <button>：合成 .click() 可靠触发 @click，且不受左栏滚动裁剪影响
+  // （真 cdp.click 落在被 overflow:scroll 裁掉的区域会落空，已实测）。
+  await cdp.eval("window.__probe.reset()");
+  const favClicked = await cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const row = dlg && dlg.querySelector('[data-favorite-hit]');
+    if (!row) return false;
+    row.scrollIntoView({ block: 'nearest' });
+    row.click();
+    return true;
+  })()`);
+  const favEv = await cdp.eval("window.__probe.events");
+  const favOpened = favEv.filter((e) => e[0] === "open-favorite");
+  check("新A·点收藏命中：emit open-favorite 且载荷是被点那条的 id",
+    favClicked === true && favOpened.length === 1 && favOpened[0][1] === "fav-probe-1",
+    "1 次 open-favorite 且 id=fav-probe-1", JSON.stringify({ favClicked, favOpened }));
+  // 搜一个不存在的词 → 收藏分区消失（不能空挂标题）
+  await typeNow("没有这个词zzz");
+  await sleep(350);
+  const favGone = await cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    return { n: dlg ? dlg.querySelectorAll('[data-favorite-hit]').length : -1 };
+  })()`);
+  check("新A·无收藏命中时：收藏分区不渲染（不空挂标题）",
+    favGone.n === 0, "收藏命中 0 行", JSON.stringify(favGone));
+
   // 移动端：390 宽下搜索弹窗本身、输入框、结果行与按钮都不许横向溢出。
   await cdp.send("Emulation.setDeviceMetricsOverride", {
     width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
@@ -16244,6 +16303,78 @@ async function runSearch(cdp, url) {
   } finally {
     await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
   }
+
+  // ---------------- 新 A：full-app e2e —— 点收藏命中真的跳到 /favorites/:id 并关弹窗 ----------------
+  // 上面 standalone 只证到 emit open-favorite；真正的 router.replace 发生在父组件，与问题 2
+  // 同款风险（standalone 看不到父层导航）。这里挂完整 ResponsiveLayout 闭环验证。
+  await cdp.eval("window.__probe.reset()");
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(2200);
+  await cdp.eval(PAGE_FIXTURE);
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } }, invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  })()`);
+  await cdp.eval("window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', "
+    + JSON.stringify(JSON.stringify({ router: true, hostHeight: "800px" })) + ")");
+  await sleep(1200);
+  await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    const P = window.__pinia;
+    const chat = useChatStore(P); const app = useAppStore(P);
+    app.device = Object.assign({}, app.device, { device_id: 'dev-me', nickname: 'Alex' });
+    chat.favorites = [{
+      id: 'fav-probe-1', msg_id: 'mf1', conv_id: 'conv-probe', sender_id: 'p1',
+      kind: 'text', content: '收藏专属跳转词金盏花', ts: 1, favorited_at: 2,
+      media_path: null, media_size: 0, available: true,
+    }];
+    chat.conversations = [{ id: 'conv-probe', kind: 'single', name: '探针会话', avatar: null, last_msg: 'hi', last_ts: Date.now(), unread: 0, pinned: false }];
+    chat.activeConv = 'conv-probe';
+    const R = await import('/src/router/main.ts');
+    await R.mainRouter.push({ name: 'conversation', params: { convId: 'conv-probe' } });
+    await window.__probe.vue.nextTick();
+  })()`);
+  await sleep(700);
+  // 打开全局搜索（路由 /search ⇒ searchOpen=true）
+  await cdp.eval(`(async () => {
+    const R = await import('/src/router/main.ts');
+    await R.mainRouter.push({ name: 'search' });
+  })()`);
+  await sleep(400);
+  const dlgBefore = await cdp.eval("!!document.querySelector('[role=\"dialog\"]')");
+  // 输入收藏专属词 → 命中行出现 → 点它
+  await cdp.eval(`(() => {
+    const input = document.querySelector('[role="dialog"] input');
+    if (!input) return false;
+    input.value = '金盏花';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(400);
+  await cdp.eval(`(() => {
+    const row = document.querySelector('[data-favorite-hit]');
+    if (!row) return false;
+    row.scrollIntoView({ block: 'nearest' });
+    row.click();
+    return true;
+  })()`);
+  await sleep(500); // 等 router.replace 落定 + 弹窗随导航关闭
+  const after = await cdp.eval(`(async () => {
+    const R = await import('/src/router/main.ts');
+    const route = R.mainRouter.currentRoute.value;
+    return {
+      routeName: route.name,
+      favId: route.params.favId,
+      href: location.href,
+      dlgGone: !document.querySelector('[role="dialog"]'),
+    };
+  })()`);
+  check("新A·full-app：点收藏命中 → 路由切到 /favorites/:id 且搜索弹窗关闭",
+    dlgBefore === true && after.routeName === "favorite" && after.favId === "fav-probe-1" && after.dlgGone === true,
+    "route=favorite / favId=fav-probe-1 / 弹窗已关", JSON.stringify({ dlgBefore, after }));
 }
 
 /**
@@ -16258,6 +16389,156 @@ async function runSearch(cdp, url) {
  * 顺带把 #112（卡片图走统一预览）与 §9（描述里的 @）这两条在运行时层各判一次 ——
  * 结构级判据说"调用点给了 clickable"，这里判"按 Enter 之后那份预览真的开了"。
  */
+/**
+ * 新 B（--only=convscroll）：activeConv 被外部改掉（通讯录点人 / 通知 / 搜索跳转）后，
+ * 会话列表要把选中行滚进可视区。挂完整 ResponsiveLayout（桌面双栏），种一长串会话，
+ * 先确认目标行在视口外，再切 activeConv，断言它滚进了列表容器的可视矩形。
+ */
+async function runConvScroll(cdp, url) {
+  await cdp.eval("window.__probe.reset()");
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(2200);
+  await cdp.eval(PAGE_FIXTURE);
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } }, invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  })()`);
+  await cdp.eval("window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', "
+    + JSON.stringify(JSON.stringify({ router: true, hostHeight: "800px" })) + ")");
+  await sleep(1200);
+  const convs = [];
+  for (let i = 0; i < 40; i += 1) {
+    convs.push({ id: `probe-c${i}`, kind: "single", name: `会话 ${i}`, avatar: null, last_msg: `m${i}`, last_ts: Date.now() - i * 1000, unread: 0, pinned: false });
+  }
+  await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    const P = window.__pinia;
+    const chat = useChatStore(P); const app = useAppStore(P);
+    app.device = Object.assign({}, app.device, { device_id: 'dev-me', nickname: 'Alex' });
+    chat.conversations = ${JSON.stringify(convs)};
+    chat.activeConv = 'probe-c0';
+    const R = await import('/src/router/main.ts');
+    await R.mainRouter.push({ name: 'conversation', params: { convId: 'probe-c0' } });
+    await window.__probe.vue.nextTick();
+  })()`);
+  await sleep(700);
+  const vis = (id) => cdp.eval(`(() => {
+    const row = document.querySelector('[data-conv-row="${id}"]');
+    if (!row) return { row: false };
+    const host = row.closest('.n-scrollbar-container');
+    if (!host) return { row: true, host: false };
+    const r = row.getBoundingClientRect(); const h = host.getBoundingClientRect();
+    const visible = r.bottom <= h.bottom + 1 && r.top >= h.top - 1;
+    return { row: true, host: true, visible, top: Math.round(r.top), hostTop: Math.round(h.top), hostBottom: Math.round(h.bottom) };
+  })()`);
+  const c0Before = await vis("probe-c0");
+  const c35Before = await vis("probe-c35");
+  check("新B·初始：c0 在可视区、c35 在视口外（列表足够长产生滚动）",
+    c0Before.visible === true && c35Before.visible === false,
+    "初始可见性", JSON.stringify({ c0: c0Before, c35: c35Before }));
+  // 模拟外部把 activeConv 切到 c35（通讯录点人 / 通知 / 搜索跳转）并落路由。
+  await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const R = await import('/src/router/main.ts');
+    const chat = useChatStore(window.__pinia);
+    chat.activeConv = 'probe-c35';
+    await R.mainRouter.push({ name: 'conversation', params: { convId: 'probe-c35' } });
+  })()`);
+  await sleep(800); // nextTick + rAF + smooth 滚动完成
+  const c35After = await vis("probe-c35");
+  check("新B·activeConv 切到 c35 后：选中行滚进了列表可视区",
+    c35After.visible === true,
+    "c35 滚动后可见", JSON.stringify({ before: c35Before, after: c35After }));
+}
+/**
+ * 新 C（--only=audit3）：三端 UI 实测审计 —— 桌面 1280 / 平板 768 / 移动窄窗 390。
+ * 每个宽度挂完整 ResponsiveLayout + 种一个群，依次过「聊天 / 通讯录 / 收藏 / 设置 /
+ * 全局搜索弹窗 / 群成员面板」，每帧截图到 /tmp 并断言整页不横向溢出（窄端最常见的坏法：
+ * 内容撑破视口出现横向滚动条），成员面板额外断言在视口内。截图供人工复核，判据是确定的几何不变量。
+ */
+async function runAudit3(cdp, url) {
+  const specs = [
+    { w: 1280, h: 800, name: "desktop" },
+    { w: 768, h: 800, name: "tablet" },
+    { w: 390, h: 844, name: "mobile" },
+  ];
+  const shot = async (name) => {
+    const s = await cdp.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(`/tmp/audit3-${name}.png`, Buffer.from(s.data, "base64"));
+  };
+  const overflow = async () => cdp.eval(`(() => ({
+    scrollW: document.documentElement.scrollWidth,
+    innerW: window.innerWidth,
+    overflow: document.documentElement.scrollWidth > window.innerWidth + 2,
+  }))()`);
+  for (const spec of specs) {
+    await cdp.eval("window.__probe.reset()");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: spec.w, height: spec.h, deviceScaleFactor: spec.w <= 390 ? 2 : 1, mobile: spec.w <= 390 });
+    await cdp.send("Page.navigate", { url });
+    await cdp.settled();
+    await sleep(2200);
+    await cdp.eval(PAGE_FIXTURE);
+    await cdp.eval(`(() => {
+      window.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } }, invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p };
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    })()`);
+    await cdp.eval("window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', "
+      + JSON.stringify(JSON.stringify({ router: true, hostHeight: spec.h + "px" })) + ")");
+    await sleep(1200);
+    const seed = [
+      { id: "group:g1", kind: "group", name: "探针群", avatar: null, last_msg: "hi", last_ts: Date.now(), unread: 0, pinned: false },
+      { id: "bob", kind: "single", name: "Bob", avatar: null, last_msg: "yo", last_ts: Date.now() - 1000, unread: 0, pinned: false },
+    ];
+    await cdp.eval(`(async () => {
+      const { useChatStore } = await import('/src/stores/useChatStore.ts');
+      const { useAppStore } = await import('/src/stores/useAppStore.ts');
+      const P = window.__pinia;
+      const chat = useChatStore(P); const app = useAppStore(P);
+      app.device = Object.assign({}, app.device, { device_id: 'dev-me', nickname: 'Alex' });
+      chat.friends = [{ device_id: 'bob', nickname: 'Bob', avatar: null, device_type: 'desktop', online: false }];
+      chat.groups = [{ id: 'g1', name: '探针群', creator: 'dev-me', members: ['dev-me','bob'], admins: [], avatar: null }];
+      chat.conversations = ${JSON.stringify(seed)};
+      chat.activeConv = 'group:g1';
+      const R = await import('/src/router/main.ts');
+      await R.mainRouter.push({ name: 'conversation', params: { convId: 'group:g1' } });
+      await window.__probe.vue.nextTick();
+    })()`);
+    await sleep(700);
+
+    const frame = async (page) => {
+      const r = await overflow();
+      await shot(`${spec.name}-${page}`);
+      check(`新C·${spec.name} ${page}：整页不横向溢出`, !r.overflow, "scrollW<=innerW+2", JSON.stringify(r));
+    };
+    await frame("chat");
+    const go = async (route, params) => cdp.eval(`(async () => { const R = await import('/src/router/main.ts'); await R.mainRouter.push(${JSON.stringify({ name: route, params })}); })()`);
+    await go("contacts"); await sleep(500); await frame("contacts");
+    await go("favorites"); await sleep(500); await frame("favorites");
+    await go("settings"); await sleep(500); await frame("settings");
+    await go("search"); await sleep(500); await frame("search");
+    // 回到聊天 → 开群成员面板（头部「成员」按钮）
+    await go("conversation", { convId: "group:g1" }); await sleep(500);
+    const opened = await cdp.eval(`(() => {
+      const btn = [...document.querySelectorAll('button')].find((b) => /成员/.test((b.getAttribute('aria-label')||'') + (b.getAttribute('title')||'')));
+      if (!btn) return false;
+      btn.click(); return true;
+    })()`);
+    await sleep(450);
+    await shot(`${spec.name}-members`);
+    const rect = await cdp.eval(`(() => {
+      const p = document.querySelector('[role="dialog"]');
+      if (!p) return { found: false };
+      const r = p.getBoundingClientRect();
+      return { found: true, left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom), iw: window.innerWidth, ih: window.innerHeight, inView: r.left >= -1 && r.top >= -1 && r.right <= window.innerWidth + 1 && r.bottom <= window.innerHeight + 1 };
+    })()`);
+    check(`新C·${spec.name}：群成员面板能打开且在视口内`, opened === true && rect.found && rect.inView, "面板在视口内", JSON.stringify({ opened, rect }));
+    await cdp.eval(`(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); })()`);
+    await sleep(200);
+  }
+}
 /**
  * 右键菜单那一段（--only=ctxmenu）。
  *

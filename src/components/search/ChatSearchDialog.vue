@@ -52,7 +52,7 @@ import { chatSearchQueryOptions, type ChatSearchParams } from "@/utils/chatSearc
 import { MAX_SEARCH_KEYWORD_CHARS } from "@/utils/validation";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import { detailText } from "@/composables/useErrorText";
-import type { ChatSearchGroup, ChatSearchMessage } from "@/types";
+import type { ChatSearchGroup, ChatSearchMessage, FavoriteEntry } from "@/types";
 import { previewBody } from "@/utils/messages";
 import { POPOVER_EDGE } from "@/utils/popoverBounds";
 import { pinyinMatch } from "@/utils/pinyinMatch";
@@ -62,6 +62,8 @@ const emit = defineEmits<{
   (e: "close"): void;
   /** 跳到命中的那一条（父组件负责开会话 + 定位） */
   (e: "open-conversation", payload: { convId: string; msgId: string }): void;
+  /** 新 A：全局搜索命中收藏 → 父组件跳到 /favorites/:favId（离开 /search 即关弹窗） */
+  (e: "open-favorite", favId: string): void;
 }>();
 
 /**
@@ -229,6 +231,51 @@ function openPerson(hit: PeopleHit) {
   emit("open-conversation", { convId: hit.convId, msgId: "" });
   // 搜索"用完了"：左栏搜索框里的词要清掉（用户 2026-11-20：「搜索界面关掉之后，
   // 聊天界面搜索框里的搜索词应该是清掉的」——留着会让人以为还在搜这个）。
+  clearSearchKeyword();
+  if (!props.routeDriven) emit("close");
+}
+
+/**
+ * 收藏命中（新 A：全局搜索覆盖收藏）。
+ *
+ * 数据源是 `chat.favorites`（后端 favorites 表，与消息列表独立存储）。可搜文本与
+ * FavoritePanel 同一口径：文本/代码取 content，卡片类取 previewBody 的人话，图片/文件
+ * 取文件名。点击直达收藏详情 /favorites/:favId（emit open-favorite，父组件 router.replace
+ * 离开 /search ⇒ searchOpen 变 false ⇒ 弹窗随导航自动关，与人员/消息跳转同范式）。
+ */
+interface FavoriteHit {
+  id: string;
+  title: string;
+  sub?: string;
+}
+const MAX_FAVORITE_HITS = 20;
+function favoriteFileName(f: FavoriteEntry): string {
+  if (!f.media_path) return "";
+  return f.media_path.split(/[\\/]/).pop() ?? "";
+}
+function favoriteSearchText(f: FavoriteEntry): string {
+  // previewBody 与消息行同一套「kind → 人话」，避免拿卡片 JSON 去匹配；
+  // 再拼文件名（图片/文件收藏的 content 是 JSON，可搜的是文件名）。
+  return `${previewBody(f.kind, f.content, 0)} ${favoriteFileName(f)}`;
+}
+function favoriteHitTitle(f: FavoriteEntry): string {
+  return previewBody(f.kind, f.content, 0) || favoriteFileName(f) || t("favorite.untitled");
+}
+const favoriteHits = computed<FavoriteHit[]>(() => {
+  const kw = keyword.value.trim().toLowerCase();
+  if (!props.open || !kw) return [];
+  const out: FavoriteHit[] = [];
+  for (const f of chat.favorites) {
+    if (!favoriteSearchText(f).toLowerCase().includes(kw)) continue;
+    out.push({ id: f.id, title: favoriteHitTitle(f), sub: chat.nicknameOf(f.sender_id) });
+    if (out.length >= MAX_FAVORITE_HITS) break;
+  }
+  return out;
+});
+
+/** 点收藏结果：进收藏详情页（父组件 router.replace 到 /favorites/:id，弹窗随导航关闭）。 */
+function openFavorite(favId: string) {
+  emit("open-favorite", favId);
   clearSearchKeyword();
   if (!props.routeDriven) emit("close");
 }
@@ -438,6 +485,9 @@ watch(
       opening.value = false;
     }
     inputRef.value?.focus();
+    // 新 A：收藏可能还没加载过（用户从没进过收藏页）⇒ 全局搜收藏前先拉一次。
+    // 只在空表时拉，避免覆盖已有缓存 / 探针夹具种的数据；失败静默（搜索照常，只是没收藏命中）。
+    if (chat.favorites.length === 0) void chat.refreshFavorites().catch(() => {});
   },
 );
 
@@ -622,6 +672,30 @@ function showSender(group: ChatSearchGroup): boolean {
                 >{{ peopleKindLabel(p.kind) }}</span>
               </span>
               <span v-if="p.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="p.sub">{{ p.sub }}</span>
+            </span>
+          </button>
+          <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
+        </template>
+        <!-- 收藏命中（新 A：全局搜索覆盖收藏）：与人员 / 消息并列，点一下进收藏详情。 -->
+        <template v-if="favoriteHits.length">
+          <p class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]">
+            <Icon name="star" class="h-3.5 w-3.5 shrink-0" />
+            {{ t("search.favoritesSection") }}
+          </p>
+          <button
+            v-for="(f, fi) in favoriteHits"
+            :key="f.id"
+            type="button"
+            :data-favorite-hit="fi"
+            class="flex items-center gap-2.5 px-3 py-2 text-left transition hover:bg-[var(--gosslan-list-hover)]"
+            :title="f.title"
+            :aria-label="`${t('search.favoriteOpen')}${f.title}`"
+            @click="openFavorite(f.id)"
+          >
+            <Icon name="star" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-body text-[var(--gosslan-text)]" :title="f.title" v-html="highlightText(f.title, keyword)"></span>
+              <span v-if="f.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="f.sub">{{ f.sub }}</span>
             </span>
           </button>
           <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>

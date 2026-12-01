@@ -27,6 +27,8 @@ const dialogSrc = read("../components/search/ChatSearchDialog.vue");
 const listSrc = read("../components/ConversationList.vue");
 const composableSrc = read("../composables/useSearchKeyword.ts");
 const layoutSrc = read("../layouts/ResponsiveLayout.vue");
+const zhSrc = read("../i18n/locales/zh-cn.ts");
+const enSrc = read("../i18n/locales/en-us.ts");
 
 test("搜索结果页：「人」与「消息」是两个带图标的分区（用户分不清哪条是哪条）", () => {
   // 两个分区标题：人（user-round）与消息（message-circle）。
@@ -47,6 +49,45 @@ test("搜索结果页：「人」与「消息」是两个带图标的分区（�
     /v-if="groups\.length"[\s\S]{0,400}search\.messagesSection/,
     "消息分区标题必须挂在 groups.length 上（没有命中就不该挂标题）",
   );
+});
+
+test("全局搜索（新 A）：收藏是第三个带图标分区，点命中 emit open-favorite 跳收藏详情", () => {
+  // 用户要的是「消息 / 人员 / 收藏」全局可搜。收藏分区与人员/消息同款：图标 + 标题成对。
+  assert.match(
+    dialogSrc,
+    /<Icon\s+name="star"[^>]*\/>\s*\n?\s*\{\{ t\("search\.favoritesSection"\)\s*\}\}/,
+    "收藏分区必须有 star 图标 + 标题",
+  );
+  // 收藏分区标题只在真有命中时出现（不能空挂一个标题）。
+  assert.match(
+    dialogSrc,
+    /v-if="favoriteHits\.length"[\s\S]{0,400}search\.favoritesSection/,
+    "收藏分区标题必须挂在 favoriteHits.length 上（无命中不挂标题）",
+  );
+  assert.match(dialogSrc, /data-favorite-hit/, "收藏命中行必须有 data-favorite-hit 钩子");
+  assert.match(
+    dialogSrc,
+    /function openFavorite\(favId: string\)[\s\S]{0,200}emit\("open-favorite", favId\)/,
+    "点收藏命中必须 emit open-favorite（父组件跳 /favorites/:id）",
+  );
+  // 点收藏结果也要清会话列表搜索词（与人员/消息/进入聊天同闭环）⇒ 现在应有 ≥4 处 clear。
+  const clears = (dialogSrc.match(/clearSearchKeyword\(\);/g) ?? []).length;
+  assert.ok(clears >= 4, `收藏跳转也要清搜索词（现在只有 ${clears} 处，应 ≥4）`);
+  // 父组件接对了：@open-favorite → onOpenFavorite → router.replace 到 favorite 路由
+  // （离开 /search 即 searchOpen=false ⇒ 弹窗随导航自动关，与人员/消息跳转同范式）。
+  assert.match(layoutSrc, /@open-favorite="onOpenFavorite"/, "父组件必须接 @open-favorite");
+  assert.match(
+    layoutSrc,
+    /function onOpenFavorite\(favId: string\)[\s\S]{0,200}router\.replace\(\{ name: "favorite"/,
+    "onOpenFavorite 必须 router.replace 到 /favorites/:id",
+  );
+  // 中英两份文案都得有收藏分区标题（en 端不许空白）。
+  for (const src of [zhSrc, enSrc]) {
+    assert.match(src, /"search\.favoritesSection":/, "i18n 必须有 search.favoritesSection");
+  }
+  // 弹窗标题语义对齐按钮（titlebar.search 本就是「全局搜索」），不再是「搜索聊天记录」。
+  assert.match(zhSrc, /"search\.title": "全局搜索"/, "zh 弹窗标题应为「全局搜索」");
+  assert.match(enSrc, /"search\.title": "Global Search"/, "en 弹窗标题应为 Global Search");
 });
 
 test("搜索结果页：人名行有类型徽标（好友 / 群成员 / 群聊）", () => {
