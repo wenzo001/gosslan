@@ -49,6 +49,55 @@
 | `docs/notes/layout-check-2026-11-04.md` | 排版核查截图清单：群文件成功态、独立群管理面板的中英截图（`docs/assets/layout-check-2026-11-04/`）、夹具 SQL 与「未覆盖 + 原因」 |
 | `docs/templates/` | `BUG_FIX.md` / `ADR.md` |
 
+### 其余带日期的笔记（2026-12-01 补齐索引）
+
+> 这些此前没有任何入口（索引只覆盖了 33 篇）。一篇一行，按路径排序；它们记的是**当时的取证与结论**，判现状仍以代码与活文档为准。
+
+| 文档 | 角色 |
+|---|---|
+| `docs/notes/android-signing.md` | Android 签名：两把钥匙与 CI 配置（2026-10-21） — 1. 准备发行版 keystore（如果还没有，就用本机那份）： |
+| `docs/notes/aoci-deviation-2026-11-05.md` | AOCI 既有偏差登记（2026-11-05） — 当前 AOCI 版本的治理路径（aocimaintain → 模型作者化 → 原子 Apply）要求先对齐 才允许继续：governancealigned=false 会挡住后续任何 authoring，而 check … |
+| `docs/notes/async-cycles-leaks-audit-2026-10-23.md` | 异步链路审计：循环依赖 / 死循环 / 泄露（2026-10-23） — 范围：src-tauri/src（Rust 后端）与 src（Vue 前端）。本轮是只读取证，不改行为； 修复排在计划的 A1–A4 批次，每条都要配判据。基线 ec6c935（5.5.24）。 |
+| `docs/notes/audit-closure-2026-11-13.md` | 全项目审计 · 代码可验证项关闭记录（2026-11-13） — 触发点存在；把拒绝逻辑或验签打标删掉，该测试会红。 |
+| `docs/notes/btleplug-patches-2026-10-25.md` | vendored btleplug CoreBluetooth 补丁索引（2026-10-25） — 这份文件是升级 btleplug 时的重放清单：src-tauri/vendor/btleplug 不是上游原样， 里面有若干 // GOSSLAN PATCH 标注的改动。重新 vendor / 升级版本时逐条对照； … |
+| `docs/notes/chat-scroll-audit-2026-10-27.md` | 聊天长列表滚动体验 · 审计与修复报告（2026-10-27） — src/utils/{messageHeight,listBuffer,scrollIntent,previewMetrics,scrollRestore,messages}.ts、src/stores/useChatS… |
+| `docs/notes/closedloop-audit-2026-10-26.md` | Gosslan 全项目业务闭环、功能完整性与可恢复性审计 — 配套文件：closedloop-matrix-2026-10-26.md（六格矩阵 + 错误链表）、closedloop-findings-2026-10-26.md（立案 16 / 保留 6 / 撤回 6）、close… |
+| `docs/notes/closedloop-claims-2026-10-26.md` | 闭环审计 · 注释承诺 ↔ 机器凭据对账表（B1） — 为什么要这张表：本仓把大量设计决定与安全边界写在行内注释里。第一轮我按「读到代码像缺陷」立案，九条里六条被注释里已存在的兜底证伪（见 closedloop-findings-2026-10-26.md 末段）。所以真正决… |
+| `docs/notes/closedloop-findings-2026-10-26.md` | 闭环审计 · 发现清单（B1 进行中） — HEAD 基线：6ca07ca5（本文件内所有 path:line 均按此 HEAD 复核过；行号会随改动漂移，引用前请重开文件）。 判级口径见 closedloop-audit-2026-10-26.md。每条发现都必… |
+| `docs/notes/closedloop-matrix-2026-10-26.md` | 闭环审计 · 矩阵（B1 进行中） — 审计基线 HEAD 6ca07ca5（基线 ≠ 当前 tip：当前 tip 用 git rev-parse --short HEAD 现读）。取值：PASS / PARTIAL / FAIL / UNVERIFIED /… |
+| `docs/notes/component-reuse-adr-2026-11-13.md` | 组件复用与共享原语 ADR（2026-11-13） — 承接两份审计：docs/notes/reuse-and-component-audit-2026-11-13.md、 docs/notes/reka-ui-adoption-audit-2026-11-13.md。本文把… |
+| `docs/notes/crash-verdict-fix-handover-2026-11-13.md` | 交接：上一轮收尾判定的三处缺陷（2026-11-13，5.22.0 真机报告） — 本文写给接手改代码的人，不需要读过上一个会话。内容分两半： 前半是这次真机崩溃的取证结论（哪些已定、哪些没定），后半是已经 review 过、可以直接落地的三处修法， 含陷阱、验收夹具、门禁与不许扩大的半径。 |
+| `docs/notes/csp-candidate-2026-10-16.md` | CSP 候选与代价（2026-10-16，**只写不改**） — 负责人选"单独一轮再上"。这份是那一轮的起点材料。src-tauri/tauri.conf.json 现读仍是 "csp": null， 本文不落任何配置改动。 |
+| `docs/notes/design-decision-ledger.md` | 设计决策台账（2026-11-13 起） — 状态均为 待决（needs-user-signoff）——改全局观感，须用户确认视觉后才迁入强制规范。 |
+| `docs/notes/device-selfcheck-2026-11-02.md` | 设备自查清单（2026-11-02） — 1. 双实例启动：正常打开应用；再开一份时用 --instance 2（或设 GOSSLANINSTANCE=2）。 预期：两份都能进主界面，设备名/会话不串。 2. 加好友：A 搜索到 B → 发送申请；B 点同意。 … |
+| `docs/notes/diagnostics-where-logs-are-2026-10-20.md` | 日志在哪里 · 崩溃后怎么收集 — 面向用户的一页说明。不需要开发者工具、不需要开发者模式：所有条目都来自生产构建（release）实际写在磁盘上的东西。 |
+| `docs/notes/feature-closure-ledger-2026-11-13.md` | 功能级异步闭环台账（2026-11-13） — 承接 docs/notes/feature-closure-async-audit-2026-11-13.md 阶段一。对每个用户可发起的长流程 登记七项字段：状态机 / 真值源 / 用户反馈 / 反向动作 / 恢复能力… |
+| `docs/notes/full-project-audit-2026-11-13.md` | Gosslan 全项目只读审计与最佳实践计划 — 建议：有条件通过工程设计评审；不把本结论当作当前版本发布签字。 |
+| `docs/notes/group-file-ledger-backfill-2026-10-16.md` | 群文件台账补账：可行性与那一格启动陷阱（2026-10-16） — 背景：群收尾那一格曾把三张台账包进一个忘了 tx.commit() 的事务（2de9264， 判据后补在 libfiletests.rs，见 docs/archive/audit/ledger-2026-10-16.md… |
+| `docs/notes/group-history-sync-2026-10-16.md` | 群信息同步：新成员自动拿到群里的聊天与群任务（2026-10-16） — 负责人一句话需求（原话，含其中打包的几条硬不变量）： |
+| `docs/notes/handover-2026-11-09.md` | 交接文档：5.20.4 发布、历史改写与 AOCI / 安卓遗留（2026-11-09） — 一句话现状：5.20.4 已发布且资产齐全；为消掉 version:check 红，main 的历史被压成一笔并 force push 过一次，发布 tag v5.20.4 仍钉在原提交上（tree 与新 main 的发… |
+| `docs/notes/identity-key-threat-model-2026-10-24.md` | 身份私钥的威胁模型（2026-10-24，审计 SEC-09 决策记录） — 不引入 keyring 依赖，保持"私钥 base64 存 SQLite + 文件权限收紧"的现状， 把威胁模型写清楚。触发重新评估的条件见 §五。 |
+| `docs/notes/memory-liveness-audit-2026-10-21.md` | 内存安全与流程活性全项目审计（2026-10-21） — --- |
+| `docs/notes/narrow-glass-strips-5.18.34.md` | 窄窗流动背景「白条」缺陷（只存在于 5.18.34） — 修复提交是 66d38da9，已包含在 main（4ee9a1f1，package 版本 5.18.35）。 当前最新 tag 仍是 v5.18.34，所以线上 5.18.34 用户会看到它，5.18.35 发版即消失。 |
+| `docs/notes/probe-reds-triage-2026-11-09.md` | 全量 UI 探针 47 条既有红的归因分诊（2026-11-09） — 明确否掉「把整段塞进 DOM 再让 CSS 裁」）。因此 scrollHeight > clientHeight 永不成立、 渐变遮罩也不再是信号 —— 两条判据都在验旧机制。 |
+| `docs/notes/scroll-restore-anchor-2026-10-26.md` | 聊天阅读位置恢复：从像素到消息锚点（2026-10-26） — 用户报「离开再回来不是当时那一屏」。本轮用真 ChatWindow + 真 store + 混合高度消息复现： 旧实现（只存 scrollTop）在 50 条混合消息里，离开时上沿是 m-scroll-5 @ -21.5… |
+| `docs/notes/three-machine-test-2026-11-04.md` | 三机实测清单 — 5.18.34 正式包（2026-11-06） — 包：正式 release <https://github.com/wenzo001/gosslan/releases/tag/v5.18.34> （已 publish、已建 tag，latest.json 已指向 5.1… |
+| `docs/notes/tray-hover-message-list-design-2026-11-21.md` | 托盘悬停消息列表（QQ 式）设计稿 — 1. Windows 没有「任务栏图标 hover 弹出消息列表」这个系统能力。任务栏 hover 出的 是系统自己的缩略图预览，应用只能往里塞缩略图工具栏按钮（最多 7 个、只能是小图标）， 塞不了列表。QQ 那个列表… |
+| `docs/notes/ui-pulse-redesign/change-budget-acceptance-2026-11-07.md` | Change Budget 判据 3 · 负责人接受记录（2026-11-07） — 本批合入 main 前，node scripts/check-change-budget.mjs --range origin/main..HEAD 的唯一红项是 判据 3「重复犯案」。按负责人 2026-11-07 的… |
+| `docs/notes/ui-pulse-redesign/decision-longpress-2026-11-07.md` | 决策：触屏长按正文 = 先弹面板，「选择文字」再进原生选字 — 实现方式：shouldStartLongPress 命中 .gosslan-selectable 直接返回 false； @media (pointer: coarse) 里把 .gosslan-selectable 显… |
+| `docs/notes/ui-pulse-redesign/device-acceptance-checklist.md` | 真机验收清单（5.18.78） — 1. 打开应用 → 左下角/标题栏进「设置」→「关于」。 2. 在「关于」里找到版本号，应该是 5.18.78。 3. 不是这个版本 → 先升级，否则下面几项的结论对不上号。 |
+| `docs/notes/ui-pulse-redesign/requirements-audit-2026-11-07.md` | 需求 vs 实现 vs 设计稿 · 全量对账（2026-11-07） — --- |
+| `docs/notes/ui-pulse-redesign/review-2026-11-09.md` | 5.19.24 批次 review（2026-11-09） — 范围：v5.19.23..HEAD（配色算法与场景普查、emoji 胶囊四态、托盘未读红、页脚版本号三条、 群任务默认页签、崩溃取证分类）。结论分三类：修了什么 / 记账了什么 / 没发现问题。 |
+| `docs/notes/ui-pulse-redesign/tasks.md` | UI Pulse 重构 · 任务台账 — A③ 的 TabBar 是「继承变量」，不是漏改（证据链，三处都能现查）： |
+| `docs/notes/ui-pulse-review-2026-11-07/plan.md` | UI Pulse 审查后续可执行计划（2026-11-07） — 配套报告：docs/notes/ui-pulse-review-2026-11-07/report.md 基线：353a634d，审查 worktree /Users/wendongfu/Documents/code/g… |
+| `docs/notes/ui-pulse-review-2026-11-07/report.md` | UI Pulse 重构独立审查报告（8130a4ee..353a634d） — 分级口径：Blocker = 用户能稳定撞到且界面不可用；Major = 每次/常见路径可见的回归或守卫失效；Minor = 局部偏差、可记账。 |
+| `docs/notes/unslop-review-2026-11-06/light-surface-diagnosis.md` | 亮色表面诊断：到底是阴影、玻璃，还是别的东西 — 不是阴影。 主要不舒服来自"别的东西"——色雾 + 16% 薄纱把 92% 视口的画布压成灰蓝（#eaeef2），并因此把同屏六个"白/灰"面（5 个不同值：237 / 234 / 251 / 246 / 255）拉成多… |
+| `docs/notes/unslop-review-2026-11-06/plan.md` | 改造方案（草案）与 Gosslan 专属约束 — --- |
+| `docs/notes/unslop-review-2026-11-06/report.md` | gosslan × unslop 只读审查（2026-11-06） — 1. 不是重灾区，属于 unslop 的「light slop / polish mode」。 4px 网格、字号阶梯、字重（400/500/600）、图标集（统一 stroke 1.5，16/18px）、无 UI em… |
+| `docs/notes/windows-crash-capture-2026-10-16.md` | Windows 闪退现场取证（2026-10-16） — 为什么先写这份：用户报的形状是 —— 整晚只开着、不发消息也不操作，不崩；崩发生在 收/发消息时，或者他在操作别的应用时，而且可能连带把别家 WebView2 应用一起搞崩。 这个形状在 macOS 上无法复现，也没法靠… |
+| `docs/notes/windows-freeze-observability-2026-11-02.md` | Windows 假死取证：新增读数与日志（2026-11-02） — logs/gosslan-crash.log 的 >>> code=HANG ... 现在额外带： |
+| `docs/notes/windows-minimal-permission-2026-10-15.md` | Windows / X-Lite 局域网连通性：最小权限方案与现场分型 — 生成：2026-10-15 全链路稳定性审计（问题 B 这一族）。 适用：Gosslan 桌面版 Windows 构建（含精简系统镜像，例如各种 "X-Lite"）。 |
+
 ## 历史档案（不要通读）
 
 - `CHANGELOG.md` —— 版本历史与已修 bug 根因（查"这里以前修过什么"）
