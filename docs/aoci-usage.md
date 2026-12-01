@@ -58,11 +58,41 @@ AOCI 对这种 Git 边界失败关闭（`business_source_manifest_invalid: safe_
 | `aoci_overview` | 建立/恢复整份认知；`continuation_required` 时**必须**原样跟着 `next_cursor` 跑到 `completed=true`；局部不确定时可 `check_only=true` 只要紧凑事实 |
 | `aoci_get_entries` | 只要指定对象/指定 scope 的条目，不要整份 |
 | `aoci_search` | 按关键词找对象（找入口用，不替代 overview） |
-| `aoci_maintain` | 收尾主入口：报漂移、**签发批次**（每批约 25–30 条，被 24KiB 运输预算卡的）；`intent="cognition_optimization"` + `object_refs=["code:<路径>",…]` 是**重写已应用条目**的唯一合法通道（要求仓库已 aligned） |
+| `aoci_maintain` | 收尾主入口：报漂移、**签发批次**（条数由运输预算决定，条目较长时一批只装 19–20 条，见 §3.1）；`intent="cognition_optimization"` + `object_refs=["code:<路径>",…]` 是**重写已应用条目**的唯一合法通道（要求仓库已 aligned） |
 | `aoci_update_entry` | 整批提交：`code_batch_id` 必须等于 `code_plan.batch_id`（≠ `authoring_batch.batch_identity`），每项原样带 `source_sha256` 与 `candidate_id` |
 | `aoci_remove_entry` | 人工策展裁决删条目 |
 | `aoci_header` | 读正式 Meta/Root 精确原文（写条目前必须读，字典以它为准） |
 | `aoci_report` | 证据不足时登记待办，**不猜写**（未 aligned 时返回 `volume_read_only`） |
+
+### 3.1 分批、配额与四个卡点（2026-12-01 实测）
+
+这一节记的是「知道要 maintain，但一上手就被卡住」的四件事。数字都挂现算命令，别抄本文。
+
+1. **一批装不下全部漂移，这是正常的**。`authoring_batch.max_entries` 是 50，但先卡住的是运输预算：
+   `python3 -c "import json;print(json.load(open('.aoci/config.json'))['maintain_transport_budget_bytes'])"`（本仓 32768）。
+   当次 61 个对象被切成 20 + 19 + 22 三批，每批 Apply 后**重新** `aoci_maintain` 领下一批。
+   `remaining` 非零时不要自行拼更大的批，也不要把几十条压进一次请求。
+2. **一条超配额，整批零写入**。现象是 `status=repair_required`、`applied=0`、`formal_writes_started=false`，
+   findings 里点名 `candidate_index` 与 `field`（当次两例都在 S 段：81>80、45>40）。
+   按 `safe_repair_action` 压缩语义后**整批原样重提**——不许只交改好的子集，也不许机械截断。
+3. **observe 变更会挡在 maintain 前面**。`managed_scope.observed_pending_review` 非零时 maintain 直接
+   `blocked`，`next_commands` 指向 `aoci scope status` / `aoci scope acknowledge --reviewed-by <复核人>`。
+   测试文件也走这套（production profile 把 `**/*.test.ts` 归到 observe），所以「改了测试」同样要先复核一次。
+4. **aligned 之后才动得了已应用的条目**。E 规模档位错配（文件生长跨档，例如已经 832 行仍标 S）只能走
+   `aoci_maintain(intent="cognition_optimization", object_refs=["code:<路径>",…])` 领候选，
+   再用返回的 `code_batch_id` 提交完整替换 Entry；响应里 `optimization.state=complete` 才算收尾。
+   普通 maintain 不会给你这些候选。
+
+### 3.2 整份 overview 不在长会话里跑（2026-12-01 用户确认）
+
+`aoci_overview` 是「整份认知」接口，本仓整索引体量按
+`aoci --repo . index agent guide --agent <宿主> --json` 的 `governance.budget.whole_index_tokens` 现读，
+分块大小由 `overview_delivery.chunk_tokens`（本仓 4000）决定——几十块读完，上下文多半已经被压缩过一轮；
+而合同把「上下文被压缩」判为旧认知不可靠（需要 `refresh_reasons=["context_compaction"]` 重跑）。
+
+所以口径是：**日常只做 source-bound 的 `maintain` → `update_entry`**，收尾用 `verify` / `check` /
+`index agent guide` 三件套证明对齐；真要重建完整认知，另起一个干净会话、在改核心链路之前跑。
+`check_only=true` 只返回紧凑 checkpoint（不读正文、不产生认知交付），适合随时看状态。
 
 ## 4. CLI 速查（人读，全只读）
 
