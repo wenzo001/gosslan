@@ -36,6 +36,8 @@ src-tauri/gen/schemas
 
 # Agent 工作目录（运行产物 / 记忆，不入库）
 .workbuddy/
+# Trae 的方案文档与本地缓存（写作过程的中间物，不是产品文档；成文的进 docs/）
+.trae/
 
 # 打包产物（按架构出的 APK / DMG 等，不入库）
 /release-artifacts/
