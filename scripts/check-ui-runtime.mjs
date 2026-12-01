@@ -26606,6 +26606,89 @@ async function runGroupAdmin(cdp, url) {
   check("群成员·添加成员：点开是独立弹窗（候选列表在弹窗内、整块在视口内）",
     sortAndAdd.addOpen && sortAndAdd.listInsideDlg && sortAndAdd.candidates >= 1 && sortAndAdd.inView,
     "弹窗打开 + 候选≥1 + 在视口内", JSON.stringify(sortAndAdd));
+
+  // ── 矮窗：成员列表必须还留得下空间（用户 2026-12-01 截图：窗口一矮，成员列表整个消失）──
+  // 面板是「固定头 + 可滚内容 + 固定底」，头尾都不滚 ⇒ 窗口矮的时候中间会被挤成 0。
+  // 这里把视口压到 560 高重挂一次，量「至少 2 行成员真的可见」+ 弹窗整块仍不出界。
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1100, height: 560, deviceScaleFactor: 1, mobile: false }).catch(() => {});
+  await disposeInitial();
+  await cdp.eval(`window.__probe.installMenu(${JSON.stringify(JSON.stringify({ open: true, groupId: 'g1' }))}, ${JSON.stringify(JSON.stringify({
+    path: "/src/components/GroupMemberPanel.vue",
+    emits: ["close", "open-tasks", "mention", "open-profile"],
+  }))})`);
+  await sleep(320);
+  const dense = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    const chat = useChatStore(window.__pinia);
+    const app = useAppStore(window.__pinia);
+    app.online = true;
+    app.device = { device_id: 'dev-me', nickname: 'dev-me', avatar: null, device_type: 'desktop', tcp_port: 1, online: true, x25519_pubkey: '', ed25519_pubkey: '' };
+    chat.groups = [{ id: 'g1', name: '管理员探针群', creator: 'dev-me', members: ['dev-me', 'bob', 'carol', 'dave'], admins: [], avatar: null }];
+    chat.friends = [
+      { device_id: 'bob', nickname: 'Bob', avatar: null, device_type: 'desktop', online: true },
+      { device_id: 'carol', nickname: 'Carol', avatar: null, device_type: 'desktop', online: true },
+      { device_id: 'dave', nickname: 'Dave', avatar: null, device_type: 'desktop', online: false },
+    ];
+    await window.__probe.vue.nextTick();
+    await new Promise((r) => setTimeout(r, 260));
+    const rows = [...document.querySelectorAll('[data-member-row]')];
+    const ih = window.innerHeight;
+    // ⚠️ 必须用 elementFromPoint 判"真的看得到"：OverlayScroll 的内容层没有把溢出部分从
+    // 布局里裁掉，只比 rect 与视口会把**被滚动容器裁掉的**行也算成可见（实测：矮窗下
+    // 四行 rect 全在窗口内，但屏幕上只剩一条缝）。
+    const visibleRows = rows.filter((r) => {
+      const b = r.getBoundingClientRect();
+      const cx = Math.round(b.left + Math.min(Math.max(12, b.width / 2), b.width - 4));
+      const cy = Math.round(b.top + b.height / 2);
+      if (cy < 1 || cy > ih - 1 || cx < 1) return false;
+      const top = document.elementFromPoint(cx, cy);
+      return !!top && (top === r || r.contains(top) || top.contains(r));
+    }).length;
+    const dlg = document.querySelector('[role="dialog"]');
+    const dr = dlg ? dlg.getBoundingClientRect() : null;
+    const hdr = document.querySelector('[data-group-header]');
+    const ftr = document.querySelector('[data-group-footer]');
+    const listEl = document.querySelector('[data-member-list]');
+    const bodyEl = listEl ? listEl.parentElement : null;
+    const clipEl = dlg ? dlg.querySelector(".n-scrollbar-container") : null;
+    const h = (el) => (el ? Math.round(el.getBoundingClientRect().height) : -1);
+    return {
+      ih,
+      visibleRows,
+      totalRows: rows.length,
+      dialogFits: !!dr && dr.top >= -1 && dr.bottom <= ih + 1,
+      dialogH: dr ? Math.round(dr.height) : -1,
+      clipH: h(clipEl),
+      headerH: h(hdr),
+      footerH: h(ftr),
+      bodyH: h(bodyEl),
+      listH: h(listEl),
+    };
+  })()`);
+  console.log("  · 矮窗（560）→ " + JSON.stringify(dense));
+  check("群成员·矮窗：成员列表仍留得下至少 2 行（不再被头尾挤成 0）",
+    dense.visibleRows >= 2 && dense.totalRows >= 4,
+    "≥2 行可见",
+    JSON.stringify(dense));
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false }).catch(() => {});
+  await sleep(200);
+  // 公告区默认收起（一行摘要 + 编辑入口），点开才铺出 textarea —— 这是矮窗下把高度
+  // 让给成员列表的那一刀，必须双向可用（能展开编辑、能收起）。
+  const announce = await cdp.eval(`(async () => {
+    const btn = document.querySelector('[data-announce-toggle]');
+    if (!btn) return { found: false };
+    const collapsedHasInput = !!document.querySelector('[data-announce-input]');
+    btn.click();
+    await window.__probe.vue.nextTick();
+    await new Promise((r) => setTimeout(r, 120));
+    const openedHasInput = !!document.querySelector('[data-announce-input]');
+    return { found: true, collapsedHasInput, openedHasInput };
+  })()`);
+  check("群公告：默认收起成一行摘要，点「编辑/发布」才铺出编辑区",
+    announce.found === true && announce.collapsedHasInput === false && announce.openedHasInput === true,
+    "收起无 textarea / 展开有 textarea",
+    JSON.stringify(announce));
 }
 
 async function runFavThumb(cdp, url) {

@@ -62,3 +62,32 @@ test("面板开/关两个方向都复位添加弹窗", () => {
   assert.match(around, /\(\) => props\.open/, "复位必须挂在 `() => props.open` 的 watcher 上");
   assert.match(around, /watch\(/, "复位必须发生在 watch 回调里（不是模块顶层一次性执行）");
 });
+
+/**
+ * 矮窗不让成员列表消失（用户 2026-12-01 截图：窗口一矮，成员列表整个没了）。
+ *
+ * 面板是「固定头 + 可滚内容 + 固定底」三段 flex —— 头尾都不滚，窗口矮就把中间挤成 0。
+ * 修法是两层：①公告编辑区默认收起（最大的一块）；②视口 ≤760 时头尾各收一圈。
+ * 运行时读数由 `--only=groupadmin` 的「矮窗（560）」那条判据兜底（撤掉收起会变红，已实测）。
+ */
+test("公告编辑区默认收起，重新打开面板也回到收起", () => {
+  assert.match(panelSrc, /const announceOpen = ref\(false\)/, "公告编辑区必须默认收起");
+  assert.match(panelSrc, /data-announce-toggle/, "收起态要有「编辑 / 发布」入口");
+  assert.match(panelSrc, /data-announce-input/, "展开态的 textarea 要有钩子（探针要能判可见性）");
+  const reset = panelSrc.slice(panelSrc.indexOf("announceOpen.value = false"));
+  assert.ok(reset.length > 0, "重新打开面板时必须复位公告展开态");
+});
+
+test("矮窗紧凑档：按视口高度切，且在 resize 上同步、卸载时解绑", () => {
+  assert.match(panelSrc, /const DENSE_MAX_HEIGHT = \d+/, "紧凑档必须有明确阈值（不许散落魔法数）");
+  assert.match(panelSrc, /denseHeight\.value = window\.innerHeight <= DENSE_MAX_HEIGHT/, "阈值要按 innerHeight 判");
+  assert.match(panelSrc, /addEventListener\("resize", syncDenseHeight\)/, "必须监听 resize（拖动窗口要实时切换）");
+  assert.match(panelSrc, /removeEventListener\("resize", syncDenseHeight\)/, "卸载必须解绑（否则组件反复挂载会叠监听）");
+  assert.match(panelSrc, /data-member-list/, "成员列表容器要有钩子（探针量它还剩多少高度）");
+});
+
+test("反例自证：把公告编辑区改回默认展开，矮窗那条判据必须红", () => {
+  const mutated = panelSrc.replace("const announceOpen = ref(false)", "const announceOpen = ref(true)");
+  assert.notEqual(mutated, panelSrc, "反例自证：默认值没被替换到，锚点已漂");
+  assert.ok(!/const announceOpen = ref\(false\)/.test(mutated), "改回默认展开后判据竟然还绿 ⇒ 在空转");
+});

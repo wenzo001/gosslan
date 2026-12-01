@@ -89,7 +89,9 @@ test("群管理在聊天头部只剩一个入口；改名能力收在弹窗里",
 
 test("群详情里普通成员看得到公告正文（以前整段挂在 isOwner 下）", () => {
   const src = panel();
-  assert.match(src, /v-else-if="currentAnnouncement\?\.text"/, "非群主必须有一条读正文的路");
+  // 2026-12-01：群主的编辑区改成默认收起（矮窗把高度让给成员列表），非群主那一支仍是
+  // 「有正文就铺正文、没有就说『暂无』」，判据跟着改成不依赖 else-if 链的写法。
+  assert.match(src, /v-if="currentAnnouncement\?\.text"/, "非群主必须有一条读正文的路");
   assert.match(src, /t\("group\.announceEmpty"\)/, "没有公告时要说『暂无』，不是空白一格");
   assert.match(src, /t\('group\.manageTitle'/, "标题要说清这一格管的是什么，不只『成员 N』");
 });

@@ -43,8 +43,36 @@ const props = defineProps<{
   /** 群任务窗口正在打开（桌面端）：按钮要给出"这一下点到了"的反馈。 */
   tasksOpening?: boolean;
 }>();
+/**
+ * 群公告编辑区是否展开（默认**收起**成一行摘要）。
+ *
+ * 用户 2026-12-01：窗口一矮，成员列表整个没了。除了收间距，最大的那块是公告编辑区
+ * （label + 3 行 textarea + 发布按钮 ≈ 130px）—— 它多数时候只是"看一眼/偶发改一次"，
+ * 没理由常驻占高。默认收起成「群公告：摘要 + 编辑」，点开才铺编辑区。
+ */
+const announceOpen = ref(false);
 /** 群机器人向导（仅群主/管理员看得到入口，后端还会再挡一道）。 */
 const botWizardOpen = ref(false);
+/**
+ * 矮窗紧凑档（用户 2026-12-01：「窗口高度不高的时候群成员列表直接都没了」）。
+ *
+ * 本面板是「固定头部 + 可滚内容 + 固定底部」三段 flex：头（群名 / 免打扰 / 公告）
+ * 与尾（任务卡 / 两个按钮 / 提示）都不滚，窗口一矮就把中间那段挤成 0 —— 成员列表整个
+ * 消失（截图里只剩一个头像的一角）。所以按**视口高度**切一档：头尾各收一圈
+ * （免打扰副标题、发布提示、底部说明各少一行，公告少一行，间距与内边距减半），
+ * 把省下来的高度让给成员列表。宽屏/高窗维持原样，不做全局缩水。
+ */
+const DENSE_MAX_HEIGHT = 760;
+const denseHeight = ref(false);
+function syncDenseHeight() {
+  if (typeof window === "undefined") return;
+  denseHeight.value = window.innerHeight <= DENSE_MAX_HEIGHT;
+}
+onMounted(() => {
+  syncDenseHeight();
+  window.addEventListener("resize", syncDenseHeight);
+});
+onUnmounted(() => window.removeEventListener("resize", syncDenseHeight));
 /** 本群机器人列表 + 详情弹窗（群主/管理员可点进去改配置/删除）。 */
 const botsQuery = useBotsQuery(() => props.open);
 const queryClient = useQueryClient();
@@ -171,6 +199,8 @@ watch(
   (v) => {
     // 两个方向都要复位「添加成员」弹窗：面板关掉时它不该继续挂在上面。
     showAdd.value = false;
+    // 公告编辑区同理：每次重新打开回到"一行摘要"，不让上次的展开态把成员列表继续挤掉。
+    if (v) announceOpen.value = false;
     if (v && props.groupId) void chat.refreshGroups();
   },
 );
@@ -500,7 +530,7 @@ async function confirmAction() {
        默认 max-w-md 会挤成"瘦高"一条（用户 2026-09-17）。 -->
   <BaseModal :open="open" width="max-w-lg" :title="group ? t('group.manageTitle', { n: group.members.length }) : t('group.members')" @close="emit('close')">
     <template #header>
-    <div v-if="group" class="space-y-3" data-group-header>
+    <div v-if="group" :class="denseHeight ? 'space-y-2' : 'space-y-3'" data-group-header>
       <!-- 群名称：群主可改（用户 2026-09-17：改名并入本弹窗）。
            非群主**只读文本** —— 没权限就不给一个灰掉的输入框（改不了还长得像能改）。 -->
       <div>
@@ -531,10 +561,14 @@ async function confirmAction() {
         <p v-else class="px-3 py-2 text-sm text-[var(--gosslan-text)]">{{ group.name }}</p>
       </div>
 
-      <div class="flex items-center justify-between gap-4 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-2">
+      <div
+        class="flex items-center justify-between gap-4 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3"
+        :class="denseHeight ? 'py-1.5' : 'py-2'"
+      >
         <div class="min-w-0">
           <div class="text-sm text-[var(--gosslan-text)]">{{ t("conv.dndOn") }}</div>
-          <div class="mt-0.5 text-xs text-[var(--gosslan-text-2)]">{{ t("conv.dnd.hint") }}</div>
+          <!-- 矮窗不铺副标题：这一行只是解释「仅抑制本机普通群通知」，不承重。 -->
+          <div v-if="!denseHeight" class="mt-0.5 text-xs text-[var(--gosslan-text-2)]">{{ t("conv.dnd.hint") }}</div>
         </div>
         <SettingsToggle
           :model-value="groupDnd"
@@ -544,50 +578,80 @@ async function confirmAction() {
         />
       </div>
 
-      <!-- 群公告：**群主看到编辑区，其他成员看到正文**（用户 2026-09-29 需求汇总八：
+      <!-- 群公告：**群主看到编辑入口，其他成员看到正文**（用户 2026-09-29 需求汇总八：
            "群详情中可查看公告"）。以前整段挂在 `isOwner` 下 ⇒ 普通成员进这个面板
-           什么都看不到，只能顺着聊天记录往回翻那条公告消息。 -->
+           什么都看不到，只能顺着聊天记录往回翻那条公告消息。
+           2026-12-01：群主的编辑区默认**收起**成一行摘要（textarea + 按钮 ≈ 130px，
+           常驻会把成员列表挤没），点「编辑 / 发布」才展开。 -->
       <div>
-        <div class="mb-1.5 flex items-baseline justify-between gap-2">
-          <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
-          <!-- 公告是会被**整段替换**的字段：粘一条超长的进来、maxlength 静默砍掉尾巴，
-               发出去的公告就少了半段而人不知道。读数只在编辑那一档出现。 -->
-          <CharCounter v-if="canManage" :text="announceDraft" :max="MAX_ANNOUNCEMENT_CHARS" />
-        </div>
         <template v-if="canManage">
-          <textarea
-            v-model="announceDraft"
-            :maxlength="MAX_ANNOUNCEMENT_CHARS"
-            rows="3"
-            class="w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
-            :placeholder="t('group.announcePlaceholder')"
-            @keydown.meta.enter.prevent="ime.enter(publishAnnouncement, $event)"
-            @keydown.ctrl.enter.prevent="ime.enter(publishAnnouncement, $event)"
-            @compositionstart="ime.onStart"
-            @compositionend="ime.onEnd"
-          ></textarea>
-          <div class="mt-2 flex items-center justify-end gap-2">
-            <span class="text-caption text-[var(--gosslan-text-2)]">{{ t("group.announceEnterHint") }}</span>
-            <PrimaryBtn
-              :disabled="publishing || !announceDraft.trim()"
-              @click="publishAnnouncement"
-              >
+          <!-- 收起态：一行摘要 + 编辑入口 -->
+          <div v-if="!announceOpen" class="flex items-center gap-2">
+            <span class="shrink-0 text-xs text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
+            <span
+              class="min-w-0 flex-1 truncate text-sm text-[var(--gosslan-text)]"
+              :title="currentAnnouncement?.text || ''"
+            >{{ currentAnnouncement?.text || t("group.announceEmpty") }}</span>
+            <button
+              type="button"
+              data-announce-toggle
+              class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] px-2 py-1 text-xs text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+              @click="announceOpen = true"
+            >
               {{ currentAnnouncement ? t("group.announceEdit") : t("group.announcePublish") }}
-            </PrimaryBtn>
+            </button>
           </div>
+          <!-- 展开态：label + 读数 + textarea + 发布/收起 -->
+          <template v-else>
+            <div class="mb-1.5 flex items-baseline justify-between gap-2">
+              <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
+              <!-- 公告是会被**整段替换**的字段：粘一条超长的进来、maxlength 静默砍掉尾巴，
+                   发出去的公告就少了半段而人不知道。读数只在编辑那一档出现。 -->
+              <CharCounter :text="announceDraft" :max="MAX_ANNOUNCEMENT_CHARS" />
+            </div>
+            <textarea
+              v-model="announceDraft"
+              :maxlength="MAX_ANNOUNCEMENT_CHARS"
+              :rows="denseHeight ? 2 : 3"
+              data-announce-input
+              class="w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
+              :placeholder="t('group.announcePlaceholder')"
+              @keydown.meta.enter.prevent="ime.enter(publishAnnouncement, $event)"
+              @keydown.ctrl.enter.prevent="ime.enter(publishAnnouncement, $event)"
+              @compositionstart="ime.onStart"
+              @compositionend="ime.onEnd"
+            ></textarea>
+            <div class="flex items-center justify-end gap-2" :class="denseHeight ? 'mt-1' : 'mt-2'">
+              <span v-if="!denseHeight" class="text-caption text-[var(--gosslan-text-2)]">{{ t("group.announceEnterHint") }}</span>
+              <SecondaryBtn variant="outline" size="dense" @click="announceOpen = false">
+                {{ t("common.collapse") }}
+              </SecondaryBtn>
+              <PrimaryBtn
+                :disabled="publishing || !announceDraft.trim()"
+                @click="publishAnnouncement"
+                >
+                {{ currentAnnouncement ? t("group.announceEdit") : t("group.announcePublish") }}
+              </PrimaryBtn>
+            </div>
+          </template>
         </template>
-        <p
-          v-else-if="currentAnnouncement?.text"
-          class="gosslan-selectable whitespace-pre-wrap break-words px-3 py-2 text-sm text-[var(--gosslan-text)]"
-        >
-          {{ currentAnnouncement.text }}
-        </p>
-        <p v-else class="px-3 py-2 text-sm text-[var(--gosslan-text-2)]">{{ t("group.announceEmpty") }}</p>
+        <template v-else>
+          <div class="mb-1.5 flex items-baseline justify-between gap-2">
+            <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
+          </div>
+          <p
+            v-if="currentAnnouncement?.text"
+            class="gosslan-selectable whitespace-pre-wrap break-words px-3 py-2 text-sm text-[var(--gosslan-text)]"
+          >
+            {{ currentAnnouncement.text }}
+          </p>
+          <p v-else class="px-3 py-2 text-sm text-[var(--gosslan-text-2)]">{{ t("group.announceEmpty") }}</p>
+        </template>
       </div>
     </div>
     </template>
 
-    <div v-if="group">
+    <div v-if="group" data-member-list>
       <!-- 当前成员：移除成员后该行淡出，余下成员平滑补位（规范：删除要有出场） -->
       <TransitionGroup name="list-row" tag="div" class="space-y-0.5">
         <div
@@ -737,7 +801,10 @@ async function confirmAction() {
     <div v-if="group" class="space-y-3" data-group-footer>
       <!-- 群任务分区：只给"有几项、各什么状态"+入口，完整列表在 GroupTasksPanel
            （成员面板已经装了成员列表 + 添加成员，再塞一张任务清单会把两个用途挤在一起） -->
-      <div class="rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] p-2.5">
+      <div
+        class="rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)]"
+        :class="denseHeight ? 'p-2' : 'p-2.5'"
+      >
         <div class="flex items-center justify-between gap-2">
           <div class="flex min-w-0 items-center gap-1.5 text-body font-medium">
             <Icon name="list-checks" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" aria-hidden="true" />
@@ -757,7 +824,7 @@ async function confirmAction() {
             {{ todoSummary.total ? t("todo.viewAll") : t("todo.create") }}
           </button>
         </div>
-        <div v-if="todoSummary.total" class="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-caption">
+        <div v-if="todoSummary.total" class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-caption" :class="denseHeight ? 'mt-1' : 'mt-1.5'">
           <span
             v-for="s in TODO_STATUSES"
             v-show="todoSummary.byStatus[s]"
@@ -791,9 +858,10 @@ async function confirmAction() {
            三块叠在一起，再塞一列候选就把高度撑爆：面板样式被挤坏、候选列也滚不动。
            改成另开一个弹窗：点一条即加、加完立刻关，成员列表回原面板就地更新。 -->
       <template v-if="canManage">
-        <div class="space-y-2">
+        <div :class="denseHeight ? 'space-y-1.5' : 'space-y-2'">
           <button
-            class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-dashed border-[var(--gosslan-border)] py-2 text-sm text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+            class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-dashed border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+            :class="denseHeight ? 'py-1.5 text-xs' : 'py-2 text-sm'"
             @click="showAdd = true"
           >
             <Icon name="plus" class="h-4 w-4" />
@@ -801,7 +869,8 @@ async function confirmAction() {
           </button>
           <!-- 添加群机器人（同样只有群主/管理员能操作） -->
           <button
-            class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-soft)] py-2 text-sm text-[var(--gosslan-accent-ink)] transition hover:opacity-90"
+            class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-soft)] text-[var(--gosslan-accent-ink)] transition hover:opacity-90"
+            :class="denseHeight ? 'py-1.5 text-xs' : 'py-2 text-sm'"
             @click="botWizardOpen = true"
           >
             <Icon name="sparkles" class="h-4 w-4" />
@@ -835,10 +904,11 @@ async function confirmAction() {
         <Icon name="log-out" class="h-4 w-4" />
         {{ t("group.leave") }}
       </button>
-      <p v-if="!canManage" class="text-caption text-[var(--gosslan-text-2)]">
+      <!-- 矮窗省掉这两句说明：它们只是操作提示，不承重；高度让给成员列表。 -->
+      <p v-if="!denseHeight && !canManage" class="text-caption text-[var(--gosslan-text-2)]">
         {{ t("group.manageHint") }}
       </p>
-      <p v-else class="text-caption text-[var(--gosslan-text-2)]">
+      <p v-else-if="!denseHeight" class="text-caption text-[var(--gosslan-text-2)]">
         {{ t("group.leaveHint") }}
       </p>
     </div>
