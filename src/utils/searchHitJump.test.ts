@@ -140,16 +140,21 @@ test("按需加载与滚动高亮的下游实现仍在：locateInLoaded 翻页�
 });
 
 test("人名搜索（拼音/首字母）能搜到人并直接进聊天", () => {
-  // 弹窗：引入拼音匹配 + 从 store 取好友/群 + 人名结果走 open-conversation（msgId 留空 = 只进会话）
-  assert.match(dialogSrc, /import \{ pinyinMatch \} from "@\/utils\/pinyinMatch"/, "弹窗必须接入拼音匹配");
+  // 弹窗：从 store 取好友/群 + 人名结果走 open-conversation（msgId 留空 = 只进会话）
   assert.match(dialogSrc, /useChatStore\(\)/, "弹窗必须从 store 取好友/群成员作为人名数据源");
   assert.match(
     dialogSrc,
     /emit\("open-conversation", \{ convId: hit\.convId, msgId: "" \}\)/,
     "点人名结果必须走现成的 open-conversation 跳转链（msgId 空 = 只进会话）",
   );
-  assert.match(dialogSrc, /pinyinMatch\(f\.nickname, kw\)/, "好友名要走拼音匹配");
-  assert.match(dialogSrc, /pinyinMatch\(name, kw\)/, "群成员名要走拼音匹配");
+  // 2026-12-01：人名的匹配规则搬进全局搜索的 provider 注册表（面板只渲染），
+  // 所以"必须走拼音匹配"这条判据落在 people provider 上，而不是弹窗文件里。
+  const globalSearchSrc = readFileSync(
+    new URL("./globalSearch.ts", import.meta.url), "utf8");
+  assert.match(globalSearchSrc, /import \{ pinyinMatch \} from "@\/utils\/pinyinMatch"/, "人名搜索必须接入拼音匹配");
+  assert.match(globalSearchSrc, /pinyinMatch\(f\.nickname, kw\)/, "好友名要走拼音匹配");
+  assert.match(globalSearchSrc, /pinyinMatch\(name, kw\)/, "群成员名要走拼音匹配");
+  assert.match(dialogSrc, /runGlobalSearch\(searchContext\.value, keyword\.value\)/, "弹窗必须消费注册表给出的命中");
   // 会话列表：打字筛人也用同一套拼音判据（单一真源，不许各写一份字面 includes）
   const convListSrc = readFileSync(
     new URL("../components/ConversationList.vue", import.meta.url),

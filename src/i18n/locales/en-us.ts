@@ -120,9 +120,12 @@ export const enUS: MessageDict = {
   "search.title": "Global Search",
   "search.placeholder": "Search",
   "search.clear": "Clear",
-  "search.hint": "Type a keyword to search messages, people, and favorites",
+  "search.hint": "Type a keyword to search messages, people, favorites, and tasks",
   "search.favoritesSection": "Favorites",
   "search.favoriteOpen": "Open favorite: ",
+  "search.todosSection": "Tasks",
+  "search.todoOpen": "Open task: ",
+  "search.todoTitle": "{name} ({sub})",
   "search.peopleSection": "People / group members",
   "search.peopleOpen": "Open chat with ",
   "search.peopleTitle": "{name} ({sub})",
@@ -1270,6 +1273,7 @@ export const enUS: MessageDict = {
   // ---- Groups ----
   // ---- Group files list ----
   "todo.title": "Tasks",
+  "todo.untitled": "(Untitled task)",
   "todo.create": "New task",
   "todo.empty": "No tasks yet",
   "todo.paneEmpty": "Select a task on the left",

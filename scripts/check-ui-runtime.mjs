@@ -16225,6 +16225,52 @@ async function runSearch(cdp, url) {
   check("新A·无收藏命中时：收藏分区不渲染（不空挂标题）",
     favGone.n === 0, "收藏命中 0 行", JSON.stringify(favGone));
 
+  // 任务命中（全局搜索第三个数据源，2026-12-01）：种一条任务行进 groupTodoRows（徽标/看板
+  // 同一份数据），搜它的专属词要出现「任务」分区；点命中必须带 msgId 走同一条跳转链。
+  await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const chat = useChatStore(window.__pinia);
+    chat.groupTodoRows = {
+      'group:g1': [{
+        msg_id: 'mt-probe-1', conv_id: 'group:g1', sender_id: 'p1', kind: 'todo',
+        content: JSON.stringify({ todo_id: 't1', title: '探针任务碧云信', description: '', assignees: [], status: 'open' }),
+        ts: 3, seq: 3,
+      }],
+    };
+    await window.__probe.vue.nextTick();
+  })()`);
+  await cdp.eval("window.__probe.reset()");
+  await typeNow("碧云信");
+  await sleep(350);
+  const todoMeta = await cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const rows = dlg ? [...dlg.querySelectorAll('[data-todo-hit]')] : [];
+    return {
+      n: rows.length,
+      text: rows[0] ? (rows[0].textContent || '').trim() : '',
+      section: !!(dlg && [...dlg.querySelectorAll('p')].some((p) => /^(任务|Tasks)/.test((p.textContent || '').trim()))),
+    };
+  })()`);
+  check("新A·全局搜索：搜任务专属词 → 左栏出现「任务」分区命中行",
+    todoMeta.n >= 1 && todoMeta.section === true && todoMeta.text.includes("碧云信"),
+    "任务命中 ≥1 行且有「任务」分区标题", JSON.stringify(todoMeta));
+  await cdp.eval("window.__probe.reset()");
+  const todoClicked = await cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const row = dlg && dlg.querySelector('[data-todo-hit]');
+    if (!row) return false;
+    row.scrollIntoView({ block: 'nearest' });
+    row.click();
+    return true;
+  })()`);
+  const todoEv = (await cdp.eval("window.__probe.events")).filter((e) => e[0] === "open");
+  const todoPayload = todoEv.length ? JSON.parse(todoEv[0][1]) : null;
+  check("新A·点任务命中：emit open-conversation 且带上 convId + msgId（进群并定位到那条任务）",
+    todoClicked === true && todoEv.length === 1
+      && todoPayload?.convId === "group:g1" && todoPayload?.msgId === "mt-probe-1",
+    "1 次 open 且 convId=group:g1 / msgId=mt-probe-1",
+    JSON.stringify({ todoClicked, todoEv }));
+
   // 移动端：390 宽下搜索弹窗本身、输入框、结果行与按钮都不许横向溢出。
   await cdp.send("Emulation.setDeviceMetricsOverride", {
     width: 390, height: 844, deviceScaleFactor: 2, mobile: true,

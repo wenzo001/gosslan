@@ -480,7 +480,7 @@ export const useChatStore = defineStore("chat", () => {
   const { refreshUpdaterStatus, markResending, refreshTransfers, scheduleTransfersRepair, cancelTransfersRepairTimer } = taskCenterModule;
   const { convIdOfMessage, flushNow, enqueueMessage, send, resend, sendReminder, shakeConversation, confirmReminder, recallMessage, setMessageRender, getRenderLang, sendReaction, sendDmReaction, deleteMessages, onMessageRecalled, onMessageRenderChanged, PENDING_ACKS_MAX, getPending, pendingAcks } = messagingModule;
   const { refreshConversations, refreshGroups, resetAfterDataCleared, clearAllData, sendReadReceipt, chatViewerLooking, groupReaderIds, unreadJump, locateRequest, clearLocateRequest, locateInLoaded, locateMessageInConv, openConversation, loadMessages, refreshGroupDeliveries, clearHistoryError, loadMoreMessages, onGroupRead, onGroupHistoryProgress, syncGroupHistoryNow, cancelGroupHistory, deleteConversation, setConversationPinned, historyLoadErrors } = conversationsModule;
-  const { openTodoByConv, groupTodoRowsErrors, ensureGroupTodoRows, todosLoadedOnce, loadGroupTodos, watchGroupTodos, createTodo, updateTodo, sendTodoReply, pinMessage } = todosModule;
+  const { openTodoByConv, groupTodoRowsErrors, ensureGroupTodoRows, refreshOpenTodos, todosLoadedOnce, loadGroupTodos, watchGroupTodos, createTodo, updateTodo, sendTodoReply, pinMessage } = todosModule;
   const { refreshPeers, searchNearbyPeers, refreshFriends, refreshPending, refreshOutgoingRequests, refreshKeyRotations, syncFriendKeys, sendFriendRequest, cancelFriendRequest, removeOutgoingRequest, respondRequest, removeFriend, favorites, refreshFavorites, addFavorite, removeFavorite, addFavorites } = contactsModule;
   const { activeAnnouncements, publishAnnouncement, refreshAnnouncements, deleteAnnouncement, createGroup, renameGroup, addGroupMember, removeGroupMember, appointAdmin, removeAdmin, transferGroupCreator, leaveGroup, handleSelfRemovedFromGroup } = groupsModule;
   const { sendFileTo, sendGroupFileTo, sendStickerTo, forwardStickerTo, sendImage, stalledTransfers, isTransferStalled, transferStallReason, setTransferStalled, onFileStalled, updateTransferProgress, onFileDone, onGroupFileLog, onFileFailed, groupFileDiag } = mediaModule;
@@ -1061,6 +1061,8 @@ export const useChatStore = defineStore("chat", () => {
     groupTodoRows,
     groupTodoRowsErrors,
     ensureGroupTodoRows,
+    /** 全表补读一次「每群任务行」（一次 IPC 拿全部群）：全局搜索首次打开时用它把任务纳入搜索。 */
+    refreshOpenTodos,
     refreshGroups,
     resetAfterDataCleared,
     refreshTransfers,

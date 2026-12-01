@@ -29,6 +29,9 @@ const composableSrc = read("../composables/useSearchKeyword.ts");
 const layoutSrc = read("../layouts/ResponsiveLayout.vue");
 const zhSrc = read("../i18n/locales/zh-cn.ts");
 const enSrc = read("../i18n/locales/en-us.ts");
+/** 全局搜索的 provider 注册表与它在 store 里的唯一动作口（见文件末尾那组判据）。 */
+const registrySrc = read("./globalSearch.ts");
+const storeSrc = read("../stores/useChatStore.ts");
 
 test("搜索结果页：「人」与「消息」是两个带图标的分区（用户分不清哪条是哪条）", () => {
   // 两个分区标题：人（user-round）与消息（message-circle）。
@@ -253,5 +256,66 @@ test("反例自证：撤掉任一入口都必须被上面这些判据抓到", ()
   assert.ok(
     !/if \(props\.view === "contacts"\) \{\s*\n?\s*openContactHit\(\);\s*\n?\s*return;/.test(enterAlwaysModal),
     "撤掉通讯录回车分支后判据竟然还绿 ⇒ 这条判据在空转",
+  );
+});
+
+/**
+ * 全局搜索的 **provider 注册表**（方案 §2.5）。
+ *
+ * 用户 2026-12-01：「把这三处补完」——其中第 2 处是"加一类可搜对象不该再改搜索面板"。
+ * 这一组钉的是架构本身：注册表存在、三类 provider 都在、面板真的**消费**注册表
+ * （而不是又回到自己算一遍）。
+ */
+test("全局搜索注册表：三类 provider 都在，且面板是从注册表取命中而不是自己算", () => {
+  for (const scope of ["people", "favorites", "todos"]) {
+    assert.match(registrySrc, new RegExp(`key: "${scope}"`), `注册表里必须有 ${scope} provider`);
+  }
+  assert.match(registrySrc, /export const GLOBAL_SEARCH_PROVIDERS/, "注册表必须是可枚举的唯一出口");
+  assert.match(registrySrc, /export function runGlobalSearch\(/, "必须有一个统一跑全部 provider 的入口");
+  // 面板侧：三类命中都从 `hitsOfScope` 派生（自己再算一遍就等于注册表形同虚设）。
+  for (const scope of ["people", "favorites", "todos"]) {
+    assert.match(
+      dialogSrc,
+      new RegExp(`hitsOfScope\\(globalHits\\.value, "${scope}"\\)`),
+      `面板的 ${scope} 分区必须消费注册表结果`,
+    );
+  }
+  // 消息不走 provider（后端 SQL 的异步两栏结果页），这条分界要写死在注册表注释里，避免后人硬塞。
+  assert.match(registrySrc, /消息（messages）\*\*不是\*\* provider/, "注册表必须写明消息为何不在 provider 体系内");
+});
+
+test("全局搜索：任务分区有图标标题、点命中走 open-conversation（带 msgId 定位）", () => {
+  assert.match(
+    dialogSrc,
+    /<Icon\s+name="list-todo"[^>]*\/>\s*\n?\s*\{\{ t\("search\.todosSection"\)\s*\}\}/,
+    "任务分区必须是 list-todo 图标 + 标题（与人员/收藏同款分区形态）",
+  );
+  assert.match(dialogSrc, /v-if="todoHits\.length"/, "任务分区标题必须挂在 todoHits.length 上（无命中不挂标题）");
+  assert.match(dialogSrc, /data-todo-hit/, "任务命中行必须有 data-todo-hit 钩子（探针要能定位）");
+  assert.match(
+    dialogSrc,
+    /function openTodo\(hit: TodoHit\)[\s\S]{0,200}emit\("open-conversation", \{ convId: hit\.convId, msgId: hit\.msgId \}\)/,
+    "点任务命中必须 emit open-conversation 并带上 msgId（只进群不定位 = 还得用户自己找）",
+  );
+  // 打开面板时补读一次任务表（否则第一次打开全局搜索永远搜不到任务）。
+  assert.match(
+    dialogSrc,
+    /chat\.refreshOpenTodos/,
+    "打开时必须补读一次任务行（groupTodoRows 平时只有徽标那条路会填）",
+  );
+  assert.match(storeSrc, /refreshOpenTodos,\s*\n/, "store 必须把 refreshOpenTodos 暴露出来（面板不能直接摸 module）");
+  for (const src of [zhSrc, enSrc]) {
+    for (const key of ["search.todosSection", "search.todoOpen"]) {
+      assert.match(src, new RegExp(`"${key}":`), `i18n 必须有 ${key}`);
+    }
+  }
+});
+
+test("反例自证：把任务分区从注册表摘掉，面板那条判据必须红", () => {
+  const noTodoScope = dialogSrc.replace('hitsOfScope(globalHits.value, "todos")', "todoHitsRaw");
+  assert.notEqual(noTodoScope, dialogSrc, "反例自证：todos 的 hitsOfScope 没被替换到，锚点已漂");
+  assert.ok(
+    !/hitsOfScope\(globalHits\.value, "todos"\)/.test(noTodoScope),
+    "摘掉后判据竟然还绿 ⇒ 这条判据在空转",
   );
 });

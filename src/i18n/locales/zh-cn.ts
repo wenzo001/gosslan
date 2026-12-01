@@ -119,9 +119,12 @@ export const zhCN: MessageDict = {
   "search.title": "全局搜索",
   "search.placeholder": "搜索",
   "search.clear": "清空",
-  "search.hint": "输入关键词搜索消息、联系人、收藏",
+  "search.hint": "输入关键词搜索消息、联系人、收藏、任务",
   "search.favoritesSection": "收藏",
   "search.favoriteOpen": "打开收藏：",
+  "search.todosSection": "任务",
+  "search.todoOpen": "打开任务：",
+  "search.todoTitle": "{name}（{sub}）",
   "search.peopleSection": "联系人 / 群成员",
   "search.peopleOpen": "打开与",
   "search.peopleTitle": "{name}（{sub}）",
@@ -1308,6 +1311,7 @@ export const zhCN: MessageDict = {
   // ---- 群组 ----
   // ---- 群文件列表 ----
   "todo.title": "群任务",
+  "todo.untitled": "（无标题任务）",
   "todo.create": "新建任务",
   "todo.empty": "还没有任务",
   "todo.paneEmpty": "从左侧选择一条任务",

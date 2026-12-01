@@ -52,10 +52,10 @@ import { chatSearchQueryOptions, type ChatSearchParams } from "@/utils/chatSearc
 import { MAX_SEARCH_KEYWORD_CHARS } from "@/utils/validation";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import { detailText } from "@/composables/useErrorText";
-import type { ChatSearchGroup, ChatSearchMessage, FavoriteEntry } from "@/types";
+import type { ChatSearchGroup, ChatSearchMessage } from "@/types";
 import { previewBody } from "@/utils/messages";
 import { POPOVER_EDGE } from "@/utils/popoverBounds";
-import { pinyinMatch } from "@/utils/pinyinMatch";
+import { runGlobalSearch, hitsOfScope, type GlobalSearchContext, type GlobalSearchHit } from "@/utils/globalSearch";
 
 const props = defineProps<{ open: boolean; initialKeyword?: string; routeDriven?: boolean }>();
 const emit = defineEmits<{
@@ -165,14 +165,37 @@ const groups = computed<ChatSearchGroup[]>(() => {
 });
 
 /**
+ * 全局搜索的数据源（方案 §2.5 的 provider 注册表）。
+ *
+ * 面板这里**只装数据 + 派发动作**，"某一类怎么匹配"全在 `utils/globalSearch.ts` 的 provider 里：
+ * 加一类可搜对象（任务已成为第三个）只改注册表，不改这里的分区结构。
+ *
+ * 消息**不在这条链上**：它是后端 SQL 的逐句命中 + 分页 + 发送人/日期筛选，形态不同，
+ * 仍走上面的 `chatSearchQuery`（详见 `globalSearch.ts` 顶部注释）。
+ */
+const searchContext = computed<GlobalSearchContext>(() => ({
+  friends: chat.friends,
+  groups: chat.groups,
+  nicknameOf: chat.nicknameOf,
+  favorites: chat.favorites,
+  groupTodoRows: chat.groupTodoRows,
+}));
+
+/** 本次关键词下全部本地命中（按 provider 顺序拼接，供各分区取自己那份）。 */
+const globalHits = computed<GlobalSearchHit[]>(() => {
+  if (!props.open || !keyword.value.trim()) return [];
+  return runGlobalSearch(searchContext.value, keyword.value);
+});
+
+/**
  * 人名命中（2026-11-19 用户需求：搜人名去聊天，汉字支持全拼/首字母）。
  *
  * 与消息命中并列、不混在一起：左栏顶部单独一块「联系人 / 群成员」，点一下直接进聊天
  * （convId 用对端 device_id 或 group:<gid>，msgId 留空 = 只进会话不定位）。复用父级
  * onOpenSearchHit → openConversation 的现成跳转链，没有历史会话也能由 ensureConversation 补建。
  *
- * 数据源都在前端 store，零 IPC：好友用 nickname（你给对方起的名字）；群成员是 device_id，
- * 先经 chat.nicknameOf 解析成可显示名再匹配；群名本身也纳入（群聊按群名搜到）。
+ * 匹配规则（好友昵称 / 群名 / 群成员显示名 + 拼音）在 `globalSearch.ts` 的 people provider 里，
+ * 这里只把统一命中项折回本面板渲染用的形状。
  */
 interface PeopleHit {
   convId: string;
@@ -181,35 +204,18 @@ interface PeopleHit {
   sub?: string;
   kind: "friend" | "member" | "group";
 }
-const MAX_PEOPLE_HITS = 20;
-const peopleHits = computed<PeopleHit[]>(() => {
-  const kw = keyword.value.trim();
-  if (!props.open || !kw) return [];
-  const out: PeopleHit[] = [];
-  // 1) 好友（含自己那条，如果有）
-  for (const f of chat.friends) {
-    if (pinyinMatch(f.nickname, kw)) out.push({ convId: f.device_id, name: f.nickname, kind: "friend" });
-  }
-  // 2) 群聊：群名命中 + 群成员按人名命中
-  const unknownPrefix = t("common.unknownMember");
-  for (const g of chat.groups) {
-    if (pinyinMatch(g.name, kw)) {
-      out.push({ convId: `group:${g.id}`, name: g.name, sub: t("search.peopleGroupChat"), kind: "group" });
-      continue;
-    }
-    for (const mid of g.members) {
-      const name = chat.nicknameOf(mid);
-      // 跳过「未知成员 xxxx」兜底：那不是真人名，拼音命中它只会把一堆无名成员列出来（如搜 wz）。
-      if (name.startsWith(unknownPrefix)) continue;
-      if (pinyinMatch(name, kw)) {
-        out.push({ convId: `group:${g.id}`, name, sub: g.name, kind: "member" });
-        if (out.length >= MAX_PEOPLE_HITS) break;
-      }
-    }
-    if (out.length >= MAX_PEOPLE_HITS) break;
-  }
-  return out.slice(0, MAX_PEOPLE_HITS);
-});
+const peopleHits = computed<PeopleHit[]>(() =>
+  hitsOfScope(globalHits.value, "people").flatMap((h) =>
+    h.action.type === "conversation"
+      ? [{
+        convId: h.action.convId,
+        name: h.title,
+        sub: h.sub,
+        kind: (h.kind ?? "friend") as PeopleHit["kind"],
+      }]
+      : [],
+  ),
+);
 
 /**
  * 人名命中的**类型徽标**（用户 2026-11-20：「我没法判断这条 15 是这个用户的窗口，
@@ -240,7 +246,8 @@ function openPerson(hit: PeopleHit) {
  *
  * 数据源是 `chat.favorites`（后端 favorites 表，与消息列表独立存储）。可搜文本与
  * FavoritePanel 同一口径：文本/代码取 content，卡片类取 previewBody 的人话，图片/文件
- * 取文件名。点击直达收藏详情 /favorites/:favId（emit open-favorite，父组件 router.replace
+ * 取文件名 —— 这条口径住在 `globalSearch.ts` 的 favorites provider 里，面板只渲染。
+ * 点击直达收藏详情 /favorites/:favId（emit open-favorite，父组件 router.replace
  * 离开 /search ⇒ searchOpen 变 false ⇒ 弹窗随导航自动关，与人员/消息跳转同范式）。
  */
 interface FavoriteHit {
@@ -248,34 +255,43 @@ interface FavoriteHit {
   title: string;
   sub?: string;
 }
-const MAX_FAVORITE_HITS = 20;
-function favoriteFileName(f: FavoriteEntry): string {
-  if (!f.media_path) return "";
-  return f.media_path.split(/[\\/]/).pop() ?? "";
-}
-function favoriteSearchText(f: FavoriteEntry): string {
-  // previewBody 与消息行同一套「kind → 人话」，避免拿卡片 JSON 去匹配；
-  // 再拼文件名（图片/文件收藏的 content 是 JSON，可搜的是文件名）。
-  return `${previewBody(f.kind, f.content, 0)} ${favoriteFileName(f)}`;
-}
-function favoriteHitTitle(f: FavoriteEntry): string {
-  return previewBody(f.kind, f.content, 0) || favoriteFileName(f) || t("favorite.untitled");
-}
-const favoriteHits = computed<FavoriteHit[]>(() => {
-  const kw = keyword.value.trim().toLowerCase();
-  if (!props.open || !kw) return [];
-  const out: FavoriteHit[] = [];
-  for (const f of chat.favorites) {
-    if (!favoriteSearchText(f).toLowerCase().includes(kw)) continue;
-    out.push({ id: f.id, title: favoriteHitTitle(f), sub: chat.nicknameOf(f.sender_id) });
-    if (out.length >= MAX_FAVORITE_HITS) break;
-  }
-  return out;
-});
+const favoriteHits = computed<FavoriteHit[]>(() =>
+  hitsOfScope(globalHits.value, "favorites").flatMap((h) =>
+    h.action.type === "favorite" ? [{ id: h.action.favId, title: h.title, sub: h.sub }] : [],
+  ),
+);
 
 /** 点收藏结果：进收藏详情页（父组件 router.replace 到 /favorites/:id，弹窗随导航关闭）。 */
 function openFavorite(favId: string) {
   emit("open-favorite", favId);
+  clearSearchKeyword();
+  if (!props.routeDriven) emit("close");
+}
+
+/**
+ * 任务命中（全局搜索的第三个数据源）。
+ *
+ * 只读 `chat.groupTodoRows`（后端全表读，徽标/看板/成员面板同一个取数口），命中直接进任务
+ * 所在群并定位到那条任务行 —— 与消息命中同一条跳转链（emit open-conversation + msgId），
+ * 因此不需要新的动作类型。
+ */
+interface TodoHit {
+  convId: string;
+  msgId: string;
+  title: string;
+  sub?: string;
+}
+const todoHits = computed<TodoHit[]>(() =>
+  hitsOfScope(globalHits.value, "todos").flatMap((h) =>
+    h.action.type === "conversation"
+      ? [{ convId: h.action.convId, msgId: h.action.msgId, title: h.title, sub: h.sub }]
+      : [],
+  ),
+);
+
+/** 点任务命中：进该任务所在群并定位到这一条（与点消息命中同一条跳转路径）。 */
+function openTodo(hit: TodoHit) {
+  emit("open-conversation", { convId: hit.convId, msgId: hit.msgId });
   clearSearchKeyword();
   if (!props.routeDriven) emit("close");
 }
@@ -488,6 +504,9 @@ watch(
     // 新 A：收藏可能还没加载过（用户从没进过收藏页）⇒ 全局搜收藏前先拉一次。
     // 只在空表时拉，避免覆盖已有缓存 / 探针夹具种的数据；失败静默（搜索照常，只是没收藏命中）。
     if (chat.favorites.length === 0) void chat.refreshFavorites().catch(() => {});
+    // 任务同理：`groupTodoRows` 只在徽标/看板那条路上被填过。第一次打开全局搜索时补读一次
+    // （后端一次调用拿全部群，不是每群一发）；已有数据就不重拉，失败同样静默。
+    if (Object.keys(chat.groupTodoRows).length === 0) void chat.refreshOpenTodos?.();
   },
 );
 
@@ -696,6 +715,30 @@ function showSender(group: ChatSearchGroup): boolean {
             <span class="min-w-0 flex-1">
               <span class="block truncate text-body text-[var(--gosslan-text)]" :title="f.title" v-html="highlightText(f.title, keyword)"></span>
               <span v-if="f.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="f.sub">{{ f.sub }}</span>
+            </span>
+          </button>
+          <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
+        </template>
+        <!-- 任务命中（全局搜索的第三个数据源）：与人员 / 收藏 / 消息并列，点一下进群并定位到这条任务。 -->
+        <template v-if="todoHits.length">
+          <p class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]">
+            <Icon name="list-todo" class="h-3.5 w-3.5 shrink-0" />
+            {{ t("search.todosSection") }}
+          </p>
+          <button
+            v-for="(td, ti) in todoHits"
+            :key="td.msgId"
+            type="button"
+            :data-todo-hit="ti"
+            class="flex items-center gap-2.5 px-3 py-2 text-left transition hover:bg-[var(--gosslan-list-hover)]"
+            :title="td.sub ? t('search.todoTitle', { name: td.title, sub: td.sub }) : td.title"
+            :aria-label="`${t('search.todoOpen')}${td.title}`"
+            @click="openTodo(td)"
+          >
+            <Icon name="list-todo" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-body text-[var(--gosslan-text)]" :title="td.title" v-html="highlightText(td.title, keyword)"></span>
+              <span v-if="td.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="td.sub">{{ td.sub }}</span>
             </span>
           </button>
           <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
