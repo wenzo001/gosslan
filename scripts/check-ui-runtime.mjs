@@ -16926,6 +16926,13 @@ async function runCtxMenu(cdp, url) {
       };
     })()`);
     const beforeAvatar = await snapState();
+    // 问题 1 的**根因抓取器**（dev-only，见 src/utils/activeConvTrace.ts）：它记录最近 60 次
+    // activeConv 写入的调用栈。这里量"点头像前后有没有人写过 activeConv"——状态相等但有人
+    // 写了又写回去（比如先切走再切回来）时，只比终值会漏掉，比写入次数才抓得住。
+    const traceLen = async () => cdp.eval(
+      "Array.isArray(window.__gosslan_active_conv_log) ? window.__gosslan_active_conv_log.length : -1",
+    );
+    const traceBefore = await traceLen();
     await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
     await cdp.send("Page.bringToFront").catch(() => {});
     const av = await cdp.eval(`(() => {
@@ -16938,9 +16945,14 @@ async function runCtxMenu(cdp, url) {
     if (av) await cdp.click(av.x, av.y);
     await sleep(400);
     const afterAvatar = await snapState();
+    const traceAfter = await traceLen();
     check("问题1·窄端点头像只弹浮窗：activeConv / 路由 / href 不变",
       afterAvatar.ac === beforeAvatar.ac && afterAvatar.route === beforeAvatar.route && afterAvatar.href === beforeAvatar.href,
       "不变量", JSON.stringify({ beforeAvatar, afterAvatar }));
+    check("问题1·窄端点头像：activeConv 写入次数为 0（不是写回去，是压根没写）",
+      traceBefore >= 0 && traceAfter === traceBefore,
+      "追踪器在场且写入 0 次",
+      JSON.stringify({ traceBefore, traceAfter, log: await cdp.eval("(window.__gosslan_active_conv_log || []).slice(-3)") }));
     check("问题1·窄端点头像：资料浮窗弹出", afterAvatar.pop, "浮窗", JSON.stringify({ pop: afterAvatar.pop, ac: afterAvatar.ac }));
 
     // ── 问题 2 端到端（放段末：前面 standalone 面板账本测试依赖自己挂的 GroupMemberPanel，

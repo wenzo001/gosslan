@@ -34,6 +34,7 @@ import { createTodosModule } from "./chat/todos";
 import { createContactsModule } from "./chat/contacts";
 import { createGroupsModule } from "./chat/groups";
 import { createMediaModule } from "./chat/media";
+import { installActiveConvTrace } from "@/utils/activeConvTrace";
 
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -250,6 +251,12 @@ export const useChatStore = defineStore("chat", () => {
    */
   const groupHistoryStarting = ref<Record<string, true>>({});
   const activeConv = ref<string | null>(null);
+  /**
+   * 问题 1 的 dev 现场抓取器（方案 §2.4）：记录最近 60 次 `activeConv` 写入的调用栈。
+   * 生产构建里 `installActiveConvTrace` 内部直接早退（`import.meta.env.DEV` 守卫），零成本。
+   * 复现后把 `window.__gosslan_active_conv_log` 贴回来即可定位是谁写的。
+   */
+  installActiveConvTrace(activeConv, watch);
   // 群聊里有人 @ 我且未读的会话 id 集合 → 列表摘要前显示 [有人@我]。
   // 启动时从 mention_receipts 恢复；打开会话即清除，重启后保留未读提醒。
   const mentionedConvs = ref(new Set<string>());
