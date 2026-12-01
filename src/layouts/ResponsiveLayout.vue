@@ -12,6 +12,7 @@ import { useEventListener } from "@vueuse/core";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { api, APP_ACTION, bindMenuEvents, emitAction, NAVIGATE_TO_BOTS, NAVIGATE_TO_CONTACTS, onAction } from "@/api";
+import { onOpenConversation } from "@/utils/appActions";
 import { launchAuxWindow, useWindowOpening } from "@/composables/useWindowLauncher";
 import { useAuxWindowFailureReport } from "@/composables/useAuxWindowFailureReport";
 import { useShortcuts } from "@/composables/useShortcuts";
@@ -662,6 +663,22 @@ function onNavigateToBots() {
   openSettings();
 }
 
+/**
+ * 通知点击跳转：打开**通知里那条消息所在的会话**（2026-12-01）。
+ *
+ * store 那边（`handleNotificationClick`）只负责 `openConversation`（改 activeConv + 拉消息），
+ * 够不到路由；而下面那条 `activeConv → 路由` 的 watcher 有深链保护（已经在别的会话 URL 上
+ * 就不切），于是 URL 会停在旧会话 —— 之后任何一次数据刷新（groups/friends/initialized）
+ * 都会让 `路由 → 会话` 的 watcher 按旧 URL 把会话拉回去。用户实测症状：
+ * 「点系统通知 → 先跳到对方窗口 → 又跳回群里」。所以这里补上显式导航，让两边一致。
+ */
+function onNavigateToConversation(payload: { convId: string }) {
+  if (app.isMobile) app.mobileView = "chat";
+  const current = route.name === "conversation" ? String(route.params.convId ?? "") : "";
+  if (current === payload.convId) return;
+  void router.push({ name: "conversation", params: { convId: payload.convId } });
+}
+
 // ---------------- 应用级动作：原生菜单与键盘快捷键共用 ----------------
 // macOS 的菜单栏（src-tauri/src/menu.rs）与下面的快捷键都只"发出意图"，
 // 真正的动作在这里执行 —— 保证两条路径行为完全一致。
@@ -859,6 +876,7 @@ onMounted(() => {
   // 手写句柄漏的是后半：往返回来时本轮已拆，`unlistenMenu` 还停在 null ⇒ 4 条监听永久挂着。
   appActionScope.onDispose(onAction(NAVIGATE_TO_CONTACTS, onNavigateToContacts));
   appActionScope.onDispose(onAction(NAVIGATE_TO_BOTS, onNavigateToBots));
+  appActionScope.onDispose(onOpenConversation(onNavigateToConversation));
   appActionScope.onDispose(onAction(APP_ACTION.openSettings, openSettings));
   appActionScope.onDispose(onAction(APP_ACTION.addFriend, onAddFriendAction));
   appActionScope.onDispose(onAction(APP_ACTION.openLogs, openLogs));

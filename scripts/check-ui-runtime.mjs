@@ -4795,6 +4795,7 @@ async function main() {
     const search = want("search");
     const ctxmenu = want("ctxmenu");
     const convscroll = want("convscroll");
+    const notifnav = want("notifnav");
     const todopick = want("todopick");
     const audit3 = want("audit3");
     const sw = want("switch");
@@ -5057,6 +5058,7 @@ async function main() {
     await runSegment("search", search, () => runSearch(cdp, url));
     await runSegment("ctxmenu", ctxmenu, () => runCtxMenu(cdp, url));
     await runSegment("convscroll", convscroll, () => runConvScroll(cdp, url));
+    await runSegment("notifnav", notifnav, () => runNotifNav(cdp, url));
     await runSegment("todopick", todopick, () => runTodoPick(cdp, url));
     await runSegment("audit3", audit3, () => runAudit3(cdp, url));
     await runSegment("sw", sw, () => runSwitch(cdp, url));
@@ -16518,6 +16520,94 @@ async function runConvScroll(cdp, url) {
   check("新B·activeConv 切到 c35 后：选中行滚进了列表可视区",
     c35After.visible === true,
     "c35 滚动后可见", JSON.stringify({ before: c35Before, after: c35After }));
+}
+
+/**
+ * 通知点击落点（--only=notifnav）—— 用户 2026-12-01（Windows 实测）：
+ *
+ * 「我在群里，另一个人给我发消息、窗口关着；点系统通知，先跳到他的窗口，然后又跳回群里。」
+ *
+ * 根因：通知点击走 store 的 `handleNotificationClick`，它只改 `activeConv`、够不到路由；
+ * 而布局那条 `activeConv → 路由` 的 watcher 有深链保护（已经在别的会话 URL 上就不切），
+ * 于是 URL 停在旧会话。之后任何一次数据刷新（groups / friends / initialized）都会让
+ * `路由 → 会话` 的 watcher 按旧 URL 把会话拉回去 —— 表现就是"先到对方、又跳回群里"。
+ *
+ * 这里挂完整 ResponsiveLayout，复现那条顺序：在群里 → 点通知 → **再触发一次数据刷新**，
+ * 断言落点仍是通知里那个人，且路由同步过去了。
+ */
+async function runNotifNav(cdp, url) {
+  await cdp.eval("window.__probe.reset()");
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(2200);
+  await cdp.eval(PAGE_FIXTURE);
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  })()`);
+  await cdp.eval("window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', "
+    + JSON.stringify(JSON.stringify({ router: true, hostHeight: "800px" })) + ")");
+  await sleep(1200);
+  const seeded = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    const R = await import('/src/router/main.ts');
+    const chat = useChatStore(window.__pinia);
+    const app = useAppStore(window.__pinia);
+    app.device = Object.assign({}, app.device, { device_id: 'dev-me', nickname: 'Alex' });
+    chat.friends = [{ device_id: 'bob', nickname: 'Bob', avatar: null, device_type: 'desktop', online: true }];
+    chat.groups = [{ id: 'g1', name: '探针群', creator: 'dev-me', members: ['dev-me', 'bob'], admins: [], avatar: null }];
+    chat.conversations = [
+      { id: 'group:g1', kind: 'group', name: '探针群', avatar: null, last_msg: 'hi', last_ts: Date.now(), unread: 0, pinned: false },
+      { id: 'bob', kind: 'single', name: 'Bob', avatar: null, last_msg: 'yo', last_ts: Date.now() - 1000, unread: 1, pinned: false },
+    ];
+    // 用户场景：人正停在群里
+    chat.activeConv = 'group:g1';
+    await R.mainRouter.push({ name: 'conversation', params: { convId: 'group:g1' } });
+    await window.__probe.vue.nextTick();
+    return { route: R.mainRouter.currentRoute.value.fullPath, ac: chat.activeConv };
+  })()`);
+  await sleep(400);
+  // 点通知（等价于后端 notification-clicked → routeNotificationClick('message', 'bob')）
+  await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const chat = useChatStore(window.__pinia);
+    await chat.routeNotificationClick('message', 'bob');
+  })()`);
+  await sleep(600);
+  const afterClick = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const R = await import('/src/router/main.ts');
+    const chat = useChatStore(window.__pinia);
+    return { route: R.mainRouter.currentRoute.value.fullPath, ac: chat.activeConv };
+  })()`);
+  check("通知点击：会话与路由都切到通知里那个人（不是只改 activeConv）",
+    afterClick.ac === "bob" && afterClick.route === "/chats/bob",
+    "activeConv=bob 且 route=/chats/bob",
+    JSON.stringify({ seeded, afterClick }));
+  // 关键回归点：再触发一次数据刷新（groups 换新数组 ⇒ 路由 watcher 会重跑），
+  // 会话不许被旧 URL 拉回去。
+  await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const chat = useChatStore(window.__pinia);
+    chat.groups = chat.groups.map((g) => ({ ...g }));
+    await window.__probe.vue.nextTick();
+  })()`);
+  await sleep(500);
+  const afterRefresh = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const R = await import('/src/router/main.ts');
+    const chat = useChatStore(window.__pinia);
+    return { route: R.mainRouter.currentRoute.value.fullPath, ac: chat.activeConv };
+  })()`);
+  check("通知点击后数据再刷新一次：仍停在通知里那个人（不再跳回原来的群）",
+    afterRefresh.ac === "bob" && afterRefresh.route === "/chats/bob",
+    "activeConv=bob 且 route=/chats/bob",
+    JSON.stringify(afterRefresh));
 }
 /**
  * 新 C（--only=audit3）：三端 UI 实测审计 —— 桌面 1280 / 平板 768 / 移动窄窗 390。

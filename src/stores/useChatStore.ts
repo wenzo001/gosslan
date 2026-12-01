@@ -1098,6 +1098,9 @@ export const useChatStore = defineStore("chat", () => {
     refreshOutgoingRequests,
     respondRequest,
     removeFriend,
+    /** 通知点击的统一路由（桌面 `notification-clicked` 与移动 `actionPerformed` 共用）。
+     *  运行时探针 `--only=notifnav` 直接打这一条，量"点通知落在哪条会话"。 */
+    routeNotificationClick,
     deleteConversation,
     setConversationPinned,
     sendReaction,

@@ -45,6 +45,40 @@ export type AppEvent = AppAction | typeof NAVIGATE_TO_CONTACTS | typeof NAVIGATE
  */
 export const appBus = mitt<Record<AppEvent, void>>();
 
+/**
+ * 「打开某条会话」——唯一带**载荷**的应用事件（2026-12-01）。
+ *
+ * 为什么不能塞进上面那条总线：`mitt<Record<AppEvent, void>>` 的事件全都不带参，
+ * 要带 `{ convId, msgId }` 就得把每个既有事件的签名一起放宽，等于为一个使用者改全表。
+ * 单开一条类型化总线，既有事件的类型与调用点一个都不用动。
+ *
+ * 为什么需要它：通知点击发生在 **store** 里（`handleNotificationClick`），它只改
+ * `activeConv`、够不到路由；而布局里那条 `activeConv → 路由` 的 watcher 有"已经在别的
+ * 会话 URL 上就不切"的深链保护 ⇒ URL 仍停在旧会话。之后任何一次数据刷新都会让
+ * "路由 → 会话"那条 watcher 按旧 URL 把会话拉回去（用户 2026-12-01 的症状：
+ * 点通知先到对方窗口、一秒后又跳回群里）。所以通知点击必须**显式导航**，让 URL 与
+ * `activeConv` 一致，两条 watcher 才不会再互相拉扯。
+ */
+export const OPEN_CONVERSATION = "open-conversation";
+
+export interface OpenConversationPayload {
+  convId: string;
+  /** 被点击的那条通知对应的消息（空串 = 只进会话不定位）。 */
+  msgId: string;
+}
+
+/** 带载荷的导航总线（只服务「通知点击 → 打开会话」）。 */
+export const appNavBus = mitt<{ [OPEN_CONVERSATION]: OpenConversationPayload }>();
+
+export function emitOpenConversation(convId: string, msgId = "") {
+  appNavBus.emit(OPEN_CONVERSATION, { convId, msgId });
+}
+
+export function onOpenConversation(handler: (payload: OpenConversationPayload) => void): () => void {
+  appNavBus.on(OPEN_CONVERSATION, handler);
+  return () => appNavBus.off(OPEN_CONVERSATION, handler);
+}
+
 /** 触发一个应用级动作（菜单、快捷键、通知共用）。 */
 export function emitAction(action: AppEvent) {
   appBus.emit(action);

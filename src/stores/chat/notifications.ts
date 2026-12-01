@@ -6,6 +6,7 @@
  */
 import { ref, watch } from "vue";
 import { api, emitAction, NAVIGATE_TO_BOTS, NAVIGATE_TO_CONTACTS } from "@/api";
+import { emitOpenConversation } from "@/utils/appActions";
 import { trimOldest } from "@/utils/bounded";
 import { isStaleNudge } from "@/utils/nudge";
 import { prefersReducedMotion } from "@/utils/platform";
@@ -597,6 +598,11 @@ export function createNotificationsModule(ctx: ChatContext) {
     // 「点通知」白等一次读库才翻页。
     if (app.isMobile) app.mobileView = "chat";
     await openConversation(convId);
+    // 通知点击必须**显式导航**（用户 2026-12-01：Windows 上先跳到对方窗口、一秒后又跳回
+    // 原来的群）。只改 activeConv 不够：URL 仍停在旧会话，而上层那条 `activeConv → 路由`
+    // 的 watcher 有"已在别的会话 URL 上就不切"的深链保护 ⇒ 之后任何一次数据刷新都会让
+    // `路由 → 会话` 的 watcher 按旧 URL 把会话拉回去。这里把意图交给布局层去 push。
+    emitOpenConversation(convId, msgId ?? "");
     // 强提醒：打开会话后继续翻页定位到**被提醒的原消息**；失败提示而不是静默。
     if (msgId) {
       const r = await locateInLoaded(convId, msgId);
