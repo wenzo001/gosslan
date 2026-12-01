@@ -337,7 +337,10 @@ function canStartMemberChat(id: string): boolean {
 }
 function startMemberChat(id: string) {
   activeMemberId.value = null;
-  emit("close");
+  // 不在此 emit("close")：父组件 ChatWindow.startMemberChat 会等会话导航落定后再关
+  // 面板。若这里抢先关，useBackLayer 释放时的 history.back() 会把刚推进的会话路由原路
+  // 退回（症状：点了没反应、人还停在群聊）—— 与 ResponsiveLayout.openChatFromFriend
+  // 同款修复。普通关闭按钮 / Esc 仍走各自的 emit("close")，不受影响。
   emit("start-chat", id);
 }
 

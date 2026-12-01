@@ -16417,10 +16417,9 @@ async function runCtxMenu(cdp, url) {
     })()`);
     await sleep(120);
     const memberChatEvents = await cdp.eval("window.__probe.events");
-    check("成员浮窗发起聊天：发出 start-chat(bob) 并关闭面板",
-      popoverState.hasStart && memberChatEvents.some((e) => e[0] === 'start-chat' && e[1] === 'bob')
-        && memberChatEvents.some((e) => e[0] === 'close'),
-      "start-chat(bob) + close", JSON.stringify(memberChatEvents));
+    check("成员浮窗发起聊天：发出 start-chat(bob)（关闭面板由父组件导航后负责，见下文 full-app e2e）",
+      popoverState.hasStart && memberChatEvents.some((e) => e[0] === 'start-chat' && e[1] === 'bob'),
+      "start-chat(bob)", JSON.stringify(memberChatEvents));
     await cdp.eval("window.__probe.reset()");
     const rowHit = await cdp.eval(`(() => {
       const row = document.querySelector('[data-member-row][data-member-id="bob"]');
@@ -16498,6 +16497,165 @@ async function runCtxMenu(cdp, url) {
     check("chip 后面补了 nbsp（接收端要求 @名字 前是行首/空白），且这条内容真的进了草稿",
       inserted.tail === "\u00A0" && inserted.draft.includes('data-mention-id="bob"'),
       "尾部 nbsp + 草稿含 chip", JSON.stringify({ tail: inserted.tail, draft: inserted.draft.slice(0, 120) }));
+
+    // ── 问题 1 端到端（窄端 390px）：群成员面板点头像只弹资料浮窗，背景聊天的
+    //    activeConv / 路由 / href 都不许变。头像点击路径只写面板本地的 activeMemberId；
+    //    若哪里误触全局状态，这里会红。 ──
+    await cdp.eval("window.__probe.reset()");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 780, deviceScaleFactor: 1, mobile: true });
+    await cdp.send("Page.navigate", { url });
+    await cdp.settled();
+    await sleep(2200);
+    await cdp.eval(PAGE_FIXTURE);
+    await cdp.eval(`(() => {
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+        invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
+      };
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    })()`);
+    await cdp.eval("window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', "
+      + JSON.stringify(JSON.stringify({ router: true, hostHeight: "780px" })) + ")");
+    await sleep(1200);
+    await cdp.eval(`(async () => {
+      const { useChatStore } = await import('/src/stores/useChatStore.ts');
+      const { useAppStore } = await import('/src/stores/useAppStore.ts');
+      const P = window.__pinia;
+      const chat = useChatStore(P); const app = useAppStore(P);
+      app.device = Object.assign({}, app.device, { device_id: 'dev-me', nickname: 'Alex' });
+      chat.friends = [{ device_id: 'bob', nickname: 'Bob', avatar: null, device_type: 'desktop', online: true }];
+      chat.groups = [{ id: 'g1', name: '探针群', creator: 'dev-me', members: ['dev-me', 'bob'], admins: [], avatar: null }];
+      chat.conversations = [
+        { id: 'group:g1', kind: 'group', name: '探针群', avatar: null, last_msg: 'hi', last_ts: Date.now(), unread: 0, pinned: false },
+        { id: 'bob', kind: 'single', name: 'Bob', avatar: null, last_msg: '', last_ts: Date.now(), unread: 0, pinned: false },
+      ];
+      chat.activeConv = 'group:g1';
+      const R = await import('/src/router/main.ts');
+      await R.mainRouter.push({ name: 'conversation', params: { convId: 'group:g1' } });
+      await window.__probe.vue.nextTick();
+    })()`);
+    await sleep(700);
+    await cdp.eval(`(() => {
+      const btn = [...document.querySelectorAll('button')].find((b) =>
+        /成员/.test((b.getAttribute('aria-label') || '') + (b.getAttribute('title') || '')));
+      if (btn) btn.click();
+    })()`);
+    await sleep(450);
+    const snapState = async () => cdp.eval(`(async () => {
+      const { useChatStore } = await import('/src/stores/useChatStore.ts');
+      const R = await import('/src/router/main.ts');
+      const chat = useChatStore(window.__pinia);
+      return {
+        ac: chat.activeConv, href: location.href, route: R.mainRouter.currentRoute.value.fullPath,
+        pop: !!document.querySelector('[data-member-popover][data-member-id="bob"]'),
+      };
+    })()`);
+    const beforeAvatar = await snapState();
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await cdp.send("Page.bringToFront").catch(() => {});
+    const av = await cdp.eval(`(() => {
+      const el = document.querySelector('[data-member-row][data-member-id="bob"] [data-member-avatar]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    check("问题1·窄端：bob 头像取得到中心坐标（面板已开且行已渲染）", !!av, "坐标", JSON.stringify(av));
+    if (av) await cdp.click(av.x, av.y);
+    await sleep(400);
+    const afterAvatar = await snapState();
+    check("问题1·窄端点头像只弹浮窗：activeConv / 路由 / href 不变",
+      afterAvatar.ac === beforeAvatar.ac && afterAvatar.route === beforeAvatar.route && afterAvatar.href === beforeAvatar.href,
+      "不变量", JSON.stringify({ beforeAvatar, afterAvatar }));
+    check("问题1·窄端点头像：资料浮窗弹出", afterAvatar.pop, "浮窗", JSON.stringify({ pop: afterAvatar.pop, ac: afterAvatar.ac }));
+
+    // ── 问题 2 端到端（放段末：前面 standalone 面板账本测试依赖自己挂的 GroupMemberPanel，
+    //    这里 Page.navigate 会清掉它 ⇒ 必须最后跑）：挂完整 ResponsiveLayout（真实应用壳，
+    //    有 <router-view> + 真实 useBackLayer 交互），从群聊点头像浮窗「发起聊天」，
+    //    必须真的路由进 conversation/bob 且整个面板关闭。
+    //    旧实现只改 activeConv + 先关面板（触发 history.back 退路由）⇒「点了没反应」。 ──
+    await cdp.eval("window.__probe.reset()");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+    await cdp.send("Page.navigate", { url });
+    await cdp.settled();
+    await sleep(2200);
+    await cdp.eval(PAGE_FIXTURE);
+    await cdp.eval(`(() => {
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+        invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
+      };
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    })()`);
+    await cdp.eval("window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', "
+      + JSON.stringify(JSON.stringify({ router: true, hostHeight: "800px" })) + ")");
+    await sleep(1200);
+    await cdp.eval(`(async () => {
+      const { useChatStore } = await import('/src/stores/useChatStore.ts');
+      const { useAppStore } = await import('/src/stores/useAppStore.ts');
+      const P = window.__pinia;
+      const chat = useChatStore(P); const app = useAppStore(P);
+      app.device = Object.assign({}, app.device, { device_id: 'dev-me', nickname: 'Alex' });
+      chat.friends = [{ device_id: 'bob', nickname: 'Bob', avatar: null, device_type: 'desktop', online: true }];
+      chat.groups = [{ id: 'g1', name: '探针群', creator: 'dev-me', members: ['dev-me', 'bob'], admins: [], avatar: null }];
+      chat.conversations = [
+        { id: 'group:g1', kind: 'group', name: '探针群', avatar: null, last_msg: 'hi', last_ts: Date.now(), unread: 0, pinned: false },
+        { id: 'bob', kind: 'single', name: 'Bob', avatar: null, last_msg: '', last_ts: Date.now(), unread: 0, pinned: false },
+      ];
+      chat.activeConv = 'group:g1';
+      const R = await import('/src/router/main.ts');
+      await R.mainRouter.push({ name: 'conversation', params: { convId: 'group:g1' } });
+      await window.__probe.vue.nextTick();
+    })()`);
+    await sleep(700);
+    const hrefBefore = await cdp.eval("location.href");
+    // 头部「成员」按钮合成 click 足以开面板（Dialog 内普通按钮）
+    await cdp.eval(`(() => {
+      const btn = [...document.querySelectorAll('button')].find((b) =>
+        /成员/.test((b.getAttribute('aria-label') || '') + (b.getAttribute('title') || '')));
+      if (btn) btn.click();
+    })()`);
+    await sleep(400);
+    // Reka PopoverTrigger 靠真实指针事件：在 ChatWindow 模态里合成 click 不弹，必须真鼠标点。
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await cdp.send("Page.bringToFront").catch(() => {});
+    const avatarC = await cdp.eval(`(() => {
+      const el = document.querySelector('[data-member-row][data-member-id="bob"] [data-member-avatar]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    check("（诊断）bob 头像取得到中心坐标（面板已开且 bob 行已渲染）", !!avatarC, "坐标", JSON.stringify(avatarC));
+    if (avatarC) await cdp.click(avatarC.x, avatarC.y);
+    await sleep(300);
+    // 浮窗内「发起聊天」：普通 <button>，合成 .click() 可靠触发 @click
+    // （头像用真实点击是因为它是 Reka PopoverTrigger，合成 click 在模态里不弹）。
+    // 预期：整个成员面板 + 浮窗都关掉，且路由 / activeConv 切到 bob。
+    // 根因修复：ChatWindow.startMemberChat 在 router.push 落定后才关面板（期间置
+    // startingChatFromPanel 让 activeConv watcher 跳过早关），否则 useBackLayer 的
+    // history.back 会在 vue-router 写 URL 前把刚推进的会话路由原路退回。
+    await cdp.eval(`(() => {
+      const btn = document.querySelector('[data-member-popover][data-member-id="bob"] [data-member-start-chat]');
+      if (btn) btn.click();
+    })()`);
+    await sleep(700);
+    const after = await cdp.eval(`(async () => {
+      const { useChatStore } = await import('/src/stores/useChatStore.ts');
+      const R = await import('/src/router/main.ts');
+      const chat = useChatStore(window.__pinia);
+      return {
+        href: location.href,
+        route: R.mainRouter.currentRoute.value.fullPath,
+        activeConv: chat.activeConv,
+        panelGone: !document.querySelector('[data-member-row]'),
+        popoverGone: !document.querySelector('[data-member-popover][data-member-id="bob"]'),
+      };
+    })()`);
+    check("成员浮窗「发起聊天」：导航进入 bob 会话（href / route / activeConv 都切过去）",
+      after.href !== hrefBefore && /\/chats\/bob$/.test(after.href) && after.route === "/chats/bob" && after.activeConv === "bob",
+      "导航结果", JSON.stringify({ hrefBefore, ...after }));
+    check("成员浮窗「发起聊天」：整个成员面板与浮窗都关闭",
+      after.panelGone && after.popoverGone,
+      "面板/浮窗", JSON.stringify(after));
 }
 
 /**

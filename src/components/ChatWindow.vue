@@ -566,6 +566,9 @@ watch(
  * 输入框里的**文字**由 MessageComposer 自己按 convId 存取草稿（`composerDrafts`）：
  * 切走时保存、切回时恢复，不再靠整体重建来清空（那会把用户写了一半的内容也清掉）。
  */
+// startMemberChat 发起聊天期间为 true：让下面的 activeConv watcher 跳过早关会话面板，
+// 改由 startMemberChat 在 router.push 落定后关（否则 useBackLayer 抢跑 history.back 退回导航）。
+let startingChatFromPanel = false;
 watch(
   () => chat.activeConv,
   (_next, prev) => {
@@ -578,10 +581,15 @@ watch(
     // 而这五样是"会把内容**看成**别的会话的" —— 点系统通知会直接换掉 activeConv 而不经任何
     // UI 收尾（`useChatStore.handleNotificationClick`），于是"挂着 A 群的文件/成员/任务面板、
     // 标题却是 B"是真的会发生的路径，不是理论。lightbox/公告视图同理。
-    membersOpen.value = false;
-    filesOpen.value = false;
-    tasksOpen.value = false;
-    taskFocus.value = null;
+    // 「从成员面板发起聊天」例外：activeConv 是 startMemberChat 有意改的，会话面板
+    // 由它在 router.push 落定后关（见其 finally）。这里若抢先关，BaseModal 的
+    // useBackLayer 会在 vue-router 写 URL 前 history.back()，把刚推进的会话路由退掉。
+    if (!startingChatFromPanel) {
+      membersOpen.value = false;
+      filesOpen.value = false;
+      tasksOpen.value = false;
+      taskFocus.value = null;
+    }
     // 拖进来还没确认的那批也一起作废：切了会话就不该再"发给刚才那个人"。
     drop.cancel();
     // 预览是全局那一份（#40），所以按**来源**收：只有"这份相册是上一个会话给的"才关掉。
@@ -921,9 +929,24 @@ async function openSenderProfile(senderId: string) {
   openProfile(senderId);
 }
 
-function startMemberChat(id: string) {
-  membersOpen.value = false;
-  void chat.openConversation(id);
+async function startMemberChat(id: string) {
+  if (app.isMobile) app.mobileView = "chat";
+  // 告诉 activeConv watcher：这次切会话是有意发起聊天，会话面板由我在导航落定后关，
+  // 别抢先关 —— 否则 BaseModal 的 useBackLayer 会在 vue-router 写 URL 前 history.back()，
+  // 把刚推进的会话路由原路退回（症状：点了没反应、人还停在群聊）。
+  startingChatFromPanel = true;
+  const opening = chat.openConversation(id);
+  void opening.catch((e: unknown) => app.toastError(e, t("common.operationFail")));
+  try {
+    await router.push({ name: "conversation", params: { convId: id } });
+  } finally {
+    // 导航落定后再关面板：URL 已变，useBackLayer 只摘登记、不 history.back()。
+    startingChatFromPanel = false;
+    membersOpen.value = false;
+    filesOpen.value = false;
+    tasksOpen.value = false;
+    taskFocus.value = null;
+  }
 }
 
 function openTasks(todoId?: string, mode: "detail" | "highlight" = "detail") {
