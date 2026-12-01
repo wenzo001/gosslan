@@ -169,10 +169,9 @@ const pendingConfirm = ref<
 watch(
   () => props.open,
   (v) => {
-    if (v) {
-      showAdd.value = false;
-      if (props.groupId) void chat.refreshGroups();
-    }
+    // 两个方向都要复位「添加成员」弹窗：面板关掉时它不该继续挂在上面。
+    showAdd.value = false;
+    if (v && props.groupId) void chat.refreshGroups();
   },
 );
 
@@ -321,6 +320,10 @@ const memberRows = computed<MemberRow[]>(() => {
   for (const b of groupBots.value) {
     rows.push({ id: `bot:${b.botId}`, name: b.name, avatar: b.avatar ?? null, online: true, isBot: true, bot: b });
   }
+  // 在线优先（用户 2026-12-01：「在线的优先放在上面，不在线的在下面」）。
+  // `Array#sort` 是稳定排序 ⇒ 同一档（都在线 / 都离线）内部保持原有次序：群主、管理员、
+  // 机器人这些相对位置不会每次刷新都跳。机器人恒 online，所以它们排在人类在线成员之后。
+  rows.sort((a, b) => Number(b.online) - Number(a.online));
   return rows;
 });
 
@@ -393,6 +396,9 @@ async function addMember(f: Friend) {
   try {
     await chat.addGroupMember(props.groupId, f.device_id);
     app.toast(t("group.toast.added", { name: f.nickname }), "success");
+    // 用户 2026-12-01：加完**立刻**关弹窗，成员列表在原面板上就地更新（addGroupMember 已做
+    // 乐观插入 + 权威刷新，memberRows 直接跟着小组件重算）。失败则保持打开，方便直接重试。
+    showAdd.value = false;
   } catch (e) {
     app.toastError(e, t("group.toast.addFail"));
   }
@@ -780,9 +786,12 @@ async function confirmAction() {
         <StateBlock v-else inline kind="loading" :title="t('todo.loading')" class="mt-1.5" />
       </div>
 
-      <!-- 添加成员（群主/管理员）：切换出一列可选好友 -->
+      <!-- 添加成员（群主/管理员）：**独立弹窗**（用户 2026-12-01）。
+           旧实现是在这个 footer 里原地展开一列候选好友 —— 面板本身是「成员列表 + 任务 + 操作」
+           三块叠在一起，再塞一列候选就把高度撑爆：面板样式被挤坏、候选列也滚不动。
+           改成另开一个弹窗：点一条即加、加完立刻关，成员列表回原面板就地更新。 -->
       <template v-if="canManage">
-        <div v-if="!showAdd" class="space-y-2">
+        <div class="space-y-2">
           <button
             class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-dashed border-[var(--gosslan-border)] py-2 text-sm text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
             @click="showAdd = true"
@@ -799,40 +808,7 @@ async function confirmAction() {
             {{ t("bot.wizard.addGroup") }}
           </button>
         </div>
-        <div v-else class="rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] p-2">
-          <div class="mb-1 flex items-center justify-between px-1">
-            <span class="text-xs font-medium text-[var(--gosslan-text-2)]">{{ t("group.selectFriends") }}</span>
-            <button
-              class="tap-safe flex items-center justify-center rounded-[var(--gosslan-radius-xs)] p-1 text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
-              :title="t('common.collapse')" :aria-label="t('common.collapse')"
-              @click="showAdd = false"
-            >
-              <Icon name="x" class="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <div>
-            <!-- 真按钮（不是 `div @click`）：键盘要能 Tab 到并回车添加 -->
-            <button
-              v-for="f in addableFriends"
-              :key="f.device_id"
-              type="button"
-              class="flex w-full cursor-pointer items-center gap-2 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-left transition hover:bg-[var(--gosslan-hover)]"
-              @click="addMember(f)"
-            >
-              <AvatarBox class="h-7 w-7 shrink-0" :id="f.device_id" :src="f.avatar" />
-              <span class="min-w-0 flex-1 truncate text-sm" :title="f.nickname">{{ f.nickname }}</span>
-              <Icon name="plus" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" />
-            </button>
-            <StateBlock
-              v-if="addableFriends.length === 0"
-              inline
-              kind="empty"
-              :title="t('group.allInGroup')"
-              class="py-3"
-            />
-          </div>
-        </div>
-      
+
         <BotSetupWizard
           :open="botWizardOpen"
           scope="group"
@@ -880,6 +856,50 @@ async function confirmAction() {
       {{ t("friend.openProfile", { name: ctx.name }) }}
     </DropdownMenuItem>
   </ContextMenu>
+
+  <!-- 添加成员：独立弹窗（原因见 footer 那段注释）。
+       点一条即加、加完立刻关（`addMember` 成功后 `showAdd = false`），成员列表回原面板就地更新。 -->
+  <BaseModal
+    :open="showAdd && !!group"
+    width="max-w-md"
+    :title="t('group.addMember')"
+    @close="showAdd = false"
+  >
+    <div v-if="group">
+      <p class="mb-2 px-1 text-caption text-[var(--gosslan-text-2)]">{{ t("group.selectFriends") }}</p>
+      <div data-add-member-list class="space-y-0.5">
+        <!-- 真按钮（不是 `div @click`）：键盘要能 Tab 到并回车添加 -->
+        <button
+          v-for="f in addableFriends"
+          :key="f.device_id"
+          type="button"
+          data-add-member-row
+          class="flex w-full items-center gap-2 rounded-[var(--gosslan-radius-md)] px-2 py-2 text-left transition hover:bg-[var(--gosslan-hover)]"
+          :title="f.nickname"
+          :aria-label="`${t('group.addMember')} ${f.nickname}`"
+          @click="addMember(f)"
+        >
+          <AvatarBox class="h-8 w-8 shrink-0" :id="f.device_id" :src="f.avatar" />
+          <span class="min-w-0 flex-1 truncate text-sm" :title="f.nickname">{{ f.nickname }}</span>
+          <Icon name="plus" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" />
+        </button>
+        <StateBlock
+          v-if="addableFriends.length === 0"
+          kind="empty"
+          compact
+          :title="t('group.allInGroup')"
+          class="py-3"
+        />
+      </div>
+    </div>
+    <template #footer>
+      <div class="flex justify-end">
+        <SecondaryBtn variant="outline" size="large" @click="showAdd = false">
+          {{ t("common.close") }}
+        </SecondaryBtn>
+      </div>
+    </template>
+  </BaseModal>
 
   <!-- 破坏性操作二次确认（替代 window.confirm：应用内弹窗，与整体样式一致） -->
   <BaseModal

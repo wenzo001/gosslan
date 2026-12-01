@@ -5611,7 +5611,10 @@ test("群成员弹窗：头尾固定、仅 BaseModal 内容层滚动", () => {
   assert.match(panel, /<template #header>/, "群名/免打扰/公告没有移到固定头部");
   assert.match(panel, /<template #footer>/, "任务/添加/退出没有移到固定底部");
   assert.ok(!/max-h-56\s+overflow-y-auto/.test(panel), "群成员列表又加了内层滚动");
-  const broken = panel.replace("<template #footer>", "");
+  // ⚠️ 2026-12-01：这个文件里出现了**第二处** `<template #footer>`（「添加成员」独立弹窗自己的
+  // 底部按钮）。反例 fixture 因此要按"全清"构造，否则它断言的是"还剩几个 footer"，
+  // 与这条守卫的本意（主面板的头/尾必须固定、内容层滚动）无关。
+  const broken = panel.replaceAll("<template #footer>", "");
   assert.notEqual(broken, panel, "反例 fixture 没替换成功");
   assert.equal(broken.includes("<template #footer>"), false);
 });

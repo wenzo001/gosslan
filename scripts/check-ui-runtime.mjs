@@ -26435,6 +26435,67 @@ async function runGroupAdmin(cdp, url) {
     member.transfer === 0 && member.appoint === 0 && member.removeAdmin === 0 && member.kick === 0
       && !member.renameInput && !member.addMember && member.leave,
     "全 0 + 无改名/加人 + 可退群", JSON.stringify(member));
+
+  // ── 在线优先 + 「添加成员」独立弹窗（用户 2026-12-01）──
+  // 旧实现有两处问题：①成员按群成员数组原顺序铺，在线的人可能沉在离线后面；
+  // ②「添加成员」是在面板 footer 里原地展开一列候选，把面板高度撑爆、候选列也滚不动。
+  await disposeInitial();
+  await cdp.eval(`window.__probe.installMenu(${JSON.stringify(JSON.stringify({ open: true, groupId: 'g1' }))}, ${JSON.stringify(JSON.stringify({
+    path: "/src/components/GroupMemberPanel.vue",
+    emits: ["close", "open-tasks", "mention", "open-profile"],
+  }))})`);
+  await sleep(320);
+  const sortAndAdd = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    const { t } = await import('/src/i18n/index.ts');
+    const chat = useChatStore(window.__pinia);
+    const app = useAppStore(window.__pinia);
+    app.online = true;
+    app.device = { device_id: 'dev-me', nickname: 'dev-me', avatar: null, device_type: 'desktop', tcp_port: 1, online: true, x25519_pubkey: '', ed25519_pubkey: '' };
+    // 成员顺序刻意把在线的人放在**后面**：排序若失效，读数就是离线在前。
+    chat.groups = [{ id: 'g1', name: '管理员探针群', creator: 'dev-me', members: ['dev-me', 'bob', 'carol', 'dave'], admins: [], avatar: null }];
+    chat.friends = [
+      { device_id: 'bob', nickname: 'Bob', avatar: null, device_type: 'desktop', online: false },
+      { device_id: 'carol', nickname: 'Carol', avatar: null, device_type: 'desktop', online: true },
+      { device_id: 'dave', nickname: 'Dave', avatar: null, device_type: 'desktop', online: false },
+      // erin 不在群里 ⇒ 应该出现在「添加成员」弹窗的候选里
+      { device_id: 'erin', nickname: 'Erin', avatar: null, device_type: 'desktop', online: true },
+    ];
+    await window.__probe.vue.nextTick();
+    await new Promise((r) => setTimeout(r, 250));
+    const flags = [...document.querySelectorAll('[data-member-row]')].map((el) => {
+      const dot = el.querySelector('span[aria-hidden="true"]:not(:first-child)');
+      return (dot && dot.className || '').includes('success');
+    });
+    let sorted = true;
+    // 违约形状是「前面离线、后面又出现在线」（= 又沉下去又浮上来）
+    for (let i = 1; i < flags.length; i += 1) if (flags[i] && !flags[i - 1]) sorted = false;
+    const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent || '').includes(t('group.addMember')));
+    if (btn) btn.click();
+    await new Promise((r) => setTimeout(r, 380));
+    const dialogs = [...document.querySelectorAll('[role="dialog"]')];
+    const addDlg = dialogs.find((d) => d.querySelector('[data-add-member-list]'));
+    const rect = addDlg ? addDlg.getBoundingClientRect() : null;
+    return {
+      flags,
+      sorted,
+      rows: flags.length,
+      addOpen: !!addDlg,
+      candidates: addDlg ? addDlg.querySelectorAll('[data-add-member-row]').length : -1,
+      // 候选列表必须在弹窗内部（独立弹窗），不能又是面板里原地展开出来的
+      listInsideDlg: !!(addDlg && addDlg.querySelector('[data-add-member-list]')),
+      inView: !!rect && rect.top >= -1 && rect.left >= -1
+        && rect.bottom <= window.innerHeight + 1 && rect.right <= window.innerWidth + 1,
+    };
+  })()`);
+  console.log("  · 在线排序 / 添加弹窗 → " + JSON.stringify(sortAndAdd));
+  check("群成员·在线优先：在线的人排在离线前面（同级保持原顺序）",
+    sortAndAdd.sorted === true && sortAndAdd.flags[0] === true && sortAndAdd.flags.at(-1) === false,
+    "flags 单调不增且首在线/末离线", JSON.stringify(sortAndAdd.flags));
+  check("群成员·添加成员：点开是独立弹窗（候选列表在弹窗内、整块在视口内）",
+    sortAndAdd.addOpen && sortAndAdd.listInsideDlg && sortAndAdd.candidates >= 1 && sortAndAdd.inView,
+    "弹窗打开 + 候选≥1 + 在视口内", JSON.stringify(sortAndAdd));
 }
 
 async function runFavThumb(cdp, url) {
