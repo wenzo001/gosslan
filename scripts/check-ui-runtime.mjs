@@ -16520,6 +16520,66 @@ async function runAudit3(cdp, url) {
     innerW: window.innerWidth,
     overflow: document.documentElement.scrollWidth > window.innerWidth + 2,
   }))()`);
+  /**
+   * 「看得到却点不到」量具（新 C 的第二类判据）。
+   *
+   * 只看**中心点落在视口内**的可交互元素：中心在视口外 = 要滚动才看得到的，不属于"被遮挡"。
+   * 判据是 elementFromPoint(中心) 必须命回它自己 / 它的后代 / 它的祖先（祖先放行是因为
+   * 行内 span 常是 pointer-events:none 的文本节点容器，命中父级按钮是正常形态）。
+   *
+   * root 传选择器时只审该子树（模态打开时背景本来就该被挡住，整页审会把合法遮挡报成红）。
+   */
+  const occluded = async (root = "") => cdp.eval(`(() => {
+    const SEL = 'button, [role="button"], a[href], input, textarea, select, [role="tab"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="switch"]';
+    const scope = ${root ? `document.querySelector(${JSON.stringify(root)})` : "document"};
+    if (!scope) return { checked: 0, blocked: [{ el: "scope-missing", label: ${JSON.stringify(root)} }] };
+    const iw = window.innerWidth, ih = window.innerHeight;
+    /**
+     * 遮挡层是不是"整屏视图切换"。
+     *
+     * 移动端从会话列表进设置页，列表**仍挂在 DOM 里**（做转场/返回用），被设置页整屏盖住 ——
+     * 那不是"有个按钮被浮条挡住了点不到"，是"这一页现在不在前台"。把它报成红只会训练人忽略红。
+     *
+     * 判据 = 从命中元素往上走到"包含被挡元素的那个祖先"为止，取途中**最大的那一层**：
+     *   · 该层面积 ≥ 视口 85% ⇒ 整屏层（换页 / 全屏模态），跳过；
+     *   · 否则 ⇒ 局部浮层压住了按钮（吸顶条 / 底部操作条 / 漏了 z-index 的浮层），照咬。
+     * 关键是"走到包含被挡元素的祖先就停"：同一个容器里的吸顶条虽然父级也是整屏容器，
+     * 但它在碰到那个容器前就停了 ⇒ 面积只有条子那么大 ⇒ 不会被误判成整屏层。
+     */
+    const fullScreenLayer = (top, el, cx, cy) => {
+      let node = top, best = 0;
+      while (node && node !== document.documentElement) {
+        if (node !== el && node.contains(el)) break;
+        const r = node.getBoundingClientRect();
+        if (!(cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom)) break;
+        best = Math.max(best, r.width * r.height);
+        node = node.parentElement;
+      }
+      return best / (iw * ih) >= 0.85;
+    };
+    const blocked = [];
+    let checked = 0, skippedFullScreen = 0;
+    for (const el of scope.querySelectorAll(SEL)) {
+      if (el.disabled) continue;
+      if (el.closest('[inert], [aria-disabled="true"]')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      const cx = Math.round(r.left + r.width / 2);
+      const cy = Math.round(r.top + r.height / 2);
+      if (cx < 1 || cy < 1 || cx > iw - 1 || cy > ih - 1) continue;
+      const cs = getComputedStyle(el);
+      if (cs.visibility === "hidden" || cs.opacity === "0" || cs.pointerEvents === "none") continue;
+      const top = document.elementFromPoint(cx, cy);
+      if (!top) continue;
+      if (top === el || el.contains(top) || top.contains(el)) { checked += 1; continue; }
+      if (fullScreenLayer(top, el, cx, cy)) { skippedFullScreen += 1; continue; }
+      checked += 1;
+      const label = (el.getAttribute("aria-label") || el.textContent || el.tagName).trim().slice(0, 24);
+      const hitLabel = (top.getAttribute("aria-label") || top.textContent || top.tagName).trim().slice(0, 24);
+      blocked.push({ el: el.tagName.toLowerCase(), label, hit: top.tagName.toLowerCase(), hitLabel });
+    }
+    return { checked, skippedFullScreen, blocked };
+  })()`);
   for (const spec of specs) {
     await cdp.eval("window.__probe.reset()");
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: spec.w, height: spec.h, deviceScaleFactor: spec.w <= 390 ? 2 : 1, mobile: spec.w <= 390 });
@@ -16558,8 +16618,44 @@ async function runAudit3(cdp, url) {
       const r = await overflow();
       await shot(`${spec.name}-${page}`);
       check(`新C·${spec.name} ${page}：整页不横向溢出`, !r.overflow, "scrollW<=innerW+2", JSON.stringify(r));
+      const hit = await occluded();
+      // 「看得到却点不到」是窄端最烦的一类（被浮层/吸顶条盖住、点了掉到别的东西上）。
+      // 判据：**可见且中心点在视口内**的可交互元素，中心点的 elementFromPoint 必须命回它自己
+      // （或它的后代/祖先）。`checked > 0` 一起判：0 个元素也"全部没被挡"是空转。
+      check(`新C·${spec.name} ${page}：可见可点元素的中心点未被遮挡`,
+        hit.blocked.length === 0 && hit.checked > 0,
+        "0 个被挡且确实量到了元素",
+        `checked=${hit.checked} skippedFullScreen=${hit.skippedFullScreen ?? 0} blocked=${JSON.stringify(hit.blocked.slice(0, 6))}`);
     };
     await frame("chat");
+    // 反例自证（只做一遍，桌面档）：给一个**真实按钮**盖上小浮层 ⇒ 遮挡判据必须红。
+    // 没有这一条，"0 个被挡"永远可以通过（量具写错、选择器写空、规则太宽都会绿）。
+    if (spec.name === "desktop") {
+      const proof = await cdp.eval(`(() => {
+        const btn = [...document.querySelectorAll('button')].find((b) => {
+          const r = b.getBoundingClientRect();
+          return r.width > 8 && r.height > 8 && r.top >= 0 && r.left >= 0
+            && r.right <= window.innerWidth && r.bottom <= window.innerHeight;
+        });
+        if (!btn) return { ok: false, reason: "页面上找不到可用按钮" };
+        const r = btn.getBoundingClientRect();
+        const ov = document.createElement('div');
+        ov.id = '__probe_overlay';
+        ov.style.cssText = 'position:fixed;z-index:99999;background:#000;pointer-events:auto;'
+          + 'left:' + Math.max(0, Math.round(r.left) - 4) + 'px;'
+          + 'top:' + Math.max(0, Math.round(r.top) - 4) + 'px;'
+          + 'width:' + (Math.round(r.width) + 8) + 'px;height:' + (Math.round(r.height) + 8) + 'px';
+        document.body.appendChild(ov);
+        return { ok: true };
+      })()`);
+      const proofHit = await occluded();
+      check("新C 反例自证：给一个真实按钮盖上小浮层 ⇒ 遮挡判据必须红",
+        proof.ok === true && proofHit.blocked.length > 0,
+        "至少 1 个被挡",
+        `proof=${JSON.stringify(proof)} blocked=${JSON.stringify(proofHit.blocked.slice(0, 3))}`);
+      await cdp.eval("document.getElementById('__probe_overlay')?.remove()");
+      await sleep(120);
+    }
     const go = async (route, params) => cdp.eval(`(async () => { const R = await import('/src/router/main.ts'); await R.mainRouter.push(${JSON.stringify({ name: route, params })}); })()`);
     await go("contacts"); await sleep(500); await frame("contacts");
     await go("favorites"); await sleep(500); await frame("favorites");
@@ -16581,6 +16677,12 @@ async function runAudit3(cdp, url) {
       return { found: true, left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom), iw: window.innerWidth, ih: window.innerHeight, inView: r.left >= -1 && r.top >= -1 && r.right <= window.innerWidth + 1 && r.bottom <= window.innerHeight + 1 };
     })()`);
     check(`新C·${spec.name}：群成员面板能打开且在视口内`, opened === true && rect.found && rect.inView, "面板在视口内", JSON.stringify({ opened, rect }));
+    // 面板开着时只审**面板子树**：背景本来就该被模态挡住，整页审会把合法遮挡报成红。
+    const panelHit = await occluded('[role="dialog"]');
+    check(`新C·${spec.name}：群成员面板内可点元素未被遮挡`,
+      panelHit.blocked.length === 0 && panelHit.checked > 0,
+      "0 个被挡且确实量到了元素",
+      `checked=${panelHit.checked} blocked=${JSON.stringify(panelHit.blocked.slice(0, 6))}`);
     await cdp.eval(`(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); })()`);
     await sleep(200);
   }
