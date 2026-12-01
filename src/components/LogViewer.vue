@@ -249,6 +249,21 @@ const totalSize = computed(() => virtualizer.value.getTotalSize());
 // ---------------- 顶部跟随 / prepend 稳定锚定 ----------------
 const USER_SCROLL_INTENT_MS = 280;
 const scrollTopProbe = ref(0);
+/**
+ * 回顶按钮显隐**独立于** `following`：打开详情会把 `following` 永久钉 false（有意——读详情时
+ * 新日志不该把列表顶走）。若按钮跟着 `following` 走，开着详情滚到顶它也不消失，与"快到顶就没了"
+ * 的预期冲突。这里按实际 scrollTop 的几何位置判断：近顶隐藏、离远显示，中间带保持（滞后防抖）。
+ */
+const BACK_TO_TOP_HIDE_PX = 48;
+const backToTopVisible = ref(false);
+const backToTopShowThreshold = computed(
+  () => Math.max(logScroll.value?.clientHeight ?? 0, 1) * 0.35 + 120,
+);
+function syncBackToTopVisibility(top: number) {
+  if (top <= BACK_TO_TOP_HIDE_PX) backToTopVisible.value = false;
+  else if (top >= backToTopShowThreshold.value) backToTopVisible.value = true;
+  // 中间带：保持现状，避免阈值边界反复横跳。
+}
 const scrollAnchor = ref<LogScrollAnchor | null>(null);
 let pendingAnchor: LogScrollAnchor | null = null;
 let anchorRaf = 0;
@@ -349,6 +364,8 @@ function onScroll() {
   if (!el) return;
   const top = el.scrollTop;
   scrollTopProbe.value = top;
+  // 几何显隐与是否程序滚动无关：回顶按钮的程序定位也要让按钮消失，故放在 early-return 之前。
+  syncBackToTopVisibility(top);
   if (programmaticTarget !== null && Math.abs(top - programmaticTarget) <= 1) {
     programmaticTarget = null;
     if (!pendingAnchor) scrollAnchor.value = readScrollAnchor();
@@ -803,7 +820,7 @@ function close() {
           />
         </OverlayScroll>
         <button
-          v-if="!following"
+          v-if="backToTopVisible"
           type="button"
           class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
           data-log-back-to-top
@@ -1022,7 +1039,7 @@ function close() {
           />
         </OverlayScroll>
         <button
-          v-if="!following"
+          v-if="backToTopVisible"
           type="button"
           class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
           data-log-back-to-top

@@ -15399,6 +15399,14 @@ async function runLogs(cdp, url) {
     hit.found && side.placement === "side" && /probe-\d+/.test(side.text),
     "placement=side 且含 probe-N", JSON.stringify({ hit, side }));
 
+  // 3b 后回顶按钮只在离顶较远时显示；先把日志列表滚下去让它出现，再验它不遮挡关闭键。
+  await cdp.eval(`(() => {
+    const host = document.querySelector('[data-log-scroll-top]');
+    const list = host && host.querySelector('.n-scrollbar-container');
+    if (list) { list.scrollTop = Math.max(600, list.clientHeight); list.dispatchEvent(new Event('scroll', { bubbles: true })); }
+  })()`);
+  await sleep(150);
+
   const controls = await cdp.eval(`(() => {
     const detail = document.querySelector('[data-log-detail="side"]');
     const close = document.querySelector('[data-log-detail-close]');
@@ -15432,6 +15440,13 @@ async function runLogs(cdp, url) {
     controls.found && closeWorked, "点击后无 [data-log-detail]", JSON.stringify({ controls, closeWorked }));
   await cdp.eval("document.querySelector('[data-log-detail-close]')?.click()");
   await sleep(150);
+  // 还原列表滚动位置（上面为显示回顶键滚到了 600），避免影响后续 720/640 断点与重选测试。
+  await cdp.eval(`(() => {
+    const host = document.querySelector('[data-log-scroll-top]');
+    const list = host && host.querySelector('.n-scrollbar-container');
+    if (list) { list.scrollTop = 0; list.dispatchEvent(new Event('scroll', { bubbles: true })); }
+  })()`);
+  await sleep(200);
   const reselected = await cdp.eval(`(() => {
     const rows = [...document.querySelectorAll('[data-log-key]')];
     const row = rows.find((el) => (el.textContent || '').includes('probe-198'))
@@ -15658,11 +15673,29 @@ async function runLogs(cdp, url) {
     })()`);
     await sleep(300);
     const mobileScrolled = await cdp.eval(`(() => {
-      const viewport = document.querySelector('[data-log-detail="bottom"] .n-scrollbar-container');
+      const detail = document.querySelector('[data-log-detail="bottom"]');
+      const viewport = detail && detail.querySelector('.n-scrollbar-container');
+      const content = detail && detail.querySelector('.n-scrollbar-content');
       const row = document.querySelector('[data-index]');
       const list = row && (row.closest('.n-scrollbar-container') || row.closest('.overflow-y-auto'));
+      const vr = viewport ? viewport.getBoundingClientRect() : null;
+      let lastBottom = -1, lastTop = -1;
+      if (content) {
+        // 取内容盒里视觉位置最低（getBoundingClientRect().bottom 最大）的元素，
+        // 即长正文的末行；判断滚到底后它是否进入可视区（不能藏在 host 底部空白里）。
+        const all = [...content.querySelectorAll('*')];
+        for (const e of all) {
+          const r = e.getBoundingClientRect();
+          if (r.height > 0 && r.bottom > lastBottom) { lastBottom = r.bottom; lastTop = r.top; }
+        }
+      }
       return {
         viewportTop: viewport ? viewport.scrollTop : -1,
+        viewportClientH: viewport ? viewport.clientHeight : -1,
+        hostH: detail ? detail.clientHeight : -1,
+        lastBottom, lastTop,
+        viewportBottom: vr ? vr.bottom : -1,
+        viewportTopRect: vr ? vr.top : -1,
         bodyScrollTop: document.scrollingElement.scrollTop,
         listScrollTop: list ? list.scrollTop : -1,
       };
@@ -15672,6 +15705,14 @@ async function runLogs(cdp, url) {
         && mobileScrolled.bodyScrollTop === mobileDetail.bodyScrollTop
         && mobileScrolled.listScrollTop === mobileDetail.listScrollTop,
       "详情 scrollTop>0，页面与列表 scrollTop 不变", JSON.stringify({ before: mobileDetail, after: mobileScrolled }));
+    check("移动端日志详情：滚到底后滚动容器填满 host（不再只剩 40%×40%）",
+      mobileDetail.found && mobileScrolled.viewportClientH > 0
+        && mobileScrolled.viewportClientH >= mobileScrolled.hostH - 4,
+      "viewport.clientHeight >= hostHeight - 4", JSON.stringify({ mobileDetail, mobileScrolled }));
+    check("移动端日志详情：长正文最后一行滚到底后完整进入可视区",
+      mobileScrolled.lastBottom > 0 && mobileScrolled.viewportBottom > 0
+        && mobileScrolled.lastBottom <= mobileScrolled.viewportBottom + 1,
+      "lastLine.bottom <= viewport.bottom+1（最低内容点不藏在 host 底部空白里）", JSON.stringify(mobileScrolled));
     await cdp.eval(`(() => {
       const viewport = document.querySelector('[data-log-detail="bottom"] .n-scrollbar-container');
       if (viewport) viewport.scrollTop = 0;
@@ -15687,6 +15728,59 @@ async function runLogs(cdp, url) {
     await sleep(250);
     const mobileClosed = await cdp.eval("!document.querySelector('[data-log-detail]')");
     check("移动端日志详情：关闭键可真实点击", mobileClosed, "点击后无 [data-log-detail]", String(mobileClosed));
+
+    // 回顶按钮：几何显隐（独立于 following，开详情也应生效）。
+    const btt = await cdp.eval(`(() => {
+      const host = document.querySelector('[data-log-scroll-top]');
+      const list = host && host.querySelector('.n-scrollbar-container');
+      if (!list) return { ok: false, reason: 'no list scroll container' };
+      const atTopHidden = !document.querySelector('[data-log-back-to-top]');
+      const far = Math.max(600, Math.floor(list.clientHeight * 0.6));
+      list.scrollTop = far; list.dispatchEvent(new Event('scroll', { bubbles: true }));
+      return { ok: true, atTopHidden, clientH: list.clientHeight, far };
+    })()`);
+    await sleep(150);
+    const bttFar = await cdp.eval(`(() => {
+      const btn = document.querySelector('[data-log-back-to-top]');
+      const host = document.querySelector('[data-log-scroll-top]');
+      const list = host && host.querySelector('.n-scrollbar-container');
+      return { hasBtn: !!btn, scrollTop: list ? list.scrollTop : -1 };
+    })()`);
+    check("回顶按钮：列表在顶部时不显示，滚离顶部后显示",
+      btt.ok && btt.atTopHidden && bttFar.hasBtn && bttFar.scrollTop > 100,
+      "顶部无按钮、滚远后有按钮", JSON.stringify({ btt, bttFar }));
+    // 滚回近顶（≤48px）→ 消失
+    await cdp.eval(`(() => {
+      const host = document.querySelector('[data-log-scroll-top]');
+      const list = host && host.querySelector('.n-scrollbar-container');
+      if (list) { list.scrollTop = 20; list.dispatchEvent(new Event('scroll', { bubbles: true })); }
+    })()`);
+    await sleep(150);
+    const bttNear = await cdp.eval("!document.querySelector('[data-log-back-to-top]')");
+    check("回顶按钮：滚回近顶（≤48px）后消失", bttNear, "近顶无按钮", String(bttNear));
+    // 再滚远显示 → 点击 → 回到顶部且按钮消失
+    await cdp.eval(`(() => {
+      const host = document.querySelector('[data-log-scroll-top]');
+      const list = host && host.querySelector('.n-scrollbar-container');
+      if (list) { list.scrollTop = 600; list.dispatchEvent(new Event('scroll', { bubbles: true })); }
+    })()`);
+    await sleep(150);
+    const bttBtn = await cdp.eval(`(() => {
+      const btn = document.querySelector('[data-log-back-to-top]');
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (bttBtn) await cdp.click(bttBtn.x, bttBtn.y);
+    await sleep(300);
+    const bttAfter = await cdp.eval(`(() => {
+      const host = document.querySelector('[data-log-scroll-top]');
+      const list = host && host.querySelector('.n-scrollbar-container');
+      return { scrollTop: list ? list.scrollTop : -1, hasBtn: !!document.querySelector('[data-log-back-to-top]') };
+    })()`);
+    check("回顶按钮：点击后回到顶部且按钮消失",
+      bttAfter.scrollTop <= 2 && !bttAfter.hasBtn,
+      "scrollTop≈0 且无按钮", JSON.stringify(bttAfter));
 
     if (SHOT_PATH) {
       const shot = await cdp.send("Page.captureScreenshot", { format: "png" });

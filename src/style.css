@@ -1848,6 +1848,14 @@ html.is-mobile {
   height: auto;
 }
 
+/* 底部详情：host 自身已被 `max-h-[40%]`（LogDetailPanel 模板类）限高，滚动容器需要填满 host。
+   共享规则里的 `max-height: inherit` 会把 host 的**百分比** max-height（40%）拿到子级再解析一遍，
+   相对 host 算出 40%×40% → 338px 的面板只剩 135px 能滚、最后一行不可达、底部大片空白。
+   这里只在 detail-bottom 作用域去掉上限，host 的 40% 上限与短正文 height:auto 收缩都保留。 */
+.gosslan-os.n-scrollbar.gosslan-os--detail-bottom .n-scrollbar-container {
+  max-height: none;
+}
+
 .gosslan-os .n-scrollbar-container {
   /* ⚠️ 这里同样不能写 `height: 100%`（同上，父的 height 是 auto 时它失效）。
      `flex-basis: auto` 是这套方案的关键：内容比宿主高 ⇒ shrink 到宿主高度（可滚）；
