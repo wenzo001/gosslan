@@ -179,8 +179,13 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     # 先清理旧 release 腾配额，再上传；保留当前 tag 与最近 keep-1 个版本。
-    # 留 90 分钟给 Gitee 限速抖动。
-    timeout-minutes: 90
+    # 留 50 分钟给 Gitee 限速抖动（2026-12-02 用户定：90 → 50）。
+    # 为什么不是 90：Gitee 是 per-IP 限速（实测 ~10–15KB/s），单片约 19MB ⇒ 正常 20 分钟上下，
+    # 实测 Android APK 那片已经跑了 19 分钟。50 分钟够把四片传完，同时卡住时**更早判红**，
+    # 不至于占着 runner 一小时半还看不出结果。
+    # ⚠️ 分片超时 ⇒ 整轮红，但 `finalize` 是 `if: always()` ⇒ 仍会跑，做最后那关"两仓逐个文件对齐"，
+    # 缺文件在这里红，而不是静默留在半套状态。
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
