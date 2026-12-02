@@ -34,10 +34,27 @@ test("带载荷的导航总线：emit / on 成对，且载荷含 convId + msgId"
 test("通知点击：openConversation 之后必须 emit 显式导航", () => {
   const at = notifSrc.indexOf("async function handleNotificationClick");
   const body = notifSrc.slice(at, at + 1600);
-  const open = body.indexOf("await openConversation(convId)");
+  const open = body.indexOf("openConversation(convId)");
   const emit = body.indexOf("emitOpenConversation(convId");
   assert.ok(open > 0, "handleNotificationClick 里找不到 openConversation（锚点漂了）");
   assert.ok(emit > open, "必须在 openConversation 之后 emit 导航意图（顺序反了会在旧会话上先推一次）");
+});
+
+test("通知点击：导航意图不能等消息加载完（否则旧 URL 会把会话拉回去）", () => {
+  const at = notifSrc.indexOf("async function handleNotificationClick");
+  const body = notifSrc.slice(at, at + 1600);
+  const open = body.indexOf("openConversation(convId)");
+  const emit = body.indexOf("emitOpenConversation(convId");
+  assert.ok(open > 0 && emit > open, "锚点漂了");
+  // ⚠️ 2026-12-02：`openConversation` 第一行就同步写了 `activeConv`，消息加载却要几百毫秒。
+  // 那段「会话已切、URL 还停在旧会话」的窗口里，任何一次数据刷新都会让布局那条
+  // 「路由 → 会话」的 watcher 按旧 URL 把会话拉回去 ⇒ 列表选中项复跳（用户实报）。
+  // 所以 emit（= 让 URL 跟上）必须**紧跟**在切会话之后，中间不能夹 await。
+  const between = body.slice(open, emit);
+  assert.ok(
+    !/\bawait\b/.test(between),
+    "openConversation 与 emit 之间夹了 await ⇒ 「会话已切、URL 未跟上」的窗口被放大（选中项复跳）",
+  );
 });
 
 test("布局层订阅这个意图并 push 到该会话（已在该会话则不重复 push）", () => {

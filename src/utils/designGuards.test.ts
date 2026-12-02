@@ -5709,11 +5709,11 @@ test("资料页不被节点表快照驱动重绘（2026-12-02「详情页一直�
   const block = layout.slice(start, end);
   // 判"依赖数组里有没有这一项"，不要在整段里搜裸词 —— 上面那段注释本身就写着 `chat.peers`，
   // 用 includes 会被自己的说明文字点红（这坑本仓踩过：判据与被验对象要同一口径）。
-  assert.match(block, /^\s*chat\.friends,\s*$/m, "前置条件不成立：截出来的不是路由 watch");
+  assert.match(block, /^\s*route\.params\.convId,\s*$/m, "前置条件不成立：截出来的不是路由 watch");
   assert.doesNotMatch(
     block,
-    /^\s*chat\.peers,\s*$/m,
-    "路由 watch 又依赖 chat.peers ⇒ 每 300ms 重建资料对象、整页重绘（用户报的「一直在闪」）",
+    /^\s*chat\.(peers|friends|groups|pendingRequests|outgoingRequests),\s*$/m,
+    "路由 watch 又依赖了数据表 ⇒ 任何一次刷新都会重跑会话切换（列表选中项会复跳）",
   );
   assert.match(
     layout,
@@ -5726,6 +5726,25 @@ test("资料页不被节点表快照驱动重绘（2026-12-02「详情页一直�
   assert.match(profile, /stableMs: 2500/, "连接信息窗口不是 2–3 秒（用户 2026-12-02 拍板）");
   assert.match(profile, /const onlineShown = useStableValue\(/, "在线状态没有抖动抑制");
   assert.match(profile, /urgent: \(value\) => value === true/, "上线没有走立即生效（会慢半拍）");
+});
+
+test("数据刷新只更新资料页，不得回拉会话（2026-12-02 列表选中项复跳）", () => {
+  const layout = readFileSync(join(import.meta.dirname, "..", "layouts", "ResponsiveLayout.vue"), "utf8");
+  const start = layout.indexOf("数据刷新 → 资料页展示");
+  assert.ok(start > 0, "数据刷新那条 watch 找不到（改名就重钉这条）");
+  const end = layout.indexOf("深链对象校验", start);
+  const block = layout.slice(start, end > start ? end : start + 1200);
+  assert.match(
+    block,
+    /applyProfileTarget\(resolveProfileTarget\(id\)\)/,
+    "数据刷新没有更新资料页展示",
+  );
+  // 行锚定：注释里提到「openConversation」是解释文字，不该把判据点红。
+  assert.doesNotMatch(
+    block,
+    /^\s*(await |void )?chat\.openConversation\(/m,
+    "数据刷新那条 watch 又去切会话了 ⇒ 「会话已切、URL 未跟上」的窗口里会被旧 URL 拉回去（选中项复跳）",
+  );
 });
 
 test("预览失败有 10 秒负缓存，避免群历史缺文件时重试风暴", () => {

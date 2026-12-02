@@ -587,22 +587,28 @@ export function createNotificationsModule(ctx: ChatContext) {
   }
 
   async function handleNotificationClick(convId: string, msgId?: string) {
-    try {
-      await api.focusWindow();
-    } catch {
-      // 聚焦失败不应阻止打开会话；窗口不可见时定位仍会照常执行。
-    }
-    // 翻页排在加载之前（用户 2026-09-24 #29）：`focusWindow` 必须先行（窗口还在托盘里时
-    // 切，用户会在浮出瞬间看到一次跳变），但 `openConversation` 不能等 —— 它内部是
-    // 同步写下 `activeConv` + 骨架 + 两轮 IPC 拉消息，await 它等于让移动端
-    // 「点通知」白等一次读库才翻页。
     if (app.isMobile) app.mobileView = "chat";
-    await openConversation(convId);
+    // 先切会话，并把**导航意图立刻**发出去 —— 不等消息加载完。
+    //
+    // `openConversation` 第一行就同步写下 `activeConv`，而消息加载要等几百毫秒；
+    // 那段「会话已切、URL 还停在旧会话」的窗口里，任何一次数据刷新都会让布局那条
+    // 「路由 → 会话」的 watcher 按**旧 URL** 把会话拉回去 ⇒ 列表里的选中项
+    // 先跳到通知那条、又跳回原来那条、再跳回来（用户 2026-12-02 实测
+    // 「点通知进应用，聊天窗口列表选中的复跳一下」）。先把 URL 跟上，就没有那个窗口。
+    const opening = openConversation(convId);
     // 通知点击必须**显式导航**（用户 2026-12-01：Windows 上先跳到对方窗口、一秒后又跳回
     // 原来的群）。只改 activeConv 不够：URL 仍停在旧会话，而上层那条 `activeConv → 路由`
     // 的 watcher 有"已在别的会话 URL 上就不切"的深链保护 ⇒ 之后任何一次数据刷新都会让
     // `路由 → 会话` 的 watcher 按旧 URL 把会话拉回去。这里把意图交给布局层去 push。
     emitOpenConversation(convId, msgId ?? "");
+    // 窗口浮出排在最后：浮出瞬间界面已经是目标会话，不会看到「先旧后新」的一跳。
+    // （原先 `focusWindow` 排在最前：窗口先浮出显示旧会话，切会话发生在可见期间。）
+    try {
+      await api.focusWindow();
+    } catch {
+      // 聚焦失败不应阻止打开会话；窗口不可见时定位仍会照常执行。
+    }
+    await opening;
     // 强提醒：打开会话后继续翻页定位到**被提醒的原消息**；失败提示而不是静默。
     if (msgId) {
       const r = await locateInLoaded(convId, msgId);

@@ -594,8 +594,8 @@ test("切会话的三处入口：翻页/收页必须排在读数据之前", () =
   mustComeFirst(
     body(store, "async function handleNotificationClick", "\n  /**\n   * 通知点击的**统一路由**"),
     'app.mobileView = "chat"',
-    "await openConversation",
-    "点通知进会话：翻页必须排在 openConversation 之前（focusWindow 仍须先行，见函数内注释）",
+    "openConversation(convId)",
+    "点通知进会话：翻页必须排在 openConversation 之前",
   );
 
   const fav = read("components/FavoritePanel.vue");

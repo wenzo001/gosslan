@@ -721,6 +721,14 @@ function isKnownConversation(id: string): boolean {
  *
  * 必须先等 `chat.initialized`：启动早期好友/会话表还是空的，提前打开既会误判，
  * 也会让未知 id 被 `ensureConversation` 建成一条真实空会话。
+ *
+ * ⚠️ 这条 watcher **只认路由本身的变化**（2026-12-02 拆开）：
+ * 原先它把 `chat.friends` / `chat.groups` 也挂在依赖里，于是**任何一次数据刷新**
+ * 都会重跑整段回调 —— 包括「会话已切、URL 还没跟上」那几百毫秒的窗口
+ * （点通知进来时 `openConversation` 要等消息加载完才发导航意图）。
+ * 那窗口里它会按**旧 URL** 把会话拉回去，于是列表里的选中项先跳到通知那条、
+ * 又跳回原来那条，再跳回来（用户 2026-12-02 实测「点通知进应用，列表选中项复跳一下」）。
+ * 数据刷新那一半现在归下面那条 watcher，它只更新资料页展示，不碰会话。
  */
 watch(
   () => [
@@ -728,14 +736,6 @@ watch(
     route.params.convId,
     route.params.friendId,
     route.query.msgId,
-    chat.friends,
-    // ⚠️ 这里**不许**再加 `chat.peers`。它是每 300ms 换一次引用的快照表（`spawn_peer_emitter`
-    // 的合并窗口），加进来等于每次心跳都把资料对象重建一遍 ⇒ 资料页整块重绘（2026-12-02
-    // 用户报的「详情页一直在闪」）。在线/连接信息由 `FriendProfile` 按 device_id 自己订阅。
-    chat.groups,
-    chat.pendingRequests,
-    chat.outgoingRequests,
-    chat.initialized,
   ],
   async () => {
     if (!chat.initialized) return;
@@ -760,6 +760,23 @@ watch(
     }
   },
   { immediate: true },
+);
+
+/**
+ * 数据刷新 → 资料页展示（好友关系、共同群、申请状态）。
+ *
+ * **只更新资料页，不碰会话**：会话由「路由 → 会话」那条 watcher 按路由驱动，
+ * 这里一旦也去 `openConversation`，就会在「store 已切、URL 未跟上」的窗口里
+ * 把会话拉回旧 URL（选中项复跳，2026-12-02）。
+ */
+watch(
+  () => [chat.friends, chat.groups, chat.pendingRequests, chat.outgoingRequests, chat.initialized],
+  () => {
+    if (!chat.initialized) return;
+    if (route.name !== "friend") return;
+    const id = String(route.params.friendId ?? "");
+    applyProfileTarget(resolveProfileTarget(id));
+  },
 );
 
 /**
