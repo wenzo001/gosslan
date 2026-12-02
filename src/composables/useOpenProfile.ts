@@ -107,25 +107,51 @@ export function useOpenProfile(opts: OpenProfileOptions = {}) {
     return null;
   }
 
-  function openProfile(deviceId: string): boolean {
-    const id = (deviceId ?? "").trim();
-    if (!id) return false;
+  /**
+   * 真正执行「看这个人的资料」的导航。
+   *
+   * ## 为什么返回值是「有没有真的导航」
+   * 浮层（群管理面板、成员卡）关闭时会把自己压入的历史条目 `history.back()` 掉
+   * （`useBackLayer`）。如果关闭早于导航写进历史，那次 back 会把刚推进的资料页原路退回 ——
+   * 用户 2026-12-02 实测症状就是「点查看资料没跳，还在群聊天里」。
+   * 所以调用方要 `await` 它，**导航落地之后**再关面板；此时那层条目的 URL 已经变了，
+   * `back()` 的守卫（`location.href !== href`）只摘登记、不撤销导航。
+   *
+   * `false` = 没有发生路由跳转（对方无法解析，或已交给 `onUnknown` 兜底）——
+   * 这种情形面板应当保持打开，别把一个还开着的列表关掉。
+   */
+  async function navigateToProfile(id: string): Promise<boolean> {
     if (id === app.device?.device_id) {
-      void router.push({ name: app.isMobile ? "profile" : "settings" });
+      await router.push({ name: app.isMobile ? "profile" : "settings" });
       return true;
     }
     if (!resolveProfileTarget(id)) {
       if (opts.onUnknown) {
         opts.onUnknown(id);
-        return true;
+        return false;
       }
       app.toast(t("chat.header.profileUnavailable"), "info");
       return false;
     }
     if (app.isMobile) app.mobileView = "chat";
-    void router.push({ name: "friend", params: { friendId: id } });
+    await router.push({ name: "friend", params: { friendId: id } });
     return true;
   }
 
-  return { openProfile, resolveProfileTarget };
+  function openProfile(deviceId: string): boolean {
+    const id = (deviceId ?? "").trim();
+    if (!id) return false;
+    // 返回值只表示「已发起」：导航本身是异步的，想看它什么时候落地用 `openProfileAndWait`。
+    void navigateToProfile(id);
+    return true;
+  }
+
+  /** 可等待的版本：浮层关闭必须先等它 resolve（见 `navigateToProfile` 的说明）。 */
+  async function openProfileAndWait(deviceId: string): Promise<boolean> {
+    const id = (deviceId ?? "").trim();
+    if (!id) return false;
+    return navigateToProfile(id);
+  }
+
+  return { openProfile, openProfileAndWait, resolveProfileTarget };
 }

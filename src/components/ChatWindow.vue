@@ -761,10 +761,23 @@ function onMemberMention(id: string) {
   void nextTick(() => composerRef.value?.insertMention?.({ id, name }));
 }
 
-/** 成员面板右键「查看资料」：复用聊天头那条（本机/好友/在线节点同一套解析）。 */
-function onMemberProfile(id: string) {
-  membersOpen.value = false;
-  openSenderProfile(id);
+/**
+ * 成员面板里的「查看资料」（卡片按钮与右键菜单共用）。
+ *
+ * ⚠️ **必须等导航落地再关面板**（2026-12-02 用户实测「点查看资料没跳、还在群聊天里」）：
+ * 面板是 BaseModal，关闭时会把压入的同 URL 历史条目 `history.back()` 掉；
+ * 关得太早（路由还没写进历史）那次 back 就把刚推进的资料页原路退回。
+ * 与 `startMemberChat` / `ResponsiveLayout.openChatFromFriend` 同一条纪律。
+ * 没有真的导航（对方无法解析）时**不关面板**，把选择权留在列表上。
+ */
+async function onMemberProfile(id: string) {
+  if (id.startsWith("bot:")) {
+    membersOpen.value = false;
+    void openSenderProfile(id);
+    return;
+  }
+  const navigated = await openProfileAndWait(id);
+  if (navigated) membersOpen.value = false;
 }
 const filesOpen = ref(false);
 const tasksOpen = ref(false);
@@ -888,7 +901,7 @@ let taskFocusSeq = 0;
  * 逻辑已抽到 `composables/useOpenProfile.ts`（**全应用一个入口**）：
  * 别人要用不必再一层层 `emit("open-profile")` 往上接 ⇒ 不会再有「点了没反应」的地方。
  */
-const { openProfile } = useOpenProfile({
+const { openProfile, openProfileAndWait } = useOpenProfile({
   // 对方不是好友 ⇒ 群里打开群成员面板（单聊里由 composable 如实说一句）
   onUnknown: () => {
     if (isGroup.value) membersOpen.value = true;

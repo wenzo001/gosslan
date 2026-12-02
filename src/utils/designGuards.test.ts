@@ -5676,6 +5676,30 @@ test("群聊头像先弹成员卡；卡片内「查看资料」才进统一资�
   assert.match(chat, /if \(isGroup\.value\) membersOpen\.value = true/, "群内非好友查看资料没有兜底");
 });
 
+test("成员卡「查看资料」等导航落地再关面板（先关会把资料页退回去）", () => {
+  const panel = readFileSync(join(import.meta.dirname, "..", "components", "GroupMemberPanel.vue"), "utf8");
+  const chat = readFileSync(join(import.meta.dirname, "..", "components", "ChatWindow.vue"), "utf8");
+  const opener = readFileSync(join(import.meta.dirname, "..", "composables", "useOpenProfile.ts"), "utf8");
+
+  // 面板只上抛意图：自己关会把 BaseModal 压的条目 history.back 掉，把刚推进的资料页撤销。
+  const fn = /function viewProfile\(id: string\) \{([\s\S]*?)\n\}/.exec(panel);
+  assert.ok(fn, "viewProfile 不见了（改名就重钉这条）");
+  assert.ok(!fn[1].includes('emit("close")'), "成员卡「查看资料」又先关面板了");
+  assert.match(fn[1], /emit\("open-profile", id\)/, "查看资料没有上抛统一入口");
+
+  // 父组件：先 await 导航，再关面板。
+  assert.match(chat, /async function onMemberProfile\(id: string\)/, "onMemberProfile 没有改成等导航落地");
+  assert.match(chat, /const navigated = await openProfileAndWait\(id\)/, "关面板前没有等导航落地");
+  assert.match(chat, /if \(navigated\) membersOpen\.value = false/, "面板关闭没有和导航结果绑定");
+
+  assert.match(opener, /async function openProfileAndWait/, "统一入口没有可等待的版本");
+  assert.match(
+    opener,
+    /await router\.push\(\{ name: "friend", params: \{ friendId: id \} \}\)/,
+    "可等待版本没有 await 真正那次 push",
+  );
+});
+
 test("资料页不被节点表快照驱动重绘（2026-12-02「详情页一直在闪」）", () => {
   const layout = readFileSync(join(import.meta.dirname, "..", "layouts", "ResponsiveLayout.vue"), "utf8");
   // 注释锚点而不是行号：文件一动行号就漂，而这段注释正是这条判据的立论处。

@@ -1801,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "gosslan"
-version = "7.15.0"
+version = "7.15.1"
 dependencies = [
  "argon2",
  "async-trait",

@@ -409,9 +409,15 @@ function mentionMember(id: string) {
   emit("mention", id);
 }
 
+/**
+ * 「查看资料」：**只上抛意图，不自己关面板**。
+ *
+ * 关闭必须等父组件把资料页导航落地之后再做：面板是 BaseModal，释放时会
+ * `history.back()` 掉自己压的条目；先关再跳的话那次 back 排在导航之后，
+ * 把刚推进的资料页原路退回（用户 2026-12-02 实测「点查看资料没跳、还在群聊天里」）。
+ */
 function viewProfile(id: string) {
   ctx.value = null;
-  emit("close");
   emit("open-profile", id);
 }
 
