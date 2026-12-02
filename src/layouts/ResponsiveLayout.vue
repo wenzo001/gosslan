@@ -17,7 +17,7 @@ import { launchAuxWindow, useWindowOpening } from "@/composables/useWindowLaunch
 import { useAuxWindowFailureReport } from "@/composables/useAuxWindowFailureReport";
 import { useShortcuts } from "@/composables/useShortcuts";
 import { createInitScope } from "@/utils/initScope";
-import { useOpenProfile } from "@/composables/useOpenProfile";
+import { sameProfileTarget, useOpenProfile } from "@/composables/useOpenProfile";
 import NavRail from "@/components/NavRail.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import SelfAvatar from "@/components/SelfAvatar.vue";
@@ -217,6 +217,17 @@ function selectMobileTab(nav: NavState, mv: "list" | "chat") {
 }
 /** 正在查看资料的好友（通讯录点击好友 → 展示资料页，而非直接开会话） */
 const profileTarget = ref<ProfileTarget | null>(null);
+/**
+ * 写入资料目标：**身份没变就不换引用**。
+ *
+ * 直接 `profileTarget.value = resolveProfileTarget(id)` 的代价是整页重绘 —— 节点表每 300ms
+ * 换一次引用，而路由 watcher 原先依赖它 ⇒ 每次心跳都造一个新对象喂给 `FriendProfile`
+ * （用户 2026-12-02：「详情页面一直在闪」）。展示字段的更新由资料页按 device_id 自己订阅，
+ * 这里只负责"换人 / 关系变化"这一种真正需要重建的情形。
+ */
+function applyProfileTarget(next: ProfileTarget | null) {
+  if (!sameProfileTarget(profileTarget.value, next)) profileTarget.value = next;
+}
 /** 桌面端独立设置窗口开不出来时的应用内回退。 */
 const settingsFallbackOpen = ref(false);
 /**
@@ -472,7 +483,7 @@ async function openChatFromFriend(peerId: string) {
 }
 
 function openFriendProfile(f: Friend) {
-  profileTarget.value = resolveProfileTarget(f.device_id);
+  applyProfileTarget(resolveProfileTarget(f.device_id));
   if (app.isMobile) app.mobileView = "chat";
   void router.push({ name: "friend", params: { friendId: f.device_id } });
 }
@@ -718,7 +729,9 @@ watch(
     route.params.friendId,
     route.query.msgId,
     chat.friends,
-    chat.peers,
+    // ⚠️ 这里**不许**再加 `chat.peers`。它是每 300ms 换一次引用的快照表（`spawn_peer_emitter`
+    // 的合并窗口），加进来等于每次心跳都把资料对象重建一遍 ⇒ 资料页整块重绘（2026-12-02
+    // 用户报的「详情页一直在闪」）。在线/连接信息由 `FriendProfile` 按 device_id 自己订阅。
     chat.groups,
     chat.pendingRequests,
     chat.outgoingRequests,
@@ -740,7 +753,7 @@ watch(
       }
     } else if (route.name === "friend") {
       const id = String(route.params.friendId ?? "");
-      profileTarget.value = resolveProfileTarget(id);
+      applyProfileTarget(resolveProfileTarget(id));
     } else if (route.name === "contacts") {
       // 通讯录一级列表 = 没有打开任何资料页（修 D-B：点 rail「通讯录」不再停在上一个好友）。
       profileTarget.value = null;

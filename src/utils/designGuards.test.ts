@@ -5619,11 +5619,14 @@ test("群成员弹窗：头尾固定、仅 BaseModal 内容层滚动", () => {
   assert.equal(broken.includes("<template #footer>"), false);
 });
 
-test("群成员头像：侧边简洁浮窗，不替换背景；仅好友可发起聊天", () => {
+test("群成员头像：复用统一成员卡，仅好友可发起聊天", () => {
   const panel = readFileSync(join(import.meta.dirname, "..", "components", "GroupMemberPanel.vue"), "utf8");
+  const draft = readFileSync(join(import.meta.dirname, "..", "components", "MemberCardPopover.vue"), "utf8");
   const chat = readFileSync(join(import.meta.dirname, "..", "components", "ChatWindow.vue"), "utf8");
-  assert.match(panel, /<PopoverRoot/);
-  assert.match(panel, /data-member-popover/);
+  // 卡片容器与内容各有且只有一个家（2026-12-02 起消息头像也用它）。
+  assert.match(panel, /<MemberCardPopover/);
+  assert.match(draft, /<PopoverRoot/);
+  assert.match(draft, /<MemberCardBody/);
   assert.match(panel, /side="right"/);
   assert.match(panel, /canStartMemberChat\(row\.id\)/);
   assert.match(panel, /startMemberChat\(row\.id\)/);
@@ -5632,35 +5635,73 @@ test("群成员头像：侧边简洁浮窗，不替换背景；仅好友可发�
   assert.match(chat, /@start-chat="startMemberChat"/);
 });
 
-test("聊天头像进入好友资料，且群内非好友有兜底", () => {
+test("群聊头像先弹成员卡；卡片内「查看资料」才进统一资料页", () => {
   const item = readFileSync(join(import.meta.dirname, "..", "components", "MessageItem.vue"), "utf8");
   const chat = readFileSync(join(import.meta.dirname, "..", "components", "ChatWindow.vue"), "utf8");
-  // 机器人消息传 `bot:<botId>`（openSenderProfile 认这个前缀并打开机器人详情），
-  // 其余仍传 message.sender_id —— 意图仍是唯一一个 open-profile。
-  assert.match(
+  const panel = readFileSync(join(import.meta.dirname, "..", "components", "GroupMemberPanel.vue"), "utf8");
+  const card = readFileSync(join(import.meta.dirname, "..", "components", "MemberCardPopover.vue"), "utf8");
+  const body = readFileSync(join(import.meta.dirname, "..", "components", "MemberCardBody.vue"), "utf8");
+
+  // ① 群消息头像：真人先弹卡片（用户 2026-12-02），机器人仍直接开详情。
+  assert.match(item, /<MemberCardPopover[\s\S]{0,600}:device-id="senderId"/, "群消息头像没有接成员卡");
+  assert.match(item, /@view-profile="emit\(['"]open-profile['"], senderId\)"/,
+    "卡片「查看资料」没有回到统一资料入口");
+  assert.match(item, /@start-chat="emit\(['"]start-chat['"], senderId\)"/,
+    "卡片「发起聊天」没有上抛");
+  assert.doesNotMatch(
     item,
-    /emit\(['"]open-profile['"], botSender \? botSender\.id : message\.sender_id\)/,
-    "消息头像没有上抛资料意图",
+    /@click="emit\(['"]open-profile['"], botSender \? botSender\.id : message\.sender_id\)"/,
+    "头像仍直接跳资料页（绕过了成员卡）",
   );
-  assert.match(chat, /function openSenderProfile\(/, "ChatWindow 没有接头像资料");
-  assert.match(chat, /if \(isGroup\.value\) membersOpen\.value = true/, "群内非好友头像没有兜底");
-  // 好友资料路由现在住在统一入口里（2026-11-16 抽出 composable）。
+  assert.match(chat, /@start-chat="startMemberChat"/, "消息卡片的发起聊天没有接");
+
+  // ② 卡片内容只有一个家：成员面板与消息头像共用 MemberCardBody。
+  assert.match(body, /data-member-popover/);
+  assert.match(body, /data-member-start-chat/);
+  assert.match(body, /data-member-view-profile/);
+  assert.match(card, /<MemberCardBody/);
+  assert.match(panel, /<MemberCardPopover/);
+  assert.doesNotMatch(panel, /data-member-popover/, "成员面板又内联了一份卡片（两处会漂移）");
+  assert.match(panel, /toggleMemberPopover\(row\.id\)/, "群成员名字没有接浮窗");
+  assert.match(panel, /emit\("open-profile", id\)/, "右键查看资料没有走统一入口");
+  assert.match(panel, /openBotDetail\(row\.bot!\)/, "群机器人头像没有打开详情");
+
+  // ③ 「查看资料」仍落到统一路由；ChatWindow 对非好友保留成员面板兜底。
   const opener = readFileSync(
     join(import.meta.dirname, "..", "composables", "useOpenProfile.ts"),
     "utf8",
   );
   assert.match(opener, /router\.push\(\{ name: "friend", params: \{ friendId: id \} \}\)/,
-    "头像没有进入通讯录同一个好友资料路由");
-  // 群成员行不再跳整页资料：头像/名字打开侧边浮窗，右键资料入口仍上抛统一 open-profile。
-  const members = readFileSync(
-    join(import.meta.dirname, "..", "components", "GroupMemberPanel.vue"),
-    "utf8",
+    "查看资料没有进入通讯录同一个好友资料路由");
+  assert.match(chat, /if \(isGroup\.value\) membersOpen\.value = true/, "群内非好友查看资料没有兜底");
+});
+
+test("资料页不被节点表快照驱动重绘（2026-12-02「详情页一直在闪」）", () => {
+  const layout = readFileSync(join(import.meta.dirname, "..", "layouts", "ResponsiveLayout.vue"), "utf8");
+  // 注释锚点而不是行号：文件一动行号就漂，而这段注释正是这条判据的立论处。
+  const start = layout.indexOf("路由 → 会话/资料状态");
+  const end = layout.indexOf("{ immediate: true },", start);
+  assert.ok(start > 0 && end > start, "布局的路由 watch 找不到（改名就重钉这条）");
+  const block = layout.slice(start, end);
+  // 判"依赖数组里有没有这一项"，不要在整段里搜裸词 —— 上面那段注释本身就写着 `chat.peers`，
+  // 用 includes 会被自己的说明文字点红（这坑本仓踩过：判据与被验对象要同一口径）。
+  assert.match(block, /^\s*chat\.friends,\s*$/m, "前置条件不成立：截出来的不是路由 watch");
+  assert.doesNotMatch(
+    block,
+    /^\s*chat\.peers,\s*$/m,
+    "路由 watch 又依赖 chat.peers ⇒ 每 300ms 重建资料对象、整页重绘（用户报的「一直在闪」）",
   );
-  assert.match(members, /data-member-popover/, "群成员头像没有侧边浮窗");
-  assert.match(members, /toggleMemberPopover\(row\.id\)/, "群成员名字没有接浮窗");
-  assert.match(members, /emit\("open-profile", id\)/, "右键查看资料没有走统一入口");
-  // 机器人行走 openBotDetail（用户 2026-11-18：混排但点开机器人详情）。
-  assert.match(members, /openBotDetail\(row\.bot!\)/, "群机器人头像没有打开详情");
+  assert.match(
+    layout,
+    /sameProfileTarget\(profileTarget\.value, next\)/,
+    "资料目标没有「身份不变不换引用」的守卫",
+  );
+
+  const profile = readFileSync(join(import.meta.dirname, "..", "components", "FriendProfile.vue"), "utf8");
+  assert.match(profile, /const stableLink = useStableValue\(/, "连接信息没有稳定窗口");
+  assert.match(profile, /stableMs: 2500/, "连接信息窗口不是 2–3 秒（用户 2026-12-02 拍板）");
+  assert.match(profile, /const onlineShown = useStableValue\(/, "在线状态没有抖动抑制");
+  assert.match(profile, /urgent: \(value\) => value === true/, "上线没有走立即生效（会慢半拍）");
 });
 
 test("预览失败有 10 秒负缓存，避免群历史缺文件时重试风暴", () => {

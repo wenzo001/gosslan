@@ -2385,6 +2385,7 @@ function retryHistory() {
             @open-image="openImageAt"
             @open-tasks="openTasks"
             @open-profile="openSenderProfile"
+            @start-chat="startMemberChat"
             :todo-live="todoLive"
             :todo-deleted-ids="todoDeletedIds"
           />

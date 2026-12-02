@@ -15,7 +15,7 @@ import DangerBtn from "@/components/ui/DangerBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import { useMemberProfile } from "@/composables/useMemberProfile";
 import { adoptRemoteDraft } from "@/utils/draftGuard";
-import { DropdownMenuItem, PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from "reka-ui";
+import { DropdownMenuItem } from "reka-ui";
 import ContextMenu from "@/components/ContextMenu.vue";
 import {
   TODO_STATUSES, TODO_STATUS_CLASS, TODO_STATUS_LABEL_KEY, foldTodos, isEffectivelyArchived, todoRowsLoadState, } from "@/utils/todos";
@@ -32,7 +32,7 @@ import { api } from "@/api";
 import type { BotView } from "@/types";
 import { createInitScope } from "@/utils/initScope";
 import SettingsToggle from "@/components/settings/SettingsToggle.vue";
-import { POPOVER_EDGE } from "@/utils/popoverBounds";
+import MemberCardPopover from "@/components/MemberCardPopover.vue";
 
 // ⚠️ defineProps 必须在所有读取 props 的逻辑**之前**（审计 P1）：
 // 此前 watch(..., {immediate:true}) 在 defineProps 之前执行 ⇒ setup 期间 TDZ ReferenceError
@@ -662,78 +662,56 @@ async function confirmAction() {
           class="flex items-center gap-2 rounded-[var(--gosslan-radius-md)] px-2 py-1"
           @contextmenu="onContextMenu(row, $event)"
         >
-          <PopoverRoot
-            :open="!row.isBot && activeMemberId === row.id"
-            @update:open="(open) => { if (!row.isBot) onMemberPopoverOpenChange(row.id, open) }"
+          <!-- 成员卡：内容抽到 `MemberCardBody`，与群消息头像共用一份（2026-12-02）。 -->
+          <MemberCardPopover
+            v-if="!row.isBot"
+            :open="activeMemberId === row.id"
+            :device-id="row.id"
+            :name="row.name"
+            :avatar="row.avatar ?? null"
+            :online="row.online"
+            :badge="group.creator === row.id ? 'owner' : group.admins.includes(row.id) ? 'admin' : null"
+            :can-start-chat="canStartMemberChat(row.id)"
+            side="right"
+            @update:open="(open) => onMemberPopoverOpenChange(row.id, open)"
+            @start-chat="startMemberChat(row.id)"
+            @view-profile="viewProfile(row.id)"
           >
-            <PopoverTrigger as-child>
-              <button
-                type="button"
-                data-member-avatar
-                class="relative shrink-0 rounded-full"
-                :aria-label="row.isBot ? t('bot.openDetail', { name: row.name }) : t('group.member.viewProfile', { name: row.name })"
-                @click="row.isBot ? openBotDetail(row.bot!) : undefined"
-              >
-                <AvatarBox
-                  class="h-8 w-8"
-                  :class="!row.isBot && !row.online ? 'grayscale opacity-70' : ''"
-                  :id="row.id"
-                  :src="row.avatar ?? null"
-                />
-                <span
-                  v-if="row.isBot"
-                  class="pointer-events-none absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border-2 border-[var(--gosslan-panel)] bg-[var(--gosslan-primary-active)] text-micro leading-none text-[var(--gosslan-on-primary)]"
-                  :title="t('bot.listBadge')"
-                  aria-hidden="true"
-                >{{ t("bot.badgeShort") }}</span>
-                <span
-                  v-else
-                  class="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[var(--gosslan-panel)]"
-                  :class="row.online ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
-                  aria-hidden="true"
-                ></span>
-              </button>
-            </PopoverTrigger>
-            <PopoverPortal v-if="!row.isBot">
-              <PopoverContent
-                side="right"
-                align="start"
-                :side-offset="6"
-                :collision-padding="POPOVER_EDGE"
-                hide-when-detached
-                class="gosslan-popover-in z-[80] w-56 border-0 bg-transparent p-0 shadow-none"
-              >
-                <div
-                  data-member-popover
-                  :data-member-id="row.id"
-                  class="surface-float gosslan-pop-clamp rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] p-3 shadow-[var(--gosslan-surface-float-shadow)]"
-                >
-                  <div class="flex items-center gap-2.5">
-                    <AvatarBox class="h-10 w-10 shrink-0" :id="row.id" :src="row.avatar ?? null" />
-                    <div class="min-w-0 flex-1">
-                      <div class="truncate text-sm font-semibold" :title="row.name">{{ row.name }}</div>
-                      <div class="mt-0.5 text-caption text-[var(--gosslan-text-2)]">
-                        {{ row.online ? t("common.online") : t("common.offline") }}
-                      </div>
-                    </div>
-                    <Icon v-if="group.creator === row.id" name="crown" class="h-4 w-4 shrink-0 text-[var(--gosslan-warning-ink)]" :title="t('group.owner')" />
-                    <Icon v-else-if="group.admins.includes(row.id)" name="shield" class="h-4 w-4 shrink-0 text-[var(--gosslan-accent-ink)]" :title="t('group.admin')" />
-                  </div>
-                  <button
-                    v-if="canStartMemberChat(row.id)"
-                    type="button"
-                    data-member-start-chat
-                    class="tap-safe mt-3 flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary)] px-3 py-2 text-sm text-[var(--gosslan-on-primary)] transition hover:opacity-90"
-                    @click="startMemberChat(row.id)"
-                  >
-                    <Icon name="message-circle" class="h-4 w-4" />
-                    {{ t("conv.startChat") }}
-                  </button>
-                  <p v-else class="mt-2 text-caption text-[var(--gosslan-text-2)]">{{ t("chat.notFriend") }}</p>
-                </div>
-              </PopoverContent>
-            </PopoverPortal>
-          </PopoverRoot>
+            <button
+              type="button"
+              data-member-avatar
+              class="relative shrink-0 rounded-full"
+              :aria-label="t('group.member.viewProfile', { name: row.name })"
+            >
+              <AvatarBox
+                class="h-8 w-8"
+                :class="!row.online ? 'grayscale opacity-70' : ''"
+                :id="row.id"
+                :src="row.avatar ?? null"
+              />
+              <span
+                class="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[var(--gosslan-panel)]"
+                :class="row.online ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
+                aria-hidden="true"
+              ></span>
+            </button>
+          </MemberCardPopover>
+          <!-- 机器人不进成员卡：点它打开机器人详情（口径不变）。 -->
+          <button
+            v-else
+            type="button"
+            data-member-avatar
+            class="relative shrink-0 rounded-full"
+            :aria-label="t('bot.openDetail', { name: row.name })"
+            @click="openBotDetail(row.bot!)"
+          >
+            <AvatarBox class="h-8 w-8" :id="row.id" :src="row.avatar ?? null" />
+            <span
+              class="pointer-events-none absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border-2 border-[var(--gosslan-panel)] bg-[var(--gosslan-primary-active)] text-micro leading-none text-[var(--gosslan-on-primary)]"
+              :title="t('bot.listBadge')"
+              aria-hidden="true"
+            >{{ t("bot.badgeShort") }}</span>
+          </button>
           <div class="flex min-w-0 flex-1 items-center gap-1.5">
             <button
               type="button"

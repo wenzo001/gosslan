@@ -41,6 +41,8 @@ import { hasTextSelection, selectionTextWithin } from "@/utils/textSelection";
 import { detectCode } from "@/utils/codeDetect";
 import { t } from "@/i18n";
 import MessageAvatar from "@/components/message/MessageAvatar.vue";
+import MemberCardPopover from "@/components/MemberCardPopover.vue";
+import { useStableValue } from "@/composables/useStableValue";
 import MessageTextBubble from "@/components/message/MessageTextBubble.vue";
 import MessageCodeBubble from "@/components/message/MessageCodeBubble.vue";
 import MergeCard from "@/components/message/MergeCard.vue";import MessageFileBubble from "@/components/message/MessageFileBubble.vue";
@@ -380,11 +382,51 @@ const avatarName = computed(() => {
  * 头像：自己取本机；对端从好友/在线节点表取（peer 改资料后由 syncProfileFromPeers
  * 同步到 friends / peers，这里读到的就是最新头像）。没有头像就走 MessageAvatar 的
  * avatarSeed 默认块——同一个人（同一个设备 id）在单聊/群聊/消息列表永远同一张脸。
+ *
+ * ⚠️ 对端部分过了稳定窗口（2026-12-02）：`memberProfile` 内部 `find` 的是 `peers`，
+ * 而那张表每 300ms 换一次引用 —— 直接读它等于让**每条消息**跟着心跳重绘。
  */
 const avatarSrc = computed(() => {
   if (props.botSender) return props.botSender.avatar ?? null;
   if (mine.value) return app.device?.avatar ?? null;
-  return memberProfile(props.message.sender_id).avatar;
+  return senderAvatar.value;
+});
+
+/** 这张卡片/头像对应的人：机器人用自己的假身份，其余就是发送者。 */
+const senderId = computed(() =>
+  props.botSender ? props.botSender.id : props.message.sender_id,
+);
+const senderAvatar = useStableValue(() => memberProfile(senderId.value).avatar, {
+  stableMs: 1500,
+  signature: (value) => value ?? "",
+});
+const senderOnline = useStableValue(() => memberProfile(senderId.value).online, {
+  stableMs: 2000,
+  signature: (value) => (value ? "1" : "0"),
+  urgent: (value) => value === true,
+});
+/** 成员卡开关。外点 / Esc 由 Reka 自己关；点第二个人时第一张会被"外点"关掉。 */
+const memberCardOpen = ref(false);
+/**
+ * 虚拟列表会**复用组件实例**：滚过去之后同一个实例可能已经在渲染另一条消息。
+ * 不复位的话，上一条开着的卡片会跟着新数据"继续开着"，看起来像点开了一个毫不相关的人。
+ */
+watch(
+  () => props.message.msg_id,
+  () => {
+    memberCardOpen.value = false;
+  },
+);
+const senderCanStartChat = computed(() =>
+  chat.friends.some((friend) => friend.device_id === senderId.value),
+);
+const senderBadge = computed<"owner" | "admin" | null>(() => {
+  const convId = props.message.conv_id;
+  if (!convId.startsWith("group:")) return null;
+  const group = chat.groups.find((item) => item.id === convId.slice("group:".length));
+  if (!group) return null;
+  if (group.creator === senderId.value) return "owner";
+  return group.admins.includes(senderId.value) ? "admin" : null;
 });
 
 /** 是否为被点击引用所定位的消息（短暂高亮） */
@@ -934,8 +976,10 @@ const emit = defineEmits<{
    * `highlight` = 卡片上半区（只滚到这条并闪一下）。
    */
   (e: "open-tasks", todoId?: string, mode?: "detail" | "highlight"): void;
-  /** 点对方头像：进入好友资料（与通讯录同一个页面）。 */
+  /** 点对方头像：群里弹成员小卡片，单聊/机器人仍走资料页（由 ChatWindow 分流）。 */
   (e: "open-profile", senderId: string): void;
+  /** 成员卡里点「发起聊天」：由 ChatWindow 打开与该成员的会话。 */
+  (e: "start-chat", senderId: string): void;
 }>();
 
 /**
@@ -1820,14 +1864,43 @@ async function copyFileToClipboard() {
            组内其余消息留一个同宽空位，气泡左边缘才不会一条一条地跳。 -->
       <template v-if="avatarCol">
         <span v-if="atGroupStart" class="relative shrink-0">
+          <!-- 真人头像先弹成员小卡片（2026-12-02 用户：群里点头像不要直接跳详情）；
+               卡片底部「查看资料」才进完整资料页。机器人仍直接开机器人详情。 -->
+          <MemberCardPopover
+            v-if="!botSender"
+            :open="memberCardOpen"
+            :device-id="senderId"
+            :name="avatarName"
+            :avatar="avatarSrc"
+            :online="senderOnline"
+            :badge="senderBadge"
+            :can-start-chat="senderCanStartChat"
+            @update:open="memberCardOpen = $event"
+            @start-chat="emit('start-chat', senderId)"
+            @view-profile="emit('open-profile', senderId)"
+          >
+            <button
+              type="button"
+              class="tap-safe rounded-[var(--gosslan-avatar-radius)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+              :aria-label="t('friend.openProfile', { name: avatarName })"
+            >
+              <MessageAvatar
+                :id="senderId"
+                :name="avatarName"
+                :avatar="avatarSrc"
+                :size="'var(--gosslan-msg-avatar)'"
+              />
+            </button>
+          </MemberCardPopover>
           <button
+            v-else
             type="button"
             class="tap-safe rounded-[var(--gosslan-avatar-radius)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
             :aria-label="t('friend.openProfile', { name: avatarName })"
-            @click="emit('open-profile', botSender ? botSender.id : message.sender_id)"
+            @click="emit('open-profile', senderId)"
           >
             <MessageAvatar
-              :id="botSender ? botSender.id : message.sender_id"
+              :id="senderId"
               :name="avatarName"
               :avatar="avatarSrc"
               :size="'var(--gosslan-msg-avatar)'"

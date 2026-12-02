@@ -22,6 +22,8 @@ import {
 import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useAppStore } from "@/stores/useAppStore";
+import { useStableValue } from "@/composables/useStableValue";
+import { selfFriendOf } from "@/utils/selfChat";
 import { readSafetyVerified, writeSafetyVerified, trimSafetyVerified } from "@/utils/safetyVerification";
 import { safeStorageBackend } from "@/utils/safeStorage";
 import { fmtDateTime } from "@/utils/time";
@@ -118,9 +120,56 @@ function restartRequest() {
     app.toast(t("friend.request.resendToast"), "success");
   });
 }
-/** 在线节点信息（IP / 端口 / 公钥），离线好友为 undefined */
-const peer = computed(() => chat.peers.find((p) => p.device_id === props.friend.device_id));
-/** 在线节点信息（IP / 端口 / 公钥），离线好友为 undefined */
+/**
+ * 资料页的**实时视图**。
+ *
+ * ## 为什么不再直接拿 `props.friend` 渲染（2026-12-02）
+ * `props.friend` 是进页面那一刻的快照（`{...friend}`），而节点表每 300ms 推一次。
+ * 原来靠"父层每次重算一个新对象"来刷新在线状态 ⇒ 每次心跳都整页重绘，用户看到的是闪烁。
+ * 现在身份仍来自 props（路由决定看谁），**会变的展示字段按 device_id 从 store 现取**：
+ *
+ * · `friends[]` 的引用稳定、`online` 是就地更新 ⇒ 只有在线位真变化才触发重绘；
+ * · `peers` 每拍换引用 —— 它只喂给下面的稳定窗口，**不进渲染依赖**，所以不引起重绘。
+ */
+const friendRow = computed(
+  () => chat.friends.find((item) => item.device_id === props.friend.device_id) ?? null,
+);
+const peerRow = computed(
+  () => chat.peers.find((item) => item.device_id === props.friend.device_id) ?? null,
+);
+const nickname = computed(() => {
+  if (isSelf.value) return selfFriendOf(app.device, app.present)?.nickname ?? props.friend.nickname;
+  return friendRow.value?.nickname ?? props.friend.nickname;
+});
+const avatar = computed(() => {
+  if (isSelf.value) return selfFriendOf(app.device, app.present)?.avatar ?? props.friend.avatar;
+  return friendRow.value?.avatar ?? props.friend.avatar;
+});
+/** 设备类型：只读好友行（引用稳定）。`peerRow` 每拍换引用，读它会让整页跟着每拍重绘。 */
+const deviceType = computed(() => friendRow.value?.device_type ?? props.friend.device_type);
+const appVersion = computed(() => friendRow.value?.peer_app_version ?? props.friend.peer_app_version);
+const versionNewer = computed(
+  () => friendRow.value?.peer_version_newer ?? props.friend.peer_version_newer,
+);
+/**
+ * 在线状态：**上线立刻说，离线等 2 秒确认**。
+ *
+ * 广播丢一拍、或多路径切换的瞬间，快照里会短暂缺这个节点 ⇒ 不加区分地跟会让头像
+ * 来回灰一下（用户看到的是"一直在闪"）。延迟只作用于"变离线"这一侧：
+ * 真正掉线时多等 2 秒没有代价，而漏报上线会让用户以为对方不在。
+ */
+const onlineRaw = computed(() => {
+  if (isSelf.value) return true;
+  if (friendRow.value) return friendRow.value.online;
+  // 非好友（附近设备 / 群成员）：在节点表里就是在线；群里本来就不掌握在线状态的，不猜。
+  if (props.friend.onlineKnown === false) return false;
+  return peerRow.value !== null;
+});
+const onlineShown = useStableValue(() => onlineRaw.value, {
+  stableMs: 2000,
+  signature: (value) => (value ? "1" : "0"),
+  urgent: (value) => value === true,
+});
 /**
  * **安全码**：本机与这位好友之间那串双方一致的数字，供带外核对。
  *
@@ -199,15 +248,34 @@ watch(
   },
   { immediate: true },
 );
+/**
+ * 连接信息的稳定窗口（用户 2026-12-02 拍板 2–3 秒）。
+ *
+ * 多路径并存时后端按「局域网 > 跨网段 > 中继 > 蓝牙」重算最佳链路，值本身是离散状态；
+ * 每 300ms 跟着快照换，就是那一行字在两种连接方式之间来回跳（用户读成"页面在闪"）。
+ * 这里只让**连续成立 2.5 秒**的组合进界面 —— 真断链也只是晚 2.5 秒说，不会说错。
+ */
+const linkSnapshot = computed(() => {
+  const peer = peerRow.value;
+  return {
+    link: peer?.link ?? convLink.value?.path ?? null,
+    ip: peer?.ip ?? null,
+    tcp_port: peer?.tcp_port ?? null,
+    hop: convLink.value?.hop ?? 0,
+  };
+});
+const stableLink = useStableValue(() => linkSnapshot.value, {
+  stableMs: 2500,
+  signature: (value) =>
+    `${value.link ?? ""}|${value.ip ?? ""}|${value.tcp_port ?? ""}|${value.hop}`,
+  // 首次建链（未知 → 已知）立即显示；之后的链路切换才走窗口。
+  urgent: (value, previous) => previous.link === null && value.link !== null,
+});
 /** 连接信息：**按链路类型说各自的事实**（见 utils/peerConnectionInfo.ts 的约定）。 */
 const linkInfo = computed(() => ({
-  // `Peer.link` 是**活链路**（最权威）；没有活链路时退回会话链路快照
-  link: peer.value?.link ?? convLink.value?.path ?? null,
-  ip: peer.value?.ip ?? null,
-  tcp_port: peer.value?.tcp_port ?? null,
-  hop: convLink.value?.hop ?? 0,
-  online: props.friend.online,
-  device_type: props.friend.device_type,
+  ...stableLink.value,
+  online: onlineShown.value,
+  device_type: deviceType.value,
 }));
 /** 头部那行"怎么连上他"：蓝牙说"蓝牙直连"，局域网给 ip:port，中继说"经 N 跳"。 */
 const address = computed(() => {
@@ -236,7 +304,7 @@ const confirmRemove = ref(false);
       >
         <BackArrow />
       </button>
-      <span class="truncate text-title font-medium" :title="friend.nickname">{{ friend.nickname }}</span>
+      <span class="truncate text-title font-medium" :title="nickname">{{ nickname }}</span>
     </div>
 
     <OverlayScroll class="gosslan-scroll flex-1 py-6">
@@ -247,25 +315,25 @@ const confirmRemove = ref(false);
         <div class="flex items-start gap-4">
           <AvatarBox
             class="h-14 w-14 shrink-0 text-xl font-medium"
-            :class="!friend.online ? 'grayscale opacity-70' : ''"
+            :class="!onlineShown ? 'grayscale opacity-70' : ''"
             :id="friend.device_id"
-            :src="friend.avatar"
+            :src="avatar"
           />
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2">
-              <span class="truncate text-lg font-semibold" :title="friend.nickname">{{ friend.nickname }}</span>
+              <span class="truncate text-lg font-semibold" :title="nickname">{{ nickname }}</span>
               <span
                 v-if="friend.onlineKnown"
                 class="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-caption"
-                :class="friend.online
+                :class="onlineShown
                   ? 'bg-[var(--gosslan-success-soft)] text-[var(--gosslan-success-ink)]'
                   : 'bg-[var(--gosslan-hover)] text-[var(--gosslan-text-2)]'"
               >
                 <span
                   class="h-1.5 w-1.5 rounded-full"
-                  :class="friend.online ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
+                  :class="onlineShown ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
                 ></span>
-                {{ friend.online ? t("common.online") : t("common.offline") }}
+                {{ onlineShown ? t("common.online") : t("common.offline") }}
               </span>
               <!-- 发消息按钮：primary，跟在昵称后面，一抬头就能点；
                    shrink-0 whitespace-nowrap：长昵称时不被挤得换行（移动端窄屏最容易撞此问题）。 -->
@@ -296,7 +364,7 @@ const confirmRemove = ref(false);
             <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-sm">
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.nickname") }}</span>
               <span class="min-w-0 break-all text-right">
-                {{ friend.nickname }}
+                {{ nickname }}
                 <span v-if="isFriend && !isSelf" class="mt-0.5 block text-xs text-[var(--gosslan-text-2)]">
                   {{ t("friend.profile.nicknameHint") }}
                 </span>
@@ -363,19 +431,19 @@ const confirmRemove = ref(false);
             <div class="h-px bg-[var(--gosslan-divider)]"></div>
             <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-sm">
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceType") }}</span>
-              <span>{{ t(deviceTypeKey(friend.device_type)) }}</span>
+              <span>{{ t(deviceTypeKey(deviceType)) }}</span>
             </div>
             <!-- 版本行：只在"知道点什么"时出现。老实例（两个字段都没报）整行不显示 ——
                  不猜版本、也不用"未知"占位糊一面墙。 -->
-            <template v-if="friend.peer_app_version || friend.peer_version_newer">
+            <template v-if="appVersion || versionNewer">
               <div class="h-px bg-[var(--gosslan-divider)]"></div>
               <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-sm">
                 <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.version") }}</span>
                 <span class="text-right">
-                  <span>{{ friend.peer_app_version || t("friend.profile.versionUnknown") }}</span>
+                  <span>{{ appVersion || t("friend.profile.versionUnknown") }}</span>
                   <!-- 这才是 INV-P24 要的"可解释状态"：说清差异、说清该升级哪一台 -->
                   <span
-                    v-if="friend.peer_version_newer"
+                    v-if="versionNewer"
                     class="mt-0.5 block text-xs text-[var(--gosslan-warning-text-ink)]"
                   >
                     {{ t("friend.profile.versionNewerHint") }}
@@ -390,11 +458,11 @@ const confirmRemove = ref(false);
                 <span class="truncate font-mono text-xs" :title="addressLine">{{ addressLine }}</span>
               </div>
             </template>
-            <template v-if="peer?.tcp_port">
+            <template v-if="linkInfo.tcp_port">
               <div class="h-px bg-[var(--gosslan-divider)]"></div>
               <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-sm">
                 <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.port") }}</span>
-                <span class="font-mono text-xs">{{ peer.tcp_port }}</span>
+                <span class="font-mono text-xs">{{ linkInfo.tcp_port }}</span>
               </div>
             </template>
             <div class="h-px bg-[var(--gosslan-divider)]"></div>
@@ -469,7 +537,7 @@ const confirmRemove = ref(false);
     <BaseModal v-if="isFriend" :open="confirmRemove" :title="t('friend.remove.title')" @close="confirmRemove = false">
       <div class="space-y-3">
         <p class="text-sm">
-          {{ t("friend.remove.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ friend.nickname }}</span>{{ t("friend.remove.bodySuffix") }}
+          {{ t("friend.remove.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ nickname }}</span>{{ t("friend.remove.bodySuffix") }}
         </p>
         <ul class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
           <li>· {{ t("friend.remove.item1") }}</li>
