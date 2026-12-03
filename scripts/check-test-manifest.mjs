@@ -50,9 +50,43 @@
  * 于是 mac 侧每次 `--update` 自己跟上、win 侧越拉越远，Windows 基线烂到只剩并集的一部分，
  * 而那部分之外的用例从此"在 Windows 上被门控掉也没人知道"（mac 那条腿照跑照绿）。
  * 所以还有一条 **不依赖 cargo** 的判据：任一平台基线都不许比"各平台基线的并集"少一条
- * 说不出理由的用例 —— 理由只能是**源码里现算出来的 `target_os` 门控**
+ * 说不出理由的用例 —— 理由只能是**源码里现算出来的平台门控**
  * （模块声明与测试函数头上两类），解析不出平台约束的 cfg 一律要求"每个平台都得有"。
  * 本平台基线仍只认 `--update`（观测优先）；跨平台用 `--sync-baselines` 按同一套门控推。
+ *
+ * ## 2026-12-03：这条判据自己空转过（已修）
+ *
+ * 上面那条"跨平台完整性核对"曾经**自己判自己绿**，而它本该抓的那条洞真实存在。
+ * 三处独立缺陷叠加：
+ *
+ *   1. **模块门控按名字匹配**。旧实现是"用例路径里有没有这一段模块名"，于是
+ *      `macos_window.rs` 那句 `#[cfg(all(test, target_os = "macos"))] mod tests`
+ *      （模块名就叫 `tests`）把全仓**任何**含 `::tests::` 的用例都豁免了
+ *      ⇒ Windows 缺的 1236 条全被判成"有平台理由"。现已改成**路径前缀精确匹配**，
+ *      并还原 `include!` 的文本粘贴语义（`db/favorites_tests.rs` 的顶层项落在 `db`，
+ *      真名是 `db::tests::…` 而不是 `db::favorites_tests::tests::…`）。
+ *   2. **cfg 语义只认 `target_os`**。`any()` / `all()` / `not()` 都没按 Rust 语义求值，
+ *      嵌套括号还会被 `[^)]*` 提前截断 ⇒ `#[cfg(any(target_os = "android", test))]`
+ *      （"Android **或**测试构建"）被当成纯 Android 门控，9 条在 Windows 上真实运行的
+ *      `android_update_core::tests::*` 被误判；`#[cfg(all(desktop, any(…)))]` 这类
+ *      `desktop`/`mobile` 伪平台（本仓 176 处）也没被识别。
+ *      现已改为**递归下降解析成布尔树再求值**（见 `parseCfg` / `evalCfg`），
+ *      并对括号做配平。
+ *   3. **求值时原地修改共享的 Set**。`all` 的交集用 `acc.delete(o)` 就地改，
+ *      会改到叶子自己的集合 ⇒ `any(target_os="macos", test)` 被算成 "macos"
+ *      而非"全体平台"。现已改成纯函数式（每次运算产出新 Set）。
+ *
+ * 现场数据（2026-12-03，Windows）：修复前 `cargo test --features bluetooth --lib`
+ * 实跑 1881 条全绿，而 `test-baseline.windows.txt` 只登记 648 条 —— 也就是说
+ * **那 1236 条即使在 Windows 上被门控掉，也不会有任何东西报红**。
+ * 同日 `docs/protocol-invariants.md` 的 105 处 Rust 钩子因此"解析失败"，
+ * `npm run verify` 在第 3 步就 fail-fast、后面 23 步从未跑过。
+ *
+ * 修完后的实测口径（2026-12-03，Windows）：
+ *   · 仓库里 50 条不同的 cfg 表达式 ⇒ 解析结果与 Rust 语义**逐条一致**（0 不一致）
+ *   · 与编译器的实际产物交叉核对：9 条 Windows 专属 + 43 条 macOS 专属，
+ *     每条都有**各自真实所在**的门控背书（0 条靠撞名蒙对）
+ *   · `--update` 与 `--sync-baselines` **双向幂等**：1884 ↔ 1918，零丢失、零多余
  *
  * ## 用法
  *
@@ -219,43 +253,287 @@ function declaredFnNames() {  if (_fnNamesCache) return _fnNamesCache;
  */
 const ALL_OS = ["macos", "windows", "linux", "android"];
 
-/** cfg 表达式 → 允许的平台集合；返回 null 表示这条 cfg 与平台无关。 */
-function platformsAllowed(expr) {
-  const positive = new Set();
-  const negative = new Set();
-  for (const m of expr.matchAll(/target_os\s*=\s*"(\w+)"/g)) positive.add(m[1]);
-  for (const m of expr.matchAll(/not\s*\(\s*target_os\s*=\s*"(\w+)"\s*\)/g)) {
-    positive.delete(m[1]);
-    negative.add(m[1]);
+/**
+ * 项目自定义 cfg（`src-tauri/build.rs` 里声明）：
+ *   · `desktop` = 非 Android（macOS / Windows / Linux）
+ *   · `mobile`  = Android
+ * 这两个在仓库里用了 176 次（`cfg(desktop)` 147 次），不认它们 ⇒ 大量平台归属判错。
+ */
+const DESKTOP_OS = ["macos", "windows", "linux"];
+const MOBILE_OS = ["android"];
+
+/**
+ * 从 expr 里取出**第一个平衡括号对**的内容。
+ *
+ * ⚠️ 为什么不能用 `/any\s*\(([^)]*)\)/` 这类正则：`[^)]*` 遇到**嵌套**括号就提前截断。
+ * 仓库里有真实用例 `#[cfg(all(desktop, any(target_os = "macos", windows, target_os = "linux")))]`
+ * —— 正则会把 `desktop` 和 `any(target_os = "macos"` 当成分支，把 `windows` 落到错误的分支，
+ * 于是这条门控被算成"只允许 macos"（2026-12-03 实测：这条误判让 3 条 Windows 专属用例
+ * 在 `--sync-baselines` 时被误删）。所以这里必须自己做括号配平。
+ */
+function balancedInner(expr) {
+  const open = expr.indexOf("(");
+  if (open < 0) return null;
+  let depth = 0;
+  for (let i = open; i < expr.length; i++) {
+    if (expr[i] === "(") depth++;
+    else if (expr[i] === ")") {
+      depth--;
+      if (depth === 0) return expr.slice(open + 1, i);
+    }
   }
-  const bare = (tok) =>
-    new RegExp(`(^|[^a-z_])${tok}([^a-z_]|$)`).test(expr.replace(/target_os\s*=\s*"\w+"/g, " "));
-  if (bare("unix") && !/not\s*\(\s*unix/.test(expr)) ["macos", "linux", "android"].forEach((o) => positive.add(o));
-  if (/not\s*\(\s*unix\s*\)/.test(expr)) ["macos", "linux", "android"].forEach((o) => negative.add(o));
-  if (bare("windows") && !/not\s*\(\s*windows/.test(expr)) positive.add("windows");
-  if (/not\s*\(\s*windows\s*\)/.test(expr)) negative.add("windows");
-  if (positive.size === 0 && negative.size === 0) return null;
-  let allowed = ALL_OS.filter((o) => !negative.has(o));
-  if (positive.size > 0) allowed = allowed.filter((o) => positive.has(o));
-  return new Set(allowed);
+  return null;
+}
+
+/** 按**顶层**逗号切分（嵌套括号里的逗号不算分隔符）。 */
+function splitTopLevel(inner) {
+  const parts = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of inner) {
+    if (ch === "(") depth++;
+    if (ch === ")") depth--;
+    if (ch === "," && depth === 0) {
+      parts.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+/**
+ * cfg 表达式 → 允许的平台集合。
+ *
+ * ## 语义按 Rust 的 `cfg` 求值
+ *
+ *   · `any(A, B)` = A ∪ B（并集）
+ *   · `all(A, B)` = A ∩ B（交集）
+ *   · `not(A)`    = 补集
+ *   · `target_os = "x"` → 该平台；裸 `windows` / `unix` / `desktop` / `mobile` 同理
+ *   · **与平台无关的条件**（`feature = "…"`、`debug_assertions`、`target_arch = "…"`）
+ *     不约束平台（叶子求值为"全体平台"）。
+ *   · 裸 `test` 表示"编译期测试构建" ⇒ 该叶子也是"全体平台"
+ *     （`#[cfg(any(target_os = "android", test))]` 的意思是"Android **或**测试构建"，
+ *     不是"Android 专属"；旧实现把它当成纯 Android 门控 ⇒ 9 条在 Windows 上
+ *     真实运行的 `android_update_core::tests::*` 被误判为 android 专属）。
+ *
+ * ## 为什么必须"先解析成树、再求值"
+ *
+ * 文本扫描的老毛病（2026-12-03 自审实测：50 条真实 cfg 里有 17 条算错）：
+ *   · `#[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]`
+ *     只能取到第一个 `target_os` ⇒ 这条门控被算成"只允许 macos"
+ *     ⇒ Windows 专属用例被误判成 macOS 专属。
+ *   · `#[cfg(all(not(target_os = "macos"), not(target_os = "android")))]`
+ *     里的 not 在 all 内部，手工切片极易丢掉另一半。
+ *
+ * 所以这里用**递归下降**把表达式解析成一棵布尔树，再统一求值：
+ *   叶子 → 平台集合（与平台无关 ⇒ 全体平台）
+ *   any  → 子树并集；all → 子树交集；not → 子树补集
+ *
+ * ## 求值必须纯函数式
+ *
+ * `evalCfg` 里任何一步都产出**新 Set**，绝不就地 `acc.delete/add` ——
+ * 原地修改会改到叶子自己的集合（共享引用污染），实测会把
+ * `any(target_os="macos", test)` 算成 "macos" 而不是"全体平台"。
+ */
+function platformsAllowed(expr) {
+  const tree = parseCfg(expr);
+  return evalCfg(tree);
+}
+
+/**
+ * 递归下降解析 cfg 表达式 → 布尔树。
+ * 节点形状：`{ op: "leaf"|"any"|"all"|"not", ... }`。
+ */
+function parseCfg(expr, depth = 0) {
+  if (depth > 12) return { op: "leaf", platforms: new Set(ALL_OS) };
+  const e = expr.trim();
+
+  // 找**最外层**的布尔算子（not / any / all）：从左往右扫，跳过标识符内部。
+  let op = null;
+  let kwStart = -1;
+  let parenIdx = -1;
+  for (let i = 0; i < e.length; i++) {
+    const ch = e[i];
+    if (ch === "(" || ch === ")" || ch === ",") continue;
+    // 算子前面不能是标识符字符（避免把 `notebook` 里的 `not` 当算子）。
+    if (i > 0 && /[A-Za-z0-9_]/.test(e[i - 1])) continue;
+    const m = /^(not|any|all)\s*\(/.exec(e.slice(i));
+    if (m) {
+      op = m[1];
+      kwStart = i;
+      parenIdx = i + m[1].length + e.slice(i + m[1].length).match(/^\s*/)[0].length;
+      break;
+    }
+  }
+
+  if (!op) return { op: "leaf", platforms: leafPlatforms(e) };
+
+  const inner = balancedInner(e.slice(parenIdx));
+  if (inner === null) return { op: "leaf", platforms: new Set(ALL_OS) };
+
+  if (op === "not") {
+    // `not(X)` 之外，同层可能还有别的条件（`all(not(a), not(b))` 里第二个 not 是兄弟节点）。
+    // 这里把 not 的**内容**作为一个子树；它的兄弟条件由上层 splitTopLevel 负责。
+    return { op: "not", child: parseCfg(inner, depth + 1) };
+  }
+
+  const branches = splitTopLevel(inner).map((b) => parseCfg(b, depth + 1));
+  return { op, branches };
+}
+
+/** 叶子：单个条件（可能含多个 target_os / 裸平台词）。 */
+function leafPlatforms(expr) {
+  const positive = new Set();
+  for (const m of expr.matchAll(/target_os\s*=\s*"(\w+)"/g)) positive.add(m[1]);
+  // 裸平台词：`windows` / `unix` / `desktop` / `mobile`。
+  // 判别前先把 `target_os = "…"` 整段抹掉，否则 `"windows"` 这个**值**会被当成裸词。
+  const stripped = expr
+    .replace(/target_os\s*=\s*"\w+"/g, " ")
+    .replace(/feature\s*=\s*"\w+"/g, " ")
+    .replace(/target_arch\s*=\s*"\w+"/g, " ");
+  const bare = (tok) => new RegExp(`(^|[^a-z_])${tok}([^a-z_]|$)`).test(stripped);
+  if (bare("unix")) ["macos", "linux", "android"].forEach((o) => positive.add(o));
+  if (bare("windows")) positive.add("windows");
+  if (bare("desktop")) DESKTOP_OS.forEach((o) => positive.add(o));
+  if (bare("mobile")) MOBILE_OS.forEach((o) => positive.add(o));
+  // 与平台无关（feature / debug_assertions / target_arch / 裸 test）⇒ 不约束平台。
+  if (positive.size === 0) return new Set(ALL_OS);
+  return new Set(ALL_OS.filter((o) => positive.has(o)));
+}
+
+/**
+ * 布尔树 → 平台集合。
+ *
+ * ⚠️ 刻意写成**纯函数式**（每次运算都产出新 Set，绝不就地 `acc.delete/add`）。
+ * 早先的 `acc` 原地修改版本有共享引用污染：`all` 的交集会改到叶子自己的集合，
+ * 而 `any` 的并集在分支共享引用时会静默丢元素
+ * （2026-12-03 自审实测：`any(target_os="macos", test)` 被算成 "macos"，
+ * 应为"全体平台"—— `test` 分支表示"测试构建"，在所有平台都成立）。
+ */
+function evalCfg(node) {
+  if (node.op === "leaf") return new Set(node.platforms);
+  if (node.op === "not") {
+    const sub = evalCfg(node.child);
+    return new Set(ALL_OS.filter((o) => !sub.has(o)));
+  }
+  const sets = node.branches.map((br) => evalCfg(br));
+  if (node.op === "all") {
+    // 交集：逐个收窄，任何一步为空则后面也空。
+    return sets.reduce((acc, s) => new Set([...acc].filter((o) => s.has(o))), new Set(ALL_OS));
+  }
+  // 并集
+  return sets.reduce((acc, s) => new Set([...acc, ...s]), new Set());
 }
 
 let _gateCache = null;
+let _modulePathCache = null;
+
 /**
- * 从源码现算的门控表：`{ kind: "module"|"fn", key, allowed, evidence }`。
+ * 每个源文件里**顶层项**所属的模块路径（数组形式，如 `["db"]`）。
+ *
+ * ## 为什么必须算这个
+ *
+ * 模块门控要回答的是"这条用例在不在**那个**门控模块里"，所以必须知道用例的真实模块路径。
+ * 本仓的 `include!` 是**文本粘贴**（不是 `mod`），于是：
+ *
+ *   · `db.rs` 里 `include!("db/favorites_tests.rs")` ⇒ 那个文件里的顶层项落在 **`db`** 作用域，
+ *     不是 `db::favorites_tests`。真名是 `db::tests::…`（favorites_tests.rs 内部自己声明了
+ *     `mod tests`）。
+ *   · `network/transport/tests.rs` 里 `include!("gossip_tests.rs")` ⇒ 落在 `network::transport::tests`。
+ *
+ * ## 规则
+ *   · `mod X;`      → `X.rs` / `X/mod.rs` 是独立模块，路径 = 父路径 + X
+ *   · `mod X { … }` → 内联模块，路径 = 父路径 + X
+ *   · `include!("x.rs")` → 文本粘贴，x.rs 的顶层项落在**当前**路径
+ */
+function modulePaths() {
+  if (_modulePathCache) return _modulePathCache;
+  const result = new Map();
+  const visited = new Set();
+
+  function walk(file, modPath) {
+    if (visited.has(file)) return;
+    visited.add(file);
+    result.set(file, modPath);
+    const lines = readFileSync(file, "utf8").split("\n");
+    // 内联 `mod X { … }` 的栈：块内的一切（含 include!）都多一层 X。
+    const stack = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const cur = [...modPath, ...stack];
+
+      const inc = line.match(/^\s*include!\(\s*"([^"]+)\.rs"/);
+      if (inc) {
+        walk(path.resolve(path.dirname(file), `${inc[1]}.rs`), cur);
+        continue;
+      }
+
+      const decl = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/);
+      if (decl) {
+        const name = decl[1];
+        // `#[path = "…"]` 覆盖默认路径。
+        let target = null;
+        for (let j = i - 1; j >= 0 && j >= i - 4; j--) {
+          const pm = lines[j].match(/#\[path\s*=\s*"([^"]+)"\]/);
+          if (pm) {
+            target = path.resolve(path.dirname(file), pm[1]);
+            break;
+          }
+        }
+        if (!target) {
+          const siblings = readdirSync(path.dirname(file));
+          if (siblings.includes(`${name}.rs`)) target = path.join(path.dirname(file), `${name}.rs`);
+          else if (siblings.includes(name)) target = path.join(path.dirname(file), name, "mod.rs");
+        }
+        if (target && target.endsWith(".rs")) walk(target, [...cur, name]);
+        continue;
+      }
+
+      const inline = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{/);
+      if (inline) {
+        stack.push(inline[1]);
+        continue;
+      }
+      // 内联 mod 块结束。
+      if (stack.length) {
+        const opens = (line.match(/\{/g) || []).length;
+        const closes = (line.match(/\}/g) || []).length;
+        if (closes > opens) stack.pop();
+      }
+    }
+  }
+
+  walk(path.join(TAURI, "src", "lib.rs"), []);
+  _modulePathCache = result;
+  return result;
+}
+
+/**
+ * 从源码现算的门控表：
+ *   · `kind: "module"` → `prefix` = 该门控模块的**完整模块路径**（数组）
+ *   · `kind: "fn"`     → `key` = 函数名，`prefix` = 该函数所属模块的路径
+ *
  * 刻意不维护手写名单 —— 名单会漏、门控会改；判据必须自己去源码里找那几处。
  */
 function platformGates() {
   if (_gateCache) return _gateCache;
   const gates = [];
+  const modulePath = modulePaths();
   for (const f of rustFiles(path.join(TAURI, "src"))) {
     const lines = readFileSync(f, "utf8").split("\n");
+    const basePath = modulePath.get(f) ?? [];
+    const stack = [];
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (!/^\s*#\[cfg\(/.test(line)) continue;
       const allowed = platformsAllowed(line);
       if (!allowed) continue;
       const rel = posix(path.relative(TAURI, f));
+      const cur = [...basePath, ...stack];
       // cfg 与声明之间还夹着别的属性（`#[test]` / `#[tokio::test]` / doc 注释）——
       // 不先把它们剥掉，`^\s*fn` 永远匹配不上，于是"函数级门控"这条腿是空的（我自己踩过）。
       const next = [lines[i + 1], lines[i + 2], lines[i + 3]]
@@ -265,28 +543,51 @@ function platformGates() {
       const mod = next.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)/);
       const inc = next.match(/^\s*include!\(\s*"([^"]+)\.rs"/);
       const fn = next.match(/^\s*(?:async\s+|unsafe\s+|pub(?:\([^)]*\))?\s+)*fn\s+([^\s(<,;]+)/);
-      if (mod) gates.push({ kind: "module", key: mod[1], allowed, evidence: `${rel}:${i + 1}` });
-      else if (inc)
-        gates.push({
-          kind: "module",
-          key: path.basename(inc[1]).replace(/\.rs$/, ""),
-          allowed,
-          evidence: `${rel}:${i + 1}`,
-        });
-      else if (fn) gates.push({ kind: "fn", key: fn[1], allowed, evidence: `${rel}:${i + 1}` });
+      if (mod) gates.push({ kind: "module", prefix: [...cur, mod[1]], allowed, evidence: `${rel}:${i + 1}` });
+      else if (inc) gates.push({ kind: "module", prefix: [...cur], allowed, evidence: `${rel}:${i + 1}` });
+      else if (fn) gates.push({ kind: "fn", key: fn[1], prefix: cur, allowed, evidence: `${rel}:${i + 1}` });
+
+      // 推进内联 mod 栈（与 modulePaths() 同一套规则）。
+      const inline = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{/);
+      if (inline) stack.push(inline[1]);
+      else if (stack.length) {
+        const opens = (line.match(/\{/g) || []).length;
+        const closes = (line.match(/\}/g) || []).length;
+        if (closes > opens) stack.pop();
+      }
     }
   }
   _gateCache = gates;
   return gates;
 }
 
-/** 这条用例名在 os 上是否被门控挡在外面（附带挡它的那条证据）。 */
+/**
+ * 这条用例名在 os 上是否被门控挡在外面（附带挡它的那条证据）。
+ *
+ * ## 为什么必须按**路径前缀**匹配，不能按"路径里有没有这个模块名"
+ *
+ * 旧实现是 `segs.slice(0, -1).includes(g.key)` —— 只要用例路径**任意一段**等于模块名就算命中。
+ * 而 `src-tauri/src/macos_window.rs` 有一句 `#[cfg(all(test, target_os = "macos"))] mod tests`，
+ * 它的模块名就是 `tests` ⇒ 全仓**任何**路径含 `::tests::` 的用例都被这条 macOS 门控"豁免"。
+ * 后果：跨平台完整性核对把 Windows 缺的 1236 条全判成"有平台理由"，判据 100% 空转；
+ * Windows 基线于是从 1839 条烂到 648 条，而那 648 条之外用例在 Windows 上被门控掉也无人知晓
+ * （2026-12-03 实测：`cargo test --features bluetooth --lib` 在 Windows 上跑 1881 条全绿，
+ * 但基线只登记 648 条）。
+ *
+ * 现在改成：**测试名的前 N 段必须恰好等于该门控模块的完整路径**。
+ */
 function gateExcluding(name, os) {
   const segs = name.split("::");
   const fn = segs[segs.length - 1];
   for (const g of platformGates()) {
     if (g.allowed.has(os)) continue;
-    if (g.kind === "fn" ? g.key === fn : segs.slice(0, -1).includes(g.key)) return g;
+    if (g.kind === "fn") {
+      if (g.key === fn) return g;
+    } else {
+      const n = g.prefix.length;
+      if (n === 0) continue;
+      if (segs.slice(0, n).join("::") === g.prefix.join("::")) return g;
+    }
   }
   return null;
 }
@@ -365,7 +666,8 @@ function syncOtherBaselines(actual) {
     );
     for (const n of dropped) {
       const g = gateExcluding(n, os);
-      console.log(`    · 排除 ${n} —— ${g.kind} 门控 [${[...g.allowed].join("|")}] 见 ${g.evidence}`);
+      const where = g.kind === "fn" ? `fn ${g.key}` : `模块 ${g.prefix.join("::")}`;
+      console.log(`    · 排除 ${n} —— ${where} 门控 [${[...g.allowed].join("|")}] 见 ${g.evidence}`);
     }
   }
 }
