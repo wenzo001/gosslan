@@ -1551,6 +1551,7 @@ mod tests {
             Some(&["id-zs".to_string()][..]),
             Some(&targets[..]),
             None,
+            None,
         );
         let back = parse_gossip_plaintext(s.as_bytes());
         assert_eq!(back.mentions.as_deref(), Some(&["id-zs".to_string()][..]));
@@ -2168,7 +2169,7 @@ mod tests {
     #[test]
     fn gossip_plaintext_carries_lang_only_when_some() {
         let pt =
-            gossip_plaintext_with_targets("code", "fn main(){}", None, None, Some("rust"));
+            gossip_plaintext_with_targets("code", "fn main(){}", None, None, Some("rust"), None);
         let v: serde_json::Value = serde_json::from_str(&pt).unwrap();
         assert_eq!(v["lang"], "rust");
         assert_eq!(parse_gossip_plaintext(pt.as_bytes()).lang.as_deref(), Some("rust"));
@@ -2242,5 +2243,82 @@ mod tests {
         let old = r#"{"todo_id":"t","title":"x","assignees":["a"],"status":"todo","creator":"a","deleted":false,"description":"","images":[],"archived":false,"number":1,"priority":"normal","category":"task","custom_category":"","custom_icon":""}"#;
         let p: TodoPayload = serde_json::from_str(old).expect("旧载荷必须可解析");
         assert!(p.related_on.is_none());
+    }
+
+    // ---------------- 机器人代发标记（2026-12-03：两端看到的一样） ----------------
+    //
+    // 为什么这组判据在协议层：标记的**形状**必须只有一处定义（`bot_marker` /
+    // `parse_bot_marker`），而前端那份解析（`utils/botMarker.ts`）要跟它一字不差。
+    // 形状一旦漂，症状是"群里其他人看到的是主人发的"——而且**静默**：
+    // 编译不过、测试不红，只是界面上的身份错了。
+
+    #[test]
+    fn bot_marker_round_trips_with_name_and_markdown() {
+        let bot = BotMark {
+            id: "b1".into(),
+            name: "日报机器人".into(),
+            md: false,
+        };
+        let marker = bot_marker(&bot, "evt-1");
+        assert!(marker.starts_with("bot:b1#evt-1"), "标记形状不对：{marker}");
+        let back = parse_bot_marker(&marker).expect("标记必须能解析回来");
+        assert_eq!(back, bot, "标记往返后变了样");
+    }
+
+    #[test]
+    fn bot_marker_carries_names_with_hashes_and_cjk() {
+        let bot = BotMark {
+            id: "b2".into(),
+            name: "推送 #1 号 ✅".into(),
+            md: true,
+        };
+        let marker = bot_marker(&bot, "evt-2");
+        assert!(marker.starts_with("bot-md:b2#evt-2"), "markdown 标记前缀不对：{marker}");
+        let back = parse_bot_marker(&marker).expect("标记必须能解析回来");
+        assert_eq!(back.name, "推送 #1 号 ✅", "昵称里的 # 会把分段判据弄坏");
+        assert!(back.md, "markdown 标记丢了");
+    }
+
+    #[test]
+    fn old_bot_marker_without_name_segment_still_parses() {
+        // 2026-11-18 之前发出去的消息：只有 `bot:<id>#<event>`，没有名字段。
+        let back = parse_bot_marker("bot:b3#evt-3").expect("老标记必须仍能解析");
+        assert_eq!(back.id, "b3");
+        assert_eq!(back.name, "", "老标记没有名字，不许编一个出来");
+        assert!(!back.md);
+    }
+
+    #[test]
+    fn non_bot_local_id_is_not_a_bot_marker() {
+        // 普通消息的 local_id 是 UUID，不可能以 `bot:` 开头 ⇒ 不许误判。
+        assert!(parse_bot_marker("550e8400-e29b-41d4-a716-446655440000").is_none());
+        assert!(parse_bot_marker("").is_none());
+        assert!(parse_bot_marker("bot:").is_none(), "空 id 不算一个机器人");
+    }
+
+    #[test]
+    fn plaintext_carries_bot_only_when_some() {
+        let plain = gossip_plaintext_with_targets("text", "hi", None, None, None, None);
+        assert!(
+            parse_gossip_plaintext(plain.as_bytes()).bot.is_none(),
+            "没有机器人时明文里不许出现 bot 键（老对端要能当普通消息处理）"
+        );
+        let bot = BotMark {
+            id: "b4".into(),
+            name: "日报".into(),
+            md: true,
+        };
+        let marked = gossip_plaintext_with_targets("text", "hi", None, None, None, Some(&bot));
+        let back = parse_gossip_plaintext(marked.as_bytes());
+        assert_eq!(back.bot, Some(bot), "机器人标记没能过线");
+    }
+
+    #[test]
+    fn bot_mark_from_value_rejects_broken_shapes() {
+        let v = serde_json::json!({ "id": "", "name": "x" });
+        assert!(bot_mark_from_value(Some(&v)).is_none(), "空 id 不许当成机器人");
+        let v = serde_json::json!({ "not_id": 1 });
+        assert!(bot_mark_from_value(Some(&v)).is_none(), "缺 id 不许当成机器人");
+        assert!(bot_mark_from_value(None).is_none());
     }
 }

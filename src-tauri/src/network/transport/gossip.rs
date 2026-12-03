@@ -1733,6 +1733,7 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                     mentions,
                     mention_targets,
                     lang,
+                    bot,
                 } = crate::protocol::parse_gossip_plaintext(&pt);
                 // 入站内容长度（审计 P1 #7）：发送侧的 5 万字符闸只约束本机用户，对端可以
                 // 绕过它投一条超大 content ⇒ 明文整份进 SQLite。口径与发送侧同一份
@@ -2153,7 +2154,13 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                         // 三态原样带过去：`None`（老对端/没带这个键）就写 NULL ⇒ 重启后仍按昵称兜底，
                         // 不许在这里替对端补成空数组（那会把"不知道"写成"谁都没 @"）。
                         mention_targets: mention_targets.clone(),
-                        local_id: None,
+                        // 「这条是机器人代发的」标记要**跟着这条消息落库**（用户 2026-12-03）：
+                        // 标记原先只在发送方本机，对端拿不到 ⇒ 群成员看到的是主人发的，
+                        // 只有主人自己看得出是机器人发的。落进 `local_id`（既有列，不改表结构），
+                        // 前端按同一套标记解析 ⇒ 两端看到的一样。
+                        local_id: bot
+                            .as_ref()
+                            .map(|b| crate::protocol::bot_marker(b, &env.message_id)),
                     };
                     // **先撤后到**：撤回事件可能早于被撤回的消息到达（Gossip 泛洪与
                     // outbox 直发是两条无顺序保证的路径）。命中权威集合就直接以

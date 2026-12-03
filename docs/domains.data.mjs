@@ -184,7 +184,7 @@ export default {
       invariants: [],
       activeHome: "src-tauri/src/device_auth.rs", // 单家：协议核心；命令在装配层、绑定表在 persistence、UI 在 presentation
       enforce: false,
-      consumes: ["observability", "identity", "persistence", "platform", "files"], // observability: error_codes；identity: RP 私钥能力封装（crypto::RpKey）；persistence: 导出/恢复要读写 rp_device_bindings；platform: 2026-11-15 平台密钥库的 Android 后端走 JNI 桥（jni_method::kotlin_method，platform 域）；files: backup_scope.rs 在派生的部分备份库里建内容台账 schema
+      consumes: ["observability", "identity", "persistence", "platform", "files", "messaging"], // observability: error_codes；identity: RP 私钥能力封装（crypto::RpKey）；persistence: 导出/恢复要读写 rp_device_bindings；platform: 2026-11-15 平台密钥库的 Android 后端走 JNI 桥（jni_method::kotlin_method，platform 域）；files: backup_scope.rs 在派生的部分备份库里建内容台账 schema；messaging: 2026-12-03 机器人代发群消息要带「这条是机器人发的」标记（`protocol::BotMark` / `bot_marker`）—— 标记随消息过线，主人与群友看到的一样；机器人命令层要往群里发消息，就必然依赖消息协议
       notes:
         "外部分享入口（2026-11-14）：`gosslan://share?…` 内联内容 → 内存排队 → 面板选会话后由用户显式发送；不联网、不落库、不发消息。外部应用（RP）把本安装绑定为可信设备：RP 专属 Ed25519 密钥（**不复用 P2P 身份钥**，避免跨站关联）+ pairwise subject + 强制确认 UI。与核心 P2P 身份隔离，不触好友/传输/身份锚点。Phase 2 客户端最小绑定；RP 后端在外部，契约 mock 驱动。私钥不过 UI 边界（INV-P18 延伸）。真机深链唤起与系统协议注册 NOT RUN。",
     },

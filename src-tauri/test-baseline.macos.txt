@@ -1446,6 +1446,9 @@ protocol::tests::announce_verified_when_self_signed
 protocol::tests::announce_without_signature_is_legacy_not_rejected
 protocol::tests::audience_hint_collapses_long_name_lists
 protocol::tests::blocked_hint_distinguishes_unknown_from_declared_unsupported
+protocol::tests::bot_mark_from_value_rejects_broken_shapes
+protocol::tests::bot_marker_carries_names_with_hashes_and_cjk
+protocol::tests::bot_marker_round_trips_with_name_and_markdown
 protocol::tests::build_mention_targets_numbers_repeated_names_in_text_order
 protocol::tests::build_mention_targets_skips_unknown_ids_and_absent_names
 protocol::tests::chat_ack_and_read_receipt_plaintext_directed_envelope_integrity
@@ -1487,7 +1490,9 @@ protocol::tests::hello_version_fields_roundtrip_and_old_peer_declares_nothing
 protocol::tests::malformed_mention_targets_degrade_to_none_not_partial
 protocol::tests::message_json_roundtrip
 protocol::tests::msg_kind_mapping
+protocol::tests::non_bot_local_id_is_not_a_bot_marker
 protocol::tests::normalize_render_lang_is_lenient_and_never_panics
+protocol::tests::old_bot_marker_without_name_segment_still_parses
 protocol::tests::old_todo_payload_without_related_on_parses_to_none
 protocol::tests::one_on_one_kind_is_passthrough_on_both_record_paths
 protocol::tests::only_is_known_kind_can_tell_unrecognized_apart
@@ -1498,6 +1503,7 @@ protocol::tests::parse_gossip_plaintext_falls_back_to_lossy_text_for_non_json
 protocol::tests::parse_gossip_plaintext_sanitizes_an_otherwise_valid_list
 protocol::tests::parse_gossip_plaintext_treats_a_wrong_shaped_mentions_as_absence
 protocol::tests::peer_protocol_newer_only_when_declared_higher
+protocol::tests::plaintext_carries_bot_only_when_some
 protocol::tests::preview_text_hides_payload_for_unknown_kind
 protocol::tests::reaction_payload_is_validated_before_sending
 protocol::tests::reaction_payload_roundtrips

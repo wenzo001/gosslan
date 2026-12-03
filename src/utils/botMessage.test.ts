@@ -397,9 +397,11 @@ test("群机器人历史消息：删了/退群后仍留在发送方侧（靠落�
   const rust = readFileSync(join(repoRoot, "src-tauri", "src", "commands", "bots.rs"), "utf8");
   const chat = readFileSync(join(repoRoot, "src", "components", "ChatWindow.vue"), "utf8");
 
-  // 后端：群消息落库时写 `local_id = bot:<botId>`（不改表结构、不进线格式）
+  // 后端：群消息落库时写 `local_id = bot:<botId>`（不改表结构）
+  // ⚠️ 2026-12-03：标记的**构造**挪到 `protocol::bot_marker`（要带名字段，见下一条判据），
+  // 这里只钉住"仍然把标记当作 local_id 传下去"这件事。
   assert.ok(
-    rust.includes('format!("bot:{}#{}"') && rust.includes('format!("bot-md:{}#{}"'),
+    rust.includes("bot_marker(&bot_mark, &entry.event_id)"),
     "群机器人消息没有写持久标记（`bot:<botId>#<eventId>` / `bot-md:...`）⇒ 删了会回「我发的」、富文本也丢",
   );
   // ⚠️ `messages.local_id` 是 UNIQUE：标记里**必须**带 event_id，否则第二条消息撞唯一键
@@ -416,6 +418,53 @@ test("群机器人历史消息：删了/退群后仍留在发送方侧（靠落�
   // 旧消息无持久标记、机器人已删时：仍按机器人身份显示，id 由历史名字派生（稳定头像/分组）。
   assert.ok(chat.includes('`bot:name:${name0}`'), "旧消息在机器人删除后没有名字兜底 id ⇒ 回落成「我发的」");
   assert.ok(!chat.includes('if (!markerId && !b) return null;'), "旧逻辑仍会在机器人删掉后把历史消息打成「我发的」");
+});
+
+test("机器人代发的标记必须过线：主人与群友看到的一样（2026-12-03）", () => {
+  const repoRoot = join(import.meta.dirname, "..", "..");
+  const read = (p: string) => readFileSync(join(repoRoot, p), "utf8");
+  const protocol = read("src-tauri/src/protocol.rs");
+  const win = read("src-tauri/src/commands/window.rs");
+  const gossip = read("src-tauri/src/network/transport/gossip.rs");
+  const historyDb = read("src-tauri/src/db/group_history.rs");
+  const chat = read("src/components/ChatWindow.vue");
+
+  // ① 明文结构里必须有这个**可选**字段：老对端没有这个键 ⇒ 解析成 None ⇒ 按普通消息处理
+  //    （新字段只让新版更准，不让老对端变怪）。
+  assert.ok(protocol.includes("pub struct BotMark"), "没有 BotMark（机器人身份标记）");
+  assert.ok(protocol.includes("pub bot: Option<BotMark>"), "明文结构里没有机器人标记");
+  assert.ok(protocol.includes("pub fn parse_bot_marker"), "没有标记解析（要单一来源）");
+  assert.ok(protocol.includes("pub fn bot_marker"), "没有标记合成（要单一来源）");
+  // ② 发送侧：群消息明文里带上标记 —— 这就是「过线」的那一步。
+  assert.ok(
+    win.includes("crate::protocol::gossip_plaintext_with_targets(") &&
+      win.includes("crate::protocol::parse_bot_marker"),
+    "群消息内核没有把机器人标记写进加密明文",
+  );
+  assert.ok(
+    protocol.includes('v["bot"] = serde_json::to_value(b)'),
+    "明文构造里没有「bot」这一键（标记没过线）",
+  );
+  // ③ 接收侧：落库时把标记写进 local_id（复用既有列，不改表结构）。
+  assert.ok(
+    gossip.includes("crate::protocol::bot_marker(b, &env.message_id)"),
+    "接收端落库没写标记 ⇒ 群里其他人看到的是主人发的",
+  );
+  // ④ 群历史：新成员拉到的那一屏也要带，否则历史与实时又不一致。
+  assert.ok(historyDb.includes("crate::protocol::parse_bot_marker"), "群历史没有解析标记");
+  assert.ok(
+    historyDb.includes("crate::protocol::bot_marker(b, &item.msg_id)"),
+    "群历史落库没写标记 ⇒ 新成员看到的是主人发的",
+  );
+  // ⑤ 前端：**不再**限定「只有本机认」—— 群友也要认同一份标记。
+  assert.ok(
+    !chat.includes("m.sender_id !== app.device?.device_id"),
+    "前端仍只在本机认机器人标记 ⇒ 群里其他人仍看成主人发的（用户 2026-12-03 实报）",
+  );
+  assert.ok(
+    chat.includes("botNameFromMarker(markerRaw)"),
+    "前端没用标记里的名字 ⇒ 群友只能看到泛泛的「机器人」，两端显示不一样",
+  );
 });
 
 test("多个机器人必须并发取件（串行长轮询会让后面的机器人等前面超时）", () => {
@@ -435,7 +484,8 @@ test("群机器人 markdown 与单聊闭环（协议标记 → 气泡按富文�
   const item = read("src/components/MessageItem.vue");
   const bubble = read("src/components/message/MessageTextBubble.vue");
 
-  assert.ok(rust.includes('if entry.format == "markdown"'), "投递时没按 format 区分");
+  // ⚠️ 2026-12-03：标记构造挪到 `protocol::bot_marker` 之后，这儿只钉"仍按 format 区分"。
+  assert.ok(rust.includes('entry.format == "markdown"'), "投递时没按 format 区分");
   assert.ok(chat.includes('lid.startsWith("bot-md:")'), "前端没解析 markdown 标记");
   assert.ok(chat.includes("markdown: isMd"), "botSender 没把 markdown 带出去");
   assert.ok(item.includes(':bot-markdown="!!botSender?.markdown"'), "气泡没收到 markdown 标记");

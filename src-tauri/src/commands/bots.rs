@@ -17,6 +17,9 @@
 //    （这些模块是被 `include!` 进同一个模块的 ⇒ 同名 import 会撞）⇒ 这里不再重复导入。
 // ⚠️ `State` / `db` 也已经在 `commands.rs` 里导入了 ⇒ 这里不再重复。
 use crate::db::{BotImage, BotInboxEntry, BotRecord, BotTarget};
+// 机器人代发群消息要带「这条是机器人发的」标记（2026-12-03：标记随消息过线，
+// 主人与群友看到的一样）。标记的形状与合成都在 protocol 层一处 ⇒ 这里只 import。
+use crate::protocol::{bot_marker, BotMark};
 
 /// 取件/注册用的 HTTP 超时（秒）。短一点：拉件是后台行为，卡住就下一轮。
 /// 服务端长轮询最多挂 15s ⇒ HTTP 超时要留足余量（否则每次空轮都超时报错）。
@@ -1265,11 +1268,15 @@ async fn deliver_event(
             // ⚠️ **必须带上 event_id**：`messages.local_id` 是 UNIQUE 索引，用常量标记时
             // 第二条消息会撞唯一键被丢弃（投递却被当成成功并 ACK 服务端）⇒ 机器人只能收到
             // 第一条、之后全丢、手动拉取也救不回来（用户 2026-11-18 报的正是这个）。
-            let bot_marker = if entry.format == "markdown" {
-                format!("bot-md:{}#{}", record.bot_id, entry.event_id)
-            } else {
-                format!("bot:{}#{}", record.bot_id, entry.event_id)
+            // ⚠️ 名字也带上（第三段 base64url）：群友本地没有这个机器人的资料，
+            // 不带名字他们只能看见一个泛泛的「机器人」，两端显示就不一样
+            // （用户 2026-12-03：「应该是我和所有的群友看到的应该是一样的」）。
+            let bot_mark = BotMark {
+                id: record.bot_id.clone(),
+                name: record.name.clone(),
+                md: entry.format == "markdown",
             };
+            let bot_marker = bot_marker(&bot_mark, &entry.event_id);
             let sent =
                 send_group_payload(s, &group_id, "text", content, None, Some(&bot_marker), None)
                     .await

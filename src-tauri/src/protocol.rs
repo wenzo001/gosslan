@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::error_codes::{coded, MSG_NOT_IN_CONV};
@@ -831,6 +832,101 @@ pub struct MentionTarget {
     pub n: u32,
 }
 
+/// 「这条消息是机器人代发的」标记（**可选**，随群消息明文过线）。
+///
+/// ## 为什么它必须过线（用户 2026-12-03 实报）
+/// 机器人代发的群消息以**机器人的主人（本机）**的身份上线（机器人自己没有密钥），
+/// 而「这条是机器人发的」这个事实原先只写进**发送方本地库**的 `local_id`
+/// （`bot:<botId>#<eventId>`），后端注释明写「不改表结构，也不进线格式」。
+/// ⇒ 接收端拿到的 `local_id` 是 `msg_id`，标记丢失；前端又只能靠
+/// `sender_id === 本机` 判 ⇒ **只有主人自己看得出是机器人发的**，
+/// 群里其他人一律看成主人发的（用户报的就是这一格：两边看到的不一样）。
+///
+/// ## 三态
+/// `None` = 发送方是不认识这个字段的版本（老对端）⇒ 接收端按普通群消息处理，
+/// 与旧行为逐字一致（不算回归）；`Some` = 权威事实。
+///
+/// ## 字段
+/// · `id`：机器人 id（`bots.id`）—— 头像种子与归因都用它。
+/// · `name`：**发送当时**的机器人昵称快照 —— 群友本地没有这个机器人的资料
+///   （机器人是主人的私产，不在群成员表里），不带名字他们只能看见一个泛泛的
+///   「机器人」，两端显示的名字就不一样（用户要求「两端看到的一样」）。
+/// · `md`：正文是不是 markdown（前端按富文本渲染）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BotMark {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub md: bool,
+}
+
+/// `local_id` 里的机器人标记前缀：纯文本 = `bot:`，markdown = `bot-md:`。
+pub const BOT_MARKER_PREFIX: &str = "bot:";
+pub const BOT_MARKER_MD_PREFIX: &str = "bot-md:";
+
+/// 从 `local_id` 解析机器人标记。
+///
+/// 形状：`bot[-md]:<botId>#<unique>[#<base64url(name)>]`
+/// · `botId` 与 `unique` 之间用 `#`；名字是**第三段**（base64url，可缺）。
+/// · 老标记（`bot:<id>#<event>`，没有第三段）照样解析得出 id 与 md，只是没有名字
+///   —— 那正是本仓 2026-11-18 之前发出去的消息，解析必须容忍。
+/// · 名字用 base64url：机器人昵称可以含任意字符（含 `#`、换行、中文），
+///   直接拼进 `local_id` 会把分段判据弄坏。
+pub fn parse_bot_marker(marker: &str) -> Option<BotMark> {
+    let (md, rest) = if let Some(r) = marker.strip_prefix(BOT_MARKER_MD_PREFIX) {
+        (true, r)
+    } else {
+        (false, marker.strip_prefix(BOT_MARKER_PREFIX)?)
+    };
+    let mut parts = rest.split('#');
+    let id = parts.next().unwrap_or("").trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let _unique = parts.next();
+    let name = parts.next().and_then(decode_bot_name).unwrap_or_default();
+    Some(BotMark { id, name, md })
+}
+
+/// 合成落库用的 `local_id`（接收端与群历史同步都走这一份，不各拼一次）。
+///
+/// `unique` 用**本地**的 `msg_id` 之类：跨端不必一致，只要在本机库里唯一
+/// （`messages.local_id` 上有 UNIQUE 索引，重了会被静默丢弃那条新消息）。
+pub fn bot_marker(bot: &BotMark, unique: &str) -> String {
+    let prefix = if bot.md {
+        BOT_MARKER_MD_PREFIX
+    } else {
+        BOT_MARKER_PREFIX
+    };
+    let id = bot.id.as_str();
+    let name = encode_bot_name(&bot.name);
+    if name.is_empty() {
+        format!("{prefix}{id}#{unique}")
+    } else {
+        format!("{prefix}{id}#{unique}#{name}")
+    }
+}
+
+/// 机器人昵称 → base64url（无 padding）。空名返回空串（调用方据此省略第三段）。
+pub fn encode_bot_name(name: &str) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(name.as_bytes())
+}
+
+/// base64url → 机器人昵称。解不开就当"没有名字"（不许把脏串带进界面）。
+pub fn decode_bot_name(encoded: &str) -> Option<String> {
+    if encoded.is_empty() {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// 解密后的群 / 单聊消息明文（Gossip 载荷的 `kind` + `content` 那一层）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GossipPlaintext {
@@ -845,6 +941,9 @@ pub struct GossipPlaintext {
     /// 代码消息的显式语言（`rust` / `typescript` / `plaintext` …）。**None = 未指定**，
     /// 接收端按内容自动识别（旧行为）；老发送方不写这个键，因此解析必须容忍缺失。
     pub lang: Option<String>,
+    /// 「这条是机器人代发的」标记。**三态**：`None` = 发送方不认识这个字段（老对端）
+    /// ⇒ 按普通消息处理；`Some` = 权威事实（见 `BotMark`）。
+    pub bot: Option<BotMark>,
 }
 
 /// 组装群 / 单聊消息的加密前明文。
@@ -857,7 +956,7 @@ pub struct GossipPlaintext {
 /// 为什么要带 id 而不是靠昵称：昵称**可变**（改名后历史上那些 @ 就不再指向这个人）
 /// 又**不唯一**（群里可以两个人同名 ⇒ 一个人被 @，两个人同时亮红点）。
 pub fn gossip_plaintext(kind: &str, content: &str, mentions: Option<&[String]>) -> String {
-    gossip_plaintext_with_targets(kind, content, mentions, None, None)
+    gossip_plaintext_with_targets(kind, content, mentions, None, None, None)
 }
 
 /// 按 `mentions` 的顺序把每条 @ 落成正文里的第 n 次出现。
@@ -907,6 +1006,7 @@ pub fn gossip_plaintext_with_targets(
     mentions: Option<&[String]>,
     targets: Option<&[MentionTarget]>,
     lang: Option<&str>,
+    bot: Option<&BotMark>,
 ) -> String {
     let mut v = serde_json::json!({ "kind": kind, "content": content });
     if let Some(ids) = mentions {
@@ -936,6 +1036,11 @@ pub fn gossip_plaintext_with_targets(
     // 只在 Some 时写：None 必须保持"这个键不存在"，否则老语义（接收端自动识别）就变了。
     if let Some(l) = lang {
         v["lang"] = serde_json::json!(l);
+    }
+    // 机器人标记：同样只在 Some 时写。**老对端没有这个键** ⇒ 它按普通消息处理
+    // （新字段只让新版更准，不让老对端变怪）；新对端拿到就按机器人身份显示。
+    if let Some(b) = bot {
+        v["bot"] = serde_json::to_value(b).unwrap_or(serde_json::Value::Null);
     }
     v.to_string()
 }
@@ -1016,12 +1121,15 @@ pub fn parse_gossip_plaintext(pt: &[u8]) -> GossipPlaintext {
         let mention_targets = mention_targets_from_value(v.get("mention_targets"));
         // 宽松归一化：非法/空一律 None（不 panic，也不把脏串带进库）。
         let lang = normalize_render_lang(v.get("lang").and_then(|l| l.as_str()));
+        // 机器人标记：缺失 / 形状不对 / id 为空 ⇒ 整份判成"没有这回事"（按普通消息处理）。
+        let bot = bot_mark_from_value(v.get("bot"));
         GossipPlaintext {
             kind,
             content,
             mentions,
             mention_targets,
             lang,
+            bot,
         }
     } else {
         GossipPlaintext {
@@ -1030,8 +1138,32 @@ pub fn parse_gossip_plaintext(pt: &[u8]) -> GossipPlaintext {
             mentions: None,
             mention_targets: None,
             lang: None,
+            bot: None,
         }
     }
+}
+
+/// 从明文里读机器人标记。**宽松但严格**：形状不对 / id 为空 ⇒ `None`
+/// （宁可当普通消息，也不让半截标记把界面带进别的身份）。
+pub fn bot_mark_from_value(item: Option<&serde_json::Value>) -> Option<BotMark> {
+    let obj = item?.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let md = obj.get("md").and_then(|v| v.as_bool()).unwrap_or(false);
+    Some(BotMark { id, name, md })
 }
 
 /// 会话列表摘要 / 通知正文的预览文案。
@@ -2257,6 +2389,13 @@ pub struct GroupHistoryItem {
     /// 不许在序列化侧替它补成空数组（那会把"不知道"写成"谁都没 @"）。
     #[serde(default)]
     pub mention_targets: Option<Vec<MentionTarget>>,
+    /// 「这条是机器人代发的」标记（可选）。
+    ///
+    /// 群历史必须带它，否则**新成员拉到的那一屏**里机器人消息又变成主人发的
+    /// （用户 2026-12-03 要求「实时消息与群历史两边看到的一样」）。
+    /// `None` = 源机那条不是机器人发的，或源机是不认识这个字段的旧版本。
+    #[serde(default)]
+    pub bot: Option<BotMark>,
 }
 
 /// 群历史一页里附带的群文件**台账**行（不含 `path`）。

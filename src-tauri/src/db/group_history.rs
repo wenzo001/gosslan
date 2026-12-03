@@ -167,7 +167,7 @@ pub fn serve_group_history_page(
     // 多取一条做不到"先看条数再决定"，所以逐行累加字节：超预算就停在这一行之前，
     // 而那一行仍然是"has_more 为真"的证据（下面 EXISTS 会再确认一次）。
     let mut stmt = conn.prepare(
-        "SELECT id, msg_id, sender_id, kind, content, ts, seq, mention_targets
+        "SELECT id, msg_id, sender_id, kind, content, ts, seq, mention_targets, local_id
          FROM messages
          WHERE conv_id = ?1 AND (seq > ?2 OR (seq = ?2 AND id > ?3))
          ORDER BY seq ASC, id ASC
@@ -176,6 +176,13 @@ pub fn serve_group_history_page(
     let rows = stmt.query_map(params![conv_id, after_seq, after_id, limit as i64], |r| {
         let raw_kind: String = r.get(3)?;
         let raw_content: String = r.get(4)?;
+        // 「这条是机器人代发的」标记从本机这行的 `local_id` 里取（机器人消息在库里
+        // 就有这个标记）⇒ 新成员拉到的那一屏里机器人消息不会变成主人发的
+        // （用户 2026-12-03：实时消息与群历史两边看到的一样）。
+        let raw_local: Option<String> = r.get(8)?;
+        let bot = raw_local
+            .as_deref()
+            .and_then(crate::protocol::parse_bot_marker);
         Ok((
             r.get::<_, i64>(0)?,
             GroupHistoryItem {
@@ -187,6 +194,7 @@ pub fn serve_group_history_page(
                 ts: r.get(5)?,
                 seq: r.get(6)?,
                 mention_targets: decode_mention_targets(r.get::<_, Option<String>>(7)?),
+                bot,
             },
         ))
     })?;
@@ -357,7 +365,13 @@ pub fn apply_group_history_page(
             seq: item.seq,
             status: "delivered".to_string(),
             mention_targets: item.mention_targets.clone(),
-            local_id: None,
+            // 机器人代发标记同样要落（用户 2026-12-03：实时与群历史两边看到的一样）。
+            // 后缀用**源机那份 msg_id**：跨端一致 ⇒ 同一页被两台源机送来时，
+            // 本机 UNIQUE 索引会把重复那条挡掉（`insert_message_if_new` 幂等）。
+            local_id: item
+                .bot
+                .as_ref()
+                .map(|b| crate::protocol::bot_marker(b, &item.msg_id)),
         };
         let inserted = insert_message_if_new(conn, &rec)?;
         if item.seq > stats.max_seq {
@@ -611,6 +625,7 @@ mod group_history_db_tests {
         let page = GroupHistoryPage {
             items: vec![
                 GroupHistoryItem {
+                    bot: None,
                     msg_id: "s1".into(),
                     sender_id: "a".into(),
                     kind: "text".into(),
@@ -620,6 +635,7 @@ mod group_history_db_tests {
                     mention_targets: None,
                 },
                 GroupHistoryItem {
+                    bot: None,
                     msg_id: "s2".into(),
                     sender_id: "b".into(),
                     kind: "text".into(),
@@ -660,6 +676,7 @@ mod group_history_db_tests {
         let conn = mem();
         ensure_conversation(&conn, "group:g1", "group", "群", None).unwrap();
         let item = |id: &str, seq: i64, who: &str, text: &str| GroupHistoryItem {
+            bot: None,
             msg_id: id.into(),
             sender_id: who.into(),
             kind: "text".into(),
@@ -730,6 +747,7 @@ mod group_history_db_tests {
         let conn = mem();
         let page = GroupHistoryPage {
             items: vec![GroupHistoryItem {
+                bot: None,
                 msg_id: "s1".into(),
                 sender_id: "a".into(),
                 kind: "text".into(),
@@ -767,6 +785,7 @@ mod group_history_db_tests {
         let page = GroupHistoryPage {
             items: vec![
                 GroupHistoryItem {
+                    bot: None,
                     msg_id: "old".into(),
                     sender_id: "a".into(),
                     kind: "text".into(),
@@ -776,6 +795,7 @@ mod group_history_db_tests {
                     mention_targets: None,
                 },
                 GroupHistoryItem {
+                    bot: None,
                     msg_id: "new".into(),
                     sender_id: "a".into(),
                     kind: "text".into(),
@@ -805,6 +825,7 @@ mod group_history_db_tests {
     fn history_sync_recomputes_the_head_but_never_the_unread() {
         let conn = mem();
         let item = |msg_id: &str, kind: &str, content: &str, ts: i64, seq: i64| GroupHistoryItem {
+            bot: None,
             msg_id: msg_id.into(),
             sender_id: "a".into(),
             kind: kind.into(),
@@ -892,6 +913,7 @@ mod group_history_db_tests {
             items: rows
                 .into_iter()
                 .map(|(msg_id, kind, content, ts, seq)| GroupHistoryItem {
+                    bot: None,
                     msg_id: msg_id.into(),
                     sender_id: "a".into(),
                     kind: kind.into(),
@@ -1080,6 +1102,7 @@ mod group_history_db_tests {
         insert_recall(&conn, "group:g1", "s1", "a", 3).unwrap();
         let page = GroupHistoryPage {
             items: vec![GroupHistoryItem {
+                bot: None,
                 msg_id: "s1".into(),
                 sender_id: "a".into(),
                 kind: "text".into(),
@@ -1127,6 +1150,7 @@ mod group_history_db_tests {
         let conn = mem();
         set_clear_boundary(&conn, "g1", 100).unwrap();
         let mk = |msg_id: &str, seq: i64, kind: &str| GroupHistoryItem {
+            bot: None,
             msg_id: msg_id.into(),
             sender_id: "a".into(),
             kind: kind.into(),
@@ -1214,6 +1238,7 @@ mod group_history_db_tests {
         let conn = mem();
         let page = GroupHistoryPage {
             items: vec![GroupHistoryItem {
+                bot: None,
                 msg_id: "s1".into(),
                 sender_id: "a".into(),
                 kind: "text".into(),

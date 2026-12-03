@@ -392,12 +392,18 @@ pub(crate) async fn send_group_payload(
             db::get_friend(&dbc, id).map(|f| f.0)
         })
     });
+    // 「这条是机器人代发的」标记必须**过线**（用户 2026-12-03 实报：群成员看到的是主人发的，
+    // 只有主人自己看得出是机器人发的）。`local_id` 这个参数目前只承载机器人标记
+    // （机器人路径传 `bot[-md]:<id>#<unique>[#<name>]`，其余调用点传 None），
+    // 于是它就是"线上事实"的唯一来源 —— 解析与合成都在 protocol 层一处，不在这里另拼一份。
+    let bot = local_id.and_then(crate::protocol::parse_bot_marker);
     let plaintext = crate::protocol::gossip_plaintext_with_targets(
         kind,
         &content,
         mentions,
         targets.as_deref(),
         lang,
+        bot.as_ref(),
     );
     let sealed = crypto::seal_symmetric(&key, plaintext.as_bytes()).ok_or_else(|| {
         crate::error_codes::coded(crate::error_codes::E2EE_ENCRYPT_FAILED, "加密失败")

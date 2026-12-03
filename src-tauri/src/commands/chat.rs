@@ -915,6 +915,7 @@ pub async fn send_message(
         None,
         None,
         lang.as_deref(),
+        None,
     );
     let shared = s.identity.dh(&pubkey).ok_or_else(|| {
         crate::error_codes::coded(crate::error_codes::E2EE_ENCRYPT_FAILED, "密钥交换失败")
@@ -1182,6 +1183,7 @@ fn stored_lang_and_plaintext(
         None,
         None,
         lang.as_deref(),
+        None,
     );
     (lang, plaintext)
 }

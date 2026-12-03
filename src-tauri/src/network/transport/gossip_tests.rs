@@ -246,6 +246,7 @@ fn real_db_keeps_group_and_dm_conversations_isolated() {
     let page = GroupHistoryPage {
         items: vec![
             GroupHistoryItem {
+                bot: None,
                 msg_id: "h1".into(),
                 sender_id: "dev-a".into(),
                 kind: "text".into(),
@@ -255,6 +256,7 @@ fn real_db_keeps_group_and_dm_conversations_isolated() {
                 mention_targets: None,
             },
             GroupHistoryItem {
+                bot: None,
                 msg_id: "h2".into(),
                 sender_id: "dev-b".into(),
                 kind: "image".into(),

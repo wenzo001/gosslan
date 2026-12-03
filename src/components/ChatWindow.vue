@@ -64,6 +64,7 @@ import { recallTargetOf } from "@/utils/recall";
 import { shouldShowTimeDivider } from "@/utils/previewMetrics";
 import { activePopupKey } from "@/utils/popupRegistry";
 import { previewText } from "@/utils/messages";
+import { botNameFromMarker } from "@/utils/botMarker";
 import { reconcileRenderedMessages } from "@/utils/renderedMessages";
 import DangerBtn from "@/components/ui/DangerBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
@@ -791,12 +792,18 @@ const tasksOpen = ref(false);
 function botSenderOf(
   m: MessageRecord,
 ): { id: string; name: string; avatar: string | null; markdown: boolean } | null {
-  if (!isGroup.value || m.sender_id !== app.device?.device_id) return null;
+  // ⚠️ 这里**曾经**只认本机发的消息（`m.sender_id === app.device.device_id`）——
+  // 因为「这条是机器人发的」标记原先只落在主人本地的 `local_id` 里、**不进线格式**，
+  // 别人拿不到，于是群里其他人一律看成主人发的（用户 2026-12-03 实报：两边看到的不一样）。
+  // 2026-12-03 起标记随群消息过线（后端 `protocol::BotMark`），所以**每个接收端**
+  // 都认得出它 —— 机器人代发的消息在哪儿都是机器人发的。
+  if (!isGroup.value) return null;
   // ① 首选消息自带的持久标记（`bot:<botId>` / markdown 用 `bot-md:<botId>`）：
   //    机器人被删/退群后历史仍可归因，且富文本标记随消息走（与单聊机器人一致）。
   const lid = m.local_id ?? "";
   const isMd = lid.startsWith("bot-md:");
-  // 标记形如 `bot:<botId>#<eventId>`（eventId 只为保证 local_id 唯一）；旧记录没有 `#`。
+  // 标记形如 `bot:<botId>#<unique>[#<nameB64>]`（unique 只为保证 local_id 唯一）；
+  // 旧记录既没有 `#`，也没有名字段。
   const markerRaw = isMd ? lid.slice("bot-md:".length) : lid.startsWith("bot:") ? lid.slice("bot:".length) : null;
   const markerId = markerRaw ? markerRaw.split("#")[0] : null;
   // ② 兼容旧消息（没有持久标记）：退回正文前缀 `【机器人名】`。
@@ -808,8 +815,12 @@ function botSenderOf(
   const b = markerId
     ? groupBots.value.find((x) => x.botId === markerId)
     : groupBots.value.find((x) => x.name.trim() === name0);
-  // 名字：当前机器人 → 正文前缀（历史快照）→ 通用「机器人」。
-  const name = b?.name ?? (name0 || t("bot.listBadge"));
+  // 名字：**当前机器人** → 标记里的快照名 → 正文前缀（历史快照）→ 通用「机器人」。
+  // 快照名这一档是给**群友**准备的：机器人是主人的私产，他们本机没有它的资料，
+  // 少了这一档就只能看见一个泛泛的「机器人」，两端显示的名字就不一样
+  // （用户 2026-12-03：「应该是我和所有的群友看到的应该是一样的」）。
+  const markerName = markerRaw ? botNameFromMarker(markerRaw) : "";
+  const name = b?.name ?? (markerName || name0 || t("bot.listBadge"));
   // id 必须稳定（头像种子 + 分组键）：持久标记 > 当前记录 id > 历史名字派生（机器人已删时）。
   //    三种来源都加 `bot:` 前缀，复用既有头像/分组逻辑；历史名字派生对同一机器人恒定。
   const id = markerId ? `bot:${markerId}` : b ? `bot:${b.botId}` : `bot:name:${name0}`;

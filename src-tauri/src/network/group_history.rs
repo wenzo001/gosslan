@@ -1639,6 +1639,7 @@ mod group_history_engine_tests {
         let other = [8u8; 32];
         let page = GroupHistoryPage {
             items: vec![crate::protocol::GroupHistoryItem {
+                bot: None,
                 msg_id: "m1".into(),
                 sender_id: "a".into(),
                 kind: "text".into(),

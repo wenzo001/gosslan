@@ -540,12 +540,15 @@ pub fn guard_case_fixture_db(
         injections=[(
             # 锚点形状随 5.18.9 的 lang 参数一起搬（语义没变：都是「同一处 Encrypt 前的
             # 这两行」）；搬的时候同步跑了 --list，确认注入真能落到这两行上。
+            # ⚠️ 2026-12-03：机器人标记进了明文 ⇒ 这个函数多了第六个参数（`bot`），
+            # 锚点跟着搬一行（`None,`）；搬完必须再跑一次 --list 确认注入真能落下。
             """    let plaintext = crate::protocol::gossip_plaintext_with_targets(
         &kind,
         &content,
         None,
         None,
         lang.as_deref(),
+        None,
     );
     let shared = s.identity.dh(&pubkey).ok_or_else(|| {
         crate::error_codes::coded(crate::error_codes::E2EE_ENCRYPT_FAILED, "密钥交换失败")
@@ -556,6 +559,7 @@ pub fn guard_case_fixture_db(
         None,
         None,
         lang.as_deref(),
+        None,
     );
     let shared = crypto::shared_secret(&s.identity.x25519_secret, &pubkey).ok_or_else(|| {
         crate::error_codes::coded(crate::error_codes::E2EE_ENCRYPT_FAILED, "密钥交换失败")
