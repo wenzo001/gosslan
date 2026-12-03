@@ -425,6 +425,7 @@ test("机器人代发的标记必须过线：主人与群友看到的一样（20
   const read = (p: string) => readFileSync(join(repoRoot, p), "utf8");
   const protocol = read("src-tauri/src/protocol.rs");
   const win = read("src-tauri/src/commands/window.rs");
+  const rust = read("src-tauri/src/commands/bots.rs");
   const gossip = read("src-tauri/src/network/transport/gossip.rs");
   const historyDb = read("src-tauri/src/db/group_history.rs");
   const chat = read("src/components/ChatWindow.vue");
@@ -438,12 +439,23 @@ test("机器人代发的标记必须过线：主人与群友看到的一样（20
   // ② 发送侧：群消息明文里带上标记 —— 这就是「过线」的那一步。
   assert.ok(
     win.includes("crate::protocol::gossip_plaintext_with_targets(") &&
-      win.includes("crate::protocol::parse_bot_marker"),
+      /^\s*bot: Option<&crate::protocol::BotMark>,/m.test(win),
     "群消息内核没有把机器人标记写进加密明文",
   );
   assert.ok(
     protocol.includes('v["bot"] = serde_json::to_value(b)'),
     "明文构造里没有「bot」这一键（标记没过线）",
+  );
+  // ⚠️ 身份**不许**从 `local_id` 反推：它在群文件/提醒那条链上是**前端可控的入参**
+  // （`commands/group_files.rs` 的命令入参）⇒ 从它反推等于让任意成员都能把消息
+  // 伪装成「某个机器人发的」。标记只能来自发送侧代码路径（机器人投递那里显式传）。
+  assert.ok(
+    !win.includes("parse_bot_marker"),
+    "发送侧又从 local_id 反推机器人标记了（local_id 是客户端可控的入参 ⇒ 可被冒充）",
+  );
+  assert.ok(
+    rust.includes("Some(&bot_mark)"),
+    "机器人投递路径没有把标记显式传出去（标记就过不了线）",
   );
   // ③ 接收侧：落库时把标记写进 local_id（复用既有列，不改表结构）。
   assert.ok(

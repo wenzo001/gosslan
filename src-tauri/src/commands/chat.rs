@@ -556,7 +556,8 @@ pub async fn set_message_render(
             None,
             None,
             None,
-        )
+        None,
+             )
         .await?
     } else {
         send_message(state, peer, content, "render".to_string(), None, None).await?

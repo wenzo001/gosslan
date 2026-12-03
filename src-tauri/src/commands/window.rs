@@ -297,6 +297,14 @@ pub fn set_native_titlebar_buttons_hidden(_hidden: bool) {}
 /// 群消息发送内核；`local_id` 是前端乐观气泡的**持久本地 id**
 /// （服务端 `msg_id` 到达后列表 key 不换，见 DB v13→v14）。
 /// 非乐观路径（系统消息 / 任务 / 公告 / 回执…）传 `None`，由插入 SQL 回填 `msg_id`。
+/// 群消息发送内核。
+///
+/// ⚠️ 参数已经到 8 个（clippy 的上限是 7）⇒ 这里显式放行，**不是**无视：
+/// 后四个是同一类东西 ——「这条消息额外带了什么」（@ 名单 / 本地持久 id / 语言 / 机器人标记），
+/// 各占一个参数容易在调用点传错位置（`mentions` 与 `local_id` 都是 `Option`，传错了不报错、
+/// 只是消息内容不对）。真正的解法是把它们打包成一个结构体；那是一次纯重构，
+/// 与本次「让机器人标记过线」这件事分开做，别混在一次改动里。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_group_payload(
     s: &Arc<AppState>,
     group_id: &str,
@@ -305,6 +313,7 @@ pub(crate) async fn send_group_payload(
     mentions: Option<&[String]>,
     local_id: Option<&str>,
     lang: Option<&str>,
+    bot: Option<&crate::protocol::BotMark>,
 ) -> Result<MessageRecord, String> {
     // 窗口抖动只支持单聊：群侧没有"独立抖动"的产品语义，且旧成员会收到空 target 的
     // 普通强提醒。放在群发送内核最前面，所有入口一次挡住。
@@ -393,17 +402,17 @@ pub(crate) async fn send_group_payload(
         })
     });
     // 「这条是机器人代发的」标记必须**过线**（用户 2026-12-03 实报：群成员看到的是主人发的，
-    // 只有主人自己看得出是机器人发的）。`local_id` 这个参数目前只承载机器人标记
-    // （机器人路径传 `bot[-md]:<id>#<unique>[#<name>]`，其余调用点传 None），
-    // 于是它就是"线上事实"的唯一来源 —— 解析与合成都在 protocol 层一处，不在这里另拼一份。
-    let bot = local_id.and_then(crate::protocol::parse_bot_marker);
+    // 只有主人自己看得出是机器人发的）。
+    // ⚠️ 它只能来自**发送侧代码路径**（机器人投递那里显式传 `bot`），**不许**从 `local_id` 反推 ——
+    // `local_id` 在群文件/提醒那条链上是**前端可控的入参**（`commands/group_files.rs`），
+    // 从它反推等于让任意成员都能把消息伪装成「某个机器人发的」。
     let plaintext = crate::protocol::gossip_plaintext_with_targets(
         kind,
         &content,
         mentions,
         targets.as_deref(),
         lang,
-        bot.as_ref(),
+        bot,
     );
     let sealed = crypto::seal_symmetric(&key, plaintext.as_bytes()).ok_or_else(|| {
         crate::error_codes::coded(crate::error_codes::E2EE_ENCRYPT_FAILED, "加密失败")

@@ -1277,11 +1277,19 @@ async fn deliver_event(
                 md: entry.format == "markdown",
             };
             let bot_marker = bot_marker(&bot_mark, &entry.event_id);
-            let sent =
-                send_group_payload(s, &group_id, "text", content, None, Some(&bot_marker), None)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| format!("发进群失败：{e}"));
+            let sent = send_group_payload(
+                s,
+                &group_id,
+                "text",
+                content,
+                None,
+                Some(&bot_marker),
+                None,
+                Some(&bot_mark),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("发进群失败：{e}"));
             if sent.is_ok() {
                 // **只在真发出去之后**记去重标记；失败不留标记 ⇒ 重投能重试。
                 let sd = s.clone();
