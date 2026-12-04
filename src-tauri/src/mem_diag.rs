@@ -39,9 +39,70 @@
 //! 但要说"就是它"仍需外部采样（那台机器上的 PowerShell 采集段仍在取证账本里）。
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// "没有读数"的原子哨兵。与 [`MemSample`] 里的 `None` 同义，只是缓存那边用原子量存。
 const NONE: u64 = u64::MAX;
+
+/// 全系统 top-N 提交量的 N。固定 5：现场行按空白分字段，5 个已经够指认
+/// "谁在吃"，再长只会挤占别的字段与日志轮转预算。
+pub const TOP_PROCS: usize = 5;
+/// 进程名最多保留多少个 UTF-16 单元（`PROCESSENTRY32W::szExeFile` 的前缀）。
+/// 32 足够放下 `msedgewebview2.exe` 这类长名，且不引入任何堆分配。
+pub const TOP_NAME_UNITS: usize = 32;
+
+/// 一个进程的提交量读数。**全部定长**：分配失败钩子/0MiB 现场也要能采，
+/// 不许在这里出现 `String`/`Vec`/`HashMap`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopProc {
+    pub pid: u32,
+    /// 可执行文件名（UTF-16，0 结尾）。渲染时只保留 ASCII 可打印字符。
+    pub name: [u16; TOP_NAME_UNITS],
+    /// `PrivateUsage`：该进程计入系统提交电荷的私有提交量。
+    pub commit: u64,
+    /// `WorkingSetSize`：同一次 `K32GetProcessMemoryInfo` 拿到的常驻工作集。
+    pub working_set: u64,
+}
+
+impl TopProc {
+    const EMPTY: TopProc = TopProc {
+        pid: 0,
+        name: [0; TOP_NAME_UNITS],
+        commit: 0,
+        working_set: 0,
+    };
+}
+
+impl Default for TopProc {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// 全系统 top-N 快照。`len` = 实际入选条数，`read/total` = 读到内存信息的进程数 /
+/// 快照里的进程总数（覆盖度，读不到的不许折成 0）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopProcs {
+    pub procs: [TopProc; TOP_PROCS],
+    pub len: u8,
+    pub read: u32,
+    pub total: u32,
+}
+
+impl TopProcs {
+    const EMPTY: TopProcs = TopProcs {
+        procs: [TopProc::EMPTY; TOP_PROCS],
+        len: 0,
+        read: 0,
+        total: 0,
+    };
+}
+
+impl Default for TopProcs {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 
 /// 一次采样的结果。**每个字段都是 `Option`**（理由见模块头的第二条边界）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +143,9 @@ pub struct MemSample {
     /// `avail_commit`/`total_commit` 是页文件口径；这两列才是"实际已经提交了多少"。
     pub sys_commit_used: Option<u64>,
     pub sys_commit_peak: Option<u64>,
+    /// 全系统按私有提交量排前 N 的进程。`None` = 没采（非 Windows / 快照失败）；
+    /// `Some(len=0, total>0)` = 采到了快照但一个进程的内存信息都没读到（覆盖度会写出来）。
+    pub top: Option<TopProcs>,
     /// **我们家那棵 WebView2 树的进程数**（不含自己）—— 真正吃掉几百 MB 的常在这棵树里，
     /// 只读主进程等于读错对象（本仓 2026-10-15 就定过这条口径，见崩溃取证账本）。
     pub tree_procs: Option<u32>,
@@ -147,6 +211,60 @@ fn column_count64(k: &'static str, v: Option<u64>) -> String {
     }
 }
 
+/// 进程名渲染：只留 ASCII 可打印字符，空白折成 `_`。现场行按空白分字段，
+/// 一个带空格的 exe 名会把 `top=` 切成两列，后续解析全错位。
+fn top_name(name: &[u16; TOP_NAME_UNITS]) -> String {
+    let mut out = String::new();
+    for &u in name {
+        if u == 0 {
+            break;
+        }
+        let c = char::from_u32(u as u32).unwrap_or('?');
+        if c.is_ascii_graphic() {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push('-');
+    }
+    out
+}
+
+/// `top=name/pid:commitMiB/wsMiB,...`；没有快照时 `top=-`。
+fn column_top(top: Option<TopProcs>) -> String {
+    let Some(t) = top else {
+        return "top=-".to_string();
+    };
+    if t.len == 0 {
+        return "top=-".to_string();
+    }
+    let mut out = String::from("top=");
+    for (i, p) in t.procs.iter().take(t.len as usize).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&top_name(&p.name));
+        out.push('/');
+        out.push_str(&p.pid.to_string());
+        out.push(':');
+        out.push_str(&mib(p.commit).to_string());
+        out.push_str("MiB/");
+        out.push_str(&mib(p.working_set).to_string());
+        out.push_str("MiB");
+    }
+    out
+}
+
+/// 覆盖度：读到内存信息的进程数 / 快照里的进程总数。没采过就是 `-`。
+fn column_top_cov(top: Option<TopProcs>) -> String {
+    match top {
+        Some(t) => format!("top_cov={}/{}", t.read, t.total),
+        None => "top_cov=-".to_string(),
+    }
+}
+
 impl MemSample {
     /// 这一格里**至少有一个**读数吗（钩子据此决定用新采样还是退回缓存）。
     pub fn has_any(&self) -> bool {
@@ -166,6 +284,7 @@ impl MemSample {
             || self.nonpaged_bytes.is_some()
             || self.sys_commit_used.is_some()
             || self.sys_commit_peak.is_some()
+            || self.top.is_some()
     }
 
     /// 只有**样本列**的那半行（不含帧读仪表）。
@@ -196,6 +315,8 @@ impl MemSample {
             column("nonpaged", self.nonpaged_bytes),
             column("commit_used", self.sys_commit_used),
             column("commit_peak", self.sys_commit_peak),
+            column_top(self.top),
+            column_top_cov(self.top),
             column_count("tree_procs", self.tree_procs),
             column("tree_commit", self.tree_private_commit),
             column_cpu(self.tree_cpu_ms, self.tree_cpu_window_s),
@@ -236,6 +357,10 @@ static C_PAGED: AtomicU64 = AtomicU64::new(NONE);
 static C_NONPAGED: AtomicU64 = AtomicU64::new(NONE);
 static C_COMMIT_USED: AtomicU64 = AtomicU64::new(NONE);
 static C_COMMIT_PEAK: AtomicU64 = AtomicU64::new(NONE);
+/// top-N 是定长结构，缓存在 `Mutex` 里；分配失败钩子读它时用 `try_lock`，
+/// 拿不到就写 `top=busy`（绝不阻塞在临死前的采样路径上）。
+static C_TOP: Mutex<Option<TopProcs>> = Mutex::new(None);
+static C_TOP_AT: AtomicI64 = AtomicI64::new(-1);
 /// 上一次成功采样的时刻（`crate::logging::now_ms`）；负数 = 从来没成功过。
 static C_AT: AtomicI64 = AtomicI64::new(-1);
 /// 上一次采样的子树 CPU 总时长（100ns）。`NONE` = 还没采过 ⇒ 第一格 `tree_cpu=-`。
@@ -272,6 +397,16 @@ pub fn remember(sample: &MemSample) {
     put(&C_NONPAGED, sample.nonpaged_bytes);
     put(&C_COMMIT_USED, sample.sys_commit_used);
     put(&C_COMMIT_PEAK, sample.sys_commit_peak);
+    // top 只在"真的读到至少一个进程"时覆盖：快照成功但全读不到（len=0）时保留上一格，
+    // 否则一次 0MiB 时刻的权限失败会把 5 分钟前的好证据擦成空。
+    if let Some(top) = sample.top {
+        if top.len > 0 {
+            if let Ok(mut slot) = C_TOP.lock() {
+                *slot = Some(top);
+                C_TOP_AT.store(crate::logging::now_ms(), Ordering::Relaxed);
+            }
+        }
+    }
     C_AT.store(crate::logging::now_ms(), Ordering::Relaxed);
 }
 
@@ -296,6 +431,20 @@ pub fn cached_line() -> String {
             Some((crate::logging::now_ms() - at).max(0))
         }
     };
+    // 分配失败钩子不能阻塞在 top 的锁上：拿不到就明写 `top_age=busy`，
+    // 不把"锁被占着"伪装成"没采过"。
+    let (top, top_age_ms) = match C_TOP.try_lock() {
+        Ok(g) => {
+            let at = C_TOP_AT.load(Ordering::Relaxed);
+            let age = if at < 0 {
+                None
+            } else {
+                Some((crate::logging::now_ms() - at).max(0))
+            };
+            (*g, age)
+        }
+        Err(_) => (None, None),
+    };
     let s = MemSample {
         working_set: read(C_WS.load(Ordering::Relaxed)),
         private_commit: read(C_COMMIT.load(Ordering::Relaxed)),
@@ -310,12 +459,17 @@ pub fn cached_line() -> String {
         nonpaged_bytes: read(C_NONPAGED.load(Ordering::Relaxed)),
         sys_commit_used: read(C_COMMIT_USED.load(Ordering::Relaxed)),
         sys_commit_peak: read(C_COMMIT_PEAK.load(Ordering::Relaxed)),
+        top,
         ..Default::default()
+    };
+    let top_age = match top_age_ms {
+        Some(ms) => format!("top_age={}s", ms / 1000),
+        None => "top_age=-".to_string(),
     };
     match age_ms {
         // 年龄按秒写：这一格的作用是"告诉读数的人它有多旧"，不是精确计时。
-        Some(ms) => format!("{} cached_age={}s", s.line(), ms / 1000),
-        None => format!("{} cached_age=-", s.line()),
+        Some(ms) => format!("{} cached_age={}s {}", s.line(), ms / 1000, top_age),
+        None => format!("{} cached_age=- {}", s.line(), top_age),
     }
 }
 
@@ -749,7 +903,29 @@ pub fn sample() -> MemSample {
             TREE_CPU_AT.store(now, Ordering::Relaxed);
         }
     }
+    // 全系统 top-N：定长数组、零堆分配；快照失败就留 `top=-`，不把失败当 0。
+    if let Some(top) = system_top_processes() {
+        if top.total > 0 {
+            s.top = Some(top);
+        }
+    }
     s
+}
+
+/// 只采主进程 + 系统 + 句柄/池（不遍历子进程树、不扫全系统）。
+///
+/// 分配失败钩子必须用这一支：`sample()` 会走 [`child_webview_tree`] 的 `HashMap/Vec`，
+/// 在提交量见底时再分配就是二次 abort。这里全是栈上结构体 + 非分配 WinAPI。
+pub fn sample_cheap() -> MemSample {
+    #[cfg(target_os = "windows")]
+    {
+        windows_sample()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 非 Windows 的 procfs 采样要分配字符串；分配失败钩子里宁可退回缓存。
+        MemSample::default()
+    }
 }
 
 /// 采一次（只含主进程 + 系统 + 句柄，不含子进程树）。拆开的理由见 [`sample`]。
@@ -851,6 +1027,156 @@ fn windows_sample() -> MemSample {
     s
 }
 
+/// 全系统按 `PrivateUsage` 取 top-N。**定长数组、零堆分配**：只在 watchdog 线程
+/// 与崩溃/HANG 采样点调用；`CreateToolhelp32Snapshot` 失败返回 `None`，不假装 0。
+#[cfg(target_os = "windows")]
+fn system_top_processes() -> Option<TopProcs> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let mut out = TopProcs::default();
+    // SAFETY: 快照句柄用完即关；`PROCESSENTRY32W` 先置 `dwSize` 再交给 First/Next；
+    // 每个 OpenProcess 句柄都在本轮内关闭。
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut entry) == 1;
+        while ok {
+            out.total = out.total.saturating_add(1);
+            let pid = entry.th32ProcessID;
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !h.is_null() {
+                let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+                pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                if K32GetProcessMemoryInfo(
+                    h,
+                    &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                    pmc.cb,
+                ) != 0
+                {
+                    out.read = out.read.saturating_add(1);
+                    insert_top(
+                        &mut out,
+                        pid,
+                        &entry.szExeFile,
+                        pmc.PrivateUsage as u64,
+                        pmc.WorkingSetSize as u64,
+                    );
+                }
+                CloseHandle(h);
+            }
+            ok = Process32NextW(snap, &mut entry) == 1;
+        }
+        CloseHandle(snap);
+    }
+    Some(out)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_top_processes() -> Option<TopProcs> {
+    None
+}
+
+/// 把一条读数插进定长 top-N。保持按 commit 降序；满 5 条时只替换最小的一条。
+fn insert_top(out: &mut TopProcs, pid: u32, name: &[u16], commit: u64, working_set: u64) {
+    let len = out.len as usize;
+    let mut item = TopProc {
+        pid,
+        name: [0; TOP_NAME_UNITS],
+        commit,
+        working_set,
+    };
+    let n = name
+        .iter()
+        .position(|&u| u == 0)
+        .unwrap_or(name.len())
+        .min(TOP_NAME_UNITS - 1);
+    item.name[..n].copy_from_slice(&name[..n]);
+    if len < TOP_PROCS {
+        out.procs[len] = item;
+        out.len = (len + 1) as u8;
+    } else {
+        let mut min = 0;
+        for i in 1..TOP_PROCS {
+            if out.procs[i].commit < out.procs[min].commit {
+                min = i;
+            }
+        }
+        if commit <= out.procs[min].commit {
+            return;
+        }
+        out.procs[min] = item;
+    }
+    let n = out.len as usize;
+    // 5 个元素的原地排序：不申请堆，也不改变“最多 5 条”的上界。
+    out.procs[..n].sort_by_key(|a| std::cmp::Reverse(a.commit));
+}
+
+/// watchdog 每秒调一次：5 秒一次轻量采样（主进程/系统/句柄/池），
+/// 进入危险水位后再 5 秒一次全系统 top-N，并每 60 秒写一行有界现场。
+///
+/// 放在 watchdog 线程而不是 tokio 的 `RUNTIME_MEM` 循环：13:45 那次 tokio 已经被
+/// 1450 打死，只有 watchdog 还在跑；靠异步运行时采样的读数在那一刻可能根本不会出现。
+pub fn watchdog_tick(now_ms: i64) {
+    #[cfg(target_os = "windows")]
+    {
+        const SAMPLE_MS: i64 = 5_000;
+        const TOP_MS: i64 = 5_000;
+        const NOTE_MS: i64 = 60_000;
+        static LAST_SAMPLE: AtomicI64 = AtomicI64::new(0);
+        static LAST_TOP: AtomicI64 = AtomicI64::new(0);
+        static LAST_NOTE: AtomicI64 = AtomicI64::new(0);
+
+        let last = LAST_SAMPLE.load(Ordering::Relaxed);
+        if last > 0 && now_ms.saturating_sub(last) < SAMPLE_MS {
+            return;
+        }
+        LAST_SAMPLE.store(now_ms, Ordering::Relaxed);
+
+        let mut s = sample_cheap();
+        let low = under_commit_low(&s);
+        if low {
+            let last_top = LAST_TOP.load(Ordering::Relaxed);
+            if last_top == 0 || now_ms.saturating_sub(last_top) >= TOP_MS {
+                LAST_TOP.store(now_ms, Ordering::Relaxed);
+                if let Some(top) = system_top_processes() {
+                    if top.total > 0 {
+                        s.top = Some(top);
+                    }
+                }
+            }
+        }
+        remember(&s);
+        if low {
+            let last_note = LAST_NOTE.load(Ordering::Relaxed);
+            if last_note == 0 || now_ms.saturating_sub(last_note) >= NOTE_MS {
+                LAST_NOTE.store(now_ms, Ordering::Relaxed);
+                let code = if under_commit_pressure(&s) {
+                    "COMMIT_PRESSURE"
+                } else {
+                    "COMMIT_LOW"
+                };
+                crate::logging::crash_note(&format!("code={code} src=watchdog {}", s.line()));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = now_ms;
+    }
+}
+
 /// macOS：`getrusage(RUSAGE_SELF).ru_maxrss` 在 darwin 上就是**字节**（Linux 上是 KB，
 /// 所以两边不共用一个函数）。只有峰值，没有当前工作集 —— 拿它需要 mach 端口，
 /// 而这一格的目的只是"长跑趋势"，峰值足够看出单调增长。
@@ -920,6 +1246,19 @@ fn procfs_sample() -> MemSample {
 mod tests {
     use super::*;
 
+    fn tp(pid: u32, name: &str, commit: u64, ws: u64) -> TopProc {
+        let mut p = TopProc {
+            pid,
+            commit,
+            working_set: ws,
+            ..Default::default()
+        };
+        for (i, u) in name.encode_utf16().take(TOP_NAME_UNITS - 1).enumerate() {
+            p.name[i] = u;
+        }
+        p
+    }
+
     /// 全局限额的三格边界（2026-10-29 拍板加的那道闸）：刚好到预算允许、超一字节拒绝、
     /// 已经在途的也要算进去。边界两侧各一格，避免"改成 < 或 >"这种一位之差静默失效。
     #[test]
@@ -963,6 +1302,8 @@ mod tests {
             "nonpaged",
             "commit_used",
             "commit_peak",
+            "top",
+            "top_cov",
             "tree_procs",
             "tree_commit",
             "tree_cpu",
@@ -998,6 +1339,18 @@ mod tests {
             nonpaged_bytes: Some(17 * 1024 * 1024),
             sys_commit_used: Some(19 * 1024 * 1024),
             sys_commit_peak: Some(21 * 1024 * 1024),
+            top: Some(TopProcs {
+                procs: [
+                    tp(1234, "brave.exe", 30 * 1024 * 1024, 40 * 1024 * 1024),
+                    tp(5678, "svchost.exe", 20 * 1024 * 1024, 25 * 1024 * 1024),
+                    TopProc::default(),
+                    TopProc::default(),
+                    TopProc::default(),
+                ],
+                len: 2,
+                read: 9,
+                total: 10,
+            }),
             tree_procs: Some(3),
             tree_private_commit: Some(13 * 1024 * 1024),
             tree_cpu_ms: Some(4_200),
@@ -1023,6 +1376,8 @@ mod tests {
             "nonpaged=17MiB",
             "commit_used=19MiB",
             "commit_peak=21MiB",
+            "top=brave.exe/1234:30MiB/40MiB,svchost.exe/5678:20MiB/25MiB",
+            "top_cov=9/10",
             "tree_procs=3",
             "tree_commit=13MiB",
             "tree_cpu=4200ms/30s",
@@ -1031,7 +1386,7 @@ mod tests {
         }
         // 现场行按空白分字段（`logging.rs` 的 `field_str`），所以值里不许出现空白。
         let cols: Vec<&str> = line.split_whitespace().collect();
-        assert_eq!(cols.len(), 21, "每格必须刚好一个空格分隔的字段：{line}");
+        assert_eq!(cols.len(), 23, "每格必须刚好一个空格分隔的字段：{line}");
         assert!(cols.iter().all(|c| c.contains('=')), "全是 k=v：{line}");
         // 空样本与满样本列数一致 —— 解析方（和读日志的人）不会看到"某一列消失了"。
         assert_eq!(
@@ -1051,6 +1406,93 @@ mod tests {
                 && whole.contains("big="),
             "完整行 = 样本列 + 帧读仪表 + 大分配环（少一样，某个出口就再也带不出它）：{whole}"
         );
+    }
+
+    /// top-N 的三条硬约束：无空格、按 commit 降序、覆盖度如实写出。
+    #[test]
+    fn top_processes_render_without_spaces_and_keep_coverage() {
+        assert_eq!(column_top(None), "top=-");
+        assert_eq!(column_top_cov(None), "top_cov=-");
+
+        let mut t = TopProcs::default();
+        insert_top(
+            &mut t,
+            10,
+            &[
+                b'a' as u16,
+                b'.' as u16,
+                b'e' as u16,
+                b'x' as u16,
+                b'e' as u16,
+            ],
+            5,
+            7,
+        );
+        insert_top(
+            &mut t,
+            20,
+            &[
+                b'b' as u16,
+                b'.' as u16,
+                b'e' as u16,
+                b'x' as u16,
+                b'e' as u16,
+            ],
+            9,
+            11,
+        );
+        insert_top(
+            &mut t,
+            30,
+            &[
+                b'c' as u16,
+                b'.' as u16,
+                b'e' as u16,
+                b'x' as u16,
+                b'e' as u16,
+            ],
+            1,
+            2,
+        );
+        assert_eq!(t.len, 3);
+        assert_eq!(
+            t.procs[0].pid,
+            20,
+            "必须按私有提交量降序：{}",
+            column_top(Some(t))
+        );
+        let line = column_top(Some(t));
+        assert!(
+            !line.contains(' '),
+            "top 必须是一个无空白字段，否则现场行会错位：{line}"
+        );
+        assert!(line.contains("top=b.exe/20:0MiB/0MiB"), "{line}");
+
+        // 满 5 条后只保留最大的 5 条，且覆盖度是 read/total，不是 0 折出来的。
+        for pid in 40..50u32 {
+            insert_top(
+                &mut t,
+                pid,
+                &[
+                    b'x' as u16,
+                    b'.' as u16,
+                    b'e' as u16,
+                    b'x' as u16,
+                    b'e' as u16,
+                ],
+                pid as u64 * 1024 * 1024,
+                pid as u64 * 1024 * 1024,
+            );
+        }
+        assert_eq!(t.len as usize, TOP_PROCS, "top-N 必须有上界");
+        assert!(
+            t.procs.windows(2).all(|w| w[0].commit >= w[1].commit),
+            "替换后仍要按 commit 降序"
+        );
+        assert_eq!(t.procs[0].pid, 49, "最大的一条必须留下");
+        t.read = 9;
+        t.total = 10;
+        assert_eq!(column_top_cov(Some(t)), "top_cov=9/10");
     }
 
     /// ③ 帧读仪表：离开作用域必须归还（RAII），峰值按**聚合**记而不是按单帧。

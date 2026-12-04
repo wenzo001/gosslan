@@ -435,6 +435,10 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
             continue;
         }
 
+        // ---- 提交压力采样：放在 watchdog 线程，tokio 被 1450 打死时这一路仍在跑 ----
+        // 5 秒一次轻量读数；危险水位下再 5 秒一次全系统 top-N，并每 60 秒写一行现场。
+        crate::mem_diag::watchdog_tick(now);
+
         // ---- 主线程探针：一次只挂一个，避免主线程恢复时堆满事件队列 ----
         // 非 db 锁的超阈值事件由本线程**唯一**落盘：没有这个读者，事件环只进不出，
         // 卡住时"内存里有证据、日志里没有"（与 `db_hold` 唯一读者同一条纪律）。
