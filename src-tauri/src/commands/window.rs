@@ -472,30 +472,31 @@ pub(crate) async fn send_group_payload(
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
-        db::insert_message(&tx, &rec).map_err(|e| {
+        let projection = if crate::protocol::is_non_notifying_kind(kind) {
+            // 静默事件与系统提示不改会话预览 —— 否则「自己回了个表情」会把会话列表摘要
+            // 变成一段 JSON。会话行仍要确保存在。
+            db::ConversationProjection::Ensure {
+                kind: "group",
+                name: group_name.clone(),
+                avatar: None,
+            }
+        } else {
+            db::ConversationProjection::Touch {
+                kind: "group",
+                name: group_name.clone(),
+                avatar: None,
+                preview: preview.clone(),
+                unread_inc: 0,
+            }
+        };
+        // 消息 + 会话投影走**同一个入口**（F4）—— 群成员队列行在同一笔事务里，
+        // 三件事要么一起成、要么一起不成。
+        db::persist_message_and_project_in_tx(&tx, &rec, &projection).map_err(|e| {
             crate::error_codes::coded(
                 crate::error_codes::SEND_LOCAL_WRITE_FAILED,
                 format!("消息写入失败：{e}"),
             )
         })?;
-        if crate::protocol::is_non_notifying_kind(kind) {
-            // 静默事件与系统提示不改会话预览 —— 否则「自己回了个表情」会把会话列表摘要
-            // 变成一段 JSON。会话行仍要确保存在。
-            db::ensure_conversation(&tx, &conv_id, "group", &group_name, None).map_err(|e| {
-                crate::error_codes::coded(
-                    crate::error_codes::SEND_LOCAL_WRITE_FAILED,
-                    format!("会话写入失败：{e}"),
-                )
-            })?;
-        } else {
-            db::touch_conversation(&tx, &conv_id, "group", &group_name, None, &preview, 0)
-                .map_err(|e| {
-                    crate::error_codes::coded(
-                        crate::error_codes::SEND_LOCAL_WRITE_FAILED,
-                        format!("会话写入失败：{e}"),
-                    )
-                })?;
-        }
         for member in &outbox_members {
             if member == &s.device_id {
                 continue;

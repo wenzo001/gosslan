@@ -2208,39 +2208,34 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                             );
                         }
                     }
-                    let inserted =
-                        db::insert_message_if_new_with_mention_receipt(&dbc, &rec, mentions_me);
-                    if announced_on(&inserted) {
-                        // 时钟推进与静默**无关**，必须照常：漏掉它本机后续 seq 会落后，
-                        // 之后自己发的消息会排到历史前面。
-                        if let Err(e) = db::observe_clock(&dbc, &conv_id, seq) {
-                            crate::logging::log_write_failure(&state.logger, "observe_clock", e);
+                    // 落库 + @ 落点 + 会话投影 **同一事务**（F4）：
+                    // 三件事必须一起成或一起不成 —— 否则会出现
+                    // 「消息在库但 @ 落点没写」（@ 提醒丢失）或
+                    // 「消息在库但会话摘要/未读停在旧值」（未读永久偏差）。
+                    let projection = if crate::protocol::is_non_notifying_kind(&kind) {
+                        // 静默事件（表情回应/撤回）与系统提示都不计未读、不改会话预览 ——
+                        // 否则「回个表情」或「X 加入了群聊」会把会话顶到列表最前并弹通知。
+                        // 但会话行必须存在，前端要靠它把事件归属到正确的会话。
+                        db::ConversationProjection::Ensure {
+                            kind: conv_kind,
+                            name: name.clone(),
+                            avatar: None,
                         }
-                        if crate::protocol::is_non_notifying_kind(&kind) {
-                            // 静默事件（表情回应/撤回）与系统提示都不计未读、不改会话预览 ——
-                            // 否则「回个表情」或「X 加入了群聊」会把会话顶到列表最前并弹通知。
-                            // 但会话行必须存在，前端要靠它把事件归属到正确的会话。
-                            if let Err(e) =
-                                db::ensure_conversation(&dbc, &conv_id, conv_kind, &name, None)
-                            {
-                                crate::logging::log_write_failure(
-                                    &state.logger,
-                                    "ensure_conversation",
-                                    e,
-                                );
-                            }
-                        } else {
-                            if let Err(e) = db::touch_conversation(
-                                &dbc, &conv_id, conv_kind, &name, None, &preview, 1,
-                            ) {
-                                crate::logging::log_write_failure(
-                                    &state.logger,
-                                    "touch_conversation",
-                                    e,
-                                );
-                            }
+                    } else {
+                        db::ConversationProjection::Touch {
+                            kind: conv_kind,
+                            name: name.clone(),
+                            avatar: None,
+                            preview: preview.clone(),
+                            unread_inc: 1,
                         }
-                    }
+                    };
+                    let inserted = db::persist_message_and_project_with_mention_receipt(
+                        &dbc,
+                        &rec,
+                        mentions_me,
+                        &projection,
+                    );
                     (rec, inserted)
                 };
                 let receipt_ok = match &inserted {

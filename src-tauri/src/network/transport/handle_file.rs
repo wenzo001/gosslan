@@ -626,6 +626,12 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                             format!("code=CONTENT_PULL_REFOLDED transfer={transfer_id}（本机发起的补拉，不另落私聊卡片）"),
                         );
                     }
+                    // 昵称在**取 db 锁之前**解析：`resolve_nickname` 内部自己会取一次 db 锁
+                    // （查好友表），而 `Mutex` 不可重入 —— 持有 db 锁时调它会死锁。
+                    // 这就是原来"落库 → drop(dbc) → 解析昵称 → 再取锁 → 投影"那条链路的由来，
+                    // 也正是它让落库与投影**没法落在同一个事务里**的原因。
+                    // 提前到锁外解析，两件事就能一起原子完成。
+                    let nm = resolve_nickname(state, &sender_id);
                     let rec = {
                         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                         let subtype = file::classify_file_subtype(&name);
@@ -674,35 +680,27 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                             local_id: None,
                         };
                         if !refold {
+                            // 落库 + 会话投影 **同一事务**（F4）。
                             // 落库失败必须留痕（审计 2026-10-16）：吞掉后界面没这张文件卡、日志无痕。
-                            if let Err(e) = db::insert_message(&dbc, &rec) {
+                            let preview = if sticker {
+                                "[表情]".to_string()
+                            } else if kind == "image" {
+                                "[图片]".to_string()
+                            } else {
+                                format!("[文件] {name}")
+                            };
+                            let projection = db::ConversationProjection::Touch {
+                                kind: "single",
+                                name: nm.clone(),
+                                avatar: None,
+                                preview,
+                                unread_inc: 1,
+                            };
+                            if let Err(e) = db::persist_message_and_project(&dbc, &rec, &projection) {
                                 state.logger.error(
                                     "file",
                                     format!("单聊文件卡片落库失败 msg={}：{e}", rec.msg_id),
                                 );
-                            }
-                        }
-                        drop(dbc);
-                        let nm = resolve_nickname(state, &sender_id);
-                        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                        let preview = if sticker {
-                            "[表情]".to_string()
-                        } else if kind == "image" {
-                            "[图片]".to_string()
-                        } else {
-                            format!("[文件] {name}")
-                        };
-                        if !refold {
-                            if let Err(e) = db::touch_conversation(
-                                &dbc,
-                                &sender_id,
-                                "single",
-                                &nm,
-                                None,
-                                &preview,
-                                1,
-                            ) {
-                                crate::logging::log_write_failure(&state.logger, "touch_conversation", e);
                             }
                         }
                         rec

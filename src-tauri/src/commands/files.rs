@@ -1863,16 +1863,19 @@ async fn send_file(
                 format!("本机没能写入文件消息：{e}"),
             )
         })?;
-        db::insert_message(&tx, &rec).map_err(|e| {
+        // 消息 + 会话投影走**同一个入口**（F4）：与 file_transfers 记录在同一笔事务里，
+        // 要么一起成、要么一起不成。
+        let projection = db::ConversationProjection::Touch {
+            kind: "single",
+            name: nm.clone(),
+            avatar: None,
+            preview: preview.clone(),
+            unread_inc: 0,
+        };
+        db::persist_message_and_project_in_tx(&tx, &rec, &projection).map_err(|e| {
             crate::error_codes::coded(
                 crate::error_codes::SEND_LOCAL_WRITE_FAILED,
                 format!("本机没能写入文件消息：{e}"),
-            )
-        })?;
-        db::touch_conversation(&tx, &friend_id, "single", &nm, None, &preview, 0).map_err(|e| {
-            crate::error_codes::coded(
-                crate::error_codes::SEND_LOCAL_WRITE_FAILED,
-                format!("本机没能更新会话摘要：{e}"),
             )
         })?;
         // 先建立 file_transfers 记录，前端刷新传输列表后能立刻拿到进度条载体。

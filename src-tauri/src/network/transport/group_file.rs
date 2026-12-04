@@ -819,10 +819,23 @@ fn create_group_file_receive_bubble(
     };
     {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        // 落库 + 会话投影 **同一事务**（F4）。
         // 落库失败必须留痕（审计 2026-10-16）：这一格是"卡片类"消息，吞掉后界面没有那张卡
         // 而日志一字不记 ⇒ 现场无从归因。不改行为：仍然继续往下走（文件已在盘上是事实），
         // 只是不再静默。
-        let inserted = match db::insert_message_if_new(&dbc, &rec) {
+        // ⚠️ 未读只在**真的插入新行**时 +1。本函数现在被两条入口调用（fan-out 的
+        // `attempt=None` pre-Offer 与 dispatch 的带轮次 Offer），无条件 touch 会让
+        // 同一个群文件把群未读 +2，重试每轮再 +1（标准轴审查 2026-10-21 的回归）。
+        // —— 这一点现在由 db 层入口按"本次是否真插入"裁决，调用点不再自己判断。
+        let preview = if sticker { "[表情]".to_string() } else { format!("[群文件] {name}") };
+        let projection = db::ConversationProjection::Touch {
+            kind: "group",
+            name: name.to_string(),
+            avatar: None,
+            preview,
+            unread_inc: 1,
+        };
+        let inserted = match db::persist_message_and_project(&dbc, &rec, &projection) {
             Ok(inserted) => inserted,
             Err(e) => {
                 state.logger.error(
@@ -832,23 +845,7 @@ fn create_group_file_receive_bubble(
                 false
             }
         };
-        // ⚠️ 未读只在**真的插入新行**时 +1。本函数现在被两条入口调用（fan-out 的
-        // `attempt=None` pre-Offer 与 dispatch 的带轮次 Offer），无条件 touch 会让
-        // 同一个群文件把群未读 +2，重试每轮再 +1（标准轴审查 2026-10-21 的回归）。
-        if inserted {
-            let preview = if sticker { "[表情]".to_string() } else { format!("[群文件] {name}") };
-            if let Err(e) = db::touch_conversation(
-                &dbc,
-                &format!("group:{group_id}"),
-                "group",
-                name,
-                None,
-                &preview,
-                1,
-            ) {
-                crate::logging::log_write_failure(&state.logger, "touch_conversation", e);
-            }
-        }
+        let _ = inserted;
     }
     // 重复 Offer 也重发一次（幂等 upsert）：重试时让前端把气泡从 failed 刷回 sending。
     let _ = state.app.emit("message-received", &rec);

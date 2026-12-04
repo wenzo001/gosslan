@@ -491,8 +491,29 @@ pub(crate) async fn send_group_file_impl(
         };
         {
             let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            // 落库 + 会话投影 **同一事务**（F4）。
             // 落库失败必须留痕（审计 2026-10-16）：公告卡片没落库而日志无痕 ⇒ 用户只看见"发不出去/没公告"。
-            if let Err(e) = db::insert_message(&dbc, &rec) {
+            let preview = if sticker {
+                "[表情]".to_string()
+            } else if kind == "image" {
+                "[图片]".to_string()
+            } else {
+                format!("[群文件] {name}")
+            };
+            // INV-EXCEPTION: INV-P36 — 这里折成空群名是安全的：下游 `db/conversations.rs` 对
+            // `kind=='group'` 先从 `groups` 表查真名，UPDATE 分支再用 `CASE WHEN` 保住原会话名
+            // ⇒ 这一次折叠写不坏会话行（逐行复读确认，理由登记在 `docs/protocol-invariants.md`）。
+            let group_name = db::get_group(&dbc, &group_id)
+                .map(|g| g.name)
+                .unwrap_or_default();
+            let projection = db::ConversationProjection::Touch {
+                kind: "group",
+                name: group_name,
+                avatar: None,
+                preview,
+                unread_inc: 0,
+            };
+            if let Err(e) = db::persist_message_and_project(&dbc, &rec, &projection) {
                 s.logger.error(
                     "group",
                     format!("群公告卡片落库失败 msg={}：{e}", rec.msg_id),
@@ -510,30 +531,6 @@ pub(crate) async fn send_group_file_impl(
                 0.0,
             ) {
                 crate::logging::log_write_failure(&s.logger, "upsert_transfer", e);
-            }
-            // INV-EXCEPTION: INV-P36 — 这里折成空群名是安全的：下游 `db/conversations.rs` 对
-            // `kind=='group'` 先从 `groups` 表查真名，UPDATE 分支再用 `CASE WHEN` 保住原会话名
-            // ⇒ 这一次折叠写不坏会话行（逐行复读确认，理由登记在 `docs/protocol-invariants.md`）。
-            let group_name = db::get_group(&dbc, &group_id)
-                .map(|g| g.name)
-                .unwrap_or_default();
-            let preview = if sticker {
-                "[表情]".to_string()
-            } else if kind == "image" {
-                "[图片]".to_string()
-            } else {
-                format!("[群文件] {name}")
-            };
-            if let Err(e) = db::touch_conversation(
-                &dbc,
-                &format!("group:{group_id}"),
-                "group",
-                &group_name,
-                None,
-                &preview,
-                0,
-            ) {
-                crate::logging::log_write_failure(&s.logger, "touch_conversation", e);
             }
         }
         let _ = s.app.emit("message-received", &rec);

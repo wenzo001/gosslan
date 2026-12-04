@@ -658,15 +658,20 @@ fn pin_lang_if_code(
     Ok(())
 }
 
-/// 1:1 发送的本机落库（消息 + 可靠队列 + 显式语言，同一把 db 锁）。
+/// 1:1 发送的本机落库（消息 + 可靠队列 + 显式语言 + 会话投影，同一把 db 锁）。
+///
+/// ⚠️ 会话投影必须与消息/队列**同一事务**（F4）：原来投影是第二次独立写，
+/// 失败时会向用户报「发送失败」但消息其实已经落库并已进队列 ⇒ 用户重发就变重复消息。
+/// 现在三件事一起成或一起不成。
 fn persist_outgoing(
     conn: &rusqlite::Connection,
     rec: &MessageRecord,
     peer_id: &str,
     payload: &str,
     lang: Option<&str>,
+    projection: &db::ConversationProjection,
 ) -> rusqlite::Result<()> {
-    db::insert_message_and_outbox(conn, rec, peer_id, payload)?;
+    db::insert_message_and_outbox(conn, rec, peer_id, payload, projection)?;
     pin_lang_if_code(conn, rec, lang)
 }
 
@@ -1003,33 +1008,36 @@ pub async fn send_message(
     })?;
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        persist_outgoing(&dbc, &rec, &friend_id, &payload, lang.as_deref()).map_err(|e| {
-            crate::error_codes::coded(
-                crate::error_codes::SEND_LOCAL_WRITE_FAILED,
-                format!("消息写入失败：{e}"),
-            )
-        })?;
-        if crate::protocol::is_non_notifying_kind(&kind) {
+        // 会话投影与消息/队列**同一事务**（F4）：投影失败 ⇒ 整笔回滚 ⇒
+        // 既不会"提示发送失败但消息其实已发"（重发变重复消息），
+        // 也不会留下"消息在、会话摘要/未读停在旧值"的半状态。
+        let projection = if crate::protocol::is_non_notifying_kind(&kind) {
             // 静默事件（表情回应…）不改预览、不顶会话 —— 与群内核同一条例
             // （commands/window.rs 里那条）。漏掉它的症状不是报错，是"回个表情把这条会话
             // 顶到列表最前、摘要变成一段 JSON"，所以必须在这里分叉而不是在前端过滤。
             // 会话行仍要确保存在：本机可能从没在这条会话里发过内容（例如先回应对端最后一条）。
-            db::ensure_conversation(&dbc, &friend_id, "single", &name, None).map_err(|e| {
+            db::ConversationProjection::Ensure {
+                kind: "single",
+                name: name.clone(),
+                avatar: None,
+            }
+        } else {
+            db::ConversationProjection::Touch {
+                kind: "single",
+                name: name.clone(),
+                avatar: None,
+                preview: preview.clone(),
+                unread_inc: 0,
+            }
+        };
+        persist_outgoing(&dbc, &rec, &friend_id, &payload, lang.as_deref(), &projection).map_err(
+            |e| {
                 crate::error_codes::coded(
                     crate::error_codes::SEND_LOCAL_WRITE_FAILED,
-                    format!("会话写入失败：{e}"),
+                    format!("消息写入失败：{e}"),
                 )
-            })?;
-        } else {
-            db::touch_conversation(&dbc, &friend_id, "single", &name, None, &preview, 0).map_err(
-                |e| {
-                    crate::error_codes::coded(
-                        crate::error_codes::SEND_LOCAL_WRITE_FAILED,
-                        format!("会话写入失败：{e}"),
-                    )
-                },
-            )?;
-        }
+            },
+        )?;
     }
 
     // 显式语言已在 `persist_outgoing` 里随消息一次落库；这里只补前端事件。
@@ -1973,6 +1981,18 @@ mod send_lang_persistence_tests {
         conn
     }
 
+    /// 落库测试用的会话投影（静默形状：只确保会话行存在，不动未读/预览）。
+    ///
+    /// 这些用例验的是**语言落库**这条线，顶不顶会话不在断言范围内；
+    /// 用静默形状就不会把会话摘要卷进来，让"lang 有没有落库"保持干净。
+    fn test_projection() -> db::ConversationProjection {
+        db::ConversationProjection::Ensure {
+            kind: "single",
+            name: "peer-a".into(),
+            avatar: None,
+        }
+    }
+
     fn rec(msg_id: &str, kind: &str, seq: i64, status: &str) -> MessageRecord {
         MessageRecord {
             id: 0,
@@ -1996,7 +2016,7 @@ mod send_lang_persistence_tests {
     fn hold_branch_persists_lang_roundtrip() {
         let conn = db();
         let r = rec("m-hold", "code", 7, "sending");
-        persist_outgoing(&conn, &r, "peer-a", "{}", Some("rust")).unwrap();
+        persist_outgoing(&conn, &r, "peer-a", "{}", Some("rust"), &test_projection()).unwrap();
         assert_eq!(
             db::get_message_render_lang(&conn, "m-hold").as_deref(),
             Some("rust")
@@ -2020,7 +2040,7 @@ mod send_lang_persistence_tests {
     fn resend_carries_stored_lang() {
         let conn = db();
         let r = rec("m-resend", "code", 9, "failed");
-        persist_outgoing(&conn, &r, "peer-a", "{}", Some("rust")).unwrap();
+        persist_outgoing(&conn, &r, "peer-a", "{}", Some("rust"), &test_projection()).unwrap();
         let (lang, plaintext) = stored_lang_and_plaintext(&conn, &r);
         assert_eq!(lang.as_deref(), Some("rust"));
         assert!(
@@ -2034,7 +2054,7 @@ mod send_lang_persistence_tests {
     fn text_message_never_pins_lang() {
         let conn = db();
         let r = rec("m-text", "text", 1, "sent");
-        persist_outgoing(&conn, &r, "peer-a", "{}", Some("rust")).unwrap();
+        persist_outgoing(&conn, &r, "peer-a", "{}", Some("rust"), &test_projection()).unwrap();
         assert_eq!(db::get_message_render_lang(&conn, "m-text"), None);
     }
 }

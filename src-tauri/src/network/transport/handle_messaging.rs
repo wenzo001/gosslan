@@ -243,25 +243,28 @@ async fn handle_messaging_arm(state: &Arc<AppState>, peer_id: &str, msg: Message
                     mention_targets: None,
                     local_id: None,
                 };
-                let inserted = db::insert_message_if_new(&dbc, &rec);
-                if announced_on(&inserted) {
-                    // 与群聊分支同一套口径：时钟照常推进，静默类不计未读/不改预览。
-                    if let Err(e) = db::observe_clock(&dbc, &from, seq) {
-                        crate::logging::log_write_failure(&state.logger, "observe_clock", e);
+                // 落库 + 会话投影（摘要/未读）**同一事务**（F4）：
+                // 分两次写就会出现「消息在库里、会话摘要与未读停在旧值」的半状态，
+                // 而 unread 是只增计数器 ⇒ 漏加一次就是永久偏差，且只留一行 warn。
+                // 投影失败 ⇒ 整笔回滚 ⇒ 消息没落库 ⇒ 下面的 receipt_ok 会是 false ⇒
+                // 不回 Ack ⇒ 发送方按链路策略重试（而不是"收到一条看不见的消息"）。
+                let projection = if crate::protocol::is_non_notifying_kind(&kind_str) {
+                    // 静默类（表情回应/系统提示）：会话行必须存在，但不计未读、不改预览。
+                    db::ConversationProjection::Ensure {
+                        kind: "single",
+                        name: name.clone(),
+                        avatar: None,
                     }
-                    if crate::protocol::is_non_notifying_kind(&kind_str) {
-                        if let Err(e) = db::ensure_conversation(&dbc, &from, "single", &name, None)
-                        {
-                            crate::logging::log_write_failure(&state.logger, "ensure_conversation", e);
-                        }
-                    } else {
-                        if let Err(e) =
-                            db::touch_conversation(&dbc, &from, "single", &name, None, &preview, 1)
-                        {
-                            crate::logging::log_write_failure(&state.logger, "touch_conversation", e);
-                        }
+                } else {
+                    db::ConversationProjection::Touch {
+                        kind: "single",
+                        name: name.clone(),
+                        avatar: None,
+                        preview: preview.clone(),
+                        unread_inc: 1,
                     }
-                }
+                };
+                let inserted = db::persist_message_and_project(&dbc, &rec, &projection);
                 (rec, inserted)
             };
             // 真数据库错误 ⇒ 消息没有持久化 ⇒ 既不投递也绝不 Ack：Ack 会让发送方删除

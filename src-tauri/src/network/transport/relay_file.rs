@@ -708,6 +708,12 @@ async fn handle_relay_chunk(
                 ).await;
                 return;
             }
+            // 昵称在**取 db 锁之前**解析（计划里的"昵称在取锁前解析"）：
+            // `resolve_nickname` 内部自己会取一次 db 锁（查好友表），而 `Mutex` 不可重入 ——
+            // 在持有 db 锁时调它会死锁。这就是原来"落库 → drop(dbc) → 解析昵称 → 再取锁 →
+            // 投影"这条链路的由来，也正是它让落库与投影**没法落在同一个事务里**的原因。
+            // 提前到锁外解析，两件事就能一起原子完成。
+            let nm = resolve_nickname(state, &from);
             let rec = {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = db::upsert_transfer(
@@ -766,26 +772,24 @@ async fn handle_relay_chunk(
                     mention_targets: None,
                     local_id: None,
                 };
+                // 落库 + 会话投影 **同一事务**（F4）。
                 // 落库失败必须留痕（审计 2026-10-16，与群文件卡片同一格）：吞掉后界面没这张卡、日志无痕。
-                if let Err(e) = db::insert_message(&dbc, &rec) {
+                //
+                // ⚠️ 未读只在**本次真的插入新行**时 +1：重复的中继帧（同一 transfer_id
+                // 再来一次）今天会**无条件** touch ⇒ 未读 +2（原来那条链路的隐藏副作用）。
+                // 现在由 db 层入口按"本次是否真插入"裁决，顺带把这个偏差一起收掉。
+                let projection = db::ConversationProjection::Touch {
+                    kind: "single",
+                    name: nm.clone(),
+                    avatar: None,
+                    preview: format!("[文件] {name}"),
+                    unread_inc: 1,
+                };
+                if let Err(e) = db::persist_message_and_project(&dbc, &rec, &projection) {
                     state.logger.error(
                         "relay",
                         format!("中继收齐后的文件卡片落库失败 msg={}：{e}", rec.msg_id),
                     );
-                }
-                drop(dbc);
-                let nm = resolve_nickname(state, &from);
-                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(e) = db::touch_conversation(
-                    &dbc,
-                    &from,
-                    "single",
-                    &nm,
-                    None,
-                    &format!("[文件] {name}"),
-                    1,
-                ) {
-                    crate::logging::log_write_failure(&state.logger, "touch_conversation", e);
                 }
                 rec
             };

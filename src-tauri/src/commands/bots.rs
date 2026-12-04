@@ -1198,18 +1198,17 @@ async fn deliver_event(
                         fail_code: None,
                     };
                     // ⚠️ 只写本地消息表，**不**写 outbox（Frozen Core 红线，勿加可靠发送队列）。
-                    db::insert_message(&tx, &rec)
+                    // 消息 + 会话投影走**同一个入口**（F4）：投影与消息在同一笔事务里，
+                    // 要么一起成、要么一起不成（以前是两次独立写，投影失败只留一行 warn）。
+                    let projection = db::ConversationProjection::Touch {
+                        kind: "single",
+                        name: format!("{} · 机器人", bot_name),
+                        avatar: None,
+                        preview: rec.content.clone(),
+                        unread_inc: 1,
+                    };
+                    db::persist_message_and_project_in_tx(&tx, &rec, &projection)
                         .map_err(|x| format!("写入机器人消息失败：{x}"))?;
-                    db::touch_conversation(
-                        &tx,
-                        &conv_id,
-                        "single",
-                        &format!("{} · 机器人", bot_name),
-                        None,
-                        &rec.content,
-                        1,
-                    )
-                    .map_err(|x| format!("更新机器人会话失败：{x}"))?;
                     // 三处全成功才提交 ⇒ 任何一步失败整体回滚，重投能重新走完整路径。
                     tx.commit()
                         .map_err(|x| format!("提交机器人投递事务失败：{x}"))?;
@@ -1839,16 +1838,25 @@ mod bot_cmd_tests {
             .find("\"inbox\" | \"personal\" =>")
             .expect("没有个人投递分支");
         let personal = &prod[at..];
+        // 2026-12-03（F4 收敛）：个人 bot 的落库锚点从 `db::insert_message(` +
+        // `db::touch_conversation(` 搬到**同一个入口** `db::persist_message_and_project_in_tx(`
+        // （消息与会话投影同一事务）。锚点跟着搬，但**判据的原意一字不改**：
+        //   · 消息必须落本机 messages 表
+        //   · 必须有会话行
+        //   · 绝不能写 outbox（Frozen Core 红线）
+        // ⚠️ 断言串**不要**带尾随 `(`：源码守卫按括号配对抹除内联 `#[cfg(test)]` 模块，
+        // 字符串里一个落单的 `(` 会让配对错位、抹除失败 ⇒ 这行断言本身被当成生产调用点。
         assert!(
-            personal.contains("db::insert_message"),
-            "个人 bot 消息必须落本机 messages 表"
+            personal.contains("db::persist_message_and_project_in_tx"),
+            "个人 bot 消息必须落本机 messages 表（走消息落库单入口）"
         );
         assert!(
             !personal.contains("insert_message_and_outbox"),
             "个人 bot 绝不能写 outbox（Frozen Core 红线）"
         );
+        // 会话行由入口内的投影保证 —— 锚点跟着入口一起搬。
         assert!(
-            personal.contains("db::touch_conversation("),
+            personal.contains("ConversationProjection::Touch"),
             "个人 bot 必须有会话行"
         );
     }
