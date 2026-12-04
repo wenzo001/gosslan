@@ -175,10 +175,12 @@ fn mib(bytes: u64) -> u64 {
 
 /// 一列的渲染：有值给 `<k>=<MiB>MiB`，没值给 `<k>=-`。**列集合恒定**，
 /// 这样读日志的人（和任何解析它的脚本）不会把"这一列没出现"误读成"这一列是 0"。
-fn column(k: &'static str, v: Option<u64>) -> String {
+fn write_mib(out: &mut impl std::fmt::Write, k: &str, v: Option<u64>) -> std::fmt::Result {
+    out.write_str(k)?;
+    out.write_char('=')?;
     match v {
-        Some(b) => format!("{k}={}MiB", mib(b)),
-        None => format!("{k}=-"),
+        Some(b) => write!(out, "{}MiB", mib(b)),
+        None => out.write_str("-"),
     }
 }
 
@@ -187,82 +189,117 @@ fn column(k: &'static str, v: Option<u64>) -> String {
 /// 为什么不拆成两列：`tree_cpu=1500ms` 单独摆在那里，读的人必须去翻上一条同码日志的时间戳
 /// 才知道这是 30 秒里烧的（＝卡死）还是 5 分钟里烧的（＝空闲）。窗口就在同一个字段里，
 /// 现场一眼能算出占比。
-fn column_cpu(ms: Option<u64>, window_s: Option<u64>) -> String {
+fn write_cpu(
+    out: &mut impl std::fmt::Write,
+    ms: Option<u64>,
+    window_s: Option<u64>,
+) -> std::fmt::Result {
+    out.write_str("tree_cpu=")?;
     match (ms, window_s) {
-        (Some(m), Some(w)) => format!("tree_cpu={m}ms/{w}s"),
+        (Some(m), Some(w)) => write!(out, "{m}ms/{w}s"),
         // 增量有、窗口没有：正常接线走不到这里（两列同源于上一次采样），但宁可明写未知，
         // 也不要悄悄把窗口当 0 —— `0s` 会把任何增量都算成无穷大的占比。
-        (Some(m), None) => format!("tree_cpu={m}ms/-s"),
-        (None, _) => "tree_cpu=-".to_string(),
+        (Some(m), None) => write!(out, "{m}ms/-s"),
+        (None, _) => out.write_str("-"),
     }
 }
 
-fn column_count(k: &'static str, v: Option<u32>) -> String {
+fn write_count(out: &mut impl std::fmt::Write, k: &str, v: Option<u32>) -> std::fmt::Result {
+    out.write_str(k)?;
+    out.write_char('=')?;
     match v {
-        Some(n) => format!("{k}={n}"),
-        None => format!("{k}=-"),
+        Some(n) => write!(out, "{n}"),
+        None => out.write_str("-"),
     }
 }
 
-fn column_count64(k: &'static str, v: Option<u64>) -> String {
+fn write_count64(out: &mut impl std::fmt::Write, k: &str, v: Option<u64>) -> std::fmt::Result {
+    out.write_str(k)?;
+    out.write_char('=')?;
     match v {
-        Some(n) => format!("{k}={n}"),
-        None => format!("{k}=-"),
+        Some(n) => write!(out, "{n}"),
+        None => out.write_str("-"),
     }
 }
 
 /// 进程名渲染：只留 ASCII 可打印字符，空白折成 `_`。现场行按空白分字段，
 /// 一个带空格的 exe 名会把 `top=` 切成两列，后续解析全错位。
-fn top_name(name: &[u16; TOP_NAME_UNITS]) -> String {
-    let mut out = String::new();
+fn write_top_name(
+    out: &mut impl std::fmt::Write,
+    name: &[u16; TOP_NAME_UNITS],
+) -> std::fmt::Result {
+    let mut any = false;
     for &u in name {
         if u == 0 {
             break;
         }
+        any = true;
         let c = char::from_u32(u as u32).unwrap_or('?');
         if c.is_ascii_graphic() {
-            out.push(c);
+            out.write_char(c)?;
         } else {
-            out.push('_');
+            out.write_char('_')?;
         }
     }
-    if out.is_empty() {
-        out.push('-');
+    if !any {
+        out.write_char('-')?;
     }
-    out
+    Ok(())
 }
 
 /// `top=name/pid:commitMiB/wsMiB,...`；没有快照时 `top=-`。
-fn column_top(top: Option<TopProcs>) -> String {
+fn write_top(out: &mut impl std::fmt::Write, top: Option<TopProcs>) -> std::fmt::Result {
+    out.write_str("top=")?;
     let Some(t) = top else {
-        return "top=-".to_string();
+        return out.write_str("-");
     };
     if t.len == 0 {
-        return "top=-".to_string();
+        return out.write_str("-");
     }
-    let mut out = String::from("top=");
     for (i, p) in t.procs.iter().take(t.len as usize).enumerate() {
         if i > 0 {
-            out.push(',');
+            out.write_char(',')?;
         }
-        out.push_str(&top_name(&p.name));
-        out.push('/');
-        out.push_str(&p.pid.to_string());
-        out.push(':');
-        out.push_str(&mib(p.commit).to_string());
-        out.push_str("MiB/");
-        out.push_str(&mib(p.working_set).to_string());
-        out.push_str("MiB");
+        write_top_name(out, &p.name)?;
+        write!(
+            out,
+            "/{}:{}MiB/{}MiB",
+            p.pid,
+            mib(p.commit),
+            mib(p.working_set)
+        )?;
     }
-    out
+    Ok(())
 }
 
 /// 覆盖度：读到内存信息的进程数 / 快照里的进程总数。没采过就是 `-`。
-fn column_top_cov(top: Option<TopProcs>) -> String {
+fn write_top_cov(out: &mut impl std::fmt::Write, top: Option<TopProcs>) -> std::fmt::Result {
+    out.write_str("top_cov=")?;
     match top {
-        Some(t) => format!("top_cov={}/{}", t.read, t.total),
-        None => "top_cov=-".to_string(),
+        Some(t) => write!(out, "{}/{}", t.read, t.total),
+        None => out.write_str("-"),
     }
+}
+
+#[cfg(test)]
+fn column_top(top: Option<TopProcs>) -> String {
+    let mut s = String::new();
+    let _ = write_top(&mut s, top);
+    s
+}
+
+#[cfg(test)]
+fn column_top_cov(top: Option<TopProcs>) -> String {
+    let mut s = String::new();
+    let _ = write_top_cov(&mut s, top);
+    s
+}
+
+#[cfg(test)]
+fn column_cpu(ms: Option<u64>, window_s: Option<u64>) -> String {
+    let mut s = String::new();
+    let _ = write_cpu(&mut s, ms, window_s);
+    s
 }
 
 impl MemSample {
@@ -292,51 +329,84 @@ impl MemSample {
     /// 为什么单独拆出来：仪表列在没有帧在读时本来就该是 `0`（那是真值），而样本列缺读数时
     /// 必须是 `-`。两半混在一起，"不许折成 0"这条断言就只能靠测试并发顺序才成立 ——
     /// 那是量具自己造出来的假红。
+    #[cfg(test)]
     pub fn fields_line(&self) -> String {
-        [
-            column("ws", self.working_set),
-            column("peak_ws", self.peak_working_set),
-            column("commit", self.private_commit),
-            column("avail_commit", self.sys_avail_commit),
-            column("total_commit", self.sys_total_commit),
-            match self.sys_memory_load_pct {
-                Some(p) => format!("load={p}%"),
-                None => "load=-".to_string(),
-            },
-            column_count("gdi", self.gdi_objects),
-            column_count("peak_gdi", self.peak_gdi_objects),
-            column_count("user", self.user_objects),
-            column_count("peak_user", self.peak_user_objects),
-            column_count("handles", self.handles),
-            column_count64("sys_handles", self.sys_handles),
-            column_count("sys_procs", self.sys_procs),
-            column_count("sys_threads", self.sys_threads),
-            column("paged", self.paged_bytes),
-            column("nonpaged", self.nonpaged_bytes),
-            column("commit_used", self.sys_commit_used),
-            column("commit_peak", self.sys_commit_peak),
-            column_top(self.top),
-            column_top_cov(self.top),
-            column_count("tree_procs", self.tree_procs),
-            column("tree_commit", self.tree_private_commit),
-            column_cpu(self.tree_cpu_ms, self.tree_cpu_window_s),
-        ]
-        .join(" ")
+        let mut s = String::new();
+        let _ = self.write_fields(&mut s);
+        s
+    }
+
+    /// 不分配地写样本列。分配失败钩子用固定栈缓冲接这一支；
+    /// 正常路径仍走 `fields_line()`（内部也是这个 writer，只是外面包了 String）。
+    pub fn write_fields(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        write_mib(out, "ws", self.working_set)?;
+        out.write_char(' ')?;
+        write_mib(out, "peak_ws", self.peak_working_set)?;
+        out.write_char(' ')?;
+        write_mib(out, "commit", self.private_commit)?;
+        out.write_char(' ')?;
+        write_mib(out, "avail_commit", self.sys_avail_commit)?;
+        out.write_char(' ')?;
+        write_mib(out, "total_commit", self.sys_total_commit)?;
+        out.write_char(' ')?;
+        out.write_str("load=")?;
+        match self.sys_memory_load_pct {
+            Some(p) => write!(out, "{p}%")?,
+            None => out.write_str("-")?,
+        }
+        out.write_char(' ')?;
+        write_count(out, "gdi", self.gdi_objects)?;
+        out.write_char(' ')?;
+        write_count(out, "peak_gdi", self.peak_gdi_objects)?;
+        out.write_char(' ')?;
+        write_count(out, "user", self.user_objects)?;
+        out.write_char(' ')?;
+        write_count(out, "peak_user", self.peak_user_objects)?;
+        out.write_char(' ')?;
+        write_count(out, "handles", self.handles)?;
+        out.write_char(' ')?;
+        write_count64(out, "sys_handles", self.sys_handles)?;
+        out.write_char(' ')?;
+        write_count(out, "sys_procs", self.sys_procs)?;
+        out.write_char(' ')?;
+        write_count(out, "sys_threads", self.sys_threads)?;
+        out.write_char(' ')?;
+        write_mib(out, "paged", self.paged_bytes)?;
+        out.write_char(' ')?;
+        write_mib(out, "nonpaged", self.nonpaged_bytes)?;
+        out.write_char(' ')?;
+        write_mib(out, "commit_used", self.sys_commit_used)?;
+        out.write_char(' ')?;
+        write_mib(out, "commit_peak", self.sys_commit_peak)?;
+        out.write_char(' ')?;
+        write_top(out, self.top)?;
+        out.write_char(' ')?;
+        write_top_cov(out, self.top)?;
+        out.write_char(' ')?;
+        write_count(out, "tree_procs", self.tree_procs)?;
+        out.write_char(' ')?;
+        write_mib(out, "tree_commit", self.tree_private_commit)?;
+        out.write_char(' ')?;
+        write_cpu(out, self.tree_cpu_ms, self.tree_cpu_window_s)
     }
 
     /// 渲染成一行短字段（不带换行；调用方把它拼进自己那条日志/现场行）。
     ///
     /// 纯函数、不碰进程 ⇒ 它的形状有真值表（见本模块末尾的测试），不需要真把进程搞大。
     pub fn line(&self) -> String {
-        // 三样：样本列（进程/系统/句柄/子树）+ 帧读仪表 + 近期大分配。
-        // 大分配环挂在这里，是为了让**每一个**用 `line()` 的出口（快照、HANG、分配钩子、
-        // 崩溃块）都自动带上"崩之前在干什么"，不靠某一处记得多写一行。
-        format!(
-            "{} {} {}",
-            self.fields_line(),
-            frame_read_line(),
-            big_alloc_line()
-        )
+        let mut s = String::new();
+        let _ = self.write_line(&mut s);
+        s
+    }
+
+    /// 不分配地写完整现场行（样本列 + 帧读仪表 + 近期大分配）。
+    /// 分配失败钩子用固定栈缓冲接这一支；正常路径走 `line()`。
+    pub fn write_line(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        self.write_fields(out)?;
+        out.write_char(' ')?;
+        write_frame_read(out)?;
+        out.write_char(' ')?;
+        write_big_alloc(out)
     }
 }
 
@@ -415,7 +485,32 @@ pub fn remember(sample: &MemSample) {
 /// 为什么要有"过期多久"：分配失败钩子里再采一次是安全的（这几个调用都不分配），
 /// 但万一平台读不到，退到的就是**五分钟前那一格** —— 把年龄写出来，看现场的人不会
 /// 把旧值当成"崩的那一刻"。
+#[cfg(test)]
 pub fn cached_line() -> String {
+    let mut s = String::new();
+    let _ = write_cached(&mut s);
+    s
+}
+
+/// 不分配地写"缓存读数 + 两个年龄"；分配失败钩子用固定栈缓冲接这一支。
+pub fn write_cached(out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    let (sample, age_ms, top_age_ms) = read_cached();
+    sample.write_line(out)?;
+    out.write_char(' ')?;
+    out.write_str("cached_age=")?;
+    match age_ms {
+        Some(ms) => write!(out, "{}s", ms / 1000)?,
+        None => out.write_str("-")?,
+    }
+    out.write_char(' ')?;
+    out.write_str("top_age=")?;
+    match top_age_ms {
+        Some(ms) => write!(out, "{}s", ms / 1000),
+        None => out.write_str("-"),
+    }
+}
+
+fn read_cached() -> (MemSample, Option<i64>, Option<i64>) {
     let read = |v: u64| -> Option<u64> {
         if v == NONE {
             None
@@ -445,7 +540,7 @@ pub fn cached_line() -> String {
         }
         Err(_) => (None, None),
     };
-    let s = MemSample {
+    let sample = MemSample {
         working_set: read(C_WS.load(Ordering::Relaxed)),
         private_commit: read(C_COMMIT.load(Ordering::Relaxed)),
         sys_avail_commit: read(C_AVAIL.load(Ordering::Relaxed)),
@@ -462,15 +557,7 @@ pub fn cached_line() -> String {
         top,
         ..Default::default()
     };
-    let top_age = match top_age_ms {
-        Some(ms) => format!("top_age={}s", ms / 1000),
-        None => "top_age=-".to_string(),
-    };
-    match age_ms {
-        // 年龄按秒写：这一格的作用是"告诉读数的人它有多旧"，不是精确计时。
-        Some(ms) => format!("{} cached_age={}s {}", s.line(), ms / 1000, top_age),
-        None => format!("{} cached_age=- {}", s.line(), top_age),
-    }
+    (sample, age_ms, top_age_ms)
 }
 
 // ==================== 帧读取聚合仪表（本次唯一与热路径有关的一格）====================
@@ -544,8 +631,9 @@ impl Drop for FrameReadGauge {
 }
 
 /// 当前/峰值的渲染，拼进 `MemSample::line()` 与任何现场行。
-pub fn frame_read_line() -> String {
-    format!(
+fn write_frame_read(out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    write!(
+        out,
         "frame_read={}MiB frame_read_peak={}MiB frames_reading={}",
         // 走下面那两个出口而不是直接读静态量：出口本身由此成为生产码的一部分
         // （`mod mem_diag` 是私有的，只被测试用到的 `pub fn` 会在 `-D warnings` 下算 dead_code）。
@@ -610,18 +698,34 @@ fn ring_push(ring: &mut Vec<BigAlloc>, now_ms: i64, at: &'static str, bytes: u64
 }
 
 /// 环的渲染（同样是为了可测：`big_alloc_line` 只做"取全局 + 交给这里"）。
+#[cfg(test)]
 fn ring_render(now_ms: i64, ring: &[BigAlloc]) -> String {
+    let mut s = String::new();
+    let _ = write_ring_render(&mut s, now_ms, ring);
+    s
+}
+
+fn write_ring_render(
+    out: &mut impl std::fmt::Write,
+    now_ms: i64,
+    ring: &[BigAlloc],
+) -> std::fmt::Result {
     if ring.is_empty() {
-        return "big=-".to_string();
+        return out.write_str("big=-");
     }
-    let items: Vec<String> = ring
-        .iter()
-        .rev()
-        .map(|(ts, at, bytes)| format!("{at}:{}MiB/{}s", mib(*bytes), (now_ms - *ts).max(0) / 1000))
-        .collect();
-    // 一整格、零空格：现场行按空白分字段，`big[a,b]` 那种带括号的写法会被切成好几列，
-    // 读的人（和任何解析它的脚本）分不清这是一格还是三格。
-    format!("big={}", items.join(","))
+    out.write_str("big=")?;
+    for (i, (ts, at, bytes)) in ring.iter().rev().enumerate() {
+        if i > 0 {
+            out.write_char(',')?;
+        }
+        write!(
+            out,
+            "{at}:{}MiB/{}s",
+            mib(*bytes),
+            (now_ms - *ts).max(0) / 1000
+        )?;
+    }
+    Ok(())
 }
 
 /// 记一笔"我正要/刚刚拿走这么大一块"。低于阈值的直接丢掉（理由见 `BIG_ALLOC_BYTES`）。
@@ -640,10 +744,17 @@ pub fn note_big_alloc(at: &'static str, bytes: u64) {
 ///
 /// 每笔带**年龄（秒）**：现场里"5 秒前的导出"和"40 分钟前的导出"是两种结论 ——
 /// 前者指着崩溃，后者只是这台机器开过一次导出。
+#[cfg(test)]
 pub fn big_alloc_line() -> String {
+    let mut s = String::new();
+    let _ = write_big_alloc(&mut s);
+    s
+}
+
+fn write_big_alloc(out: &mut impl std::fmt::Write) -> std::fmt::Result {
     let now = crate::logging::now_ms();
-    let ring: Vec<BigAlloc> = BIG_ALLOCS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    ring_render(now, &ring)
+    let ring = BIG_ALLOCS.lock().unwrap_or_else(|e| e.into_inner());
+    write_ring_render(out, now, &ring)
 }
 
 // ==================== WebView2 子进程树（"读主进程＝读错对象"那格）====================

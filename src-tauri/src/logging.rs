@@ -539,10 +539,16 @@ pub fn crash_note_to(path: &std::path::Path, text: &str) -> bool {
                 )
                 .is_ok();
             }
-            ok &= writeln!(
-                f,
-                ">>> {text}  @{} 版本 {} · {}-{} · {}",
-                format_utc(now_ms()),
+            // 关键一行不分配：分配失败钩子也会走到 `crash_note`，这里再 `format!`
+            // 就是二次 abort。时间戳用 `write_utc_into` 直接写进栈缓冲。
+            use std::fmt::Write as _;
+            let mut line_buf = [0u8; 4096];
+            let mut line = FixedBuf::new(&mut line_buf);
+            let _ = write!(line, ">>> {text}  @");
+            let _ = write_utc_into(&mut line, now_ms());
+            let _ = writeln!(
+                line,
+                " 版本 {} · {}-{} · {}",
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
                 std::env::consts::ARCH,
@@ -551,8 +557,8 @@ pub fn crash_note_to(path: &std::path::Path, text: &str) -> bool {
                 } else {
                     "release"
                 },
-            )
-            .is_ok();
+            );
+            ok &= f.write_all(line.as_str().as_bytes()).is_ok();
             // 崩溃现场可能发生在任何时刻（含掉电前），flush 不够，要 fsync。
             ok && f.flush().is_ok() && f.sync_all().is_ok()
         }
@@ -2492,16 +2498,50 @@ pub(crate) fn rel_to_src(p: &std::path::Path) -> String {
         .replace('\\', "/")
 }
 
-/// 把 Unix 毫秒时间戳格式化为 UTC `YYYY-MM-DD HH:MM:SS`（落盘文件用，可读）。
+/// 定长栈缓冲：只给崩溃/分配失败路径用，写满即截断，不申请堆。
 ///
-/// 不引入本地时区：这里给 UTC 时间，配合毫秒戳足够定位。
-pub(crate) fn format_utc(ms: i64) -> String {
+/// `std::fmt::Write` 的 `write_str` 允许返回 `Err`；这里的约定是"能写多少写多少，
+/// 写不下就报错让 `write!` 停下"，调用方随后把已写入的前缀落盘。
+pub(crate) struct FixedBuf<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> FixedBuf<'a> {
+    pub(crate) fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for FixedBuf<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let remaining = self.buf.len().saturating_sub(self.len);
+        let mut n = s.len().min(remaining);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        if n < s.len() {
+            Err(std::fmt::Error)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// 把 Unix 毫秒写成 UTC `YYYY-MM-DD HH:MM:SS`；不分配，给 [`FixedBuf`] 用。
+pub(crate) fn write_utc_into<W: std::fmt::Write>(w: &mut W, ms: i64) -> std::fmt::Result {
     let secs = ms.div_euclid(1000);
     let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(secs) else {
-        // 超出 time 可表示范围（实际只可能是损坏的日志/测试输入）：原样给出秒数，不 panic。
-        return format!("{secs}");
+        return write!(w, "{secs}");
     };
-    format!(
+    write!(
+        w,
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         dt.year(),
         dt.month() as u8,
@@ -2510,6 +2550,15 @@ pub(crate) fn format_utc(ms: i64) -> String {
         dt.minute(),
         dt.second()
     )
+}
+
+/// 把 Unix 毫秒时间戳格式化为 UTC `YYYY-MM-DD HH:MM:SS`（落盘文件用，可读）。
+///
+/// 不引入本地时区：这里给 UTC 时间，配合毫秒戳足够定位。
+pub(crate) fn format_utc(ms: i64) -> String {
+    let mut s = String::new();
+    let _ = write_utc_into(&mut s, ms);
+    s
 }
 
 /// 原生行尾部的 UTC 时刻：`…  @2026-11-08 10:53:02 版本 …` ⇒ `2026-11-08 10:53:02`。
@@ -2666,6 +2715,10 @@ fn parse_log_line(line: &str, fingerprint: &str) -> Option<LogEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `NOTE_IN_PROGRESS` 是进程级再入闸；两个测试同时打 `crash_note` 会互相抢闸，
+    /// 在并行测试里表现为"第二条路径没接管"的假红。串行化这两条即可。
+    static CRASH_NOTE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// 日志轮转：正常形状 = 旧内容挪到 `.old.log`，当前文件被挪走。
     #[test]
@@ -3915,6 +3968,7 @@ mod tests {
 
     #[test]
     fn crash_note_falls_back_to_the_second_path() {
+        let _serial = CRASH_NOTE_TEST_LOCK.lock().unwrap();
         // 2026-12-04 审计缺口：主现场文件写不进去时，必须真的换一条路径再写，
         // 而不是只 `eprintln`（release 没有控制台，等于丢现场）。
         let base = std::env::temp_dir().join(format!(
@@ -4517,6 +4571,7 @@ mod tests {
     /// 于是"整包绿、单跑红"（本仓实测过的假绿形状）。
     #[test]
     fn crash_note_writes_without_a_logger_and_survives_the_reentry_guard() {
+        let _serial = CRASH_NOTE_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("gosslan-note-{}", std::process::id()));
         let file = crash_file_for(&dir, "note-test");
 
