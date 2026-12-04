@@ -42,13 +42,20 @@ pub fn insert_message_if_new(conn: &Connection, m: &MessageRecord) -> Result<boo
     Ok(changed > 0)
 }
 
-pub fn insert_message_if_new_with_mention_receipt(
-    conn: &Connection,
+/// 消息 + `@` 落点 —— **要求调用方已在事务里**。
+///
+/// 为什么没有"自己开事务"的公开版本：消息落库 + 会话投影必须在**同一事务**里
+/// （见 `db/message_projection.rs`），而嵌套开事务会被 rusqlite 拒掉
+/// （"cannot start a transaction within a transaction"）。
+/// 于是把"写入 + @ 落点"这一步做成接受 `&Transaction` 的版本，由外层那一笔
+/// 事务统一开、提交、回滚 —— 语义与原来那个公开版本完全一致，但**不可能**再出现
+/// "消息写进去了、投影没写"的半状态。
+fn insert_message_if_new_with_mention_receipt_in_tx(
+    tx: &rusqlite::Transaction<'_>,
     m: &MessageRecord,
     mentions_me: bool,
 ) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
-    let inserted = insert_message_if_new(&tx, m)?;
+    let inserted = insert_message_if_new(tx, m)?;
     if inserted && mentions_me {
         tx.execute(
             "INSERT OR IGNORE INTO mention_receipts(msg_id, conv_id, created_at, cleared_at)
@@ -56,7 +63,6 @@ pub fn insert_message_if_new_with_mention_receipt(
             params![m.msg_id, m.conv_id, now_ms()],
         )?;
     }
-    tx.commit()?;
     Ok(inserted)
 }
 
@@ -148,13 +154,21 @@ pub fn insert_failed_receive_message(
     Ok(changed > 0)
 }
 
-/// 原子地写入本地消息与可靠发送队列。
-/// 发送路径不能出现「消息已落库但 outbox 没写入」或反过来的半状态。
+/// 原子地写入本地消息、可靠发送队列**与会话投影**。
+///
+/// 发送路径不能出现「消息已落库但 outbox 没写入」或反过来的半状态；
+/// 也不能出现「消息与队列都写好了、会话摘要却没更新」的第三种半状态 ——
+/// 那会让用户看到「发送失败」但消息其实已经发出并会重发（重发就变重复消息）。
+/// 三件事一起做，才能只有"全成"和"全不成"两种结局。
+///
+/// ⚠️ `projection` 里的会话钟推进在 `persist_message_and_project` 那边做；
+/// 发送路径的 `seq` 由本机自己生成（`next_clock`），不需要再 observe 一次。
 pub fn insert_message_and_outbox(
     conn: &Connection,
     m: &MessageRecord,
     peer_id: &str,
     payload: &str,
+    projection: &ConversationProjection,
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -178,6 +192,7 @@ pub fn insert_message_and_outbox(
         "INSERT INTO outbox(msg_id, peer_id, payload, created_at) VALUES(?1, ?2, ?3, ?4)",
         params![m.msg_id, peer_id, payload, now_ms()],
     )?;
+    apply_projection(&tx, &m.conv_id, projection)?;
     tx.commit()
 }
 

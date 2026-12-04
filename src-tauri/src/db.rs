@@ -1685,6 +1685,9 @@ fn durability_after_wal_failure(journal: &str, raised: i64) -> Option<String> {
 #[cfg(test)]
 mod startup_safety_tests;
 
+#[cfg(test)]
+mod message_projection_tests;
+
 include!("db/settings.rs");
 
 include!("db/clocks.rs");
@@ -1698,6 +1701,8 @@ include!("db/groups.rs");
 include!("db/message_lifecycle.rs");
 
 include!("db/messages.rs");
+
+include!("db/message_projection.rs");
 
 include!("db/conversations.rs");
 
