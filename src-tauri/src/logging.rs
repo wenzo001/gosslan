@@ -5073,6 +5073,19 @@ mod tests {
         assert_eq!(p.message, "刚拿_mut过");
     }
 
+    #[test]
+    fn parse_panic_line_keeps_stack_suffix_after_the_message() {
+        // 2026-12-04 起 panic 行尾部会带 pid/thread/frames；位置仍必须取到，
+        // 消息不能被栈后缀打断成"只剩 payload 前半截"。
+        let p = parse_panic_line(
+            ">>> panic @ driver.rs:207:23：unexpected error | pid=42 tid=7 thread=tokio-runtime-worker build=7.15.6 frames=2 f0=+0x1a2b f1=0x7ffb1234",
+        )
+        .expect("带栈后缀的 panic 行仍要可解析");
+        assert_eq!(p.location, "driver.rs:207:23");
+        assert!(p.message.starts_with("unexpected error"));
+        assert!(p.message.contains("frames=2"), "{}", p.message);
+    }
+
     // ---------------- 墙上时钟只有一个家（审计 DUP-03） ----------------
 
     /// 判据按**形状**而不是清单：重复的由来从来不是"抄了一份没登记"，而是"第 N+1 处又写了一遍"。

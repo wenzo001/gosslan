@@ -124,6 +124,21 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Archive PDB symbols (version + commit)
+        # 2026-12-04 事故后定：正式包继续 strip，符号**不进安装包**；但 release 构建
+        # 本来就会产出 `gosslan.pdb`（exe 的 Debug Directory 指向它）。这里按
+        # 「ref（tag 时就是版本）+ commit」单独归档，崩溃现场里的 `f0=+0x…` 才能离线还原。
+        # 只归档 PDB，不把 PDB 塞进 NSIS；`if-no-files-found: error` 是为了防止
+        # 某次构建悄悄变成"没有符号"，等到真崩溃才发现无法解析。
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdb-${{ matrix.target }}-${{ github.ref_name }}-${{ github.sha }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/*.pdb
+            src-tauri/target/release/*.pdb
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Smoke — the shipped exe must at least LOAD
         # ⚠️ 只对**与 runner 同架构**的那条腿跑（`windows-latest` 是 x64）：
         # arm64 是交叉编译产物，在 x64 Windows 上跑必然会以"入口点/架构不匹配"失败 ——

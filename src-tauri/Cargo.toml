@@ -176,6 +176,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
+    # 2026-12-04：panic 现场栈（`RtlCaptureStackBackTrace`）与主模块基址
+    # （`GetModuleHandleW`）。正式包继续 strip，只记地址；PDB 只在 CI 归档。
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
 ] }
 # Windows 的 BLE **外设（GATT server）** 角色：btleplug 只做 central（ADR-0015 §3.1），
 # 而 Windows 要能被手机/其它电脑发现与连入，就必须自己广播并提供 GATT 服务。

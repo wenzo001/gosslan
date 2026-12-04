@@ -84,6 +84,9 @@ mod notifications;
 /// Android 用 FileProvider + ACTION_VIEW（opener 只发 file:// 会被系统拒绝）、
 /// Windows/Linux 走 opener。
 mod open_path;
+/// panic 现场的最小栈快照（32 帧地址 + exe 基址 + pid/tid/线程名）。
+/// 正式包继续 strip，符号由 CI 归档的 PDB 离线解析。
+mod panic_stack;
 /// 电源 / 锁屏探针（桌面）：给运行档位提供判据，见该模块头与 [`runtime_profile`]。
 #[cfg(desktop)]
 mod power;
@@ -413,7 +416,8 @@ fn install_panic_hook(app: Option<tauri::AppHandle>) {
             .map(|s| (*s).to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "(无消息)".to_string());
-        let text = format!("panic @ {location}：{payload}");
+        let mut text = format!("panic @ {location}：{payload}");
+        crate::panic_stack::append_context(&mut text);
         // ① 文件日志（应用内「运行日志」页能看到）——
         //    通过 AppHandle 取 `Arc<AppState>` 的 logger，避免给 Logger 加 Clone
         let mut recorded = false;
