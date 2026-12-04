@@ -222,6 +222,12 @@ static CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
 /// 权威绑定永远能生效，早期绑定只在权威缺失时兜底。两个 `OnceLock` 都是无锁读，
 /// panic 钩子里不会因为抢锁而死锁。
 static EARLY_CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
+/// 现场文件都写不进去时的 `%TEMP%` 兜底（2026-12-04 事故后加）。
+///
+/// 为什么不是"再试一次同一个路径"：`05:31` 那次消失里，日志目录所在盘同时出现了
+/// `disk I/O error`；同盘重试没有意义。`%TEMP%` 可能是另一个卷，至少换一个 inode
+/// 与权限上下文。路径在 bootstrap 早期绑定，分配失败钩子里不再拼字符串。
+static FALLBACK_CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
 /// 防再入：分配失败时写这一行本身还要申请内存，可能再次打进分配器。
 static NOTE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -449,15 +455,48 @@ pub fn bind_early_crash_file(path: &std::path::Path) {
     let _ = EARLY_CRASH_FILE.set(path.to_path_buf());
 }
 
+/// 绑定 `%TEMP%` 兜底路径（bootstrap 用；分配失败钩子里不再拼路径）。
+pub fn bind_fallback_crash_file(path: &std::path::Path) {
+    let _ = FALLBACK_CRASH_FILE.set(path.to_path_buf());
+}
+
 /// 进程要消失之前都能调的一行留痕。写不进去 ⇒ 退回 stderr（不假装写成了）。
 ///
 /// ⚠️ 与 `write_crash_block` 的分工：那条带"崩之前 300 条"上下文（要靠内存环，只有 logger 在时做得到）；
 /// 这条只保证**一定写得出**，用在还没有 logger、或压根不会经过 panic 钩子的路径上。
+///
+/// 写入顺序：权威/早期现场文件 → `%TEMP%` 兜底 → stderr。2026-12-04 的 13:45
+/// 现场里日志盘同时报 `disk I/O error`，同盘重试等于没退；`%TEMP%` 至少换了卷/权限上下文。
 pub fn crash_note(text: &str) {
-    match CRASH_FILE.get().or_else(|| EARLY_CRASH_FILE.get()) {
-        Some(path) if crash_note_to(path, text) => {}
-        _ => eprintln!("[gosslan] (现场文件写不进去，这条只在 stderr) {text}"),
+    let primary = CRASH_FILE
+        .get()
+        .or_else(|| EARLY_CRASH_FILE.get())
+        .map(|p| p.as_path());
+    let fallback = FALLBACK_CRASH_FILE.get().map(|p| p.as_path());
+    if crash_note_to_any(primary, fallback, text) {
+        return;
     }
+    eprintln!("[gosslan] (现场文件写不进去，这条只在 stderr) {text}");
+}
+
+/// 先写权威/早期路径，失败再写 `%TEMP%`；任一条成功即返回 `true`。
+/// 拆成独立函数是为了能单测"第一条写不进去时第二条真的接管"，而不是只测函数存在。
+fn crash_note_to_any(
+    primary: Option<&std::path::Path>,
+    fallback: Option<&std::path::Path>,
+    text: &str,
+) -> bool {
+    if let Some(path) = primary {
+        if crash_note_to(path, text) {
+            return true;
+        }
+    }
+    if let Some(path) = fallback {
+        if crash_note_to(path, text) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 真正写那一行的部分。返回 `true` = 真的落盘了。
@@ -1673,13 +1712,18 @@ impl Logger {
     }
 
     pub fn info(&self, target: &str, message: impl Into<String>) {
-        self.log(Level::Info, target, message.into());
+        let _ = self.log(Level::Info, target, message.into());
     }
     pub fn warn(&self, target: &str, message: impl Into<String>) {
-        self.log(Level::Warn, target, message.into());
+        let _ = self.log(Level::Warn, target, message.into());
     }
     pub fn error(&self, target: &str, message: impl Into<String>) {
-        self.log(Level::Error, target, message.into());
+        let _ = self.log(Level::Error, target, message.into());
+    }
+    /// panic 钩子专用的 `error`：返回崩溃块是否真的写下去了。
+    /// 其余调用点保持 `()`，不把 8 处 `match` 的返回类型一起改掉。
+    pub fn error_wrote(&self, target: &str, message: impl Into<String>) -> bool {
+        self.log(Level::Error, target, message.into())
     }
 
     /// 只进内存环、**不落盘**的诊断行。
@@ -1705,7 +1749,9 @@ impl Logger {
     }
 
     /// 记录一条日志：diag 同秒折叠 → 进内存 buffer → debug 下打 stderr → 落盘。
-    pub fn log(&self, level: Level, target: &str, message: String) {
+    ///
+    /// 返回 `true` = 非 panic 目标；panic 目标则返回崩溃块是否真的写入。
+    fn log(&self, level: Level, target: &str, message: String) -> bool {
         let ts = now_ms();
 
         // 0) **diag 的同秒重复折叠**（用户 2026-10-16 真机实测的缺口）：
@@ -1722,7 +1768,7 @@ impl Logger {
             && message.starts_with("diag/")
             && self.fold_diag_same_second(target, &message, ts)
         {
-            return;
+            return true;
         }
 
         // 1) 内存 ring buffer（有界，防无限增长）
@@ -1814,7 +1860,9 @@ impl Logger {
         // 钩子点就是 panic 钩子那条 `logger.error("panic", …)`（见 lib.rs），本模块零侵入：
         // 不改钩子、不改调用方，因此不碰任何正在别处改动的文件。
         if target == "panic" {
-            self.write_crash_block(ts, &message);
+            self.write_crash_block(ts, &message)
+        } else {
+            true
         }
     }
 
@@ -1868,10 +1916,10 @@ impl Logger {
 
     /// 把「崩溃这一句 + 崩之前的最后若干条日志」同步写进一个不轮转的文件。
     ///
-    /// ⚠️ 调用点在 panic 钩子里，紧接着就是 `abort()`（`[profile.release] panic = "abort"`）
-    /// ⇒ 这里**必须同步写、写完即关**（`File` + `writeln!`，没有 BufWriter 留在手里），
-    /// 而且**任何失败一律静默**：诊断代码不许在进程临死前再抛一个 panic。
-    fn write_crash_block(&self, ts: i64, message: &str) {
+    /// 返回 `true` = 至少 `>>> panic…` 那一行真的落盘了。panic 钩子靠这个返回值决定
+    /// 要不要退到 [`crash_note`]：过去这里是 `()` 且静默 `return`，钩子又把 `recorded`
+    /// 置真 ⇒ 现场文件打不开时**两条通道都不写**（2026-12-04 审计确认的缺口）。
+    fn write_crash_block(&self, ts: i64, message: &str) -> bool {
         // 先在锁内把上下文取出来（`append_file` 那条路不加锁，这里也不会与它互相等）。
         let context: Vec<String> = {
             let q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -1902,12 +1950,12 @@ impl Logger {
                 .append(true)
                 .open(&path)
         };
-        let Ok(mut f) = opened else { return };
+        let Ok(mut f) = opened else { return false };
         restrict_to_owner(&path);
 
         use std::io::Write;
         // 版本必须写进现场：2026-10-16 为了搞清"崩的是哪一版"只能拿 CI 构建时刻反推。
-        let _ = writeln!(
+        let header_ok = writeln!(
             f,
             "\n===== 崩溃现场 {} ===== 版本 {} · {}-{} · {} · 设备 {}",
             format_utc(ts),
@@ -1920,8 +1968,9 @@ impl Logger {
                 "release"
             },
             self.fingerprint,
-        );
-        let _ = writeln!(f, ">>> {message}");
+        )
+        .is_ok();
+        let panic_ok = writeln!(f, ">>> {message}").is_ok();
         // ★ 现场必须自带"那一刻占了多少、还在读什么、最近拿走哪些大块"。
         //   没有这一行，10-26 那种"主线程 + 渲染层同一秒双双停滞"就只能靠猜；
         //   `sample()` 里全是非分配的系统调用，临死前调它是安全的（读不到就整列 `-`）。
@@ -1936,6 +1985,7 @@ impl Logger {
         }
         // 崩溃块是给人的最后一份现场：flush 只到页缓存，掉电会整块不见。
         let _ = f.sync_all();
+        header_ok && panic_ok
     }
 
     /// 同一 epoch 秒内、同一 `target` 且**整行文本完全相同**的 diag 只留第一条。
@@ -3861,6 +3911,36 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_fresh);
         let _ = std::fs::remove_dir_all(&dir_foreign);
+    }
+
+    #[test]
+    fn crash_note_falls_back_to_the_second_path() {
+        // 2026-12-04 审计缺口：主现场文件写不进去时，必须真的换一条路径再写，
+        // 而不是只 `eprintln`（release 没有控制台，等于丢现场）。
+        let base = std::env::temp_dir().join(format!(
+            "gosslan-crash-fallback-{}-{}",
+            std::process::id(),
+            crate::logging::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file_as_dir = base.join("not-a-dir");
+        std::fs::write(&file_as_dir, b"x").unwrap();
+        let primary = file_as_dir.join("crash.log"); // 父路径是文件 ⇒ mkdir/open 必失败
+        let fallback = base.join("fallback").join("crash.log");
+        assert!(
+            crash_note_to_any(Some(&primary), Some(&fallback), "fallback-test-line"),
+            "第一条写不进去时第二条必须接管"
+        );
+        let text = std::fs::read_to_string(&fallback).unwrap();
+        assert!(text.contains("fallback-test-line"), "{text}");
+        // 两条都写不进去时必须返回 false，钩子才知道还要继续退 stderr。
+        assert!(!crash_note_to_any(
+            Some(&primary),
+            Some(&file_as_dir.join("x.log")),
+            "never"
+        ));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

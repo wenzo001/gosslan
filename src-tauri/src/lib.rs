@@ -370,6 +370,11 @@ fn crash_bootstrap_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> 
                     crate::logging::bind_early_crash_file(&crate::logging::crash_file_in(
                         &dir, &stem,
                     ));
+                    // 日志盘同时坏掉时换卷/换权限上下文再留一次；路径在 bootstrap 绑定，
+                    // 分配失败钩子里不再拼 PathBuf。
+                    crate::logging::bind_fallback_crash_file(
+                        &std::env::temp_dir().join(format!("{stem}-crash-fallback.log")),
+                    );
                     // ★ 带上 pid：这一行是"本轮"还是"上一轮死在 logger 之前"的唯一归属凭据。
                     // `logging::last_run_slice` 靠它把全新安装从"上次异常退出"里分出来（审计 A5），
                     // 所以格式里那个 `pid=` 是判据的一部分，不许改名字、也不许只写在这里不写别处。
@@ -424,8 +429,9 @@ fn install_panic_hook(app: Option<tauri::AppHandle>) {
         if let Some(handle) = &app {
             use tauri::Manager as _;
             if let Some(st) = handle.try_state::<std::sync::Arc<crate::state::AppState>>() {
-                st.logger.error("panic", text.clone());
-                recorded = true;
+                // 返回 false = 崩溃块真的没写下去（现场文件打不开/盘满）⇒ 下面的独立
+                // 通道必须接管。过去这里无条件置 recorded=true，两条通道都不写。
+                recorded = st.logger.error_wrote("panic", text.clone());
             }
         }
         // ② **还没有 logger 也必须留痕**（启动早期、数据库迁移中途 panic —— 就是"打开就闪退、
