@@ -1919,6 +1919,17 @@ impl Logger {
     pub(crate) fn crash_path(&self) -> PathBuf {
         crash_file_for(&self.dir, &self.stem)
     }
+    /// Windows 事件日志的启动快照（每次异常启动重写，硬上限 64 KiB）。
+    pub(crate) fn event_path(&self) -> PathBuf {
+        self.dir.join(format!("{}-events.log", self.stem))
+    }
+    /// 事件日志文本在落盘前过一遍与诊断包相同的脱敏（机器码/家目录/IP）。
+    pub(crate) fn redact(&self, input: &str) -> String {
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok();
+        crate::diagnostics::redact(input, &self.fingerprint, home.as_deref()).0
+    }
 
     /// 把「崩溃这一句 + 崩之前的最后若干条日志」同步写进一个不轮转的文件。
     ///
@@ -2559,6 +2570,29 @@ pub(crate) fn format_utc(ms: i64) -> String {
     let mut s = String::new();
     let _ = write_utc_into(&mut s, ms);
     s
+}
+
+/// `YYYY-MM-DD HH:MM:SS`（UTC 文本，现场文件/事件日志同口径）→ Unix 毫秒。
+/// 只用于启动时的事件窗口换算，不走高频路径。
+pub(crate) fn parse_utc_seconds(s: &str) -> Option<i64> {
+    let (date, clock) = s.split_once(' ')?;
+    let mut d = date.split('-');
+    let year: i32 = d.next()?.parse().ok()?;
+    let month: u8 = d.next()?.parse().ok()?;
+    let day: u8 = d.next()?.parse().ok()?;
+    let mut t = clock.split(':');
+    let hour: u8 = t.next()?.parse().ok()?;
+    let minute: u8 = t.next()?.parse().ok()?;
+    let second: u8 = t.next()?.parse().ok()?;
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day).ok()?;
+    let clock = time::Time::from_hms(hour, minute, second).ok()?;
+    Some(
+        time::PrimitiveDateTime::new(date, clock)
+            .assume_utc()
+            .unix_timestamp()
+            * 1000,
+    )
 }
 
 /// 原生行尾部的 UTC 时刻：`…  @2026-11-08 10:53:02 版本 …` ⇒ `2026-11-08 10:53:02`。

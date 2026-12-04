@@ -2448,6 +2448,9 @@ impl AppState {
                 ),
             );
         }
+        // 上一轮异常时，从 Windows 事件日志补一层进程内拿不到的系统级证据
+        // （dwm/其他进程崩溃、关机/重启事件）。只读、只在启动时查一次。
+        crate::event_log::capture_previous_run(&logger);
         // `db::init_with_notices` 排队的那几条：备份清扫发生在 logger 之前，
         // 现在补写进日志（审计 DB-02 复审 —— 打包版 Windows 没有控制台，eprintln 等于没写）。
         for note in startup_notices {

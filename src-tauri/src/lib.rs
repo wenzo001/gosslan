@@ -42,6 +42,8 @@ mod diagnostics;
 pub mod discovery;
 /// 跨 FFI 的错误码（INV-P16 窄口）：与前端 `utils/errors.ts` 的 CODE_RULES 双向对账。
 pub mod error_codes;
+/// 启动时只读采集 Windows 事件日志（上次异常窗口），写独立有界文件。
+mod event_log;
 /// 聊天记录导出（纯文字单文件）：磁盘满 / 换机时的自救手段。
 pub mod export;
 /// 桌面外链窗的导航/分享桥策略与 IPC 拒绝闸；移动端不编译、不接线。

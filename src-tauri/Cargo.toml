@@ -180,6 +180,8 @@ windows-sys = { version = "0.61", features = [
     # （`GetModuleHandleW`）。正式包继续 strip，只记地址；PDB 只在 CI 归档。
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
+    # 2026-12-04：启动时只读采集事件日志（Application Error / 关机 / 重启）。
+    "Win32_System_EventLog",
 ] }
 # Windows 的 BLE **外设（GATT server）** 角色：btleplug 只做 central（ADR-0015 §3.1），
 # 而 Windows 要能被手机/其它电脑发现与连入，就必须自己广播并提供 GATT 服务。

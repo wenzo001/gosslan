@@ -181,6 +181,10 @@ pub fn write_bundle(
         ("本轮运行日志", logger.current_path()),
         ("上一代运行日志", logger.old_path()),
         ("崩溃现场", logger.crash_path()),
+        (
+            "Windows 事件日志（上次异常启动时采集）",
+            logger.event_path(),
+        ),
     ];
     let mut parts: Vec<(&str, String)> = Vec::with_capacity(sources.len());
     let mut files = 0usize;
