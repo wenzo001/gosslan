@@ -14,6 +14,19 @@ mod tests {
         rec_as(msg_id, conv_id, "text", "hi")
     }
 
+    /// 落库测试用的会话投影（静默形状：只确保会话行存在，不动未读/预览）。
+    ///
+    /// 为什么用静默形状：这些用例验的是**消息行**与**@ 落点**的原子性，
+    /// 顶不顶会话不在它们的断言范围内；用静默形状就不会把会话摘要卷进来，
+    /// 让"消息有没有落库"这一条断言保持干净。
+    fn test_projection() -> ConversationProjection {
+        ConversationProjection::Ensure {
+            kind: "group",
+            name: "G".into(),
+            avatar: None,
+        }
+    }
+
     fn rec_as(msg_id: &str, conv_id: &str, kind: &str, content: &str) -> MessageRecord {
         MessageRecord {
             fail_code: None,
@@ -651,8 +664,14 @@ mod tests {
         let conn = mem();
         ensure_conversation(&conn, "group:g1", "group", "G", None).unwrap();
         let message = rec("m-mention", "group:g1");
-        assert!(insert_message_if_new_with_mention_receipt(&conn, &message, true).unwrap());
-        assert!(!insert_message_if_new_with_mention_receipt(&conn, &message, true).unwrap());
+        assert!(
+            persist_message_and_project_with_mention_receipt(&conn, &message, true, &test_projection())
+                .unwrap()
+        );
+        assert!(
+            !persist_message_and_project_with_mention_receipt(&conn, &message, true, &test_projection())
+                .unwrap()
+        );
         assert_eq!(list_active_mention_convs(&conn).unwrap(), vec!["group:g1"]);
         mark_read(&conn, "group:g1").unwrap();
         assert!(list_active_mention_convs(&conn).unwrap().is_empty());
@@ -667,7 +686,10 @@ mod tests {
         )
         .unwrap();
         let message = rec("m-mention", "group:g1");
-        assert!(insert_message_if_new_with_mention_receipt(&conn, &message, true).is_err());
+        assert!(
+            persist_message_and_project_with_mention_receipt(&conn, &message, true, &test_projection())
+                .is_err()
+        );
         assert!(!message_exists(&conn, "m-mention"));
     }
 
@@ -1153,12 +1175,14 @@ mod tests {
     fn message_and_outbox_are_written_atomically() {
         let conn = mem();
         let m = rec("atomic-1", "peer-1");
-        insert_message_and_outbox(&conn, &m, "peer-1", "payload").unwrap();
+        insert_message_and_outbox(&conn, &m, "peer-1", "payload", &test_projection()).unwrap();
         assert_eq!(get_messages(&conn, "peer-1", 10, 0).unwrap().len(), 1);
         assert_eq!(list_outbox(&conn, "peer-1").unwrap().len(), 1);
 
         // 同一业务 ID 再写入时事务失败，不能额外留下半条 outbox 或半条消息。
-        assert!(insert_message_and_outbox(&conn, &m, "peer-1", "payload-2").is_err());
+        assert!(
+            insert_message_and_outbox(&conn, &m, "peer-1", "payload-2", &test_projection()).is_err()
+        );
         assert_eq!(get_messages(&conn, "peer-1", 10, 0).unwrap().len(), 1);
         assert_eq!(list_outbox(&conn, "peer-1").unwrap().len(), 1);
     }
