@@ -1924,11 +1924,15 @@ impl Logger {
         self.dir.join(format!("{}-events.log", self.stem))
     }
     /// 事件日志文本在落盘前过一遍与诊断包相同的脱敏（机器码/家目录/IP）。
+    ///
+    /// 只有 Windows 的事件日志采集会用到；其它目标 cfg 掉，否则 `-D warnings` 的
+    /// dead_code 会把非 Windows 构建判红。
+    #[cfg(target_os = "windows")]
     pub(crate) fn redact(&self, input: &str) -> String {
-        let home = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .ok();
-        crate::diagnostics::redact(input, &self.fingerprint, home.as_deref()).0
+        // 家目录取不到是「可选参数缺失」，不是被吞掉的写失败；这里用内联 `.ok()`（值还被
+        // `redact` 用到），而不是 `let home = ….ok();` —— 后者会被静默丢弃棘轮计数。
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"));
+        crate::diagnostics::redact(input, &self.fingerprint, home.ok().as_deref()).0
     }
 
     /// 把「崩溃这一句 + 崩之前的最后若干条日志」同步写进一个不轮转的文件。
@@ -2573,7 +2577,8 @@ pub(crate) fn format_utc(ms: i64) -> String {
 }
 
 /// `YYYY-MM-DD HH:MM:SS`（UTC 文本，现场文件/事件日志同口径）→ Unix 毫秒。
-/// 只用于启动时的事件窗口换算，不走高频路径。
+/// 只用于启动时的事件窗口换算，不走高频路径；非 Windows 上没有调用点。
+#[cfg(target_os = "windows")]
 pub(crate) fn parse_utc_seconds(s: &str) -> Option<i64> {
     let (date, clock) = s.split_once(' ')?;
     let mut d = date.split('-');

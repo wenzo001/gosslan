@@ -571,6 +571,13 @@ export default {
         // 与 `db_hold.rs` 同一族：只观测、不改业务；依赖 `logging::Logger`（同域 self）与
         // `state.rs` 的装配，所以仍然落在这个叶子域里。
         "src-tauri/src/lock_watch.rs",
+        // 2026-12-04 tokio I/O 驱动 panic 取证：panic 现场行末尾追加 pid/tid/线程名 +
+        // 32 帧地址（正式包继续 strip，符号由 CI 归档的 PDB 离线还原）。只依赖标准库
+        // 与本域 logging 的固定栈缓冲接口，不跨域。
+        "src-tauri/src/panic_stack.rs",
+        // 同一事故的另一格：启动时只读采集 Windows 事件日志（上次异常窗口），写一份
+        // 每次重写、硬上限 64 KiB 的独立文件；只依赖本域 logging（同域 self）。
+        "src-tauri/src/event_log.rs",
       ],
       invariants: ["INV-P16"],
       activeHome: "src-tauri/src/logging.rs",

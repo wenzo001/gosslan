@@ -768,12 +768,13 @@ fn memory_readings_are_wired_into_all_three_crash_surfaces() {
         .expect("分配失败钩子改名 ⇒ 这条接线判据同步改");
     let body = &lib[hook..hook + 1_400];
     assert!(
-        body.contains("crate::mem_diag::sample()")
-            && body.contains("crate::mem_diag::cached_line()"),
+        body.contains("crate::mem_diag::sample_cheap()")
+            && body.contains("crate::mem_diag::write_cached("),
         "钩子里既要有当场采样、也要有采不到时的缓存兜底"
     );
     assert!(
-        body.find("crate::mem_diag::sample()") < body.find("crate::mem_diag::cached_line()"),
+        body.find("crate::mem_diag::sample_cheap()")
+            < body.find("crate::mem_diag::write_cached("),
         "必须先试新采样再退缓存（反了 = 每次报的都是五分钟前那一格）"
     );
 

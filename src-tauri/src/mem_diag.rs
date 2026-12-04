@@ -1200,6 +1200,8 @@ fn system_top_processes() -> Option<TopProcs> {
 }
 
 /// 把一条读数插进定长 top-N。保持按 commit 降序；满 5 条时只替换最小的一条。
+/// 只有 Windows 的枚举路径与测试用它；非 Windows 构建 cfg 掉，避免 dead_code。
+#[cfg(any(target_os = "windows", test))]
 fn insert_top(out: &mut TopProcs, pid: u32, name: &[u16], commit: u64, working_set: u64) {
     let len = out.len as usize;
     let mut item = TopProc {

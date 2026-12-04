@@ -678,7 +678,7 @@ async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
     if (process.env.GOSSLAN_WEBVIEW2_VERSION && ![browserA?.Browser, browserB?.Browser].every((version) => String(version || "").includes(process.env.GOSSLAN_WEBVIEW2_VERSION))) {
       throw new Error(`WebView2 version mismatch: wanted ${process.env.GOSSLAN_WEBVIEW2_VERSION}, got ${browserA?.Browser} / ${browserB?.Browser}`);
     }
-    report.webview2Processes = [portA, portB].map((port) => powershell(`Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*${port}*' } | Select-Object -First 1 -ExpandProperty CommandLine`));
+    report.webview2Processes = [portA, portB].map((port) => powershell(`Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like '*--remote-debugging-port=${port}*' } | Select-Object -First 1 -ExpandProperty CommandLine`));
     report.webview2Process = report.webview2Processes[0];
     const timeoutMs = num("GOSSLAN_SCROLL_TIMEOUT_MS", 600_000);
     const messageCount = num("GOSSLAN_SCROLL_MESSAGES", 140);

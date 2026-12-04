@@ -13,6 +13,7 @@ use std::fmt::Write;
 
 /// 最多记 32 帧：tokio 的 panic 调用链通常 < 20 帧，32 足够覆盖；
 /// 再多的价值低于现场行长度与崩溃路径的开销。
+#[cfg(target_os = "windows")]
 pub const MAX_FRAMES: usize = 32;
 
 /// 把 `pid/tid/thread/exe_base/frames` 追加到 panic 文本末尾。
