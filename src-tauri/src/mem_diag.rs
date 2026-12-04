@@ -66,6 +66,22 @@ pub struct MemSample {
     /// USER 对象句柄数与峰值（同上；每扇窗、每个控件都算它）。
     pub user_objects: Option<u32>,
     pub peak_user_objects: Option<u32>,
+    /// 本进程当前内核句柄数（不是 GDI/USER 对象；`GetProcessHandleCount`）。
+    ///
+    /// 2026-12-04 的 tokio `Os { code: 1450 }` 是「系统资源不足」，句柄泄漏与提交量
+    /// 耗尽是两条并列的候选死因；只有 GDI/USER 两列时，句柄那一侧是全瞎的。
+    pub handles: Option<u32>,
+    /// 系统级总句柄数、进程数、线程数（`GetPerformanceInfo`）。
+    pub sys_handles: Option<u64>,
+    pub sys_procs: Option<u32>,
+    pub sys_threads: Option<u32>,
+    /// 系统分页池 / 非分页池（字节）。非分页池耗尽是 1450 的另一条典型来源。
+    pub paged_bytes: Option<u64>,
+    pub nonpaged_bytes: Option<u64>,
+    /// 系统当前提交电荷与历史峰值（`GetPerformanceInfo`，字节）。
+    /// `avail_commit`/`total_commit` 是页文件口径；这两列才是"实际已经提交了多少"。
+    pub sys_commit_used: Option<u64>,
+    pub sys_commit_peak: Option<u64>,
     /// **我们家那棵 WebView2 树的进程数**（不含自己）—— 真正吃掉几百 MB 的常在这棵树里，
     /// 只读主进程等于读错对象（本仓 2026-10-15 就定过这条口径，见崩溃取证账本）。
     pub tree_procs: Option<u32>,
@@ -124,6 +140,13 @@ fn column_count(k: &'static str, v: Option<u32>) -> String {
     }
 }
 
+fn column_count64(k: &'static str, v: Option<u64>) -> String {
+    match v {
+        Some(n) => format!("{k}={n}"),
+        None => format!("{k}=-"),
+    }
+}
+
 impl MemSample {
     /// 这一格里**至少有一个**读数吗（钩子据此决定用新采样还是退回缓存）。
     pub fn has_any(&self) -> bool {
@@ -135,6 +158,14 @@ impl MemSample {
             || self.sys_memory_load_pct.is_some()
             || self.gdi_objects.is_some()
             || self.user_objects.is_some()
+            || self.handles.is_some()
+            || self.sys_handles.is_some()
+            || self.sys_procs.is_some()
+            || self.sys_threads.is_some()
+            || self.paged_bytes.is_some()
+            || self.nonpaged_bytes.is_some()
+            || self.sys_commit_used.is_some()
+            || self.sys_commit_peak.is_some()
     }
 
     /// 只有**样本列**的那半行（不含帧读仪表）。
@@ -157,6 +188,14 @@ impl MemSample {
             column_count("peak_gdi", self.peak_gdi_objects),
             column_count("user", self.user_objects),
             column_count("peak_user", self.peak_user_objects),
+            column_count("handles", self.handles),
+            column_count64("sys_handles", self.sys_handles),
+            column_count("sys_procs", self.sys_procs),
+            column_count("sys_threads", self.sys_threads),
+            column("paged", self.paged_bytes),
+            column("nonpaged", self.nonpaged_bytes),
+            column("commit_used", self.sys_commit_used),
+            column("commit_peak", self.sys_commit_peak),
             column_count("tree_procs", self.tree_procs),
             column("tree_commit", self.tree_private_commit),
             column_cpu(self.tree_cpu_ms, self.tree_cpu_window_s),
@@ -189,6 +228,14 @@ static C_COMMIT: AtomicU64 = AtomicU64::new(NONE);
 static C_AVAIL: AtomicU64 = AtomicU64::new(NONE);
 static C_GDI: AtomicU64 = AtomicU64::new(NONE);
 static C_USER: AtomicU64 = AtomicU64::new(NONE);
+static C_HANDLES: AtomicU64 = AtomicU64::new(NONE);
+static C_SYS_HANDLES: AtomicU64 = AtomicU64::new(NONE);
+static C_SYS_PROCS: AtomicU64 = AtomicU64::new(NONE);
+static C_SYS_THREADS: AtomicU64 = AtomicU64::new(NONE);
+static C_PAGED: AtomicU64 = AtomicU64::new(NONE);
+static C_NONPAGED: AtomicU64 = AtomicU64::new(NONE);
+static C_COMMIT_USED: AtomicU64 = AtomicU64::new(NONE);
+static C_COMMIT_PEAK: AtomicU64 = AtomicU64::new(NONE);
 /// 上一次成功采样的时刻（`crate::logging::now_ms`）；负数 = 从来没成功过。
 static C_AT: AtomicI64 = AtomicI64::new(-1);
 /// 上一次采样的子树 CPU 总时长（100ns）。`NONE` = 还没采过 ⇒ 第一格 `tree_cpu=-`。
@@ -217,6 +264,14 @@ pub fn remember(sample: &MemSample) {
     put(&C_AVAIL, sample.sys_avail_commit);
     put(&C_GDI, sample.gdi_objects.map(|n| n as u64));
     put(&C_USER, sample.user_objects.map(|n| n as u64));
+    put(&C_HANDLES, sample.handles.map(|n| n as u64));
+    put(&C_SYS_HANDLES, sample.sys_handles);
+    put(&C_SYS_PROCS, sample.sys_procs.map(|n| n as u64));
+    put(&C_SYS_THREADS, sample.sys_threads.map(|n| n as u64));
+    put(&C_PAGED, sample.paged_bytes);
+    put(&C_NONPAGED, sample.nonpaged_bytes);
+    put(&C_COMMIT_USED, sample.sys_commit_used);
+    put(&C_COMMIT_PEAK, sample.sys_commit_peak);
     C_AT.store(crate::logging::now_ms(), Ordering::Relaxed);
 }
 
@@ -247,6 +302,14 @@ pub fn cached_line() -> String {
         sys_avail_commit: read(C_AVAIL.load(Ordering::Relaxed)),
         gdi_objects: read(C_GDI.load(Ordering::Relaxed)).map(|n| n as u32),
         user_objects: read(C_USER.load(Ordering::Relaxed)).map(|n| n as u32),
+        handles: read(C_HANDLES.load(Ordering::Relaxed)).map(|n| n as u32),
+        sys_handles: read(C_SYS_HANDLES.load(Ordering::Relaxed)),
+        sys_procs: read(C_SYS_PROCS.load(Ordering::Relaxed)).map(|n| n as u32),
+        sys_threads: read(C_SYS_THREADS.load(Ordering::Relaxed)).map(|n| n as u32),
+        paged_bytes: read(C_PAGED.load(Ordering::Relaxed)),
+        nonpaged_bytes: read(C_NONPAGED.load(Ordering::Relaxed)),
+        sys_commit_used: read(C_COMMIT_USED.load(Ordering::Relaxed)),
+        sys_commit_peak: read(C_COMMIT_PEAK.load(Ordering::Relaxed)),
         ..Default::default()
     };
     match age_ms {
@@ -723,12 +786,13 @@ fn sample_self_and_system() -> MemSample {
 fn windows_sample() -> MemSample {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+        PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_GDIOBJECTS_PEAK, GR_USEROBJECTS,
-        GR_USEROBJECTS_PEAK,
+        GetCurrentProcess, GetGuiResources, GetProcessHandleCount, GR_GDIOBJECTS,
+        GR_GDIOBJECTS_PEAK, GR_USEROBJECTS, GR_USEROBJECTS_PEAK,
     };
 
     let mut s = MemSample::default();
@@ -759,6 +823,30 @@ fn windows_sample() -> MemSample {
         s.peak_gdi_objects = Some(GetGuiResources(me, GR_GDIOBJECTS_PEAK));
         s.user_objects = Some(GetGuiResources(me, GR_USEROBJECTS));
         s.peak_user_objects = Some(GetGuiResources(me, GR_USEROBJECTS_PEAK));
+
+        let mut handles = 0u32;
+        if GetProcessHandleCount(me, &mut handles) != 0 {
+            s.handles = Some(handles);
+        }
+
+        // 系统级句柄/池/提交量：一次 `GetPerformanceInfo` 全拿到，微秒级、零分配。
+        // 1450「系统资源不足」既可能是提交换尽，也可能是句柄/非分页池耗尽；这一格
+        // 让三条并列候选在同一个现场里可分辨。
+        let mut pi: PERFORMANCE_INFORMATION = std::mem::zeroed();
+        pi.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+        let pi_cb = pi.cb;
+        if GetPerformanceInfo(&mut pi, pi_cb) != 0 {
+            s.sys_handles = Some(pi.HandleCount as u64);
+            s.sys_procs = Some(pi.ProcessCount);
+            s.sys_threads = Some(pi.ThreadCount);
+            let page = pi.PageSize as u64;
+            if page > 0 {
+                s.paged_bytes = Some(pi.KernelPaged as u64 * page);
+                s.nonpaged_bytes = Some(pi.KernelNonpaged as u64 * page);
+                s.sys_commit_used = Some(pi.CommitTotal as u64 * page);
+                s.sys_commit_peak = Some(pi.CommitPeak as u64 * page);
+            }
+        }
     }
     s
 }
@@ -867,6 +955,14 @@ mod tests {
             "total_commit",
             "gdi",
             "user",
+            "handles",
+            "sys_handles",
+            "sys_procs",
+            "sys_threads",
+            "paged",
+            "nonpaged",
+            "commit_used",
+            "commit_peak",
             "tree_procs",
             "tree_commit",
             "tree_cpu",
@@ -894,6 +990,14 @@ mod tests {
             peak_gdi_objects: Some(130),
             user_objects: Some(45),
             peak_user_objects: Some(50),
+            handles: Some(321),
+            sys_handles: Some(654_321),
+            sys_procs: Some(210),
+            sys_threads: Some(3_210),
+            paged_bytes: Some(15 * 1024 * 1024),
+            nonpaged_bytes: Some(17 * 1024 * 1024),
+            sys_commit_used: Some(19 * 1024 * 1024),
+            sys_commit_peak: Some(21 * 1024 * 1024),
             tree_procs: Some(3),
             tree_private_commit: Some(13 * 1024 * 1024),
             tree_cpu_ms: Some(4_200),
@@ -911,6 +1015,14 @@ mod tests {
             "peak_gdi=130",
             "user=45",
             "peak_user=50",
+            "handles=321",
+            "sys_handles=654321",
+            "sys_procs=210",
+            "sys_threads=3210",
+            "paged=15MiB",
+            "nonpaged=17MiB",
+            "commit_used=19MiB",
+            "commit_peak=21MiB",
             "tree_procs=3",
             "tree_commit=13MiB",
             "tree_cpu=4200ms/30s",
@@ -919,7 +1031,7 @@ mod tests {
         }
         // 现场行按空白分字段（`logging.rs` 的 `field_str`），所以值里不许出现空白。
         let cols: Vec<&str> = line.split_whitespace().collect();
-        assert_eq!(cols.len(), 13, "每格必须刚好一个空格分隔的字段：{line}");
+        assert_eq!(cols.len(), 21, "每格必须刚好一个空格分隔的字段：{line}");
         assert!(cols.iter().all(|c| c.contains('=')), "全是 k=v：{line}");
         // 空样本与满样本列数一致 —— 解析方（和读日志的人）不会看到"某一列消失了"。
         assert_eq!(
