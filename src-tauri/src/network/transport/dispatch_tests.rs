@@ -389,8 +389,8 @@ fn arm_variants(text: &str) -> Vec<String> {
 /// INV-P03 的「解密失败不 Ack」这一子句：**形状判据**，不是行为测试
 /// （本仓没有能驱动 `handle_message` 并捕获出站帧的夹具 —— `docs/stability-roadmap.md` B-1a 那条）。
 ///
-/// 钉的是**顺序**，不是某句话：从 `open_direct_content(` 到 `db::insert_message_if_new(` 之间
-/// 不许出现任何 `Message::Ack` —— 解不开就 `return`，落库都还没发生，回执自然发不出去；
+/// 钉的是**顺序**，不是某句话：从 `open_direct_content(` 到落库调用（`db::persist_message_and_project(`）
+/// 之间不许出现任何 `Message::Ack` —— 解不开就 `return`，落库都还没发生，回执自然发不出去；
 /// 反过来，落库之后必须**有**那一次 Ack（Ack 的语义就是"已持久化"）。
 ///
 /// 为什么值得钉：这条链两端都能被"顺手提前一行"破坏，而破坏之后界面完全无症状 ——
@@ -404,8 +404,11 @@ fn decrypt_failure_returns_before_any_ack_can_be_sent() {
     let decrypt = src
         .find("open_direct_content(")
         .expect("解密调用不见了 ⇒ 锚点失效");
+    // 2026-12-03（F4 收敛）：落库锚点从 `db::insert_message_if_new(` 搬到
+    // `db::persist_message_and_project(` —— 落库与会话投影现在走同一个入口，
+    // 锚点必须跟着搬，否则这条判据会因"找不到旧名字"而恒红（或被放宽成空转）。
     let persist = src
-        .find("db::insert_message_if_new(")
+        .find("db::persist_message_and_project(")
         .expect("落库调用不见了 ⇒ 锚点失效");
     assert!(decrypt < persist, "顺序变了：落库排在解密之前，先落库后解密会让未解开的密文进库");
     let window = &src[decrypt..persist];
@@ -444,7 +447,11 @@ fn decrypt_failure_returns_before_any_ack_can_be_sent() {
     };
     let (e_dec, e_per) = (
         early.find("open_direct_content(").expect("变异后锚点消失"),
-        early.find("db::insert_message_if_new(").expect("变异后锚点消失"),
+        // 2026-12-03（F4 收敛）：这个正控的锚点必须与上面那条**同步搬** ——
+        // 只搬一处的话，这条反例会因"找不到落库调用"而 panic，
+        // 看起来像"判据抓到了问题"，实际是尺子自己坏掉了（那正是本仓吃过的一次亏：
+        // 判据空转比判据误报更难发现）。
+        early.find("db::persist_message_and_project(").expect("变异后锚点消失"),
     );
     assert!(
         early[e_dec..e_per].contains(ACK),

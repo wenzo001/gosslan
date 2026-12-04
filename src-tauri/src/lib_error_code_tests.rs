@@ -178,7 +178,12 @@ const B6_CASES: &[(&str, &str, &str)] = &[
     // 群发送内核：本机写库/入队共用 SEND_LOCAL_WRITE_FAILED（human 各自一句）
     ("SEND_LOCAL_WRITE_FAILED", "commands/window.rs", "逻辑时钟推进失败：{e}"),
     ("SEND_LOCAL_WRITE_FAILED", "commands/window.rs", "消息写入失败：{e}"),
-    ("SEND_LOCAL_WRITE_FAILED", "commands/window.rs", "会话写入失败：{e}"),
+    // 2026-12-03（F4 收敛）：这里原有一行 `("SEND_LOCAL_WRITE_FAILED", "commands/window.rs",
+    // "会话写入失败：{e}")` —— 那是"会话投影写失败"那个**独立触发点**。F4 把「写消息」与
+    // 「写会话投影」并进同一事务后，这个触发点**不再单独存在**（投影失败会连着消息一起回滚，
+    // 从上面那行"消息写入失败：{e}"出去）。所以那一行被移除 —— 不是把判据放宽，
+    // 而是那个触发点确实没有了；它原先守的"投影失败也必须带错误码"由上面那行继续守着
+    // （现在它同时覆盖投影失败）。
     ("SEND_LOCAL_WRITE_FAILED", "commands/window.rs", "群消息入队失败：{e}"),
     ("SEND_LOCAL_WRITE_FAILED", "commands/window.rs", "群消息写入失败：{e}"),
     ("UPDATER_CHECK_WHILE_DOWNLOADING", "commands/updater.rs", "更新正在下载，稍后再检查"),

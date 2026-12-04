@@ -80,17 +80,20 @@ test("1:1 的门控走 deferred_send_decision（先入队后协商），群侧�
   );
 });
 
-test("静默 kind 不许刷 1:1 会话预览 —— 守卫必须落在 touch_conversation 之前", () => {
+test("静默 kind 不许刷 1:1 会话预览 —— 守卫必须落在投影之前", () => {
   const c = read(CHAT_RS);
   const guard = c.indexOf("is_non_notifying_kind(&kind)");
-  const touch = c.indexOf("db::touch_conversation(");
-  const ensure = c.indexOf("db::ensure_conversation(");
+  // 2026-12-03（F4 收敛）：锚点从 `db::ensure_conversation(` / `db::touch_conversation(`
+  // 搬到同一入口的两种投影形状 —— `Ensure`（静默）与 `Touch`（正常）。判据原意不变：
+  // 分叉必须写在投影之前，且静默分支走 Ensure（会话行仍存在、但不计未读/不改预览）。
+  const ensure = c.indexOf("ConversationProjection::Ensure");
+  const touch = c.indexOf("ConversationProjection::Touch");
   assert.ok(
-    guard > 0 && touch > 0 && ensure > 0,
-    "三处都应能找到（守卫、正常分支、静默分支）—— 少一处就是这条判据空转",
+    guard > 0 && ensure > 0 && touch > 0,
+    "三处都应能找到（守卫、静默分支、正常分支）—— 少一处就是这条判据空转",
   );
-  assert.ok(guard < touch, "分叉必须写在 touch_conversation **之前**，写在后面等于没挡");
-  assert.ok(guard < ensure && ensure < touch, "静默分支要 ensure_conversation（会话行仍得存在）");
+  assert.ok(guard < ensure, "分叉必须写在投影**之前**，写在后面等于没挡");
+  assert.ok(ensure < touch, "静默分支（Ensure）必须早于正常分支（Touch）：Ensure 不计未读、不改预览");
   // 群内核那条例子的出处（同一句话不许有两个家）
   assert.match(
     read("src-tauri/src/commands/window.rs"),

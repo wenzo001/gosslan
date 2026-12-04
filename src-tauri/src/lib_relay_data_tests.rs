@@ -696,16 +696,33 @@
     ///    那种形状由 `cargo clippy -D warnings` 的 unused-variable 拦（不改名就红），不由这条判据管。
     ///    M-B 那笔变异（把 `Err(e)` 臂的留痕摘掉）之所以红，是因为它落在了 `match` 那一支上，
     ///    而 `match` 这一支判的是"Err 臂里到底有没有 logger"，不是"有没有 Err 臂"。
-    /// ③ 只认这五个名字 ⇒ 以后新增一类"卡片类落库"函数（例如 `insert_notice_message`），
+    /// ③ 只认这些名字 ⇒ 以后新增一类"卡片类落库"函数（例如 `insert_notice_message`），
     ///    不进 NAMES 就看不见；这与 INV-P34 分母的盲区①是同一条，加名字时连同本注释一起改。
+    ///    2026-12-03（F4 收敛）：`persist_message_and_project` 与
+    ///    `persist_message_and_project_with_mention_receipt` 成了消息落库的唯一入口 ——
+    ///    它们把「写消息 + 推会话摘要/未读」放进同一事务，所以也属于"卡片类落库"，
+    ///    同样不许吞错（吞了 ⇒ 消息在库而会话没投影，且不留痕）。
+    ///    三个 `_in_tx` 名字要分开看：
+    ///    · `persist_message_and_project_in_tx` 是**生产入口**（机器人个人会话 / 文件发送 /
+    ///      群消息三处直接调它），必须登记，否则它的调用点看不见；
+    ///    · `persist_message_and_project_with_mention_receipt_in_tx` 与
+    ///      `insert_message_if_new_with_mention_receipt_in_tx` 才是 **db 层内部薄包装**：
+    ///      只被 db 层自己调用、内部一律 `?` 上抛（不可能吞错），登记进来是为了让守卫
+    ///      **豁免它们的内部转调** —— 与 `insert_message` 的处理一致，不登记的话它们内部的
+    ///      `insert_message_if_new(` 会被误算成"生产落库点"，把分母算歪。
     #[test]
     fn card_message_writes_never_swallow_their_error() {
-        const NAMES: [&str; 5] = [
+        const NAMES: [&str; 10] = [
             "insert_message_and_outbox(",
             "insert_message_if_new(",
             "insert_message(",
             "update_message_content(",
             "fill_message_sha256(",
+            "persist_message_and_project(",
+            "persist_message_and_project_with_mention_receipt(",
+            "persist_message_and_project_in_tx(",
+            "persist_message_and_project_with_mention_receipt_in_tx(",
+            "insert_message_if_new_with_mention_receipt_in_tx(",
         ];
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files: Vec<std::path::PathBuf> = Vec::new();
@@ -824,7 +841,15 @@
         );
         assert_eq!(
             total_sites, 15,
-            "卡片类落库点现数到 {total_sites} 处、登记 15 处（2026-11-17 v6：机器人个人会话 +1，向上报错。2026-11-21 J3-2 新增的 insert_failed_receive_message 走自己的 SQL，不在本守卫的卡片族名单内——它的 Err 由调用方 SHA 分支留痕）。对不上先分清哪一种：\
+            "卡片类落库点现数到 {total_sites} 处、登记 15 处（2026-11-17 v6：机器人个人会话 +1，向上报错。2026-11-21 J3-2 新增的 insert_failed_receive_message 走自己的 SQL，不在本守卫的卡片族名单内——它的 Err 由调用方 SHA 分支留痕）。\
+             2026-12-03（F4 收敛）**分母仍是 15**，但集合的构成变了（别把「改名」当成「新增」）：\
+             ① 机器人个人会话 / 文件发送 / 群消息三处原来就是 `insert_message(` + 独立投影、本来就各算一家，\
+             收敛后只是换成 `persist_message_and_project_in_tx(` —— 名字换了，家数不变；\
+             ② Gossip 那条原来是 `insert_message_if_new_with_mention_receipt(`（旧 NAMES 看不见），\
+             现在成了 `persist_message_and_project_with_mention_receipt(`（看见了）⇒ +1；\
+             ③ 旧的那个公开版内部转调 `insert_message_if_new(` 会被旧判据算成一家；改成 `_in_tx`\
+             版本、并把函数名登记进 NAMES 后，它的内部转调按「定义体内部转调」被豁免 ⇒ −1。\
+             ②③ 相抵，净 0。对不上先分清哪一种：\
              ① 新增了一家 ⇒ 它也必须要么向上报错、要么留痕，再把这一格数改上来；\
              ② 有人把某处的形状改了（比如从 `if let Err` 换成先存变量）⇒ 上面那份允许名单要一起改，\
              不许只改登记数让它继续空转；\

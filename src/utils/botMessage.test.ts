@@ -200,7 +200,13 @@ test("机器人消息走本机假身份会话，但不写 outbox；正文按 Mar
   const personalAt = rust.indexOf('"inbox" | "personal" =>');
   assert.ok(personalAt > 0, "没有个人机器人投递分支");
   const personal = rust.slice(personalAt, rust.indexOf('"group" =>', personalAt));
-  assert.ok(personal.includes("db::insert_message("), "机器人消息没落本机消息表");
+  // 2026-12-03（F4 收敛）：落库锚点从 `db::insert_message(` 搬到
+  // `db::persist_message_and_project_in_tx`（消息 + 会话投影同一事务）。
+  assert.ok(personal.includes("db::persist_message_and_project_in_tx"), "机器人消息没落本机消息表");
+  assert.ok(
+    personal.includes("ConversationProjection::Touch"),
+    "机器人消息必须带会话投影（摘要/未读与消息同事务）",
+  );
   assert.ok(!personal.includes("insert_message_and_outbox("), "机器人消息写了 outbox ⇒ 会跨设备同步（红线）");
 
   // Markdown：走消毒器，绝不裸 v-html。

@@ -4143,17 +4143,39 @@ mod content_pull_tests {
             "认出之后必须把这条传输号登记下来"
         );
 
-        // ④ 落库臂：先算 refold，再用三道门分别挡掉 卡片落库 / 预览未读 / 前端新消息事件
+        // ④ 落库臂：先算 refold，再用两道门分别挡掉 卡片落库+预览未读 / 前端新消息事件
         assert_eq!(
             recv.matches("let refold = state.is_content_pull_transfer(&transfer_id);")
                 .count(),
             1
         );
+        // 2026-12-03（F4 收敛）：门从**三道**变成**两道** —— 「卡片落库」与「预览/未读」
+        // 现在落进同一个事务，于是合并成同一个 `if !refold` 块；「前端新消息事件」仍是另一道。
+        // 保护意图一字未减（refold 仍要同时挡住落库、预览未读、前端气泡），
+        // 只是「挡落库」与「挡预览未读」从两段代码变成了一段 —— 下面那条断言钉住它们没分开。
         assert_eq!(
             recv.matches("if !refold {").count(),
-            3,
-            "三道门缺一不可：只挡落库的话，预览与未读仍会 +1、前端还会画气泡"
+            2,
+            "两道 `if !refold` 缺一不可：① 卡片落库 + 会话预览/未读（F4 收敛后同一事务，合在一个门里）② 前端新消息事件。只挡落库的话，预览与未读仍会 +1、前端还会画气泡"
         );
+        // 反证：落库那一臂必须**同时**含落库调用与投影 —— 少一样就等于把门拆开了。
+        {
+            const GATE: &str = "if !refold {";
+            let start = recv.find(GATE).expect("落库那一臂不见了");
+            // 从**第一个门的内部**找第二个门：直接 `&recv[start..].find(GATE)` 会命中 index 0，
+            // 切出空串（这条断言就会永远失败）。必须跳过第一个门本身。
+            let rest = &recv[start + GATE.len()..];
+            let end = rest.find(GATE).unwrap_or(rest.len());
+            let arm = &rest[..end];
+            assert!(
+                arm.contains("persist_message_and_project"),
+                "落库那一臂必须走消息落库单入口（落库 + 投影同一事务）"
+            );
+            assert!(
+                arm.contains("ConversationProjection::"),
+                "落库那一臂必须同时带会话投影 —— 少了它，refold 挡不住预览/未读 +1"
+            );
+        }
 
         // 反控：ack 与 file-done 不在门里 —— 各只有一处，且都紧跟在 `if !refold` 之外
         assert_eq!(

@@ -116,6 +116,11 @@ mod tests {
             "\n",
             include_str!("db/messages.rs"),
             "\n",
+            // 2026-12-03（F4 收敛）：消息落库 + 会话投影的单入口分册。
+            // 新增分册必须在这里登记一行 —— 否则 `guard_source_views_register_every_include_subfile`
+            // 会判"编译器 include! 了它、守卫却看不见 ⇒ 假绿"。
+            include_str!("db/message_projection.rs"),
+            "\n",
             include_str!("db/conversations.rs"),
             "\n",
             include_str!("db/message_delete.rs"),
