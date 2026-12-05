@@ -2,8 +2,15 @@ import { createToastManager } from "reka-ui";
 
 export type ToastKind = "success" | "error" | "info";
 
-/** 错误要留够"读 + 听"的时间（读屏播报比扫一眼慢得多），成功/信息短一些免得挡住界面。 */
-export const TOAST_MS: Record<ToastKind, number> = { success: 3000, info: 3000, error: 6000 };
+/**
+ * 成功/信息停留 4.5s（够看清又不长期挡界面）；失败**常驻**，由用户手动关闭
+ * （`Number.POSITIVE_INFINITY` 是 Reka Toast 约定的"不自动关"，不是随便一个大数）。
+ */
+export const TOAST_MS: Record<ToastKind, number> = {
+  success: 4500,
+  info: 4500,
+  error: Number.POSITIVE_INFINITY,
+};
 
 /**
  * 每个 WebView 一份（模块级单例）：`ToastHud` 里的 `ToastProvider` 订阅它。
@@ -60,8 +67,8 @@ export function pushToast(text: string, kind: ToastKind = "info", action?: Toast
   toastManager.add({
     id,
     title: text,
-    // 带按钮的那条要留够时间让用户点（错误本来就是 6s，这里再抬一档）。
-    duration: action ? TOAST_MS.error * 2 : TOAST_MS[kind],
+    // 失败常驻（带不带动作按钮都一样），成功/信息按 TOAST_MS 自动收。
+    duration: TOAST_MS[kind],
     status: kind,
     type: "background",
     data: action ? { kind, action, count } : { kind, count },

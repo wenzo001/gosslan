@@ -53,6 +53,14 @@ function onOpenChange(id: string, open: boolean) {
         data-toast-count
         class="shrink-0 rounded-[var(--gosslan-radius-sm)] bg-black/25 px-1.5 py-0.5 text-xs font-medium tabular-nums"
       >×{{ toast.data!.count }}</span>
+      <!-- 失败 toast 常驻，必须始终给一个关闭出口；成功/信息会自动收，不占这一格。 -->
+      <ToastClose
+        v-if="toast.data?.kind === 'error'"
+        class="tap-safe -mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] transition hover:bg-black/25"
+        :aria-label="translate('common.close')"
+      >
+        <Icon name="x" class="h-3.5 w-3.5" aria-hidden="true" />
+      </ToastClose>
       <!--
         只有"说得出下一步"的失败才带按钮（目前只有辅助窗口创建失败）。
         用库的 `ToastClose` 当容器：点按钮会顺手关掉这条 toast，不需要自己管计时。
