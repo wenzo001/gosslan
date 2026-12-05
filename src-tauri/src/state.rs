@@ -3438,7 +3438,7 @@ impl AppState {
                 //   早在 Cargo.lock 里），而代价是两次死法都指认不出谁吃的内存
                 //   （10-21 分配钩子只差 318 KB；10-26 主线程与渲染层同一秒双双停滞）。
                 //   采样只在这 5 分钟一格，热路径一律不采；读数拿不到就写 `-`，不折 0。
-                let mem = crate::mem_diag::sample();
+                let mem = crate::mem_diag::sample(false);
                 crate::mem_diag::remember(&mem);
                 low_water = crate::mem_diag::under_commit_low(&mem);
                 // 快线：系统还能提交的量真的低于阈值时，**当场**在现场文件里留一行。

@@ -729,7 +729,7 @@ fn memory_readings_are_wired_into_all_three_crash_surfaces() {
     // ① 5 分钟一格的结构快照：既采样，也把这一格存成缓存。
     let state = code_only(include_str!("state.rs"));
     assert_eq!(
-        state.matches("crate::mem_diag::sample()").count(),
+        state.matches("crate::mem_diag::sample(false)").count(),
         1,
         "RUNTIME_SNAPSHOT 没有恰好一次采样 ⇒ 读数要么没接、要么被抄成第二份平行实现"
     );
@@ -749,7 +749,7 @@ fn memory_readings_are_wired_into_all_three_crash_surfaces() {
     // ② HANG 现场。
     let wd = code_only(include_str!("watchdog.rs"));
     assert_eq!(
-        wd.matches("crate::mem_diag::sample().line()").count(),
+        wd.matches("crate::mem_diag::sample(true).line()").count(),
         1,
         "HANG 现场少了内存那一格 ⇒ 「主线程 + 渲染层同一秒双双停滞」还是只能猜"
     );
@@ -757,7 +757,7 @@ fn memory_readings_are_wired_into_all_three_crash_surfaces() {
         .find(">>> code=HANG scope=")
         .expect("HANG 行的形状变了 ⇒ 同步改 `logging.rs` 的解析与这条判据");
     assert!(
-        wd[hang..].contains("crate::mem_diag::sample().line()"),
+        wd[hang..].contains("crate::mem_diag::sample(true).line()"),
         "读数必须拼在 HANG 那一行里（写在别处 = 现场文件里查不到）"
     );
 
@@ -867,7 +867,7 @@ fn big_alloc_sites_and_the_crash_block_carry_the_picture() {
     // ② 崩溃块自带那一刻的画面（内存 + 仪表 + 近期大分配都在 `line()` 里）。
     let logging = code_only(include_str!("logging.rs"));
     assert_eq!(
-        logging.matches("crate::mem_diag::sample().line()").count(),
+        logging.matches("crate::mem_diag::sample(false).line()").count(),
         1,
         "现场块里没有这一行 ⇒ panic 那种死法仍然只留得下一句 panic 文本"
     );

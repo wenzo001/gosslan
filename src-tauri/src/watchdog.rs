@@ -436,7 +436,7 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
         }
 
         // ---- 提交压力采样：放在 watchdog 线程，tokio 被 1450 打死时这一路仍在跑 ----
-        // 5 秒一次轻量读数；危险水位下再 5 秒一次全系统 top-N，并每 60 秒写一行现场。
+        // 5 秒一次轻量读数；危险水位下再 30 秒一次全系统 top-N，并每 60 秒写一行现场。
         crate::mem_diag::watchdog_tick(now);
 
         // ---- 主线程探针：一次只挂一个，避免主线程恢复时堆满事件队列 ----
@@ -849,7 +849,7 @@ fn note_hang(
         // 冻住的那一刻我们占了多少内存 / 正在读多少帧字节 —— 没有这一格，
         // "主线程 + 渲染层同一秒双双停滞"只能猜，有了它才分得开"代码死循环"与"提交内存耗尽"。
         // 按 key 取字段的老解析（`logging.rs::field_str`）不受追加影响。
-        crate::mem_diag::sample().line()
+        crate::mem_diag::sample(true).line()
     ));
 }
 

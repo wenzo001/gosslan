@@ -1021,7 +1021,11 @@ pub fn under_commit_pressure(sample: &MemSample) -> bool {
 // ==================== 采样 ====================
 
 /// 采一次。任何平台失败都折成"这一格没有"，绝不 panic、绝不猜。
-pub fn sample() -> MemSample {
+///
+/// `with_top = false` 不扫全系统进程表（`top` 留 `-`）：全进程枚举要建快照并逐个
+/// `OpenProcess`，只有 watchdog 的 HANG 现场才真的需要它。5 分钟周期快照与崩溃块
+/// 一律传 `false`，避免每次采样都替整台机器做一次盘点。
+pub fn sample(with_top: bool) -> MemSample {
     let mut s = sample_self_and_system();
     // 子进程树单独一次遍历：它拿不到（非 Windows、权限、进程刚退）时只让那两列变 `-`，
     // 不把主进程/系统那几列一起弄没 —— 两件事没有依赖关系。
@@ -1050,9 +1054,11 @@ pub fn sample() -> MemSample {
         }
     }
     // 全系统 top-N：定长数组、零堆分配；快照失败就留 `top=-`，不把失败当 0。
-    if let Some(top) = system_top_processes() {
-        if top.total > 0 {
-            s.top = Some(top);
+    if with_top {
+        if let Some(top) = system_top_processes() {
+            if top.total > 0 {
+                s.top = Some(top);
+            }
         }
     }
     s
@@ -1272,7 +1278,10 @@ fn insert_top(out: &mut TopProcs, pid: u32, name: &[u16], commit: u64, working_s
 }
 
 /// watchdog 每秒调一次：5 秒一次轻量采样（主进程/系统/句柄/池），
-/// 进入危险水位后再 5 秒一次全系统 top-N，并每 60 秒写一行有界现场。
+/// 进入危险水位后再 30 秒一次全系统 top-N，并每 60 秒写一行有界现场。
+///
+/// `TOP_MS` 从 5 秒放宽到 30 秒（2026-12-05 复审）：低提交时全进程枚举是这组诊断里最贵的一步
+/// （建快照 + 逐进程 `OpenProcess`），而内存走势以分钟计，30 秒的粒度足够定位"谁在吃内存"。
 ///
 /// 放在 watchdog 线程而不是 tokio 的 `RUNTIME_MEM` 循环：13:45 那次 tokio 已经被
 /// 1450 打死，只有 watchdog 还在跑；靠异步运行时采样的读数在那一刻可能根本不会出现。
@@ -1280,7 +1289,7 @@ pub fn watchdog_tick(now_ms: i64) {
     #[cfg(target_os = "windows")]
     {
         const SAMPLE_MS: i64 = 5_000;
-        const TOP_MS: i64 = 5_000;
+        const TOP_MS: i64 = 30_000;
         const NOTE_MS: i64 = 60_000;
         static LAST_SAMPLE: AtomicI64 = AtomicI64::new(0);
         static LAST_TOP: AtomicI64 = AtomicI64::new(0);
@@ -1315,7 +1324,14 @@ pub fn watchdog_tick(now_ms: i64) {
                 } else {
                     "COMMIT_LOW"
                 };
-                crate::logging::crash_note(&format!("code={code} src=watchdog {}", s.line()));
+                // 低提交/近 OOM 分支不再 `format!`：整行直接渲染进定长栈缓冲，
+                // 避免"要留现场时先为现场申请内存"（分配失败钩子也可能正在同一时刻跑）。
+                use std::fmt::Write as _;
+                let mut buf = [0u8; 2048];
+                let mut line = crate::logging::FixedBuf::new(&mut buf);
+                let _ = write!(line, "code={code} src=watchdog ");
+                let _ = s.write_line(&mut line);
+                crate::logging::crash_note(line.as_str());
             }
         }
     }
@@ -1746,7 +1762,7 @@ mod tests {
     /// 看起来全绿的形状。
     #[test]
     fn sample_on_the_host_platform_returns_something() {
-        let s = sample();
+        let s = sample(false);
         #[cfg(target_os = "windows")]
         assert!(
             s.working_set.is_some() && s.sys_avail_commit.is_some() && s.gdi_objects.is_some(),
