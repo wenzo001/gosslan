@@ -36,6 +36,8 @@ src-tauri/gen/schemas
 
 # Agent 工作目录（运行产物 / 记忆，不入库）
 .workbuddy/
+# 本地 agent 工具链目录（skills 等，例如 apple-design；仅本机使用，不入库）
+.agents/
 # Trae 的方案文档与本地缓存（写作过程的中间物，不是产品文档；成文的进 docs/）
 .trae/
 
