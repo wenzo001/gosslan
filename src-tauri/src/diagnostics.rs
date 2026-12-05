@@ -177,7 +177,7 @@ pub fn write_bundle(
             "导出路径为空",
         ));
     }
-    let sources = [
+    let mut sources = vec![
         ("本轮运行日志", logger.current_path()),
         ("上一代运行日志", logger.old_path()),
         ("崩溃现场", logger.crash_path()),
@@ -186,6 +186,12 @@ pub fn write_bundle(
             logger.event_path(),
         ),
     ];
+    // 主日志盘坏掉时 `crash_note` 会退到 `%TEMP%`：那份文件不在 logs/ 下，过去诊断包
+    // 完全看不见它 ⇒ "兜底写成功了"仍然表现为"一个字都没有"。有就一并收进来。
+    let fallback = logger.fallback_crash_path();
+    if fallback.is_file() {
+        sources.push(("崩溃现场（%TEMP% 兜底）", fallback));
+    }
     let mut parts: Vec<(&str, String)> = Vec::with_capacity(sources.len());
     let mut files = 0usize;
     for (label, path) in sources {

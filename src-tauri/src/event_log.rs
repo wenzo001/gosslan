@@ -23,6 +23,9 @@ const MAX_EVENTS_PER_CHANNEL: usize = 40;
 /// 上次异常才采；正常退出/无历史直接跳过（保留上一份异常快照，不覆盖成空文件）。
 pub fn capture_previous_run(logger: &Logger) {
     let report = logger.previous_run_report();
+    // `%TEMP%` 兜底文件不在 logs/ 下 ⇒ 过去诊断包与判定都看不见它。先让它至少在运行日志里
+    // 留一行（`code=CRASH_FALLBACK_USED path=…`），再按常规判断是否采事件日志。
+    logger.note_fallback_crash_use(&report);
     if !is_abnormal(&report) {
         logger.info("boot", "code=BOOT_EVENTLOG skip=clean");
         return;

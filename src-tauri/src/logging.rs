@@ -1923,6 +1923,55 @@ impl Logger {
     pub(crate) fn event_path(&self) -> PathBuf {
         self.dir.join(format!("{}-events.log", self.stem))
     }
+    /// `%TEMP%` 兜底现场文件（与 bootstrap 的绑定**同一拼法**）。
+    ///
+    /// 主日志盘坏掉时 `crash_note` 会退到这里；诊断包与启动自检都要能找到同一份文件。
+    pub(crate) fn fallback_crash_path(&self) -> PathBuf {
+        std::env::temp_dir().join(format!("{}-crash-fallback.log", self.stem))
+    }
+
+    /// `%TEMP%` 兜底文件在**上一轮（或本轮 bootstrap）**确实被用过时，补一条 boot 日志。
+    ///
+    /// 为什么必须可见：兜底文件不在 `logs/` 下，过去诊断包不读、下一轮判定也不看 ⇒
+    /// "日志盘坏了但兜底写成功"仍表现为"一个字都没有"。这里不搬内容，只报路径/大小/时间；
+    /// 用 `last_seen_at`（退 `at`）与文件 mtime 交叉验证，避免陈年残留每次启动都播报一遍。
+    pub(crate) fn note_fallback_crash_use(&self, report: &PreviousRunReport) {
+        let path = self.fallback_crash_path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
+        };
+        if meta.len() == 0 {
+            return;
+        }
+        let Ok(modified) = meta.modified() else {
+            return;
+        };
+        let Ok(age) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        let mtime_ms = age.as_millis() as i64;
+        let anchor = report
+            .last_seen_at
+            .as_deref()
+            .or(report.at.as_deref())
+            .and_then(parse_utc_to_ms);
+        let used = match anchor {
+            Some(start) => mtime_ms >= start.saturating_sub(60_000),
+            // 没有上一轮锚点（全新安装的第一轮就坏盘）：只认最近 24h，与事件日志窗口同口径。
+            None => mtime_ms >= now_ms() - 86_400_000,
+        };
+        if used {
+            self.info(
+                "boot",
+                format!(
+                    "code=CRASH_FALLBACK_USED path={} bytes={} mtime={}",
+                    path.display(),
+                    meta.len(),
+                    format_utc(mtime_ms)
+                ),
+            );
+        }
+    }
     /// 事件日志文本在落盘前过一遍与诊断包相同的脱敏（机器码/家目录/IP）。
     ///
     /// 只有 Windows 的事件日志采集会用到；其它目标 cfg 掉，否则 `-D warnings` 的
@@ -1941,7 +1990,56 @@ impl Logger {
     /// 要不要退到 [`crash_note`]：过去这里是 `()` 且静默 `return`，钩子又把 `recorded`
     /// 置真 ⇒ 现场文件打不开时**两条通道都不写**（2026-12-04 审计确认的缺口）。
     fn write_crash_block(&self, ts: i64, message: &str) -> bool {
-        // 先在锁内把上下文取出来（`append_file` 那条路不加锁，这里也不会与它互相等）。
+        let path = self.crash_path();
+        // 有界：超过上界就整份重开（只保留最近的现场，磁盘上界 = 上界 + 一个块）。
+        let over_cap = matches!(std::fs::metadata(&path), Ok(m) if m.len() > MAX_CRASH_FILE_BYTES);
+        let opened = if over_cap {
+            std::fs::File::create(&path)
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+        };
+        let Ok(mut f) = opened else { return false };
+        restrict_to_owner(&path);
+
+        use std::fmt::Write as _;
+        use std::io::Write;
+        // ★ 先把**决定性的两行**写下去并 fsync，再做任何可能分配的事（2026-12-05 复审）：
+        //   过去的顺序是先 `format!` 300 条上下文、再 `sample()`、最后才写文件 —— 近 OOM 时
+        //   光渲染上下文就可能先 abort，于是盘上连 panic 原文都没有。现在 header + `>>> panic`
+        //   先落盘，后面的上下文/内存画面全是 best-effort。
+        // header 本身也走定长栈缓冲（不 `format!`）：这一步发生在"能不能留痕"的刀刃上，
+        // 连一个临时 String 都不该向分配器要。
+        // 版本必须写进现场：2026-10-16 为了搞清"崩的是哪一版"只能拿 CI 构建时刻反推。
+        let mut header_buf = [0u8; 512];
+        let mut header = FixedBuf::new(&mut header_buf);
+        let _ = write!(header, "\n===== 崩溃现场 ");
+        let _ = write_utc_into(&mut header, ts);
+        let _ = write!(
+            header,
+            " ===== 版本 {} · {}-{} · {} · 设备 {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            self.fingerprint,
+        );
+        let header_ok = f.write_all(header.as_str().as_bytes()).is_ok();
+        let panic_ok = writeln!(f, ">>> {message}").is_ok();
+        // 崩溃现场可能发生在任何时刻（含掉电前），flush 只到页缓存不够，要 fsync。
+        let critical_synced = f.flush().is_ok() && f.sync_all().is_ok();
+        if !(header_ok && panic_ok && critical_synced) {
+            // 决定性两行没落稳 ⇒ 让调用方退到独立通道（`crash_note`），别在这里继续分配重试。
+            return false;
+        }
+
+        // 以下都是 best-effort：失败了也不影响上面那两行已经在盘上。
         let context: Vec<String> = {
             let q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let skip = q.len().saturating_sub(CRASH_CONTEXT_LINES);
@@ -1959,43 +2057,9 @@ impl Logger {
                 })
                 .collect()
         };
-
-        let path = self.crash_path();
-        // 有界：超过上界就整份重开（只保留最近的现场，磁盘上界 = 上界 + 一个块）。
-        let over_cap = matches!(std::fs::metadata(&path), Ok(m) if m.len() > MAX_CRASH_FILE_BYTES);
-        let opened = if over_cap {
-            std::fs::File::create(&path)
-        } else {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-        };
-        let Ok(mut f) = opened else { return false };
-        restrict_to_owner(&path);
-
-        use std::io::Write;
-        // 版本必须写进现场：2026-10-16 为了搞清"崩的是哪一版"只能拿 CI 构建时刻反推。
-        let header_ok = writeln!(
-            f,
-            "\n===== 崩溃现场 {} ===== 版本 {} · {}-{} · {} · 设备 {}",
-            format_utc(ts),
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            if cfg!(debug_assertions) {
-                "debug"
-            } else {
-                "release"
-            },
-            self.fingerprint,
-        )
-        .is_ok();
-        let panic_ok = writeln!(f, ">>> {message}").is_ok();
-        // ★ 现场必须自带"那一刻占了多少、还在读什么、最近拿走哪些大块"。
-        //   没有这一行，10-26 那种"主线程 + 渲染层同一秒双双停滞"就只能靠猜；
-        //   `sample()` 里全是非分配的系统调用，临死前调它是安全的（读不到就整列 `-`）。
-        let _ = writeln!(f, ">>> 现场内存 {}", crate::mem_diag::sample().line());
+        // 现场必须自带"那一刻占了多少、还在读什么、最近拿走哪些大块"。
+        // 没有这一行，10-26 那种"主线程 + 渲染层同一秒双双停滞"就只能靠猜。
+        let _ = writeln!(f, ">>> 现场内存 {}", crate::mem_diag::sample(false).line());
         let _ = writeln!(
             f,
             "----- 崩之前 {} 条运行日志（取自内存环，与文件轮转无关）-----",
@@ -2004,9 +2068,8 @@ impl Logger {
         for line in &context {
             let _ = writeln!(f, "{line}");
         }
-        // 崩溃块是给人的最后一份现场：flush 只到页缓存，掉电会整块不见。
         let _ = f.sync_all();
-        header_ok && panic_ok
+        true
     }
 
     /// 同一 epoch 秒内、同一 `target` 且**整行文本完全相同**的 diag 只留第一条。
