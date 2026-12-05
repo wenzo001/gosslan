@@ -31,9 +31,13 @@ pub fn capture_previous_run(logger: &Logger) {
     #[cfg(target_os = "windows")]
     {
         let now = crate::logging::now_ms();
+        // 反向查询只需要扫"死前那一小段"：优先用上一轮**最后一条原生行**的时刻做锚点
+        // （`at` 是上一轮启动时刻，可能已是几小时前；再退 at；都没有才退 now-24h）。
+        // 窗口起点窄了，下面才能在遇到第一条更旧的事件时立刻收口，不必扫穿整份历史。
         let start_ms = report
-            .at
+            .last_seen_at
             .as_deref()
+            .or(report.at.as_deref())
             .and_then(crate::logging::parse_utc_seconds)
             .map(|ms| ms - 60_000)
             .unwrap_or(now - 86_400_000);
@@ -42,19 +46,33 @@ pub fn capture_previous_run(logger: &Logger) {
         let mut failures = 0usize;
 
         for (channel, query) in QUERIES {
-            match query_channel(channel, query, start_ms, end_ms) {
-                Ok(mut events) => lines.append(&mut events),
-                Err(err) => {
-                    // 15007 = ERROR_EVT_CHANNEL_NOT_FOUND：某些版本没有 Display/Operational，
-                    // 这不是"采集失败"，不该在每台机器上都留一条 unavailable。
-                    if err == 15007 {
-                        continue;
-                    }
-                    failures += 1;
-                    lines.push(format!(
-                        "channel={channel} unavailable err={err}（不是“没有事件”）"
-                    ));
+            let outcome = query_channel(channel, query, start_ms, end_ms);
+            let collected = outcome.lines.len();
+            lines.extend(outcome.lines);
+            if let Some(err) = outcome.error {
+                // 15007 = ERROR_EVT_CHANNEL_NOT_FOUND：某些版本没有 Display/Operational，
+                // 这不是"采集失败"，不该在每台机器上都留一条 unavailable。
+                if err == 15007 {
+                    continue;
                 }
+                failures += 1;
+                // **已采到的条目一条都不丢**：有内容就标 `partial`，没有内容才标
+                // `unavailable`。`render_failed` 是逐条 EvtRender 失败的计数 ——
+                // 过去这种失败是静默的，文件看起来像"事件就这么多"。
+                let state = if collected == 0 {
+                    "unavailable"
+                } else {
+                    "partial"
+                };
+                lines.push(format!(
+                    "channel={channel} {state} err={err} collected={collected} render_failed={}（不是“没有事件”）",
+                    outcome.render_failed
+                ));
+            } else if outcome.render_failed > 0 {
+                lines.push(format!(
+                    "channel={channel} render_failed={} collected={collected}",
+                    outcome.render_failed
+                ));
             }
         }
         lines.sort();
@@ -65,15 +83,17 @@ pub fn capture_previous_run(logger: &Logger) {
             crate::logging::format_utc(start_ms),
             crate::logging::format_utc(end_ms)
         );
+        // `channel=…` 是失败/计数标记，不是事件；别把它算进"共 N 条"。
+        let events = lines.iter().filter(|l| !l.starts_with("channel=")).count();
         let mut text = format!(
             "===== Windows 事件日志（启动时只读采集）=====\n\
              上次收尾={}（{}）；窗口 {}；共 {} 条；失败通道 {}。\n\
              只保留 EventID/时间/Provider/故障模块/异常码等检索字段，不搬整段消息。\n\
-             （查询失败会写 unavailable；不要把“查不到”读成“没有事件”。）\n\n",
+             （查询失败会写 partial/unavailable 并保留已采条目；不要把“查不到”读成“没有事件”。）\n\n",
             report.kind,
             report.code,
             window,
-            lines.len(),
+            events,
             failures,
         );
         for line in &lines {
@@ -94,7 +114,7 @@ pub fn capture_previous_run(logger: &Logger) {
                 "boot",
                 format!(
                     "code=BOOT_EVENTLOG events={} failures={} file={}",
-                    lines.len(),
+                    events,
                     failures,
                     path.file_name()
                         .and_then(|s| s.to_str())
@@ -140,13 +160,34 @@ const QUERIES: &[(&str, &str)] = &[
     ),
 ];
 
+/// 单通道查询结果：**已采到的条目与失败状态一起返回**。
+///
+/// 过去中途出错直接 `Err`，调用方把已渲染的条目一起丢掉 —— "查到一半"等于"什么都没查到"，
+/// 而异常窗口里最值钱的恰恰是前半段。现在无论成败都把 `lines` 交回，由调用方标
+/// `partial` / `unavailable` 并保留内容。
 #[cfg(target_os = "windows")]
-fn query_channel(
-    channel: &str,
-    query: &str,
-    start_ms: i64,
-    end_ms: i64,
-) -> Result<Vec<String>, i32> {
+struct ChannelOutcome {
+    lines: Vec<String>,
+    /// 单条 `EvtRender` 失败的次数（过去是静默的）。
+    render_failed: usize,
+    /// `None` = 正常取完；`Some(码)` = 查询中途失败（`lines` 里的条目仍然有效）。
+    error: Option<i32>,
+}
+
+/// 单条事件的渲染结果。
+#[cfg(target_os = "windows")]
+enum Rendered {
+    Line(String),
+    /// 不在窗口内（时钟偏到未来等），跳过这一条继续。
+    Skip,
+    /// 反向查询已走到窗口起点之前 ⇒ 后面的只会更旧，立刻收口。
+    TooOld,
+    /// `EvtRender` 本身失败（计数，不静默）。
+    Failed,
+}
+
+#[cfg(target_os = "windows")]
+fn query_channel(channel: &str, query: &str, start_ms: i64, end_ms: i64) -> ChannelOutcome {
     use windows_sys::Win32::System::EventLog::{
         EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection,
     };
@@ -154,6 +195,8 @@ fn query_channel(
     let channel_w: Vec<u16> = channel.encode_utf16().chain(std::iter::once(0)).collect();
     let query_w: Vec<u16> = query.encode_utf16().chain(std::iter::once(0)).collect();
     let mut out = Vec::new();
+    let mut render_failed = 0usize;
+    let mut error = None;
 
     // SAFETY: 查询结果集与每个事件句柄都在本函数内关闭；缓冲区按 EvtRender 返回的
     // `buffer_used` 字节数分配；`EvtNext` 的 events 数组长度与传入的 `events_size` 一致。
@@ -165,11 +208,15 @@ fn query_channel(
             EvtQueryChannelPath | EvtQueryReverseDirection,
         );
         if result == 0 {
-            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1));
+            return ChannelOutcome {
+                lines: out,
+                render_failed,
+                error: Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)),
+            };
         }
 
         let mut batch = [0isize; 16];
-        loop {
+        'outer: loop {
             let mut returned = 0u32;
             let ok = EvtNext(
                 result,
@@ -183,34 +230,48 @@ fn query_channel(
                 let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
                 // ERROR_NO_MORE_ITEMS = 259；不是错误，只是取完了。
                 if code != 259 {
-                    EvtClose(result);
-                    return Err(code);
+                    error = Some(code);
                 }
                 break;
             }
             if returned == 0 {
                 break;
             }
+
+            // 先收下整批句柄，再逐条处理：达到上限或遇到「过旧」时**只停止渲染**，
+            // 不能跳过后面句柄的 `EvtClose`（过去 `break` 在关闭之前 ⇒ 同批剩余句柄泄漏）。
+            let mut stop = false;
             for event in batch.iter().take(returned as usize) {
-                if let Some(line) = render_event(*event, start_ms, end_ms) {
-                    out.push(line);
-                    if out.len() >= MAX_EVENTS_PER_CHANNEL {
-                        break;
+                if !stop {
+                    match render_event(*event, start_ms, end_ms) {
+                        Rendered::Line(line) => {
+                            out.push(line);
+                            if out.len() >= MAX_EVENTS_PER_CHANNEL {
+                                stop = true;
+                            }
+                        }
+                        Rendered::Skip => {}
+                        Rendered::TooOld => stop = true,
+                        Rendered::Failed => render_failed += 1,
                     }
                 }
                 EvtClose(*event);
             }
-            if out.len() >= MAX_EVENTS_PER_CHANNEL {
-                break;
+            if stop {
+                break 'outer;
             }
         }
         EvtClose(result);
     }
-    Ok(out)
+    ChannelOutcome {
+        lines: out,
+        render_failed,
+        error,
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn render_event(event: isize, start_ms: i64, end_ms: i64) -> Option<String> {
+fn render_event(event: isize, start_ms: i64, end_ms: i64) -> Rendered {
     use std::ffi::c_void;
     use std::ptr;
 
@@ -231,7 +292,7 @@ fn render_event(event: isize, start_ms: i64, end_ms: i64) -> Option<String> {
         );
     }
     if needed == 0 {
-        return None;
+        return Rendered::Failed;
     }
     let mut buf = vec![0u16; (needed as usize).div_ceil(2)];
     unsafe {
@@ -245,16 +306,24 @@ fn render_event(event: isize, start_ms: i64, end_ms: i64) -> Option<String> {
             &mut props,
         ) == 0
         {
-            return None;
+            return Rendered::Failed;
         }
     }
     let xml = String::from_utf16_lossy(&buf[..(needed as usize / 2)]);
     let xml = xml.trim_end_matches('\0');
 
-    let time = between(xml, "<TimeCreated SystemTime=\"", "\"")?;
-    let time_ms = parse_event_time(time)?;
-    if time_ms < start_ms || time_ms > end_ms {
-        return None;
+    let Some(time) = between(xml, "<TimeCreated SystemTime=\"", "\"") else {
+        return Rendered::Skip;
+    };
+    let Some(time_ms) = parse_event_time(time) else {
+        return Rendered::Skip;
+    };
+    // 反向查询是"新 → 旧"：一旦看到早于起点的，后面只会更旧 ⇒ 直接收口。
+    if time_ms < start_ms {
+        return Rendered::TooOld;
+    }
+    if time_ms > end_ms {
+        return Rendered::Skip;
     }
     let id = between(xml, "<EventID>", "</EventID>").unwrap_or("?");
     let provider = between(xml, "<Provider Name=\"", "\"").unwrap_or("?");
@@ -278,7 +347,7 @@ fn render_event(event: isize, start_ms: i64, end_ms: i64) -> Option<String> {
             }
         }
     }
-    Some(format!(
+    Rendered::Line(format!(
         "{} id={} provider={} {}",
         time_text,
         id,
