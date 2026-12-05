@@ -2286,7 +2286,12 @@ async function copyFileToClipboard() {
           <!-- 已知但没有专门渲染分支的 kind：按纯文本兜底。
                排版必须与 MessageTextBubble 一致（py-2 / leading-[1.4286]），
                否则虚拟列表按 `previewMetrics.TEXT_BUBBLE_PADDING` 估的高度会对不上。 -->
-          <div v-else class="select-text px-3 py-2 text-sm leading-[1.4286] break-all" :style="bubbleStyle">
+          <div
+            v-else
+            class="select-text px-3 py-2 leading-[1.4286] break-all"
+            style="font-size: var(--gosslan-msg-size, 14px)"
+            :style="bubbleStyle"
+          >
             {{ message.content }}
           </div>
             </div>

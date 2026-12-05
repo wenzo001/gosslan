@@ -937,10 +937,11 @@ export const useAppStore = defineStore("app", () => {
       // 「WebView 首帧读到兜底视口宽度」那一档 —— 否则 JS 说移动、CSS 说桌面，
       // 手机上会同时出现「桌面导航栏回来了」和「抽屉按 980px 铺满」。
       document.documentElement.classList.toggle("is-mobile", isMobile.value);
+      // 判据落定/变化时都夹到移动端下限（旧版本存过 12/13px 的用户）。
+      // 存量移动端用户持久化的 14px 不做迁移：仍显示 14px，用户可自己调回 16px。
+      chatStyle.value = clampChatStyle(chatStyle.value, isMobile.value);
     };
     applyIsMobile();
-    // 布局判定落定后把本地字号夹到移动端下限（旧版本存过 12/13px 的用户）。
-    chatStyle.value = clampChatStyle(chatStyle.value, isMobile.value);
     mq.addEventListener("change", applyIsMobile);
     window.addEventListener("resize", applyIsMobile);
     scope.onDispose(() => {
