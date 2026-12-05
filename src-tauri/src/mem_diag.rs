@@ -684,22 +684,50 @@ const BIG_ALLOC_RING: usize = 12;
 /// `(时刻, 出生地, 字节)`。
 type BigAlloc = (i64, &'static str, u64);
 
-static BIG_ALLOCS: std::sync::Mutex<Vec<BigAlloc>> = std::sync::Mutex::new(Vec::new());
-
-/// 往环里放一笔，并把长度夹回 `BIG_ALLOC_RING`（丢最旧）。
+/// 定长环：`slots` 本身就是全部存储，`head` 指向下一格，`len` 是已填格数。
 ///
-/// 纯函数、不碰全局 —— "只留最近 12 笔"这条策略要有真值表，而对着进程级全局数它的长度
-/// 会造出一条只在并发顺序不利时才红的用例（同一次 `cargo test` 里别的线程也可能记一笔）。
-fn ring_push(ring: &mut Vec<BigAlloc>, now_ms: i64, at: &'static str, bytes: u64) {
-    ring.push((now_ms, at, bytes));
-    while ring.len() > BIG_ALLOC_RING {
-        ring.remove(0);
+/// 为什么不是 `Vec`（2026-12-05 复审）：`note_big_alloc` 会**持有这把锁**调 `Vec::push`；
+/// 环满扩容要走分配器钩子，钩子里的 [`write_big_alloc`] 再 `lock()` 同一把不可重入锁
+/// ⇒ 同一线程永久阻塞（既卡死发布线程，也把现场通道一起冻住）。
+/// 定长数组写入零分配；读侧再用 `try_lock` 兜底，拿不到锁就写 `big=busy`。
+struct BigAllocRing {
+    slots: [Option<BigAlloc>; BIG_ALLOC_RING],
+    head: usize,
+    len: usize,
+}
+
+impl BigAllocRing {
+    const fn new() -> Self {
+        Self {
+            slots: [None; BIG_ALLOC_RING],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// 写一格并推进头指针；满环时覆盖最旧那格。
+    fn push(&mut self, now_ms: i64, at: &'static str, bytes: u64) {
+        self.slots[self.head] = Some((now_ms, at, bytes));
+        self.head = (self.head + 1) % BIG_ALLOC_RING;
+        if self.len < BIG_ALLOC_RING {
+            self.len += 1;
+        }
+    }
+
+    /// 从新到旧遍历（渲染与判据共用这一种顺序）。
+    fn newest_first(&self) -> impl Iterator<Item = &BigAlloc> + '_ {
+        (0..self.len).filter_map(move |i| {
+            let idx = (self.head + BIG_ALLOC_RING - 1 - i) % BIG_ALLOC_RING;
+            self.slots[idx].as_ref()
+        })
     }
 }
 
+static BIG_ALLOCS: std::sync::Mutex<BigAllocRing> = std::sync::Mutex::new(BigAllocRing::new());
+
 /// 环的渲染（同样是为了可测：`big_alloc_line` 只做"取全局 + 交给这里"）。
 #[cfg(test)]
-fn ring_render(now_ms: i64, ring: &[BigAlloc]) -> String {
+fn ring_render(now_ms: i64, ring: &BigAllocRing) -> String {
     let mut s = String::new();
     let _ = write_ring_render(&mut s, now_ms, ring);
     s
@@ -708,13 +736,13 @@ fn ring_render(now_ms: i64, ring: &[BigAlloc]) -> String {
 fn write_ring_render(
     out: &mut impl std::fmt::Write,
     now_ms: i64,
-    ring: &[BigAlloc],
+    ring: &BigAllocRing,
 ) -> std::fmt::Result {
-    if ring.is_empty() {
+    if ring.len == 0 {
         return out.write_str("big=-");
     }
     out.write_str("big=")?;
-    for (i, (ts, at, bytes)) in ring.iter().rev().enumerate() {
+    for (i, (ts, at, bytes)) in ring.newest_first().enumerate() {
         if i > 0 {
             out.write_char(',')?;
         }
@@ -737,7 +765,7 @@ pub fn note_big_alloc(at: &'static str, bytes: u64) {
         return;
     }
     let mut ring = BIG_ALLOCS.lock().unwrap_or_else(|e| e.into_inner());
-    ring_push(&mut ring, crate::logging::now_ms(), at, bytes);
+    ring.push(crate::logging::now_ms(), at, bytes);
 }
 
 /// 环里最近的几笔，渲染成一格字段（没有记录给 `big=-`，给空串会被读成"没分配过"）。
@@ -753,8 +781,15 @@ pub fn big_alloc_line() -> String {
 
 fn write_big_alloc(out: &mut impl std::fmt::Write) -> std::fmt::Result {
     let now = crate::logging::now_ms();
-    let ring = BIG_ALLOCS.lock().unwrap_or_else(|e| e.into_inner());
-    write_ring_render(out, now, &ring)
+    // **绝不 `lock()`**：这函数会被分配器钩子间接调到，而 `note_big_alloc` 可能正握着锁。
+    // 拿不到就写 `big=busy`（"这次没读到"必须与"没记过"分开）。
+    match BIG_ALLOCS.try_lock() {
+        Ok(ring) => write_ring_render(out, now, &ring),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            write_ring_render(out, now, &poisoned.into_inner())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => out.write_str("big=busy"),
+    }
 }
 
 // ==================== WebView2 子进程树（"读主进程＝读错对象"那格）====================
@@ -1734,25 +1769,28 @@ mod tests {
 
     /// ⑥ 大分配环的策略：阈值、只留最近 N 笔、渲染的年龄与"没记过"。
     ///
-    /// 打的是**纯函数**（`ring_push` / `ring_render`）而不是那个全局环：环是进程级的，
+    /// 打的是**纯逻辑**（`BigAllocRing::push` / `ring_render`）而不是那个全局环：环是进程级的，
     /// 同一趟 `cargo test` 里别的线程也可能记一笔，拿"长度正好等于我推的条数"当判据
     /// 会造出一条只在并发顺序不利时才红的用例。
     #[test]
     fn big_alloc_ring_keeps_the_newest_and_renders_age() {
         const MIB: u64 = 1024 * 1024;
-        let mut ring: Vec<BigAlloc> = Vec::new();
+        let mut ring = BigAllocRing::new();
         let t0 = 1_000_000;
         for i in 0..(BIG_ALLOC_RING + 3) {
-            ring_push(&mut ring, t0 + i as i64 * 1000, "leak-me", 9 * MIB);
+            ring.push(t0 + i as i64 * 1000, "leak-me", 9 * MIB);
         }
         assert_eq!(
-            ring.len(),
-            BIG_ALLOC_RING,
+            ring.len, BIG_ALLOC_RING,
             "环必须有上界（只增的诊断缓冲就是它要查的那个洞）"
         );
-        assert_eq!(ring.last().expect("非空").1, "leak-me");
+        assert_eq!(ring.newest_first().next().expect("非空").1, "leak-me");
         // 丢的是最旧那三笔，不是随机一笔。
-        assert_eq!(ring.first().expect("非空").0, t0 + 3000, "必须从最旧那头丢");
+        assert_eq!(
+            ring.newest_first().last().expect("非空").0,
+            t0 + 3000,
+            "必须从最旧那头丢"
+        );
         let line = ring_render(t0 + 99_000, &ring);
         assert!(
             line.starts_with("big=leak-me:9MiB/"),
@@ -1768,7 +1806,11 @@ mod tests {
             "环里其它几笔也要都渲染出来：{line}"
         );
         // 没记过 ⇒ `big=-`，不是 `big[]` 也不是省略这一列。
-        assert_eq!(ring_render(t0, &[]), "big=-", "空环必须明写\"没记过\"");
+        assert_eq!(
+            ring_render(t0, &BigAllocRing::new()),
+            "big=-",
+            "空环必须明写\"没记过\""
+        );
         // 阈值本身（低于它不进环）。
         note_big_alloc("small", BIG_ALLOC_BYTES - 1);
         assert!(
