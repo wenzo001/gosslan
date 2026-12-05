@@ -100,6 +100,8 @@ function onMoreOpen(open: boolean) {
        同一份身份状态只出现一次，rail 不再重复渲染。
        选中项仅图标变色（主题色），不改底色，与微信一致 -->
   <aside
+    role="navigation"
+    :aria-label="t('nav.primary')"
     class="surface-chrome hidden shrink-0 select-none flex-col items-center py-3 desktop:md:flex"
     :style="{ width: 'var(--gosslan-rail-w)' }"
   >
@@ -124,6 +126,7 @@ function onMoreOpen(open: boolean) {
           ? 'text-[var(--gosslan-rail-text-active)]'
           : 'text-[var(--gosslan-rail-text)] hover:bg-[var(--gosslan-rail-hover)]'"
         :data-active="navState === 'chats'"
+        :aria-current="navState === 'chats' ? 'page' : undefined"
         :title="t('nav.chats')"
         :aria-label="chat.totalUnread > 0 ? t('nav.chats.unread', { n: chat.totalUnread }) : t('nav.chats')"
         @click="emit('update:navState', 'chats')"
@@ -141,6 +144,7 @@ function onMoreOpen(open: boolean) {
           ? 'text-[var(--gosslan-rail-text-active)]'
           : 'text-[var(--gosslan-rail-text)] hover:bg-[var(--gosslan-rail-hover)]'"
         :data-active="navState === 'contacts'"
+        :aria-current="navState === 'contacts' ? 'page' : undefined"
         :title="t('nav.contacts')"
         :aria-label="chat.pendingRequests.length ? t('nav.contacts.pending', { n: chat.pendingRequests.length }) : t('nav.contacts')"
         @click="emit('update:navState', 'contacts')"
@@ -159,9 +163,10 @@ function onMoreOpen(open: boolean) {
           ? 'text-[var(--gosslan-rail-text-active)]'
           : 'text-[var(--gosslan-rail-text)] hover:bg-[var(--gosslan-rail-hover)]'"
         :data-active="navState === 'favorites'"
+        :aria-current="navState === 'favorites' ? 'page' : undefined"
         :title="t('nav.favorites')"
         :aria-label="t('nav.favorites')"
-        @click="emit('update:navState', navState === 'favorites' ? 'chats' : 'favorites')"
+        @click="emit('update:navState', 'favorites')"
       >
         <NavIcon name="favorites" :active="navState === 'favorites'" />
       </button>
@@ -173,6 +178,7 @@ function onMoreOpen(open: boolean) {
           ? 'text-[var(--gosslan-rail-text-active)]'
           : 'text-[var(--gosslan-rail-text)] hover:bg-[var(--gosslan-rail-hover)]'"
         :data-active="navState === 'links'"
+        :aria-current="navState === 'links' ? 'page' : undefined"
         :title="t('nav.links')"
         :aria-label="t('nav.links')"
         @click="emit('update:navState', 'links')"

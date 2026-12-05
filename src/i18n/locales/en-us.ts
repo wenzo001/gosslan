@@ -24,6 +24,7 @@ export const enUS: MessageDict = {
   "common.chooseFolder": "Choose Folder",
 
   // ---- Navigation ----
+  "nav.primary": "Primary navigation",
   "nav.chats": "Chats",
   "nav.contacts": "Contacts",
   "nav.favorites": "Favorites",

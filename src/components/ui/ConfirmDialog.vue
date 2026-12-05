@@ -35,10 +35,22 @@ function onCancel() {
   // busy 期间 Esc/返回/✕ 也不许把弹窗关掉：动作还在飞，关掉只会让用户以为取消了。
   if (!props.busy) emit("cancel");
 }
+
+/** Return 触发的确认：禁用态下不生效（等价于点那颗禁用的按钮）。 */
+function onEnterConfirm() {
+  if (!props.busy && !props.confirmDisabled) emit("confirm");
+}
 </script>
 
 <template>
-  <BaseModal :open="open" :title="title" @close="onCancel">
+  <!-- 危险操作不设默认键（必须显式点击那颗红按钮）；普通确认支持 Return。 -->
+  <BaseModal
+    :open="open"
+    :title="title"
+    :confirm-on-enter="!danger"
+    @close="onCancel"
+    @confirm="onEnterConfirm"
+  >
     <div class="space-y-3">
       <slot>
         <p v-if="body" class="text-sm leading-relaxed text-[var(--gosslan-text)]">{{ body }}</p>

@@ -59,10 +59,33 @@ const props = withDefaults(
      * 正好是这套口径不想要的方向。所以由调用方按标题的性质点一下。
      */
     titleSelectable?: boolean;
+    /**
+     * 按 Return 触发确认（仅普通确认框；危险操作由调用方关掉这一档，必须显式点击）。
+     * 输入框 / textarea / contenteditable 里的回车照常输入，不会被这里拦截。
+     */
+    confirmOnEnter?: boolean;
   }>(),
-  { width: "max-w-md", fullscreen: false, backLayer: true, contained: false, titleSelectable: false },
+  { width: "max-w-md", fullscreen: false, backLayer: true, contained: false, titleSelectable: false, confirmOnEnter: false },
 );
-const emit = defineEmits<{ (e: "close"): void }>();
+const emit = defineEmits<{ (e: "close"): void; (e: "confirm"): void }>();
+
+/**
+ * Return = 确认（Apple 的默认按钮语义；Esc 由库负责取消）。
+ * 只跳过输入区：那里回车属于输入/换行，不能被当成确认。
+ * 按钮上的回车也统一按确认处理（preventDefault 掉原生点击，避免触发两遍）。
+ */
+function onKeydownEnter(e: KeyboardEvent) {
+  if (!props.confirmOnEnter || e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
+  ) {
+    return;
+  }
+  e.preventDefault();
+  emit("confirm");
+}
 
 /**
  * 关闭之后把焦点**还给打开它的那个元素**。
@@ -166,6 +189,7 @@ function onOpenChange(value: boolean) {
         :style="app.isMobile && app.keyboardInset > 0
           ? { paddingBottom: `${app.keyboardInset + 12}px` }
           : undefined"
+        @keydown.enter="onKeydownEnter"
         @close-auto-focus="onCloseAutoFocus"
       >
         <!-- 卡片形态的内容根铺满视口，但它只是**居中容器**：空白区必须让点击穿到遮罩

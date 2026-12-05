@@ -1376,11 +1376,13 @@ function onResizeEnd() {
          收藏列表是普通一级 tab；只有点进单条收藏（`/favorites/:favId`）才按下钻页处理。 -->
     <nav
       v-if="showMobileTabBar"
+      :aria-label="t('nav.primary')"
       class="safe-bottom surface-chrome absolute bottom-0 left-0 right-0 z-40 flex items-center justify-around border-t border-[var(--gosslan-border)]"
     >
       <button
         class="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1.5"
         :class="navState === 'chats' ? 'text-[var(--gosslan-accent-ink)]' : 'text-[var(--gosslan-text-2)]'"
+        :aria-current="navState === 'chats' ? 'page' : undefined"
         @click="selectMobileTab('chats', 'list')"
       >
         <span class="nav-glyph-pill relative" :data-active="navState === 'chats'">
@@ -1402,6 +1404,7 @@ function onResizeEnd() {
       <button
         class="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1.5"
         :class="navState === 'contacts' ? 'text-[var(--gosslan-accent-ink)]' : 'text-[var(--gosslan-text-2)]'"
+        :aria-current="navState === 'contacts' ? 'page' : undefined"
         @click="selectMobileTab('contacts', 'list')"
       >
         <span class="nav-glyph-pill relative" :data-active="navState === 'contacts'">
@@ -1425,6 +1428,7 @@ function onResizeEnd() {
       <button
         class="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1.5"
         :class="navState === 'favorites' ? 'text-[var(--gosslan-accent-ink)]' : 'text-[var(--gosslan-text-2)]'"
+        :aria-current="navState === 'favorites' ? 'page' : undefined"
         @click="selectMobileTab('favorites', 'chat')"
       >
         <span class="nav-glyph-pill relative" :data-active="navState === 'favorites'">
@@ -1444,6 +1448,7 @@ function onResizeEnd() {
       <button
         class="relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1.5"
         :class="navState === 'me' ? 'text-[var(--gosslan-accent-ink)]' : 'text-[var(--gosslan-text-2)]'"
+        :aria-current="navState === 'me' ? 'page' : undefined"
         @click="selectMobileTab('me', 'chat')"
       >
         <span class="nav-glyph-pill relative" :data-active="navState === 'me'">

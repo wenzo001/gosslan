@@ -24,6 +24,7 @@ export const zhCN: MessageDict = {
   "common.chooseFolder": "选择文件夹",
 
   // ---- 导航栏 ----
+  "nav.primary": "主导航",
   "nav.chats": "聊天",
   "nav.contacts": "通讯录",
   "nav.favorites": "收藏",
