@@ -93,6 +93,11 @@ export interface ChatState {
   groupHistorySync: Ref<Record<string, GroupHistoryProgress>>;
   /** 群历史同步「启动中」（group_id → true）：IPC 在飞、首条进度事件未接管的空窗登记。 */
   groupHistoryStarting: Ref<Record<string, true>>;
+  /**
+   * 群历史**仍有真实缺口**（group_id → true）：上一次同步以 `failed` / `cancelled` 收口，
+   * 或正在补。`done` 收口即清除；聊天头部据此决定是否露出「补齐历史」入口。
+   */
+  groupHistoryGaps: Ref<Record<string, true>>;
   activeConv: Ref<string | null>;
   mentionedConvs: Ref<Set<string>>;
   activeConversation: ComputedRef<Conversation | null>;

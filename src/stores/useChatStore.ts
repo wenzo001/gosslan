@@ -250,6 +250,11 @@ export const useChatStore = defineStore("chat", () => {
    * 任何相位的进度事件 / 非 started 裁决 / 清库都会撤销（见 conversations.ts）。
    */
   const groupHistoryStarting = ref<Record<string, true>>({});
+  /**
+   * 群历史仍有真实缺口（group_id → true）：`failed` / `cancelled` 收口时为真，
+   * `done` 时清除。聊天头部的「补齐历史」按钮只在有缺口（或正在补）时出现。
+   */
+  const groupHistoryGaps = ref<Record<string, true>>({});
   const activeConv = ref<string | null>(null);
   /**
    * 问题 1 的 dev 现场抓取器（方案 §2.4）：记录最近 60 次 `activeConv` 写入的调用栈。
@@ -450,7 +455,7 @@ export const useChatStore = defineStore("chat", () => {
     memberNames, rawPendingRequests, keyRotations, pendingRequests, rawOutgoingRequests,
     outgoingRequests, conversations, groups, transfers, contentTransfers, messageOps,
     transfersError, contentTransfersError, messageOpsError, groupReadsErrors, groupDeliveryErrors, updaterStatus,
-    messages, renderLangs, groupDeliveries, messageLoadErrors, groupReads, groupHistorySync, groupHistoryStarting, activeConv,
+    messages, renderLangs, groupDeliveries, messageLoadErrors, groupReads, groupHistorySync, groupHistoryStarting, groupHistoryGaps, activeConv,
     mentionedConvs, activeConversation, totalUnread, operations, liveOperationCount,
     resendingIds, resumedTransferIds, groupTodoRows, eventBridgeOk,
   };
@@ -1032,6 +1037,7 @@ export const useChatStore = defineStore("chat", () => {
     groupReads,
     groupHistorySync,
     groupHistoryStarting,
+    groupHistoryGaps,
     groupReaderIds,
     activeConv,
     mentionedConvs,

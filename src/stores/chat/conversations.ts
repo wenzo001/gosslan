@@ -55,6 +55,7 @@ export function createConversationsModule(ctx: ChatContext) {
     groupDeliveryErrors,
     groupHistorySync,
     groupHistoryStarting,
+    groupHistoryGaps,
     activeConv,
     mentionedConvs,
     asReadError,
@@ -292,6 +293,7 @@ export function createConversationsModule(ctx: ChatContext) {
     // 留着它们的表现是设置里清完数据回主界面，横幅还挂着一句"正在同步 320/800"。
     groupHistorySync.value = {};
     groupHistoryStarting.value = {};
+    groupHistoryGaps.value = {};
     rawPendingRequests.value = [];
     transfers.value = [];
     // 收藏**不清**（用户 2026-10-31 决策，审计 A3）：后端已经不删 `favorites` 行、
@@ -855,6 +857,7 @@ export function createConversationsModule(ctx: ChatContext) {
     // 留着它们的表现是设置里清完数据回主界面，横幅还挂着一句"正在同步 320/800"。
     groupHistorySync.value = {};
     groupHistoryStarting.value = {};
+    groupHistoryGaps.value = {};
     activeConv.value = null;
     mentionedConvs.value = new Set();
     // 与 `resetAfterDataCleared` **同一组**（那边清的是同三张表）：后端把库清了，
@@ -912,6 +915,15 @@ export function createConversationsModule(ctx: ChatContext) {
       delete next[p.group_id];
     }
     groupHistorySync.value = next;
+    // 缺口只由后端的终态语义决定：failed / cancelled 仍缺，done 才是补全。
+    // running 期间不动缺口标记 —— 启动中由 `groupHistoryStarting` 让按钮 busy。
+    const gaps = { ...groupHistoryGaps.value };
+    if (p.phase === "done") {
+      delete gaps[p.group_id];
+    } else if (p.phase === "failed" || p.phase === "cancelled") {
+      gaps[p.group_id] = true;
+    }
+    groupHistoryGaps.value = gaps;
     // 会话列表：第一页落到本机时才会凭空多出一个群会话（新成员原本没有会话行），
     // 所以第一次看到这一群在同步时刷一次；`done` 再刷一次把预览对齐到最后一条。
     // 中间每页都刷是纯浪费（标题只由聊天活动驱动，页内不会变）。

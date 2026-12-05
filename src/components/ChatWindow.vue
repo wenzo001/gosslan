@@ -396,6 +396,15 @@ const historyStartPending = computed(() => {
 /** 按钮 busy = 进度横幅存在 **或** 启动空窗登记在 —— 两个来源的并，缺一就回到空窗。 */
 const groupHistoryBusy = computed(() => !!groupHistory.value || historyStartPending.value);
 /**
+ * 「从群里补齐历史」只在**确有缺口**时露出：正在补（busy）或上一次以 failed / cancelled 收口
+ * （`groupHistoryGaps`）。已经补全的老群/新群不常驻这颗会触发全量重扫的按钮。
+ */
+const showSyncHistory = computed(() => {
+  const id = chat.activeConv;
+  if (!id || !id.startsWith("group:")) return false;
+  return groupHistoryBusy.value || !!chat.groupHistoryGaps[id.slice("group:".length)];
+});
+/**
  * 群历史同步「已经多久没有进展」的观察（10-22 审计 D-9 的一半）。
  *
  * 阈值不是拍的：后端每取一页自带期限 `GROUP_HISTORY_PAGE_TIMEOUT_MS = 20_000`
@@ -2062,6 +2071,7 @@ function retryHistory() {
       @open-members="membersOpen = true"
       @open-files="filesOpen = true"
       :history-syncing="groupHistoryBusy"
+      :show-sync-history="showSyncHistory"
       :tasks-opening="tasksOpening"
             :open-tasks="openTasksForActive"
       @open-tasks="openTasks()"
@@ -2160,7 +2170,7 @@ function retryHistory() {
       </button>
       <button
         type="button"
-        class="tap-safe -mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+        class="tap-safe -mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
         :title="t('group.announceDismiss')"
         :aria-label="t('group.announceDismiss')"
         @click="dismissAnnouncement"

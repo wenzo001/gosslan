@@ -47,6 +47,11 @@ const props = defineProps<{
   historySyncing?: boolean;
   /** 「与我相关的未完成任务」数（蓝色徽标）。0 就不画；判定在 store 的 `openTodoByConv`。 */
   openTasks?: number;
+  /**
+   * 「从群里补齐历史」是否显示。只在**确有缺口**（同步失败/被停止，或正在补）时出现：
+   * 老群与已经补全的群不该常驻一颗会全量重扫的按钮。读数由调用方从 store 现算。
+   */
+  showSyncHistory?: boolean;
 }>();
 const emit = defineEmits<{
   (e: "back"): void;
@@ -113,7 +118,7 @@ function linkIcon(path: string, hop: number): { icon: LinkIconName; label: strin
       >
         <MessageAvatar :id="conv.id" :name="conv.name" :avatar="conv.avatar" size="28px" />
       </button>
-      <span class="truncate text-title font-medium leading-6" :title="conv?.name || t('chat.header.conversation')">{{ conv?.name || t("chat.header.conversation") }}<template v-if="isGroup && memberCount > 0"> ({{ memberCount }})</template></span>
+      <span class="truncate text-heading font-medium leading-6 desktop:text-title" :title="conv?.name || t('chat.header.conversation')">{{ conv?.name || t("chat.header.conversation") }}<template v-if="isGroup && memberCount > 0"> ({{ memberCount }})</template></span>
       <span
         v-if="!isGroup && deviceType"
         class="inline-flex shrink-0 items-center text-[var(--gosslan-text-2)]"
@@ -196,7 +201,7 @@ function linkIcon(path: string, hop: number): { icon: LinkIconName; label: strin
            `group_history_db_tests` 里那两条重放用例判。跑起来时图标换成转圈：
            搬运在后台，这里只负责"我按下之后它真的在动"。 -->
       <button
-        v-if="isGroup"
+        v-if="isGroup && showSyncHistory"
         class="tap-safe flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] opacity-70 transition hover:bg-[var(--gosslan-hover)] hover:opacity-100"
         :disabled="historySyncing"
         :aria-busy="historySyncing"
