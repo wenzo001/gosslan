@@ -1,7 +1,8 @@
 {
   "generatedBy": "scripts/check-silent-drops.mjs --update",
-  "note": "语句形式 `.ok();` 的每文件计数；棘轮只许降。硬零族见脚本头。",
+  "note": "语句形式 `.ok();` 的每文件计数（棘轮只许降）；letUnderscoreDb = `let _ = db::…` 的计数（F7 清完 30 处后恒为 0，硬零）。两组硬零族见脚本头。",
   "total": 14,
+  "letUnderscoreDb": 0,
   "files": {
     "commands/files.rs": 1,
     "db.rs": 4,

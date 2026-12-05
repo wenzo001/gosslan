@@ -7,11 +7,16 @@
  * 都是这么走丢的）。这一批**只收分母与基线**：81 处先原样登记，之后逐批往下清，
  * 基线只能由本脚本的 `--update` 生成（只降不升）。
  *
- * 判据分两层：
+ * 判据分三层：
  * 1. **硬零**：`set_message_status` / `set_message_failed` / `apply_recall` 这三个
  *    「托着承诺」的写**不许**再以 `.ok();` 出现。它们曾经就是两条独立写、错误全吞
  *    （`db/messages.rs` 里那段注释记着那次事故），清完就必须保持零。
- * 2. 其余按文件计数对 `scripts/silent-drops-baseline.json` 做棘轮（涨则红，降允许）。
+ * 2. **硬零（F7）**：`let _ = db::…;` 同样是把写库 Result 当语句扔掉，且比 `.ok();`
+ *    更隐蔽（`.ok();` 棘轮根本看不到它）。单行 `git grep` 点到 30 处，
+ *    本脚本的跨行匹配又补出 2 处（`let _ =` 与 `db::` 分两行），共 32 处全部改成
+ *    `if let Err(e) = … { log_write_failure(..) }`（或带上下文的 warn/error）后，
+ *    基线是 **0**：再出现一处就是新的静默丢弃，直接判红，不接受 `--update` 抬升。
+ * 3. 其余 `.ok();` 按文件计数对 `scripts/silent-drops-baseline.json` 做棘轮（涨则红，降允许）。
  *
  * 两条尺子沿用 panic 棘轮（直接 import，避免两份实现漂）：
  * - **注释与字符串**抹成空格（`stripRust`）：文档里写 `xxx.ok();` 不算站点；
@@ -48,6 +53,13 @@ const STATEMENT_OK = /\.ok\(\)\s*;/g;
 /** 不许再以 `.ok();` 出现的「托着承诺」的写（见文件头第 1 条）。 */
 const HARD_ZERO = /(set_message_status|set_message_failed|apply_recall)\s*\(/;
 
+/**
+ * `let _ = db::xxx(..);`：把写库返回的 Result 直接丢弃（见文件头第 2 条）。
+ * 只认 `db::` 开头的调用；`let _ = std::fs::…` / `let _ = state.app.emit(..)`
+ * 是另外的族（本脚本不管它们），别顺手扩成"所有 `let _ =`"。
+ */
+const LET_UNDERSCORE_DB = /\blet\s+_\s*=\s*db::/g;
+
 function lineAt(text, index) {
   let line = 1;
   for (let i = 0; i < index && i < text.length; i++) if (text[i] === "\n") line++;
@@ -61,7 +73,18 @@ function statementAt(clean, index) {
   return clean.slice(start, index + ".ok();".length).replace(/\s+/g, " ").trim();
 }
 
-/** 分析一段 Rust 源码，返回生产块的 `.ok();` 站点。 */
+/**
+ * 站点所在行的文本（压成一行）。用于 `let _ = db::` —— 它的调用可能跨多行，
+ * 按行取第一行就足够指出"哪个文件哪一行、丢了谁的返回值"。
+ */
+function lineTextAt(text, index) {
+  const start = text.lastIndexOf("\n", index) + 1;
+  let end = text.indexOf("\n", index);
+  if (end === -1) end = text.length;
+  return text.slice(start, end).replace(/\s+/g, " ").trim();
+}
+
+/** 分析一段 Rust 源码，返回生产块的 `.ok();` 与 `let _ = db::` 站点。 */
 export function analyzeSilentDrops(src) {
   const clean = stripCfgTest(stripRust(src));
   const sites = [];
@@ -72,7 +95,11 @@ export function analyzeSilentDrops(src) {
       hardZero: HARD_ZERO.test(statementAt(clean, m.index)),
     });
   }
-  return { count: sites.length, sites };
+  const letDbSites = [];
+  for (const m of clean.matchAll(LET_UNDERSCORE_DB)) {
+    letDbSites.push({ line: lineAt(clean, m.index), stmt: lineTextAt(clean, m.index) });
+  }
+  return { count: sites.length, sites, letDbCount: letDbSites.length, letDbSites };
 }
 
 function walkRust(dir) {
@@ -114,6 +141,20 @@ function runSelfTest() {
   }
   // 反控：普通 db 写不算硬零（否则硬零等于全表，改一处就红，没人会去清）
   assert.equal(analyzeSilentDrops(`fn f() { db::add_friend(c).ok(); }`).sites[0].hardZero, false);
+  // 第 2 层（F7）：`let _ = db::…` 必须被单列出来，且同样受注释/字符串/测试块豁免。
+  const letDbCases = [
+    ["`let _ = db::` 是静默丢弃", `fn f() { let _ = db::add_friend(c); }`, 1],
+    ["多行调用也算", `fn f() { let _ = db::upsert_transfer(\n  a, b,\n); }`, 1],
+    ["普通 let 不算", `fn f() { let x = db::add_friend(c); }`, 0],
+    ["注释里的不算", `// let _ = db::add_friend(c);\nfn f() {}`, 0],
+    ["字符串里的不算", `fn f() { let s = "let _ = db::x();"; }`, 0],
+    ["测试块不算", `#[cfg(test)]\nmod t { fn a() { let _ = db::x(); } }\nfn b() {}`, 0],
+    ["`let _ = std::fs` 是另一族", `fn f() { let _ = std::fs::remove_file(p); }`, 0],
+  ];
+  for (const [name, src, want] of letDbCases) {
+    const got = analyzeSilentDrops(src).letDbCount;
+    assert.equal(got, want, `自检失败：${name} 期望 ${want} 实得 ${got}`);
+  }
   // 基线键 posix 化自证（平台各证一半）：Windows 反斜杠必须转成 /，posix 必须恒等。
   if (process.platform === "win32") {
     assert.equal(toBaselineKey("a\\b\\c.rs"), "a/b/c.rs");
@@ -121,7 +162,7 @@ function runSelfTest() {
   } else {
     assert.equal(toBaselineKey("a/b.rs"), "a/b.rs");
   }
-  console.log(`✓ 自检通过：${cases.length + 4} 条正反控`);
+  console.log(`✓ 自检通过：${cases.length + letDbCases.length + 4} 条正反控`);
 }
 
 function main() {
@@ -133,19 +174,32 @@ function main() {
   assert.ok(files.length > 50, `只扫到 ${files.length} 个生产文件 ⇒ 目录变了`);
   const counts = {};
   const hardZero = [];
+  const letDb = [];
   for (const p of files) {
     const rel = toBaselineKey(p.slice(SRC.length + 1));
-    const { count, sites } = analyzeSilentDrops(readFileSync(p, "utf8"));
+    const { count, sites, letDbSites } = analyzeSilentDrops(readFileSync(p, "utf8"));
     if (count > 0) counts[rel] = count;
     for (const s of sites) {
       if (s.hardZero) hardZero.push(`${rel}:${s.line}  ${s.stmt}`);
     }
+    for (const s of letDbSites) letDb.push(`${rel}:${s.line}  ${s.stmt}`);
   }
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
 
   if (hardZero.length > 0) {
     console.error("✗ 这些「托着承诺」的写被 `.ok()` 丢掉了（硬零族，清过就不许回来）：");
     for (const h of hardZero) console.error(`    ${h}`);
+    return 1;
+  }
+
+  // 第 2 层（F7）：30 处清完后基线就是 0 —— 写库失败必须留下痕迹，不接受新的静默丢弃。
+  if (letDb.length > 0) {
+    console.error(
+      `✗ 生产代码里出现 ${letDb.length} 处 \`let _ = db::…\` 静默丢弃（基线 0）：` +
+        "写库失败会完全不可见，改成 `if let Err(e) = … { log_write_failure(..) }` " +
+        "或带上下文的 warn/error。",
+    );
+    for (const h of letDb) console.error(`    ${h}`);
     return 1;
   }
 
@@ -177,8 +231,14 @@ function main() {
       JSON.stringify(
         {
           generatedBy: "scripts/check-silent-drops.mjs --update",
-          note: "语句形式 `.ok();` 的每文件计数；棘轮只许降。硬零族见脚本头。",
+          note:
+            "语句形式 `.ok();` 的每文件计数（棘轮只许降）；" +
+            "letUnderscoreDb = `let _ = db::…` 的计数（F7 清完 32 处：30 处单行 + 2 处跨行，恒为 0，硬零）。" +
+            "两组硬零族见脚本头。",
           total,
+          // F7：30 处全部改成带日志的失败分支，这里是"清完后为 0"的事实登记。
+          // 新出现任何一处都直接判红，不走棘轮抬升。
+          letUnderscoreDb: letDb.length,
           files: counts,
         },
         null,
@@ -207,9 +267,11 @@ function main() {
     return 1;
   }
   const baseTotal = Object.values(base).reduce((a, b) => a + b, 0);
+  const baseLetDb = JSON.parse(readFileSync(BASELINE, "utf8")).letUnderscoreDb ?? 0;
   console.log(
     `✓ 静默丢弃棘轮：语句形式 \`.ok();\` 共 ${total} 处（${Object.keys(counts).length} 个生产文件，` +
-      `基线 ${baseTotal}，硬零族 0）—— 只降不升`,
+      `基线 ${baseTotal}），\`let _ = db::…\` 共 ${letDb.length} 处（基线 ${baseLetDb}），` +
+      `两组硬零族均 0 —— 只降不升`,
   );
   return 0;
 }
