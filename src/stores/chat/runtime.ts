@@ -116,6 +116,12 @@ export interface ChatState {
 export const LAST_CONV_KEY = "gosslan.lastConv";
 
 /**
+ * 群历史仍有缺口的群（group_id → true）本地持久化键。
+ * 后端把 pending/stopped 暴露出来之前，这是重启后仍能露出「补齐历史」入口的唯一依据。
+ */
+export const GROUP_HISTORY_GAPS_KEY = "gosslan.groupHistoryGaps";
+
+/**
  * 动作注册表。
  *
  * 刻意用下标签名：这里的键是**跨模块动作名**，每个模块只声明自己导出的具体函数，

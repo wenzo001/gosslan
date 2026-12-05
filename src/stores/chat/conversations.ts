@@ -111,8 +111,15 @@ export function createConversationsModule(ctx: ChatContext) {
     } else if (verdict === "already_running") {
       app.toast(t("chat.groupHistory.alreadyRunning"), "info");
     } else if (verdict === "no_source") {
+      // 群里没人有更全的副本 ⇒ 缺口补不上，但入口要继续露着，别让用户以为已经补齐。
+      groupHistoryGaps.value = { ...groupHistoryGaps.value, [groupId]: true };
       app.toast(t("chat.groupHistory.noSource"), "info");
     } else if (verdict === "no_group") {
+      if (groupHistoryGaps.value[groupId]) {
+        const gaps = { ...groupHistoryGaps.value };
+        delete gaps[groupId];
+        groupHistoryGaps.value = gaps;
+      }
       app.toast(t("chat.groupHistory.noGroup"), "info");
     }
     // 未知短码（老后端/以后加档）刻意不弹：宁可不解释，也不编一句没有对应文案的话。
@@ -917,13 +924,14 @@ export function createConversationsModule(ctx: ChatContext) {
     groupHistorySync.value = next;
     // 缺口只由后端的终态语义决定：failed / cancelled 仍缺，done 才是补全。
     // running 期间不动缺口标记 —— 启动中由 `groupHistoryStarting` 让按钮 busy。
-    const gaps = { ...groupHistoryGaps.value };
-    if (p.phase === "done") {
+    // 只有真实变化才换引用：缺口表会持久化，不能在每一页进度上都重写一次。
+    if (p.phase === "done" && groupHistoryGaps.value[p.group_id]) {
+      const gaps = { ...groupHistoryGaps.value };
       delete gaps[p.group_id];
-    } else if (p.phase === "failed" || p.phase === "cancelled") {
-      gaps[p.group_id] = true;
+      groupHistoryGaps.value = gaps;
+    } else if ((p.phase === "failed" || p.phase === "cancelled") && !groupHistoryGaps.value[p.group_id]) {
+      groupHistoryGaps.value = { ...groupHistoryGaps.value, [p.group_id]: true };
     }
-    groupHistoryGaps.value = gaps;
     // 会话列表：第一页落到本机时才会凭空多出一个群会话（新成员原本没有会话行），
     // 所以第一次看到这一群在同步时刷一次；`done` 再刷一次把预览对齐到最后一条。
     // 中间每页都刷是纯浪费（标题只由聊天活动驱动，页内不会变）。

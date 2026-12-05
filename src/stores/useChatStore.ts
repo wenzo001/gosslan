@@ -3,7 +3,7 @@ import { computed, ref, shallowRef, watch } from "vue";
 import { api, bindEvents } from "@/api";
 import { furthestStatus, markFailureInCache, markStatusInCache, patchMessageInConvLocal, transferFailureMsgIds, promoteOnPeerRead, syncProfileFromPeers } from "@/utils/messages";
 import { restoreLastConversationId } from "@/utils/startupConversation";
-import { safeStorageBackend, storageGet } from "../utils/safeStorage.ts";
+import { safeStorageBackend, storageGet, storageSet } from "../utils/safeStorage.ts";
 import { useAppStore } from "@/stores/useAppStore";
 import { trimOldest } from "@/utils/bounded";
 import { createInitScope, type InitScope } from "@/utils/initScope";
@@ -25,7 +25,7 @@ import { markFriendsOnlineFrom } from "@/utils/friendOnline";
 import { onAction, registerActionTypes } from "@tauri-apps/plugin-notification";
 import type { Conversation, Friend, FriendKeyRotation, Group, GroupDeliverySummary, GroupHistoryProgress, MessageRecord, Peer, PendingMessageOp, PendingRequest, OutgoingFriendRequest, UpdaterStatus, ContentTransfer, TransferInfo } from "@/types";
 import { countOperations, deriveOperations, sortOperations, type OperationRow } from "@/utils/taskCenter";
-import { LAST_CONV_KEY, createChatApi, type ChatContext, type ChatState } from "./chat/runtime";
+import { GROUP_HISTORY_GAPS_KEY, LAST_CONV_KEY, createChatApi, type ChatContext, type ChatState } from "./chat/runtime";
 import { createNotificationsModule } from "./chat/notifications";
 import { createTaskCenterModule } from "./chat/taskCenter";
 import { createMessagingModule } from "./chat/messaging";
@@ -108,6 +108,20 @@ import { installActiveConvTrace } from "@/utils/activeConvTrace";
  * 通知翻倍、markRead 双发），且第一遍的闭包绑的是已被丢弃的 state。
  */
 let chatInitScope: InitScope | null = null;
+
+/** 读取本地群历史缺口表；损坏或旧格式一律当空表（不能把 UI 卡在"永远有缺口"）。 */
+function loadGroupHistoryGaps(): Record<string, true> {
+  const raw = storageGet(GROUP_HISTORY_GAPS_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, true> = {};
+    for (const [id, v] of Object.entries(parsed)) if (v === true) out[id] = true;
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 export const useChatStore = defineStore("chat", () => {
   const peers = ref<Peer[]>([]);
@@ -254,7 +268,9 @@ export const useChatStore = defineStore("chat", () => {
    * 群历史仍有真实缺口（group_id → true）：`failed` / `cancelled` 收口时为真，
    * `done` 时清除。聊天头部的「补齐历史」按钮只在有缺口（或正在补）时出现。
    */
-  const groupHistoryGaps = ref<Record<string, true>>({});
+  const groupHistoryGaps = ref<Record<string, true>>(loadGroupHistoryGaps());
+  // 缺口是"重启后仍需露出补齐入口"的 UI 状态，落到本地；清库时上面两处会把表清空并同步写回。
+  watch(groupHistoryGaps, (gaps) => storageSet(GROUP_HISTORY_GAPS_KEY, JSON.stringify(gaps)));
   const activeConv = ref<string | null>(null);
   /**
    * 问题 1 的 dev 现场抓取器（方案 §2.4）：记录最近 60 次 `activeConv` 写入的调用栈。
