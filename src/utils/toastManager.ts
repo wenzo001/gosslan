@@ -3,13 +3,13 @@ import { createToastManager } from "reka-ui";
 export type ToastKind = "success" | "error" | "info";
 
 /**
- * 成功/信息停留 4.5s（够看清又不长期挡界面）；失败**常驻**，由用户手动关闭
- * （`Number.POSITIVE_INFINITY` 是 Reka Toast 约定的"不自动关"，不是随便一个大数）。
+ * 成功/信息停留 4.5s；失败留 30s 让用户看清并点关闭/动作，也避免在 entries 里无限堆积。
+ * 真正的上限由 `ToastList` 的「最多保留 5 条」兜底（被淘汰的会先关闭再移除）。
  */
 export const TOAST_MS: Record<ToastKind, number> = {
   success: 4500,
   info: 4500,
-  error: Number.POSITIVE_INFINITY,
+  error: 30000,
 };
 
 /**
@@ -67,7 +67,7 @@ export function pushToast(text: string, kind: ToastKind = "info", action?: Toast
   toastManager.add({
     id,
     title: text,
-    // 失败常驻（带不带动作按钮都一样），成功/信息按 TOAST_MS 自动收。
+    // 失败 30s、成功/信息 4.5s；都按 TOAST_MS 自动收。
     duration: TOAST_MS[kind],
     status: kind,
     type: "background",

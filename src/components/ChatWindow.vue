@@ -763,6 +763,14 @@ onBeforeUnmount(() => {
   composerShellRO?.disconnect();
   composerShellRO = null;
 });
+/** ToastHud 在会话页按输入卡实测高度避让（见 ToastHud.vue 的 `.hud-above-composer`）。 */
+watch(
+  composerH,
+  (h) => {
+    document.documentElement.style.setProperty("--gosslan-chat-composer-h", `${h}px`);
+  },
+  { immediate: true },
+);
 
 /** 成员面板右键「@他」：先关面板、等一帧再插（面板的退场动画/焦点归还完成后编辑器才拿得到焦点）。 */
 function onMemberMention(id: string) {

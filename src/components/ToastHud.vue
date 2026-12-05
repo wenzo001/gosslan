@@ -6,10 +6,16 @@
  * 限流与 live region 由 Reka `ToastProvider/Viewport/Root` 提供；这里只保留
  * 窗口顶部的固定定位（安全区偏移）和 Gosslan 的配色/图标。
  */
+import { computed } from "vue";
 import { ToastProvider } from "reka-ui";
 import ToastList from "@/components/ToastList.vue";
 import { toastManager } from "@/utils/toastManager";
+import { useAppStore } from "@/stores/useAppStore";
 import { t } from "@/i18n";
+
+const app = useAppStore();
+/** 会话页没有 TabBar：改按输入卡实测高度抬高，避免压在输入区上。 */
+const aboveComposer = computed(() => app.isMobile && app.mobileView === "chat");
 </script>
 
 <template>
@@ -19,8 +25,11 @@ import { t } from "@/i18n";
        390 宽下不得盖住页头标题区、搜索框与列表首行（详见 scoped 样式）。 -->
   <!-- `w-[min(92vw,32rem)]`：不定宽时 fixed 元素从 left:50% 起 shrink-to-fit，
        只剩半屏可用宽度，短句也会被折成两行（实测 390 下 8 个字就折行）。 -->
-  <div class="gosslan-toast-hud pointer-events-none fixed left-1/2 z-[90] w-[min(92vw,32rem)] -translate-x-1/2">
-    <ToastProvider :toast-manager="toastManager" :label="t('common.toastLabel')" :limit="2">
+  <div
+    class="gosslan-toast-hud pointer-events-none fixed left-1/2 z-[90] w-[min(92vw,32rem)] -translate-x-1/2"
+    :class="{ 'hud-above-composer': aboveComposer }"
+  >
+    <ToastProvider :toast-manager="toastManager" :label="t('common.toastLabel')" :limit="5">
       <ToastList />
     </ToastProvider>
   </div>
@@ -36,5 +45,9 @@ import { t } from "@/i18n";
 html.is-mobile .gosslan-toast-hud {
   top: auto;
   bottom: calc(var(--gosslan-inset-bottom) + var(--gosslan-mobile-tabbar-h) + 1rem);
+}
+/* 会话页 TabBar 隐藏：改用输入卡实测高度（已含底部安全区），不要再用 TabBar 高度。 */
+html.is-mobile .gosslan-toast-hud.hud-above-composer {
+  bottom: calc(var(--gosslan-chat-composer-h, 0px) + 1rem);
 }
 </style>

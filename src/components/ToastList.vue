@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
+import { watch } from "vue";
 import { injectToastProviderContext, ToastClose, ToastRoot, ToastTitle, ToastViewport } from "reka-ui";
 import { t as translate } from "@/i18n";
 import { releaseToastCount } from "@/utils/toastManager";
@@ -17,6 +18,24 @@ import { releaseToastCount } from "@/utils/toastManager";
  */
 const { toastStore } = injectToastProviderContext();
 const toasts = toastStore.toasts;
+
+/**
+ * 最多保留 5 条。Reka 的 `limit` 只会把多出来的标记成 `data-limited`（仍然留在 entries 里），
+ * 失败条又不再无限期自动关，不主动淘汰就会越积越多。这里按「最新在前」保留前 5 条，
+ * 其余先 close 再 remove（`remove` 只接受已关闭的条目），并顺手释放 ×N 计数。
+ */
+const MAX_TOASTS = 5;
+watch(
+  toasts,
+  (list) => {
+    for (const t of list.slice(MAX_TOASTS)) {
+      toastStore.close(t.id);
+      toastStore.remove(t.id);
+      releaseToastCount(t.id);
+    }
+  },
+  { flush: "post" },
+);
 
 /**
  * 条真正关闭（到点 / 手动按钮 / Esc / 滑动）时库会发 `update:open = false`：
@@ -53,7 +72,7 @@ function onOpenChange(id: string, open: boolean) {
         data-toast-count
         class="shrink-0 rounded-[var(--gosslan-radius-sm)] bg-black/25 px-1.5 py-0.5 text-xs font-medium tabular-nums"
       >×{{ toast.data!.count }}</span>
-      <!-- 失败 toast 常驻，必须始终给一个关闭出口；成功/信息会自动收，不占这一格。 -->
+      <!-- 失败 toast 留 30s，始终给一个关闭出口；成功/信息 4.5s 自动收，不占这一格。 -->
       <ToastClose
         v-if="toast.data?.kind === 'error'"
         class="tap-safe -mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] transition hover:bg-black/25"
