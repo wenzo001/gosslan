@@ -71,15 +71,22 @@ const emit = defineEmits<{ (e: "close"): void; (e: "confirm"): void }>();
 
 /**
  * Return = 确认（Apple 的默认按钮语义；Esc 由库负责取消）。
- * 只跳过输入区：那里回车属于输入/换行，不能被当成确认。
- * 按钮上的回车也统一按确认处理（preventDefault 掉原生点击，避免触发两遍）。
+ * 输入区（input / textarea / select / contenteditable）里的回车属于输入/换行，不拦截。
+ * 焦点已在按钮/链接/角色控件上时，交给浏览器的原生激活，避免一次回车触发两遍。
+ * `e.repeat` 是按住回车产生的重复事件，更不能连发确认。
  */
 function onKeydownEnter(e: KeyboardEvent) {
-  if (!props.confirmOnEnter || e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+  if (!props.confirmOnEnter || e.key !== "Enter" || e.isComposing || e.keyCode === 229 || e.repeat) return;
   const target = e.target as HTMLElement | null;
   if (
     target &&
     target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
+  ) {
+    return;
+  }
+  if (
+    target &&
+    target.closest("button, a, [role='button'], [role='tab'], [role='option'], [role='menuitem']")
   ) {
     return;
   }
