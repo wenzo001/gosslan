@@ -599,9 +599,9 @@ const TAPPABLE_TAG_RE = /<(button|a|div|span|li|label|select|input)\b[^>]*>/gs;
  * + 同一开标签里没有 `tap-safe` → 报出。
  *
  * ⚠️ 说清 `tap-safe` 的能力边界（写进提示里，免得以为加上就万无一失）：
- * 它只在 `@media (pointer: coarse)` 下把热区**垂直撑 ±8px、水平撑 ±10px** ⇒
- * `h-6`→40×44、`h-7`→44×48、`h-8`→48×52；因此 `h-5`（20px→36×40）仍然不达标，
- * 必须改成更大的尺寸。
+ * 它只在 `@media (pointer: coarse)` 下把热区**垂直**撑 ±8px ⇒ `h-6`→40、`h-7`→44、`h-8`→48；
+ * 横向不扩（并排图标行间距常只有 2px，横向扩会互相抢点击）。因此 `h-5`（20px→36px）
+ * 仍然不达标，必须改成更大的尺寸。
  * 逃生阀：文件里带 `tap-target-ok` 注释则整文件跳过。
  */
 export function findSmallTapTargets(src: string): GuardIssue[] {
@@ -620,9 +620,8 @@ export function findSmallTapTargets(src: string): GuardIssue[] {
       message:
         "小尺寸可交互元素没有 `tap-safe` —— iOS HIG 的最小点按目标是 44×44pt，" +
         "而 `h-8`=32px / `h-7`=28px / `h-6`=24px，手指容易点不中或误触相邻项。" +
-        "加 `tap-safe`（`:pointer: coarse` 下热区垂直 +16px、水平 +20px：h-6→40×44、h-7→44×48）；" +
-        "`h-5`（20px）即便加了也只有 36×40px，请改用 `h-7` 以上；`h-4`（16px）加了也只有 32×36px —— " +
-        "行内挨着别的按钮时先想清楚会不会误触。" +
+        "加 `tap-safe`（`:pointer: coarse` 下热区垂直 +16px：h-6→40、h-7→44、h-8→48；横向不扩）；" +
+        "`h-5`（20px）即便加了也只有 36px，请改用 `h-7` 以上；`h-4`（16px）加了也只有 32px。" +
         "确属不需要触屏撑大的场合可加 `tap-target-ok` 注释整文件跳过。",
     });
   }

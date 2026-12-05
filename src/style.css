@@ -1411,8 +1411,8 @@ progress {
 }
 
 /* 触屏上把过小的点按目标扩到 44px（Apple 最小点按目标）。
-   垂直 ±8px、水平 ±10px：横向也扩一点，图标级小按钮（16~24px）才更接近 44px 的
-   手指可点范围；横向相邻控件仍按各自布局留白，不会靠这条规则互相抢点击。
+   只扩**垂直** ±8px：图标级按钮常常并排挤在 gap 2px 的头部/表情条/筛选胶囊里，
+   横向一扩就会盖住邻居的命中盒、抢走点击；可见盒本身已按 28px 起版。
    用法：给小于 44px 的独立小按钮加 class="tap-safe"。 */
 @media (pointer: coarse) {
   /* ⚠️ `:where()` 把特异性压到 **0**：`.tap-safe` 只负责"把命中区扩到 44px"，
@@ -1429,7 +1429,7 @@ progress {
   :where(.tap-safe)::after {
     content: "";
     position: absolute;
-    inset: -8px -10px;
+    inset: -8px 0;
   }
 }
 
