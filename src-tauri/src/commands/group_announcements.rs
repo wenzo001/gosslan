@@ -612,7 +612,18 @@ pub(crate) async fn send_group_file_impl(
                 let status = group_file_status_after_fail(&e);
                 let dbc = s3.db.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(next) = status {
-                    let _ = db::update_group_file_recipient(&dbc, &tid3, &m3, next, 0.0);
+                    // 错误出口必须落终态；这一步再失败不能让成员永远停在 sending，
+                    // 但投递任务已经结束，只能记日志留给清扫器/补发路径处理。
+                    if let Err(e) =
+                        db::update_group_file_recipient(&dbc, &tid3, &m3, next, 0.0)
+                    {
+                        s3.logger.warn(
+                            "group_file",
+                            format!(
+                                "code=GFILE_DISPATCH_TERMINAL_FAILED transfer={tid3} recipient={m3} status={next} err={e}"
+                            ),
+                        );
+                    }
                 }
                 app_handle_log(
                     &s3,

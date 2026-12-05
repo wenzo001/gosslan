@@ -84,7 +84,18 @@ pub async fn flush_pending_group_files(state: &Arc<AppState>, peer_id: &str) {
             tasks.push((tid, gid, src.unwrap()));
         } else {
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = db::update_group_file_recipient(&dbc, &tid, peer_id, "failed", 0.0);
+            // 源文件不在本机 ⇒ 该成员不可能再投递；标 failed 是明确的终态，
+            // 写失败只影响界面状态，记日志交给后续补发/清扫路径。
+            if let Err(e) =
+                db::update_group_file_recipient(&dbc, &tid, peer_id, "failed", 0.0)
+            {
+                state.logger.warn(
+                    "group_file",
+                    format!(
+                        "code=GFILE_MARK_FAILED_FAILED transfer={tid} recipient={peer_id} err={e}"
+                    ),
+                );
+            }
         }
     }
     if tasks.is_empty() {
@@ -104,7 +115,17 @@ pub async fn flush_pending_group_files(state: &Arc<AppState>, peer_id: &str) {
                 // 重试查询只捞 `pending` ⇒ 补发失败一次就"永远在发"，重启也不重试。
                 if let Some(next) = group_file_status_after_fail(&e) {
                     let dbc = st.db.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = db::update_group_file_recipient(&dbc, &tid, &peer, next, 0.0);
+                    // 补发失败也要落终态；这一步再失败只记日志，避免成员永久停在 sending。
+                    if let Err(e) =
+                        db::update_group_file_recipient(&dbc, &tid, &peer, next, 0.0)
+                    {
+                        st.logger.warn(
+                            "group_file",
+                            format!(
+                                "code=GFILE_REDISPATCH_TERMINAL_FAILED transfer={tid} recipient={peer} status={next} err={e}"
+                            ),
+                        );
+                    }
                 }
                 app_handle_log(
                     &st,

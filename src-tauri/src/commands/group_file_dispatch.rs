@@ -172,7 +172,18 @@ async fn dispatch_group_file_to_peer(
         Ok(m) if m.is_file() => m.len(),
         _ => {
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = db::update_group_file_recipient(&dbc, transfer_id, recipient, "failed", 0.0);
+            // 源文件没了已经要上抛 Unrecoverable；终态写失败只影响进度展示，
+            // 不回退错误裁决，但必须留痕（否则该成员会永久停在 pending/sending）。
+            if let Err(e) =
+                db::update_group_file_recipient(&dbc, transfer_id, recipient, "failed", 0.0)
+            {
+                state.logger.warn(
+                    "group_file",
+                    format!(
+                        "code=GFILE_MARK_FAILED_FAILED transfer={transfer_id} recipient={recipient} err={e}"
+                    ),
+                );
+            }
             return Err(GroupFileSendErr::Unrecoverable("源文件已不存在".into()));
         }
     };
@@ -180,7 +191,17 @@ async fn dispatch_group_file_to_peer(
     // recipient → sending + Offer
     {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = db::update_group_file_recipient(&dbc, transfer_id, recipient, "sending", 0.0);
+        // 写 `sending` 只影响进度可见性；失败也继续发 Offer/分片，不改变投递行为。
+        if let Err(e) =
+            db::update_group_file_recipient(&dbc, transfer_id, recipient, "sending", 0.0)
+        {
+            state.logger.warn(
+                "group_file",
+                format!(
+                    "code=GFILE_MARK_SENDING_FAILED transfer={transfer_id} recipient={recipient} err={e}"
+                ),
+            );
+        }
     }
     // 整条群文件流（Offer → Chunk → Done）**钉在同一条链路**上。
     // 为什么 Offer 也必须钉：它和分片不同优先级（Offer=Normal、Chunk=Low），走 `try_send`
@@ -403,14 +424,22 @@ async fn dispatch_group_file_to_peer(
                 // 字节进度，函数内部再与落库值取 max（同一 recipient 的进度单调不减）。
                 let max_progress = group_file_online_progress(state, transfer_id, progress);
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = db::update_group_file_recipient(
+                // 进度节流落库是可见性而非正确性：写失败不中断传输，只留痕。
+                if let Err(e) = db::update_group_file_recipient(
                     &dbc,
                     transfer_id,
                     recipient,
                     "sending",
                     progress,
-                );
-                let _ = db::upsert_transfer(
+                ) {
+                    state.logger.warn(
+                        "group_file",
+                        format!(
+                            "code=GFILE_SEND_PROGRESS_RECIPIENT_FAILED transfer={transfer_id} recipient={recipient} err={e}"
+                        ),
+                    );
+                }
+                if let Err(e) = db::upsert_transfer(
                     &dbc,
                     transfer_id,
                     group_id,
@@ -420,7 +449,14 @@ async fn dispatch_group_file_to_peer(
                     "active",
                     Some(source_path),
                     max_progress,
-                );
+                ) {
+                    state.logger.warn(
+                        "group_file",
+                        format!(
+                            "code=GFILE_SEND_PROGRESS_TRANSFER_FAILED transfer={transfer_id} err={e}"
+                        ),
+                    );
+                }
                 drop(dbc);
                 let _ = state.app.emit(
                     "file-progress",

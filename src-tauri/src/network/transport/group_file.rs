@@ -573,13 +573,21 @@ async fn handle_group_file_offer(
                     {
                         // 锁只在写库这一格活着；下面 send 的 await 不能跨 std MutexGuard。
                         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = db::update_group_file_recipient(
+                        // 续传重建被中断后重置发送态是可见性写入；失败不改控制流，但留痕。
+                        if let Err(e) = db::update_group_file_recipient(
                             &dbc,
                             &transfer_id,
                             &state.device_id,
                             "sending",
                             0.0,
-                        );
+                        ) {
+                            state.logger.warn(
+                                "group_file",
+                                format!(
+                                    "code=GFILE_RESUME_REBUILD_RESET_FAILED transfer={transfer_id} err={e}"
+                                ),
+                            );
+                        }
                     }
                     send_group_file_resume(state, &transfer_id, &group_id, &sender_id, 0).await;
                     return;
@@ -598,14 +606,22 @@ async fn handle_group_file_offer(
                     .unwrap_or_else(|| part_path.clone());
                 {
                     let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = db::update_group_file_recipient(
+                    // 进度落库是展示用快照：失败不中断续传，但必须留痕。
+                    if let Err(e) = db::update_group_file_recipient(
                         &dbc,
                         &transfer_id,
                         &state.device_id,
                         "sending",
                         progress,
-                    );
-                    let _ = db::upsert_transfer(
+                    ) {
+                        state.logger.warn(
+                            "group_file",
+                            format!(
+                                "code=GFILE_RECV_PROGRESS_RECIPIENT_FAILED transfer={transfer_id} err={e}"
+                            ),
+                        );
+                    }
+                    if let Err(e) = db::upsert_transfer(
                         &dbc,
                         &transfer_id,
                         &sender_id,
@@ -615,7 +631,14 @@ async fn handle_group_file_offer(
                         "active",
                         Some(final_path.to_string_lossy().as_ref()),
                         progress,
-                    );
+                    ) {
+                        state.logger.warn(
+                            "group_file",
+                            format!(
+                                "code=GFILE_RECV_PROGRESS_TRANSFER_FAILED transfer={transfer_id} err={e}"
+                            ),
+                        );
+                    }
                 }
                 send_group_file_resume(state, &transfer_id, &group_id, &sender_id, n).await;
             }
@@ -631,13 +654,21 @@ async fn handle_group_file_offer(
                 {
                     // 同上：guard 不能跨下面的 await。
                     let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = db::update_group_file_recipient(
+                    // Restart 会从零重收；这一步只是把进度展示复位，失败不妨碍重收。
+                    if let Err(e) = db::update_group_file_recipient(
                         &dbc,
                         &transfer_id,
                         &state.device_id,
                         "sending",
                         0.0,
-                    );
+                    ) {
+                        state.logger.warn(
+                            "group_file",
+                            format!(
+                                "code=GFILE_RESTART_RESET_FAILED transfer={transfer_id} err={e}"
+                            ),
+                        );
+                    }
                 }
                 send_group_file_resume(state, &transfer_id, &group_id, &sender_id, 0).await;
             }
@@ -679,13 +710,21 @@ async fn handle_group_file_offer(
                     );
                 } else {
                     let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = db::update_group_file_recipient(
+                    // 接收段已按 transfer_id 截断并从零重建；进度展示复位失败不影响后续分片。
+                    if let Err(e) = db::update_group_file_recipient(
                         &dbc,
                         &transfer_id,
                         &state.device_id,
                         "sending",
                         0.0,
-                    );
+                    ) {
+                        state.logger.warn(
+                            "group_file",
+                            format!(
+                                "code=GFILE_RETRY_RESET_FAILED transfer={transfer_id} err={e}"
+                            ),
+                        );
+                    }
                 }
             }
             GroupOfferRetry::Ignore => {}
@@ -1213,13 +1252,22 @@ async fn handle_group_file_done(
                 .remove(&transfer_id);
             {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = db::update_group_file_recipient(
+                // 失败收尾必须落终态；与下面的 upsert_transfer 一样，写失败只能留痕，
+                // 不能中断后面的界面通知。
+                if let Err(e) = db::update_group_file_recipient(
                     &dbc,
                     &transfer_id,
                     &state.device_id,
                     "failed",
                     0.0,
-                );
+                ) {
+                    state.logger.warn(
+                        "group_file",
+                        format!(
+                            "code=GFILE_FINALIZE_FAILED_PERSIST_FAILED transfer={transfer_id} err={e}"
+                        ),
+                    );
+                }
                 // 接收 transfer 同步 failed（四种失败都要走到这一格，不许停在 active）
                 if let Err(e) = db::upsert_transfer(
                     &dbc,
@@ -1913,11 +1961,22 @@ pub(crate) fn replay_pending_group_file_acks(state: &Arc<AppState>) -> usize {
                     match forced {
                         Ok(_) => {
                             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = db::delete_group_file_ack(
+                            // 已按失败收尾 ⇒ 账本行不再需要重放；删不掉只会多算一遍（幂等），
+                            // 与下面正常收尾那条删除失败同一口径记 error。
+                            if let Err(del_err) = db::delete_group_file_ack(
                                 &dbc,
                                 &ack.transfer_id,
                                 &ack.recipient_id,
-                            );
+                            ) {
+                                state.logger.error(
+                                    "group_file",
+                                    format!(
+                                        "code=GFILE_ACK_LEDGER_DELETE_FAILED transfer_id={} peer={} err={del_err} \
+                                         —— 已按失败收尾，账本行删不掉会在下轮重放（幂等，不会重复收尾）",
+                                        ack.transfer_id, ack.recipient_id
+                                    ),
+                                );
+                            }
                             state.logger.error(
                                 "group_file",
                                 format!(
@@ -2026,7 +2085,16 @@ async fn handle_group_file_complete_ack(
         Ok(_) => {
             // 幂等（已是 completed 又来失败 ACK）或被拒（不是 recipient）⇒ 同样不需要重放。
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = db::delete_group_file_ack(&dbc, &transfer_id, peer_id);
+            // 删不掉只会让账本行在下轮重放时再判一次（幂等、无副作用），但必须可见。
+            if let Err(e) = db::delete_group_file_ack(&dbc, &transfer_id, peer_id) {
+                state.logger.error(
+                    "group_file",
+                    format!(
+                        "code=GFILE_ACK_LEDGER_DELETE_FAILED transfer_id={transfer_id} \
+                         peer={peer_id} err={e} —— 幂等/被拒 ACK 的账本行删不掉，下轮重放会再判一次"
+                    ),
+                );
+            }
         }
         Err(e) => {
             state.logger.error(
