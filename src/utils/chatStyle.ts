@@ -79,6 +79,11 @@ export const CHAT_FONT_SIZES = [
 
 export type FontSizeKey = (typeof CHAT_FONT_SIZES)[number]["key"];
 
+/** 移动端默认字号：iOS Body 档 16px（桌面端仍用 14px 的 `md`）。 */
+export const MOBILE_DEFAULT_FONT_SIZE: FontSizeKey = "lg";
+/** 移动端用户可调下限：14px（`md`），再小就不符合 HIG 正文可读性。 */
+export const MOBILE_MIN_FONT_SIZE: FontSizeKey = "md";
+
 /** 本机聊天样式偏好（持久化 & 广播）。 */
 export interface ChatStyleConfig {
   preset: string;
@@ -86,6 +91,24 @@ export interface ChatStyleConfig {
 }
 
 export const DEFAULT_CHAT_STYLE: ChatStyleConfig = { preset: "theme", fontSize: "md" };
+
+/** 平台相关默认值：移动端 16px，桌面端 14px。 */
+export function defaultChatStyle(mobile: boolean): ChatStyleConfig {
+  return { preset: DEFAULT_CHAT_STYLE.preset, fontSize: mobile ? MOBILE_DEFAULT_FONT_SIZE : DEFAULT_CHAT_STYLE.fontSize };
+}
+
+/** 该字号在档位表里的下标（未知值按下限处理）。 */
+export function fontSizeIndex(size: FontSizeKey): number {
+  const i = CHAT_FONT_SIZES.findIndex((f) => f.key === size);
+  return i >= 0 ? i : CHAT_FONT_SIZES.findIndex((f) => f.key === DEFAULT_CHAT_STYLE.fontSize);
+}
+
+/** 把移动端字号夹到可调下限（桌面端原样返回）。 */
+export function clampFontSize(size: FontSizeKey, mobile: boolean): FontSizeKey {
+  if (!mobile) return size;
+  const min = fontSizeIndex(MOBILE_MIN_FONT_SIZE);
+  return fontSizeIndex(size) < min ? MOBILE_MIN_FONT_SIZE : size;
+}
 
 export function findPreset(key: string | undefined | null): ChatPreset {
   return CHAT_PRESETS.find((p) => p.key === key) ?? CHAT_PRESETS[0];

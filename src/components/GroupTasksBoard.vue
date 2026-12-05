@@ -2146,7 +2146,8 @@ watch(
 
     <!-- 两栏分隔条：拖拽改左列宽（用户 2026-11-11）。指针捕获保证拖出条外仍跟手；
          双击复位默认宽；聚焦后左右箭头微调（Shift 大步）、Home/End 到两端。仅两栏形态出现。
-         竖线落在条中央，hover/拖动借主色，与左列原 border-r 同一条视觉分割。 -->
+         竖线落在条中央，hover/拖动借主色，与左列原 border-r 同一条视觉分割。
+         视觉线保持 1px，命中区用伪元素向左右各扩 8px（7 + 16 = 23px），更容易抓住。 -->
     <div
       v-if="twoPaneMode"
       data-pane-divider
@@ -2158,7 +2159,7 @@ watch(
       :aria-valuemax="paneMaxLeft"
       :aria-label="t('todo.paneResize')"
       :title="t('todo.paneResize')"
-      class="group relative z-[1] w-[7px] shrink-0 cursor-col-resize touch-none select-none outline-none focus-visible:bg-[var(--gosslan-primary-light)]"
+      class="group relative z-[1] w-[7px] shrink-0 cursor-col-resize touch-none select-none outline-none before:absolute before:inset-y-0 before:-left-2 before:-right-2 before:content-[''] focus-visible:bg-[var(--gosslan-primary-light)]"
       :class="paneDragging ? 'bg-[var(--gosslan-primary-light)]' : 'hover:bg-[var(--gosslan-hover)]'"
       @pointerdown="onPanePointerDown"
       @pointermove="onPanePointerMove"

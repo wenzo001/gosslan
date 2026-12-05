@@ -83,8 +83,10 @@
   --gosslan-orb-bg: #fff8ea;
   --gosslan-orb-ring: #f0e5c9;
   --gosslan-font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  /* 聊天消息字号（设置页可改，由 app store 动态覆盖） */
-  --gosslan-msg-size: 14px;
+  /* 聊天消息字号（设置页可改，由 app store 动态覆盖）。
+     移动端默认 16px（iOS Body 档，避免 14px 在手机上偏小）；桌面端由下面的
+     `pointer: fine` 覆盖回 14px，用户仍可在设置里调整（移动端下限 14px）。 */
+  --gosslan-msg-size: 16px;
 
   /* ---------------- 排版标尺（对齐 Apple HIG Text Styles） ----------------
      Apple 的字号是有语义档位的（Subheadline 15 / Body 17 / Footnote 13 / Caption1 12 / Caption2 11），
@@ -92,7 +94,7 @@
 
        token                        值    Apple 档位        用在哪
        --gosslan-text-title        15px  Subheadline     会话标题、群名（字号最大的一级）
-       --gosslan-text-body         14px  Body（可调）     消息正文 = --gosslan-msg-size，用户可在设置里改
+       --gosslan-text-body         14px  Body（可调）     消息正文 = --gosslan-msg-size（移动端默认 16），用户可在设置里改
        --gosslan-text-callout      13px  Footnote        列表行标题、输入框、次级正文
        --gosslan-text-footnote     12px  Caption1        摘要、引用块、辅助说明
        --gosslan-text-caption      11px  Caption2        **正文最小可用字号**：昵称、时间、徽标
@@ -982,6 +984,13 @@ select,
   }
 }
 
+/* 桌面端消息正文仍用 14px；移动端保持上面的 16px 默认（用户设置会以内联变量覆盖）。 */
+@media (pointer: fine) {
+  :root {
+    --gosslan-msg-size: 14px;
+  }
+}
+
 /* 控件不长按选中、不弹系统菜单；正文消息区不在此列——那里要能选字复制 */
 button,
 [role="button"] {
@@ -1402,8 +1411,8 @@ progress {
 }
 
 /* 触屏上把过小的点按目标扩到 44px（Apple 最小点按目标）。
-   只扩**垂直**方向、不扩水平：横向相邻控件间距很小，横向扩会互相抢点击
-   （严格说连垂直也可能与上下相邻元素重叠，所以只给确实独立的小按钮加）。
+   垂直 ±8px、水平 ±10px：横向也扩一点，图标级小按钮（16~24px）才更接近 44px 的
+   手指可点范围；横向相邻控件仍按各自布局留白，不会靠这条规则互相抢点击。
    用法：给小于 44px 的独立小按钮加 class="tap-safe"。 */
 @media (pointer: coarse) {
   /* ⚠️ `:where()` 把特异性压到 **0**：`.tap-safe` 只负责"把命中区扩到 44px"，
@@ -1420,7 +1429,7 @@ progress {
   :where(.tap-safe)::after {
     content: "";
     position: absolute;
-    inset: -8px 0;
+    inset: -8px -10px;
   }
 }
 

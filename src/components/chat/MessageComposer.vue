@@ -1584,7 +1584,7 @@ async function onPaste(e: ClipboardEvent) {
           :title="`${t('common.quote')} ${quote.sender}${t('common.sep.colon')}${quote.snippet}`"
         >{{ t("common.quote") }} {{ quote.sender }}{{ t("common.sep.colon") }}{{ quote.snippet }}</span>
         <button
-          class="tap-safe flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)]"
           :title="t('chat.composer.cancelQuote')" :aria-label="t('chat.composer.cancelQuote')"
           @click="emit('close-quote')"
         >
@@ -1612,7 +1612,7 @@ async function onPaste(e: ClipboardEvent) {
           />
           <button
             type="button"
-            class="tap-safe absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/55 text-white transition hover:bg-black/70"
+            class="tap-safe absolute right-0 top-0 flex h-7 w-7 items-center justify-center rounded-full bg-black/55 text-white transition hover:bg-black/70"
             :title="t('chat.composer.removeAttachment')"
             :aria-label="t('chat.composer.removeAttachment')"
             @mousedown.prevent

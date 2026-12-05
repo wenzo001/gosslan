@@ -916,7 +916,7 @@ useEventListener(document, "click", closeFriendMenu);
             <button
               v-if="keyword"
               type="button"
-              class="tap-safe flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--gosslan-border)] text-[var(--gosslan-panel)] transition hover:opacity-80"
+              class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--gosslan-border)] text-[var(--gosslan-panel)] transition hover:opacity-80"
               :title="t('search.clear')"
               :aria-label="t('search.clear')"
               @click="clearSearchInput"

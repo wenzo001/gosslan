@@ -739,7 +739,7 @@ async function confirmAction() {
                三者都不能操作自己，踢人/任免还不能操作群主本人（群主是最终权威）。 -->
           <button
             v-if="!row.isBot && isOwner && row.id !== myId"
-            class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-warning-soft)] hover:text-[var(--gosslan-warning-ink)]"
+            class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-warning-soft)] hover:text-[var(--gosslan-warning-ink)]"
             :title="t('group.transferOwner', { name: row.name })" :aria-label="t('group.transferOwner', { name: row.name })"
             @click="transferOwner(row.id)"
           >
@@ -747,7 +747,7 @@ async function confirmAction() {
           </button>
           <button
             v-if="!row.isBot && isOwner && row.id !== myId && row.id !== group.creator && group.admins.includes(row.id)"
-            class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-warning-soft)] hover:text-[var(--gosslan-warning-ink)]"
+            class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-warning-soft)] hover:text-[var(--gosslan-warning-ink)]"
             :title="t('group.removeAdmin', { name: row.name })" :aria-label="t('group.removeAdmin', { name: row.name })"
             @click="removeAdmin(row.id)"
           >
@@ -755,7 +755,7 @@ async function confirmAction() {
           </button>
           <button
             v-else-if="!row.isBot && canAppointAdmin && row.id !== myId && row.id !== group.creator"
-            class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-accent-ink)]"
+            class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-accent-ink)]"
             :title="t('group.appointAdmin', { name: row.name })" :aria-label="t('group.appointAdmin', { name: row.name })"
             @click="appointAdmin(row.id)"
           >
@@ -764,7 +764,7 @@ async function confirmAction() {
           <!-- 机器人也走这个入口（用户 2026-11-18）：对它来说「移除」= 删除机器人。 -->
           <button
             v-if="canManage && (row.isBot || (row.id !== myId && row.id !== group.creator))"
-            class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-danger-soft)] hover:text-[var(--gosslan-danger-ink)]"
+            class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-danger-soft)] hover:text-[var(--gosslan-danger-ink)]"
             :title="row.isBot ? t('bot.action.delete') : t('group.removeMember', { name: row.name })"
             :aria-label="row.isBot ? t('bot.action.delete') : t('group.removeMember', { name: row.name })"
             @click="row.isBot ? askRemoveBot(row.bot!) : askRemoveMember(row.id)"

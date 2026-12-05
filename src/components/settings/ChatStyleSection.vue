@@ -3,17 +3,28 @@ import { computed } from "vue";
 import { SliderRange, SliderRoot, SliderThumb, SliderTrack } from "reka-ui";
 import { useAppStore } from "@/stores/useAppStore";
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
-import { CHAT_FONT_SIZES, CHAT_PRESETS, fontPx, resolveChatColors, type ChatPreset } from "@/utils/chatStyle";
+import {
+  CHAT_FONT_SIZES,
+  CHAT_PRESETS,
+  MOBILE_MIN_FONT_SIZE,
+  fontPx,
+  fontSizeIndex,
+  resolveChatColors,
+  type ChatPreset,
+} from "@/utils/chatStyle";
 import { t } from "@/i18n";
 
 const app = useAppStore();
 
 /** 当前字号在 CHAT_FONT_SIZES 里的索引（0..4）。 */
-const fontIndex = computed(() => CHAT_FONT_SIZES.findIndex((f) => f.key === app.chatStyle.fontSize));
+const fontIndex = computed(() => fontSizeIndex(app.chatStyle.fontSize));
+
+/** 移动端可调下限是 14px（`md`），桌面端仍从最小档开始。 */
+const minFontIndex = computed(() => (app.isMobile ? fontSizeIndex(MOBILE_MIN_FONT_SIZE) : 0));
 
 /** 把索引映射回 key 存到 store。 */
 function applyFontIndex(idx: number) {
-  const clamped = Math.max(0, Math.min(CHAT_FONT_SIZES.length - 1, idx));
+  const clamped = Math.max(minFontIndex.value, Math.min(CHAT_FONT_SIZES.length - 1, idx));
   const key = CHAT_FONT_SIZES[clamped]?.key ?? "md";
   app.setChatStyle({ fontSize: key });
 }
@@ -110,7 +121,7 @@ const previewOtherStyle = computed(() => {
         <span class="font-medium text-[var(--gosslan-text-2)]" style="font-size: 11px;">A</span>
         <SliderRoot
           :model-value="[fontIndex]"
-          :min="0"
+          :min="minFontIndex"
           :max="CHAT_FONT_SIZES.length - 1"
           :step="1"
           class="font-size-slider"

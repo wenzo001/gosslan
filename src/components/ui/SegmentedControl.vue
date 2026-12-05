@@ -5,9 +5,9 @@
  * 用法：
  *   <SegmentedControl v-model="value" :options="[{value:'a',label:'A'},{value:'b',label:'B'}]" />
  *
- * 激活态配方（设计规范）：
- *   border + primary-light 底 + accent-ink 字 + font-medium
- * 非激活：border-transparent + text-2 + hover-bg
+ * 激活态配方（与下面 `data-[state=checked]` 的实际实现一致）：
+ *   primary-active 实底 + on-primary 字 + font-medium + shadow-sm（无描边）
+ * 非激活：透明底 + text-2 + hover-bg
  *
  * 行为交给 Reka `RadioGroupRoot/RadioGroupItem`：方向键在选项间移动并选中、
  * 整组只有一个 Tab 停靠点、禁用态与 `role=radio/aria-checked` 由库维护。
@@ -46,7 +46,7 @@ const emit = defineEmits<{
 }>();
 
 const sizeClasses: Record<string, string> = {
-  xs: "px-2 py-0.5 text-caption",
+  xs: "min-h-7 px-2 py-0.5 text-caption",
   sm: "px-2.5 py-1 text-xs",
   default: "py-1.5 text-meta",
 };

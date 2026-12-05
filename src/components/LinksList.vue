@@ -436,7 +436,7 @@ function sourceText(l: ExternalLink): string {
       <button
         type="button"
         data-probe="links-copy"
-        class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+        class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
         :title="t('links.sourceCopy')"
         :aria-label="t('links.sourceCopy')"
         @click="copySource"

@@ -379,7 +379,7 @@ const confirmRemove = ref(false);
                   <span class="text-sm text-[var(--gosslan-text-2)]">{{ t("friend.profile.safety") }}</span>
                   <button
                     v-if="safetyNumber"
-                    class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+                    class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
                     :title="t('friend.profile.safetyCopy')" :aria-label="t('friend.profile.safetyCopy')"
                     @click="copySafetyNumber"
                   >

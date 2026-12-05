@@ -36,7 +36,7 @@ withDefaults(
     class="tap-safe inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger)] text-white transition hover:bg-[var(--gosslan-danger-hover)] disabled:opacity-50"
     :class="[
       shrink ? 'shrink-0' : '',
-      size === 'xs' ? 'px-2.5 py-1 text-meta' : '',
+      size === 'xs' ? 'min-h-7 px-2.5 py-1 text-meta' : '',
       size === 'dense' ? 'px-3 py-2 text-body' : '',
       size === 'default' ? 'px-3 py-1.5 text-body' : '',
       size === 'large' ? 'px-4 py-2 text-sm font-medium' : '',

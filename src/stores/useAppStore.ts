@@ -18,7 +18,7 @@ import {
   resolveDark,
   type AppearanceMode,
 } from "@/utils/appearance";
-import { DEFAULT_CHAT_STYLE, fontPx, parsePeerStyle, type ChatStyleConfig } from "@/utils/chatStyle";
+import { clampFontSize, defaultChatStyle, fontPx, parsePeerStyle, type ChatStyleConfig } from "@/utils/chatStyle";
 import {
   t,
   applyPreference,
@@ -39,11 +39,25 @@ const THEME_KEY = "gosslan.themeColor";
 const FONT_KEY = "gosslan.fontFamily";
 const CHAT_STYLE_KEY = "gosslan.chatStyle";
 
+/** 启动时（store 尚未建立 `isMobile`）先按同一套平台判据算一次布局，供默认字号使用。 */
+function bootIsMobile(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    resolveMobileLayout({ android: isAndroid, ios: isIOS, narrow: window.matchMedia(NARROW_LAYOUT_QUERY).matches })
+  );
+}
+
+/** 移动端把字号夹到 14px 下限；桌面端原样返回。 */
+function clampChatStyle(style: ChatStyleConfig, mobile: boolean): ChatStyleConfig {
+  const fontSize = clampFontSize(style.fontSize, mobile);
+  return fontSize === style.fontSize ? style : { ...style, fontSize };
+}
+
 /** 从 localStorage 读取聊天样式（启动先本地，后端返回后覆盖）。 */
 function loadLocalChatStyle(): ChatStyleConfig {
   const raw = storageGet(CHAT_STYLE_KEY);
-  if (raw) return parsePeerStyle(raw);
-  return { ...DEFAULT_CHAT_STYLE };
+  if (raw) return clampChatStyle(parsePeerStyle(raw), bootIsMobile());
+  return defaultChatStyle(bootIsMobile());
 }
 
 /**
@@ -732,7 +746,7 @@ export const useAppStore = defineStore("app", () => {
 
   /** 聊天样式即点即改：立即生效 → 本地 + 后端持久化 → 广播给已连接节点。 */
   function setChatStyle(patch: Partial<ChatStyleConfig>) {
-    chatStyle.value = { ...chatStyle.value, ...patch };
+    chatStyle.value = clampChatStyle({ ...chatStyle.value, ...patch }, isMobile.value);
     storageSet(CHAT_STYLE_KEY, JSON.stringify(chatStyle.value));
     applyChatStyleNow();
     void persistSettings();
@@ -816,7 +830,7 @@ export const useAppStore = defineStore("app", () => {
       // `bindIp` 必须判"键在不在"：局部补丁里没有它时，把 preferredIp 写成 undefined
       // 会让"选中的网卡"当场消失。
       if (has("bindIp")) preferredIp.value = s.bindIp;
-      if (has("chatStyle") && s.chatStyle) chatStyle.value = parsePeerStyle(s.chatStyle);
+      if (has("chatStyle") && s.chatStyle) chatStyle.value = clampChatStyle(parsePeerStyle(s.chatStyle), isMobile.value);
       if (s.peerStyles) {
         try {
           peerStyles.value = JSON.parse(s.peerStyles) as Record<string, string>;
@@ -925,6 +939,8 @@ export const useAppStore = defineStore("app", () => {
       document.documentElement.classList.toggle("is-mobile", isMobile.value);
     };
     applyIsMobile();
+    // 布局判定落定后把本地字号夹到移动端下限（旧版本存过 12/13px 的用户）。
+    chatStyle.value = clampChatStyle(chatStyle.value, isMobile.value);
     mq.addEventListener("change", applyIsMobile);
     window.addEventListener("resize", applyIsMobile);
     scope.onDispose(() => {
@@ -1017,7 +1033,7 @@ export const useAppStore = defineStore("app", () => {
     relayAllowlist.value = [];
     preferredIp.value = null;
     boundIp.value = null;
-    chatStyle.value = { ...DEFAULT_CHAT_STYLE };
+    chatStyle.value = defaultChatStyle(isMobile.value);
     peerStyles.value = {};
     groupDnd.value = {};
     storageRemove(THEME_KEY);
