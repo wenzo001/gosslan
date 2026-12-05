@@ -1556,12 +1556,21 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                             // 与直连回执同一个家（`db::mark_own_messages_read_upto`）：
                             // 这两处原先各写一份只排除 `read` 的 UPDATE，
                             // 会把本端发送失败的消息一起点亮成「已读」。
-                            let _ = db::mark_own_messages_read_upto(
+                            // 对端回执驱动的本机已读推进；写失败只是未读数暂不回落，
+                            // 不应中断 gossip 处理，但必须留痕（否则"已读不生效"无处可查）。
+                            if let Err(e) = db::mark_own_messages_read_upto(
                                 &dbc,
                                 &from,
                                 &state.device_id,
                                 effective_ts,
-                            );
+                            ) {
+                                state.logger.warn(
+                                    "chat",
+                                    format!(
+                                        "code=READ_RECEIPT_PERSIST_FAILED peer={from} ts={effective_ts} err={e}"
+                                    ),
+                                );
+                            }
                         }
                         let _ = state.app.emit(
                             "peer-read",

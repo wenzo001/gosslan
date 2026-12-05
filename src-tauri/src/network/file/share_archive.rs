@@ -657,7 +657,17 @@ pub async fn commit_archive(state: Arc<AppState>, peer_id: String, req: ShareArc
             .remove(&built.path);
         {
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = db::share_archive::delete_event(&dbc, &req.event_id);
+            // 队列已满 ⇒ 本次归档被拒，事件行是残留清理；删不掉不回滚拒绝决定，
+            // 但留痕以便排查归档表里的孤儿行。
+            if let Err(e) = db::share_archive::delete_event(&dbc, &req.event_id) {
+                state.logger.warn(
+                    "share",
+                    format!(
+                        "code=SHARE_ARCHIVE_REJECT_CLEANUP_FAILED event={} err={e}",
+                        req.event_id
+                    ),
+                );
+            }
         }
         send_commit_response(
             &state,
@@ -820,14 +830,24 @@ pub async fn handle_ack(
         return;
     }
     let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = db::share_archive::ack_receipt(
+    // 回执落库是分享归档状态机的关键一步；本函数无返回值，只能以 error 留痕，
+    // 让"收到回执却没落库"在日志里可见（发送端重发的回执会再次命中，幂等）。
+    if let Err(e) = db::share_archive::ack_receipt(
         &dbc,
         &ack.event_id,
         &ack.receipt_id,
         &ack.ack_id,
         &ack.decision,
         from,
-    );
+    ) {
+        state.logger.error(
+            "share",
+            format!(
+                "code=SHARE_ARCHIVE_ACK_PERSIST_FAILED event={} receipt={} decision={} peer={from} err={e}",
+                ack.event_id, ack.receipt_id, ack.decision
+            ),
+        );
+    }
 }
 
 /// 直连/中继共用的落盘收尾：先持久 received + outbox，再试发签名回执。
@@ -992,8 +1012,19 @@ pub async fn flush_receipt_outbox(state: &AppState) {
             }
         };
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        let _ =
-            db::share_archive::receipt_attempt(&dbc, &row.receipt_id, next, &error, db::now_ms());
+        // 记录本次投递尝试（下次重试时刻 + 错误文本）；写失败只会让重试节奏退回旧值，
+        // 不影响本轮已发出的回执，但必须留痕（否则"回执一直在重试"查不到原因）。
+        if let Err(e) =
+            db::share_archive::receipt_attempt(&dbc, &row.receipt_id, next, &error, db::now_ms())
+        {
+            state.logger.warn(
+                "share",
+                format!(
+                    "code=SHARE_ARCHIVE_RECEIPT_ATTEMPT_FAILED receipt={} err={e}",
+                    row.receipt_id
+                ),
+            );
+        }
     }
 }
 

@@ -437,8 +437,18 @@ async fn handle_messaging_arm(state: &Arc<AppState>, peer_id: &str, msg: Message
             // 只排除 `read`，会把本端**发送失败**的消息一起点亮成「已读」。
             {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                let _ =
-                    db::mark_own_messages_read_upto(&dbc, &from, &state.device_id, effective_ts);
+                // 对端回执驱动的本机已读推进；写失败只是未读数暂不回落，
+                // 不应中断消息处理，但必须留痕（否则"已读不生效"无处可查）。
+                if let Err(e) =
+                    db::mark_own_messages_read_upto(&dbc, &from, &state.device_id, effective_ts)
+                {
+                    state.logger.warn(
+                        "chat",
+                        format!(
+                            "code=READ_RECEIPT_PERSIST_FAILED peer={from} ts={effective_ts} err={e}"
+                        ),
+                    );
+                }
             }
             // 无论 updated 是 0 还是 >0 都 emit：DB 可能已经是 read，
             // 但前端内存状态可能落后（事件竞态 / 会话重查覆盖），

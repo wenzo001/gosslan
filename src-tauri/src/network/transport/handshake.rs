@@ -911,7 +911,13 @@ pub(crate) fn restore_pending_outbound(state: &AppState) -> (usize, usize, usize
     }
     for peer in remove_rows {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = db::forget_outgoing_friend_request(&dbc, &peer);
+        // 启动恢复时清掉过期申请：内存态已不恢复它，DB 删失败只会让它下次重启再被扫到一次。
+        if let Err(e) = db::forget_outgoing_friend_request(&dbc, &peer) {
+            state.logger.warn(
+                "friend",
+                format!("code=FRIEND_REQUEST_EXPIRE_CLEANUP_FAILED peer={peer} err={e}"),
+            );
+        }
     }
     {
         let mut accept_rows: Vec<(String, i64, u32, i64)> = Vec::new();
@@ -930,7 +936,13 @@ pub(crate) fn restore_pending_outbound(state: &AppState) -> (usize, usize, usize
         }
         for peer in expired {
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = db::forget_pending_out_accept(&dbc, &peer);
+            // 同意回执补发窗口已耗尽：内存里不再登记，DB 删失败只会让下次重启多恢复一次。
+            if let Err(e) = db::forget_pending_out_accept(&dbc, &peer) {
+                state.logger.warn(
+                    "friend",
+                    format!("code=FRIEND_ACCEPT_EXPIRE_CLEANUP_FAILED peer={peer} err={e}"),
+                );
+            }
         }
         let mut accepts_map = state
             .pending_out_accepts
@@ -1152,7 +1164,15 @@ pub async fn flush_pending_friend_accept(state: &Arc<AppState>, peer_id: &str) {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(peer_id);
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = db::forget_pending_out_accept(&dbc, peer_id);
+            // 已判定放弃补发：DB 行删不掉会随重启再次被恢复并多试一轮，但不会改变本轮的放弃决定。
+            if let Err(e) = db::forget_pending_out_accept(&dbc, peer_id) {
+                state.logger.warn(
+                    "friend",
+                    format!(
+                        "code=FRIEND_ACCEPT_GIVEUP_CLEANUP_FAILED peer={peer_id} err={e}"
+                    ),
+                );
+            }
             state.logger.warn(
                 "friend",
                 format!(
@@ -1241,7 +1261,15 @@ pub async fn flush_pending_friend_withdraw(state: &Arc<AppState>, peer_id: &str)
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
             if let Ok(Some(mut row)) = db::get_outgoing_friend_request(&dbc, peer_id) {
                 row.withdraw_last_at = now;
-                let _ = db::put_outgoing_friend_request(&dbc, &row);
+                // 补发窗口已耗尽：这只是记录最后一次尝试时间，写失败不影响本轮放弃决定。
+                if let Err(e) = db::put_outgoing_friend_request(&dbc, &row) {
+                    state.logger.warn(
+                        "friend",
+                        format!(
+                            "code=FRIEND_WITHDRAW_GIVEUP_PERSIST_FAILED peer={peer_id} err={e}"
+                        ),
+                    );
+                }
             }
             state.logger.warn(
                 "friend",
@@ -1263,7 +1291,15 @@ pub async fn flush_pending_friend_withdraw(state: &Arc<AppState>, peer_id: &str)
             .unwrap_or_else(|e| e.into_inner())
             .remove(peer_id);
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = db::forget_outgoing_friend_request(&dbc, peer_id);
+        // 同意赢了：内存补发表已移除，DB 行只是残留清理；删不掉会让申请行多留一轮。
+        if let Err(e) = db::forget_outgoing_friend_request(&dbc, peer_id) {
+            state.logger.warn(
+                "friend",
+                format!(
+                    "code=FRIEND_REQUEST_ALREADY_FRIEND_CLEANUP_FAILED peer={peer_id} err={e}"
+                ),
+            );
+        }
         let _ = state.app.emit(
             "friend-request-withdrawn",
             serde_json::json!({ "peer_id": peer_id, "direction": "outbound" }),
@@ -1286,7 +1322,16 @@ pub async fn flush_pending_friend_withdraw(state: &Arc<AppState>, peer_id: &str)
                 row.withdraw_attempts = 0;
                 row.withdraw_last_at = now;
                 row.withdraw_confirmed = false;
-                let _ = db::put_outgoing_friend_request(&dbc, &row);
+                // 对端不支持撤回：内存补发已停，DB 行只用于重启恢复计数，
+                // 写失败最多让下次重启多试一轮，不影响当前决定。
+                if let Err(e) = db::put_outgoing_friend_request(&dbc, &row) {
+                    state.logger.warn(
+                        "friend",
+                        format!(
+                            "code=FRIEND_WITHDRAW_UNSUPPORTED_PERSIST_FAILED peer={peer_id} err={e}"
+                        ),
+                    );
+                }
             }
             state.logger.warn(
                 "friend",
