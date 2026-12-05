@@ -680,7 +680,16 @@ pub async fn bot_set_status(
                 .map_err(|e| format!("记录撤销墓碑失败：{e}"))?;
         }
         if let Some(cid) = conv_to_drop {
-            let _ = db::delete_conversation(&dbc, &cid);
+            // 撤销状态与墓碑都已落库；个人会话行只是残留清理，删不掉不回滚撤销结果。
+            if let Err(e) = db::delete_conversation(&dbc, &cid) {
+                s.logger.warn(
+                    "bot",
+                    format!(
+                        "code=BOT_CONV_DELETE_FAILED bot={} conv={cid} err={e}",
+                        rec.bot_id
+                    ),
+                );
+            }
         }
         Ok(())
     })
@@ -919,7 +928,15 @@ pub async fn bot_delete(state: State<'_, Arc<AppState>>, bot_id: String) -> Resu
         db::add_bot_tombstone(&dbc, &tomb_token, &tomb_url)
             .map_err(|e| format!("记录删除墓碑失败：{e}"))?;
         if is_personal {
-            let _ = db::delete_conversation(&dbc, &format!("bot:{bid}"));
+            // 机器人记录、收件箱与墓碑都已落库；个人会话行只是残留清理，
+            // 删不掉不回滚删除操作，但必须留痕以便排查"会话列表还挂着一个已删机器人"。
+            let conv = format!("bot:{bid}");
+            if let Err(e) = db::delete_conversation(&dbc, &conv) {
+                sd.logger.warn(
+                    "bot",
+                    format!("code=BOT_CONV_DELETE_FAILED bot={bid} conv={conv} err={e}"),
+                );
+            }
         }
         Ok(())
     })

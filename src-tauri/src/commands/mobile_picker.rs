@@ -468,14 +468,30 @@ pub async fn remove_outgoing_friend_request(
                 db::forget_outgoing_friend_request(&dbc, &peer_for_cleanup)
                     .map_err(|e| e.to_string())?;
                 // 墓碑与同意回执缓存：有则清（移除 = 本地不留任何痕迹），无则跳过。
-                let _ = db::delete_setting(
+                // 删失败只是残留一行键值，申请本体已删、内存补发表也已清 ⇒ 不影响语义，
+                // 但留痕以便排查"幽灵补发"。
+                if let Err(e) = db::delete_setting(
                     &dbc,
                     &format!("{}{}", db::WITHDRAWN_REQUEST_KEY_PREFIX, peer_for_cleanup),
-                );
-                let _ = db::delete_setting(
+                ) {
+                    s_cleanup.logger.warn(
+                        "friend",
+                        format!(
+                            "code=WITHDRAW_TOMBSTONE_CLEANUP_FAILED peer={peer_for_cleanup} err={e}"
+                        ),
+                    );
+                }
+                if let Err(e) = db::delete_setting(
                     &dbc,
                     &format!("{}{}", db::PENDING_OUT_ACCEPT_KEY_PREFIX, peer_for_cleanup),
-                );
+                ) {
+                    s_cleanup.logger.warn(
+                        "friend",
+                        format!(
+                            "code=PENDING_ACCEPT_CLEANUP_FAILED peer={peer_for_cleanup} err={e}"
+                        ),
+                    );
+                }
             }
             s_cleanup
                 .pending_out_requests
@@ -851,7 +867,16 @@ pub async fn get_outgoing_friend_requests(
                 };
                 if already_friend {
                     let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = db::forget_outgoing_friend_request(&dbc, &row.peer);
+                    // 残留行清理：本次已从返回列表里 `continue`，删失败只是下次还会被过滤一次。
+                    if let Err(e) = db::forget_outgoing_friend_request(&dbc, &row.peer) {
+                        s.logger.warn(
+                            "friend",
+                            format!(
+                                "code=STALE_OUTGOING_REQUEST_CLEANUP_FAILED peer={} err={e}",
+                                row.peer
+                            ),
+                        );
+                    }
                     s.pending_out_requests
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -987,7 +1012,16 @@ pub async fn cancel_friend_request(
                 row.withdraw_attempts = 0;
                 row.withdraw_last_at = now;
                 row.withdraw_confirmed = false;
-                let _ = db::put_outgoing_friend_request(&dbc, &row);
+                // 内存补发窗口已按"对端不支持"收尾；DB 里这行只用于重启恢复尝试次数，
+                // 写失败最多让下次重启多试一轮，不影响当前语义。
+                if let Err(e) = db::put_outgoing_friend_request(&dbc, &row) {
+                    s.logger.warn(
+                        "friend",
+                        format!(
+                            "code=WITHDRAW_UNSUPPORTED_PERSIST_FAILED peer={peer_id} err={e}"
+                        ),
+                    );
+                }
             }
             s.logger.warn(
                 "friend",
