@@ -73,19 +73,21 @@ export function seedTodoFixture(db, deviceId, over = {}) {
   const now = Date.now();
   db.exec("BEGIN");
   try {
-    db.prepare("INSERT OR REPLACE INTO groups(id,name,creator,created_at) VALUES(?1,?2,?3,?4)")
+    // 用匿名 `?` 而不是 `?N`：node:sqlite 的 run(...) 不支持编号占位符（实测报
+    // "column index out of range"，2026-12-05 CI 红在 scripts/axTodoFixture.test.ts）。
+    db.prepare("INSERT OR REPLACE INTO groups(id,name,creator,created_at) VALUES(?,?,?,?)")
       .run(TODO_FIXTURE.groupId, TODO_FIXTURE.groupName, deviceId, now);
-    db.prepare("INSERT OR IGNORE INTO group_members(group_id,device_id) VALUES(?1,?2)")
+    db.prepare("INSERT OR IGNORE INTO group_members(group_id,device_id) VALUES(?,?)")
       .run(TODO_FIXTURE.groupId, deviceId);
     db.prepare(
       "INSERT OR REPLACE INTO conversations(id,kind,name,avatar,unread,updated_at,last_ts)"
-      + " VALUES(?1,'group',?2,NULL,0,?3,?4)",
+      + " VALUES(?,'group',?,NULL,0,?,?)",
     ).run(TODO_FIXTURE.convId, TODO_FIXTURE.groupName, now, now);
     const msgId = todoFixtureId(over.number ?? TODO_FIXTURE.number);
-    db.prepare("DELETE FROM messages WHERE msg_id=?1").run(msgId);
+    db.prepare("DELETE FROM messages WHERE msg_id=?").run(msgId);
     db.prepare(
       "INSERT INTO messages(msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status)"
-      + " VALUES(?1,?2,?3,?4,'todo',?5,?6,1,'sent')",
+      + " VALUES(?,?,?,?,'todo',?,?,1,'sent')",
     ).run(msgId, TODO_FIXTURE.convId, deviceId, TODO_FIXTURE.receiverId,
       JSON.stringify(todoFixturePayload(deviceId, over)), now);
     db.exec("COMMIT");

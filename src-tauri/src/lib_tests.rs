@@ -123,6 +123,9 @@ mod tests {
             "\n",
             include_str!("db/conversations.rs"),
             "\n",
+            // 2026-12-05：F4 会话一致性分册由 db.rs include!，这里必须同步登记。
+            include_str!("db/conversation_consistency.rs"),
+            "\n",
             include_str!("db/message_delete.rs"),
             "\n",
             include_str!("db/offline_queue.rs"),

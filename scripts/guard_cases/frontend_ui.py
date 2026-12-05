@@ -250,9 +250,12 @@ CASES: list[Case] = [
         "否则「只豁免一个元素」会被判成「整文件豁免」）。",
         file=ROOT / "src" / "components" / "chat" / "MessageComposer.vue",
         injections=[(
-            "flex h-5 w-5 shrink-0 items-center justify-center "
+            # 锚点随取消引用按钮的尺寸调整一起搬（2026-12-05：h-5 w-5 -> tap-safe h-7 w-7）；
+            # 钉的语义没变：同文件里**未**打 data-focus-ring-ok 的键盘可聚焦按钮，
+            # 注入 outline-none 后必须被 designGuards 抓出来。
+            "tap-safe flex h-7 w-7 shrink-0 items-center justify-center "
             "rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)]",
-            "flex h-5 w-5 shrink-0 items-center justify-center "
+            "tap-safe flex h-7 w-7 shrink-0 items-center justify-center "
             "rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)] outline-none",
         )],
         cmd=node_test(
