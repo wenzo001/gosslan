@@ -2484,13 +2484,41 @@ impl AppState {
             conversations_present,
             groups_present,
         );
+        // 启动期一致性快照（只读一次、不常驻）：messages 聚合出的末条时间与可归因未读上限，
+        // 与 conversations 的存储值比对；偏差只进这一行日志/诊断包，**绝不修正**。
+        // 字段追加进已有的 BOOT_DB_STATE，不新增行类型（上一轮结束方式的判定只看现场行类型）。
+        // device_id 在首次安装时还没生成，此时库内没有消息；空串只会让来信上限更松，不会造假偏差。
+        let self_id = db::get_setting(&conn, "device_id")
+            .map(|id| {
+                if instance > 0 {
+                    format!("{id}-i{instance}")
+                } else {
+                    id
+                }
+            })
+            .unwrap_or_default();
+        let consistency = match db::conversation_consistency(&conn, &self_id) {
+            Ok(report) => report,
+            Err(e) => {
+                logger.warn(
+                    "db",
+                    format!(
+                        "code=CONVERSATION_CONSISTENCY_FAILED err={e} —— 本轮跳过该只读校验（未改任何数据）"
+                    ),
+                );
+                db::ConversationConsistency::default()
+            }
+        };
         logger.info(
             "boot",
             format!(
                 "code=BOOT_DB_STATE data_dir={} db={} existed={db_preexisting} \
                  pre_init_bytes={} install={existing_install} messages_present={messages_present} \
                  friends_present={friends_present} conversations_present={conversations_present} groups_present={groups_present} \
-                 user_version={} migrated={}",
+                 user_version={} migrated={} \
+                 conv_check_convs={} conv_check_drift={} \
+                 conv_check_last_ts_drift={} conv_check_last_ts_max_ms={} \
+                 conv_check_unread_drift={} conv_check_unread_max={}",
                 app_data.display(),
                 db_path.display(),
                 pre_init_bytes
@@ -2504,6 +2532,12 @@ impl AppState {
                 db::last_migration()
                     .map(|(from, to)| format!("v{from}→v{to}"))
                     .unwrap_or_else(|| "none".to_string()),
+                consistency.checked,
+                consistency.drift_conversations,
+                consistency.last_ts_drift_conversations,
+                consistency.last_ts_max_drift_ms,
+                consistency.unread_drift_conversations,
+                consistency.unread_max_drift,
             ),
         );
         // 主库**本身**不可用（本轮启动前文件不存在 / 0 字节）且旁边有迁移备份

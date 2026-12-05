@@ -1706,6 +1706,8 @@ include!("db/message_projection.rs");
 
 include!("db/conversations.rs");
 
+include!("db/conversation_consistency.rs");
+
 include!("db/message_delete.rs");
 
 include!("db/offline_queue.rs");

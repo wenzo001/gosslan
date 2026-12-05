@@ -722,6 +722,178 @@ fn fresh_database_really_has_foreign_keys_on_and_reports_no_degradation() {
     );
 }
 
+// ───────────────────────── 启动期一致性快照（只读） ─────────────────────────
+
+fn insert_conversation(conn: &Connection, id: &str, last_ts: Option<i64>, unread: i64) {
+    conn.execute(
+        "INSERT INTO conversations(id, kind, name, last_ts, unread, updated_at)
+         VALUES(?1, 'single', ?1, ?2, ?3, ?2)",
+        params![id, last_ts, unread],
+    )
+    .unwrap();
+}
+
+fn insert_message(
+    conn: &Connection,
+    msg_id: &str,
+    conv_id: &str,
+    sender: &str,
+    kind: &str,
+    ts: i64,
+    seq: i64,
+) {
+    conn.execute(
+        "INSERT INTO messages(msg_id, conv_id, sender_id, receiver_id, kind, content, ts, seq, status)
+         VALUES(?1, ?2, ?3, 'me', ?4, 'x', ?5, ?6, 'delivered')",
+        params![msg_id, conv_id, sender, kind, ts, seq],
+    )
+    .unwrap();
+}
+
+/// 整表快照：只读校验前后必须逐字节相同（用 `Debug` 保留 NULL 与类型的区别）。
+fn table_snapshot(conn: &Connection, table: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .unwrap();
+    let cols = stmt.column_count();
+    let mut rows = stmt.query([]).unwrap();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        let mut vals = Vec::with_capacity(cols);
+        for i in 0..cols {
+            vals.push(format!("{:?}", row.get_ref(i).unwrap()));
+        }
+        out.push(vals.join(","));
+    }
+    out
+}
+
+/// 构造几类偏差后：报告必须准确，且 conversations / messages 一行都不许变。
+#[test]
+fn conversation_consistency_reports_drift_without_touching_rows() {
+    let conn = db();
+    // 正常：末条 ts 与存储一致；未读 1 小于来信 2（用户已读掉一条）—— 不是偏差。
+    insert_conversation(&conn, "ok", Some(300), 1);
+    insert_message(&conn, "ok-1", "ok", "peer", "text", 100, 1);
+    insert_message(&conn, "ok-2", "ok", "peer", "text", 300, 2);
+    // 摘要落后真实末条 500ms。
+    insert_conversation(&conn, "stale", Some(100), 0);
+    insert_message(&conn, "stale-1", "stale", "peer", "text", 600, 1);
+    // 未读 5，但只有 1 条来信能解释 ⇒ 多 4 条。
+    insert_conversation(&conn, "unread", Some(800), 5);
+    insert_message(&conn, "unread-1", "unread", "peer", "text", 800, 1);
+    // 只有自己发的消息，未读应为 0 ⇒ 多 2 条。
+    insert_conversation(&conn, "self", Some(900), 2);
+    insert_message(&conn, "self-1", "self", "me", "text", 900, 1);
+    // 静默事件 / 系统提示不顶会话、不计未读 ⇒ 不应进入上限或末条。
+    insert_conversation(&conn, "silent", None, 0);
+    insert_message(&conn, "silent-1", "silent", "peer", "reaction", 1000, 1);
+    insert_message(&conn, "system-1", "silent", "peer", "system", 1100, 2);
+
+    let convs_before = table_snapshot(&conn, "conversations");
+    let msgs_before = table_snapshot(&conn, "messages");
+
+    let report = conversation_consistency(&conn, "me").unwrap();
+    assert_eq!(report.checked, 5);
+    assert_eq!(
+        report.last_ts_drift_conversations, 1,
+        "只有 stale 的摘要落后"
+    );
+    assert_eq!(report.last_ts_max_drift_ms, 500);
+    assert_eq!(
+        report.unread_drift_conversations, 2,
+        "unread 多 4 条、self 多 2 条；静默/系统不产生来信上限"
+    );
+    assert_eq!(report.unread_max_drift, 4);
+    assert_eq!(
+        report.drift_conversations, 3,
+        "stale + unread + self；ok 与 silent 不算"
+    );
+
+    assert_eq!(
+        table_snapshot(&conn, "conversations"),
+        convs_before,
+        "只读校验不许改动 conversations 任何一行"
+    );
+    assert_eq!(
+        table_snapshot(&conn, "messages"),
+        msgs_before,
+        "只读校验不许改动 messages 任何一行"
+    );
+    // 再跑一次读数一致（纯函数式；没有隐藏的"跑一次就顺手修了"）。
+    assert_eq!(
+        conversation_consistency(&conn, "me").unwrap(),
+        report,
+        "同一份数据上的两次读数必须一致"
+    );
+}
+
+/// 容忍 Touch 的毫秒级时钟前置；但只有一侧存在仍是偏差（没有可比毫秒差）。
+#[test]
+fn conversation_consistency_tolerates_touch_skew_but_flags_one_sided_state() {
+    let conn = db();
+    // Touch 用 now_ms 写 last_ts，可比消息自身的 ts 晚几毫秒。
+    insert_conversation(&conn, "skew", Some(102), 0);
+    insert_message(&conn, "skew-1", "skew", "peer", "text", 100, 1);
+    // 有摘要、但没有任何可当末条的消息（只剩静默事件）。
+    insert_conversation(&conn, "orphan-ts", Some(500), 0);
+    insert_message(&conn, "orphan-1", "orphan-ts", "peer", "reaction", 600, 1);
+    // 有可当末条的消息、摘要却是空。
+    insert_conversation(&conn, "missing-ts", None, 0);
+    insert_message(&conn, "missing-1", "missing-ts", "peer", "text", 700, 1);
+
+    let report = conversation_consistency(&conn, "me").unwrap();
+    assert_eq!(report.checked, 3);
+    assert_eq!(
+        report.last_ts_drift_conversations, 2,
+        "几毫秒的 Touch 前置属于正常；两侧只有一侧存在才要报"
+    );
+    assert_eq!(
+        report.last_ts_max_drift_ms, 0,
+        "缺一侧的会话没有可比的时间差，只计入条数"
+    );
+    assert_eq!(report.unread_drift_conversations, 0);
+}
+
+/// 反例自证：实现里一旦出现写库调用，这条就红（只读承诺不靠口头）。
+#[test]
+fn conversation_consistency_source_has_no_write_statements() {
+    let src = include_str!("conversation_consistency.rs");
+    for verb in ["UPDATE ", "INSERT ", "DELETE ", "CREATE ", "DROP "] {
+        assert!(
+            !src.contains(verb),
+            "启动期一致性校验只许读，源码里出现了写语句：{verb}"
+        );
+    }
+    assert!(
+        !src.contains("conn.execute"),
+        "启动期一致性校验只许 prepare/query，不许执行写库"
+    );
+}
+
+/// 读到的偏差必须真的进那条已有诊断行；删掉任一字段这句话就红。
+#[test]
+fn boot_line_carries_the_consistency_snapshot_fields() {
+    let state = include_str!("../state.rs");
+    for field in [
+        "conv_check_convs=",
+        "conv_check_drift=",
+        "conv_check_last_ts_drift=",
+        "conv_check_last_ts_max_ms=",
+        "conv_check_unread_drift=",
+        "conv_check_unread_max=",
+    ] {
+        assert!(
+            state.contains(field),
+            "BOOT_DB_STATE 必须带一致性读数：{field}"
+        );
+    }
+    assert!(
+        state.contains("db::conversation_consistency(&conn"),
+        "读数必须来自 db 的唯一只读实现"
+    );
+}
+
 /// **WAL 没开成之后的措辞真值表**（§4.0bb 缺口⑤）。
 ///
 /// 原先那一格是 `pragma_update(..FULL).ok()` + 一句「已把 synchronous 提到 FULL」——
