@@ -14,6 +14,14 @@
 
 ## [Unreleased]
 
+## [7.16.1] - 2026-12-06
+
+### 诊断日志复审修复
+- 崩溃诊断的大分配环改为定长、零分配记录，避免内存紧张时分配器钩子自锁。
+- Windows 事件日志查询半途失败时保留已采条目，并按通道标明 `partial` / `unavailable` 与逐条计数；批量取事件时统一关闭句柄。
+- 崩溃现场先落盘 panic 原文再补上下文；`%TEMP%` 兜底文件会进入诊断包并在启动日志中可见。
+- 降低诊断开销：周期快照不再枚举全系统进程，低提交时 top-N 采样间隔放宽到 30 秒。
+
 ### 修复：长跑后上一轮崩溃报告的启动信息丢失
 - 上一轮 `----- 启动` 行落到现场文件最后 64 KiB 之外时，报告不再把起点 / 版本 / 最后记录时刻 / 卡死详情一起丢成 `(unknown)`：字段改从窗口内的原生行回填，起点另做一次最多 2 MiB 的分块反向读取。
 - 收尾分类的 64 KiB 窗口、1 GiB 提交水位判据与 `HANG` 不参与死因判定的口径均不变。
@@ -21,6 +29,26 @@
 ### 新增：群历史同步状态由后端下发
 - 群列表与会话摘要新增 `history_status`（`none` / `pending` / `running` / `stopped` / `done` / `gap`），以盘上的群历史同步状态为准；「历史补齐」入口改由该字段决定，不再只靠内存进度事件与本地缺口表推断。
 - 从未同步过的群按 `none` 处理且继续露出入口（重启、异常退出后不消失）；本地 `groupHistoryGaps` 降级为离线补充。旧前端忽略新增字段，行为不变。
+
+### 修复：移动端页头与字号
+- 移动端页头高度统一，页面切换不再出现高度跳动。
+- 存量字号按 `is-mobile` 判据迁移；字号夹取与内联变量保持同步，兜底气泡跟随同一套上限。
+
+### 修复：托盘勿扰写库失败不再骗界面
+- 托盘「勿扰」切换不再丢弃 `set_setting` 的失败：写库失败时记录 warn、不写缓存、不广播，并重建菜单把勾选态拉回库里的真实值，界面不再显示一个并未生效的状态。
+
+### 加固：静默丢弃门禁覆盖 `crate::db::`
+- `scripts/check-silent-drops.mjs` 的 `let _ = db::…` 判据放宽到 `crate::db::`（含跨行写法），并补一条正控自检，挡住新增的静默写库失败。
+
+### 修复：启动期会话一致性校验不再拖慢启动
+- 原实现用 `ROW_NUMBER` 全量窗口 + 全量 `SUM`，在 setup 主线程同步跑；改为按会话的相关标量子查询（`expected_ts` 走 `(seq DESC, id DESC) LIMIT 1`，`SUM` 只在 `unread > 0` 的会话上计算）。`EXPLAIN QUERY PLAN` 实测两臂都走 `idx_messages_conv_seq`，无 TEMP B-TREE 排序。
+- `LAST_TS_FUTURE_TOLERANCE_MS` 由 1 秒放宽到 10 秒，覆盖慢库持锁 / 写盘场景；摘要落后方向仍保持 0 容差，并补秒级 Touch 偏差用例。
+
+### 修复：Linux 平台
+- 共享目录遇到非 UTF-8 文件名时跳过并记为 `non_utf8_name` 排除项，不再 `to_string_lossy` 后回查必然 ENOENT。
+- BLE 外设专用代码按平台门控（仅 macOS / Windows / Android），Linux 只保留 central，消除 `--features bluetooth` 下的 `dead_code`。
+- Linux 的 XDG 通知后端不使用 `identifier`，显式引用避免 `unused_variable` 被 `-D warnings` 升级为编译失败。
+- 简化 `migration_tests` 的 `nonminimal_bool`，恢复 clippy `-D warnings` 门禁。
 
 ## [7.16.0] - 2026-12-05
 
