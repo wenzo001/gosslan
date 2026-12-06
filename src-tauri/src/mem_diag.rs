@@ -34,9 +34,11 @@
 //! 这里读的是**主进程自己**（工作集/私有提交量）+ 系统级提交余量 + GDI/USER。
 //! 而真正吃掉几百 MB 的往往是 WebView2 那棵**子进程**树（renderer / GPU / utility）——
 //! 本仓的取证账本写明"内存问题必须测 webview2 子进程，只测主进程＝读错对象"。
-//! 枚举子进程树要跨平台进程遍历，不是这一格该顺手做的事：
-//! `ws` 小而系统 `avail_commit` 已经很低 ⇒ 才说明压力在子进程那侧，这条推断现在**可读得出来**，
-//! 但要说"就是它"仍需外部采样（那台机器上的 PowerShell 采集段仍在取证账本里）。
+//! 2026-12-06 起这条口径在两个桌面平台都落地了：Windows 用进程快照还原 WebView2 树、
+//! macOS 用 `proc_listallpids` + `PROC_PIDTASKINFO` 还原 WebKit 树（见 [`child_webview_tree`]），
+//! 现场行因此能直接给出"树里有几个进程、一共多少、这段时间烧了多少 CPU"。
+//! 仍读不到的只有 Linux/Android：那边没有"我们的 WebView 子进程"这个概念（系统 WebKitGTK），
+//! 那两列诚实地写 `-`，不折成 0。
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -109,15 +111,22 @@ impl Default for TopProcs {
 pub struct MemSample {
     /// 本进程当前占用的物理内存（Windows 的 WorkingSetSize；Linux/Android 的 VmRSS）。
     pub working_set: Option<u64>,
-    /// 本进程物理内存峰值（macOS 只有这一格 —— `getrusage` 给的是 peak RSS）。
+    /// 本进程物理内存峰值（macOS 上取 `getrusage.ru_maxrss`，单位是字节）。
     pub peak_working_set: Option<u64>,
     /// 本进程的私有提交量：真正计入系统提交电荷的那一份（Windows `PrivateUsage`、
-    /// Linux `VmSwap`+`VmRSS` 的近似）。**内存耗尽型崩溃要看这个，不是看工作集**。
+    /// Linux `VmSwap`+`VmRSS` 的近似、**macOS `ri_phys_footprint`**）。
+    /// **内存耗尽型崩溃要看这个，不是看工作集**。
+    ///
+    /// macOS 上这一列是 Jetsam 判定用的脚印（私有 + 压缩后驻留），语义上最接近
+    /// "提交电荷"；它不是页文件口径（macOS 没有页文件上限）。
     pub private_commit: Option<u64>,
-    /// 系统还能提交多少（Windows `ullAvailPageFile`；Linux `MemAvailable`+`SwapFree`）。
+    /// 系统还能提交多少（Windows `ullAvailPageFile`；Linux `MemAvailable`+`SwapFree`；
+    /// **macOS `(free + inactive + purgeable) × page`** —— 那是能还给应用的可回收页，
+    /// 是近似值，不是"提交余量"的原值）。
     /// 这一格归零 ⇒ 任何进程下一个小分配都会失败，包括我们自己那 318 KB。
     pub sys_avail_commit: Option<u64>,
-    /// 系统提交上限（Linux 的 `CommitLimit`；Windows 取 `ullTotalPageFile`）。
+    /// 系统提交上限（Linux 的 `CommitLimit`；Windows 取 `ullTotalPageFile`；
+    /// macOS 取 `hw.memsize` —— macOS 没有提交上限，物理内存就是那条线）。
     pub sys_total_commit: Option<u64>,
     /// 系统物理内存使用率（Windows `dwMemoryLoad`；其它平台由总量与可用量算）。
     pub sys_memory_load_pct: Option<u32>,
@@ -802,9 +811,9 @@ fn write_big_alloc(out: &mut impl std::fmt::Write) -> std::fmt::Result {
 /// 纯函数有真值表，跨平台都能测（本仓在 mac 上写、Windows 上跑的那类判据都这个形状）。
 ///
 /// 环（A→B→A）必须能终止：`th32ParentProcessID` 来自系统快照，我们不信它一定无环。
-// 只有 Windows 那条分支真的遍历进程快照；macOS/Linux 上这函数只被测试用 ⇒ 不加这句，
+// 只有 Windows / macOS 那两条分支真的遍历进程快照；Linux 上这函数只被测试用 ⇒ 不加这句，
 // `cargo clippy -D warnings` 会在 lib 目标上报 dead_code（`--all-targets` 看得见测试，lib 看不见）。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 pub fn subtree_pids(parent_of: &std::collections::HashMap<u32, u32>, me: u32) -> Vec<u32> {
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     for (pid, parent) in parent_of {
@@ -843,9 +852,9 @@ fn cpu_delta_ms(prev_100ns: Option<u64>, now_100ns: u64) -> Option<u64> {
 /// 这一列唯一要分开的两件事是"挂起（0）"与"卡住（≈窗口时长）"，而一个假的 0 会直接把
 /// 读的人送到"挂起"那一侧 —— 指认错方向比"这一格没证据"贵得多（本仓"折叠方向按代价定"那条规矩）。
 /// 空集合也是 `None`：没有可数的孩子就没有证据。
-// 与 `subtree_pids` 同一格道理：只有 Windows 那条分支真的在遍历进程快照，
+// 与 `subtree_pids` 同一格道理：只有 Windows / macOS 那两条分支真的在汇总子树，
 // 其它平台上这个纯函数只被测试用 ⇒ 不加这句，lib 目标的 clippy 会报 dead_code。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 fn fold_tree_cpu(readings: &[(u64, u64, bool)]) -> Option<u64> {
     if readings.is_empty() {
         return None;
@@ -951,10 +960,52 @@ pub fn child_webview_tree() -> Option<(u32, u64, Option<u64>)> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// macOS：WKWebView 的 WebContent / Networking / GPU 是**我们的子进程**（XPC 拉起，
+/// 父进程仍是应用本身），所以可以按 ppid 还原同一棵树。
+///
+/// 与 Windows 那支的两处口径差异：
+/// - 字节列是**常驻**之和（`pti_resident_size`），不是 `PrivateUsage`：macOS 拿不到
+///   别的进程的私有提交电荷（除非有 entitlement）。判"树在长肉"够用，判"计入提交"不够。
+/// - CPU 是 `pti_total_user/system` 的**纳秒**，×10 折成与 Windows 一致的 100ns 单位后
+///   再走同一个 [`fold_tree_cpu`]；这样上层的 `cpu_delta_ms` 不需要第二份换算。
+#[cfg(target_os = "macos")]
 pub fn child_webview_tree() -> Option<(u32, u64, Option<u64>)> {
-    // 非 Windows 上没有"我们家的 WebView2 树"这个东西可数（macOS 是 WKWebView 同进程族，
-    // 计数口径不同）⇒ 明写读不到，不用 0 冒充。
+    use std::collections::HashMap;
+
+    let me = std::process::id();
+    let pids = macos::all_pids()?;
+    let mut parent_of: HashMap<u32, u32> = HashMap::with_capacity(pids.len());
+    for pid in pids {
+        if let Some((ppid, _, _)) = macos::bsd_info(pid) {
+            parent_of.insert(pid, ppid);
+        }
+    }
+    let tree = subtree_pids(&parent_of, me);
+    let mut procs = 0u32;
+    let mut bytes = 0u64;
+    // 与 Windows 同一条折叠规则：**问不到的也进表**（`ok=false`），
+    // 让 `fold_tree_cpu` 把"缺证据"折成 `None` 而不是 0。
+    let mut readings: Vec<(u64, u64, bool)> = Vec::new();
+    for pid in tree.iter().skip(1) {
+        match macos::task_info_of(*pid) {
+            Some((resident, cpu_ns)) => {
+                procs += 1;
+                bytes = bytes.saturating_add(resident);
+                readings.push((0, cpu_ns.saturating_mul(10), true));
+            }
+            None => readings.push((0, 0, false)),
+        }
+    }
+    if procs == 0 {
+        return None;
+    }
+    Some((procs, bytes, fold_tree_cpu(&readings)))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub fn child_webview_tree() -> Option<(u32, u64, Option<u64>)> {
+    // Linux 上这里没有"我们家的 WebView 树"可数（Tauri 用的是系统 WebKitGTK，
+    // 它的页面进程不是我们的子进程）⇒ 明写读不到，不用 0 冒充。
     None
 }
 
@@ -1018,6 +1069,60 @@ pub fn under_commit_pressure(sample: &MemSample) -> bool {
     }
 }
 
+/// 平台自报的内存压力等级（macOS 的 `kern.memorystatus_vm_pressure_level`）。
+///
+/// 为什么除了 `avail_commit` 还要看它：macOS **没有**页文件提交上限，"可用内存"只能自己
+/// 由可回收页算出来，而真正决定"应用会不会被 Jetsam 杀掉"的是内核的压力判定器。
+/// 两者都要看 —— 自己算的余量给"还有多少"，内核给的等级给"系统是不是已经在动手"。
+///
+/// 非 macOS 恒为 `None`（Windows/Linux 的口径本来就是提交余量，不需要第二份）。
+#[cfg(target_os = "macos")]
+pub fn platform_pressure_level() -> Option<u8> {
+    macos::pressure_level()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn platform_pressure_level() -> Option<u8> {
+    None
+}
+
+/// macOS 内核压力等级的取值映射（纯函数）：1 正常 / 2 警告 / 4 危急。
+///
+/// 别的值（含 0 与未来可能新增的档位）一律"读不到"而不是猜一个 —— 猜错的代价是
+/// 把"系统没报警"说成"系统在报警"，或者反过来漏掉一次真报警。
+///
+/// 只给 macOS 的生产路径与**测试**编（`cfg(any(macos, test))`）：它没有别的调用方，
+/// 若在 Linux/Android 上空编一次，`-D warnings` 会按 dead_code 直接判红 ——
+/// 这正是 Android 门禁（2026-12-06 实测抓到的第一版改动）要拦的那类问题。
+#[cfg(any(target_os = "macos", test))]
+fn pressure_level_from_raw(raw: i32) -> Option<u8> {
+    match raw {
+        1 | 2 | 4 => Some(raw as u8),
+        _ => None,
+    }
+}
+
+/// 等级够不够（纯函数：真值表在测试里，不靠真把机器压满）。
+///
+/// 1 = 正常，2 = 警告，4 = 危急；别的值（含 `None`）一律"不够"。
+fn level_at_least(level: Option<u8>, want: u8) -> bool {
+    matches!(level, Some(l) if l >= want)
+}
+
+/// 「危险水位」预报：提交余量低于 [`COMMIT_LOW_BYTES`] **或** 系统已进入警告压力。
+///
+/// 两个判据是**或**的关系，不是把等级折成字节：macOS 上内存被压缩走时"可回收页"看着还够，
+/// 但内核已经开始杀进程了（2026-11-24 那次真机定标就是这种形状）。折成字节等于把这条
+/// 唯一的系统信号丢掉。
+pub fn pressure_forecast(sample: &MemSample, level: Option<u8>) -> bool {
+    under_commit_low(sample) || level_at_least(level, 2)
+}
+
+/// 「已经到压力档」：提交余量低于 [`COMMIT_PRESSURE_BYTES`] **或** 系统处于危急压力。
+pub fn pressure_critical(sample: &MemSample, level: Option<u8>) -> bool {
+    under_commit_pressure(sample) || level_at_least(level, 4)
+}
+
 // ==================== 采样 ====================
 
 /// 采一次。任何平台失败都折成"这一格没有"，绝不 panic、绝不猜。
@@ -1073,9 +1178,16 @@ pub fn sample_cheap() -> MemSample {
     {
         windows_sample()
     }
-    #[cfg(not(target_os = "windows"))]
+    // macOS 这一支也是**零堆分配**的（`task_info` / `host_statistics64` / `getrusage` /
+    // `proc_pid_rusage` 都是栈上结构体），所以分配失败钩子可以用它的真读数 ——
+    // 2026-12-06 之前这里对 macOS 返回空结构，钩子写出的现场除了 `peak_ws` 全是 `-`。
+    #[cfg(target_os = "macos")]
     {
-        // 非 Windows 的 procfs 采样要分配字符串；分配失败钩子里宁可退回缓存。
+        macos_sample()
+    }
+    // Linux / Android 的 procfs 采样要分配字符串；分配失败钩子里宁可退回缓存。
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
         MemSample::default()
     }
 }
@@ -1235,14 +1347,57 @@ fn system_top_processes() -> Option<TopProcs> {
     Some(out)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn system_top_processes() -> Option<TopProcs> {
     None
 }
 
+/// macOS：按**常驻内存**取全系统 top-N（`proc_listallpids` + `PROC_PIDTASKINFO`）。
+///
+/// 口径差异要写在明面上：Windows 排的是 `PrivateUsage`（私有提交量），macOS 拿不到
+/// 全系统的私有提交量（要 root 或 entitlement），这里排的是 `pti_resident_size`。
+/// 所以同一列 `top=…/pid:commitMiB/wsMiB` 在 macOS 上是"常驻/常驻" —— 判"谁在吃内存"
+/// 够用（差一个量级以内的私有权重），判"谁计入提交电荷"不够。
+///
+/// 会分配（`Vec`），只从 [`sample`] 的 `with_top` 分支与 watchdog 的低水位分支调。
+#[cfg(target_os = "macos")]
+fn system_top_processes() -> Option<TopProcs> {
+    let pids = macos::all_pids()?;
+    let mut out = TopProcs::default();
+    for pid in pids {
+        out.total = out.total.saturating_add(1);
+        // 两件事各问一次：taskinfo 给内存，bsdinfo 给名字。任何一个没读到就不算"读过"。
+        let Some((resident, _cpu_ns)) = macos::task_info_of(pid) else {
+            continue;
+        };
+        let Some((_ppid, _files, name)) = macos::bsd_info(pid) else {
+            continue;
+        };
+        out.read = out.read.saturating_add(1);
+        let mut units = [0u16; TOP_NAME_UNITS];
+        bytes_to_name_units(&name, &mut units);
+        insert_top(&mut out, pid, &units, resident, resident);
+    }
+    Some(out)
+}
+
+/// 把进程名（C 字符串的字节）转成 [`TopProc::name`] 用的 UTF-16 单元。
+///
+/// 只做**逐字节**映射（ASCII 原样、非 ASCII 当作 latin-1 的单码点）：进程名在 macOS 上
+/// 是 UTF-8，但我们要的只是"看得懂是谁"，而 `TopProc` 是定长 `[u16; 32]` 且不许分配。
+/// 逐字节映射对中文进程名会退化成乱码 —— 这是刻意的取舍：宁可名字难看，也不在这条
+/// 诊断路径上引入"解码失败 ⇒ 整格没有"。
+#[cfg(target_os = "macos")]
+fn bytes_to_name_units(name: &[u8], out: &mut [u16; TOP_NAME_UNITS]) {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    for (i, &b) in name[..end].iter().take(TOP_NAME_UNITS - 1).enumerate() {
+        out[i] = b as u16;
+    }
+}
+
 /// 把一条读数插进定长 top-N。保持按 commit 降序；满 5 条时只替换最小的一条。
-/// 只有 Windows 的枚举路径与测试用它；非 Windows 构建 cfg 掉，避免 dead_code。
-#[cfg(any(target_os = "windows", test))]
+/// 只有 Windows / macOS 的枚举路径与测试用它；其它平台 cfg 掉，避免 dead_code。
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn insert_top(out: &mut TopProcs, pid: u32, name: &[u16], commit: u64, working_set: u64) {
     let len = out.len as usize;
     let mut item = TopProc {
@@ -1286,7 +1441,10 @@ fn insert_top(out: &mut TopProcs, pid: u32, name: &[u16], commit: u64, working_s
 /// 放在 watchdog 线程而不是 tokio 的 `RUNTIME_MEM` 循环：13:45 那次 tokio 已经被
 /// 1450 打死，只有 watchdog 还在跑；靠异步运行时采样的读数在那一刻可能根本不会出现。
 pub fn watchdog_tick(now_ms: i64) {
-    #[cfg(target_os = "windows")]
+    // 2026-12-06：这条腿原来只对 Windows 编译 —— macOS 上 `sample_cheap()` 一直是空结构，
+    // 「提交/压力见底时先留一行」这条判据在 macOS 从未点亮过。现在 macOS 的采样也是
+    // 零分配真读数（见 [`macos_sample`]）＋ 内核压力等级，这条腿对两端同形。
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         const SAMPLE_MS: i64 = 5_000;
         const TOP_MS: i64 = 30_000;
@@ -1302,7 +1460,8 @@ pub fn watchdog_tick(now_ms: i64) {
         LAST_SAMPLE.store(now_ms, Ordering::Relaxed);
 
         let mut s = sample_cheap();
-        let low = under_commit_low(&s);
+        let level = platform_pressure_level();
+        let low = pressure_forecast(&s, level);
         if low {
             let last_top = LAST_TOP.load(Ordering::Relaxed);
             if last_top == 0 || now_ms.saturating_sub(last_top) >= TOP_MS {
@@ -1319,7 +1478,7 @@ pub fn watchdog_tick(now_ms: i64) {
             let last_note = LAST_NOTE.load(Ordering::Relaxed);
             if last_note == 0 || now_ms.saturating_sub(last_note) >= NOTE_MS {
                 LAST_NOTE.store(now_ms, Ordering::Relaxed);
-                let code = if under_commit_pressure(&s) {
+                let code = if pressure_critical(&s, level) {
                     "COMMIT_PRESSURE"
                 } else {
                     "COMMIT_LOW"
@@ -1335,23 +1494,379 @@ pub fn watchdog_tick(now_ms: i64) {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = now_ms;
     }
 }
 
-/// macOS：`getrusage(RUSAGE_SELF).ru_maxrss` 在 darwin 上就是**字节**（Linux 上是 KB，
-/// 所以两边不共用一个函数）。只有峰值，没有当前工作集 —— 拿它需要 mach 端口，
-/// 而这一格的目的只是"长跑趋势"，峰值足够看出单调增长。
+/// macOS 侧的原生读数：**mach 端口 + libproc，全部零堆分配**。
+///
+/// 为什么不为这几行引 `mach2` / `libproc` 这两个 crate：`libc` 早就在 `Cargo.lock` 里，
+/// 而这里只用到 5 个符号 —— 为它们各开一个新依赖，等于把"诊断模块"变成"依赖面"
+/// （本仓 2026-10-26 的判据：能不新增 crate 就不新增，`windows-sys` 那一侧是同一条口径）。
+///
+/// 四条结构性约束（每条都有明确的编译期或运行期代价）：
+/// 1. `mach_task_basic_info` / `vm_statistics64` 是 `#[repr(packed)]` ⇒ **必须先拷进局部
+///    变量再用**。直接把它们塞进 `format!`/`write!` 会取到非对齐引用（E0793，编译期就红）。
+/// 2. `libc::mach_host_self()` 被标了 deprecated（理由写的是"用 mach2"），这里
+///    `allow(deprecated)` 并**立刻归还**那个 send right：5 秒一采、不还就是稳定泄漏，
+///    而诊断代码自己泄漏正是这个模块最不该犯的错。
+/// 3. `proc_pid_rusage` 固定走 **V2 视图**（10.9+ 稳定）。V4/V6 只会在尾部加字段，
+///    但 `proc_pid_rusage` 按"整结构体大小"核对参数 ⇒ 取新视图等于给自己绑一个系统版本。
+/// 4. 读数之间要做**自洽检查**（脚印 > 0、页大小 > 0、总量 > 0）：布局万一漂了，
+///    宁可这一列写 `-`，也不要把错位的数当成"私有提交量"写进崩溃现场。
+///    ⚠️ 这里**不能**用"脚印 ≥ 常驻"：干净的 file-backed 页算常驻但不算脚印，
+///    实测脚印小于常驻是常态（见 `self_memory` 里的注释）。
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::os::raw::{c_int, c_void};
+
+    /// `struct rusage_info_v2`（`libproc.h`）。`ri_phys_footprint` 是本进程的
+    /// **真实脚印** —— Jetsam 决定杀不杀你看的就是它，macOS 上的"私有提交量"用它。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct RusageV2 {
+        pub ri_uuid: [u8; 16],
+        pub ri_user_time: u64,
+        pub ri_system_time: u64,
+        pub ri_pkg_idle_wkups: u64,
+        pub ri_interrupt_wkups: u64,
+        pub ri_pageins: u64,
+        pub ri_wired_size: u64,
+        pub ri_resident_size: u64,
+        pub ri_phys_footprint: u64,
+        pub ri_proc_start_abstime: u64,
+        pub ri_proc_exit_abstime: u64,
+        pub ri_child_user_time: u64,
+        pub ri_child_system_time: u64,
+        pub ri_child_pkg_idle_wkups: u64,
+        pub ri_child_interrupt_wkups: u64,
+        pub ri_child_pageins: u64,
+        pub ri_child_elapsed_abstime: u64,
+    }
+
+    /// `struct proc_bsdinfo`（`PROC_PIDTBSDINFO`，136 字节）。`pbi_ppid` 用来还原进程树，
+    /// `pbi_nfiles` 是本进程当前打开的文件描述符数 —— macOS 上的"句柄"列用它（GDI/USER
+    /// 那两列在 macOS 上不存在，留 `-`）。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct ProcBsdInfo {
+        pub pbi_flags: u32,
+        pub pbi_status: u32,
+        pub pbi_xstatus: u32,
+        pub pbi_pid: u32,
+        pub pbi_ppid: u32,
+        pub pbi_uid: u32,
+        pub pbi_gid: u32,
+        pub pbi_ruid: u32,
+        pub pbi_rgid: u32,
+        pub pbi_svuid: u32,
+        pub pbi_svgid: u32,
+        pub rfu_1: u32,
+        pub pbi_comm: [u8; 16],
+        pub pbi_name: [u8; 32],
+        pub pbi_nfiles: u32,
+        pub pbi_pgid: u32,
+        pub pbi_pjobc: u32,
+        pub e_tdev: u32,
+        pub e_tpgid: u32,
+        pub pbi_nice: i32,
+        pub pbi_start_tvsec: u64,
+        pub pbi_start_tvusec: u64,
+    }
+
+    /// `struct proc_taskinfo`（`PROC_PIDTASKINFO`，96 字节）。常驻 + 用户/系统 CPU 纳秒，
+    /// 进程树与 top-N 两条采样都靠它。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct ProcTaskInfo {
+        pub pti_virtual_size: u64,
+        pub pti_resident_size: u64,
+        pub pti_total_user: u64,
+        pub pti_total_system: u64,
+        pub pti_threads_user: u64,
+        pub pti_threads_system: u64,
+        pub pti_policy: i32,
+        pub pti_faults: i32,
+        pub pti_pageins: i32,
+        pub pti_cow_faults: i32,
+        pub pti_messages_sent: i32,
+        pub pti_messages_received: i32,
+        pub pti_syscalls_mach: i32,
+        pub pti_syscalls_unix: i32,
+        pub pti_csw: i32,
+        pub pti_threadnum: i32,
+        pub pti_numrunning: i32,
+        pub pti_priority: i32,
+    }
+
+    #[link(name = "proc")]
+    extern "C" {
+        fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            size: c_int,
+        ) -> c_int;
+        fn proc_listallpids(buffer: *mut c_void, size: c_int) -> c_int;
+    }
+
+    extern "C" {
+        /// `libsystem_kernel` 里的端口归还；`libc` 没有导出它，但它是公开 ABI。
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+
+    pub(super) const RUSAGE_INFO_V2: c_int = 2;
+    pub(super) const PROC_PIDTBSDINFO: c_int = 3;
+    pub(super) const PROC_PIDTASKINFO: c_int = 4;
+
+    /// 本进程：(当前常驻, 峰值常驻, phys_footprint, 打开的文件描述符数)。
+    ///
+    /// 四个都读不到时返回全 `None`（调用方据此保留上一次缓存，而不是写 0）。
+    pub(super) fn self_memory() -> (Option<u64>, Option<u64>, Option<u64>, Option<u32>) {
+        let pid = std::process::id() as c_int;
+        let mut ws = None;
+        let mut commit = None;
+        let mut handles = None;
+        // SAFETY: `RusageV2` 是 POD，`rc` 先判再读字段；`proc_pid_rusage` 只写我们给的缓冲。
+        let mut r: RusageV2 = unsafe { std::mem::zeroed() };
+        if unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V2, &mut r as *mut _ as *mut c_void) } == 0 {
+            let rss = r.ri_resident_size;
+            let footprint = r.ri_phys_footprint;
+            if rss > 0 {
+                ws = Some(rss);
+            }
+            // ⚠️ 不要拿"脚印 ≥ 常驻"当自洽判据：**脚印本来就常常小于常驻**。
+            // 常驻含干净的 file-backed / shared 页，而 phys_footprint 只记"计入 Jetsam
+            // 的那一份"（私有脏页 + 被压缩的页）。本机实测（16 KiB 页）：
+            // `fp=1.18MB / rss=1.88MB` 就是正常形状（2026-12-06 探针）。
+            // 唯一要挡的是"读到了 0"：0 说明视图没填，写 `-` 比写 `commit=0MiB` 诚实。
+            if footprint > 0 {
+                commit = Some(footprint);
+            }
+        }
+        // SAFETY: 同上；返回值等于结构体大小时才算"整份读到"。
+        let mut b: ProcBsdInfo = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                &mut b as *mut _ as *mut c_void,
+                std::mem::size_of::<ProcBsdInfo>() as c_int,
+            )
+        };
+        if got as usize == std::mem::size_of::<ProcBsdInfo>() {
+            let files = b.pbi_nfiles;
+            handles = Some(files);
+        }
+        // 峰值走 `getrusage`：darwin 上 `ru_maxrss` 的单位本来就是**字节**（Linux 是 KB）。
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        let peak = if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+            let bytes = usage.ru_maxrss.max(0) as u64;
+            (bytes > 0).then_some(bytes)
+        } else {
+            None
+        };
+        (ws, peak, commit, handles)
+    }
+
+    /// 系统的内存页读数：`(free, inactive, purgeable, active, wired, compressor)`，单位是**页**。
+    ///
+    /// 六个字段一起返回而不是各查一次：它们来自同一次 `host_statistics64`，
+    /// 分两次读会把两个不同时刻的快照混成一个（本仓对"同一格"的定义要求同源）。
+    pub(super) fn vm_pages() -> Option<(u64, u64, u64, u64, u64, u64)> {
+        let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `host` 是本进程刚取的 host 端口，读完立刻归还；`count` 与结构体同源。
+        #[allow(deprecated)] // 理由：项目不引 mach2，而这个端口只在这一处用（见模块头第 2 条）
+        let host = unsafe { libc::mach_host_self() };
+        let kr = unsafe {
+            libc::host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                &mut vm as *mut _ as libc::host_info64_t,
+                &mut count,
+            )
+        };
+        // `mach_task_self()` 与 `mach_host_self()` 都被 libc 标了 deprecated（理由都是
+        // "改用 mach2 crate"）：本仓不引那个 crate，而这两个端口只在这一处用一次。
+        #[allow(deprecated)]
+        unsafe {
+            mach_port_deallocate(libc::mach_task_self(), host);
+        }
+        if kr != libc::KERN_SUCCESS {
+            return None;
+        }
+        // ⚠️ `vm_statistics64` 是 packed 的：每个字段先拷进局部变量再参与运算（E0793）。
+        let free = vm.free_count as u64;
+        let inactive = vm.inactive_count as u64;
+        let purgeable = vm.purgeable_count as u64;
+        let active = vm.active_count as u64;
+        let wired = vm.wire_count as u64;
+        let compressed = vm.compressor_page_count as u64;
+        Some((free, inactive, purgeable, active, wired, compressed))
+    }
+
+    /// `sysctl("hw.memsize")`：物理内存总量（字节）。
+    pub(super) fn total_bytes() -> Option<u64> {
+        let mut bytes: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let name = c"hw.memsize";
+        // SAFETY: 只写调用方给的 `bytes`，`len` 与它的类型一致。
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                &mut bytes as *mut _ as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && bytes > 0).then_some(bytes)
+    }
+
+    /// `kern.memorystatus_vm_pressure_level`：1 正常 / 2 警告 / 4 危急。
+    ///
+    /// 这是 macOS 上唯一等价于"提交电荷见底"的信号 —— 它由内核的内存压力判定器给出，
+    /// 不依赖我们自己算出的余量。别的值（0、3…）一律当"读不到"，不猜。
+    pub(super) fn pressure_level() -> Option<u8> {
+        let mut level: c_int = 0;
+        let mut len = std::mem::size_of::<c_int>();
+        let name = c"kern.memorystatus_vm_pressure_level";
+        // SAFETY: 同上，只写 `level` 与 `len`。
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                &mut level as *mut _ as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        // 取值映射走父模块的纯函数：这样"1/2/4 之外一律当读不到"这条语义
+        // 在**所有平台**上都有真值表可测（macOS 专属代码测不到映射本身）。
+        super::pressure_level_from_raw(level)
+    }
+
+    /// 页大小（Apple Silicon 上是 16 KiB，Intel 上是 4 KiB）。
+    pub(super) fn page_size() -> Option<u64> {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        (page > 0).then_some(page as u64)
+    }
+
+    /// 系统快照里的全部 pid（供进程树与 top-N 用）。**会分配**，只在 `sample()` 路径调。
+    pub(super) fn all_pids() -> Option<Vec<u32>> {
+        // 先问总数再按总数取：`proc_listallpids(null, 0)` 返回的是"需要多少个 pid_t"。
+        let need = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+        if need <= 0 {
+            return None;
+        }
+        // 多留 1/8 余量：两次调用之间进程会新生，卡着上限取会漏尾部。
+        let cap = (need as usize) + (need as usize / 8) + 8;
+        let mut buf: Vec<c_int> = vec![0; cap];
+        let got = unsafe {
+            proc_listallpids(
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * std::mem::size_of::<c_int>()) as c_int,
+            )
+        };
+        if got <= 0 {
+            return None;
+        }
+        buf.truncate(got as usize);
+        Some(
+            buf.into_iter()
+                .filter_map(|p| u32::try_from(p).ok())
+                .collect(),
+        )
+    }
+
+    /// 单个进程的 ppid / 可执行名 / 打开的文件数。读不到返回 `None`（权限、进程刚退）。
+    pub(super) fn bsd_info(pid: u32) -> Option<(u32, u32, [u8; 32])> {
+        let mut b: ProcBsdInfo = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            proc_pidinfo(
+                pid as c_int,
+                PROC_PIDTBSDINFO,
+                0,
+                &mut b as *mut _ as *mut c_void,
+                std::mem::size_of::<ProcBsdInfo>() as c_int,
+            )
+        };
+        if got as usize != std::mem::size_of::<ProcBsdInfo>() {
+            return None;
+        }
+        let ppid = b.pbi_ppid;
+        let files = b.pbi_nfiles;
+        let name = b.pbi_name;
+        Some((ppid, files, name))
+    }
+
+    /// 单个进程的常驻字节与 CPU 纳秒（用户+系统）。
+    pub(super) fn task_info_of(pid: u32) -> Option<(u64, u64)> {
+        let mut t: ProcTaskInfo = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            proc_pidinfo(
+                pid as c_int,
+                PROC_PIDTASKINFO,
+                0,
+                &mut t as *mut _ as *mut c_void,
+                std::mem::size_of::<ProcTaskInfo>() as c_int,
+            )
+        };
+        if got as usize != std::mem::size_of::<ProcTaskInfo>() {
+            return None;
+        }
+        let resident = t.pti_resident_size;
+        let user = t.pti_total_user;
+        let system = t.pti_total_system;
+        Some((resident, user.saturating_add(system)))
+    }
+}
+
+/// macOS：把 [`macos`] 的原生读数填进 [`MemSample`]。
+///
+/// 列映射要写清楚，否则"读到了"和"读对了"会混成一个数：
+/// - `ws` ← `proc_pid_rusage` 的 `ri_resident_size`（**当前**常驻；`ru_maxrss` 只给峰值）
+/// - `peak_ws` ← `getrusage.ru_maxrss`（darwin 单位是字节）
+/// - `commit` ← `ri_phys_footprint`（Jetsam 口径，macOS 上最接近"私有提交量"的量）
+/// - `avail_commit` ← `(free + inactive + purgeable) × page`：macOS 没有页文件提交上限，
+///   能还给应用的就是这三类可回收页；这是**近似**，所以文档里不许把它写成"提交余量原值"
+/// - `total_commit` ← `hw.memsize`
+/// - `commit_used` ← `(active + wired + compressor) × page`
+/// - `load` ← 由上面两个数算（与 Windows 的 `dwMemoryLoad` 同一含义）
+/// - `handles` ← `pbi_nfiles`（macOS 没有 GDI/USER 对象，那四列留 `-`）
 #[cfg(target_os = "macos")]
 fn macos_sample() -> MemSample {
     let mut s = MemSample::default();
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `usage` 是我们刚零初始化的栈结构体，`RUSAGE_SELF` 只读本进程；
-    // 返回值非 0 时不读它的字段。
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
-        s.peak_working_set = Some(usage.ru_maxrss.max(0) as u64);
+    let (ws, peak, commit, handles) = macos::self_memory();
+    s.working_set = ws;
+    s.peak_working_set = peak;
+    s.private_commit = commit;
+    s.handles = handles;
+    let total = macos::total_bytes();
+    s.sys_total_commit = total;
+    if let (Some(page), Some((free, inactive, purgeable, active, wired, compressed))) =
+        (macos::page_size(), macos::vm_pages())
+    {
+        let avail = (free + inactive + purgeable).saturating_mul(page);
+        s.sys_avail_commit = Some(avail);
+        s.sys_commit_used = Some((active + wired + compressed).saturating_mul(page));
+        if let Some(total) = total.filter(|t| *t > 0) {
+            let used = total.saturating_sub(avail.min(total));
+            // 整数百分比：现场行里带小数没有解释价值，而 `load=73%` 一眼能判。
+            s.sys_memory_load_pct = Some(((used.saturating_mul(100)) / total) as u32);
+        }
     }
     s
 }
@@ -1974,7 +2489,6 @@ mod tests {
         let unknown = MemSample::default();
         assert!(!under_commit_low(&unknown));
         assert!(last_avail_commit::<String>(&[]).is_none());
-
         let lines = vec![
             "----- 启动 a".to_string(),
             ">>> code=RUNTIME_MEM ws=80MiB avail_commit=1367MiB total_commit=40711MiB".to_string(),
@@ -1989,5 +2503,174 @@ mod tests {
         // `-`（读不到）不许折成 0：0 会被读成"内存彻底用光"，那是另一种断言。
         let dash = vec![">>> code=RUNTIME_MEM avail_commit=-".to_string()];
         assert_eq!(last_avail_commit(&dash), None);
+    }
+
+    /// 内核压力等级的取值映射：只有 1/2/4 是合法档位，别的值一律当"读不到"。
+    ///
+    /// 这一条跨平台跑（纯函数）：macOS 专属的那半只验证"读得到"，映射语义在这里钉住。
+    #[test]
+    fn pressure_level_mapping_rejects_unknown_raw_values() {
+        assert_eq!(pressure_level_from_raw(1), Some(1));
+        assert_eq!(pressure_level_from_raw(2), Some(2));
+        assert_eq!(pressure_level_from_raw(4), Some(4));
+        for raw in [0, 3, 5, 99, -1] {
+            assert_eq!(
+                pressure_level_from_raw(raw),
+                None,
+                "raw={raw} 不是内核的合法档位，必须当读不到（不许猜）"
+            );
+        }
+    }
+
+    /// 平台压力等级与提交余量是**或**关系，不是把等级折成字节。
+    ///
+    /// 判据写成纯真值表（等级作为参数传入）而不是"真把机器压满"：macOS 上制造一次
+    /// 真实内存压力会让整机（含正在跑的门禁）一起抖，而且结果不可复现。
+    #[test]
+    fn pressure_thresholds_combine_kernel_level_with_commit_headroom() {
+        let mb = 1024 * 1024;
+        // 等级映射：只有 ≥2 算"警告"，≥4 算"危急"，读不到（None）一律不算。
+        assert!(!level_at_least(None, 2), "读不到等级不等于有压力");
+        assert!(!level_at_least(Some(1), 2), "1 = 正常");
+        assert!(level_at_least(Some(2), 2), "2 = 警告");
+        assert!(!level_at_least(Some(2), 4), "警告还没到危急");
+        assert!(level_at_least(Some(4), 4), "4 = 危急");
+
+        let plenty = MemSample {
+            sys_avail_commit: Some(COMMIT_LOW_BYTES + 4 * mb),
+            ..Default::default()
+        };
+        // 余量充足 + 等级正常 ⇒ 一条都不报。
+        assert!(!pressure_forecast(&plenty, Some(1)));
+        assert!(!pressure_critical(&plenty, Some(1)));
+        // 余量充足但内核已经在警告 ⇒ 仍要预报（macOS 的典型形状：压缩吃掉了"可回收页"）。
+        assert!(pressure_forecast(&plenty, Some(2)));
+        assert!(!pressure_critical(&plenty, Some(2)), "警告不是危急");
+        // 余量充足但内核已经危急 ⇒ 直接进压力档。
+        assert!(pressure_critical(&plenty, Some(4)));
+        // 等级读不到时退回纯提交余量判据（Windows/Linux 的常态）。
+        let squeezed = MemSample {
+            sys_avail_commit: Some(COMMIT_PRESSURE_BYTES - mb),
+            ..Default::default()
+        };
+        assert!(pressure_forecast(&squeezed, None));
+        assert!(pressure_critical(&squeezed, None));
+        // 什么都没有 ⇒ 一条都不报（"读不到"不等于"快死了"）。
+        assert!(!pressure_forecast(&MemSample::default(), None));
+        assert!(!pressure_critical(&MemSample::default(), None));
+    }
+
+    /// macOS 真读数：这一组判据的意义是「拆掉接线就红」。
+    ///
+    /// 2026-12-06 之前 `sample_cheap()` 在 macOS 上返回空结构、`macos_sample()` 只有峰值，
+    /// 而**所有判据都是绿的** —— 因为没有一条断言"macOS 上应该读到什么"。
+    /// 这几条就是那个缺口：把 `sample_cheap` 的 macOS 分支改回 `MemSample::default()`，
+    /// 或把 `macos_sample` 的某一格去掉，这里必须红。
+    #[cfg(target_os = "macos")]
+    mod macos_readings {
+        use super::*;
+
+        #[test]
+        fn sample_cheap_reports_real_working_set_and_system_memory() {
+            let s = sample_cheap();
+            assert!(s.has_any(), "macOS 的 cheap 采样必须至少有一格读数");
+            let ws = s
+                .working_set
+                .expect("当前常驻必须读到（proc_pid_rusage / RUSAGE_INFO_V2）");
+            assert!(ws > 0, "常驻不可能是 0：{ws}");
+            let peak = s.peak_working_set.expect("峰值必须读到（getrusage）");
+            assert!(
+                peak >= ws / 2,
+                "峰值 {peak} 远小于当前 {ws}：两个读的不是同一个进程？"
+            );
+            let total = s.sys_total_commit.expect("物理总量必须读到（hw.memsize）");
+            assert!(
+                total >= 1024 * 1024 * 1024,
+                "物理总量 {total} 不像一台能跑本应用的机器"
+            );
+            let avail = s
+                .sys_avail_commit
+                .expect("可回收内存必须读到（vm_statistics64）");
+            assert!(avail > 0, "可回收内存不可能是 0：{avail}");
+            assert!(avail < total, "可回收 {avail} 不可能大于物理总量 {total}");
+            let load = s
+                .sys_memory_load_pct
+                .expect("使用率必须由总量与可用量算出来");
+            assert!(load <= 100, "使用率 {load}% 不可能超过 100");
+            assert!(
+                s.handles.is_some(),
+                "打开的文件描述符数必须读到（pbi_nfiles）"
+            );
+            assert!(
+                s.private_commit.is_some(),
+                "phys_footprint 必须读到 —— 内存耗尽型崩溃只能靠这一格归因"
+            );
+        }
+
+        #[test]
+        fn footprint_is_reported_and_bounded_by_physical_memory() {
+            // 判据方向很重要：脚印**可以**小于常驻（file-backed 页算常驻、不算脚印），
+            // 所以这里判"读到了、且不超过物理内存"，不判"≥ 常驻"——后者会把正常读数判红
+            // （2026-12-06 实测就红了一次，正是它自己）。
+            let s = macos_sample();
+            let commit = s
+                .private_commit
+                .expect("phys_footprint 必须读到：内存耗尽型崩溃只能靠这一格归因");
+            assert!(commit > 0, "脚印不可能是 0");
+            if let Some(total) = s.sys_total_commit {
+                assert!(
+                    commit <= total,
+                    "脚印 {commit} 超过物理总量 {total}：视图/布局对不上"
+                );
+            }
+        }
+
+        #[test]
+        fn rendered_line_has_no_dash_on_the_columns_macos_can_read() {
+            // 这是最直接的一条"非空转"判据：把 `macos_sample` 里任何一格读数的接线拆掉，
+            // 渲染出来的就是 `<k>=-`，这条立刻红。2026-12-06 之前该行只有 peak_ws 是真值，
+            // 而所有判据都是绿的 —— 原因就是没人断言过"这一行应该有什么"。
+            let line = sample(true).line();
+            // 两条判据纪律，都是实测踩出来的：
+            // ① 按**整字段**判，不按相邻子串判 —— `tree_commit=-` 里就藏着 `commit=-`，
+            //    用 `contains("commit=-")` 会把一条正常的行判红。
+            // ② 比较必须显式 `.as_str()` —— `&str == String` 在 Rust 里**静默为 false**
+            //    （不是编译错、不是「内容比较」），于是判据会永远绿（2026-12-06 注入验证才抓到）。
+            let missing = |key: &str| {
+                // 渲染形状是 `<key>=-`（列名 + 等号 + 值），不是 `<key>-`。
+                let want = format!("{key}=-");
+                line.split_whitespace().any(|f| f == want.as_str())
+            };
+            for key in [
+                "ws",
+                "peak_ws",
+                "commit",
+                "avail_commit",
+                "total_commit",
+                "load",
+                "handles",
+            ] {
+                assert!(!missing(key), "{key} 在 macOS 上不该是 `-`：{line}");
+            }
+            // GDI/USER 是 Windows 专有对象，macOS 上必须诚实地是 `-`（不许拿别的数冒充）。
+            assert!(
+                line.contains("gdi=-"),
+                "GDI 是 Windows 专有，macOS 必须写 `-`：{line}"
+            );
+            assert!(
+                line.contains("user=-"),
+                "USER 是 Windows 专有，macOS 必须写 `-`：{line}"
+            );
+        }
+
+        #[test]
+        fn pressure_level_is_readable_from_the_kernel() {
+            // 这条判的是**接线**：macOS 上 `kern.memorystatus_vm_pressure_level` 必须读得到。
+            // 断言 `is_some()` 而不是"合法值之一"——后者在实现里只会返回 1/2/4 时是自证
+            // （永远为真的判据），而"读不到"才是这套采样的真实退化形状。
+            let level = platform_pressure_level()
+                .expect("macOS 必须能读到内核压力等级（sysctl 口径变了？）");
+            assert!([1u8, 2, 4].contains(&level), "压力等级出现未知值 {level}");
+        }
     }
 }

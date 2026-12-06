@@ -879,13 +879,24 @@ fn big_alloc_sites_and_the_crash_block_carry_the_picture() {
         "读数必须写在 `write_crash_block` 里（写在别处 = 现场文件里查不到）"
     );
     // ③ 提交压力的快线：接在 5 分钟那一格之后，且必须同时进应用日志与现场。
+    //
+    // 判据写的是**合并后的判据名**（`pressure_critical(样本, 压力等级)`）：2026-12-06 起
+    // Web-端之外的多一条 macOS 信号（内核压力等级），只认 `under_commit_pressure(&mem)`
+    // 会让这条判据在重构时先红、却拦不住真正要拦的东西（"快线读的是缓存"）。
     let state = code_only(include_str!("state.rs"));
     assert_eq!(
         state
-            .matches("crate::mem_diag::under_commit_pressure(&mem)")
+            .matches("crate::mem_diag::pressure_critical(&mem, pressure_level)")
             .count(),
         1,
         "快线必须恰好一处，且读的是这一格刚采的样本（不是缓存）"
+    );
+    assert_eq!(
+        state
+            .matches("crate::mem_diag::pressure_forecast(&mem, pressure_level)")
+            .count(),
+        1,
+        "危险水位预报也必须恰好一处，且与快线用同一份样本"
     );
     // 同一行还要**每格**写进不轮转的现场文件：应用日志 512 KiB 就转、只留一代，
     // 而被外部拿走那种死法没有钩子可挂 ⇒ 走势是唯一还剩着的证据。

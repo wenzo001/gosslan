@@ -2461,8 +2461,9 @@ impl AppState {
                 ),
             );
         }
-        // 上一轮异常时，从 Windows 事件日志补一层进程内拿不到的系统级证据
-        // （dwm/其他进程崩溃、关机/重启事件）。只读、只在启动时查一次。
+        // 上一轮异常时，从**系统日志**补一层进程内拿不到的证据：Windows 是事件日志
+        // （dwm/其他进程崩溃、关机/重启），macOS 是 `~/Library/Logs/DiagnosticReports`
+        // 里的崩溃报告。只读、只在启动时查一次。
         crate::event_log::capture_previous_run(&logger);
         // `db::init_with_notices` 排队的那几条：备份清扫发生在 logger 之前，
         // 现在补写进日志（审计 DB-02 复审 —— 打包版 Windows 没有控制台，eprintln 等于没写）。
@@ -3453,7 +3454,11 @@ impl AppState {
                 //   采样只在这 5 分钟一格，热路径一律不采；读数拿不到就写 `-`，不折 0。
                 let mem = crate::mem_diag::sample(false);
                 crate::mem_diag::remember(&mem);
-                low_water = crate::mem_diag::under_commit_low(&mem);
+                // 压力判据两端同形：提交余量（Windows/Linux 口径）**或** 内核自报的压力等级
+                // （macOS 口径，`kern.memorystatus_vm_pressure_level`）。只取一边会让另一端的
+                // 判据永远不亮 —— 2026-12-06 之前 macOS 就一直是这种"绿着但不生效"的状态。
+                let pressure_level = crate::mem_diag::platform_pressure_level();
+                low_water = crate::mem_diag::pressure_forecast(&mem, pressure_level);
                 // 快线：系统还能提交的量真的低于阈值时，**当场**在现场文件里留一行。
                 // 为什么不等 5 分钟那一格：10-21 那次的签名是"下一个 318 KB 都拿不到"，
                 // 而临界的几分钟里没有任何留痕 ⇒ 回头看只有"崩了"。这条上界 = 每格一条
@@ -3463,7 +3468,7 @@ impl AppState {
                 // 恰恰只有被外部拿走（没有 panic 钩子、没有分配失败钩子）那种死法还查得到的唯一证据。
                 // 量是有界的：一格一行 ≈ 200 字节，每 5 分钟一条 ⇒ 现场文件 2 MiB 上限约 35 天一整轮重开。
                 crate::logging::crash_note(&format!(">>> code=RUNTIME_MEM {}", mem.line()));
-                if crate::mem_diag::under_commit_pressure(&mem) {
+                if crate::mem_diag::pressure_critical(&mem, pressure_level) {
                     st.logger
                         .warn("runtime", format!("code=COMMIT_PRESSURE {}", mem.line()));
                     crate::logging::crash_note(&format!(">>> code=COMMIT_PRESSURE {}", mem.line()));

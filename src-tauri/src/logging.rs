@@ -2019,9 +2019,15 @@ impl Logger {
     pub(crate) fn crash_path(&self) -> PathBuf {
         crash_file_for(&self.dir, &self.stem)
     }
-    /// Windows 事件日志的启动快照（每次异常启动重写，硬上限 64 KiB）。
+    /// 系统日志的启动快照（Windows 事件日志 / macOS 崩溃报告；每次异常启动重写，硬上限 64 KiB）。
     pub(crate) fn event_path(&self) -> PathBuf {
         self.dir.join(format!("{}-events.log", self.stem))
+    }
+    /// macOS 崩溃报告的启动快照（与 `event_path` 分开：两种证据混进一个文件，
+    /// 读的人会以为"事件日志里有崩溃报告"）。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn crashreports_path(&self) -> PathBuf {
+        self.dir.join(format!("{}-crashreports.log", self.stem))
     }
     /// `%TEMP%` 兜底现场文件（与 bootstrap 的绑定**同一拼法**）。
     ///
@@ -2072,11 +2078,11 @@ impl Logger {
             );
         }
     }
-    /// 事件日志文本在落盘前过一遍与诊断包相同的脱敏（机器码/家目录/IP）。
+    /// 系统日志文本在落盘前过一遍与诊断包相同的脱敏（机器码/家目录/IP）。
     ///
-    /// 只有 Windows 的事件日志采集会用到；其它目标 cfg 掉，否则 `-D warnings` 的
-    /// dead_code 会把非 Windows 构建判红。
-    #[cfg(target_os = "windows")]
+    /// 两处会用到：Windows 事件日志与 macOS 崩溃报告（后者正文里天然带家目录路径）。
+    /// 其它目标 cfg 掉，否则 `-D warnings` 的 dead_code 会把无调用点的构建判红。
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn redact(&self, input: &str) -> String {
         // 家目录取不到是「可选参数缺失」，不是被吞掉的写失败；这里用内联 `.ok()`（值还被
         // `redact` 用到），而不是 `let home = ….ok();` —— 后者会被静默丢弃棘轮计数。
@@ -2739,9 +2745,9 @@ pub(crate) fn format_utc(ms: i64) -> String {
     s
 }
 
-/// `YYYY-MM-DD HH:MM:SS`（UTC 文本，现场文件/事件日志同口径）→ Unix 毫秒。
-/// 只用于启动时的事件窗口换算，不走高频路径；非 Windows 上没有调用点。
-#[cfg(target_os = "windows")]
+/// `YYYY-MM-DD HH:MM:SS`（UTC 文本，现场文件/系统日志同口径）→ Unix 毫秒。
+/// 只用于启动时的窗口换算，不走高频路径；Windows 事件日志与 macOS 崩溃报告两处用它。
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) fn parse_utc_seconds(s: &str) -> Option<i64> {
     let (date, clock) = s.split_once(' ')?;
     let mut d = date.split('-');

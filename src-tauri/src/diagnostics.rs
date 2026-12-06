@@ -181,11 +181,15 @@ pub fn write_bundle(
         ("本轮运行日志", logger.current_path()),
         ("上一代运行日志", logger.old_path()),
         ("崩溃现场", logger.crash_path()),
-        (
-            "Windows 事件日志（上次异常启动时采集）",
-            logger.event_path(),
-        ),
+        ("系统日志（上次异常启动时采集）", logger.event_path()),
     ];
+    // macOS 的崩溃报告是**另一份**文件（`-crashreports.log`），不并进 `-events.log`：
+    // 两种证据混在一起，读的人会以为是同一件事。这里按平台补一条来源。
+    #[cfg(target_os = "macos")]
+    sources.push((
+        "macOS 崩溃报告（上次异常启动时采集）",
+        logger.crashreports_path(),
+    ));
     // 主日志盘坏掉时 `crash_note` 会退到 `%TEMP%`：那份文件不在 logs/ 下，过去诊断包
     // 完全看不见它 ⇒ "兜底写成功了"仍然表现为"一个字都没有"。有就一并收进来。
     let fallback = logger.fallback_crash_path();

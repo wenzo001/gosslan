@@ -96,6 +96,7 @@
 | `docs/notes/unslop-review-2026-11-06/report.md` | gosslan × unslop 只读审查（2026-11-06） — 1. 不是重灾区，属于 unslop 的「light slop / polish mode」。 4px 网格、字号阶梯、字重（400/500/600）、图标集（统一 stroke 1.5，16/18px）、无 UI em… |
 | `docs/notes/windows-crash-capture-2026-10-16.md` | Windows 闪退现场取证（2026-10-16） — 为什么先写这份：用户报的形状是 —— 整晚只开着、不发消息也不操作，不崩；崩发生在 收/发消息时，或者他在操作别的应用时，而且可能连带把别家 WebView2 应用一起搞崩。 这个形状在 macOS 上无法复现，也没法靠… |
 | `docs/notes/windows-freeze-observability-2026-11-02.md` | Windows 假死取证：新增读数与日志（2026-11-02） — logs/gosslan-crash.log 的 >>> code=HANG ... 现在额外带： |
+| `docs/notes/macos-diagnostics-parity-2026-12-06.md` | **macOS 诊断能力对齐**：审核"非本机提交"批次时发现的三类"绿但空转"（`sample_cheap` 在 macOS 返回空、`watchdog_tick` 整函数只对 Windows 编译、`panic_stack` 非 Windows 写死 `frames=0`）与修法 —— mach/libproc 原生读数（零新依赖）、内核压力等级参与压力判据、WebKit 子树与 top-N、`backtrace()` + `_dyld_get_image_header(0)` 的栈偏移、`~/Library/Logs/DiagnosticReports/*.ips` 只读采集；含真机读数、注入验证与仍存在的边界（BLE 外设无真链路、Linux 无栈帧） |
 | `docs/notes/windows-minimal-permission-2026-10-15.md` | Windows / X-Lite 局域网连通性：最小权限方案与现场分型 — 生成：2026-10-15 全链路稳定性审计（问题 B 这一族）。 适用：Gosslan 桌面版 Windows 构建（含精简系统镜像，例如各种 "X-Lite"）。 |
 
 ## 历史档案（不要通读）
