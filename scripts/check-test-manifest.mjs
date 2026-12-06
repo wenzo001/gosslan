@@ -101,6 +101,7 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, globSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -128,6 +129,7 @@ const only = (() => {
 })();
 const update = argv.includes("--update");
 const syncBaselines = argv.includes("--sync-baselines");
+const selfTest = argv.includes("--self-test");
 
 if (only && only !== "frontend" && only !== "rust") {
   console.error(`✗ --only 只接受 frontend / rust，收到「${only}」`);
@@ -554,6 +556,39 @@ function enclosingInlineMods(lines) {
 }
 
 /**
+ * 从一段源码行现算门控（[`platformGates`] 的单文件纯函数版）。
+ *
+ * 抽成纯函数是为了让 `--self-test` 能喂**人造源码行**：夹具若落盘到 `src-tauri/**`，
+ * 就会成为真实测试清单的一部分，反而污染基线；而门控解析逻辑本身与文件在不在磁盘无关。
+ */
+function gatesFromLines(relPath, lines, basePath = []) {
+  const gates = [];
+  // 每行所在的内联 mod 路径（含嵌套）。旧实现只在本行带 cfg 时才推进栈，
+  // 于是 `mod tests {` 这类自身不带 cfg 的外层永远缺位（见 enclosingInlineMods 注释）。
+  const enclosing = enclosingInlineMods(lines);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!/^\s*#\[cfg\(/.test(line)) continue;
+    const allowed = platformsAllowed(line);
+    if (!allowed) continue;
+    const cur = [...basePath, ...enclosing[i]];
+    // cfg 与声明之间还夹着别的属性（`#[test]` / `#[tokio::test]` / doc 注释）——
+    // 不先把它们剥掉，`^\s*fn` 永远匹配不上，于是"函数级门控"这条腿是空的（我自己踩过）。
+    const next = [lines[i + 1], lines[i + 2], lines[i + 3]]
+      .filter(Boolean)
+      .join("\n")
+      .replace(/^\s*(?:#\[[^\n]*\]\s*|\/\/[/!]?[^\n]*\n)+/, "");
+    const mod = next.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)/);
+    const inc = next.match(/^\s*include!\(\s*"([^"]+)\.rs"/);
+    const fn = next.match(/^\s*(?:async\s+|unsafe\s+|pub(?:\([^)]*\))?\s+)*fn\s+([^\s(<,;]+)/);
+    if (mod) gates.push({ kind: "module", prefix: [...cur, mod[1]], allowed, evidence: `${relPath}:${i + 1}` });
+    else if (inc) gates.push({ kind: "module", prefix: [...cur], allowed, evidence: `${relPath}:${i + 1}` });
+    else if (fn) gates.push({ kind: "fn", key: fn[1], prefix: cur, allowed, evidence: `${relPath}:${i + 1}` });
+  }
+  return gates;
+}
+
+/**
  * 从源码现算的门控表：
  *   · `kind: "module"` → `prefix` = 该门控模块的**完整模块路径**（数组）
  *   · `kind: "fn"`     → `key` = 函数名，`prefix` = 该函数所属模块的路径
@@ -567,29 +602,7 @@ function platformGates() {
   for (const f of rustFiles(path.join(TAURI, "src"))) {
     const lines = readFileSync(f, "utf8").split("\n");
     const basePath = modulePath.get(f) ?? [];
-    // 每行所在的内联 mod 路径（含嵌套）。旧实现只在本行带 cfg 时才推进栈，
-    // 于是 `mod tests {` 这类自身不带 cfg 的外层永远缺位（见 enclosingInlineMods 注释）。
-    const enclosing = enclosingInlineMods(lines);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!/^\s*#\[cfg\(/.test(line)) continue;
-      const allowed = platformsAllowed(line);
-      if (!allowed) continue;
-      const rel = posix(path.relative(TAURI, f));
-      const cur = [...basePath, ...enclosing[i]];
-      // cfg 与声明之间还夹着别的属性（`#[test]` / `#[tokio::test]` / doc 注释）——
-      // 不先把它们剥掉，`^\s*fn` 永远匹配不上，于是"函数级门控"这条腿是空的（我自己踩过）。
-      const next = [lines[i + 1], lines[i + 2], lines[i + 3]]
-        .filter(Boolean)
-        .join("\n")
-        .replace(/^\s*(?:#\[[^\n]*\]\s*|\/\/[/!]?[^\n]*\n)+/, "");
-      const mod = next.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)/);
-      const inc = next.match(/^\s*include!\(\s*"([^"]+)\.rs"/);
-      const fn = next.match(/^\s*(?:async\s+|unsafe\s+|pub(?:\([^)]*\))?\s+)*fn\s+([^\s(<,;]+)/);
-      if (mod) gates.push({ kind: "module", prefix: [...cur, mod[1]], allowed, evidence: `${rel}:${i + 1}` });
-      else if (inc) gates.push({ kind: "module", prefix: [...cur], allowed, evidence: `${rel}:${i + 1}` });
-      else if (fn) gates.push({ kind: "fn", key: fn[1], prefix: cur, allowed, evidence: `${rel}:${i + 1}` });
-    }
+    gates.push(...gatesFromLines(posix(path.relative(TAURI, f)), lines, basePath));
   }
   _gateCache = gates;
   return gates;
@@ -610,10 +623,10 @@ function platformGates() {
  *
  * 现在改成：**测试名的前 N 段必须恰好等于该门控模块的完整路径**。
  */
-function gateExcluding(name, os) {
+function gateExcluding(name, os, gates = platformGates()) {
   const segs = name.split("::");
   const fn = segs[segs.length - 1];
-  for (const g of platformGates()) {
+  for (const g of gates) {
     if (g.allowed.has(os)) continue;
     if (g.kind === "fn") {
       if (g.key === fn) return g;
@@ -624,6 +637,78 @@ function gateExcluding(name, os) {
     }
   }
   return null;
+}
+
+/**
+ * 门控扫描的**自证夹具** —— 证明嵌套内联 mod 的归属解析不是空转。
+ *
+ * ## 守的是什么回归
+ *
+ * `platformGates` 曾经只在带 `#[cfg]` 的行推进内联 mod 栈；`mod tests {` 自身不带 cfg、
+ * 永不入栈 ⇒ `#[cfg(target_os = "macos")] mod platform_probe` 被登记成 `platform_probe`
+ * （真名多一层 `tests::`）。`gateExcluding` 按**完整路径前缀**精确匹配 ⇒ 认不出这条门控
+ * ⇒ `--sync-baselines` 会把 macOS 专有用例写进 Windows 基线，随后 Windows 上
+ * 「基线有、实际没跑」必红（2026-12-06 实锤）。
+ *
+ * ## 为什么两个方向都要断言
+ *
+ * 只断言"macOS 用例有门控背书"的话，一个把**所有**用例都判成有门控的坏夹具也能通过。
+ * 所以同一段人造源码里再放一条**无门控**的嵌套用例，要求它仍然"没有平台理由"。
+ *
+ * 夹具用**行数组**喂给纯函数，不落盘 —— 落到 `src-tauri/**` 会变成真实测试清单的一部分。
+ */
+function runSelfTest() {
+  const lines = [
+    "#[cfg(test)]",
+    "mod tests {",
+    '    #[cfg(target_os = "macos")]',
+    "    mod platform_probe {",
+    "        #[test]",
+    "        fn mac_only() {}",
+    "    }",
+    "",
+    "    #[test]",
+    "    fn ungated_probe() {}",
+    "}",
+  ];
+  const gates = gatesFromLines("fixture/nested.rs", lines);
+
+  const macGate = gates.find(
+    (g) => g.kind === "module" && g.prefix.join("::") === "tests::platform_probe",
+  );
+  assert.ok(macGate, "嵌套内联 mod 的门控路径必须带上外层 tests");
+  assert.deepEqual(
+    [...macGate.allowed].sort(),
+    ["macos"],
+    "platform_probe 的平台门控应只允许 macos",
+  );
+  assert.equal(
+    gates.some((g) => g.kind === "module" && g.prefix.join("::") === "platform_probe"),
+    false,
+    "不能把嵌套模块登记成顶层 platform_probe",
+  );
+
+  // 与 checkBaselinesAreComplete 同一个谓词：并集里有、Windows 基线没有、且没有门控背书。
+  // Windows 基线**两条都不登记**，这样两个方向才互不掩盖：
+  //   · mac_only 被门控排除 ⇒ 不能进 unjustified（正向：门控真的被认出来了）；
+  //   · ungated_probe 没有门控 ⇒ 必须进 unjustified（反向：没有把无门控用例也放行）。
+  const union = ["tests::platform_probe::mac_only", "tests::ungated_probe"];
+  const windowsBaseline = [];
+  const unjustified = union.filter(
+    (n) => !windowsBaseline.includes(n) && !gateExcluding(n, "windows", gates),
+  );
+  assert.deepEqual(
+    unjustified,
+    ["tests::ungated_probe"],
+    "macOS 专属嵌套用例必须有门控背书；无门控的嵌套用例不能被误判成有平台理由",
+  );
+
+  // 门控只对 macOS 生效：在 macOS 上那条用例不该被排除。
+  assert.equal(gateExcluding("tests::platform_probe::mac_only", "macos", gates), null);
+
+  console.log(
+    "✓ self-test：嵌套门控归属 / Windows 门控背书 / 无门控反例 3 条正反控全部通过",
+  );
 }
 
 /**
@@ -881,6 +966,21 @@ function checkRust() {
   }
   return ok;
 }
+
+// 自证夹具先跑：门控解析退化成"什么都认不出"时，下面的跨平台完整性会假装全绿。
+function runSelfTestOrExit() {
+  try {
+    runSelfTest();
+  } catch (e) {
+    console.error(`✗ 门控扫描自证失败：${e.message}`);
+    process.exit(1);
+  }
+}
+if (selfTest) {
+  runSelfTestOrExit();
+  process.exit(0);
+}
+runSelfTestOrExit();
 
 const results = [];
 // 跨平台完整性这条**不需要 cargo**，所以放在最外面：任何 `--only` 子集、以及
