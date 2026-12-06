@@ -168,7 +168,11 @@ fn build(
     // Windows/Linux 编译下也算"被使用"，避免跨平台 unused_parameter（-D warnings 会挂）；
     // 零成本，不影响 macOS 块里的真实读取。
     let _ = &extra;
+    // Windows（AppUserModelID）与 macOS（set_application）用它；Linux 的 XDG 后端不需要。
+    // 无条件引用一下，避免 Linux 上 `-D warnings` 把 unused_variable 升级成编译失败
+    //（2026-12-06 Linux 云电脑实测：cargo clippy -- -D warnings 卡在这里）。
     let identifier = app.config().identifier.clone();
+    let _ = &identifier;
     let mut notification = notify_rust::Notification::new();
     notification.summary(title).body(body).auto_icon();
 
