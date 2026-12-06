@@ -11,7 +11,12 @@
 
 pub mod ble_framing;
 // 三平台共用的外设事件队列硬上限 + 溢出信号（拍板 3B，见该文件注释）。
-#[cfg(feature = "bluetooth")]
+// Linux 只有 central（外设角色未实现），整个模块在 Linux 上没有任何使用者 ⇒
+// 不按平台门控会在 `--features bluetooth` 下产生 5 条 dead_code（-D warnings 直接红）。
+#[cfg(all(
+    feature = "bluetooth",
+    any(target_os = "macos", target_os = "windows", target_os = "android")
+))]
 pub mod ble_pending;
 pub mod bluetooth;
 // BLE 外设（GATT server）角色：只有 macOS + `--features bluetooth` 才编译。

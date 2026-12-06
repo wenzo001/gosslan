@@ -104,6 +104,10 @@ fn stop_peripheral_and_drain(server: &mut peripheral::PeripheralServer, state: &
 /// 外设角色状态错误的具名码分类（R1）：权限族措辞归 `BLE_UNAUTHORIZED`，其余归
 /// `BLE_PERIPHERAL_UNAVAILABLE`。抽成纯函数是为了"注入各失败态断言码"有注入口 ——
 /// 平台真失败态没法在单测里造，但**分类决策**可以。
+///
+/// 唯一的生产调用方 `start_peripheral` 只在外设角色存在的三平台编译；Linux 只有 central，
+/// 这里不门控就会在 `--features bluetooth` 下报 dead_code（-D warnings 直接红）。
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]
 pub(crate) fn ble_peripheral_state_code(e: &str) -> &'static str {
     let low = e.to_ascii_lowercase();
     if low.contains("unauthorized")

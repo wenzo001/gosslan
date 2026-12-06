@@ -762,7 +762,12 @@
     /// 分类决策（权限族 / 非权限族措辞 → 码）住在 `network::ble`，那个模块整体在
     /// `#[cfg(feature = "bluetooth")]` 之后 ⇒ 本条同样带 feature 门：默认 feature
     /// 的构建里它不参与编译（否则 `use crate::network::ble::…` 直接 E0432）。
-    #[cfg(feature = "bluetooth")]
+    /// 被测函数只在外设角色存在的三平台编译（Linux 只有 central）⇒ 平台门也要一致，
+    /// 否则 `cargo test --lib --features bluetooth` 在 Linux 上 E0432。
+    #[cfg(all(
+        feature = "bluetooth",
+        any(target_os = "macos", target_os = "windows", target_os = "android")
+    ))]
     #[test]
     fn ble_state_classification_maps_to_named_codes() {
         use crate::network::ble::ble_peripheral_state_code;
