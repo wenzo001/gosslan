@@ -110,6 +110,27 @@ export function clampFontSize(size: FontSizeKey, mobile: boolean): FontSizeKey {
   return fontSizeIndex(size) < min ? MOBILE_MIN_FONT_SIZE : size;
 }
 
+/** 字号口径迁移版本号（v1）。调用方用持久化标记保证这个版本只迁移一次。 */
+export const CHAT_STYLE_FONT_MIGRATION_VERSION = 1;
+
+/**
+ * 存量字号迁移（v1，仅移动端；桌面端原样返回）。
+ *
+ *   · 旧默认 `md`（14px）→ 新默认 `lg`（16px）；
+ *   · 低于移动端下限的 `xs`（12px）/ `sm`（13px）→ `md`（14px）；
+ *   · 用户已手动调到 `lg`（16px）/ `xl`（18px）的保持不动。
+ *
+ * ⚠️ 这个映射**不能反复套用**：12px 第一遍会落到 14px，第二遍又会被当成
+ * "旧默认 14"抬到 16px。调用方必须用带版本号的标记位保证只跑一次
+ * （`useAppStore` 读 `CHAT_STYLE_FONT_MIGRATION_VERSION` 判断）。
+ */
+export function migrateChatStyleFontSize(style: ChatStyleConfig, mobile: boolean): ChatStyleConfig {
+  if (!mobile) return style;
+  const next: Partial<Record<FontSizeKey, FontSizeKey>> = { xs: "md", sm: "md", md: "lg" };
+  const fontSize = next[style.fontSize] ?? style.fontSize;
+  return fontSize === style.fontSize ? style : { ...style, fontSize };
+}
+
 export function findPreset(key: string | undefined | null): ChatPreset {
   return CHAT_PRESETS.find((p) => p.key === key) ?? CHAT_PRESETS[0];
 }

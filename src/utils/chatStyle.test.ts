@@ -3,7 +3,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { contrastRatio, luma, toHsl } from "./color.ts";
-import { CHAT_PRESETS, mentionHighlightColor, readableToneOn, resolveChatColors, UI_TONE_INKS } from "./chatStyle.ts";
+import {
+  CHAT_PRESETS,
+  CHAT_STYLE_FONT_MIGRATION_VERSION,
+  mentionHighlightColor,
+  migrateChatStyleFontSize,
+  readableToneOn,
+  resolveChatColors,
+  UI_TONE_INKS,
+} from "./chatStyle.ts";
 import { parseTokenScopes } from "./tokenContrast.ts";
 
 /** 覆盖冷暖、高/低饱和的代表性主题色：任何人选的自定义色都应安全。 */
@@ -229,4 +237,47 @@ test("UI_TONE_INKS 与 style.css 的 danger/warning token 逐值相等", () => {
     assert.equal(map.get("--gosslan-danger-ink"), UI_TONE_INKS.danger[scope], `${scope} danger`);
     assert.equal(map.get("--gosslan-warning-ink"), UI_TONE_INKS.warning[scope], `${scope} warning`);
   }
+});
+
+// ---------------- 字号口径迁移 v1 ----------------
+
+test("字号迁移 v1：移动端旧默认 14→16、低于下限 12/13→14、16/18 保持不动", () => {
+  const cases = [
+    ["xs", "md"],
+    ["sm", "md"],
+    ["md", "lg"],
+    ["lg", "lg"],
+    ["xl", "xl"],
+  ] as const;
+  for (const [from, to] of cases) {
+    assert.equal(
+      migrateChatStyleFontSize({ preset: "theme", fontSize: from }, true).fontSize,
+      to,
+      `${from} 应迁移到 ${to}`,
+    );
+  }
+});
+
+test("字号迁移 v1：桌面端原样返回（默认仍是 14px，12/13 仍可用）", () => {
+  for (const fontSize of ["xs", "sm", "md", "lg", "xl"] as const) {
+    assert.equal(
+      migrateChatStyleFontSize({ preset: "theme", fontSize }, false).fontSize,
+      fontSize,
+      `桌面端 ${fontSize} 不该被迁移`,
+    );
+  }
+});
+
+test("字号迁移 v1 不可重复套用：12→14 后再跑会变 16，调用方必须靠版本标记拦住", () => {
+  const once = migrateChatStyleFontSize({ preset: "theme", fontSize: "sm" }, true);
+  assert.equal(once.fontSize, "md");
+  const twice = migrateChatStyleFontSize(once, true);
+  assert.equal(twice.fontSize, "lg", "重复套用会继续抬档 —— 迁移只能由版本标记执行一次");
+});
+
+test("store 用带版本号的标记位执行迁移（不是每次启动硬改用户值）", () => {
+  const src = readFileSync(join(import.meta.dirname, "..", "stores", "useAppStore.ts"), "utf8");
+  assert.match(src, /const CHAT_STYLE_FONT_MIGRATION_KEY = "gosslan\.chatStyleFontMigration"/);
+  assert.match(src, /stored >= CHAT_STYLE_FONT_MIGRATION_VERSION/, "迁移必须比较持久化版本号");
+  assert.ok(CHAT_STYLE_FONT_MIGRATION_VERSION >= 1);
 });

@@ -18,7 +18,15 @@ import {
   resolveDark,
   type AppearanceMode,
 } from "@/utils/appearance";
-import { clampFontSize, defaultChatStyle, fontPx, parsePeerStyle, type ChatStyleConfig } from "@/utils/chatStyle";
+import {
+  CHAT_STYLE_FONT_MIGRATION_VERSION,
+  clampFontSize,
+  defaultChatStyle,
+  fontPx,
+  migrateChatStyleFontSize,
+  parsePeerStyle,
+  type ChatStyleConfig,
+} from "@/utils/chatStyle";
 import {
   t,
   applyPreference,
@@ -38,6 +46,12 @@ export type { AppearanceMode };
 const THEME_KEY = "gosslan.themeColor";
 const FONT_KEY = "gosslan.fontFamily";
 const CHAT_STYLE_KEY = "gosslan.chatStyle";
+/**
+ * 字号口径迁移标记（带版本号）：v1 把移动端旧默认 14 抬到 16、把低于下限的
+ * 12/13 抬到 14。只写一次，避免每次启动都把用户手动选的 14 再抬成 16。
+ * 桌面启动不写标记 —— 等真正进入移动布局时再迁移。
+ */
+const CHAT_STYLE_FONT_MIGRATION_KEY = "gosslan.chatStyleFontMigration";
 
 /** 启动时（store 尚未建立 `isMobile`）先按同一套平台判据算一次布局，供默认字号使用。 */
 function bootIsMobile(): boolean {
@@ -53,10 +67,19 @@ function clampChatStyle(style: ChatStyleConfig, mobile: boolean): ChatStyleConfi
   return fontSize === style.fontSize ? style : { ...style, fontSize };
 }
 
+/**
+ * 启动时 localStorage 里的**原始**样式。迁移需要看到迁移前的档位
+ * （12/13 与旧默认 14 的去向不同），所以不能先用 `clampChatStyle` 把它抹平。
+ */
+let bootLocalRawChatStyle: ChatStyleConfig | null = null;
+
 /** 从 localStorage 读取聊天样式（启动先本地，后端返回后覆盖）。 */
 function loadLocalChatStyle(): ChatStyleConfig {
   const raw = storageGet(CHAT_STYLE_KEY);
-  if (raw) return clampChatStyle(parsePeerStyle(raw), bootIsMobile());
+  if (raw) {
+    bootLocalRawChatStyle = parsePeerStyle(raw);
+    return clampChatStyle(bootLocalRawChatStyle, bootIsMobile());
+  }
   return defaultChatStyle(bootIsMobile());
 }
 
@@ -109,6 +132,12 @@ export const useAppStore = defineStore("app", () => {
 
   /** 本机聊天显示样式（气泡配色 / 字号 / 紧凑模式），即点即存并广播同步。 */
   const chatStyle = ref<ChatStyleConfig>(loadLocalChatStyle());
+  /** 后端设置快照里的原始样式（迁移优先看它，其次才回落到启动时的本地值）。 */
+  let loadedChatStyleRaw: ChatStyleConfig | null = null;
+  /** 本轮是否已处理过迁移（含"标记已是最新"），避免 resize 反复跑。 */
+  let chatStyleMigrationChecked = false;
+  /** 后端设置快照是否已应用 —— 读设置之前不迁移，免得被随后到达的旧快照覆盖。 */
+  let settingsLoaded = false;
   /** 对端样式表（device_id -> 样式 JSON）：按「发送者自己的偏好」渲染其消息气泡。 */
   const peerStyles = ref<Record<string, string>>({});
 
@@ -419,6 +448,34 @@ export const useAppStore = defineStore("app", () => {
   /** 聊天字号落到全局 CSS 变量（消息气泡 / 输入框引用）。 */
   function applyChatStyleNow() {
     document.documentElement.style.setProperty("--gosslan-msg-size", `${fontPx(chatStyle.value.fontSize)}px`);
+  }
+
+  /**
+   * 移动端存量字号迁移（v1）：带版本标记，只跑一次。
+   *
+   * 规则见 `migrateChatStyleFontSize`：旧默认 14→16；低于下限的 12/13→14；
+   * 已手动调到 16/18 的保持不动。桌面端不参与（默认仍是 14），也不写标记
+   * —— 否则一次桌面启动就会把"以后切到移动端"的那次迁移永久跳过。
+   *
+   * @param source 快照/本地读到的**原始**样式；缺省时退回当前 store 值。
+   * @returns 是否刚完成迁移（调用方据此把迁移后的值落库一次）。
+   */
+  function runChatStyleFontMigration(source: ChatStyleConfig | null): boolean {
+    if (chatStyleMigrationChecked) return false;
+    if (!isMobile.value) return false;
+    const stored = Number.parseInt(storageGet(CHAT_STYLE_FONT_MIGRATION_KEY) ?? "", 10);
+    if (Number.isFinite(stored) && stored >= CHAT_STYLE_FONT_MIGRATION_VERSION) {
+      chatStyleMigrationChecked = true;
+      return false;
+    }
+    chatStyleMigrationChecked = true;
+    storageSet(CHAT_STYLE_FONT_MIGRATION_KEY, String(CHAT_STYLE_FONT_MIGRATION_VERSION));
+    const migrated = clampChatStyle(migrateChatStyleFontSize(source ?? chatStyle.value, true), true);
+    if (migrated.fontSize !== chatStyle.value.fontSize) {
+      chatStyle.value = migrated;
+      applyChatStyleNow();
+    }
+    return true;
   }
 
   /** 持久化全部偏好到后端 SQLite（重启后恢复，不依赖 WebView localStorage）。 */
@@ -830,7 +887,10 @@ export const useAppStore = defineStore("app", () => {
       // `bindIp` 必须判"键在不在"：局部补丁里没有它时，把 preferredIp 写成 undefined
       // 会让"选中的网卡"当场消失。
       if (has("bindIp")) preferredIp.value = s.bindIp;
-      if (has("chatStyle") && s.chatStyle) chatStyle.value = clampChatStyle(parsePeerStyle(s.chatStyle), isMobile.value);
+      if (has("chatStyle") && s.chatStyle) {
+        loadedChatStyleRaw = parsePeerStyle(s.chatStyle);
+        chatStyle.value = clampChatStyle(loadedChatStyleRaw, isMobile.value);
+      }
       if (s.peerStyles) {
         try {
           peerStyles.value = JSON.parse(s.peerStyles) as Record<string, string>;
@@ -937,8 +997,12 @@ export const useAppStore = defineStore("app", () => {
       // 「WebView 首帧读到兜底视口宽度」那一档 —— 否则 JS 说移动、CSS 说桌面，
       // 手机上会同时出现「桌面导航栏回来了」和「抽屉按 980px 铺满」。
       document.documentElement.classList.toggle("is-mobile", isMobile.value);
+      // 旧字号口径迁移（v1）只跑一次；设置快照到达前先不动，免得被随后到达的旧值覆盖。
+      if (settingsLoaded && runChatStyleFontMigration(loadedChatStyleRaw ?? bootLocalRawChatStyle)) {
+        storageSet(CHAT_STYLE_KEY, JSON.stringify(chatStyle.value));
+        void persistSettings();
+      }
       // 判据落定/变化时都夹到移动端下限（旧版本存过 12/13px 的用户）。
-      // 存量移动端用户持久化的 14px 不做迁移：仍显示 14px，用户可自己调回 16px。
       chatStyle.value = clampChatStyle(chatStyle.value, isMobile.value);
     };
     applyIsMobile();
@@ -968,6 +1032,13 @@ export const useAppStore = defineStore("app", () => {
     // 从后端恢复持久化偏好（外观 / 网卡 / 聊天样式），优先于 localStorage
     const s = await api.getSettings();
     applySettingsSnapshot(s);
+    settingsLoaded = true;
+    // 字号口径迁移必须在**权威快照到达之后**跑：桌面启动不标记，等真正进入
+    // 移动布局时再迁；移动端迁移一次后立即落库，后续启动靠版本标记跳过。
+    if (runChatStyleFontMigration(loadedChatStyleRaw ?? bootLocalRawChatStyle)) {
+      storageSet(CHAT_STYLE_KEY, JSON.stringify(chatStyle.value));
+      void persistSettings();
+    }
     // 把**解析后**的语言推给后端。为什么不能只靠上面那个 `if (has("language"))`：
     // 从未改过语言的用户（默认跟随系统）库里根本没有 `language` 这个键，那条分支不会走，
     // 于是后端永远不知道界面是中文 —— 而 Rust 侧自己生成的文案（群成员变更 / 文件下载 /
