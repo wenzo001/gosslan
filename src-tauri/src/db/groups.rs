@@ -69,6 +69,8 @@ pub fn list_groups(conn: &Connection) -> Result<Vec<Group>> {
             id,
             name,
             creator,
+            // 状态由命令层按在飞闸折算（db 层看不到内存里的 active 集合）。
+            history_status: None,
         })
         .collect())
 }
@@ -310,6 +312,7 @@ pub fn get_group_checked(conn: &Connection, group_id: &str) -> Result<Option<Gro
         creator,
         members,
         admins,
+        history_status: None,
     }))
 }
 
@@ -1030,6 +1033,7 @@ mod group_admin_tests {
             creator: "owner".into(),
             members: vec!["owner".into(), "a".into(), "b".into()],
             admins: vec!["a".into()],
+            history_status: None,
         };
         assert!(g.is_manager("owner"), "群主是管理者");
         assert!(g.is_manager("a"), "管理员是管理者");
@@ -1152,6 +1156,7 @@ mod group_batch_tests {
                 creator,
                 members,
                 admins,
+                history_status: None,
             }
         })
         .collect()

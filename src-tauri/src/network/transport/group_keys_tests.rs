@@ -17,6 +17,7 @@
                 creator: "me".into(),
                 members: vec!["me".into(), "p1".into()],
                 admins: vec![],
+                history_status: None,
             },
             crate::state::Group {
                 id: "g1".into(),
@@ -24,6 +25,7 @@
                 creator: "me".into(),
                 members: vec!["me".into(), "p2".into()],
                 admins: vec![],
+                history_status: None,
             },
         ];
         // 只含"成员里有他"的那几个，且**顺序稳定**（登记进 HashSet 后靠它保证重试次序可预期）

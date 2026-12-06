@@ -81,6 +81,8 @@ fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> 
         last_ts: r.get(5)?,
         unread: r.get(6)?,
         pinned: r.get::<_, i64>(7)? != 0,
+        // 历史同步状态由命令层折算后回填（db 层看不到在飞闸）。
+        history_status: None,
     })
 }
 

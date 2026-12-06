@@ -84,6 +84,8 @@ pub fn create_group(
         creator: s.device_id.clone(),
         members: all,
         admins: Vec::new(),
+        // 建群这一刻还没有任何历史同步状态（后端下一轮列表会按 `none` 折算）。
+        history_status: None,
     })
 }
 
@@ -207,7 +209,20 @@ pub async fn get_groups(state: State<'_, Arc<AppState>>) -> Result<Vec<Group>, S
     tokio::task::spawn_blocking(move || -> Result<Vec<Group>, String> {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         // 同 B1-F7：读失败折叠成空 ⇒ 界面像「群全没了」。
-        db::list_groups(&dbc).map_err(|e| format!("群列表读取失败: {e}"))
+        let mut groups = db::list_groups(&dbc).map_err(|e| format!("群列表读取失败: {e}"))?;
+        // 群历史同步状态随群列表一起给（与 `get_conversations` 同一份口径）。
+        // 状态以盘上的 `ghsync:group:<id>` 为准，在飞闸只负责把 pending 抬成 running。
+        let ids: Vec<String> = groups.iter().map(|g| g.id.clone()).collect();
+        let running = s
+            .group_history_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let statuses = db::group_history_statuses(&dbc, &ids, &running);
+        for g in &mut groups {
+            g.history_status = statuses.get(&g.id).map(|st| (*st).to_string());
+        }
+        Ok(groups)
     })
     .await
     .map_err(|e| format!("群列表读取被线程池中断: {e}"))?

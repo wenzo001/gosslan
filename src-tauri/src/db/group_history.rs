@@ -49,6 +49,102 @@ pub fn read_group_history_state(
     serde_json::from_str(&raw).ok()
 }
 
+/// 交给界面的六档状态（**折算结果，不是盘上那个 `status` 字段**）。
+///
+/// 盘上仍然只有 `pending` / `stopped` / `done` 三个值；这里多出来的三档
+/// （`none` / `running` / `gap`）是给前端决定「历史补齐」入口用的：
+/// - `none`：盘上没有记录 = **从未被要求同步过**。不能把它读成"已补全"：
+///   升级前就在群里的老成员正是这一类，他们手里很可能只有旧版本同步来的半份历史。
+/// - `running`：此刻在飞（内存闸 `group_history_active`），盘上状态可能还是 `pending`。
+/// - `gap`：盘上 `pending` 且上一趟已经落进过一部分（`synced > 0`）⇒ 确实有个洞。
+pub const GROUP_HISTORY_VIEW_NONE: &str = "none";
+pub const GROUP_HISTORY_VIEW_PENDING: &str = "pending";
+pub const GROUP_HISTORY_VIEW_RUNNING: &str = "running";
+pub const GROUP_HISTORY_VIEW_GAP: &str = "gap";
+
+/// 盘上状态 + 在飞与否 → 界面可读的一档。
+///
+/// `stopped` / `done` 直接复用盘上那两个常量，避免同一种状态有两个字面量。
+/// 未知/坏掉的状态值按 `none` 处理（见 [`read_group_history_state`] 的宽松口径）。
+fn history_status_view(
+    st: Option<&GroupHistorySyncState>,
+    running: bool,
+) -> &'static str {
+    if running {
+        return GROUP_HISTORY_VIEW_RUNNING;
+    }
+    let Some(st) = st else {
+        return GROUP_HISTORY_VIEW_NONE;
+    };
+    match st.status.as_str() {
+        GROUP_HISTORY_STATUS_PENDING => {
+            if st.synced > 0 {
+                GROUP_HISTORY_VIEW_GAP
+            } else {
+                GROUP_HISTORY_VIEW_PENDING
+            }
+        }
+        GROUP_HISTORY_STATUS_STOPPED => GROUP_HISTORY_STATUS_STOPPED,
+        GROUP_HISTORY_STATUS_DONE => GROUP_HISTORY_STATUS_DONE,
+        _ => GROUP_HISTORY_VIEW_NONE,
+    }
+}
+
+/// 单群的界面状态（`ensure_conversation` 这种只回一行的路径用）。
+pub fn group_history_status(
+    conn: &Connection,
+    group_id: &str,
+    running: bool,
+) -> &'static str {
+    history_status_view(read_group_history_state(conn, group_id).as_ref(), running)
+}
+
+/// 一次取多群的界面状态（群列表 / 会话摘要共用）。
+///
+/// 只打**一条** SELECT：逐群点查会在每次会话列表刷新时把点查次数乘上群数，
+/// 而这条 SQL 与那把全局 db 锁都在这条热路径上（`list_groups` 的三条 SELECT
+/// 已有同款守门测试）。读失败按 `none` 处理——对界面是"露出入口"，不会把
+/// 一个可能缺历史的群静默藏起来。
+pub fn group_history_statuses(
+    conn: &Connection,
+    group_ids: &[String],
+    running: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, &'static str> {
+    let mut out = std::collections::HashMap::new();
+    if group_ids.is_empty() {
+        return out;
+    }
+    let keys: Vec<String> = group_ids
+        .iter()
+        .map(|g| group_history_state_key(g))
+        .collect();
+    let placeholders = std::iter::repeat("?")
+        .take(keys.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("SELECT key, value FROM settings WHERE key IN ({placeholders})");
+    let mut stored = std::collections::HashMap::<String, GroupHistorySyncState>::new();
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(keys.iter()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for row in rows.flatten() {
+                if let Ok(st) = serde_json::from_str::<GroupHistorySyncState>(&row.1) {
+                    stored.insert(row.0, st);
+                }
+            }
+        }
+    }
+    for gid in group_ids {
+        let key = group_history_state_key(gid);
+        out.insert(
+            gid.clone(),
+            history_status_view(stored.get(&key), running.contains(gid)),
+        );
+    }
+    out
+}
+
 /// 写状态（覆盖式）。`updated_at` 由这里统一盖，调用方不必各自取时间。
 pub fn write_group_history_state(
     conn: &Connection,
@@ -497,8 +593,77 @@ mod group_history_db_tests {
         }
     }
 
-    /// 摘要按**逻辑序号**给最早/最晚，不是按 ts（两个数在夹具里刻意相反，
-    /// 写反成 MIN(ts)/MAX(ts) 这条就红了）。
+    /// 界面六档：盘上三值 + 在飞闸的折算，以及"从未同步过 = none（不是 done）"。
+    ///
+    /// 这条同时钉住 `gap` 的判据：盘上 `pending` 且已有落库进度才是"有个洞"；
+    /// 没进度的 `pending` 只是"排着队"。
+    #[test]
+    fn history_status_view_covers_all_six_categories() {
+        let conn = mem();
+        assert_eq!(
+            group_history_status(&conn, "g1", false),
+            GROUP_HISTORY_VIEW_NONE,
+            "从未被要求同步过必须是 none —— 界面不许把它读成「已补全」"
+        );
+
+        write_group_history_state(&conn, "g1", GROUP_HISTORY_STATUS_PENDING, "", 0, 0).unwrap();
+        assert_eq!(
+            group_history_status(&conn, "g1", false),
+            GROUP_HISTORY_VIEW_PENDING
+        );
+        // 在飞优先于盘上状态：盘上还是 pending，但这一趟此刻正跑着。
+        assert_eq!(
+            group_history_status(&conn, "g1", true),
+            GROUP_HISTORY_VIEW_RUNNING
+        );
+
+        write_group_history_state(&conn, "g1", GROUP_HISTORY_STATUS_PENDING, "", 12, 100).unwrap();
+        assert_eq!(
+            group_history_status(&conn, "g1", false),
+            GROUP_HISTORY_VIEW_GAP,
+            "pending 且已经落过一部分 ⇒ 确实有洞"
+        );
+
+        write_group_history_state(&conn, "g1", GROUP_HISTORY_STATUS_STOPPED, "", 12, 100).unwrap();
+        assert_eq!(
+            group_history_status(&conn, "g1", false),
+            GROUP_HISTORY_STATUS_STOPPED,
+            "用户按过停止 ⇒ 仍是可恢复的一档，不是报警"
+        );
+
+        write_group_history_state(&conn, "g1", GROUP_HISTORY_STATUS_DONE, "", 100, 100).unwrap();
+        assert_eq!(
+            group_history_status(&conn, "g1", false),
+            GROUP_HISTORY_STATUS_DONE
+        );
+
+        // 坏 JSON / 未知状态按"没有状态"处理：不把一个群永久钉成"缺"。
+        set_setting(&conn, &group_history_state_key("g1"), "not-json").unwrap();
+        assert_eq!(
+            group_history_status(&conn, "g1", false),
+            GROUP_HISTORY_VIEW_NONE
+        );
+    }
+
+    /// 批查：每个群都有一格（没有记录的也是 `none`，不是缺项）；在飞闸优先。
+    #[test]
+    fn batch_history_statuses_cover_every_group_including_never_synced() {
+        let conn = mem();
+        write_group_history_state(&conn, "g1", GROUP_HISTORY_STATUS_PENDING, "", 0, 0).unwrap();
+        let ids = vec!["g1".to_string(), "g2".to_string()];
+        let running = ["g2".to_string()].into_iter().collect();
+        let statuses = group_history_statuses(&conn, &ids, &running);
+        assert_eq!(statuses["g1"], GROUP_HISTORY_VIEW_PENDING);
+        assert_eq!(
+            statuses["g2"],
+            GROUP_HISTORY_VIEW_RUNNING,
+            "没有盘上记录但在飞 ⇒ running"
+        );
+        assert_eq!(statuses.len(), 2);
+        assert!(group_history_statuses(&conn, &[], &running).is_empty());
+    }
+
+
     #[test]
     fn summary_counts_by_logical_seq_not_wall_clock() {
         let conn = mem();

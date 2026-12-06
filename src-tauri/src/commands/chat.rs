@@ -1662,7 +1662,29 @@ pub async fn get_conversations(
     let s = state.inner().clone();
     tokio::task::spawn_blocking(move || -> Result<Vec<Conversation>, String> {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::list_conversations(&dbc).map_err(|e| format!("会话列表读取失败: {e}"))
+        let mut list =
+            db::list_conversations(&dbc).map_err(|e| format!("会话列表读取失败: {e}"))?;
+        // 群历史同步状态随会话摘要一起给（以 `ghsync:group:<id>` 为准，不再让前端
+        // 靠 `group-history-progress` 在内存里猜）。批查只打一条 SELECT：
+        // 这条命令在列表刷新时常跑，逐群点查会乘上群数。
+        let group_ids: Vec<String> = list
+            .iter()
+            .filter_map(|c| c.id.strip_prefix("group:").map(str::to_string))
+            .collect();
+        let running = s
+            .group_history_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let statuses = db::group_history_statuses(&dbc, &group_ids, &running);
+        for conv in &mut list {
+            if let Some(gid) = conv.id.strip_prefix("group:") {
+                if let Some(st) = statuses.get(gid) {
+                    conv.history_status = Some((*st).to_string());
+                }
+            }
+        }
+        Ok(list)
     })
     .await
     .map_err(|e| format!("会话列表读取被线程池中断: {e}"))?
@@ -1710,7 +1732,18 @@ pub async fn ensure_conversation(
                 .map_err(|e| e.to_string())?;
             // 回读已存在的行：会话可能早已建立且被置顶，凭空造一个 pinned=false
             // 会让前端把它当成「未置顶」从而覆盖掉用户的置顶状态。
-            if let Some(conv) = db::get_conversation(&dbc, &friend_id) {
+            if let Some(mut conv) = db::get_conversation(&dbc, &friend_id) {
+                // 与 `get_conversations` 同一份口径：打开会话时就把这一群的同步状态带上，
+                // 免得前端在列表刷新前有一段"读不到状态"的空窗。
+                if let Some(gid) = conv.id.strip_prefix("group:") {
+                    let running = s
+                        .group_history_active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(gid);
+                    conv.history_status =
+                        Some(db::group_history_status(&dbc, gid, running).to_string());
+                }
                 return Ok(conv);
             }
         }
@@ -1723,6 +1756,7 @@ pub async fn ensure_conversation(
             last_ts: None,
             unread: 0,
             pinned: false,
+            history_status: None,
         })
     })
     .await

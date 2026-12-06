@@ -461,6 +461,14 @@ pub struct Conversation {
     /// 本机置顶（纯本地偏好，不广播不同步）。列表排序时优先于 last_ts。
     #[serde(default)]
     pub pinned: bool,
+    /// 本机这一群的**历史同步状态**（`none/pending/running/stopped/done/gap`）。
+    ///
+    /// 只有群会话有值；单聊恒为 `None`。状态以 `settings` 里的
+    /// `ghsync:group:<id>` 与在飞闸共同折算（见 `db::group_history`），
+    /// 前端据此决定「历史补齐」入口是否露出 —— 不再靠进度事件在内存里猜。
+    /// 老后端没有这个字段 ⇒ 前端按 `None` 回退到本地缺口表（新增字段，不改旧语义）。
+    #[serde(default)]
+    pub history_status: Option<String>,
 }
 
 /// 好友
@@ -496,6 +504,11 @@ pub struct Group {
     /// 各设备凭**本机这份**判定授权（去中心化，发帧人自报不作数）。旧端无此字段 ⇒ 默认空。
     #[serde(default)]
     pub admins: Vec<String>,
+    /// 本机这一群的**历史同步状态**（`none/pending/running/stopped/done/gap`）。
+    /// 与 [`Conversation::history_status`] 同一份口径；`get_groups` 在命令层折算。
+    /// 旧端没有此字段 ⇒ `None`。
+    #[serde(default)]
+    pub history_status: Option<String>,
 }
 
 /// 每群管理员上限（不含群主）。命令层与前端共用这一份口径。
