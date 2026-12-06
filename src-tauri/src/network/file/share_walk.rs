@@ -59,7 +59,12 @@ pub fn list_share_dir(root: &Path, rel: &str, offset: u64) -> ShareTree {
     for e in rd.flatten() {
         let path = e.path();
         let Ok(file_type) = e.file_type() else { continue };
-        let name = e.file_name().to_string_lossy().to_string();
+        // Linux 文件名允许任意字节，非 UTF-8 名字经 to_string_lossy 会变成 U+FFFD，
+        // 之后按这个路径回查必然 ENOENT（还会让两个不同文件撞成同一个名字）。
+        // 协议是 UTF-8 字符串，这里只能诚实地不列出，而不是给出一个下载必失败的条目。
+        let file_name = e.file_name();
+        let Some(name) = file_name.to_str() else { continue };
+        let name = name.to_string();
         if file_type.is_symlink()
             || crate::private_fs::is_hidden_by_name(&name)
             || std::fs::metadata(&path).is_ok_and(|m| crate::private_fs::is_hidden_by_attributes(&m))
@@ -69,9 +74,10 @@ pub fn list_share_dir(root: &Path, rel: &str, offset: u64) -> ShareTree {
         }
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         let is_dir = file_type.is_dir();
+        let rel_path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         all.push(ShareEntry {
             name,
-            path: if rel.is_empty() { e.file_name().to_string_lossy().to_string() } else { format!("{rel}/{}", e.file_name().to_string_lossy()) },
+            path: rel_path,
             is_dir,
             size: if is_dir { 0 } else { meta.len() },
             mtime_ms: Some(meta.modified().ok()
@@ -124,7 +130,18 @@ pub fn walk_share_archive(root: &Path) -> ShareWalk {
                     break;
                 }
             };
-            let name = e.file_name().to_string_lossy().to_string();
+            // 非 UTF-8 名字无法在 UTF-8 协议里无损往返（Linux 允许任意字节），
+            // 列出来会让客户端拿到一个永远 404 的路径 ⇒ 显式记为排除项。
+            let file_name = e.file_name();
+            let Some(name) = file_name.to_str() else {
+                let lossy = file_name.to_string_lossy().to_string();
+                out.excluded.push(ShareExclusion {
+                    path: if rel.is_empty() { lossy } else { format!("{rel}/{lossy}") },
+                    reason: "non_utf8_name".into(),
+                });
+                continue;
+            };
+            let name = name.to_string();
             let rel_path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
             if file_type.is_symlink() {
                 out.excluded.push(ShareExclusion { path: rel_path, reason: "symlink".into() });
@@ -231,7 +248,17 @@ fn walk(dir: &Path, rel: &str, out: &mut ShareWalk, depth: usize) -> bool {
                 return false;
             }
         };
-        let name = e.file_name().to_string_lossy().to_string();
+        // 同 walk_share_archive：非 UTF-8 名字无法在协议里无损往返，记为排除项。
+        let file_name = e.file_name();
+        let Some(name) = file_name.to_str() else {
+            let lossy = file_name.to_string_lossy().to_string();
+            out.excluded.push(ShareExclusion {
+                path: if rel.is_empty() { lossy } else { format!("{rel}/{lossy}") },
+                reason: "non_utf8_name".into(),
+            });
+            continue;
+        };
+        let name = name.to_string();
         let rel_path = if rel.is_empty() {
             name.clone()
         } else {
