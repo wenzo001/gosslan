@@ -1176,7 +1176,7 @@ fn a_migration_step_aborts_instead_of_advancing_when_the_schema_probe_fails() {
     let err = run_migrations(&conn, 1)
         .expect_err("读不到 schema 必须中止，而不是 skip 之后照样推进版本号");
     assert!(
-        !last_migration().is_none(),
+        last_migration().is_some(),
         "迁到一半的事实要留痕（BOOT_DB_STATE 会读它）：{err}"
     );
     assert_eq!(
