@@ -239,7 +239,24 @@ export interface Conversation {
   unread: number;
   /** 本机置顶（纯本地偏好，不广播不同步）。列表排序时优先于 last_ts。 */
   pinned: boolean;
+  /**
+   * 本机这一群的**历史同步状态**（后端按 `ghsync:group:<id>` + 在飞闸折算）。
+   * 只有群会话有值；单聊为 null/缺省。老后端没有该字段 ⇒ 前端回退本地缺口表。
+   */
+  history_status?: GroupHistoryStatus | null;
 }
+
+/**
+ * 群历史同步状态（后端折算后的六档，见 Rust `db::group_history`）。
+ *
+ * - `none`：从未被要求同步过（老群可能本来就有缺口，不能当「已补全」）
+ * - `pending`：排着队 / 上一趟没收口，后台会自动再试
+ * - `running`：此刻正在搬
+ * - `stopped`：用户按过停止（语义是「可以恢复」，不是报警）
+ * - `done`：这一趟收口
+ * - `gap`：已经落过一部分但没收口（确实有个洞）
+ */
+export type GroupHistoryStatus = "none" | "pending" | "running" | "stopped" | "done" | "gap";
 
 /** 群文件列表项（「群文件」面板）。本机持有状态与群投递进度是两回事。 */
 export interface GroupFileEntry {
@@ -271,6 +288,8 @@ export interface Group {
   members: string[];
   /** 管理员名单（≤3，不含群主）。群主权威同步；旧后端无此字段时前端兜底为空。 */
   admins: string[];
+  /** 本机这一群的历史同步状态（与 `Conversation.history_status` 同一份口径）。 */
+  history_status?: GroupHistoryStatus | null;
 }
 
 /**

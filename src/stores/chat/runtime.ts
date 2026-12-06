@@ -117,7 +117,10 @@ export const LAST_CONV_KEY = "gosslan.lastConv";
 
 /**
  * 群历史仍有缺口的群（group_id → true）本地持久化键。
- * 后端把 pending/stopped 暴露出来之前，这是重启后仍能露出「补齐历史」入口的唯一依据。
+ *
+ * ⚠️ 入口的**主判据现在是后端 `Conversation/Group.history_status`**（以盘上的
+ * `ghsync:group:<id>` 为准）。这份本地表只作**离线补充**：后端字段缺失（老后端）
+ * 或这一趟刚以 failed/cancelled 收口、列表还没刷到时兜底，不再是唯一依据。
  */
 export const GROUP_HISTORY_GAPS_KEY = "gosslan.groupHistoryGaps";
 

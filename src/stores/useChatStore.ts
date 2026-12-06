@@ -266,7 +266,11 @@ export const useChatStore = defineStore("chat", () => {
   const groupHistoryStarting = ref<Record<string, true>>({});
   /**
    * 群历史仍有真实缺口（group_id → true）：`failed` / `cancelled` 收口时为真，
-   * `done` 时清除。聊天头部的「补齐历史」按钮只在有缺口（或正在补）时出现。
+   * `done` 时清除。
+   *
+   * ⚠️ 聊天头部入口的**主判据是后端 `history_status`**（会话摘要/群列表里带，
+   * 以盘上的 `ghsync:group:<id>` 为准）。这份本地表只作离线补充：后端字段缺失
+   * （老后端）或进度事件刚收口、列表还没刷到时兜底，不再是唯一依据。
    */
   const groupHistoryGaps = ref<Record<string, true>>(loadGroupHistoryGaps());
   // 缺口是"重启后仍需露出补齐入口"的 UI 状态，落到本地；清库时上面两处会把表清空并同步写回。

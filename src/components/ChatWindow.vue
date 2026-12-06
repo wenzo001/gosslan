@@ -75,7 +75,7 @@ import {
   writeAnnounceSeen,
   type AnnounceSeenMap,
 } from "@/utils/announcementDismiss";
-import type { BotView, LinkState, MessageRecord, MsgKind, TodoFocusRequest } from "@/types";
+import type { BotView, GroupHistoryStatus, LinkState, MessageRecord, MsgKind, TodoFocusRequest } from "@/types";
 
 const emit = defineEmits<{ (e: "open-share"): void }>();
 
@@ -396,13 +396,40 @@ const historyStartPending = computed(() => {
 /** 按钮 busy = 进度横幅存在 **或** 启动空窗登记在 —— 两个来源的并，缺一就回到空窗。 */
 const groupHistoryBusy = computed(() => !!groupHistory.value || historyStartPending.value);
 /**
- * 「从群里补齐历史」只在**确有缺口**时露出：正在补（busy）或上一次以 failed / cancelled 收口
- * （`groupHistoryGaps`）。已经补全的老群/新群不常驻这颗会触发全量重扫的按钮。
+ * 后端折算好的这一群历史同步状态（以 `group_history` 那份盘上状态为准）。
+ *
+ * 会话摘要与群列表都带这个字段；刚打开、会话行还没进列表时退回群列表那一份。
+ * `null` = 老后端没有该字段 ⇒ 下面回退到本地缺口表（离线补充）。
+ */
+const groupHistoryStatus = computed<GroupHistoryStatus | null>(() => {
+  const id = chat.activeConv;
+  if (!id || !id.startsWith("group:")) return null;
+  const gid = id.slice("group:".length);
+  return (
+    chat.conversations.find((c) => c.id === id)?.history_status
+    ?? chat.groups.find((g) => g.id === gid)?.history_status
+    ?? null
+  );
+});
+/**
+ * 「从群里补齐历史」的露出判据：**只有 `done` 视为已补全而隐藏**。
+ *
+ * 为什么不再按"本地有没有缺口"决定：`groupHistoryGaps` 是内存 + 本地持久化的旧判据，
+ * 重启、异常退出、以及老成员从没跑过这套同步时都会把它读成"无缺口" ⇒ 入口消失，
+ * 用户手里那份半截历史就再也补不回来。
+ *  - `none`（从未同步过）**必须露出**：升级前就在群里的老成员正是这一类，
+ *    不能把"没人要求过同步"当成"已经补全"。
+ *  - `pending` / `running` / `stopped` / `gap` 都露出；`stopped` 的语义是"可以恢复"。
+ *  - 本地 `groupHistoryGaps` 只作为**离线补充**：后端字段缺失（老后端）时仍按它判断，
+ *    避免入口凭空消失。
  */
 const showSyncHistory = computed(() => {
   const id = chat.activeConv;
   if (!id || !id.startsWith("group:")) return false;
-  return groupHistoryBusy.value || !!chat.groupHistoryGaps[id.slice("group:".length)];
+  if (groupHistoryBusy.value) return true;
+  const status = groupHistoryStatus.value;
+  if (status) return status !== "done";
+  return !!chat.groupHistoryGaps[id.slice("group:".length)];
 });
 /**
  * 群历史同步「已经多久没有进展」的观察（10-22 审计 D-9 的一半）。
