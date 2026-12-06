@@ -2559,118 +2559,122 @@ mod tests {
         assert!(!pressure_forecast(&MemSample::default(), None));
         assert!(!pressure_critical(&MemSample::default(), None));
     }
+}
 
-    /// macOS 真读数：这一组判据的意义是「拆掉接线就红」。
-    ///
-    /// 2026-12-06 之前 `sample_cheap()` 在 macOS 上返回空结构、`macos_sample()` 只有峰值，
-    /// 而**所有判据都是绿的** —— 因为没有一条断言"macOS 上应该读到什么"。
-    /// 这几条就是那个缺口：把 `sample_cheap` 的 macOS 分支改回 `MemSample::default()`，
-    /// 或把 `macos_sample` 的某一格去掉，这里必须红。
-    #[cfg(target_os = "macos")]
-    mod macos_readings {
-        use super::*;
+/// macOS 真读数：这一组判据的意义是「拆掉接线就红」。
+///
+/// 2026-12-06 之前 `sample_cheap()` 在 macOS 上返回空结构、`macos_sample()` 只有峰值，
+/// 而**所有判据都是绿的** —— 因为没有一条断言"macOS 上应该读到什么"。
+/// 这几条就是那个缺口：把 `sample_cheap` 的 macOS 分支改回 `MemSample::default()`，
+/// 或把 `macos_sample` 的某一格去掉，这里必须红。
+///
+/// 放成**文件顶层模块**而不是 `tests` 里的嵌套模块：清单守卫的模块门控按路径前缀识别，
+/// 嵌套在 `tests` 里面时它没认出来（2026-12-06 CI windows-latest 因此把 4 条 macOS 用例
+/// 判成"静默跳过"）。顶层模块与 `event_log::macos_tests` 同一形状，守卫认得。
+#[cfg(all(test, target_os = "macos"))]
+mod macos_readings {
+    use super::*;
 
-        #[test]
-        fn sample_cheap_reports_real_working_set_and_system_memory() {
-            let s = sample_cheap();
-            assert!(s.has_any(), "macOS 的 cheap 采样必须至少有一格读数");
-            let ws = s
-                .working_set
-                .expect("当前常驻必须读到（proc_pid_rusage / RUSAGE_INFO_V2）");
-            assert!(ws > 0, "常驻不可能是 0：{ws}");
-            let peak = s.peak_working_set.expect("峰值必须读到（getrusage）");
+    #[test]
+    fn sample_cheap_reports_real_working_set_and_system_memory() {
+        let s = sample_cheap();
+        assert!(s.has_any(), "macOS 的 cheap 采样必须至少有一格读数");
+        let ws = s
+            .working_set
+            .expect("当前常驻必须读到（proc_pid_rusage / RUSAGE_INFO_V2）");
+        assert!(ws > 0, "常驻不可能是 0：{ws}");
+        let peak = s.peak_working_set.expect("峰值必须读到（getrusage）");
+        assert!(
+            peak >= ws / 2,
+            "峰值 {peak} 远小于当前 {ws}：两个读的不是同一个进程？"
+        );
+        let total = s.sys_total_commit.expect("物理总量必须读到（hw.memsize）");
+        assert!(
+            total >= 1024 * 1024 * 1024,
+            "物理总量 {total} 不像一台能跑本应用的机器"
+        );
+        let avail = s
+            .sys_avail_commit
+            .expect("可回收内存必须读到（vm_statistics64）");
+        assert!(avail > 0, "可回收内存不可能是 0：{avail}");
+        assert!(avail < total, "可回收 {avail} 不可能大于物理总量 {total}");
+        let load = s
+            .sys_memory_load_pct
+            .expect("使用率必须由总量与可用量算出来");
+        assert!(load <= 100, "使用率 {load}% 不可能超过 100");
+        assert!(
+            s.handles.is_some(),
+            "打开的文件描述符数必须读到（pbi_nfiles）"
+        );
+        assert!(
+            s.private_commit.is_some(),
+            "phys_footprint 必须读到 —— 内存耗尽型崩溃只能靠这一格归因"
+        );
+    }
+
+    #[test]
+    fn footprint_is_reported_and_bounded_by_physical_memory() {
+        // 判据方向很重要：脚印**可以**小于常驻（file-backed 页算常驻、不算脚印），
+        // 所以这里判"读到了、且不超过物理内存"，不判"≥ 常驻"——后者会把正常读数判红
+        // （2026-12-06 实测就红了一次，正是它自己）。
+        let s = macos_sample();
+        let commit = s
+            .private_commit
+            .expect("phys_footprint 必须读到：内存耗尽型崩溃只能靠这一格归因");
+        assert!(commit > 0, "脚印不可能是 0");
+        if let Some(total) = s.sys_total_commit {
             assert!(
-                peak >= ws / 2,
-                "峰值 {peak} 远小于当前 {ws}：两个读的不是同一个进程？"
-            );
-            let total = s.sys_total_commit.expect("物理总量必须读到（hw.memsize）");
-            assert!(
-                total >= 1024 * 1024 * 1024,
-                "物理总量 {total} 不像一台能跑本应用的机器"
-            );
-            let avail = s
-                .sys_avail_commit
-                .expect("可回收内存必须读到（vm_statistics64）");
-            assert!(avail > 0, "可回收内存不可能是 0：{avail}");
-            assert!(avail < total, "可回收 {avail} 不可能大于物理总量 {total}");
-            let load = s
-                .sys_memory_load_pct
-                .expect("使用率必须由总量与可用量算出来");
-            assert!(load <= 100, "使用率 {load}% 不可能超过 100");
-            assert!(
-                s.handles.is_some(),
-                "打开的文件描述符数必须读到（pbi_nfiles）"
-            );
-            assert!(
-                s.private_commit.is_some(),
-                "phys_footprint 必须读到 —— 内存耗尽型崩溃只能靠这一格归因"
+                commit <= total,
+                "脚印 {commit} 超过物理总量 {total}：视图/布局对不上"
             );
         }
+    }
 
-        #[test]
-        fn footprint_is_reported_and_bounded_by_physical_memory() {
-            // 判据方向很重要：脚印**可以**小于常驻（file-backed 页算常驻、不算脚印），
-            // 所以这里判"读到了、且不超过物理内存"，不判"≥ 常驻"——后者会把正常读数判红
-            // （2026-12-06 实测就红了一次，正是它自己）。
-            let s = macos_sample();
-            let commit = s
-                .private_commit
-                .expect("phys_footprint 必须读到：内存耗尽型崩溃只能靠这一格归因");
-            assert!(commit > 0, "脚印不可能是 0");
-            if let Some(total) = s.sys_total_commit {
-                assert!(
-                    commit <= total,
-                    "脚印 {commit} 超过物理总量 {total}：视图/布局对不上"
-                );
-            }
+    #[test]
+    fn rendered_line_has_no_dash_on_the_columns_macos_can_read() {
+        // 这是最直接的一条"非空转"判据：把 `macos_sample` 里任何一格读数的接线拆掉，
+        // 渲染出来的就是 `<k>=-`，这条立刻红。2026-12-06 之前该行只有 peak_ws 是真值，
+        // 而所有判据都是绿的 —— 原因就是没人断言过"这一行应该有什么"。
+        let line = sample(true).line();
+        // 两条判据纪律，都是实测踩出来的：
+        // ① 按**整字段**判，不按相邻子串判 —— `tree_commit=-` 里就藏着 `commit=-`，
+        //    用 `contains("commit=-")` 会把一条正常的行判红。
+        // ② 比较必须显式 `.as_str()` —— `&str == String` 在 Rust 里**静默为 false**
+        //    （不是编译错、不是「内容比较」），于是判据会永远绿（2026-12-06 注入验证才抓到）。
+        let missing = |key: &str| {
+            // 渲染形状是 `<key>=-`（列名 + 等号 + 值），不是 `<key>-`。
+            let want = format!("{key}=-");
+            line.split_whitespace().any(|f| f == want.as_str())
+        };
+        for key in [
+            "ws",
+            "peak_ws",
+            "commit",
+            "avail_commit",
+            "total_commit",
+            "load",
+            "handles",
+        ] {
+            assert!(!missing(key), "{key} 在 macOS 上不该是 `-`：{line}");
         }
+        // GDI/USER 是 Windows 专有对象，macOS 上必须诚实地是 `-`（不许拿别的数冒充）。
+        assert!(
+            line.contains("gdi=-"),
+            "GDI 是 Windows 专有，macOS 必须写 `-`：{line}"
+        );
+        assert!(
+            line.contains("user=-"),
+            "USER 是 Windows 专有，macOS 必须写 `-`：{line}"
+        );
+    }
 
-        #[test]
-        fn rendered_line_has_no_dash_on_the_columns_macos_can_read() {
-            // 这是最直接的一条"非空转"判据：把 `macos_sample` 里任何一格读数的接线拆掉，
-            // 渲染出来的就是 `<k>=-`，这条立刻红。2026-12-06 之前该行只有 peak_ws 是真值，
-            // 而所有判据都是绿的 —— 原因就是没人断言过"这一行应该有什么"。
-            let line = sample(true).line();
-            // 两条判据纪律，都是实测踩出来的：
-            // ① 按**整字段**判，不按相邻子串判 —— `tree_commit=-` 里就藏着 `commit=-`，
-            //    用 `contains("commit=-")` 会把一条正常的行判红。
-            // ② 比较必须显式 `.as_str()` —— `&str == String` 在 Rust 里**静默为 false**
-            //    （不是编译错、不是「内容比较」），于是判据会永远绿（2026-12-06 注入验证才抓到）。
-            let missing = |key: &str| {
-                // 渲染形状是 `<key>=-`（列名 + 等号 + 值），不是 `<key>-`。
-                let want = format!("{key}=-");
-                line.split_whitespace().any(|f| f == want.as_str())
-            };
-            for key in [
-                "ws",
-                "peak_ws",
-                "commit",
-                "avail_commit",
-                "total_commit",
-                "load",
-                "handles",
-            ] {
-                assert!(!missing(key), "{key} 在 macOS 上不该是 `-`：{line}");
-            }
-            // GDI/USER 是 Windows 专有对象，macOS 上必须诚实地是 `-`（不许拿别的数冒充）。
-            assert!(
-                line.contains("gdi=-"),
-                "GDI 是 Windows 专有，macOS 必须写 `-`：{line}"
-            );
-            assert!(
-                line.contains("user=-"),
-                "USER 是 Windows 专有，macOS 必须写 `-`：{line}"
-            );
-        }
-
-        #[test]
-        fn pressure_level_is_readable_from_the_kernel() {
-            // 这条判的是**接线**：macOS 上 `kern.memorystatus_vm_pressure_level` 必须读得到。
-            // 断言 `is_some()` 而不是"合法值之一"——后者在实现里只会返回 1/2/4 时是自证
-            // （永远为真的判据），而"读不到"才是这套采样的真实退化形状。
-            let level = platform_pressure_level()
-                .expect("macOS 必须能读到内核压力等级（sysctl 口径变了？）");
-            assert!([1u8, 2, 4].contains(&level), "压力等级出现未知值 {level}");
-        }
+    #[test]
+    fn pressure_level_is_readable_from_the_kernel() {
+        // 这条判的是**接线**：macOS 上 `kern.memorystatus_vm_pressure_level` 必须读得到。
+        // 断言 `is_some()` 而不是"合法值之一"——后者在实现里只会返回 1/2/4 时是自证
+        // （永远为真的判据），而"读不到"才是这套采样的真实退化形状。
+        let level =
+            platform_pressure_level().expect("macOS 必须能读到内核压力等级（sysctl 口径变了？）");
+        assert!([1u8, 2, 4].contains(&level), "压力等级出现未知值 {level}");
     }
 }
