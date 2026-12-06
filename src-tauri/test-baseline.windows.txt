@@ -1849,6 +1849,8 @@ transport::tcp::tests::tcp_transport_roundtrip_over_loopback
 transport::tcp::tests::truncated_payload_is_rejected_not_returned_as_a_short_frame
 transport::tcp::tests::wire_format_is_length_prefixed_big_endian
 transport::tcp::tests::write_then_read_roundtrip
+tray::dnd_toggle_tests::dnd_write_failure_does_not_cache_or_broadcast_and_rolls_back
+tray::dnd_toggle_tests::dnd_write_success_caches_broadcasts_and_skips_rollback
 tray::dot::tests::malformed_buffer_is_returned_as_is
 tray::dot::tests::unread_dot_edges_are_antialiased
 tray::dot::tests::unread_dot_is_small_and_lands_top_right

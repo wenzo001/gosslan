@@ -621,6 +621,86 @@ pub fn setup<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
+/// 托盘「勿扰」勾选态 = 通知总开关取反，取的是**库里的真实值**。
+///
+/// 建菜单与「落库失败后把勾选拉回来」必须用同一个口径 —— 否则回滚会回滚到另一份
+/// 记忆里的值，而不是文件里的值。
+fn dnd_checked_from_db(conn: &rusqlite::Connection) -> bool {
+    !crate::db::get_config_bool(conn, "notify_enabled", true)
+}
+
+/// 勿扰切换成功后要做的两件事（内存缓存 + 广播），以及失败后的回滚/留痕。
+///
+/// 抽成 trait 只为**可测**：真实实现由 [`AppDndEffects`] 接到 `AppState` 与托盘；
+/// 测试实现只记调用次数，从而能断言"落库失败时缓存与广播一次都没有发生"。
+trait DndEffects {
+    /// 落库成功：同步内存里的通知总开关缓存。
+    fn cache_notify_enabled(&self, on: bool);
+    /// 落库成功：广播 `settings-changed`（`origin` 固定为哨兵 `tray`）。
+    fn broadcast_notify_enabled(&self, on: bool);
+    /// 落库失败：按库里的真实值重建菜单，把 CheckMenuItem 的勾选拉回去。
+    fn rollback_menu(&self);
+    /// 落库失败：留痕。
+    fn warn_write_failed(&self, err: &rusqlite::Error);
+}
+
+/// 勿扰切换的控制流：**先落库，成功才动缓存与广播；失败只回滚菜单**。
+///
+/// `write` 由调用方提供（生产里它会取 db 锁、释放后再回来），这样本函数只在锁**之外**
+/// 调副作用 —— `rollback_menu` 自己还要读库，若仍持锁会直接死锁。
+/// 返回 `Some(next)` = 已落库并已刷新缓存/广播；`None` = 落库失败、已回滚。
+fn commit_dnd_toggle<W>(next: bool, write: W, effects: &dyn DndEffects) -> Option<bool>
+where
+    W: FnOnce(bool) -> rusqlite::Result<()>,
+{
+    match write(next) {
+        Ok(()) => {
+            effects.cache_notify_enabled(next);
+            effects.broadcast_notify_enabled(next);
+            Some(next)
+        }
+        Err(err) => {
+            effects.warn_write_failed(&err);
+            effects.rollback_menu();
+            None
+        }
+    }
+}
+
+/// [`DndEffects`] 的生产实现：接到应用状态与托盘菜单重建。
+struct AppDndEffects<'a, R: tauri::Runtime> {
+    state: &'a crate::state::AppState,
+    app: &'a tauri::AppHandle<R>,
+}
+
+impl<R: tauri::Runtime> DndEffects for AppDndEffects<'_, R> {
+    fn cache_notify_enabled(&self, on: bool) {
+        self.state.cache_notify_enabled(on);
+    }
+
+    fn broadcast_notify_enabled(&self, on: bool) {
+        // 与 settings.rs 的 patch 同形（前端按 camelCase 读）：只带这一个键。
+        self.state.notify_settings_changed(
+            &["notifyEnabled"],
+            Some("tray"),
+            serde_json::json!({ "notifyEnabled": on }),
+        );
+    }
+
+    fn rollback_menu(&self) {
+        refresh_for_language(self.app);
+    }
+
+    fn warn_write_failed(&self, err: &rusqlite::Error) {
+        self.state.logger.warn(
+            "tray",
+            format!(
+                "code=TRAY_DND_SET_SETTING_FAILED setting=notify_enabled err={err} —— 勿扰状态未能落库"
+            ),
+        );
+    }
+}
+
 /// 按当前语言建一份托盘菜单；勾选态由调用方给（勿扰 = 通知总开关取反）。
 fn build_menu<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -652,7 +732,7 @@ pub fn refresh_for_language<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let unread = LAST_UNREAD.load(std::sync::atomic::Ordering::Relaxed);
     let dnd_on = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        !crate::db::get_config_bool(&dbc, "notify_enabled", true)
+        dnd_checked_from_db(&dbc)
     };
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
@@ -696,7 +776,7 @@ fn build_tray<R: tauri::Runtime>(
     // 勾选态 = 勿扰开 = 通知关。勾/取消由 CheckMenuItem 自身翻转，事件里只落库 + 广播。
     let dnd_on = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        !crate::db::get_config_bool(&dbc, "notify_enabled", true)
+        dnd_checked_from_db(&dbc)
     };
     let menu = build_menu(app, &labels, dnd_on)?;
 
@@ -725,39 +805,24 @@ fn build_tray<R: tauri::Runtime>(
                             crate::db::get_config_bool(&dbc, "notify_enabled", true)
                         };
                         let next = !now_on;
-                        let patch = {
-                            let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                            match crate::db::set_setting(
-                                &dbc,
-                                "notify_enabled",
-                                if next { "1" } else { "0" },
-                            ) {
-                                Ok(()) => {
-                                    // 与 settings.rs 的 patch 同形（前端按 camelCase 读）：只带这一个键。
-                                    serde_json::json!({ "notifyEnabled": next })
-                                }
-                                Err(e) => {
-                                    // 写库失败时界面不能显示"已切换"（重启会弹回旧值）。
-                                    // CheckMenuItem 点击时已自行翻转勾选态，只能靠重建菜单
-                                    // 把它拉回库里的真实值（此时尚未写缓存、未广播）。
-                                    drop(dbc);
-                                    state.logger.warn(
-                                        "tray",
-                                        format!(
-                                            "code=TRAY_DND_SET_SETTING_FAILED setting=notify_enabled err={e} —— 勿扰状态未能落库"
-                                        ),
-                                    );
-                                    refresh_for_language(&app2);
-                                    return;
-                                }
-                            }
+                        let effects = AppDndEffects {
+                            state: state.inner().as_ref(),
+                            app: &app2,
                         };
-                        state.cache_notify_enabled(next);
-                        // origin 用哨兵 "tray"（不是任何窗口 label）：托盘菜单发起、没有"发起窗口"，
-                        // 全部窗口都要收到这次变更（主窗的通知开关、设置窗都要跟着刷新）。
-                        // 传 `Some(...)` 而非 `None` 是硬约定 —— events 守卫要求每个改设置的后端命令
-                        // 都带 origin，避免"发起窗口收到自己事件"的回灌（见 `state.rs::notify_settings_changed`）。
-                        state.notify_settings_changed(&["notifyEnabled"], Some("tray"), patch);
+                        // 写库的闭包自己取锁、离开作用域即放锁：`commit_dnd_toggle` 在锁**之外**
+                        // 调 `rollback_menu`（它还要读库，持锁调会死锁）。
+                        let _ = commit_dnd_toggle(
+                            next,
+                            |next| {
+                                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                                crate::db::set_setting(
+                                    &dbc,
+                                    "notify_enabled",
+                                    if next { "1" } else { "0" },
+                                )
+                            },
+                            &effects,
+                        );
                     });
                 if let Err(e) = spawned {
                     // 线程起不来极少见，但用户点了必须留痕（此时勾选态已翻转、库未变）。
@@ -1025,5 +1090,128 @@ mod tests {
             applied, 3,
             "10 次未读变化只许 3 次重设（第一次定基准 / 变红点 / 变回原图），其余 7 次是同一张图"
         );
+    }
+}
+
+/// 勿扰切换的"写库失败不骗界面"回归（用户 2026-12-06 要求用真实失败场景验证）。
+///
+/// 生产路径是「取反 → 落库 → 成功才写缓存并广播；失败只把菜单拉回库里的值」。
+/// 这里用 `PRAGMA query_only=ON` 把库变成只读来**真的**触发 `set_setting` 失败，
+/// 再用计数桩断言三件事：缓存没改、广播没发、菜单回到了库里的真实值。
+#[cfg(test)]
+mod dnd_toggle_tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct CountingEffects {
+        cache: Cell<u32>,
+        cache_value: Cell<Option<bool>>,
+        broadcast: Cell<u32>,
+        broadcast_value: Cell<Option<bool>>,
+        rollback: Cell<u32>,
+        warn: Cell<u32>,
+    }
+
+    impl DndEffects for CountingEffects {
+        fn cache_notify_enabled(&self, on: bool) {
+            self.cache.set(self.cache.get() + 1);
+            self.cache_value.set(Some(on));
+        }
+
+        fn broadcast_notify_enabled(&self, on: bool) {
+            self.broadcast.set(self.broadcast.get() + 1);
+            self.broadcast_value.set(Some(on));
+        }
+
+        fn rollback_menu(&self) {
+            self.rollback.set(self.rollback.get() + 1);
+        }
+
+        fn warn_write_failed(&self, _err: &rusqlite::Error) {
+            self.warn.set(self.warn.get() + 1);
+        }
+    }
+
+    fn conn_with_notify_enabled(value: &str) -> Connection {
+        let conn = Connection::open_in_memory().expect("内存库");
+        conn.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+        )
+        .expect("建表");
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('notify_enabled', ?1)",
+            rusqlite::params![value],
+        )
+        .expect("预置 notify_enabled");
+        conn
+    }
+
+    /// 真的让 `set_setting` 失败：库进入只读模式后任何写都会被 SQLite 拒绝，读仍正常。
+    #[test]
+    fn dnd_write_failure_does_not_cache_or_broadcast_and_rolls_back() {
+        let conn = conn_with_notify_enabled("0"); // notify_enabled=0 ⇒ 勿扰已勾选
+        conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        let effects = CountingEffects::default();
+        let before = dnd_checked_from_db(&conn);
+        assert!(before, "预置 notify_enabled=0 ⇒ 菜单勾选应为真");
+
+        // 这次点击企图把通知打开（取消勿扰）⇒ next=true；只读库上这次写必然失败。
+        let outcome = commit_dnd_toggle(
+            true,
+            |next| crate::db::set_setting(&conn, "notify_enabled", if next { "1" } else { "0" }),
+            &effects,
+        );
+
+        assert_eq!(outcome, None, "写库失败必须返回 None");
+        assert_eq!(effects.cache.get(), 0, "失败时绝不许改内存缓存");
+        assert_eq!(
+            effects.broadcast.get(),
+            0,
+            "失败时绝不许调用 notify_settings_changed 的广播桩"
+        );
+        assert_eq!(effects.rollback.get(), 1, "失败时必须重建菜单把勾选拉回去");
+        assert_eq!(effects.warn.get(), 1, "失败必须留一条 warn");
+        assert_eq!(
+            crate::db::get_setting(&conn, "notify_enabled").as_deref(),
+            Some("0"),
+            "只读库上写失败后原值必须原样保留"
+        );
+        // 生产回滚走同一个 dnd_checked_from_db ⇒ 这里相等即证明勾选回到库里的真实值，
+        // 而不是点击时 CheckMenuItem 自行翻转出来的新值。
+        assert_eq!(
+            dnd_checked_from_db(&conn),
+            before,
+            "菜单勾选必须回到库里的真实值"
+        );
+    }
+
+    /// 正控：同一函数在可写库上必须落库、刷新缓存、广播，且不触发回滚。
+    /// 没有这条，上面的"失败断言"可能只是函数根本没动过任何东西。
+    #[test]
+    fn dnd_write_success_caches_broadcasts_and_skips_rollback() {
+        let conn = conn_with_notify_enabled("0");
+        let effects = CountingEffects::default();
+        assert!(dnd_checked_from_db(&conn));
+
+        let outcome = commit_dnd_toggle(
+            true,
+            |next| crate::db::set_setting(&conn, "notify_enabled", if next { "1" } else { "0" }),
+            &effects,
+        );
+
+        assert_eq!(outcome, Some(true));
+        assert_eq!(effects.cache.get(), 1);
+        assert_eq!(effects.cache_value.get(), Some(true));
+        assert_eq!(effects.broadcast.get(), 1);
+        assert_eq!(effects.broadcast_value.get(), Some(true));
+        assert_eq!(effects.rollback.get(), 0);
+        assert_eq!(effects.warn.get(), 0);
+        assert_eq!(
+            crate::db::get_setting(&conn, "notify_enabled").as_deref(),
+            Some("1")
+        );
+        assert!(!dnd_checked_from_db(&conn), "通知已开 ⇒ 勿扰不勾选");
     }
 }
