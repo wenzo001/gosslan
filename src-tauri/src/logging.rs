@@ -152,6 +152,14 @@ const PREV_RUN_TAIL_BYTES: u64 = 128 * 1024;
 const PREV_RUN_MAX_LINES: usize = 120;
 /// 崩溃现场文件只读尾部这些字节。
 const PREV_CRASH_TAIL_BYTES: u64 = 64 * 1024;
+/// 报告侧回溯上一轮启动行的**反向**读取上界（按 64 KiB 分块向前读）。
+///
+/// 与分类窗口 [`PREV_CRASH_TAIL_BYTES`] 分开：分类只看最后 64 KiB，而"上一轮是哪一
+/// 时刻/哪一版启动"的启动行可能在长跑后落到窗口之外。上界取 2 MiB，与
+/// [`MAX_CRASH_FILE_BYTES`] 同量级 —— 现场文件本身不会超过它，再多读也没有内容。
+const PREV_START_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+/// 反向读取的块大小。
+const PREV_START_SCAN_CHUNK: u64 = 64 * 1024;
 /// 现场原生行（`>>>` / `----- 启动` / `=====`）最多带几条。
 const PREV_CRASH_MAX_LINES: usize = 40;
 /// 原生行合成一条记录的字符上界。
@@ -1224,6 +1232,80 @@ fn previous_run_native(raw: &[String]) -> Vec<String> {
     native
 }
 
+/// `----- 启动 <UTC> 版本 <ver> …` ⇒ `<UTC>`。不是启动行返回 `None`。
+fn startup_time(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("----- 启动 ")?;
+    let at = rest.split_once(" 版本 ").map_or(rest, |(at, _)| at).trim();
+    (!at.is_empty()).then(|| at.to_string())
+}
+
+/// **任意**原生行尾部的 ` 版本 X ` ⇒ `X`，不要求它是启动行。
+///
+/// `crash_note_to` 会给每条独立通道行补 `@… 版本 …`（见该函数），所以 HANG / 诊断行
+/// 同样能回答"上一轮是哪一版"。取最后一个出现点：行内消息里若碰巧出现 ` 版本 `，
+/// 尾部这一处才是写入侧补的权威版本号。
+fn line_version(line: &str) -> Option<String> {
+    let (_, tail) = line.rsplit_once(" 版本 ")?;
+    tail.split_whitespace()
+        .next()
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+}
+
+/// 从现场文件末尾按 64 KiB 分块向前读，最多 [`PREV_START_SCAN_BYTES`]，
+/// 返回**倒数第二条** `----- 启动` 行；找不到返回 `None`。
+///
+/// 为什么需要它：判定窗口只有 [`PREV_CRASH_TAIL_BYTES`]（64 KiB）。崩溃持续运行很久后，
+/// 上一轮的启动行会落到窗口之外，`build_previous_run_report_with` 里的 `at/version`
+/// 就会一起变成 `None`，前端只能显示 `(unknown)`。这里只补启动行这一项，**分类窗口不变**。
+///
+/// 为什么取倒数第二条：最后一条是本轮 `Logger::new` 刚写的启动路标，它前面那一条才是
+/// 上一轮的起点。扫描有界：宁可 `at` 为空（降级显示 unknown），也不做无界反向读。
+fn previous_run_start_from_tail(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut pos = len;
+    let mut scanned = 0u64;
+    let mut buf: Vec<u8> = Vec::new();
+    while pos > 0 && scanned < PREV_START_SCAN_BYTES {
+        let take = PREV_START_SCAN_CHUNK
+            .min(pos)
+            .min(PREV_START_SCAN_BYTES - scanned);
+        let start = pos - take;
+        let mut chunk = vec![0u8; take as usize];
+        f.seek(SeekFrom::Start(start)).ok()?;
+        f.read_exact(&mut chunk).ok()?;
+        // 前一块是更旧的字节，拼到已读内容的**前面**。
+        chunk.extend_from_slice(&buf);
+        buf = chunk;
+        pos = start;
+        scanned += take;
+        if let Some(line) = second_last_startup_line(&buf, pos == 0) {
+            return Some(line);
+        }
+    }
+    None
+}
+
+/// 从已读字节里取倒数第二条启动行。
+///
+/// `complete_head=false` 表示缓冲区起点不是文件开头：第一段可能是从一行中间开始的
+/// 半条，必须先丢掉（它会在下一次向前读后补齐，不会永久丢失）。
+fn second_last_startup_line(bytes: &[u8], complete_head: bool) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if !complete_head && !lines.is_empty() {
+        lines.remove(0);
+    }
+    lines
+        .iter()
+        .rev()
+        .filter(|l| l.trim_end_matches('\r').starts_with("----- 启动 "))
+        .nth(1)
+        .map(|l| l.trim_end_matches('\r').to_string())
+}
+
 /// 把上一轮现场算成结构化报告。纯函数（路径只拼字符串），可单测。
 ///
 /// 只有单测在用（上层一律走带安装器证据的 [`build_previous_run_report_with`]）⇒ 非测试构建里
@@ -1238,10 +1320,13 @@ pub fn build_previous_run_report(
     build_previous_run_report_with(raw, crash_log, log_dir, None, 0)
 }
 
-/// 带安装器证据的版本（[`Logger::seed_previous_run`] 用它；仍是纯函数，可单测）。
+/// 带安装器证据的版本（[`Logger::seed_previous_run`] 用它；可单测）。
 ///
 /// `installer`：安装器在**本轮启动之前**留下的路标（时间由文件 mtime 表达）；
 /// `now_ms`：**本轮启动时刻**（判断路标是否"刚刚落下"，见 [`INSTALLER_FRESH_MS`]）。
+///
+/// 除 `raw` 外，只在 `run` 为空（上一轮启动行落到 64 KiB 判定窗口之外）时才从
+/// `crash_log` 做一次有界反向读取补 `at`；文件不存在时行为与纯函数一致。
 pub fn build_previous_run_report_with(
     raw: &[String],
     crash_log: &std::path::Path,
@@ -1272,24 +1357,32 @@ pub fn build_previous_run_report_with(
         log_dir: log_dir.display().to_string(),
         ..Default::default()
     };
-    if let Some(start) = run.iter().rev().find(|l| l.starts_with("----- 启动 ")) {
-        let rest = start.trim_start_matches("----- 启动 ");
-        let (at, tail) = match rest.split_once(" 版本 ") {
-            Some((a, t)) => (a, t),
-            None => (rest, ""),
-        };
-        report.at = Some(at.trim().to_string()).filter(|s| !s.is_empty());
-        // 版本号后面紧跟分隔符（`·` 的具体码位不值得在代码里赌）：取第一个空白词。
-        report.version = tail
-            .split_whitespace()
-            .next()
-            .map(|s| s.to_string())
-            .filter(|s| !s.is_empty());
+    // 字段与分类必须看同一段证据：`run_native` 正是分类器实际读的窗口。
+    // `run` 为空 = 上一轮的启动行已落到 64 KiB 窗口之外（崩溃持续十几小时的真机形状：
+    // 窗口里只剩 COMMIT_LOW / HANG 这些诊断行）。这时若仍只看 `run`，`at/version/
+    // last_seen_at/hang` 会一起变成 `None`，前端只能显示 `(unknown)` ⇒ 改用 `run_native`
+    // 回填。`kind/code` 仍来自同一个 `run_native`（分类路径不动）。
+    let previous: &[String] = if run.is_empty() { &run_native } else { run };
+    if let Some(start) = previous.iter().rev().find(|l| l.starts_with("----- 启动 ")) {
+        report.at = startup_time(start);
+        report.version = line_version(start);
+    }
+    // 启动行不在窗口里时，做一次有界反向读取补 `at`（只补这一格；分类窗口不变）。
+    if report.at.is_none() {
+        if let Some(start) = previous_run_start_from_tail(crash_log) {
+            report.at = startup_time(&start);
+            report.version = report.version.or_else(|| line_version(&start));
+        }
+    }
+    // 版本号不一定写在启动行上：`crash_note_to` 给每条独立通道行都补了 `@… 版本 X`，
+    // 所以窗口内的诊断行也能回答"上一轮是哪一版"。
+    if report.version.is_none() {
+        report.version = previous.iter().rev().find_map(|l| line_version(l));
     }
     // 最后一条**属于上一轮**的原生行的时刻。剔除尾部的 `>>> 启动尝试`：它们由下一轮的
     // bootstrap 写，时间戳比上一轮结束更晚（2026-11-08 真机：10:53:02 结束、14:18:30 启动尝试，
     // 不剔除就会把"最后活着"读成 14:18）。
-    report.last_seen_at = run
+    report.last_seen_at = previous
         .iter()
         .rev()
         .filter(|l| !l.starts_with(">>> 启动尝试"))
@@ -1300,7 +1393,7 @@ pub fn build_previous_run_report_with(
         report.reason = panic_reason(&p);
         report.panic = Some(p);
     }
-    report.hang = parse_hang(run);
+    report.hang = parse_hang(previous);
     if !report.ble_suspect {
         if let Some(op) = report.hang.as_ref().and_then(|h| h.last_op.as_ref()) {
             report.ble_suspect = hang_ble_suspect(op);
@@ -1510,6 +1603,13 @@ pub fn classify_previous_exit(raw_lines: &[String]) -> PreviousExit {
     // 是被系统连坐拿走的。判据只用现场里已有的读数（`mem_diag::last_avail_commit`），
     // 读不到就退回落后的 `SilentKill`（宁少说，不乱归因）。
     // `Clean` 必须先于它：正常退出路标在手时，水位再低也是"走完了才退"。
+    //
+    // ⚠️ 次序依赖（别在 seed 之前写本轮读数）：`last_avail_commit(raw_lines)` 取的是
+    // **现场文件里最后一条**周期读数。它能代表"上一轮死前水位"，前提是
+    // `seed_previous_run` 紧跟 `Logger::new`（写完启动路标）执行，且本轮的任何
+    // RUNTIME_MEM / COMMIT_LOW / COMMIT_PRESSURE 尚未落盘。若以后有人在 seed 之前就写
+    // 了本轮的诊断读数，这里会把**本轮健康的水位**当成上一轮的死因：真崩溃被洗成
+    // `commit_exhausted`（或反过来掩盖真正的内存耗尽）—— 读侧无从分辨读数属于哪一轮。
     if !matches!(native_lines.last(), Some(l) if l.starts_with("----- 正常退出 "))
         && crate::mem_diag::last_avail_commit(raw_lines)
             .is_some_and(|bytes| bytes < crate::mem_diag::COMMIT_LOW_BYTES)
@@ -3704,6 +3804,73 @@ mod tests {
             "最后一条属于上一轮的行；下一轮的启动尝试（06:18:30）不许冒充"
         );
         assert_eq!(r.kind, "silent_kill");
+    }
+
+    /// 真机形状（2026-12-06）：崩溃持续约 12 小时，上一轮 `----- 启动 … 版本 7.15.6`
+    /// 已落到现场文件最后 64 KiB **之外**，窗口里只剩 COMMIT_LOW / HANG 等诊断行。
+    ///
+    /// 旧实现里 `last_run_slice(raw)` 因此为空 ⇒ `at/version/last_seen_at/hang` 全为
+    /// `None`，前端显示 `(unknown)`（分类走 `previous_run_native` 的整段兜底，kind 仍对）。
+    /// 这条钉住三件事：
+    ///  ① `kind` 仍是 `commit_exhausted`（分类路径不动）；
+    ///  ② 字段回填走窗口内的原生行 ⇒ `last_seen_at/hang/version` 不为空；
+    ///  ③ `at` 来自一次有界反向读取（倒数第二条 `----- 启动`），窗口外的启动行也能找到。
+    #[test]
+    fn report_backfills_fields_when_previous_start_line_is_outside_tail_window() {
+        let dir =
+            std::env::temp_dir().join(format!("gosslan-outside-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let crash = dir.join("c-crash.log");
+
+        let prev_start = "----- 启动 2026-11-30 00:00:00 版本 7.15.6 · windows-x86_64 · release";
+        let mut body = String::new();
+        body.push_str(prev_start);
+        body.push('\n');
+        // 填到 64 KiB 之外：每行约 150 字节，700 行 ≈ 105 KiB。
+        for i in 0..700 {
+            body.push_str(&format!(
+                ">>> code=RUNTIME_MEM ws=100MiB commit=30MiB avail_commit=4000MiB total_commit=40711MiB load=30% avg_cpu=12%  @2026-11-30 00:{:02}:{:02} 版本 7.15.6 · windows-x86_64 · release\n",
+                i / 60,
+                i % 60
+            ));
+        }
+        // 窗口内的诊断行：HANG + COMMIT_LOW 都必须解析出来。
+        body.push_str(">>> >>> code=HANG scope=main_thread seconds=42 last_op=ble.scan  @2026-11-30 11:59:00 版本 7.15.6 · windows-x86_64 · release\n");
+        body.push_str(">>> code=BOOT_WINDOW_READY 主窗口与 WebView2 已创建  @2026-11-30 11:59:01 版本 7.15.6 · windows-x86_64 · release\n");
+        body.push_str(">>> code=COMMIT_LOW avail_commit=512MiB total_commit=40711MiB load=91%  @2026-11-30 12:00:00 版本 7.15.6 · windows-x86_64 · release\n");
+        // 本轮 `Logger::new` 刚写的启动行：最后一条启动路标，反向读取要取它前面那条。
+        body.push_str("----- 启动 2026-12-01 00:00:00 版本 7.16.0 · windows-x86_64 · release\n");
+        std::fs::write(&crash, body).unwrap();
+
+        let raw = read_tail_lines(&crash, PREV_CRASH_TAIL_BYTES);
+        assert!(
+            last_run_slice(&raw).is_empty(),
+            "前提：上一轮启动行必须在 64 KiB 窗口之外"
+        );
+        let r = build_previous_run_report(&raw, &crash, &dir);
+        assert_eq!(
+            (r.kind.as_str(), r.code.as_str()),
+            ("commit_exhausted", "BOOT_PREV_COMMIT_EXHAUSTED"),
+            "分类路径不动：COMMIT_LOW 在窗口内 ⇒ commit_exhausted"
+        );
+        assert_eq!(
+            r.last_seen_at.as_deref(),
+            Some("2026-11-30 12:00:00"),
+            "窗口内最后一条带 @时刻 的原生行"
+        );
+        assert_eq!(r.version.as_deref(), Some("7.15.6"), "版本从原生行回填");
+        assert_eq!(
+            r.hang.as_ref().map(|h| h.seconds),
+            Some(42),
+            "HANG 必须从窗口内的原生行解析出来"
+        );
+        assert_eq!(
+            r.at.as_deref(),
+            Some("2026-11-30 00:00:00"),
+            "有界反向读取要取倒数第二条启动行（上一轮起点）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 10-21 真机现场：`>>> 重分配失败：请求 326350 字节 … ⇒ 分配器即将 abort`。
