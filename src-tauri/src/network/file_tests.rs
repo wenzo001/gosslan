@@ -3805,8 +3805,90 @@ mod send_complete_guard_tests {
         );
     }
 
+    /// Linux 文件名允许任意字节，而分享协议用 UTF-8 字符串表示路径。
+    /// 用盘上真实存在的 `b"\xff\xfe-gosslan.txt"` 钉三件事：
+    /// ① 分页目录列举不 panic，也不把 lossy 后的 U+FFFD 名字当可分享项；
+    /// ② 归档遍历与旧递归树都把它记为 `non_utf8_name` 排除项（根层 + 子目录都要留痕）；
+    /// ③ 同目录的正常 UTF-8 文件/目录完全不受影响。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_share_names_are_skipped_and_reported() {
+        use super::{list_share_dir, walk_share_archive, walk_share_dir, walk_share_dir_result};
+        use std::os::unix::ffi::OsStrExt;
 
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let bad_name = std::ffi::OsStr::from_bytes(b"\xff\xfe-gosslan.txt");
+        std::fs::write(root.join(bad_name), b"bad-bytes").unwrap();
+        std::fs::write(root.join("visible.txt"), b"ok").unwrap();
+        // 子目录再放一个：覆盖归档/递归的“带相对路径”分支，而不是只测根层。
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join(bad_name), b"nested-bad").unwrap();
+        std::fs::write(sub.join("nested-ok.txt"), b"nested-ok").unwrap();
 
+        let lossy = String::from_utf8_lossy(b"\xff\xfe-gosslan.txt").into_owned();
+        assert!(lossy.contains('\u{FFFD}'), "前提：这个文件名确实无法无损转 UTF-8");
+
+        // ① 新分页协议：非 UTF-8 项直接消失，正常项保留，列表里不许出现替换字符。
+        let page = list_share_dir(root, "", 0);
+        let names: Vec<&str> = page.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"visible.txt"), "正常 UTF-8 文件必须继续进入分享列表");
+        assert!(names.contains(&"sub"), "正常 UTF-8 目录必须继续进入分享列表");
+        assert!(
+            !names.iter().any(|n| n.contains('\u{FFFD}')),
+            "lossy 后的替换字符不能出现在可分享列表里：{names:?}"
+        );
+        assert!(
+            !names.contains(&lossy.as_str()),
+            "非 UTF-8 名字不能被当成普通条目：{names:?}"
+        );
+
+        // ② 归档遍历：根层与子目录各一条排除记录，正常文件仍在 entries。
+        let archive = walk_share_archive(root);
+        assert!(archive.entries.iter().any(|e| e.path == "visible.txt"));
+        assert!(archive.entries.iter().any(|e| e.path == "sub/nested-ok.txt"));
+        let bad: Vec<_> = archive
+            .excluded
+            .iter()
+            .filter(|e| e.reason == "non_utf8_name")
+            .collect();
+        assert_eq!(
+            bad.len(),
+            2,
+            "根层和子目录的非 UTF-8 名字都必须留痕，实际排除项：{:?}",
+            archive.excluded
+        );
+        assert!(
+            bad.iter().any(|e| e.path == lossy),
+            "根层排除项要带出可检索路径，实际：{bad:?}"
+        );
+        assert!(
+            bad.iter().any(|e| e.path == format!("sub/{lossy}")),
+            "递归层排除项要带出相对路径，实际：{bad:?}"
+        );
+
+        // ③ 旧递归树适配器走的是另一个 `walk` 实现，也要有同样的排除记录。
+        let legacy = walk_share_dir_result(root);
+        assert!(legacy.entries.iter().any(|e| e.path == "visible.txt"));
+        assert!(
+            legacy
+                .excluded
+                .iter()
+                .any(|e| e.reason == "non_utf8_name" && e.path == lossy),
+            "旧递归树漏了非 UTF-8 排除记录：{:?}",
+            legacy.excluded
+        );
+        let legacy_tree = walk_share_dir(root);
+        assert!(legacy_tree
+            .entries
+            .iter()
+            .any(|e| e.path == "sub/nested-ok.txt"));
+        assert!(
+            !legacy_tree.entries.iter().any(|e| e.path.contains('\u{FFFD}')),
+            "旧树适配器不能把替换字符名字漏给旧客户端"
+        );
+    }
 }
 
 /// 审计 P2 #25：`transfer_id` 来自对端，拼 `.part` 路径前必须消毒。
