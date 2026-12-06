@@ -14,12 +14,26 @@
 
 ## [Unreleased]
 
+## [7.16.2] - 2026-12-06
+
 ### 新增：macOS 诊断能力对齐
-- macOS 的内存读数不再只有峰值：当前常驻、进程脚印（Jetsam 口径）、系统可回收与已用内存、使用率、打开的文件数都进诊断行；崩溃现场与分配失败钩子不再出现「一列真值 + 一片 `-`」（GDI/USER 这类 Windows 专有列继续诚实地写 `-`）。
-- 内存压力判据在 macOS 上也生效：除提交余量外还看内核压力等级（正常 / 警告 / 危急），「危险水位先留一行」与「低压力时加密采样」不再恒为假。
-- HANG 现场补上「谁在吃内存」：按父进程还原 WebContent / Networking / GPU 子树并给出常驻与 CPU 增量，另给全系统 top-5。
-- macOS 崩溃现场开始带调用栈：32 帧主映像内相对偏移（可用 dSYM 离线解析）与线程 id。
-- 上次异常退出时，启动会只读采集 `~/Library/Logs/DiagnosticReports` 里最近的崩溃报告（最多 8 份、单份只扫前 256 KiB），摘要写进 `logs/` 下的独立文件并随诊断包导出。
+- macOS 内存读数补齐：working set（当前 / 峰值）、系统内存使用率（load）、内核 pressure level、进程脚印（Jetsam 口径）与打开的文件数都进诊断行；崩溃现场与分配失败钩子不再出现「一列真值 + 一片 `-`」（GDI/USER 这类 Windows 专有列继续诚实地写 `-`）。
+- 内存压力判据在 macOS 上生效：除提交余量外还看 pressure level（正常 / 警告 / 危急），「危险水位先留一行」与「低压力时加密采样」不再恒为假。
+- HANG 现场补上子进程树：按父进程还原 WebContent / Networking / GPU 子树并给出常驻与 CPU 增量，另给全系统 top-5。
+- macOS 崩溃现场开始采集调用栈：32 帧主映像内相对偏移（可用 dSYM 离线解析）与线程 id。
+- 上次异常退出时，启动会只读解析 `~/Library/Logs/DiagnosticReports` 里最近的系统崩溃报告（`.ips`，最多 8 份、单份只扫前 256 KiB），摘要写进 `logs/` 下的独立文件并随诊断包导出。
+
+### 修复：Windows 测试基线误入 macOS 专有用例
+- 4 条 `mem_diag::tests::macos_readings::*`（`#[cfg(target_os = "macos")]`）被误写进 Windows 基线；它们在 Windows 上合法地不编译，于是被测试清单守卫判成「基线有、实际没跑」，Windows CI 必红。已从 Windows 基线移除，并把判据搬到文件顶层平台门控模块，避免再被当成静默跳过。
+
+### 修复：平台门控扫描器不识别嵌套内联 mod
+- `check-test-manifest` 的内联 mod 栈只在带 `#[cfg]` 的行推进，`mod tests {` 自身不带 cfg、永不入栈，导致嵌套门控（如 `#[cfg(target_os = "macos")] mod macos_readings`）丢掉外层路径、平台理由对不上；`--sync-baselines` 会因此把另一平台的专有用例写进本平台基线。现按缩进还原嵌套归属（不数花括号，避免字符串里的 `{}` 带偏）。
+
+### 加固：平台门控扫描器的防复发夹具
+- `--self-test` 增加人造源码行夹具：断言嵌套内联 mod 的门控路径带外层 `tests::`、在 Windows 上有门控背书，并用一条无门控嵌套用例守住反方向（防止「把所有用例都判成有门控」的坏实现混过）。
+
+### 测试基线
+- Windows 1913 / macOS 1953。
 
 ## [7.16.1] - 2026-12-06
 
