@@ -518,6 +518,42 @@ function modulePaths() {
 }
 
 /**
+ * 每行**所在**的内联 mod 路径（不含该行自己声明的那个 mod）。
+ *
+ * ## 为什么需要它
+ *
+ * 门控可能挂在**嵌套**的内联模块上，例如
+ * `#[cfg(test)] mod tests { … #[cfg(target_os = "macos")] mod macos_readings { … } }`。
+ * 旧实现只在 `#[cfg(...)]` 那一行推进内联 mod 栈，而 `mod tests {` 这一行自身不带 cfg
+ * ⇒ 它永远进不了栈 ⇒ 嵌套门控 `macos_readings` 的 prefix 少了外层 `tests`，
+ * `gateExcluding` 按路径前缀精确匹配时就认不出来。后果是 `--sync-baselines` 会把
+ * macOS 专属用例写进 Windows 基线（2026-12-06 实锤），随后 Windows 上「基线有、实际没跑」必红。
+ *
+ * ## 为什么按缩进而不是数花括号
+ *
+ * `cargo fmt --check` 是 CI 硬门禁，内联 mod 的声明与其父块缩进严格对齐；
+ * 遇到缩进不大于栈顶的行即视作离开该块。数花括号会被字符串/注释里的 `{`、`}` 带偏
+ * （本仓大量 `format!` / JSON 字面量），缩进不受其影响。
+ */
+function enclosingInlineMods(lines) {
+  const stack = []; // { name, indent }
+  const out = new Array(lines.length);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === "") {
+      out[i] = stack.map((s) => s.name);
+      continue;
+    }
+    const indent = line.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
+    while (stack.length && indent <= stack[stack.length - 1].indent) stack.pop();
+    out[i] = stack.map((s) => s.name);
+    const inline = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{/);
+    if (inline) stack.push({ name: inline[1], indent });
+  }
+  return out;
+}
+
+/**
  * 从源码现算的门控表：
  *   · `kind: "module"` → `prefix` = 该门控模块的**完整模块路径**（数组）
  *   · `kind: "fn"`     → `key` = 函数名，`prefix` = 该函数所属模块的路径
@@ -531,14 +567,16 @@ function platformGates() {
   for (const f of rustFiles(path.join(TAURI, "src"))) {
     const lines = readFileSync(f, "utf8").split("\n");
     const basePath = modulePath.get(f) ?? [];
-    const stack = [];
+    // 每行所在的内联 mod 路径（含嵌套）。旧实现只在本行带 cfg 时才推进栈，
+    // 于是 `mod tests {` 这类自身不带 cfg 的外层永远缺位（见 enclosingInlineMods 注释）。
+    const enclosing = enclosingInlineMods(lines);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (!/^\s*#\[cfg\(/.test(line)) continue;
       const allowed = platformsAllowed(line);
       if (!allowed) continue;
       const rel = posix(path.relative(TAURI, f));
-      const cur = [...basePath, ...stack];
+      const cur = [...basePath, ...enclosing[i]];
       // cfg 与声明之间还夹着别的属性（`#[test]` / `#[tokio::test]` / doc 注释）——
       // 不先把它们剥掉，`^\s*fn` 永远匹配不上，于是"函数级门控"这条腿是空的（我自己踩过）。
       const next = [lines[i + 1], lines[i + 2], lines[i + 3]]
@@ -551,15 +589,6 @@ function platformGates() {
       if (mod) gates.push({ kind: "module", prefix: [...cur, mod[1]], allowed, evidence: `${rel}:${i + 1}` });
       else if (inc) gates.push({ kind: "module", prefix: [...cur], allowed, evidence: `${rel}:${i + 1}` });
       else if (fn) gates.push({ kind: "fn", key: fn[1], prefix: cur, allowed, evidence: `${rel}:${i + 1}` });
-
-      // 推进内联 mod 栈（与 modulePaths() 同一套规则）。
-      const inline = line.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{/);
-      if (inline) stack.push(inline[1]);
-      else if (stack.length) {
-        const opens = (line.match(/\{/g) || []).length;
-        const closes = (line.match(/\}/g) || []).length;
-        if (closes > opens) stack.pop();
-      }
     }
   }
   _gateCache = gates;
