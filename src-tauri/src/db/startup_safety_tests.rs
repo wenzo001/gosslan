@@ -855,6 +855,62 @@ fn conversation_consistency_tolerates_touch_skew_but_flags_one_sided_state() {
     assert_eq!(report.unread_drift_conversations, 0);
 }
 
+/// 秒级 Touch 偏差（慢库持锁/写盘）不记漂移；但"落后"仍是 0 容差、
+/// 超前超过 10s 仍要报——证明放宽的是未来方向的上限，不是把判据关掉。
+#[test]
+fn conversation_consistency_tolerates_seconds_scale_touch_skew() {
+    let conn = db();
+    // Touch 比消息 ts 晚 3 秒：慢库写盘/持锁的正常抖动，不记漂移。
+    insert_conversation(&conn, "skew-3s", Some(4_000), 0);
+    insert_message(&conn, "skew-3s-1", "skew-3s", "peer", "text", 1_000, 1);
+    // 超前 11 秒：超出 10s 容忍度，仍按摘要凭空指向未来报漂移。
+    insert_conversation(&conn, "future-11s", Some(12_000), 0);
+    insert_message(
+        &conn,
+        "future-11s-1",
+        "future-11s",
+        "peer",
+        "text",
+        1_000,
+        1,
+    );
+    // 落后 1ms：摘要没跟上就是漂移，未来方向的容差不适用于这一侧。
+    insert_conversation(&conn, "behind-1ms", Some(999), 0);
+    insert_message(
+        &conn,
+        "behind-1ms-1",
+        "behind-1ms",
+        "peer",
+        "text",
+        1_000,
+        1,
+    );
+
+    let convs_before = table_snapshot(&conn, "conversations");
+    let msgs_before = table_snapshot(&conn, "messages");
+
+    let report = conversation_consistency(&conn, "me").unwrap();
+    assert_eq!(report.checked, 3);
+    assert_eq!(
+        report.last_ts_drift_conversations, 2,
+        "3s 的 Touch 前置属于慢库正常抖动；11s 超前与 1ms 落后仍要报"
+    );
+    assert_eq!(report.last_ts_max_drift_ms, 11_000);
+    assert_eq!(report.unread_drift_conversations, 0);
+    assert_eq!(report.drift_conversations, 2);
+
+    assert_eq!(
+        table_snapshot(&conn, "conversations"),
+        convs_before,
+        "只读校验不许改动 conversations 任何一行"
+    );
+    assert_eq!(
+        table_snapshot(&conn, "messages"),
+        msgs_before,
+        "只读校验不许改动 messages 任何一行"
+    );
+}
+
 /// 反例自证：实现里一旦出现写库调用，这条就红（只读承诺不靠口头）。
 #[test]
 fn conversation_consistency_source_has_no_write_statements() {

@@ -4,13 +4,16 @@
 // - 只由启动路径调用一次（`state::init`），不注册轮询、不常驻。
 
 /// Touch 用 `now_ms()` 写 `last_ts`，而消息自身的 `ts` 是调用方更早取的 ⇒
-/// 同一毫秒内通常相等，跨一次调度可差 1~2ms。**落后**任何一毫秒都算摘要没跟上；
+/// 正常情况下只差 1~2ms；慢库上「取 ts → 落盘 → touch」可能持锁/等写盘更久，
+/// 真实观测到过秒级偏差。**落后**任何一毫秒都算摘要没跟上（0 容差）；
 /// **超前**只有超过这个容忍度才可能是"摘要指向一条不存在的消息"。
+///
+/// 取 10s：覆盖最长持锁/写盘窗口，同时保留"摘要凭空指向未来"这一真实漂移的检出能力。
 ///
 /// 为什么不按 `MAX(ts)` 比：群历史保留源机时间，时钟不同步时 `ts` 与 `seq` 可以反序
 /// （见 `conversations.rs` 的 `newest_message_for_summary`）。会话摘要的不变量是
 /// "指向时间线上最后那一条（按 seq）"，所以这里取**按 seq 最新的那条消息**的 `ts`。
-const LAST_TS_FUTURE_TOLERANCE_MS: i64 = 1_000;
+const LAST_TS_FUTURE_TOLERANCE_MS: i64 = 10_000;
 
 /// 一次启动期只读核对的结果。日志字段由调用方追加进已有的启动诊断行。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -43,22 +46,25 @@ pub fn conversation_consistency(
     me: &str,
 ) -> Result<ConversationConsistency> {
     let silent = crate::protocol::sql_kind_list(&[], |c| c == crate::protocol::KindClass::Silent);
-    // 一条 SQL 走完：窗口函数取每个会话按 seq 最新的可顶会话消息，再按会话聚合来信条数。
+    // 一条 SQL 走完：两臂都是按会话的相关标量子查询，不做全量窗口/全量聚合。
+    //
+    // 查询计划（`EXPLAIN QUERY PLAN` 实测）：`expected_ts` 与 `inbound` 两臂都是
+    // `SEARCH m USING INDEX idx_messages_conv_seq (conv_id=?)`；`ORDER BY seq DESC, id DESC`
+    // 直接吃索引序（`id` 是 INTEGER PRIMARY KEY = rowid），没有 TEMP B-TREE 排序。
+    //
+    // `inbound` 只在 `c.unread > 0` 的会话上算：`unread = 0` 时未读上限无意义，
+    // 直接返回 0，跳过整段 SUM；语义与原来的全量聚合一致（0 与任何 inbound 比对都不算漂移）。
     let sql = format!(
-        "WITH eligible AS (
-             SELECT conv_id, ts, sender_id,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY conv_id ORDER BY seq DESC, id DESC
-                    ) AS rn
-             FROM messages
-             WHERE kind NOT IN ({silent}, 'system')
-         )
-         SELECT c.id, c.last_ts, c.unread,
-                MAX(CASE WHEN e.rn = 1 THEN e.ts END) AS expected_ts,
-                COALESCE(SUM(CASE WHEN e.sender_id <> ?1 THEN 1 ELSE 0 END), 0) AS inbound
-         FROM conversations c
-         LEFT JOIN eligible e ON e.conv_id = c.id
-         GROUP BY c.id"
+        "SELECT c.id, c.last_ts, c.unread,
+                (SELECT m.ts FROM messages m
+                 WHERE m.conv_id = c.id AND m.kind NOT IN ({silent}, 'system')
+                 ORDER BY m.seq DESC, m.id DESC LIMIT 1) AS expected_ts,
+                CASE WHEN c.unread > 0 THEN
+                    COALESCE((SELECT SUM(CASE WHEN m.sender_id <> ?1 THEN 1 ELSE 0 END)
+                              FROM messages m
+                              WHERE m.conv_id = c.id AND m.kind NOT IN ({silent}, 'system')), 0)
+                ELSE 0 END AS inbound
+         FROM conversations c"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![me])?;
