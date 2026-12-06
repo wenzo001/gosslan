@@ -997,13 +997,25 @@ export const useAppStore = defineStore("app", () => {
       // 「WebView 首帧读到兜底视口宽度」那一档 —— 否则 JS 说移动、CSS 说桌面，
       // 手机上会同时出现「桌面导航栏回来了」和「抽屉按 980px 铺满」。
       document.documentElement.classList.toggle("is-mobile", isMobile.value);
+      let dirty = false;
       // 旧字号口径迁移（v1）只跑一次；设置快照到达前先不动，免得被随后到达的旧值覆盖。
       if (settingsLoaded && runChatStyleFontMigration(loadedChatStyleRaw ?? bootLocalRawChatStyle)) {
-        storageSet(CHAT_STYLE_KEY, JSON.stringify(chatStyle.value));
-        void persistSettings();
+        dirty = true;
       }
       // 判据落定/变化时都夹到移动端下限（旧版本存过 12/13px 的用户）。
-      chatStyle.value = clampChatStyle(chatStyle.value, isMobile.value);
+      const clamped = clampChatStyle(chatStyle.value, isMobile.value);
+      if (clamped !== chatStyle.value) {
+        chatStyle.value = clamped;
+        dirty = true;
+      }
+      if (dirty) {
+        storageSet(CHAT_STYLE_KEY, JSON.stringify(chatStyle.value));
+        if (settingsLoaded) void persistSettings();
+      }
+      // 无论 store 是否变化，都把当前值写回内联变量：设置面板读的是 store，
+      // 气泡/输入框读的是 `--gosslan-msg-size`，两者必须始终同源
+      // （此前只夹了 store、漏写变量，窄窗口来回切后会停在 12/13px）。
+      applyChatStyleNow();
     };
     applyIsMobile();
     mq.addEventListener("change", applyIsMobile);

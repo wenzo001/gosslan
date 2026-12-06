@@ -281,3 +281,13 @@ test("store 用带版本号的标记位执行迁移（不是每次启动硬改�
   assert.match(src, /stored >= CHAT_STYLE_FONT_MIGRATION_VERSION/, "迁移必须比较持久化版本号");
   assert.ok(CHAT_STYLE_FONT_MIGRATION_VERSION >= 1);
 });
+
+test("切换 is-mobile 夹紧字号后必须同步写回内联 --gosslan-msg-size（设置值与生效值同源）", () => {
+  const src = readFileSync(join(import.meta.dirname, "..", "stores", "useAppStore.ts"), "utf8");
+  const start = src.indexOf("const applyIsMobile = () =>");
+  const end = src.indexOf("mq.addEventListener", start);
+  assert.ok(start >= 0 && end > start, "锚点没命中：applyIsMobile 的形状变了");
+  const block = src.slice(start, end);
+  assert.match(block, /clampChatStyle\(chatStyle\.value, isMobile\.value\)/, "is-mobile 切换必须夹紧 store");
+  assert.match(block, /applyChatStyleNow\(\)/, "夹紧后必须把 --gosslan-msg-size 一起写回（不能只改 store）");
+});
