@@ -123,7 +123,8 @@
      画板 v2.2 的站姿是 56px（原 4rem/64px 偏高）。
      家在这里，两处占位（`ResponsiveLayout` 主内容区、`ConversationList` 列表）都读它。 */
   --gosslan-mobile-tabbar-h: 3.5rem;
-  /* 移动端一级页顶栏（画板 v2.2：56px；下面是独立的 36px 搜索行）。 */
+  /* 移动端所有页头（一级列表页 + 二级聊天/面板/弹层）的统一档位（画板 v2.2：56px；
+     下面是独立的 36px 搜索行）。桌面端仍由 `--gosslan-header-h` 的 52px 决定。 */
   --gosslan-mobile-header-h: 3.5rem;
 
   /* 主面板三档灰阶（Slate 系，对应设计规范）：rail/顶栏 #E2E8F0、列表 #F1F5F9、聊天 #F8FAFC，
@@ -573,6 +574,9 @@
    用户设置会用内联 `--gosslan-msg-size` 覆盖这里。 */
 html.is-mobile {
   --gosslan-msg-size: 16px;
+  /* 移动端所有页头统一到 56px 档：二级页（聊天头、面板/弹层、详情页）复用 `--gosslan-header-h`
+     的地方不再比一级列表页矮 4px。桌面端不命中本选择器，仍是 :root 的 52px。 */
+  --gosslan-header-h: var(--gosslan-mobile-header-h);
 }
 
 .dark {
