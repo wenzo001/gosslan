@@ -727,13 +727,30 @@ fn build_tray<R: tauri::Runtime>(
                         let next = !now_on;
                         let patch = {
                             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = crate::db::set_setting(
+                            match crate::db::set_setting(
                                 &dbc,
                                 "notify_enabled",
                                 if next { "1" } else { "0" },
-                            );
-                            // 与 settings.rs 的 patch 同形（前端按 camelCase 读）：只带这一个键。
-                            serde_json::json!({ "notifyEnabled": next })
+                            ) {
+                                Ok(()) => {
+                                    // 与 settings.rs 的 patch 同形（前端按 camelCase 读）：只带这一个键。
+                                    serde_json::json!({ "notifyEnabled": next })
+                                }
+                                Err(e) => {
+                                    // 写库失败时界面不能显示"已切换"（重启会弹回旧值）。
+                                    // CheckMenuItem 点击时已自行翻转勾选态，只能靠重建菜单
+                                    // 把它拉回库里的真实值（此时尚未写缓存、未广播）。
+                                    drop(dbc);
+                                    state.logger.warn(
+                                        "tray",
+                                        format!(
+                                            "code=TRAY_DND_SET_SETTING_FAILED setting=notify_enabled err={e} —— 勿扰状态未能落库"
+                                        ),
+                                    );
+                                    refresh_for_language(&app2);
+                                    return;
+                                }
+                            }
                         };
                         state.cache_notify_enabled(next);
                         // origin 用哨兵 "tray"（不是任何窗口 label）：托盘菜单发起、没有"发起窗口"，

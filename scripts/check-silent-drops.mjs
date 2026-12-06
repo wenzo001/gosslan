@@ -54,11 +54,13 @@ const STATEMENT_OK = /\.ok\(\)\s*;/g;
 const HARD_ZERO = /(set_message_status|set_message_failed|apply_recall)\s*\(/;
 
 /**
- * `let _ = db::xxx(..);`：把写库返回的 Result 直接丢弃（见文件头第 2 条）。
+ * `let _ = db::xxx(..);` / `let _ = crate::db::xxx(..);`：把写库返回的 Result
+ * 直接丢弃（见文件头第 2 条）。`crate::db::` 是同一族（全仓恰好 1 处），
+ * 早先只匹配裸 `db::` 导致它从未被计入。
  * 只认 `db::` 开头的调用；`let _ = std::fs::…` / `let _ = state.app.emit(..)`
  * 是另外的族（本脚本不管它们），别顺手扩成"所有 `let _ =`"。
  */
-const LET_UNDERSCORE_DB = /\blet\s+_\s*=\s*db::/g;
+const LET_UNDERSCORE_DB = /\blet\s+_\s*=\s*(?:crate::)?db::/g;
 
 function lineAt(text, index) {
   let line = 1;
@@ -144,6 +146,7 @@ function runSelfTest() {
   // 第 2 层（F7）：`let _ = db::…` 必须被单列出来，且同样受注释/字符串/测试块豁免。
   const letDbCases = [
     ["`let _ = db::` 是静默丢弃", `fn f() { let _ = db::add_friend(c); }`, 1],
+    ["`let _ = crate::db::` 同样是静默丢弃", `fn f() { let _ = crate::db::x(); }`, 1],
     ["多行调用也算", `fn f() { let _ = db::upsert_transfer(\n  a, b,\n); }`, 1],
     ["普通 let 不算", `fn f() { let x = db::add_friend(c); }`, 0],
     ["注释里的不算", `// let _ = db::add_friend(c);\nfn f() {}`, 0],
