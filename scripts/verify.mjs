@@ -113,6 +113,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { windowsTestLinkEnv } from "./lib/windows-test-env.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TAURI = path.join(ROOT, "src-tauri");
@@ -219,41 +220,7 @@ if (badChains.length > 0) {
 const pythonCmd = findPython();
 const python = noGuards || !fullGate ? null : pythonCmd;
 
-/**
- * Windows 的 Rust 测试壳没有 tauri-build 给正式二进制嵌的那份清单，而 `rfd`
- * （tauri-plugin-dialog）静态导入了只有 Common-Controls **v6** 才有的
- * `comctl32!TaskDialogIndirect` ⇒ 加载期 0xc0000139、零测试输出（2026-10-23 CI 诊断点名）。
- *
- * 只给「Rust 单测」这一步把 `windows-test.manifest` 合并进测试壳；
- * `mt.exe` 是 link.exe 合并 /MANIFESTINPUT 时自己找的工具，SDK 的 x64 bin
- * 不一定在 rustc 继承的 PATH 上，所以这里主动补一节。
- *
- * ⚠️ 不能写进 build.rs 的 `cargo:rustc-link-arg-tests`：本包没有 `[[test]]` 目标，
- * cargo 会直接判 `invalid instruction … does not have a test target`（实测过一次，全红）。
- */
-function windowsTestLinkEnv() {
-  if (!WIN) return undefined;
-  const env = {
-    RUSTFLAGS: `${process.env.RUSTFLAGS ? `${process.env.RUSTFLAGS} ` : ""}-C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:${path.join(TAURI, "windows-test.manifest")}`,
-  };
-  try {
-    const kits = path.join(
-      process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
-      "Windows Kits",
-      "10",
-      "bin",
-    );
-    const hit = readdirSync(kits)
-      .sort()
-      .reverse()
-      .map((v) => path.join(kits, v, "x64"))
-      .find((d) => existsSync(path.join(d, "mt.exe")));
-    if (hit) env.PATH = `${hit};${process.env.PATH ?? ""}`;
-  } catch {
-    // 找不到就让 link.exe 自己报错，这里不把它吞成"成功"。
-  }
-  return env;
-}
+/** Windows 测试壳的清单环境（`RUSTFLAGS` + `mt.exe` 路径）见共享模块，理由也写在那里。 */
 
 /** @type {{name: string, why: string, cwd: string, cmd: string, args: string[],
  *          group: "frontend"|"rust"|"android", skipReason?: string|null}[]} */
@@ -567,7 +534,7 @@ const steps = [
     // 编译的**所有** rustc 调用 —— 包括同一个包里顺带编出来的 bin（它已经有 tauri-build
     // 嵌的清单），两处清单撞在一起就把链接打红了。`--lib` 只编 libtest 那个壳；本包的
     // bin（`main.rs`）本来就没有用例，测试清单守卫用的也正是 `--lib -- --list`。
-    env: windowsTestLinkEnv(),
+    env: windowsTestLinkEnv({ root: ROOT }),
     args: ["test", "--features", "bluetooth", ...(process.platform === "win32" ? ["--release", "--lib"] : [])],
   },
   {
@@ -579,7 +546,7 @@ const steps = [
     args: ["scripts/check-test-manifest.mjs", "--only", "rust"],
     // ⚠️ 这一步会**自己再跑一次** `cargo test --lib -- --list`（debug 壳）——
     // 不上同一个清单环境就还是 0xc0000139（2026-10-23 CI 实测：单测那步绿、守卫这步红）。
-    env: windowsTestLinkEnv(),
+    env: windowsTestLinkEnv({ root: ROOT }),
   },
 ];
 

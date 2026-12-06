@@ -104,6 +104,7 @@ import { existsSync, globSync, readFileSync, readdirSync, writeFileSync } from "
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { windowsTestLinkEnv } from "./lib/windows-test-env.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TAURI = path.join(ROOT, "src-tauri");
@@ -200,11 +201,15 @@ function checkFrontend() {
 
 /** 解析 `cargo test -- --list` 的输出：`<用例名>: test`。 */
 function rustTestNames() {
+  // Windows 上裸跑必须自带测试壳的清单环境，否则 `cargo test` 编出来的
+  // libtest 壳在加载期就 `0xc0000139`（与 verify.mjs 用同一份构造逻辑）。
+  const env = windowsTestLinkEnv({ root: ROOT });
   const out = execFileSync("cargo", RUST_ARGS, {
     cwd: TAURI,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 64 * 1024 * 1024,
+    ...(env ? { env: { ...process.env, ...env } } : {}),
   });
   return out
     .split("\n")
