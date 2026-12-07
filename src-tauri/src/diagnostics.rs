@@ -108,6 +108,27 @@ fn top_error_codes(parts: &[(&str, String)]) -> Vec<(String, usize)> {
     v
 }
 
+/// 运行日志的物理行数与 `LOG_REPEAT` 覆盖的重复次数。
+///
+/// 只统计标签里含「运行日志」的正文（当前 + 各代）；崩溃现场/事件快照不是归并日志，
+/// 不参与这项计数。`原始行数 = 物理行数 + 重复次数`。
+fn log_volume_stats(parts: &[(&str, String)]) -> (u64, u64) {
+    let mut physical = 0u64;
+    let mut repeats = 0u64;
+    for (label, body) in parts {
+        if !label.contains("运行日志") {
+            continue;
+        }
+        for line in body.lines() {
+            physical = physical.saturating_add(1);
+            if let Some(n) = crate::logging::repeat_count_of_line(line) {
+                repeats = repeats.saturating_add(n);
+            }
+        }
+    }
+    (physical, repeats)
+}
+
 pub fn bundle_text(
     logger: &Logger,
     parts: &[(&str, String)],
@@ -148,6 +169,15 @@ pub fn bundle_text(
             out.push_str(&format!("  {code} x{n}\n"));
         }
     }
+    let (physical, repeats) = log_volume_stats(parts);
+    if physical > 0 {
+        out.push_str(&format!(
+            "日志行数: 原始 {} / 去重后 {} / 重复计数 {}\n",
+            physical.saturating_add(repeats),
+            physical,
+            repeats
+        ));
+    }
     out.push('\n');
     for (label, body) in parts {
         let (red, n) = redact(body, logger.fingerprint(), home);
@@ -177,32 +207,57 @@ pub fn write_bundle(
             "导出路径为空",
         ));
     }
-    let mut sources = vec![
-        ("本轮运行日志", logger.current_path()),
-        ("上一代运行日志", logger.old_path()),
-        ("崩溃现场", logger.crash_path()),
-        ("系统日志（上次异常启动时采集）", logger.event_path()),
+    // 运行日志：当前 + 各代旧文件。代数由 `LogPolicy` 决定（默认 2 代）。
+    // 所有运行日志共用一个总读取预算 `MAX_PART_BYTES`，不能每代都吃 256 KiB。
+    const LOG_LABELS: [&str; 9] = [
+        "本轮运行日志",
+        "上一代运行日志",
+        "上2代运行日志",
+        "上3代运行日志",
+        "上4代运行日志",
+        "上5代运行日志",
+        "上6代运行日志",
+        "上7代运行日志",
+        "上8代运行日志",
     ];
+    let mut sources: Vec<(&str, std::path::PathBuf, bool)> =
+        vec![(LOG_LABELS[0], logger.current_path(), true)];
+    let gens = logger.retain_generations().min(LOG_LABELS.len() - 1);
+    for (gen, label) in LOG_LABELS.iter().enumerate().take(gens + 1).skip(1) {
+        sources.push((*label, logger.generation_path(gen), true));
+    }
+    sources.push(("崩溃现场", logger.crash_path(), false));
+    sources.push(("系统日志（上次异常启动时采集）", logger.event_path(), false));
     // macOS 的崩溃报告是**另一份**文件（`-crashreports.log`），不并进 `-events.log`：
     // 两种证据混在一起，读的人会以为是同一件事。这里按平台补一条来源。
     #[cfg(target_os = "macos")]
     sources.push((
         "macOS 崩溃报告（上次异常启动时采集）",
         logger.crashreports_path(),
+        false,
     ));
     // 主日志盘坏掉时 `crash_note` 会退到 `%TEMP%`：那份文件不在 logs/ 下，过去诊断包
     // 完全看不见它 ⇒ "兜底写成功了"仍然表现为"一个字都没有"。有就一并收进来。
     let fallback = logger.fallback_crash_path();
     if fallback.is_file() {
-        sources.push(("崩溃现场（%TEMP% 兜底）", fallback));
+        sources.push(("崩溃现场（%TEMP% 兜底）", fallback, false));
     }
     let mut parts: Vec<(&str, String)> = Vec::with_capacity(sources.len());
     let mut files = 0usize;
-    for (label, path) in sources {
+    let mut log_budget = MAX_PART_BYTES;
+    for (label, path, is_log) in sources {
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 files += 1;
-                parts.push((label, tail_bytes(&text, MAX_PART_BYTES)));
+                let cap = if is_log {
+                    // 按实际内容长度扣预算：当前代很短时，剩下的预算留给旧代。
+                    let cap = log_budget.min(text.len());
+                    log_budget = log_budget.saturating_sub(cap);
+                    cap
+                } else {
+                    MAX_PART_BYTES
+                };
+                parts.push((label, tail_bytes(&text, cap)));
             }
             Err(_) => parts.push((label, format!("（没有这份文件：{}）\n", path.display()))),
         }
@@ -695,5 +750,27 @@ mod tests {
                 .any(|(c, n)| c == "FRIEND_ANCHOR_UNANCHORED" && *n == 1),
             "FRIEND_ANCHOR_* 也必须进表"
         );
+    }
+
+    /// 诊断包摘要里的「原始行 / 去重后行 / 重复计数」必须把 `LOG_REPEAT` 计回去。
+    #[test]
+    fn bundle_summary_counts_log_repeat_back_to_raw_lines() {
+        let logger = logger_at("rep");
+        for _ in 0..4 {
+            logger.info("test", "same");
+        }
+        logger.flush_aggregates();
+        let body = std::fs::read_to_string(logger.current_path()).unwrap();
+        let (text, _) = bundle_text(
+            &logger,
+            &[("本轮运行日志", body)],
+            "2026-12-07 00:00:00",
+            None,
+        );
+        assert!(
+            text.contains("日志行数: 原始 5 / 去重后 2 / 重复计数 3"),
+            "4 次出现 = 正文 1 + 汇总 1，原始 5 行、重复 3；实际：{text}"
+        );
+        remove_own_tree(logger.log_dir().parent().unwrap());
     }
 }

@@ -918,15 +918,42 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
         };
         let mesh_ttl = match decision {
             ForwardDecision::Drop(reason) => {
-                if crate::logging::log_throttled("gossip_mesh_drop_log", 5_000) {
-                    state.logger.warn(
-                        "gossip",
-                        format!(
-                            "code=GOSSIP_MESH_DROP kind={:?} sender={} msg={} reason={reason:?} \
-                             ttl={} —— 网格层判定丢弃，本机不消费",
-                            env.kind, env.sender_id, env.message_id, env.ttl
-                        ),
-                    );
+                // Presence 的 Duplicate 是 gossip 多路径广播的**常态**（同一节点通告从多条
+                // 路径到达），不是故障 ⇒ 每 `log.presence_dup_sample_ms`（默认 10 分钟）
+                // 最多一条汇总，带 `suppressed=N`。其余 reason（TTL 等）与 Chat/Group 的
+                // Duplicate（可能意味着重复投递）保持原样，不一起降级。
+                let presence_dup =
+                    reason == DropReason::Duplicate && matches!(env.kind, GossipKind::Presence);
+                let allowed = if presence_dup {
+                    crate::logging::log_throttled_counted(
+                        "gossip_mesh_drop_presence_dup",
+                        state.logger.policy().presence_dup_sample_ms,
+                    )
+                } else if crate::logging::log_throttled("gossip_mesh_drop_log", 5_000) {
+                    Some(0)
+                } else {
+                    None
+                };
+                if let Some(suppressed) = allowed {
+                    if presence_dup {
+                        state.logger.warn(
+                            "gossip",
+                            format!(
+                                "code=GOSSIP_MESH_DROP kind={:?} sender={} msg={} reason={reason:?} \
+                                 ttl={} suppressed={suppressed} —— 网格层判定丢弃，本机不消费",
+                                env.kind, env.sender_id, env.message_id, env.ttl
+                            ),
+                        );
+                    } else {
+                        state.logger.warn(
+                            "gossip",
+                            format!(
+                                "code=GOSSIP_MESH_DROP kind={:?} sender={} msg={} reason={reason:?} \
+                                 ttl={} —— 网格层判定丢弃，本机不消费",
+                                env.kind, env.sender_id, env.message_id, env.ttl
+                            ),
+                        );
+                    }
                 }
                 if reason == DropReason::Duplicate
                     && matches!(env.kind, GossipKind::Chat | GossipKind::Group)

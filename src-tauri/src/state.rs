@@ -2236,6 +2236,23 @@ fn prune_content_pull(map: &mut HashMap<String, i64>, now: i64) {
     }
 }
 
+/// 构造 `AppState` 并启动日志重复归并的快照线程。
+///
+/// 线程每 `log.aggregate_bucket_ms`（默认 30 秒）把 `code=LOG_REPEAT` 待写汇总落盘；
+/// 硬杀最多丢一个窗口的重复计数（正文行在首次出现时已经写盘）。
+fn spawn_state_and_log_flusher(app: AppState) -> Arc<AppState> {
+    let state = Arc::new(app);
+    let st = state.clone();
+    let interval = st.logger.policy().aggregate_bucket_ms.max(1_000) as u64;
+    let _ = std::thread::Builder::new()
+        .name("gosslan-log-agg".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(interval));
+            st.logger.flush_aggregates();
+        });
+    state
+}
+
 impl AppState {
     /// 登记「**我**要这个 cid 的字节」—— `request_content` / `request_content_by_cid` 发送前调用。
     ///
@@ -2449,10 +2466,51 @@ impl AppState {
             &log_stem,
             dev_fingerprint,
         );
+        // 日志策略：阈值从 settings 读一次并注入（表里没有的键用默认值，**不写回表**）。
+        let log_policy = crate::logging::LogPolicy::from_settings(|k| db::get_setting(&conn, k));
+        logger.set_policy(log_policy);
+        // 首次升级到新日志格式：把旧格式运行日志**改名归档**（不改内容、不删除）。
+        // 只做一次，用 `settings.log.format=2` 记住；改名失败不阻塞启动，下次再试。
+        //
+        // 归档必须排在 `seed_previous_run` 之前（否则旧格式会被当成上一轮读进来），
+        // 但**提示日志**要排在 `seed_previous_run` 之后（本轮第一条日志不能早于接线点）。
+        let mut archive_info: Option<String> = None;
+        let mut archive_warn: Option<String> = None;
+        if db::get_setting(&conn, "log.format").as_deref() != Some("2") {
+            match crate::logging::archive_legacy_logs(
+                &crate::logging::log_dir_in(&app_data),
+                &log_stem,
+            ) {
+                Ok(n) => match db::set_setting(&conn, "log.format", "2") {
+                    Ok(()) if n > 0 => {
+                        archive_info = Some(format!(
+                            "code=LOG_LEGACY_ARCHIVED files={n} —— 旧格式日志已改名归档（内容未改、未删除），新日志从空开始"
+                        ))
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        archive_warn = Some(format!(
+                            "code=LOG_FORMAT_MARK_FAILED err={e} —— 下次启动会再次尝试归档旧日志（不阻塞启动）"
+                        ))
+                    }
+                },
+                Err(e) => {
+                    archive_warn = Some(format!(
+                        "code=LOG_LEGACY_ARCHIVE_FAILED err={e} —— 旧文件未删除、未改写；下次启动再试"
+                    ))
+                }
+            }
+        }
         // 把上一轮留在盘上的记录读进内存环：get_logs 只读内存，不补这一步，
         // 崩溃重启后界面里看不见刚发生的那次故障。
         // 必须紧跟 Logger::new、排在本轮第一条日志之前；接线点只许一处。
         let seeded = logger.seed_previous_run();
+        if let Some(msg) = archive_info {
+            logger.info("boot", msg);
+        }
+        if let Some(msg) = archive_warn {
+            logger.warn("boot", msg);
+        }
         if seeded > 0 {
             logger.info(
                 "boot",
@@ -2796,7 +2854,7 @@ impl AppState {
             None
         };
 
-        Ok(Arc::new(AppState {
+        Ok(spawn_state_and_log_flusher(AppState {
             app,
             db: DbLock::new(conn),
             file_service: crate::network::transport::FileService::new(

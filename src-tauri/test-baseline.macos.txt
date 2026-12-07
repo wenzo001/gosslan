@@ -728,6 +728,7 @@ device_auth::device_auth_tests::share_receipt_endpoint_must_be_same_origin_https
 device_auth::device_auth_tests::sign_with_binding_rejects_corrupt_secret
 diagnostics::tests::bundle_covers_the_three_files_and_says_what_is_missing
 diagnostics::tests::bundle_header_aggregates_error_codes_top_down
+diagnostics::tests::bundle_summary_counts_log_repeat_back_to_raw_lines
 diagnostics::tests::bundle_takes_the_tail_not_the_whole_file
 diagnostics::tests::gossip_trust_codes_are_aggregatable
 diagnostics::tests::redact_keeps_the_triage_signal
@@ -818,6 +819,8 @@ logging::tests::diag_delivery_puts_failures_first_and_keeps_high_freq_success_in
 logging::tests::diag_fold_table_is_bounded_by_restarting_not_growing
 logging::tests::diag_folds_only_on_identical_text_in_the_same_second
 logging::tests::diag_warn_and_error_are_never_folded
+logging::tests::dial_fail_throttle_is_per_endpoint_and_recoverable
+logging::tests::different_keys_are_not_merged
 logging::tests::disk_full_is_classified_into_a_stable_code_and_others_are_not
 logging::tests::disk_write_failure_is_counted_and_noted_in_memory
 logging::tests::exit_marker_lets_next_run_read_previous_as_clean_and_absence_as_abnormal
@@ -829,6 +832,7 @@ logging::tests::format_utc_epoch_and_known_dates
 logging::tests::fresh_install_writes_no_verdict_while_a_foreign_bootstrap_reads_as_handoff
 logging::tests::fresh_installer_marker_never_masks_a_real_crash
 logging::tests::fresh_installer_marker_turns_silent_kill_into_updater
+logging::tests::gossip_mesh_drop_key_ignores_msg_but_keeps_reason
 logging::tests::hang_lines_do_not_change_exit_classification
 logging::tests::installer_marker_cannot_mask_a_run_that_started_after_it
 logging::tests::installer_marker_does_not_mask_early_exit_after_install
@@ -839,6 +843,7 @@ logging::tests::installer_takeover_cannot_mask_a_real_crash
 logging::tests::installer_takeover_line_is_updater_not_silent_kill
 logging::tests::installer_takeover_on_disk_is_read_as_updater_at_boot
 logging::tests::last_seen_ignores_this_runs_bootstrap_written_after_the_try_line
+logging::tests::legacy_logs_are_archived_byte_identically_and_never_read
 logging::tests::log_and_crash_files_are_owner_only
 logging::tests::log_dir_is_tightened_at_startup_and_covers_stale_logs
 logging::tests::log_verdict_and_report_share_one_window_for_the_previous_run
@@ -848,8 +853,10 @@ logging::tests::logger_clear_empties_memory_but_leaves_a_marker
 logging::tests::logger_memory_ring_buffer_is_bounded
 logging::tests::logger_persists_to_file_and_rotates
 logging::tests::next_runs_bootstrap_line_does_not_swallow_the_previous_exit
+logging::tests::noisy_presence_and_dial_logs_shrink_by_at_least_ninety_percent
 logging::tests::non_diag_info_is_not_folded
 logging::tests::only_the_panic_target_writes_a_crash_block
+logging::tests::panic_flushes_repeat_summaries_before_crash_block
 logging::tests::panic_note_from_the_independent_channel_is_classified_as_panic
 logging::tests::parse_log_line_roundtrips_and_rejects_foreign_or_malformed_lines
 logging::tests::parse_panic_line_accepts_logger_context_shape
@@ -863,6 +870,7 @@ logging::tests::previous_run_report_marks_webview_create_timeout_as_env
 logging::tests::previous_run_seed_is_bounded_and_keeps_the_newest_lines
 logging::tests::previous_run_seed_is_wired_at_startup
 logging::tests::previous_run_seed_writes_nothing_to_disk_however_many_times_it_is_called
+logging::tests::previous_run_stats_count_log_repeat_back_to_raw_lines
 logging::tests::real_crash_file_hang_and_periodic_diag_do_not_mask_exit
 logging::tests::real_enospc_is_classified_as_disk_full
 logging::tests::rel_to_src_is_separator_independent
@@ -872,6 +880,8 @@ logging::tests::ring_only_reaches_the_panel_but_never_the_file
 logging::tests::rotate_log_file_falls_back_to_truncation_when_rename_cannot_happen
 logging::tests::rotate_log_file_moves_the_old_content_aside
 logging::tests::rotated_logs_keep_owner_only_permissions
+logging::tests::rotation_flushes_pending_repeat_summaries
+logging::tests::same_key_repeats_collapse_into_one_body_and_one_summary
 logging::tests::startup_marker_carries_the_run_id
 logging::tests::the_wall_clock_has_two_names_max
 logging::tests::the_wall_clock_matcher_catches_a_new_copy

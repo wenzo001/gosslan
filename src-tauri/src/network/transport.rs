@@ -576,6 +576,16 @@ pub async fn spawn(
                             .await
                             {
                                 DialOutcome::Connected => {
+                                    let fail_key = format!("routed_dial_fail:{addr}");
+                                    if crate::logging::clear_dial_fail(&fail_key) {
+                                        state.logger.info(
+                                            "routed",
+                                            format!(
+                                                "code=ROUTED_DIAL_RECOVERED peer={} ep={addr} —— 端点从失败转为成功",
+                                                ep.display_id()
+                                            ),
+                                        );
+                                    }
                                     state.logger.info(
                                         "routed",
                                         format!("已连上 peer={} ep={addr}", ep.display_id()),
@@ -585,16 +595,25 @@ pub async fn spawn(
                                 DialOutcome::AlreadyConnected
                                 | DialOutcome::AlreadyDialing
                                 | DialOutcome::DialBusy => {}
-                                // 死端点每 10s 拨一轮 ⇒ 不节流就是刷屏（闪退取证第 4 项：
-                                // 127.0.0.1:60012 失败刷屏）。与 LAN 侧 `lan_dial_fail`
-                                // 同一口径：30s 一条，具名码可检索。
+                                // 死端点每 10s 拨一轮 ⇒ 按**端点** 5 分钟一条汇总，
+                                // 带 `failures=N` 与 `last_error`。以前是全局 30 秒节流，
+                                // 多个端点同时失败时只会记最先失败的那一个。
                                 DialOutcome::Failed(e) => {
-                                    if log_throttled("routed_dial_fail", 30_000) {
+                                    let policy = state.logger.policy();
+                                    let fail_key = format!("routed_dial_fail:{addr}");
+                                    if let Some(suppressed) =
+                                        crate::logging::log_throttled_counted_dial(
+                                            &fail_key,
+                                            policy.dial_fail_sample_ms,
+                                            policy.dial_fail_max_endpoints,
+                                        )
+                                    {
                                         state.logger.warn(
                                             "routed",
                                             format!(
-                                                "code=ROUTED_DIAL_FAILED 拨号未成功 peer={} ep={addr}：{e}",
-                                                ep.display_id()
+                                                "code=ROUTED_DIAL_FAILED peer={} ep={addr} failures={} last_error={e}",
+                                                ep.display_id(),
+                                                suppressed.saturating_add(1)
                                             ),
                                         );
                                     }

@@ -196,6 +196,101 @@ impl Level {
     }
 }
 
+/// 日志策略：阈值不写死在代码里，启动时从 `settings` 表读一次，由 `AppState` 注入。
+///
+/// 表里没有的键用这里的默认值（**不写回表**）：这样用户升级后不需要迁移，
+/// 想调阈值时手工插入一行即可。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogPolicy {
+    /// Presence 的 `GOSSIP_MESH_DROP reason=Duplicate` 汇总间隔（默认 10 分钟）。
+    pub presence_dup_sample_ms: i64,
+    /// 拨号失败按端点的汇总间隔（默认 5 分钟）。
+    pub dial_fail_sample_ms: i64,
+    /// 拨号失败端点键上限（默认 64，超限淘汰最旧）。
+    pub dial_fail_max_endpoints: usize,
+    /// 重复归并的时间桶 / 快照间隔（默认 30 秒）。
+    pub aggregate_bucket_ms: i64,
+    /// 重复归并的键上限（默认 256，超限淘汰最旧）。
+    pub aggregate_max_keys: usize,
+    /// 单个日志文件轮转字节数（默认 512 KiB）。
+    pub rotate_bytes: u64,
+    /// 保留的旧日志代数（默认 2 代）。
+    pub retain_generations: usize,
+}
+
+impl Default for LogPolicy {
+    fn default() -> Self {
+        Self {
+            presence_dup_sample_ms: 10 * 60 * 1000,
+            dial_fail_sample_ms: 5 * 60 * 1000,
+            dial_fail_max_endpoints: 64,
+            aggregate_bucket_ms: 30_000,
+            aggregate_max_keys: 256,
+            rotate_bytes: MAX_LOG_FILE_BYTES,
+            retain_generations: 2,
+        }
+    }
+}
+
+impl LogPolicy {
+    /// 从 settings 读取（只读、不写回）。解析失败或缺失一律回落到默认值。
+    pub fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
+        let d = Self::default();
+        let num = |key: &str| get(key).and_then(|v| v.trim().parse::<i64>().ok());
+        let uns = |key: &str| get(key).and_then(|v| v.trim().parse::<u64>().ok());
+        Self {
+            presence_dup_sample_ms: num("log.presence_dup_sample_ms")
+                .filter(|v| *v >= 1_000)
+                .unwrap_or(d.presence_dup_sample_ms),
+            dial_fail_sample_ms: num("log.dial_fail_sample_ms")
+                .filter(|v| *v >= 1_000)
+                .unwrap_or(d.dial_fail_sample_ms),
+            dial_fail_max_endpoints: uns("log.dial_fail_max_endpoints")
+                .map(|v| v.clamp(1, 4096) as usize)
+                .unwrap_or(d.dial_fail_max_endpoints),
+            aggregate_bucket_ms: num("log.aggregate_bucket_ms")
+                .filter(|v| *v >= 1_000)
+                .unwrap_or(d.aggregate_bucket_ms),
+            aggregate_max_keys: uns("log.aggregate_max_keys")
+                .map(|v| v.clamp(1, 4096) as usize)
+                .unwrap_or(d.aggregate_max_keys),
+            rotate_bytes: uns("log.rotate_bytes")
+                .filter(|v| *v >= 16 * 1024)
+                .unwrap_or(d.rotate_bytes),
+            retain_generations: uns("log.retain_generations")
+                .map(|v| v.min(8) as usize)
+                .unwrap_or(d.retain_generations),
+        }
+    }
+}
+
+/// 一条正在归并的重复行。
+#[derive(Clone, Debug)]
+struct RepeatAggregate {
+    /// 第一次出现时写下的完整行（含指纹、时间戳、级别、target 与消息）。
+    line: String,
+    level: Level,
+    target: String,
+    /// 本轮聚合窗口内第一次 / 最后一次出现的时刻。
+    first_ms: i64,
+    last_ms: i64,
+    /// 正文行之后再次出现的次数（不含第一次正文）。
+    repeats: u64,
+    /// 当前时间桶起点。
+    bucket_start: i64,
+}
+
+/// 一条待落盘的 `LOG_REPEAT` 汇总。
+#[derive(Clone, Debug)]
+struct RepeatSummary {
+    line: String,
+    level: Level,
+    target: String,
+    first_ms: i64,
+    last_ms: i64,
+    repeats: u64,
+}
+
 /// 单条日志（序列化给前端）。
 #[derive(Clone, Serialize, Debug)]
 pub struct LogEntry {
@@ -206,6 +301,15 @@ pub struct LogEntry {
     /// 子系统名（transport / lan / routed / mesh / friend …）。
     pub target: String,
     pub message: String,
+    /// 这条来自 `code=LOG_REPEAT` 汇总时，被归并掉的重复次数（普通行为 0）。
+    ///
+    /// 读取端据此把「原始出现次数」还原成 `repeat + 1`，而不是把汇总行当成一条新事件。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub repeat: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// 崩溃现场文件的**独立**写入通道 —— 不依赖 `AppState`、不依赖 `Logger` 已经建好。
@@ -620,6 +724,12 @@ pub struct Logger {
     file_syncs: std::sync::atomic::AtomicU64,
     /// 上一轮的结构化报告：`seed_previous_run` 算一次，命令只 clone。
     previous_report: OnceLock<PreviousRunReport>,
+    /// 运行期日志策略（启动时由 `AppState` 注入；测试与注入前用默认值）。
+    policy: Mutex<LogPolicy>,
+    /// 按事件模板归并的重复行：键 → 聚合状态。
+    aggregates: Mutex<HashMap<String, RepeatAggregate>>,
+    /// 正在写汇总（防止汇总行自己再触发归并/轮转 flush 递归）。
+    aggregate_flushing: std::sync::atomic::AtomicBool,
 }
 
 /// 这个 IO 错误是不是"盘满"类。
@@ -856,21 +966,114 @@ pub(crate) fn classify_write_failure(e: &std::io::Error) -> Option<&'static str>
 /// 吞掉、计数照样清零 ⇒ **512KB 上限被静默废掉** ⇒ 日志无限长 ⇒ 迟早把盘写满。
 ///
 /// 现在：改名失败就**截断当前文件**（丢这一窗历史，但保证有上界）。
+#[cfg(test)]
 fn rotate_log_file(path: &std::path::Path, old_path: &std::path::Path) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(old_path);
-    match std::fs::rename(path, old_path) {
+    rotate_log_generations(path, &[old_path.to_path_buf()])
+}
+
+/// 按代数轮转：`generations` 从第 1 代（最新）到最旧。
+///
+/// 最旧一代先删，再逐代后移，最后把当前文件挪成第 1 代。第 1 代改名失败时
+/// **截断当前文件**（保证有上界），与 [`rotate_log_file`] 的兜底同一口径。
+/// `generations` 为空 ⇒ 直接截断当前文件（不保留旧代）。
+fn rotate_log_generations(path: &std::path::Path, generations: &[PathBuf]) -> std::io::Result<()> {
+    let truncate = || -> std::io::Result<()> {
+        let f = std::fs::OpenOptions::new().write(true).open(path)?;
+        f.set_len(0)
+    };
+    let Some(first) = generations.first() else {
+        return truncate();
+    };
+    if let Some(oldest) = generations.last() {
+        let _ = std::fs::remove_file(oldest);
+    }
+    for i in (0..generations.len().saturating_sub(1)).rev() {
+        let _ = std::fs::rename(&generations[i], &generations[i + 1]);
+    }
+    match std::fs::rename(path, first) {
         Ok(()) => Ok(()),
-        Err(rename_err) => {
-            // 截断兜底：文件自己总该可写（否则写日志早就失败了）。
-            match std::fs::OpenOptions::new().write(true).open(path) {
-                Ok(f) => {
-                    f.set_len(0)?;
-                    Ok(())
-                }
-                Err(_) => Err(rename_err),
-            }
+        Err(rename_err) => match truncate() {
+            Ok(()) => Ok(()),
+            Err(_) => Err(rename_err),
+        },
+    }
+}
+
+/// 首次升级到新日志格式时，把旧格式日志**改名归档**：
+/// `<原文件名>.legacy-<YYYYMMDD-HHMMSS>`（同目录、内容逐字节不变、不删除）。
+///
+/// 只认 `<stem>.…log` 这一类运行日志；崩溃现场 / 事件快照 / macOS 崩溃报告
+/// （`-crash.log` / `-events.log` / `-crashreports.log`）保持原路径原行为。
+/// 返回改名成功的文件数；任何一个改名失败都返回 `Err`，让调用方**不写完成标记**，
+/// 下次启动再试（失败的文件原样留在盘上）。
+pub(crate) fn archive_legacy_logs(dir: &std::path::Path, stem: &str) -> Result<usize, String> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(0);
+    };
+    let prefix = format!("{stem}.");
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".log") {
+            continue;
+        }
+        if name.contains(".legacy-")
+            || name.contains("-crash")
+            || name.contains("-events")
+            || name.contains("-crashreports")
+        {
+            continue;
+        }
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            files.push(path);
         }
     }
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let stamp = legacy_stamp(now_ms());
+    let mut errors: Vec<String> = Vec::new();
+    let mut renamed = 0usize;
+    for path in files {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let target = unique_legacy_target(dir, name, &stamp);
+        match std::fs::rename(&path, &target) {
+            Ok(()) => renamed += 1,
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if errors.is_empty() {
+        Ok(renamed)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// 归档后缀用的时间戳：`YYYYMMDD-HHMMSS`（UTC，与日志行同口径）。
+fn legacy_stamp(ms: i64) -> String {
+    let text = format_utc(ms);
+    text.replace(['-', ':'], "").replace(' ', "-")
+}
+
+/// 归档目标名；同秒重复启动时追加 `-N` 避免互相覆盖。
+fn unique_legacy_target(dir: &std::path::Path, name: &str, stamp: &str) -> PathBuf {
+    let base = format!("{name}.legacy-{stamp}");
+    let first = dir.join(&base);
+    if !first.exists() {
+        return first;
+    }
+    for n in 1..=999u32 {
+        let candidate = dir.join(format!("{base}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{base}-{}", now_ms()))
 }
 
 /// 上一轮是怎么结束的。**判定依据是"缺席"**：进程被 `kill -9`、OOM killer、
@@ -970,6 +1173,12 @@ pub struct PreviousRunReport {
     pub reason: Option<String>,
     pub crash_log: String,
     pub log_dir: String,
+    /// 上一轮运行日志里的**物理行数**（`seed_previous_run` 读取的尾部窗口）。
+    pub log_physical_lines: u64,
+    /// 把 `LOG_REPEAT` 的 `repeat` 计回去之后的原始行数。
+    pub log_raw_lines: u64,
+    /// `LOG_REPEAT` 汇总覆盖的重复次数总和。
+    pub log_repeat_count: u64,
 }
 
 impl Default for PreviousRunReport {
@@ -987,6 +1196,9 @@ impl Default for PreviousRunReport {
             reason: None,
             crash_log: String::new(),
             log_dir: String::new(),
+            log_physical_lines: 0,
+            log_raw_lines: 0,
+            log_repeat_count: 0,
         }
     }
 }
@@ -1399,11 +1611,13 @@ pub fn build_previous_run_report_with(
             report.ble_suspect = hang_ble_suspect(op);
         }
     }
+    // 数 panic 条数时把 `LOG_REPEAT` 的 repeat 计回去：一条汇总代表 `repeat + 1` 次原始出现。
     report.recent_panic_count = run
         .iter()
         .filter(|l| l.contains("panic @ "))
-        .count()
-        .min(u32::MAX as usize) as u32;
+        .map(|l| 1u64.saturating_add(repeat_count_of_line(l).unwrap_or(0)))
+        .fold(0u64, |a, b| a.saturating_add(b))
+        .min(u32::MAX as u64) as u32;
     report
 }
 
@@ -1673,6 +1887,9 @@ impl Logger {
             file_opens: std::sync::atomic::AtomicU64::new(0),
             file_syncs: std::sync::atomic::AtomicU64::new(0),
             previous_report: OnceLock::new(),
+            policy: Mutex::new(LogPolicy::default()),
+            aggregates: Mutex::new(HashMap::new()),
+            aggregate_flushing: std::sync::atomic::AtomicBool::new(false),
         };
         // 把路径交给独立写入器（若 bootstrap 更早绑过，这条就是 no-op；只认第一次）
         bind_crash_file(&logger.crash_path());
@@ -1753,6 +1970,8 @@ impl Logger {
     /// 与"缺席推断"分别接住。
     pub fn write_exit_marker(&self) {
         use std::io::Write;
+        // 正常退出前把还没落盘的重复计数补成汇总行：否则最后一次快照之后的重复会丢。
+        self.flush_aggregates();
         let _ = create_private_dir(&self.dir);
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -1848,13 +2067,151 @@ impl Logger {
             level: Level::Info.as_str().to_string(),
             target: target.to_string(),
             message,
+            repeat: 0,
         });
         while q.len() > MAX_MEM_LOGS {
             q.pop_front();
         }
     }
 
-    /// 记录一条日志：diag 同秒折叠 → 进内存 buffer → debug 下打 stderr → 落盘。
+    /// 计算去重键：带 `code=` 的行按 code 的稳定维度，其余回退到"去掉时间戳后的整行"。
+    ///
+    /// `GOSSIP_MESH_DROP` 的 `msg` / `ttl` 每次都可能不同，但它们不影响"这是同一类
+    /// 网格丢弃"这件事；`kind+reason+sender` 才是稳定维度。其它 code 目前没有经过
+    /// 证明的稳定维度，宁可逐字比较整行，也不把不同错误误并成一条。
+    fn dedup_key(&self, level: Level, target: &str, message: &str) -> String {
+        if let Some(code) = code_token(message) {
+            if code == "GOSSIP_MESH_DROP" {
+                let kind = field_value(message, "kind").unwrap_or("-");
+                let reason = field_value(message, "reason").unwrap_or("-");
+                let sender = field_value(message, "sender").unwrap_or("-");
+                return format!(
+                    "code=GOSSIP_MESH_DROP kind={kind} reason={reason} sender={sender}"
+                );
+            }
+        }
+        format!(
+            "{} {} [{}] {}",
+            self.fingerprint,
+            level.as_str(),
+            target,
+            message
+        )
+    }
+
+    /// 归并决策：返回（待落盘汇总，是否照常写当前正文行）。
+    ///
+    /// - 首次出现：写正文（崩溃时正文已在盘上），登记聚合；
+    /// - 同键重复：只累加计数，不写盘（时间桶到点或周期快照时写汇总）；
+    /// - 键太多：淘汰最旧键，把它欠的汇总先写掉。
+    fn dedup_plan(
+        &self,
+        ts: i64,
+        level: Level,
+        target: &str,
+        message: &str,
+    ) -> (Vec<RepeatSummary>, bool) {
+        let policy = self.policy();
+        let key = self.dedup_key(level, target, message);
+        let line = format!(
+            "{} {} {} [{}] {}",
+            self.fingerprint,
+            format_utc(ts),
+            level.as_str(),
+            target,
+            message
+        );
+        let mut summaries: Vec<RepeatSummary> = Vec::new();
+        let mut write_body = false;
+        let mut map = self.aggregates.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(&key) {
+            Some(entry) => {
+                entry.repeats = entry.repeats.saturating_add(1);
+                entry.last_ms = ts;
+                if ts.saturating_sub(entry.bucket_start) >= policy.aggregate_bucket_ms {
+                    summaries.push(summary_of(entry));
+                    entry.repeats = 0;
+                    entry.first_ms = ts;
+                    entry.last_ms = ts;
+                    entry.bucket_start = ts;
+                }
+            }
+            None => {
+                let cap = policy.aggregate_max_keys.max(1);
+                while map.len() >= cap {
+                    let Some(old_key) = map
+                        .iter()
+                        .min_by_key(|(_, e)| e.last_ms)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    if let Some(old) = map.remove(&old_key) {
+                        if old.repeats > 0 {
+                            summaries.push(summary_of(&old));
+                        }
+                    }
+                }
+                map.insert(
+                    key,
+                    RepeatAggregate {
+                        line,
+                        level,
+                        target: target.to_string(),
+                        first_ms: ts,
+                        last_ms: ts,
+                        repeats: 0,
+                        bucket_start: ts,
+                    },
+                );
+                write_body = true;
+            }
+        }
+        (summaries, write_body)
+    }
+
+    /// 把当前所有待写汇总落盘（周期快照 / panic / 正常退出 / 轮转共用）。
+    pub fn flush_aggregates(&self) {
+        let now = now_ms();
+        let policy = self.policy();
+        let mut summaries: Vec<RepeatSummary> = Vec::new();
+        {
+            let mut map = self.aggregates.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in map.values_mut() {
+                if entry.repeats > 0 {
+                    summaries.push(summary_of(entry));
+                    entry.repeats = 0;
+                    entry.first_ms = now;
+                    entry.last_ms = now;
+                    entry.bucket_start = now;
+                } else if now.saturating_sub(entry.bucket_start) >= policy.aggregate_bucket_ms {
+                    entry.bucket_start = now;
+                }
+            }
+        }
+        if !summaries.is_empty() {
+            self.write_summaries(&summaries);
+        }
+    }
+
+    /// 写汇总行：`code=LOG_REPEAT repeat=N first=HH:MM:SS last=HH:MM:SS <原始整行>`。
+    ///
+    /// 汇总行直接走 [`Logger::append_file`]（不再经过归并）。只写盘、不进内存环：
+    /// 内存环保留的是每一次原始出现（界面/诊断面板的可见性不受归并影响）。
+    fn write_summaries(&self, summaries: &[RepeatSummary]) {
+        let prev = self.aggregate_flushing.swap(true, Ordering::SeqCst);
+        for s in summaries {
+            let msg = render_repeat_message(s);
+            let ts = now_ms();
+            if let Err(reason) = self.append_file(ts, s.level, &s.target, &msg) {
+                self.write_fails.fetch_add(1, Ordering::Relaxed);
+                self.note_degraded_once(&reason);
+            }
+        }
+        self.aggregate_flushing.store(prev, Ordering::SeqCst);
+    }
+
+    /// 记录一条日志：diag 同秒折叠 → 重复归并 → 进内存 buffer → debug 下打 stderr → 落盘。
     ///
     /// 返回 `true` = 非 panic 目标；panic 目标则返回崩溃块是否真的写入。
     fn log(&self, level: Level, target: &str, message: String) -> bool {
@@ -1877,6 +2234,22 @@ impl Logger {
             return true;
         }
 
+        // 0b) **按事件模板的重复归并**（`code=LOG_REPEAT`）。
+        //     panic 行不归并：它是现场里唯一的那句定位证据，必须逐字落盘。
+        //     汇总行自己走 `write_summaries`（`append_file` 直写），不会再进这里。
+        //
+        //     ⚠️ 归并只影响**落盘**，不折内存环：界面/诊断面板仍能看到每一次出现
+        //     （warn/error 更是一条都不能少，见 `diag_warn_and_error_are_never_folded`）。
+        let write_body = if target != "panic" {
+            let (summaries, write_body) = self.dedup_plan(ts, level, target, &message);
+            if !summaries.is_empty() {
+                self.write_summaries(&summaries);
+            }
+            write_body
+        } else {
+            true
+        };
+
         // 1) 内存 ring buffer（有界，防无限增长）
         {
             let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -1885,6 +2258,7 @@ impl Logger {
                 level: level.as_str().to_string(),
                 target: target.to_string(),
                 message: message.clone(),
+                repeat: 0,
             });
             while q.len() > MAX_MEM_LOGS {
                 q.pop_front();
@@ -1946,10 +2320,13 @@ impl Logger {
         }
 
         // 3) 落盘（追加写，超限轮转）。失败静默：日志本身不能反过来拖垮主流程。
-        if let Err(reason) = self.append_file(ts, level, target, &message) {
-            // 失败必须可见：计数 + 第一次进内存环（不再走 log()，否则会重试落盘形成回环）。
-            self.write_fails.fetch_add(1, Ordering::Relaxed);
-            self.note_degraded_once(&reason);
+        //    重复行只累加计数、不再写盘（正文在首次出现时已经落盘）。
+        if write_body {
+            if let Err(reason) = self.append_file(ts, level, target, &message) {
+                // 失败必须可见：计数 + 第一次进内存环（不再走 log()，否则会重试落盘形成回环）。
+                self.write_fails.fetch_add(1, Ordering::Relaxed);
+                self.note_degraded_once(&reason);
+            }
         }
 
         // 4) **崩溃那一条额外单独落盘**。
@@ -1966,6 +2343,8 @@ impl Logger {
         // 钩子点就是 panic 钩子那条 `logger.error("panic", …)`（见 lib.rs），本模块零侵入：
         // 不改钩子、不改调用方，因此不碰任何正在别处改动的文件。
         if target == "panic" {
+            // 先补完所有待写汇总，再写崩溃块：崩溃块与汇总行都不许因为 panic 丢。
+            self.flush_aggregates();
             self.write_crash_block(ts, &message)
         } else {
             true
@@ -2002,7 +2381,13 @@ impl Logger {
             self.sink_bytes.store(0, Ordering::Relaxed);
         }
         let _ = std::fs::remove_file(self.current_path());
-        let _ = std::fs::remove_file(self.old_path());
+        for gen in 1..=self.retain_generations() {
+            let _ = std::fs::remove_file(self.generation_path(gen));
+        }
+        self.aggregates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.info(
             "logs",
             "code=LOGS_CLEARED 用户清空了运行日志（内存环 + 当前/上一份文件；崩溃现场文件保留）",
@@ -2012,8 +2397,29 @@ impl Logger {
     pub(crate) fn current_path(&self) -> PathBuf {
         self.dir.join(format!("{}.log", self.stem))
     }
+    /// 第 1 代旧日志（历史命名，保留 `.old.log` 不变）。
     pub(crate) fn old_path(&self) -> PathBuf {
-        self.dir.join(format!("{}.old.log", self.stem))
+        self.generation_path(1)
+    }
+    /// 第 `gen` 代旧日志：1 → `<stem>.old.log`，N≥2 → `<stem>.old.N.log`。
+    pub(crate) fn generation_path(&self, gen: usize) -> PathBuf {
+        if gen <= 1 {
+            self.dir.join(format!("{}.old.log", self.stem))
+        } else {
+            self.dir.join(format!("{}.old.{gen}.log", self.stem))
+        }
+    }
+    /// 当前保留的旧日志代数（由 `LogPolicy` 决定）。
+    pub(crate) fn retain_generations(&self) -> usize {
+        self.policy().retain_generations
+    }
+    /// 注入运行期策略（启动时由 `AppState` 调用；只认一次即可，重复注入覆盖旧值）。
+    pub fn set_policy(&self, policy: LogPolicy) {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+    /// 当前运行期策略。
+    pub fn policy(&self) -> LogPolicy {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// 崩溃现场文件（**不参与轮转**）：`logs/gosslan-crash.log`，多实例是 `gosslan-1-crash.log`。
     pub(crate) fn crash_path(&self) -> PathBuf {
@@ -2226,6 +2632,18 @@ impl Logger {
             target,
             message
         );
+        let policy = self.policy();
+        // 轮转前先把待写汇总落进这一代文件：否则汇总会被切到旧代，读的人对不上正文。
+        // `aggregate_flushing` 防止汇总行自己再触发一次 flush（递归）。
+        if !self.aggregate_flushing.load(Ordering::Relaxed)
+            && self
+                .sink_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(line.len() as u64 + 1)
+                > policy.rotate_bytes
+        {
+            self.flush_aggregates();
+        }
         let path = self.current_path();
         use std::io::Write;
         let wrote = (|| -> std::io::Result<()> {
@@ -2246,20 +2664,23 @@ impl Logger {
                 self.file_opens.fetch_add(1, Ordering::Relaxed);
                 *guard = Some(f);
             }
-            // 惰性轮转：当前文件超限时，把旧内容挪到 `.old.log`（覆盖上一份旧文件）。
+            // 惰性轮转：当前文件超限时，按代数向后挪（默认 2 代旧文件）。
             // ⚠️ 先关句柄再 rename：Windows 下带着打开的文件 rename 会失败。
             let projected = self
                 .sink_bytes
                 .load(Ordering::Relaxed)
                 .saturating_add(line.len() as u64 + 1);
-            if projected > MAX_LOG_FILE_BYTES {
+            if projected > policy.rotate_bytes {
                 *guard = None;
                 // ⚠️ 轮转**不许失败就当成功**（2026-11-19 修）：以前这里是
                 // `let _ = remove_file(old)` + `let _ = rename(...)`，两个错误都被吞掉，
                 // 而计数照样清零 ⇒ Windows 上 `.old.log` 被占用（外部 tail 工具/编辑器/
                 // 诊断包正在读）时，**512KB 上限被静默废掉** ⇒ 日志无限长 ⇒ 迟早把盘写满。
                 // 现在：改名失败就**截断当前文件**（丢这一窗历史，但保证有上界）。
-                match rotate_log_file(&path, &self.old_path()) {
+                let generations: Vec<PathBuf> = (1..=policy.retain_generations)
+                    .map(|i| self.generation_path(i))
+                    .collect();
+                match rotate_log_generations(&path, &generations) {
                     Ok(()) => {
                         self.sink_bytes.store(0, Ordering::Relaxed);
                     }
@@ -2332,6 +2753,7 @@ impl Logger {
             message: format!(
                 "日志落盘已降级：{reason} —— 之后的日志只留在内存环（≤{MAX_MEM_LOGS} 条）里，界面还能看到，文件不再增长。"
             ),
+            repeat: 0,
         });
         while q.len() > MAX_MEM_LOGS {
             q.pop_front();
@@ -2357,7 +2779,13 @@ impl Logger {
         }
         let mut seeded: Vec<LogEntry> = Vec::new();
         let mut pending: Option<LogEntry> = None;
+        let mut physical_lines = 0u64;
+        let mut repeat_count = 0u64;
         for raw in read_tail_lines(&self.current_path(), PREV_RUN_TAIL_BYTES) {
+            physical_lines += 1;
+            if let Some(n) = repeat_count_of_line(&raw) {
+                repeat_count = repeat_count.saturating_add(n);
+            }
             match parse_log_line(&raw, &self.fingerprint) {
                 Some(entry) => {
                     if let Some(prev) = pending.take() {
@@ -2410,6 +2838,7 @@ impl Logger {
                     self.current_path().display(),
                     PREV_RUN_TAIL_BYTES / 1024,
                 ),
+                repeat: 0,
             });
             out.extend(seeded);
         }
@@ -2421,13 +2850,19 @@ impl Logger {
         let installer = installer_evidence_in(&self.dir);
         let boot_now = now_ms();
         // 结构化报告要在剔掉本轮启动行**之前**算：`last_run_slice` 自己按启动行切段。
-        let _ = self.previous_report.set(build_previous_run_report_with(
+        let mut report = build_previous_run_report_with(
             &raw,
             &self.crash_path(),
             &self.dir,
             installer.as_ref(),
             boot_now,
-        ));
+        );
+        // 上一轮运行日志的归并统计：`LOG_REPEAT` 的 `repeat` 在这里计回原始行数。
+        // 这是「上一轮统计里 repeat 被正确还原」的落点，诊断包与界面都读同一份。
+        report.log_physical_lines = physical_lines;
+        report.log_repeat_count = repeat_count;
+        report.log_raw_lines = physical_lines.saturating_add(repeat_count);
+        let _ = self.previous_report.set(report);
         // 跨轮尾窗：**只用于展示**（标题如实写"可能跨多轮"）。判定/级别走下面的
         // `previous_run_native`（上一轮自己的窗口），两者不许混用。
         let mut native: Vec<String> = raw
@@ -2584,6 +3019,7 @@ impl Logger {
                 .to_string(),
                 target: "crash".to_string(),
                 message: body,
+                repeat: 0,
             });
         }
 
@@ -2635,6 +3071,120 @@ pub(crate) fn log_throttled(key: &'static str, min_interval_ms: i64) -> bool {
         _ => {
             m.insert(key, now);
             true
+        }
+    }
+}
+
+/// 计数节流器的单键状态。
+#[derive(Clone, Copy)]
+struct CountedThrottle {
+    /// 最近一次出现（无论是否放行），用于上限淘汰。
+    last_seen_ms: i64,
+    /// 最近一次真正写日志的时刻。
+    last_emit_ms: i64,
+    /// 自上次放行以来被压掉的次数。
+    suppressed: u64,
+}
+
+/// 有界计数节流：同一个 key 每 `interval_ms` 最多放行一次。
+///
+/// 返回 `Some(suppressed)` = 放行，且自上次放行以来又压掉了 `suppressed` 次；
+/// 返回 `None` = 本次压掉。
+///
+/// 与 [`log_throttled`] 的区别：key 可以是动态字符串（按端点/事件维度），
+/// 表有上限（超过淘汰最旧），不会长成"永远只增"的内存洞。
+pub(crate) fn log_throttled_counted(key: &str, interval_ms: i64) -> Option<u64> {
+    log_throttled_counted_limited(key, interval_ms, 256)
+}
+
+/// 同 [`log_throttled_counted`]，但显式指定键上限（拨号端点用 64）。
+pub(crate) fn log_throttled_counted_limited(
+    key: &str,
+    interval_ms: i64,
+    max_keys: usize,
+) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static COUNTED: OnceLock<Mutex<HashMap<String, CountedThrottle>>> = OnceLock::new();
+    let map = COUNTED.get_or_init(|| Mutex::new(HashMap::new()));
+    counted_throttle_apply(map, key, interval_ms, max_keys)
+}
+
+/// 拨号失败端点的计数节流（独立上限，避免和普通日志键互相挤占）。
+///
+/// ⚠️ 必须是**模块级** static：`clear_dial_fail` 要删掉同一个表里的键，
+/// 各自函数内的局部 static 是两份互不相干的表（恢复行会永远不触发）。
+static DIAL_THROTTLE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, CountedThrottle>>,
+> = std::sync::OnceLock::new();
+
+fn dial_throttle_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, CountedThrottle>> {
+    DIAL_THROTTLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn log_throttled_counted_dial(
+    key: &str,
+    interval_ms: i64,
+    max_keys: usize,
+) -> Option<u64> {
+    counted_throttle_apply(dial_throttle_map(), key, interval_ms, max_keys)
+}
+
+/// 端点从失败转成功：清掉失败标记，返回之前是否处于失败状态。
+pub(crate) fn clear_dial_fail(key: &str) -> bool {
+    dial_throttle_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key)
+        .is_some()
+}
+
+fn counted_throttle_apply(
+    map: &Mutex<std::collections::HashMap<String, CountedThrottle>>,
+    key: &str,
+    interval_ms: i64,
+    max_keys: usize,
+) -> Option<u64> {
+    let now = now_ms();
+    let cap = max_keys.max(1);
+    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    // 新键先给旧键腾位置；淘汰依据是"最近一次出现"，不是"最近一次放行"。
+    if !m.contains_key(key) {
+        while m.len() >= cap {
+            let Some(old) = m
+                .iter()
+                .min_by_key(|(_, v)| v.last_seen_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            m.remove(&old);
+        }
+    }
+    match m.get_mut(key) {
+        Some(v) => {
+            v.last_seen_ms = now;
+            if now.saturating_sub(v.last_emit_ms) < interval_ms {
+                v.suppressed = v.suppressed.saturating_add(1);
+                None
+            } else {
+                let suppressed = v.suppressed;
+                v.suppressed = 0;
+                v.last_emit_ms = now;
+                Some(suppressed)
+            }
+        }
+        None => {
+            m.insert(
+                key.to_string(),
+                CountedThrottle {
+                    last_seen_ms: now,
+                    last_emit_ms: now,
+                    suppressed: 0,
+                },
+            );
+            Some(0)
         }
     }
 }
@@ -2896,7 +3446,27 @@ fn read_tail_lines(path: &std::path::Path, max_bytes: u64) -> Vec<String> {
 /// 把一行落盘日志解回 [`LogEntry`]，格式由 [`Logger::append_file`] 决定：
 /// `<fingerprint> <YYYY-MM-DD HH:MM:SS> <level> [<target>] <message>`。
 /// 指纹不符、字段缺失、级别不认识或时间解析不出来都返回 `None`。
+///
+/// `code=LOG_REPEAT` 汇总行会被还原成**它代表的那条正文**（时间戳、级别、target 都取正文），
+/// 并把 `repeat` 计数带回；这样上层统计「原始出现次数」时不会把一条汇总当成一条新事件。
 fn parse_log_line(line: &str, fingerprint: &str) -> Option<LogEntry> {
+    let (outer, message) = parse_log_prefix(line, fingerprint)?;
+    if let Some((repeat, _first, _last, original)) = parse_repeat_message(&message) {
+        let mut inner = parse_log_line(original, fingerprint)?;
+        inner.repeat = repeat.min(u32::MAX as u64) as u32;
+        return Some(inner);
+    }
+    Some(LogEntry {
+        ts: outer.ts,
+        level: outer.level,
+        target: outer.target,
+        message,
+        repeat: 0,
+    })
+}
+
+/// 解析落盘行的外层前缀，返回（时间/级别/target，消息）。
+fn parse_log_prefix(line: &str, fingerprint: &str) -> Option<(LogEntry, String)> {
     let rest = line.strip_prefix(fingerprint)?.strip_prefix(' ')?;
     let mut it = rest.splitn(4, ' ');
     let date = it.next()?;
@@ -2912,12 +3482,84 @@ fn parse_log_line(line: &str, fingerprint: &str) -> Option<LogEntry> {
     if target.is_empty() {
         return None;
     }
-    Some(LogEntry {
-        ts,
-        level: level.to_string(),
-        target: target.to_string(),
-        message: message.trim_start().to_string(),
-    })
+    Some((
+        LogEntry {
+            ts,
+            level: level.to_string(),
+            target: target.to_string(),
+            message: String::new(),
+            repeat: 0,
+        },
+        message.trim_start().to_string(),
+    ))
+}
+
+/// `code=LOG_REPEAT repeat=N first=HH:MM:SS last=HH:MM:SS <原始整行>` ⇒
+/// `(N, first, last, 原始整行)`。不是汇总行返回 `None`。
+fn parse_repeat_message(message: &str) -> Option<(u64, &str, &str, &str)> {
+    let rest = message.strip_prefix("code=LOG_REPEAT ")?;
+    let mut it = rest.splitn(4, ' ');
+    let repeat = it.next()?.strip_prefix("repeat=")?.parse::<u64>().ok()?;
+    let first = it.next()?.strip_prefix("first=")?;
+    let last = it.next()?.strip_prefix("last=")?;
+    let original = it.next()?;
+    Some((repeat, first, last, original))
+}
+
+/// `code=LOG_REPEAT repeat=N …` ⇒ `N`。整行或消息部分都可以。
+pub(crate) fn repeat_count_of_line(line: &str) -> Option<u64> {
+    let at = line.find("code=LOG_REPEAT ")?;
+    parse_repeat_message(&line[at..]).map(|(n, _, _, _)| n)
+}
+
+/// 从一行文本里取 `code=<大写蛇形>`。
+fn code_token(text: &str) -> Option<&str> {
+    let at = text.find("code=")? + "code=".len();
+    let rest = &text[at..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// 从一行文本里取 `key=value` 的 value（到空白为止）。
+fn field_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("{key}=");
+    let at = text.find(&pat)? + pat.len();
+    let rest = &text[at..];
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// 聚合状态 → 待落盘汇总。
+fn summary_of(entry: &RepeatAggregate) -> RepeatSummary {
+    RepeatSummary {
+        line: entry.line.clone(),
+        level: entry.level,
+        target: entry.target.clone(),
+        first_ms: entry.first_ms,
+        last_ms: entry.last_ms,
+        repeats: entry.repeats,
+    }
+}
+
+/// 汇总行的消息部分（不含外层指纹/时间戳前缀）。
+fn render_repeat_message(s: &RepeatSummary) -> String {
+    format!(
+        "code=LOG_REPEAT repeat={} first={} last={} {}",
+        s.repeats,
+        hhmmss(s.first_ms),
+        hhmmss(s.last_ms),
+        s.line
+    )
+}
+
+/// `HH:MM:SS`（UTC，与日志行同口径）。
+fn hhmmss(ms: i64) -> String {
+    let text = format_utc(ms);
+    text.split_once(' ')
+        .map(|(_, clock)| clock.to_string())
+        .unwrap_or(text)
 }
 
 #[cfg(test)]
@@ -5573,5 +6215,294 @@ mod tests {
             !call_only.contains("fn now_ms("),
             "调用家的写法不该被判成多了一个名字"
         );
+    }
+
+    // ==================== 重复归并（LOG_REPEAT） ====================
+
+    fn repeat_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gosslan-repeat-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// 同键连续 N 次：只写 1 行正文 + 1 行汇总，`repeat=N-1`。
+    #[test]
+    fn same_key_repeats_collapse_into_one_body_and_one_summary() {
+        let dir = repeat_test_dir("same");
+        let logger = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        for _ in 0..5 {
+            logger.info("test", "same line");
+        }
+        logger.flush_aggregates();
+        let disk = std::fs::read_to_string(logger.current_path()).unwrap_or_default();
+        let bodies = disk
+            .lines()
+            .filter(|l| l.contains("same line") && !l.contains("code=LOG_REPEAT"))
+            .count();
+        let summaries: Vec<&str> = disk
+            .lines()
+            .filter(|l| l.contains("code=LOG_REPEAT"))
+            .collect();
+        assert_eq!(bodies, 1, "正文只该写 1 行：{disk}");
+        assert_eq!(summaries.len(), 1, "汇总只该写 1 行：{disk}");
+        assert!(
+            summaries[0].contains("repeat=4"),
+            "5 次出现 ⇒ repeat 必须是 4：{}",
+            summaries[0]
+        );
+        assert!(
+            summaries[0].contains("same line") && summaries[0].contains("first="),
+            "汇总行必须自解释（带 first/last 与原始整行）：{}",
+            summaries[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 不同键不合并。
+    #[test]
+    fn different_keys_are_not_merged() {
+        let dir = repeat_test_dir("diff");
+        let logger = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        logger.info("test", "alpha");
+        logger.info("test", "beta");
+        logger.flush_aggregates();
+        let disk = std::fs::read_to_string(logger.current_path()).unwrap_or_default();
+        assert!(disk.contains("alpha") && disk.contains("beta"), "{disk}");
+        assert!(
+            !disk.contains("code=LOG_REPEAT"),
+            "两条不同内容不该产生汇总：{disk}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GOSSIP_MESH_DROP 的键是 kind+reason+sender（不含 msg）；reason 不同不合并。
+    #[test]
+    fn gossip_mesh_drop_key_ignores_msg_but_keeps_reason() {
+        let dir = repeat_test_dir("gossip");
+        let logger = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        logger.warn(
+            "gossip",
+            "code=GOSSIP_MESH_DROP kind=Presence sender=s1 msg=m1 reason=Duplicate ttl=5",
+        );
+        logger.warn(
+            "gossip",
+            "code=GOSSIP_MESH_DROP kind=Presence sender=s1 msg=m2 reason=Duplicate ttl=5",
+        );
+        logger.warn(
+            "gossip",
+            "code=GOSSIP_MESH_DROP kind=Presence sender=s1 msg=m3 reason=TtlExhausted ttl=0",
+        );
+        logger.flush_aggregates();
+        let disk = std::fs::read_to_string(logger.current_path()).unwrap_or_default();
+        let summaries: Vec<&str> = disk
+            .lines()
+            .filter(|l| l.contains("code=LOG_REPEAT"))
+            .collect();
+        assert_eq!(summaries.len(), 1, "只有 Duplicate 那一组该有汇总：{disk}");
+        assert!(
+            summaries[0].contains("repeat=1") && summaries[0].contains("reason=Duplicate"),
+            "msg 不同仍该合并成 repeat=1：{}",
+            summaries[0]
+        );
+        assert!(
+            disk.lines()
+                .any(|l| l.contains("reason=TtlExhausted") && !l.contains("LOG_REPEAT")),
+            "reason 不同的行必须单独写正文：{disk}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 轮转前必须把待写汇总落进被轮转的那一代文件。
+    #[test]
+    fn rotation_flushes_pending_repeat_summaries() {
+        let dir = repeat_test_dir("rotate");
+        let logger = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        let policy = LogPolicy {
+            rotate_bytes: 300,
+            retain_generations: 2,
+            ..LogPolicy::default()
+        };
+        logger.set_policy(policy);
+        for _ in 0..5 {
+            logger.info("test", "repeated line");
+        }
+        logger.info("test", "x".repeat(600));
+        let old = std::fs::read_to_string(logger.generation_path(1)).unwrap_or_default();
+        let current = std::fs::read_to_string(logger.current_path()).unwrap_or_default();
+        assert!(
+            old.contains("code=LOG_REPEAT"),
+            "轮转前必须 flush 汇总（第 1 代：{old}）"
+        );
+        assert!(
+            current.contains(&"x".repeat(600)),
+            "触发轮转的那一行要在新文件里：{current}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// panic 时先 flush 汇总，再写崩溃块；两样都要在盘上。
+    #[test]
+    fn panic_flushes_repeat_summaries_before_crash_block() {
+        let dir = repeat_test_dir("panic");
+        let logger = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        logger.info("test", "repeated");
+        logger.info("test", "repeated");
+        logger.error("panic", "panic @ src/x.rs:1:1：boom");
+        let disk = std::fs::read_to_string(logger.current_path()).unwrap_or_default();
+        let crash = std::fs::read_to_string(logger.crash_path()).unwrap_or_default();
+        assert!(disk.contains("code=LOG_REPEAT"), "panic 前要补汇总：{disk}");
+        assert!(
+            disk.contains("panic @ src/x.rs:1:1"),
+            "panic 正文要落盘：{disk}"
+        );
+        assert!(
+            crash.contains(">>> panic @ src/x.rs:1:1"),
+            "崩溃块要写：{crash}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 升级首启：旧格式运行日志改名归档，内容逐字节不变；独立通道文件不动。
+    #[test]
+    fn legacy_logs_are_archived_byte_identically_and_never_read() {
+        let dir = repeat_test_dir("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("t.log");
+        let old2 = dir.join("t.old.log");
+        let crash = dir.join("t-crash.log");
+        std::fs::write(&old, b"OLD-A\nOLD-B\n").unwrap();
+        std::fs::write(&old2, b"OLD-GEN-1\n").unwrap();
+        std::fs::write(&crash, b"----- keep me -----\n").unwrap();
+
+        let renamed = archive_legacy_logs(&dir, "t").expect("归档必须成功");
+        assert_eq!(renamed, 2, "t.log 与 t.old.log 都要归档");
+        assert!(!old.exists() && !old2.exists(), "原文件应已改名");
+        assert!(crash.exists(), "崩溃现场文件不参与归档");
+
+        let mut archived: Vec<Vec<u8>> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("t.") && n.contains(".legacy-"))
+            })
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect();
+        archived.sort();
+        let mut expected = vec![b"OLD-A\nOLD-B\n".to_vec(), b"OLD-GEN-1\n".to_vec()];
+        expected.sort();
+        assert_eq!(archived, expected, "归档内容必须逐字节不变");
+
+        // 新 Logger 只看到空的新格式文件：旧内容不会被读成上一轮。
+        let logger = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        assert_eq!(logger.seed_previous_run(), 0, "归档后的旧文件不许再被读");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `LOG_REPEAT` 在上一轮统计里把 repeat 计回去。
+    #[test]
+    fn previous_run_stats_count_log_repeat_back_to_raw_lines() {
+        let dir = repeat_test_dir("stats");
+        let logger = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        for _ in 0..5 {
+            logger.info("test", "rep");
+        }
+        logger.flush_aggregates();
+        // 模拟重启：新 Logger 读盘并生成上一轮报告。
+        let logger2 = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        assert!(logger2.seed_previous_run() > 0);
+        let report = logger2.previous_run_report();
+        assert_eq!(report.log_physical_lines, 2, "正文 1 + 汇总 1");
+        assert_eq!(report.log_repeat_count, 4);
+        assert_eq!(report.log_raw_lines, 6, "原始出现次数 = 物理行 + repeat");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端：真实噪声（Presence 丢包 + routed 拨号失败）灌进写入路径，
+    /// 正文内容不丢、字节数下降 ≥ 90%。
+    #[test]
+    fn noisy_presence_and_dial_logs_shrink_by_at_least_ninety_percent() {
+        let dir = repeat_test_dir("shrink");
+        let logger = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        let mut baseline_bytes = 0u64;
+        for i in 0..2_000 {
+            let presence = format!(
+                "code=GOSSIP_MESH_DROP kind=Presence sender=dev-a msg=id-{i} reason=Duplicate ttl=6"
+            );
+            baseline_bytes +=
+                format!("[dev:test] 2026-12-07 00:00:00 warn [gossip] {presence}\n").len() as u64;
+            logger.warn("gossip", presence);
+
+            let dial =
+                "code=ROUTED_DIAL_FAILED peer=peer-a ep=10.0.0.1:9 failures=1 last_error=timeout";
+            baseline_bytes +=
+                format!("[dev:test] 2026-12-07 00:00:00 warn [routed] {dial}\n").len() as u64;
+            logger.warn("routed", dial);
+        }
+        logger.flush_aggregates();
+        let actual = std::fs::metadata(logger.current_path())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let disk = std::fs::read_to_string(logger.current_path()).unwrap_or_default();
+        eprintln!(
+            "E2E 日志压缩：原始 {baseline_bytes} 字节 / 去重后 {actual} 字节 / 物理行 {} 行；下降 {:.2}%",
+            disk.lines().count(),
+            (1.0 - actual as f64 / baseline_bytes as f64) * 100.0
+        );
+        if let Some(line) = disk.lines().find(|l| l.contains("code=LOG_REPEAT")) {
+            eprintln!("LOG_REPEAT 样例：{line}");
+        }
+        assert!(
+            actual.saturating_mul(10) <= baseline_bytes,
+            "字节数下降必须 ≥ 90%（原始 {baseline_bytes}，去重后 {actual}）"
+        );
+        assert!(
+            disk.contains("code=GOSSIP_MESH_DROP") && disk.contains("code=ROUTED_DIAL_FAILED"),
+            "正文内容不能丢：{disk}"
+        );
+        assert!(
+            disk.matches("code=LOG_REPEAT").count() >= 2,
+            "两组噪声都应有 LOG_REPEAT 汇总：{disk}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 拨号失败节流是**按端点**的，且失败转成功能清掉标记（恢复行才发得出来）。
+    #[test]
+    fn dial_fail_throttle_is_per_endpoint_and_recoverable() {
+        let tag = now_ms();
+        let a = format!("test_dial:{tag}:a");
+        let b = format!("test_dial:{tag}:b");
+        assert_eq!(
+            log_throttled_counted_dial(&a, 60_000, 64),
+            Some(0),
+            "端点第一次失败必须放行"
+        );
+        assert_eq!(
+            log_throttled_counted_dial(&a, 60_000, 64),
+            None,
+            "同一端点窗口内再失败必须压掉"
+        );
+        assert!(
+            log_throttled_counted_dial(&b, 60_000, 64).is_some(),
+            "另一个端点不能被 a 的节流影响"
+        );
+        assert!(clear_dial_fail(&a), "失败过的端点应能报恢复");
+        assert!(!clear_dial_fail(&a), "恢复只报一次");
+        let never = format!("test_dial:{tag}:never");
+        assert!(!clear_dial_fail(&never), "没失败过的端点不能误报恢复");
+        assert!(clear_dial_fail(&b), "b 也失败过一次，应报恢复");
+        // 键上限：超过后淘汰最旧，不让表无限长（max=1 时插新键必淘汰旧键）。
+        let c = format!("test_dial:{tag}:c");
+        let d = format!("test_dial:{tag}:d");
+        assert!(log_throttled_counted_dial(&c, 60_000, 1).is_some());
+        assert!(log_throttled_counted_dial(&d, 60_000, 1).is_some());
+        assert!(!clear_dial_fail(&c), "最旧键应被淘汰");
+        assert!(clear_dial_fail(&d));
     }
 }

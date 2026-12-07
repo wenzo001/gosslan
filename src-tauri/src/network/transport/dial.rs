@@ -362,7 +362,11 @@ pub async fn ensure_link(
     // 不节流会把 500 条的日志环刷满。⚠️ 节流键是全局的（`log_throttled` 只吃 `&'static str`）
     // ⇒ 多个对端同时连不上时，一行里只会出现最先失败的那一个 peer，不是每个 peer 各一行。
     // 握手验签失败 / 身份不符另有 `connect_to_peer` 内部的 warn + 诊断事件，这里不重复。
-    if let DialOutcome::Failed(why) = connect_to_peer(
+    // 失败按**端点** 5 分钟一条汇总（`failures=N` + `last_error`），从失败转成功补一条
+    // `LAN_DIAL_RECOVERED`。以前是全局 30 秒节流：多个对端同时连不上时，一行里只会
+    // 出现最先失败的那一个 peer，不是每个 peer 各一行。
+    let fail_key = format!("lan_dial_fail:{endpoint}");
+    match connect_to_peer(
         state,
         Some(peer_id),
         endpoint,
@@ -372,12 +376,36 @@ pub async fn ensure_link(
     )
     .await
     {
-        if log_throttled("lan_dial_fail", 30_000) {
-            state.logger.warn(
-                "lan",
-                format!("拨号未成功 peer={peer_id} ep={endpoint}：{why}"),
-            );
+        DialOutcome::Failed(why) => {
+            let policy = state.logger.policy();
+            if let Some(suppressed) = crate::logging::log_throttled_counted_dial(
+                &fail_key,
+                policy.dial_fail_sample_ms,
+                policy.dial_fail_max_endpoints,
+            ) {
+                state.logger.warn(
+                    "lan",
+                    format!(
+                        "code=LAN_DIAL_FAILED peer={peer_id} ep={endpoint} failures={} last_error={why}",
+                        suppressed.saturating_add(1)
+                    ),
+                );
+            }
         }
+        DialOutcome::Connected => {
+            if crate::logging::clear_dial_fail(&fail_key) {
+                state.logger.info(
+                    "lan",
+                    format!(
+                        "code=LAN_DIAL_RECOVERED peer={peer_id} ep={endpoint} —— 端点从失败转为成功"
+                    ),
+                );
+            }
+        }
+        DialOutcome::AlreadyConnected
+        | DialOutcome::AlreadyDialing
+        | DialOutcome::DialBusy
+        | DialOutcome::Stopped => {}
     }
 }
 

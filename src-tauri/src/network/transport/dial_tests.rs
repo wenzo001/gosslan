@@ -179,22 +179,31 @@
         let body = &src[start..end];
         let flat: String = body.chars().filter(|c| !c.is_whitespace()).collect();
 
-        // ① 拨号结果必须被接住并只对 Failed 那一格留痕
+        // ① 拨号结果必须被接住，且只在 Failed / Connected 两格做账
         assert!(
-            flat.contains("ifletDialOutcome::Failed(why)=connect_to_peer("),
+            flat.contains("matchconnect_to_peer("),
             "LAN 拨号不能再用 `let _ =` 吞掉结果：失败原因（TCP 建连 / 握手 / 超时）是问题 B 唯一的现场证据"
         );
-        // ② 留痕 = 节流 + warn，且节流在 warn 外面（每 5s 一轮，不节流会刷满 500 条日志环）
+        // ② 失败留痕 = 按端点的计数节流 + warn，且节流在 warn 外面
         assert!(
-            flat.contains("iflog_throttled(\"lan_dial_fail\",30_000){state.logger.warn("),
-            "LAN 拨号失败必须打一条节流 warn：既不能静默，也不能每 5s 刷一行"
+            flat.contains("log_throttled_counted_dial("),
+            "LAN 拨号失败必须按端点做计数节流（全局 30 秒节流只会记最先失败的端点）"
         );
-        // ③ 反证：旧的静默形状不许回来
+        assert!(
+            flat.contains("code=LAN_DIAL_FAILED") && flat.contains("failures=") && flat.contains("last_error="),
+            "失败汇总行必须带 failures=N 与 last_error"
+        );
+        // ③ 失败转成功要有恢复行（否则“恢复过”只能靠猜）
+        assert!(
+            flat.contains("clear_dial_fail(") && flat.contains("code=LAN_DIAL_RECOVERED"),
+            "从失败转成功时必须补一条 LAN_DIAL_RECOVERED"
+        );
+        // ④ 反证：旧的静默形状不许回来
         assert!(
             !body.contains("let _ = connect_to_peer("),
             "`let _ = connect_to_peer(..)` 就是本轮收掉的那个吞错形状，不许再写回去"
         );
-        // ④ 分母：本函数只有一个拨号出口、一处 warn（多了说明又开始给常态结果打日志）
+        // ⑤ 分母：本函数只有一个拨号出口、一处 warn（多了说明又开始给常态结果打日志）
         assert_eq!(
             body.matches("connect_to_peer(").count(),
             1,
