@@ -202,8 +202,9 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                                 "code=MEM_TIER3_TRANSFER_REJECTED transfer={transfer_id} {message}"
                             ),
                         );
-                        // 本机用户必须看得见（不能只在日志里）：事件给主窗 toast；
-                        // 系统通知作为渲染层卡住时的兜底。
+                        // 本机用户必须看得见（不能只在日志里）：`mem-shed` 事件给主窗 toast
+                        // （三档时渲染层可能卡住，但事件会随恢复补达）。刻意不再加系统通知：
+                        // 那条路的条数有棘轮守卫，三档本身已由 `mem_shed::notify_user` 发过一次。
                         let _ = state.app.emit(
                             "mem-shed",
                             serde_json::json!({
@@ -211,8 +212,6 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                                 "message": message,
                             }),
                         );
-                        let _ =
-                            crate::notifications::show_if_enabled(state, "Gosslan", message);
                         // 回**真实**偏移：有活跃接收器用内存计数，否则用磁盘 `.part` 前缀。
                         let received = reject_received(active, disk_retained);
                         let _ = try_send(
