@@ -29,6 +29,13 @@ use crate::logging::Logger;
 /// 三份封顶 768 KiB + 头部 ≈ 不到 1 MiB，用户随手就能通过聊天/邮件发出去。
 const MAX_PART_BYTES: usize = 256 * 1024;
 
+/// 运行日志总预算里，**每一代旧日志至少**保留这么多字节。
+///
+/// 轮转阈值是 512 KiB，而总预算只有 256 KiB：按 current → gen1 → gen2 顺序消耗时，
+/// 当前代一旦 ≥ 256 KiB，旧代 `cap=0`、读出来是 0 字节 —— 诊断包看起来"上一代不存在"。
+/// 每代保底后，即便当前代吃满，旧代仍各有一段可读的尾部。
+const LOG_GEN_MIN_BYTES: usize = 64 * 1024;
+
 /// 回给界面的导出摘要：`redactions` 是"这条命令确实把敏感形状去掉了几处"，
 /// 用户看得见这个数，才谈得上"知道自己发出去的是什么"。
 #[derive(serde::Serialize)]
@@ -245,17 +252,32 @@ pub fn write_bundle(
     let mut parts: Vec<(&str, String)> = Vec::with_capacity(sources.len());
     let mut files = 0usize;
     let mut log_budget = MAX_PART_BYTES;
+    // 运行日志共 1（当前）+ gens（旧代）份，共用同一个总预算；当前代只许拿
+    // 「总预算 - 每代保底」，剩余部分再按份数平分给旧代（某代较短时，省下的份额
+    // 自然流给后面几代）。
+    let log_sources = gens + 1;
+    let current_cap = MAX_PART_BYTES.saturating_sub(LOG_GEN_MIN_BYTES.saturating_mul(gens));
+    let mut log_idx = 0usize;
     for (label, path, is_log) in sources {
+        let this_log_idx = if is_log { Some(log_idx) } else { None };
+        if is_log {
+            log_idx += 1;
+        }
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 files += 1;
-                let cap = if is_log {
-                    // 按实际内容长度扣预算：当前代很短时，剩下的预算留给旧代。
-                    let cap = log_budget.min(text.len());
-                    log_budget = log_budget.saturating_sub(cap);
-                    cap
-                } else {
-                    MAX_PART_BYTES
+                let cap = match this_log_idx {
+                    Some(idx) => {
+                        let fair = if idx == 0 {
+                            current_cap
+                        } else {
+                            log_budget / log_sources.saturating_sub(idx).max(1)
+                        };
+                        let cap = fair.min(text.len());
+                        log_budget = log_budget.saturating_sub(cap);
+                        cap
+                    }
+                    None => MAX_PART_BYTES,
                 };
                 parts.push((label, tail_bytes(&text, cap)));
             }
@@ -770,6 +792,77 @@ mod tests {
         assert!(
             text.contains("日志行数: 原始 5 / 去重后 2 / 重复计数 3"),
             "4 次出现 = 正文 1 + 汇总 1，原始 5 行、重复 3；实际：{text}"
+        );
+        remove_own_tree(logger.log_dir().parent().unwrap());
+    }
+
+    /// P2-3：当前代再大也不许把旧代吃到 0 字节；每代非空、总预算不超，
+    /// 且「去重后」计数必须覆盖所有代（不再偏小）。
+    #[test]
+    fn bundle_keeps_every_generation_nonempty_and_within_budget() {
+        let logger = logger_at("gens");
+        let mk = |tag: &str| -> String {
+            let mut s = String::new();
+            for i in 0..8_000 {
+                s.push_str(&format!("{tag} line {i:05} 192.168.31.1 payload\n"));
+            }
+            s.push_str(&format!("{tag}_TAIL\n"));
+            s
+        };
+        let current = mk("CUR");
+        assert!(
+            current.len() > MAX_PART_BYTES,
+            "前置条件不成立：当前代必须大到能吃光预算"
+        );
+        std::fs::write(logger.current_path(), &current).unwrap();
+        std::fs::write(logger.generation_path(1), mk("G1")).unwrap();
+        std::fs::write(logger.generation_path(2), mk("G2")).unwrap();
+
+        let dest = logger
+            .log_dir()
+            .parent()
+            .unwrap()
+            .join("bundle-gens.txt")
+            .to_string_lossy()
+            .into_owned();
+        write_bundle(&logger, &dest, None).expect("导出必须成功");
+        let body = std::fs::read_to_string(&dest).unwrap();
+
+        fn section<'a>(body: &'a str, label: &str) -> &'a str {
+            let head = format!("---- {label} ----\n");
+            let start = body.find(&head).expect("缺这一代") + head.len();
+            let rest = &body[start..];
+            let end = rest.find("\n---- ").unwrap_or(rest.len());
+            &rest[..end]
+        }
+        let labels = ["本轮运行日志", "上一代运行日志", "上2代运行日志"];
+        let tags = ["CUR", "G1", "G2"];
+        let mut total = 0usize;
+        let mut included_lines = 0usize;
+        for (label, tag) in labels.iter().zip(tags) {
+            let sec = section(&body, label);
+            assert!(!sec.trim().is_empty(), "{label} 被预算吃成了 0 字节");
+            assert!(sec.contains(&format!("{tag}_TAIL")), "{label} 没取到尾部");
+            total += sec.len();
+            included_lines += sec.lines().filter(|l| !l.trim().is_empty()).count();
+        }
+        assert!(
+            total <= MAX_PART_BYTES + 16,
+            "运行日志总预算超了：{total} > {MAX_PART_BYTES}"
+        );
+        let stats = body
+            .lines()
+            .find(|l| l.starts_with("日志行数:"))
+            .expect("缺行数统计");
+        let dedup: usize = stats
+            .split("去重后 ")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|s| s.parse().ok())
+            .expect("读不出「去重后」计数");
+        assert_eq!(
+            dedup, included_lines,
+            "去重计数必须把每一代都算进去（旧写法会漏掉被 cap=0 吃掉的代）：{stats}"
         );
         remove_own_tree(logger.log_dir().parent().unwrap());
     }

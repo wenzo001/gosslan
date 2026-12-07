@@ -1237,3 +1237,38 @@
             "IPC 堆积必须有具名取证日志（由看门狗线程写，心跳只写原子量）"
         );
     }
+
+    /// P1-2：二档起只许跳过"窗口/进程快照"，内存采样与危险水位留痕必须保留。
+    #[test]
+    fn tier2_diag_loop_still_samples_memory() {
+        let src = include_str!("state.rs");
+        let start = src
+            .find("pub fn spawn_runtime_diag_reporter")
+            .expect("缺诊断循环");
+        let end = src[start..]
+            .find("pub fn runtime_counts")
+            .expect("缺 runtime_counts")
+            + start;
+        let body = &src[start..end];
+        let sample = body
+            .find("mem_diag::sample(false)")
+            .expect("内存采样被删了");
+        let guard = body
+            .find("mem_shed::diagnostics_enabled()")
+            .expect("二档守卫没了");
+        assert!(
+            sample < guard,
+            "内存采样必须在二档守卫之前：二档不许丢掉唯一的现场证据"
+        );
+        assert!(
+            !body.contains("diagnostics_enabled() {\n                    wait_secs = RUNTIME_DIAG_SECS;"),
+            "二档不许在采样前直接 continue"
+        );
+        assert!(
+            body.contains("COMMIT_LOW_DIAG_SECS"),
+            "危险水位 60 s 一格必须保留"
+        );
+        for needle in ["code=RUNTIME_MEM", "code=COMMIT_LOW", "code=COMMIT_PRESSURE"] {
+            assert!(body.contains(needle), "缺了 {needle}");
+        }
+    }

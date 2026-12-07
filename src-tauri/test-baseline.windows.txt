@@ -400,6 +400,7 @@ db::group_file_delivery_tests::over_age_stale_sending_is_marked_expired
 db::group_file_delivery_tests::parent_is_finalized_exactly_when_the_last_member_stops_waiting
 db::group_file_delivery_tests::progress_write_only_touches_rows_still_sending
 db::group_file_delivery_tests::recipient_status_projection_reads_every_member_of_one_transfer_only
+db::group_file_delivery_tests::rollback_does_not_reopen_a_parent_that_a_live_member_has_reclaimed
 db::group_file_delivery_tests::stale_sending_is_requeued_and_fresh_sending_is_left_alone
 db::group_file_delivery_tests::strict_recipient_status_read_tells_absent_apart_from_unreadable
 db::group_history_db_tests::a_group_row_that_no_longer_exists_blocks_the_whole_page_and_the_error_reaches_the_caller
@@ -726,6 +727,7 @@ device_auth::device_auth_tests::share_receipt_endpoint_must_be_same_origin_https
 device_auth::device_auth_tests::sign_with_binding_rejects_corrupt_secret
 diagnostics::tests::bundle_covers_the_three_files_and_says_what_is_missing
 diagnostics::tests::bundle_header_aggregates_error_codes_top_down
+diagnostics::tests::bundle_keeps_every_generation_nonempty_and_within_budget
 diagnostics::tests::bundle_summary_counts_log_repeat_back_to_raw_lines
 diagnostics::tests::bundle_takes_the_tail_not_the_whole_file
 diagnostics::tests::gossip_trust_codes_are_aggregatable
@@ -888,6 +890,7 @@ logging::tests::rotate_log_file_falls_back_to_truncation_when_rename_cannot_happ
 logging::tests::rotate_log_file_moves_the_old_content_aside
 logging::tests::rotation_flushes_pending_repeat_summaries
 logging::tests::same_key_repeats_collapse_into_one_body_and_one_summary
+logging::tests::seeded_repeat_is_attributed_to_the_body_row_not_a_duplicate
 logging::tests::startup_marker_carries_the_run_id
 logging::tests::the_wall_clock_has_two_names_max
 logging::tests::the_wall_clock_matcher_catches_a_new_copy
@@ -909,7 +912,10 @@ mem_diag::tests::top_processes_render_without_spaces_and_keep_coverage
 mem_diag::tests::tree_walk_takes_whole_subtree_not_just_children
 mem_shed::tests::config_uses_defaults_and_never_writes_back
 mem_shed::tests::deepest_tier_is_entered_directly_after_confirmation
+mem_shed::tests::every_tier_transition_emits_to_the_frontend
 mem_shed::tests::exit_requires_one_gib_above_threshold
+mem_shed::tests::heartbeat_interval_and_tier3_hang_share_one_rule
+mem_shed::tests::image_preview_gate_returns_a_visible_error_when_paused
 mem_shed::tests::no_reading_keeps_observe_and_calls_nothing
 mem_shed::tests::observe_at_normal_memory_calls_no_disable_path
 mem_shed::tests::only_tier3_notifies_the_user
@@ -1445,6 +1451,7 @@ network::transport::tests::socket_write_failure_is_classified_as_socket
 network::transport::tests::stale_generation_is_rejected
 network::transport::tests::start_stop_start_accept_loop_keeps_serving
 network::transport::tests::successful_flush_clears_pending
+network::transport::tests::tier3_file_gate_only_blocks_accept_and_keeps_the_real_offset
 network::transport::tests::timed_out_send_leaves_nothing_behind
 network::transport::tests::unknown_gossip_kind_degrades_to_unknown_without_panic
 network::transport::tests::unknown_wire_type_degrades_instead_of_erroring
@@ -1829,6 +1836,7 @@ tests::tasks_window_uses_one_fixed_label_cross_checked_with_frontend
 tests::terminal_finalize_defers_the_destructive_write
 tests::the_friend_accept_path_creates_the_conversation_on_the_initiating_side_too
 tests::the_outbox_retry_decision_has_exactly_one_judge_and_one_caller
+tests::tier2_diag_loop_still_samples_memory
 tests::todo_commands_log_identity_only_after_the_send_succeeded
 tests::transport_locks_tolerate_poison
 tests::transport_src_never_whole_file_read
@@ -1931,9 +1939,11 @@ user_dirs::tests::the_two_user_directories_do_not_interfere
 watchdog::tests::autorecover_env_switch_only_turns_off_on_explicit_words
 watchdog::tests::hang_notes_throttle_after_the_dense_phase_but_never_stop
 watchdog::tests::recover_decision_covers_g1_g1p_g2_and_the_rate_limit
+watchdog::tests::recover_decision_uses_the_current_heartbeat_interval
 watchdog::tests::recovery_actions_are_wired_and_named
 watchdog::tests::recovery_decision_inputs_carry_no_version
 watchdog::tests::silent_webview_tree_skips_the_futile_reload
+watchdog::tests::stale_and_notify_thresholds_scale_with_the_heartbeat_interval
 watchdog::tests::stall_line_really_prints_tree_procs_on_the_hit_path
 watchdog::tests::stall_line_writer_is_wired_into_the_loop
 watchdog::tests::sub_threshold_drift_still_judges

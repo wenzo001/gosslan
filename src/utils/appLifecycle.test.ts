@@ -59,6 +59,20 @@ test("watchdog 定时器与 long task observer 必须成对起停", () => {
   assert.match(app, /onUnmounted\(stopWatchdogTimers\)/, "onUnmounted 必须停 watchdog");
 });
 
+test("每个档位变化事件都要调整/恢复心跳周期（含退出档）", () => {
+  // 后端在每次档位变化（含一/二档与退出档）都 emit `mem-shed`；前端必须用同一个
+  // 纯函数换算，否则退出档后心跳永远停在 5 s。
+  assert.match(app, /\.onMemShed\(\(notice\) =>/, "没有订阅 mem-shed 事件");
+  assert.ok(
+    app.includes("setHeartbeatInterval(heartbeatIntervalForLevel(notice.level))"),
+    "档位变化必须驱动 setHeartbeatInterval",
+  );
+  assert.ok(
+    !app.includes("notice.level >= 2 ? 5000 : 1000"),
+    "不许再把换算内联在 App.vue：退出档会漏恢复",
+  );
+});
+
 test("心跳必须带在途 IPC 读数；long task 只走上报通道", () => {
   const start = bodyOf("function startWatchdogTimers()", "function stopWatchdogTimers()");
   assert.ok(start.includes("inflightSnapshot()"), "心跳没读在途 IPC 快照");

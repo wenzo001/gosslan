@@ -2800,6 +2800,40 @@ impl Logger {
             physical_lines += 1;
             if let Some(n) = repeat_count_of_line(&raw) {
                 repeat_count = repeat_count.saturating_add(n);
+                let repeat = u32::try_from(n).unwrap_or(u32::MAX);
+                // 汇总只用于计数：把被折叠的次数记到**已有的那条正文**上，绝不另起一条
+                // 同形行（否则面板里会出现两条一模一样、key 也相同的行）。
+                if let Some(mut entry) = parse_log_line(&raw, &self.fingerprint) {
+                    let mut found = false;
+                    if let Some(prev) = pending.as_mut() {
+                        if prev.level == entry.level
+                            && prev.target == entry.target
+                            && prev.message == entry.message
+                        {
+                            prev.repeat = prev.repeat.saturating_add(repeat);
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        if let Some(prev) = seeded.iter_mut().rev().find(|prev| {
+                            prev.level == entry.level
+                                && prev.target == entry.target
+                                && prev.message == entry.message
+                        }) {
+                            prev.repeat = prev.repeat.saturating_add(repeat);
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        // 正文不在尾窗（可能在旧代/被截断）：保留一条自带 repeat 的行。
+                        entry.repeat = repeat;
+                        if let Some(prev) = pending.take() {
+                            seeded.push(prev);
+                        }
+                        pending = Some(entry);
+                    }
+                }
+                continue;
             }
             match parse_log_line(&raw, &self.fingerprint) {
                 Some(entry) => {
@@ -6435,6 +6469,32 @@ mod tests {
         assert_eq!(report.log_physical_lines, 2, "正文 1 + 汇总 1");
         assert_eq!(report.log_repeat_count, 4);
         assert_eq!(report.log_raw_lines, 6, "原始出现次数 = 物理行 + repeat");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 建议项 1：seed 时汇总只把次数记到**正文那一行**的 repeat 上，不许新增一条同形行。
+    #[test]
+    fn seeded_repeat_is_attributed_to_the_body_row_not_a_duplicate() {
+        let dir = repeat_test_dir("seed-repeat");
+        let logger = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        for _ in 0..5 {
+            logger.info("test", "rep");
+        }
+        logger.flush_aggregates();
+        let logger2 = Logger::new(dir.clone(), "t", "[dev:test]".to_string());
+        assert!(logger2.seed_previous_run() > 0);
+        let entries = logger2.snapshot(None);
+        let reps: Vec<&LogEntry> = entries.iter().filter(|e| e.message == "rep").collect();
+        assert_eq!(
+            reps.len(),
+            1,
+            "正文行 + 汇总还原行会显示成两条一模一样：{:?}",
+            reps.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            reps[0].repeat, 4,
+            "5 次出现 = 正文 1 + repeat 4（面板显示 ×5）"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

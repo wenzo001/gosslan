@@ -3468,69 +3468,29 @@ impl AppState {
             // 一格意味着"死前那段时间一条读数都没有"，下一轮只能判最笼统的 silent_kill。
             // 越接近死线，越要留下走势（这是被外部拿走那种死法唯一还查得到的证据）。
             let mut wait_secs = 0u64; // 首拍立即采（保持原来 interval 首 tick 立即的语义）
-            let mut low_water;
             loop {
                 if wait_secs > 0 {
                     tokio::time::sleep(Duration::from_secs(wait_secs)).await;
                 }
-                // 二档起停诊断快照：这一格本身就是"非必要定时器"，继续每 5 分钟采一次
-                // 只会在低内存时多占一份栈/字符串。恢复后下一拍自动接上。
-                if !crate::mem_shed::diagnostics_enabled() {
-                    wait_secs = RUNTIME_DIAG_SECS;
-                    continue;
-                }
-                let windows: Vec<(String, bool)> = st
-                    .app
-                    .webview_windows()
-                    .into_iter()
-                    .map(|(label, win)| {
-                        let visible = win.is_visible().unwrap_or(false);
-                        (label, visible)
-                    })
-                    .collect();
-                let hidden = windows.iter().filter(|(_, visible)| !*visible).count();
-                let labels = windows
-                    .iter()
-                    .map(|(label, visible)| {
-                        format!("{label}:{}", if *visible { "shown" } else { "hidden" })
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let peer_count = st.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
-                let link_count: usize = st
-                    .links
-                    .lock()
-                    .await
-                    .values()
-                    .filter(|v| !v.is_empty())
-                    .count();
-                let counts = st.runtime_counts();
-                let (sending, outbox, group_outbox, file_outbox) = (
-                    counts.sending_msgs,
-                    counts.outbox,
-                    counts.group_outbox,
-                    counts.file_outbox,
-                );
-                // ★ 这一格里**有**内存读数了（2026-10-26）：原来这里明写"刻意不读 RSS"，
-                //   理由是"要新增平台依赖/外部命令" —— 现算不成立（`windows-sys`、`libc`
-                //   早在 Cargo.lock 里），而代价是两次死法都指认不出谁吃的内存
-                //   （10-21 分配钩子只差 318 KB；10-26 主线程与渲染层同一秒双双停滞）。
-                //   采样只在这 5 分钟一格，热路径一律不采；读数拿不到就写 `-`，不折 0。
+                // ★ 内存采样**所有档位都保留**：二档起只停"窗口/进程快照"那一段，不停这一路。
+                //   它本来就有界（一格约 200 字节），而 RUNTIME_MEM / COMMIT_LOW /
+                //   COMMIT_PRESSURE 是低内存与崩溃前唯一的走势证据 —— 二档把唯一证据停掉，
+                //   等于在最需要它的时候把现场丢掉。
                 let mem = crate::mem_diag::sample(false);
                 crate::mem_diag::remember(&mem);
                 // 压力判据两端同形：提交余量（Windows/Linux 口径）**或** 内核自报的压力等级
                 // （macOS 口径，`kern.memorystatus_vm_pressure_level`）。只取一边会让另一端的
                 // 判据永远不亮 —— 2026-12-06 之前 macOS 就一直是这种"绿着但不生效"的状态。
                 let pressure_level = crate::mem_diag::platform_pressure_level();
-                low_water = crate::mem_diag::pressure_forecast(&mem, pressure_level);
+                let low_water = crate::mem_diag::pressure_forecast(&mem, pressure_level);
                 // 快线：系统还能提交的量真的低于阈值时，**当场**在现场文件里留一行。
                 // 为什么不等 5 分钟那一格：10-21 那次的签名是"下一个 318 KB 都拿不到"，
                 // 而临界的几分钟里没有任何留痕 ⇒ 回头看只有"崩了"。这条上界 = 每格一条
-                // （跟着快照的 5 分钟周期走，不会自己刷屏），读不到数值的平台永不点亮。
+                // （跟着采样周期走，不会自己刷屏），读不到数值的平台永不点亮。
                 // 每格都把同一行**也**写进不轮转的现场文件：`gosslan.log` 超 512 KiB 就转、
                 // 而且只留一代 —— 10-16 那次就是几分钟把现场刷没了。而"崩之前那 20 分钟的走势"
                 // 恰恰只有被外部拿走（没有 panic 钩子、没有分配失败钩子）那种死法还查得到的唯一证据。
-                // 量是有界的：一格一行 ≈ 200 字节，每 5 分钟一条 ⇒ 现场文件 2 MiB 上限约 35 天一整轮重开。
+                // 量是有界的：一格一行 ≈ 200 字节，每分钟一格 ⇒ 现场文件 2 MiB 上限约 35 天一整轮重开。
                 crate::logging::crash_note(&format!(">>> code=RUNTIME_MEM {}", mem.line()));
                 if crate::mem_diag::pressure_critical(&mem, pressure_level) {
                     st.logger
@@ -3543,48 +3503,84 @@ impl AppState {
                         .warn("runtime", format!("code=COMMIT_LOW {}", mem.line()));
                     crate::logging::crash_note(&format!(">>> code=COMMIT_LOW {}", mem.line()));
                 }
-                // 蓝牙台账降噪后（2026-11-04）稳态不再逐轮写日志 ⇒ "当时在不在扫、扫了多久"
-                // 必须由这一格携带：`ble_scan_age_ms` = 距上一轮扫描完成多少毫秒（明显大于
-                // 扫描间隔 ⇒ 当时已经停了/卡住了），`ble_scan_total/matched` = 最后一轮看到
-                // 多少广播、其中几个是本应用服务。读不到（没开蓝牙/从未扫过）写 `-`，不折 0。
-                #[cfg(feature = "bluetooth")]
-                let ble = {
-                    let scan = st.ble_scan.lock().unwrap_or_else(|e| e.into_inner());
-                    if scan.last_ts == 0 {
-                        "ble_scan_age_ms=- ble_scan_total=- ble_scan_matched=-".to_string()
-                    } else {
+                // 二档起只停这一段"窗口/进程快照"（枚举窗口、取计数、拼 labels 才是非必要开销）；
+                // 恢复后下一拍自动接上。
+                if crate::mem_shed::diagnostics_enabled() {
+                    let windows: Vec<(String, bool)> = st
+                        .app
+                        .webview_windows()
+                        .into_iter()
+                        .map(|(label, win)| {
+                            let visible = win.is_visible().unwrap_or(false);
+                            (label, visible)
+                        })
+                        .collect();
+                    let hidden = windows.iter().filter(|(_, visible)| !*visible).count();
+                    let labels = windows
+                        .iter()
+                        .map(|(label, visible)| {
+                            format!("{label}:{}", if *visible { "shown" } else { "hidden" })
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let peer_count = st.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    let link_count: usize = st
+                        .links
+                        .lock()
+                        .await
+                        .values()
+                        .filter(|v| !v.is_empty())
+                        .count();
+                    let counts = st.runtime_counts();
+                    let (sending, outbox, group_outbox, file_outbox) = (
+                        counts.sending_msgs,
+                        counts.outbox,
+                        counts.group_outbox,
+                        counts.file_outbox,
+                    );
+                    // 蓝牙台账降噪后（2026-11-04）稳态不再逐轮写日志 ⇒ "当时在不在扫、扫了多久"
+                    // 必须由这一格携带：`ble_scan_age_ms` = 距上一轮扫描完成多少毫秒（明显大于
+                    // 扫描间隔 ⇒ 当时已经停了/卡住了），`ble_scan_total/matched` = 最后一轮看到
+                    // 多少广播、其中几个是本应用服务。读不到（没开蓝牙/从未扫过）写 `-`，不折 0。
+                    #[cfg(feature = "bluetooth")]
+                    let ble = {
+                        let scan = st.ble_scan.lock().unwrap_or_else(|e| e.into_inner());
+                        if scan.last_ts == 0 {
+                            "ble_scan_age_ms=- ble_scan_total=- ble_scan_matched=-".to_string()
+                        } else {
+                            format!(
+                                "ble_scan_age_ms={} ble_scan_total={} ble_scan_matched={}",
+                                crate::db::now_ms().saturating_sub(scan.last_ts),
+                                scan.total,
+                                scan.matched
+                            )
+                        }
+                    };
+                    #[cfg(not(feature = "bluetooth"))]
+                    let ble = "ble_scan_age_ms=- ble_scan_total=- ble_scan_matched=-".to_string();
+                    st.logger.info(
+                        "runtime",
                         format!(
-                            "ble_scan_age_ms={} ble_scan_total={} ble_scan_matched={}",
-                            crate::db::now_ms().saturating_sub(scan.last_ts),
-                            scan.total,
-                            scan.matched
-                        )
-                    }
-                };
-                #[cfg(not(feature = "bluetooth"))]
-                let ble = "ble_scan_age_ms=- ble_scan_total=- ble_scan_matched=-".to_string();
-                st.logger.info(
-                    "runtime",
-                    format!(
-                        "code=RUNTIME_SNAPSHOT windows={} hidden={hidden} labels=[{labels}] \
-                         peers={peer_count} links={link_count} sending_msgs={sending} \
-                         outbox={outbox} group_outbox={group_outbox} file_outbox={file_outbox} \
-                         file_opens={} file_syncs={} {ble} {}",
-                        windows.len(),
-                        // 日志自身的 IO 自测读数（进程内累计）：与 `fs_usage` 同一窗口的
-                        // open / fsync 次数直接对照，就能判"合批写"是否还生效。
-                        st.logger.file_opens(),
-                        st.logger.file_syncs(),
-                        mem.line()
-                    ),
-                );
+                            "code=RUNTIME_SNAPSHOT windows={} hidden={hidden} labels=[{labels}] \
+                             peers={peer_count} links={link_count} sending_msgs={sending} \
+                             outbox={outbox} group_outbox={group_outbox} file_outbox={file_outbox} \
+                             file_opens={} file_syncs={} {ble} {}",
+                            windows.len(),
+                            // 日志自身的 IO 自测读数（进程内累计）：与 `fs_usage` 同一窗口的
+                            // open / fsync 次数直接对照，就能判"合批写"是否还生效。
+                            st.logger.file_opens(),
+                            st.logger.file_syncs(),
+                            mem.line()
+                        ),
+                    );
+                }
+                // 危险水位永远 60 s 一格（不许被一档的翻倍节拍拖到 120 s）；
+                // 正常水位才按档位缩放。
                 wait_secs = if low_water {
                     COMMIT_LOW_DIAG_SECS
                 } else {
-                    RUNTIME_DIAG_SECS
+                    crate::mem_shed::scale_diag_interval_secs(RUNTIME_DIAG_SECS)
                 };
-                // 一档把诊断周期翻倍（二档起已在循环头直接跳过）。
-                wait_secs = crate::mem_shed::scale_diag_interval_secs(wait_secs);
             }
         })
     }

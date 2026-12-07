@@ -75,6 +75,11 @@ export interface MergeableLogRow {
   time: string;
   target: string;
   message: string;
+  /**
+   * 这一行**自身**代表的出现次数（后端 `LOG_REPEAT` 汇总还原的 `repeat + 1`）。
+   * 缺省 1；合并时按基数为每条行累加，而不是一律 +1，否则被折叠过的行只显示 ×1。
+   */
+  count?: number;
 }
 
 /** 剥掉 v-html 的高亮标记，回到屏幕上真正可读的那串字。 */
@@ -132,12 +137,14 @@ export function mergeLogRows<T extends MergeableLogRow>(
   for (const r of rows) {
     const key = logMergeKey(r);
     const t = secondsOfDay(r.time);
+    // 行自带的基数（后端 repeat 还原），默认 1。
+    const base = r.count !== undefined && r.count > 0 ? r.count : 1;
     const prev = open.get(key);
     if (prev !== undefined && t !== null && circularSecondGap(t, prev.t0) <= windowSec) {
-      out[prev.idx].count += 1;
+      out[prev.idx].count += base;
       continue;
     }
-    out.push({ ...r, count: 1 });
+    out.push({ ...r, count: base });
     if (t !== null) open.set(key, { idx: out.length - 1, t0: t });
   }
   return out;

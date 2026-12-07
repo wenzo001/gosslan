@@ -46,8 +46,11 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 三档持续多久后允许自重启。
 pub const TIER3_RESTART_AFTER: Duration = Duration::from_secs(60);
-/// 「界面卡死」判据。与 `watchdog::NOTIFY_AT_MS`（10 s，用户可见阈值）同口径；
-/// 这里写成常量而不是去引用私有项，避免为一个数把 watchdog 的内部细节公开。
+/// 「界面卡死」判据的基准值（三档 5 s 心跳 ⇒ 连续两个漏拍 = 10 s）。
+///
+/// 生产判据请用 [`tier3_hang_ms`]（按当前心跳周期推导），这个常量只保留给测试与
+/// 三档默认口径的对照。
+#[cfg(test)]
 pub const TIER3_HANG_MS: i64 = 10_000;
 /// 防重启风暴窗口：5 分钟内已经因内存压力自动重启过 ⇒ 不再重启。
 pub const RESTART_STORM_WINDOW_MS: i64 = 5 * 60 * 1_000;
@@ -375,13 +378,54 @@ fn publish_level(level: LoadShedLevel) {
     LEVEL.store(level as u8, Ordering::SeqCst);
 }
 
+/// 前端心跳周期：二档起降到 5 s，退出到一档/观察档必须恢复 1 s。
+///
+/// 这是**唯一**判据，前端 `src/utils/heartbeatPacing.ts` 与看门狗的阈值推导都读它
+/// （后端另有 [`heartbeat_interval_ms`] 读当前档位）。两边各写一份就会在退出档时
+/// 一边恢复、一边仍按 5 s 判停摆。
+pub fn heartbeat_interval_for(level: LoadShedLevel) -> i64 {
+    if level >= LoadShedLevel::Tier2 {
+        5_000
+    } else {
+        1_000
+    }
+}
+
+/// 当前档位下前端实际使用的心跳周期（ms）。看门狗按它推导 stale / notify 阈值。
+pub fn heartbeat_interval_ms() -> i64 {
+    heartbeat_interval_for(level())
+}
+
+/// 三档期间「界面卡死」的判据：**连续两个漏拍**（2 × 当前心跳周期）。
+///
+/// 旧实现固定 10 s，与二档 5 s 心跳、三档退出后的 1 s 心跳都对不上。现在按周期推导：
+/// 三档周期 5 s ⇒ 10 s（与三档默认口径同值）；任何周期下都要求至少漏两拍。
+pub fn tier3_hang_ms() -> i64 {
+    tier3_hang_for(level())
+}
+
+/// 指定档位下的三档卡死判据（纯函数：`Tier3Watch` 直接用入参档位推导，不读全局，
+/// 单测才能显式控制周期）。
+pub fn tier3_hang_for(level: LoadShedLevel) -> i64 {
+    2 * heartbeat_interval_for(level)
+}
+
 // ---------------- 业务侧语义化 helper（唯一判据都在这里） ----------------
 
-/// 图片预览是否还允许打开（一档起停开）。
+/// 图片预览停用时的用户可见文案（`open_image_preview` 必须把它作为 `Err` 返回）：
+/// 前端 catch 据此回退覆盖层；没有覆盖层的文档会 toast 出来，不能"点了没反应"。
+pub const IMAGE_PREVIEW_PAUSED_MESSAGE: &str =
+    "内存不足，图片预览已暂停；请关闭部分程序释放内存后重试（MEM_SHED_IMAGE_PREVIEW_PAUSED）";
+
+/// 图片预览闸门：停用时返回 `Err`（而不是静默 `Ok(())`）。
 /// 只有桌面端有预览窗口；移动端没有调用点，不能因此判定为死代码。
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub fn image_preview_enabled() -> bool {
-    level() < LoadShedLevel::Tier1
+pub fn image_preview_gate(level: LoadShedLevel) -> Result<(), String> {
+    if level < LoadShedLevel::Tier1 {
+        Ok(())
+    } else {
+        Err(IMAGE_PREVIEW_PAUSED_MESSAGE.to_string())
+    }
 }
 
 /// 诊断快照是否继续采（二档起停）。
@@ -496,7 +540,7 @@ impl Tier3Watch {
             self.issued = true;
             return Some("tier3_60s");
         }
-        if hang_ms >= TIER3_HANG_MS {
+        if hang_ms >= tier3_hang_for(level) {
             self.issued = true;
             return Some("tier3_hang");
         }
@@ -617,7 +661,17 @@ impl ShedHooks for ProdHooks {
             self.state.logger.info("runtime", line.clone());
         }
         crate::logging::crash_note(&format!(">>> {line}"));
-        if to == LoadShedLevel::Tier3 && from < LoadShedLevel::Tier3 {
+        let entering_tier3 = to == LoadShedLevel::Tier3 && from < LoadShedLevel::Tier3;
+        // 每次档位变化都发事件（含一/二档与退出档）：前端据此调整**或恢复**心跳周期；
+        // 只发三档会让前端在退出档后永远停在 5 s（并在 3 s 阈值下被周期性误判停摆）。
+        let _ = self.app.emit(
+            "mem-shed",
+            serde_json::json!({
+                "level": to as u8,
+                "message": if entering_tier3 { Some(tier3_notice(true)) } else { None },
+            }),
+        );
+        if entering_tier3 {
             let released = release_reserve_once();
             self.state.logger.warn(
                 "runtime",
@@ -628,14 +682,8 @@ impl ShedHooks for ProdHooks {
     }
 
     fn notify_user(&self, message: &str) {
-        // 界面提示一句：事件给主窗（前端据此 toast），系统通知作为渲染层卡住时的兜底。
-        let _ = self.app.emit(
-            "mem-shed",
-            serde_json::json!({
-                "level": LoadShedLevel::Tier3 as u8,
-                "message": message,
-            }),
-        );
+        // 界面提示已由 `apply` 的 `mem-shed` 事件送达（前端据此 toast）；这里只做
+        // 渲染层卡住时的系统通知兜底，避免同一档位发两次事件。
         let _ = crate::notifications::show_if_enabled(&self.state, "Gosslan", message);
     }
 }
@@ -964,6 +1012,50 @@ mod tests {
         assert!(TIER3_TRANSFER_REJECT_MESSAGE.contains("内存"));
         assert!(TIER3_TRANSFER_REJECT_MESSAGE.contains("暂停接收"));
         assert!(TIER3_TRANSFER_REJECT_MESSAGE.contains("MEM_TIER3_TRANSFER_REJECTED"));
+    }
+
+    /// 心跳周期与三档卡死判据必须同源：退出档恢复 1 s，三档两个漏拍 = 10 s。
+    #[test]
+    fn heartbeat_interval_and_tier3_hang_share_one_rule() {
+        assert_eq!(heartbeat_interval_for(LoadShedLevel::Observe), 1_000);
+        assert_eq!(heartbeat_interval_for(LoadShedLevel::Tier1), 1_000);
+        assert_eq!(heartbeat_interval_for(LoadShedLevel::Tier2), 5_000);
+        assert_eq!(heartbeat_interval_for(LoadShedLevel::Tier3), 5_000);
+        assert_eq!(
+            heartbeat_interval_for(LoadShedLevel::Tier3) * 2,
+            TIER3_HANG_MS,
+            "三档卡死仍是「连续两个漏拍」；改心跳必须同步改这里"
+        );
+    }
+
+    /// 图片预览停用必须回 `Err`（可见反馈），不能静默 `Ok(())`。
+    #[test]
+    fn image_preview_gate_returns_a_visible_error_when_paused() {
+        assert!(image_preview_gate(LoadShedLevel::Observe).is_ok());
+        let err = image_preview_gate(LoadShedLevel::Tier1).expect_err("一档起预览必须停用");
+        assert!(err.contains("内存"), "{err}");
+        assert!(err.contains("MEM_SHED_IMAGE_PREVIEW_PAUSED"), "{err}");
+        assert!(image_preview_gate(LoadShedLevel::Tier3).is_err());
+    }
+
+    /// 档位变化事件必须在**每一次** transition 上发（含退出档），否则前端回不到 1 s。
+    #[test]
+    fn every_tier_transition_emits_to_the_frontend() {
+        let src = include_str!("mem_shed.rs");
+        // 必须锚到 impl：`fn apply` 在 trait 声明里也有一份（那里没有实现体）。
+        let impl_at = src
+            .find("impl ShedHooks for ProdHooks")
+            .expect("缺 ProdHooks 实现");
+        let start = src[impl_at..].find("fn apply(&self").expect("缺 apply") + impl_at;
+        let end = src[start..].find("fn notify_user").expect("缺 notify_user") + start;
+        let apply = &src[start..end];
+        assert!(apply.contains("\"mem-shed\""), "档位变化没 emit");
+        assert!(apply.contains("\"level\": to as u8"), "事件必须带目标档位");
+        // 退出档同样走同一个 emit：不能把 emit 关在 `to > from` 分支里。
+        assert!(
+            !apply.contains("if to > from {\n            self.app.emit"),
+            "emit 不能只覆盖进档"
+        );
     }
 
     /// 设置读取：表里没有就用默认值；脏配置按档位单调化。

@@ -28,6 +28,7 @@ import DeviceAuthConfirmModal from "@/components/DeviceAuthConfirmModal.vue";
 import SharePanel from "@/components/SharePanel.vue";
 import { version } from "../package.json";
 import { detectVersionMismatch, type VersionMismatch } from "@/utils/versionGuard";
+import { heartbeatIntervalForLevel } from "@/utils/heartbeatPacing";
 import { startupPhases } from "@/boot/startupPhases";
 
 /**
@@ -153,10 +154,11 @@ function startWatchdogTimers() {
       .catch(() => {});
   };
   heartbeatTimer = window.setInterval(heartbeatTick, 1000);
-  // 低内存分档：二档起把心跳降到 5 s；三档提示一句。
+  // 低内存分档：后端在**每次**档位变化（含一/二档与退出档）都 emit，这里据此
+  // 调整或恢复心跳周期；三档附一句用户提示。
   void api
     .onMemShed((notice) => {
-      setHeartbeatInterval(notice.level >= 2 ? 5000 : 1000);
+      setHeartbeatInterval(heartbeatIntervalForLevel(notice.level));
       if (notice.level === 3 && notice.message) app.toast(notice.message, "error");
     })
     .then((un) => {

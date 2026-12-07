@@ -458,3 +458,24 @@ fn decrypt_failure_returns_before_any_ack_can_be_sent() {
         "把 Ack 提前到落库之前，尺子仍然说「没有」 ⇒ 这条判据在空集上恒绿"
     );
 }
+
+/// P2-1：低内存三档拒收只拦**新接收**（Accept），AlreadyHave / ResumeFrom 照常回；
+/// 拒收时要回真实偏移，不能一律 received=0。
+#[test]
+fn tier3_file_gate_only_blocks_accept_and_keeps_the_real_offset() {
+    use crate::network::file::OfferDecision;
+    assert!(blocks_new_receive(false, &OfferDecision::Accept));
+    assert!(blocks_new_receive(
+        false,
+        &OfferDecision::AcceptResumeSegment
+    ));
+    // 已收完/已有偏移不是"新接收"，必须放行（否则发送端整份重灌）。
+    assert!(!blocks_new_receive(false, &OfferDecision::AlreadyHave));
+    assert!(!blocks_new_receive(false, &OfferDecision::ResumeFrom(42)));
+    // 内存充足时一律不拦。
+    assert!(!blocks_new_receive(true, &OfferDecision::Accept));
+
+    // 有活跃接收器用内存计数；没有时用磁盘 .part 前缀。
+    assert_eq!(reject_received(Some(1234), 99), 1234);
+    assert_eq!(reject_received(None, 99), 99);
+}

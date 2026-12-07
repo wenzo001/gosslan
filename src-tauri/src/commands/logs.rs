@@ -1485,12 +1485,13 @@ pub fn open_image_preview(
     gallery: crate::state::PreviewGallery,
 ) -> Result<(), String> {
     use tauri::Emitter;
-    // 低内存一档：停开图片预览。静默（只留日志），不打扰用户。
-    if !crate::mem_shed::image_preview_enabled() {
+    // 低内存一档：停开图片预览。必须回 `Err`（前端 catch 会回退覆盖层/toast）；
+    // 旧写法静默 `Ok(())` 会让前端以为窗口已接管（inWindow=true），用户点图"什么都没发生"。
+    if let Err(message) = crate::mem_shed::image_preview_gate(crate::mem_shed::level()) {
         state
             .logger
-            .info("runtime", "code=MEM_SHED_IMAGE_PREVIEW_SKIPPED");
-        return Ok(());
+            .info("runtime", "code=MEM_SHED_IMAGE_PREVIEW_SKIPPED reason=low_memory");
+        return Err(message);
     }
     validate_preview(&gallery)?;
     *state

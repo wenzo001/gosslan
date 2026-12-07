@@ -22,12 +22,33 @@ const MAIN_WINDOW_LABEL: &str = "main";
 const TICK: Duration = Duration::from_secs(1);
 /// 主线程往返超过这么久 ⇒ 记一次 HANG（episode 内只记一次）。
 const MAIN_STALL_NOTE_MS: i64 = 2_000;
-/// 前端心跳超过这么久没更新 ⇒ 渲染层疑似卡死。
-const RENDERER_STALE_MS: i64 = 3_000;
-/// 心跳停滞这么久 ⇒ 发系统通知（每轮一次）。
-const NOTIFY_AT_MS: i64 = 10_000;
+/// 前端心跳的**基准**周期（正常内存下）。实际周期随低内存档位变化，
+/// 见 [`crate::mem_shed::heartbeat_interval_ms`]。只在测试里作为"1 s 基准"对照。
+#[cfg(test)]
+const HEARTBEAT_BASE_MS: i64 = 1_000;
+/// 心跳停滞到「3 个周期」⇒ 渲染层疑似卡死（诊断阈值，不打扰用户）。
+///
+/// 这个常量只是 1 s 基准下的取值；生产判据用 [`renderer_stale_for`] 按**当前**心跳
+/// 周期推导 —— 固定 3 s 与二档 5 s 心跳硬拼会让每个周期都被误判停摆。
+#[cfg(test)]
+pub(crate) const RENDERER_STALE_MS: i64 = 3 * HEARTBEAT_BASE_MS;
+/// 心跳停滞到「6 个周期」⇒ 发系统通知（每轮一次）。
+/// 同 [`RENDERER_STALE_MS`]：常量仅是 1 s 基准值，生产用 [`notify_at_for`]。
+#[cfg(test)]
+pub(crate) const NOTIFY_AT_MS: i64 = 6 * HEARTBEAT_BASE_MS;
 /// 同一 episode 内两次 HANG 记录的最小间隔。
 const MIN_NOTE_INTERVAL_MS: i64 = 30_000;
+
+/// 诊断阈值：3 × 当前心跳周期。任何周期下，正常心跳（每周期一次）的 stale
+/// 最多是 `interval - 1`，永远够不到这里 ⇒ 不会周期性误判停摆。
+pub(crate) fn renderer_stale_for(interval_ms: i64) -> i64 {
+    3 * interval_ms.max(1)
+}
+
+/// 通知阈值：6 × 当前心跳周期（与诊断阈值同一比例，避免低内存时误弹「界面无响应」）。
+pub(crate) fn notify_at_for(interval_ms: i64) -> i64 {
+    6 * interval_ms.max(1)
+}
 /// 密集阶段写满 [`MAX_NOTES`] 条之后，降到这个间隔一条 —— **不许彻底停**：
 /// 2026-10-27 那次渲染层卡死正好写满 20 条就哑了（574 s 处），之后到用户手动退出
 /// 的 78 秒里一条都没有，而"它到底恢复没恢复"正是排查最需要的那一格。
@@ -113,6 +134,8 @@ pub(crate) struct RecoverInput {
     pub hb_since_focus: bool,
     /// 主线程探针已停滞多久（ms）。
     pub main_stall_ms: i64,
+    /// 前端当前心跳周期（ms）。诊断/通知阈值由它推导，低内存降频后不许沿用固定 3 s。
+    pub hb_interval_ms: i64,
     /// `GOSSLAN_UI_AUTORECOVER` 是否允许动作（off ⇒ 只取证）。
     pub enabled: bool,
     /// 限流窗口内已经动作过几次。
@@ -157,7 +180,8 @@ pub(crate) enum RecoverDecision {
 pub(crate) fn recover_decision(i: &RecoverInput) -> RecoverDecision {
     // G1' 的"聚焦空档"：窗口已聚焦 ≥5 s，且聚焦之后**一次新心跳都没有**。
     let focus_gap = !i.active && i.focused && i.since_focus_ms >= FOCUS_GAP_MS && !i.hb_since_focus;
-    let stalled = (i.active && i.stale_ms >= RENDERER_STALE_MS) || focus_gap;
+    // 诊断阈值按当前心跳周期推导：固定 3 s 会在二档 5 s 心跳下每个周期都误判。
+    let stalled = (i.active && i.stale_ms >= renderer_stale_for(i.hb_interval_ms)) || focus_gap;
     if !stalled {
         return RecoverDecision::None;
     }
@@ -527,6 +551,8 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
         // ---- 渲染层心跳：只有它发过至少一次才判（启动早期 hb=0）----
         let hb = state.ui_heartbeat_ms.load(Ordering::SeqCst);
         let active = state.ui_heartbeat_active.load(Ordering::SeqCst);
+        // 当前心跳周期随低内存档位变化：所有阈值都按它推导，不能写死 3 s/10 s。
+        let hb_interval = crate::mem_shed::heartbeat_interval_ms();
         // IPC 堆积取证：日志工作留在看门狗线程，心跳路径只写原子量。
         let inflight = state.ui_inflight.load(Ordering::SeqCst);
         let oldest_ms = state.ui_inflight_oldest_ms.load(Ordering::SeqCst);
@@ -550,7 +576,7 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
             // 只豁免睡眠那一段，唤醒之后渲染层若仍不恢复，停滞照常从 0 长起来。
             let hb_effective = if hb_floor > 0 { hb.max(hb_floor) } else { hb };
             let stale = now - hb_effective;
-            if active && stale >= RENDERER_STALE_MS {
+            if active && stale >= renderer_stale_for(hb_interval) {
                 let op = current_op(&state);
                 match &mut renderer_episode {
                     None => {
@@ -566,7 +592,7 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
                             *last_note = now;
                             note_hang("ui_renderer", stale, op.as_ref(), &mut notes, &state);
                         }
-                        if !*notified && stale >= NOTIFY_AT_MS {
+                        if !*notified && stale >= notify_at_for(hb_interval) {
                             *notified = true;
                             // 尊重「勿扰 / 通知总开关」：被关掉时仍有现场与下一轮横幅。
                             // 丢弃的是返回值，不是失败：跳过/失败都在 notifications 里带码落日志
@@ -604,7 +630,7 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
                 0
             };
             let hang_ms = main_stall.max(renderer_stall);
-            if hang_ms >= crate::mem_shed::TIER3_HANG_MS
+            if hang_ms >= crate::mem_shed::tier3_hang_ms()
                 && crate::mem_shed::auto_restart_if_allowed(&app, &state, "tier3_hang")
                     == crate::mem_shed::RestartOutcome::Restarted
             {
@@ -631,7 +657,7 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
             let hb_since_focus = focus_at > 0 && hb_effective > focus_at;
             let in_window = reloads_in_window(&mut recent_recoveries, now);
             // 只在真停摆时采这一格（健康时每秒做一次进程快照是白花钱）。
-            let tree_now = if stale >= RENDERER_STALE_MS {
+            let tree_now = if stale >= renderer_stale_for(hb_interval) {
                 crate::mem_diag::child_webview_tree()
             } else {
                 None
@@ -650,6 +676,7 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
                 focused,
                 since_focus_ms: since_focus,
                 hb_since_focus,
+                hb_interval_ms: hb_interval,
                 main_stall_ms: main_stall,
                 enabled: autorecover_enabled,
                 reloads_in_window: in_window,
@@ -934,6 +961,57 @@ mod tests {
         assert_eq!(tick_verdict(-70_000, 1_000), TickVerdict::Skip);
     }
 
+    /// 心跳阈值必须随周期缩放：二档 5 s 心跳下，旧固定 3 s 会每个周期都误判停摆。
+    #[test]
+    fn stale_and_notify_thresholds_scale_with_the_heartbeat_interval() {
+        for interval in [HEARTBEAT_BASE_MS, 5_000] {
+            let stale = renderer_stale_for(interval);
+            let notify = notify_at_for(interval);
+            assert_eq!(stale, 3 * interval);
+            assert_eq!(notify, 6 * interval);
+            // 正常心跳每周期一次 ⇒ stale 最大 interval-1，永远够不到两个阈值。
+            let worst = interval - 1;
+            assert!(worst < stale, "任何周期下都不许周期性误判停摆");
+            assert!(worst < notify, "正常抖动不许弹「界面无响应」");
+        }
+        // 常量就是 1 s 基准下的取值（其余用例用常量构造时口径不变）。
+        assert_eq!(RENDERER_STALE_MS, renderer_stale_for(HEARTBEAT_BASE_MS));
+        assert_eq!(NOTIFY_AT_MS, notify_at_for(HEARTBEAT_BASE_MS));
+    }
+
+    /// 判定函数必须吃**当前**周期：5 s 心跳下 stale=3 s 是正常抖动，不是停摆。
+    #[test]
+    fn recover_decision_uses_the_current_heartbeat_interval() {
+        let base = RecoverInput {
+            stale_ms: RENDERER_STALE_MS,
+            active: true,
+            focused: true,
+            since_focus_ms: 100,
+            hb_since_focus: true,
+            hb_interval_ms: 5_000,
+            main_stall_ms: 0,
+            enabled: true,
+            reloads_in_window: 0,
+            tree_silent: false,
+        };
+        assert_eq!(recover_decision(&base), RecoverDecision::None);
+        // 3 个周期（15 s）才进诊断档，但仍不到 reload 的 20 s。
+        assert_eq!(
+            recover_decision(&RecoverInput {
+                stale_ms: 15_000,
+                ..base
+            }),
+            RecoverDecision::None
+        );
+        assert_eq!(
+            recover_decision(&RecoverInput {
+                stale_ms: UI_STALL_RELOAD_MS,
+                ..base
+            }),
+            RecoverDecision::Reload
+        );
+    }
+
     /// 自愈判定的边界（用户 2026-11-04 定稿）：N=20s、G1、G1'、G2、限流、开关。
     /// 每一组都必须有"反例"，否则"没触发"和"压根没判"分不开。
     #[test]
@@ -944,6 +1022,7 @@ mod tests {
             focused: true,
             since_focus_ms: 100,
             hb_since_focus: true,
+            hb_interval_ms: HEARTBEAT_BASE_MS,
             main_stall_ms: 0,
             enabled: true,
             reloads_in_window: 0,
@@ -1113,6 +1192,7 @@ mod tests {
             focused: true,
             since_focus_ms: 100,
             hb_since_focus: true,
+            hb_interval_ms: HEARTBEAT_BASE_MS,
             main_stall_ms: 1_000,
             enabled: true,
             reloads_in_window: 0,

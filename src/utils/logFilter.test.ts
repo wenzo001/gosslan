@@ -181,3 +181,17 @@ test("logLineKey：key 只由内容决定，与数组下标/新日志追加无�
   assert.equal(after[1], before[0], "追加新日志后，旧行 key 不因位置偏移而改变");
   assert.equal(after[2], before[1], "追加新日志后，旧行 key 不因位置偏移而改变");
 });
+
+// ---------------- 「×N」：后端 repeat 与相邻合并共用同一个 count ----------------
+
+test("后端 repeat 的 ×N 要计入合并，不能一律按 +1 覆盖", () => {
+  const a = { ...L("00:01:02", "warn", "mesh", "drop"), count: 5 };
+  const b = { ...L("00:01:03", "warn", "mesh", "drop"), count: 1 };
+  const out = mergeLogRows([a, b]);
+  assert.equal(out.length, 1, "同键且 1s 内 ⇒ 合并");
+  assert.equal(out[0].count, 6, "5 + 1：repeat 基数不许被覆盖成 1");
+
+  // 未与别人合并时，单条 repeat 行也要保留基数（面板显示 ×N）。
+  const single = mergeLogRows([{ ...L("00:01:02", "warn", "mesh", "only"), count: 4 }]);
+  assert.equal(single[0].count, 4);
+});

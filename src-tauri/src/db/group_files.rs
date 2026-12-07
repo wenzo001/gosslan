@@ -698,6 +698,10 @@ pub fn reconcile_stale_group_file_parents(
 ///
 /// 不扫描别的行，也不碰 `pending` / `sending` / `cancelled` 的行 —— 回滚的边界
 /// 就是 apply 报告里的那份 `matched` 清单。
+///
+/// 另外加一道护栏：若回滚前已经有成员重新进入 `pending` / `sending`（重投、补发），
+/// 说明父行已被新的正常流程接管，**不能**再打回 `sending`，否则会把已收口的结果
+/// 重新变成"未完成"。
 pub fn rollback_group_file_parent_reconcile(
     conn: &Connection,
     transfer_ids: &[String],
@@ -707,7 +711,11 @@ pub fn rollback_group_file_parent_reconcile(
     for id in transfer_ids {
         restored += tx.execute(
             "UPDATE group_files SET status = 'sending'
-             WHERE transfer_id = ?1 AND status = 'completed'",
+             WHERE transfer_id = ?1 AND status = 'completed'
+               AND NOT EXISTS (
+                   SELECT 1 FROM group_file_recipients r
+                   WHERE r.transfer_id = ?1 AND r.status IN ('pending', 'sending')
+               )",
             params![id],
         )?;
     }
@@ -1673,5 +1681,31 @@ mod group_file_delivery_tests {
         assert_eq!(parent_status(&conn, "live"), "sending");
         // 重复回滚是幂等的（已经 sending 的行改 0 行，不是错误）。
         assert_eq!(rollback_group_file_parent_reconcile(&conn, &ids).unwrap(), 0);
+    }
+
+    /// 建议项 3：回滚前若有成员重新进入 pending/sending（重投/补发），父行已被正常流程
+    /// 重新接管，回滚**不能**把它打回 sending，否则会把已收口的结果又变成未完成。
+    #[test]
+    fn rollback_does_not_reopen_a_parent_that_a_live_member_has_reclaimed() {
+        let conn = mem();
+        parent_row(&conn, "stale");
+        seed(&conn, "stale", "peer", "completed");
+        let report = reconcile_stale_group_file_parents(&conn, false).unwrap();
+        assert_eq!(report.updated, 1);
+        assert_eq!(parent_status(&conn, "stale"), "completed");
+
+        // 对账之后补发/重投：新成员进入 pending，父行被正常流程重新接管。
+        seed(&conn, "stale", "late", "pending");
+        let ids: Vec<String> = report
+            .matched
+            .iter()
+            .map(|r| r.transfer_id.clone())
+            .collect();
+        assert_eq!(
+            rollback_group_file_parent_reconcile(&conn, &ids).unwrap(),
+            0,
+            "有活跃成员时不许回滚"
+        );
+        assert_eq!(parent_status(&conn, "stale"), "completed");
     }
 }

@@ -1174,6 +1174,11 @@ export interface LogEntry {
   /** 子系统名（transport / lan / routed / mesh / friend …） */
   target: string;
   message: string;
+  /**
+   * 该行在磁盘上被折叠的次数（`LOG_REPEAT` 汇总还原）。0/缺省表示只出现一次；
+   * 面板显示 `×N` 时 N = repeat + 1。
+   */
+  repeat?: number;
 }
 
 // ---------------- 外部应用设备认证（2026-11-13，Phase 2） ----------------

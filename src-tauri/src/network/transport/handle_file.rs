@@ -125,25 +125,8 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                 );
                 false
             });
-            // 低内存三档：拒收新的文件传输。必须明确失败（回 FileReject + 给本机用户一句
-            // 可行动的文案），不能静默丢弃 —— 静默会让发送端一直重试、接收端一直"没反应"。
-            if !crate::mem_shed::accepting_new_transfers() {
-                let message = crate::mem_shed::TIER3_TRANSFER_REJECT_MESSAGE;
-                state.logger.warn(
-                    "file",
-                    format!("code=MEM_TIER3_TRANSFER_REJECTED transfer={transfer_id} {message}"),
-                );
-                let _ = try_send(
-                    state,
-                    peer_id,
-                    &Message::FileReject {
-                        transfer_id,
-                        received: 0,
-                    },
-                )
-                .await;
-                return;
-            }
+            // 低内存三档的闸门**不在这里**：必须先在 `decide_offer` 拿到真实决定，
+            // 否则 AlreadyHave / 已有偏移也会被一律回 received=0（旧写法的形状）。
             let decided = file::decide_offer(
                 active.is_some(),
                 active.unwrap_or(0),
@@ -152,6 +135,10 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                 from_bytes,
                 already_completed,
             );
+            // 低内存三档：只拦**新接收**（Accept）。AlreadyHave 要正常回 received=size；
+            // ResumeFrom 要回真实续传偏移；只有这两者都放行，发送端才不会整份重灌。
+            let new_receive_blocked =
+                blocks_new_receive(crate::mem_shed::accepting_new_transfers(), &decided);
             match decided {
                 file::OfferDecision::AlreadyHave => {
                     state.logger.info(
@@ -207,6 +194,38 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                     return;
                 }
                 file::OfferDecision::Accept | file::OfferDecision::AcceptResumeSegment => {
+                    if new_receive_blocked {
+                        let message = crate::mem_shed::TIER3_TRANSFER_REJECT_MESSAGE;
+                        state.logger.warn(
+                            "file",
+                            format!(
+                                "code=MEM_TIER3_TRANSFER_REJECTED transfer={transfer_id} {message}"
+                            ),
+                        );
+                        // 本机用户必须看得见（不能只在日志里）：事件给主窗 toast；
+                        // 系统通知作为渲染层卡住时的兜底。
+                        let _ = state.app.emit(
+                            "mem-shed",
+                            serde_json::json!({
+                                "level": crate::mem_shed::LoadShedLevel::Tier3 as u8,
+                                "message": message,
+                            }),
+                        );
+                        let _ =
+                            crate::notifications::show_if_enabled(state, "Gosslan", message);
+                        // 回**真实**偏移：有活跃接收器用内存计数，否则用磁盘 `.part` 前缀。
+                        let received = reject_received(active, disk_retained);
+                        let _ = try_send(
+                            state,
+                            peer_id,
+                            &Message::FileReject {
+                                transfer_id,
+                                received,
+                            },
+                        )
+                        .await;
+                        return;
+                    }
                     if active.is_some() {
                         // **重复的 offer 必须幂等接受**：对端没收到我们的 accept 时会重发同一个
                         // transfer_id，旧行为回 `FileReject("重复的文件传输")` ⇒ 对端判定失败、
@@ -803,4 +822,21 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
         }
         _ => {}
     }
+}
+
+/// 三档闸门只拦"新接收"：`AlreadyHave` / `ResumeFrom` 必须照常回。
+///
+/// 纯函数，便于直接钉住"只拦 Accept"这条（旧写法在 `decide_offer` 之前一律回
+/// `received=0`，把本机已有的偏移也抹掉了）。
+fn blocks_new_receive(transfers_allowed: bool, decided: &file::OfferDecision) -> bool {
+    !transfers_allowed
+        && matches!(
+            decided,
+            file::OfferDecision::Accept | file::OfferDecision::AcceptResumeSegment
+        )
+}
+
+/// 三档拒收时回给发送端的真实偏移：有活跃接收器用内存计数，否则用磁盘 `.part` 前缀。
+fn reject_received(active: Option<u64>, disk_retained: u64) -> u64 {
+    active.unwrap_or(disk_retained)
 }

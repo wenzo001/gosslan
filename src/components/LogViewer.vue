@@ -177,6 +177,9 @@ const lines = computed(() =>
     timestamp: l.ts,
     target: l.target,
     message: l.message,
+    // 后端把重复行折叠成 `LOG_REPEAT` 汇总后，`repeat` 表示被折叠的次数；
+    // 面板显示 `×N` 时 N = repeat + 1（与合并计数共用同一个 count 字段）。
+    count: (l.repeat ?? 0) + 1,
   })),
 );
 
@@ -206,12 +209,13 @@ const rows = computed(() =>
       target: highlightText(`[${l.target}]`, trimmedFilter.value),
       message: highlightText(l.message, trimmedFilter.value),
       timestamp: l.timestamp,
+      count: l.count,
     })),
 );
 /** 合并同类行（判据与理由都在 `utils/logFilter.ts::mergeLogRows`：
  *  归一化掉每次都变的量 + 允许非相邻但限一个时间窗）。关掉 mergeDup 时逐条透传。 */
 const mergedRows = computed(() =>
-  mergeDup.value ? mergeLogRows(rows.value) : rows.value.map((r) => ({ ...r, count: 1 })),
+  mergeDup.value ? mergeLogRows(rows.value) : rows.value.map((r) => ({ ...r })),
 );
 
 /** 选中行被当前筛选/合并隐藏时只提示，不销毁详情快照。 */

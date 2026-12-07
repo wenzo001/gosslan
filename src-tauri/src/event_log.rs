@@ -708,18 +708,18 @@ fn render_xml(xml: &str, start_ms: i64, end_ms: i64) -> Rendered {
             push_detail(&mut details, "code", code.as_deref());
         }
         _ => {
-            // System 41/6008/1074 等：最多取 3 个非空 Data，够看出"关机/重启/蓝屏原因"。
-            let mut written = 0;
-            for (name, value) in data_pairs(xml).iter().take(3) {
-                if value.is_empty() {
-                    continue;
-                }
+            // System 41/6008/1074 等：最多取 3 个**非空** Data，够看出"关机/重启/蓝屏原因"。
+            for (written, (name, value)) in data_pairs(xml)
+                .iter()
+                .filter(|(_, value)| !value.is_empty())
+                .take(3)
+                .enumerate()
+            {
                 if written > 0 {
                     details.push(' ');
                 }
                 let label = if name.is_empty() { "?" } else { name.as_str() };
                 details.push_str(&format!("{}={}", clean(label, 32), clean(value, 80)));
-                written += 1;
             }
         }
     }
