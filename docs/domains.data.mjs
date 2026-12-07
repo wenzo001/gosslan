@@ -108,6 +108,7 @@ export default {
       "commands.rs 的 include! 子模块（逻辑仍属装配层）：",
     ],
     ["src-tauri/src/state.rs", "跨领域共享状态（耦合热点）"],
+    ["src-tauri/src/mem_shed.rs", "低内存分级减负 / 救命预留 / 三档崩前自重启：读 mem_diag 的提交余量、写 logging 现场、发 notifications 与 UI 事件、调 restart，并被 state / network / watchdog 共同读取 ⇒ 跨领域组装点（与 watchdog.rs 同一条口径）"],
     ["src-tauri/src/focus_rhythm.rs", "前台/失焦节奏的纯状态机（2026-11-04 引入）：`commands/network.rs` 的窗口信号与 `state.rs` 的蓝牙扫描节奏共用 ⇒ 归任一业务域都会造出反向依赖（与 watchdog.rs 同一条口径）"],
     // ↓ 运行档位（2026-11-26，用户「插电/电池/锁屏三级省电」）：同样是跨领域组装点。
     //   `runtime_profile.rs` 被 network/transport（心跳/对账/打洞/广播）、network/ble、

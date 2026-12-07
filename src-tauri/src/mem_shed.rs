@@ -378,6 +378,8 @@ fn publish_level(level: LoadShedLevel) {
 // ---------------- 业务侧语义化 helper（唯一判据都在这里） ----------------
 
 /// 图片预览是否还允许打开（一档起停开）。
+/// 只有桌面端有预览窗口；移动端没有调用点，不能因此判定为死代码。
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn image_preview_enabled() -> bool {
     level() < LoadShedLevel::Tier1
 }
@@ -397,6 +399,8 @@ pub fn scale_diag_interval_secs(base: u64) -> u64 {
 }
 
 /// BLE 扫描周期缩放：一档 2×，三档 10×（等同停掉后台扫描；用户主动触发仍会立刻扫）。
+/// BLE 只在桌面端编译，移动端保留纯函数以便跨平台测试。
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn scale_ble_scan_interval(base: Duration) -> Duration {
     match level() {
         LoadShedLevel::Observe => base,
@@ -420,6 +424,8 @@ pub fn gossip_replay_interval_ms(base: i64) -> i64 {
 }
 
 /// 拨号重试退避缩放：二档起拉长 2×（三档 3×）。
+/// BLE 拨号只在桌面端编译，移动端保留纯函数以便跨平台测试。
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn scale_dial_backoff_ms(base: i64) -> i64 {
     match level() {
         LoadShedLevel::Observe | LoadShedLevel::Tier1 => base,
