@@ -593,6 +593,25 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
             }
         }
 
+        // ---- 三档期间界面卡死：超过既有 10 s 阈值 ⇒ 走内存自重启（不是 reload）----
+        // 三档本身已经在硬扛（非必要定时器/传输都停了），此时再卡死说明收尾也快做不了；
+        // 反重启风暴由 `mem_shed` 的带时间戳标记把关，被拒时保持三档降载。
+        if !restart_requested && crate::mem_shed::level() == crate::mem_shed::LoadShedLevel::Tier3 {
+            let hb_effective = if hb_floor > 0 { hb.max(hb_floor) } else { hb };
+            let renderer_stall = if hb > 0 && active {
+                now - hb_effective
+            } else {
+                0
+            };
+            let hang_ms = main_stall.max(renderer_stall);
+            if hang_ms >= crate::mem_shed::TIER3_HANG_MS
+                && crate::mem_shed::auto_restart_if_allowed(&app, &state, "tier3_hang")
+                    == crate::mem_shed::RestartOutcome::Restarted
+            {
+                restart_requested = true;
+            }
+        }
+
         // ---- 渲染层自愈：判定 + 动作 ----
         //
         // 判据只看心跳 / 主线程探针 / 聚焦读数，不看版本号（见 [`RecoverInput`]）：

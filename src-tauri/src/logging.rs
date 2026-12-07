@@ -2170,6 +2170,21 @@ impl Logger {
         (summaries, write_body)
     }
 
+    /// 低内存三档：把已写进页缓存的内容真正落到盘上。
+    ///
+    /// 与 [`write_exit_marker`] 的区别：这里不写退出路标（进程还要继续硬扛），
+    /// 只把汇总行补出来并 `flush + sync_all`。失败只让 `file_syncs` 不增加，不 panic ——
+    /// 三档本身就是收尾路径，不能再制造二次失败。
+    pub fn flush_to_disk(&self) {
+        use std::io::Write as _;
+        self.flush_aggregates();
+        if let Some(f) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if f.flush().is_ok() && f.sync_all().is_ok() {
+                self.file_syncs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// 把当前所有待写汇总落盘（周期快照 / panic / 正常退出 / 轮转共用）。
     pub fn flush_aggregates(&self) {
         let now = now_ms();

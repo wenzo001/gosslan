@@ -107,6 +107,14 @@ export const api = {
    */
   onSettingsChanged: (cb: (patch: SettingsChanged) => void) =>
     listen<SettingsChanged>("settings-changed", (e) => cb(e.payload)),
+  /**
+   * 低内存分档变化（0=观察档，1/2/3=三档减载）。
+   *
+   * 只有三档带 `message`（用户可见的一句提示）；一档/二档静默，前端只据此降低
+   * 心跳 IPC 频率（二档起 1 s → 5 s），不弹任何东西。
+   */
+  onMemShed: (cb: (notice: { level: number; message?: string }) => void) =>
+    listen<{ level: number; message?: string }>("mem-shed", (e) => cb(e.payload)),
   /** 运行状态（通道/在线/绑定 IP）变化：任何一处开关后，所有窗口/页面重拉同一份状态。 */
   /**
    * 运行状态（通道/在线/绑定 IP/节点数）变化：**事件自带完整快照**。

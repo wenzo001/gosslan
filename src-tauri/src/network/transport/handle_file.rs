@@ -125,6 +125,25 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                 );
                 false
             });
+            // 低内存三档：拒收新的文件传输。必须明确失败（回 FileReject + 给本机用户一句
+            // 可行动的文案），不能静默丢弃 —— 静默会让发送端一直重试、接收端一直"没反应"。
+            if !crate::mem_shed::accepting_new_transfers() {
+                let message = crate::mem_shed::TIER3_TRANSFER_REJECT_MESSAGE;
+                state.logger.warn(
+                    "file",
+                    format!("code=MEM_TIER3_TRANSFER_REJECTED transfer={transfer_id} {message}"),
+                );
+                let _ = try_send(
+                    state,
+                    peer_id,
+                    &Message::FileReject {
+                        transfer_id,
+                        received: 0,
+                    },
+                )
+                .await;
+                return;
+            }
             let decided = file::decide_offer(
                 active.is_some(),
                 active.unwrap_or(0),

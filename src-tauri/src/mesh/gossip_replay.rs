@@ -82,7 +82,9 @@ impl GossipRelayCache {
     /// 第一次（`None`）立刻可递；刚递过（间隔内）不许再递。
     pub fn replay_due(last: Option<i64>, now_ms: i64) -> bool {
         match last {
-            Some(at) => now_ms - at >= REPLAY_MIN_INTERVAL_MS,
+            Some(at) => {
+                now_ms - at >= crate::mem_shed::gossip_replay_interval_ms(REPLAY_MIN_INTERVAL_MS)
+            }
             None => true,
         }
     }
@@ -90,6 +92,10 @@ impl GossipRelayCache {
     /// 取走当前对 `peer` 可补递的信封（跨所有群，新在前），并**登记这次补递**
     /// —— 名字里的"取走"是故意的：调用方拿到结果就意味着间隔开始计时。
     pub fn take_due(&mut self, peer: &str, me: &str, now_ms: i64) -> Vec<GossipEnvelope> {
+        // 低内存二档起停止重播：它是"锦上添花"的补递，不是消息送达的必经路径。
+        if !crate::mem_shed::gossip_replay_enabled() {
+            return Vec::new();
+        }
         if !Self::replay_due(self.last_replay.get(peer).copied(), now_ms) {
             return Vec::new();
         }

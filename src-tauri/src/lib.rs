@@ -74,6 +74,7 @@ mod macos_window;
 /// 进程内存 / 系统提交量 / GDI·USER 句柄 / 帧读聚合的**现场读数**。
 /// 接线三处：`state.rs` 的 `RUNTIME_SNAPSHOT`、`watchdog.rs` 的 HANG 现场、下面那个分配失败钩子。
 mod mem_diag;
+mod mem_shed;
 /// macOS 原生菜单栏（自绘标题栏 + `decorations: false` 导致系统菜单栏缺失，需补回）。
 /// 只在 macOS 建：Windows / Linux 用自绘标题栏，加系统菜单条会顶在标题栏之上破坏布局。
 #[cfg(target_os = "macos")]
@@ -528,6 +529,9 @@ fn finish_boot(app: &tauri::AppHandle, state: std::sync::Arc<state::AppState>) {
     crate::win_shortcut::reconcile_once(app, &state);
     // 卡死看门狗：主线程探针 + 渲染心跳。**接线点只有这一处**（判据钉调用点计数）。
     watchdog::start(app.clone(), state.clone());
+    // 低内存分级减负 + 救命内存预留 + 三档崩前自重启。与看门狗同一处接线；
+    // 反复进 `finish_boot`（错误页重试）不会起第二份。
+    mem_shed::start(app.clone(), state.clone());
     // 系统托盘：关闭主窗口仅隐藏到托盘，退出需走托盘菜单
     // ⚠️ 三条语句必须一起包进 `#[cfg(desktop)]` 块：属性只作用于**紧跟其后的那一条**，
     //    拆开写会让 `tray::setup(...)` 掉出 cfg ⇒ 移动端编不过（E0433，真踩过）。

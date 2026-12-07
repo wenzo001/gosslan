@@ -3473,6 +3473,12 @@ impl AppState {
                 if wait_secs > 0 {
                     tokio::time::sleep(Duration::from_secs(wait_secs)).await;
                 }
+                // 二档起停诊断快照：这一格本身就是"非必要定时器"，继续每 5 分钟采一次
+                // 只会在低内存时多占一份栈/字符串。恢复后下一拍自动接上。
+                if !crate::mem_shed::diagnostics_enabled() {
+                    wait_secs = RUNTIME_DIAG_SECS;
+                    continue;
+                }
                 let windows: Vec<(String, bool)> = st
                     .app
                     .webview_windows()
@@ -3577,6 +3583,8 @@ impl AppState {
                 } else {
                     RUNTIME_DIAG_SECS
                 };
+                // 一档把诊断周期翻倍（二档起已在循环头直接跳过）。
+                wait_secs = crate::mem_shed::scale_diag_interval_secs(wait_secs);
             }
         })
     }
@@ -3632,6 +3640,10 @@ impl AppState {
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(DB_HOLD_REPORT_SECS)).await;
+                // 三档停止非必要诊断定时器：慢持锁汇总不是收尾必需项。
+                if crate::mem_shed::level() >= crate::mem_shed::LoadShedLevel::Tier3 {
+                    continue;
+                }
                 let summary = st.db.take_summary();
                 if let Some(line) =
                     crate::db_hold::summary_line(&summary, st.db.slow_threshold_ms())

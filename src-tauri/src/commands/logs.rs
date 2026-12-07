@@ -1485,6 +1485,13 @@ pub fn open_image_preview(
     gallery: crate::state::PreviewGallery,
 ) -> Result<(), String> {
     use tauri::Emitter;
+    // 低内存一档：停开图片预览。静默（只留日志），不打扰用户。
+    if !crate::mem_shed::image_preview_enabled() {
+        state
+            .logger
+            .info("runtime", "code=MEM_SHED_IMAGE_PREVIEW_SKIPPED");
+        return Ok(());
+    }
     validate_preview(&gallery)?;
     *state
         .preview_gallery

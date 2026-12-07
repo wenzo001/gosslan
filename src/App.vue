@@ -73,6 +73,8 @@ let stallWatch: StallWatch | null = null;
 let visibilityHandler: (() => void) | null = null;
 let heartbeatTimer: number | undefined;
 let heartbeatTick: (() => void) | null = null;
+let heartbeatIntervalMs = 1000;
+let memShedUnlisten: (() => void) | null = null;
 let lastHeartbeatActive = true;
 let longTaskObserver: PerformanceObserver | null = null;
 let lastLongTaskLogAt = performance.now();
@@ -109,6 +111,17 @@ function freezeHeartbeatOnceUntil(): number {
   return performance.now() + ms;
 }
 
+/**
+ * 调心跳 IPC 周期。二档起后端处于低内存减载，1 s 一次的心跳本身也是可省的开销；
+ * 三档还会带一句用户提示（一档/二档静默，只调频）。
+ */
+function setHeartbeatInterval(ms: number) {
+  if (heartbeatIntervalMs === ms) return;
+  heartbeatIntervalMs = ms;
+  if (heartbeatTimer) window.clearInterval(heartbeatTimer);
+  heartbeatTimer = window.setInterval(() => heartbeatTick?.(), ms);
+}
+
 function startWatchdogTimers() {
   stallWatch = createStallWatch({
     tick: () => {
@@ -140,6 +153,15 @@ function startWatchdogTimers() {
       .catch(() => {});
   };
   heartbeatTimer = window.setInterval(heartbeatTick, 1000);
+  // 低内存分档：二档起把心跳降到 5 s；三档提示一句。
+  void api
+    .onMemShed((notice) => {
+      setHeartbeatInterval(notice.level >= 2 ? 5000 : 1000);
+      if (notice.level === 3 && notice.message) app.toast(notice.message, "error");
+    })
+    .then((un) => {
+      memShedUnlisten = un;
+    });
   // 一个 visibilitychange 处理器同时驱动两件事：stall 停/起表 + 心跳补发。
   // 用稳定句柄（不是匿名函数）才能在 `stopWatchdogTimers` 里摘干净。
   visibilityHandler = () => {
@@ -178,6 +200,9 @@ function startLongTaskObserver() {
 function stopWatchdogTimers() {
   stallWatch?.stop();
   if (heartbeatTimer) window.clearInterval(heartbeatTimer);
+  memShedUnlisten?.();
+  memShedUnlisten = null;
+  heartbeatIntervalMs = 1000;
   if (visibilityHandler) document.removeEventListener("visibilitychange", visibilityHandler);
   longTaskObserver?.disconnect();
   stallWatch = null;

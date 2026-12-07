@@ -388,6 +388,8 @@ async fn scan_loop(
             crate::runtime_profile::CadenceKind::Proactive,
             crate::runtime_profile::profile(),
         ));
+        // 低内存一档起把后台扫描降频；用户主动触发（scan_now）仍然立刻扫一轮。
+        let interval = crate::mem_shed::scale_ble_scan_interval(interval);
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
@@ -465,7 +467,8 @@ fn note_ble_dial_failure(state: &Arc<AppState>, id: &str) {
         .unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(id.to_string()).or_insert((0, 0));
     entry.0 = entry.0.saturating_add(1);
-    entry.1 = crate::db::now_ms() + ble_dial_backoff_ms(entry.0);
+    entry.1 = crate::db::now_ms()
+        + crate::mem_shed::scale_dial_backoff_ms(ble_dial_backoff_ms(entry.0));
 }
 
 /// 连上了就清掉失败计数（下次断了还能正常重拨）。
