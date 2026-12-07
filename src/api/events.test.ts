@@ -448,6 +448,13 @@ function registeredCommands(): string[] {
  */
 const DEAD_COMMANDS: Record<string, string> = {
   // 5.15.44：`get_topology` 按负责人拍板删除（接线 or 删掉，选了删掉）⇒ 这张表回到空。
+  // 群文件父记录一次性对账（2026-12）：**故意不接界面** —— 它改的是历史台账，
+  // 必须先 dry-run 核命中数、确认后才执行，且回滚要人工传回同一份 id 清单。
+  // 接进 UI 会把它变成"用户随手能按的数据修复"，这是运维动作不是产品功能；
+  // 入口只经 IPC（`invoke`）由维护者显式调用，行为收敛在
+  // `db::reconcile_stale_group_file_parents` 一个地方。
+  reconcile_group_file_parents: "一次性维护入口：先 dry-run 再人工执行/回滚，不接界面",
+  rollback_group_file_parents: "一次性维护入口：回滚上面那一次对账，不接界面",
 };
 
 test("IPC 只能从 src/api 门面走（回归：组件里裸 invoke，其中 6 条命令在 api 上根本没有包装）", () => {

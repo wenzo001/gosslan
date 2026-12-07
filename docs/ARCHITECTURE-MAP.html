@@ -719,6 +719,8 @@ const CMDS = [
   ["get_group_file_delivery_summary", "files", "transfer_id str", "GroupFileDeliverySummary?"],
   ["get_transfers", "files", "", "TransferInfo[]"],
   ["list_group_files", "files", "group_id str", "GroupFileEntry[]|err"],
+  ["reconcile_group_file_parents", "files", "dry_run bool", "GroupFileParentReconcileReport|err"],
+  ["rollback_group_file_parents", "files", "transfer_ids str[]", "int|err"],
   ["open_file_native", "files", "path str", "()|err"],
   ["request_content", "files", "peer_id str; msg_id str", "bool|err"],
   ["request_content_by_cid", "files", "peer_id str; cid str; name str; size int", "bool|err"],

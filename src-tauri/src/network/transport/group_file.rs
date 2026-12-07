@@ -1610,6 +1610,12 @@ pub(crate) fn apply_group_file_ack_db(
     let statuses = db::group_file_recipient_statuses(&tx, transfer_id).map_err(|e| e.to_string())?;
     let refs: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
     let bubble = group_file_bubble(&refs, success);
+    // ③' 父记录收尾：**所有成员都已终态 ⇒ 同一事务里把 group_files.status 推出 sending**。
+    // 语义是「completed = 没有成员还在等」，不表示全员成功；部分失败/取消仍由 recipient
+    // 汇总与气泡体现（不新增 partial）。这一步是 `online_targets` 快照能被回收的前提：
+    // 父记录永远 sending 会让 `online_targets_entry_is_live` 一直判「还在传」。
+    db::finalize_group_file_parent_if_no_inflight(&tx, transfer_id)
+        .map_err(|e| e.to_string())?;
     // ④ 气泡写回（只有聚合能决定时才写；"还有成员在途"就保持原状态）
     if let Some(b) = bubble {
         db::set_message_status(&tx, &format!("gfile-{transfer_id}"), b)
@@ -1815,6 +1821,9 @@ pub(crate) fn sweep_stale_group_sending(state: &Arc<AppState>) -> usize {
         let age_ms = now.saturating_sub(row.updated_at);
         if row.expired {
             // dispatch 的最长期限是 1h，7 天没更新绝不可能是活跃任务 ⇒ 直接按失败收尾。
+            // `apply_group_file_ack` 内部走 `apply_group_file_ack_db`：成员落 failed 的同一个
+            // 事务里会做父记录收尾（所有成员都不再等 ⇒ group_files.status = completed），
+            // 所以清扫器这条失败出口不需要再补一笔分开的父状态写。
             match apply_group_file_ack(
                 state,
                 &row.transfer_id,
@@ -2401,7 +2410,10 @@ fn write_group_chunk_blocking(
 
 #[cfg(test)]
 mod group_file_ack_recovery_tests {
-    use super::{ack_replay_should_give_up, apply_group_file_ack_db, GroupFileAckOutcome};
+    use super::{
+        ack_replay_should_give_up, apply_group_file_ack_db, online_targets_entry_is_live,
+        GroupFileAckOutcome,
+    };
     use rusqlite::{params, Connection};
 
     fn mem_db() -> Connection {
@@ -2450,6 +2462,127 @@ mod group_file_ack_recovery_tests {
             |r| r.get(0),
         )
         .unwrap()
+    }
+
+    fn parent_status(conn: &Connection, tid: &str) -> String {
+        conn.query_row(
+            "SELECT status FROM group_files WHERE transfer_id = ?1",
+            params![tid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// ★ 父记录收尾：最后一个成员离开 pending/sending 的**同一事务**里把
+    /// `group_files.status` 推进到终态 ⇒ `online_targets` 的分母快照才会被回收。
+    ///
+    /// 语义是「completed = 没有人在等」，不是「全员成功」：部分失败也收口，
+    /// 但成员行各自的 failed 一个都不改。
+    #[test]
+    fn the_last_ack_finalizes_the_parent_and_releases_the_online_targets_snapshot() {
+        let conn = mem_db();
+        seed(&conn);
+
+        let first = apply_group_file_ack_db(&conn, "t1", "peer-a", false).unwrap();
+        assert_eq!(
+            first,
+            GroupFileAckOutcome::Applied { bubble: None },
+            "peer-b 还在等 ⇒ 气泡不该下结论"
+        );
+        assert_eq!(
+            parent_status(&conn, "t1"),
+            "sending",
+            "还有成员在途 ⇒ 父记录必须继续留在 sending"
+        );
+        assert!(
+            online_targets_entry_is_live(Some("sending")),
+            "在途期间分母快照必须保留"
+        );
+
+        // 最后一个成员成功 ⇒ 收口；部分失败由成员行保留（父记录不谎报全员成功）。
+        let last = apply_group_file_ack_db(&conn, "t1", "peer-b", true).unwrap();
+        assert_eq!(
+            last,
+            GroupFileAckOutcome::Applied {
+                bubble: Some("delivered")
+            }
+        );
+        assert_eq!(
+            recipient_status(&conn, "peer-a"),
+            "failed",
+            "父记录收口不许把失败成员谎报成成功"
+        );
+        assert_eq!(recipient_status(&conn, "peer-b"), "completed");
+        assert_eq!(
+            parent_status(&conn, "t1"),
+            "completed",
+            "没有成员还在等 ⇒ 父记录必须离开 sending"
+        );
+        assert!(
+            !online_targets_entry_is_live(Some("completed")),
+            "父记录到终态后在线目标快照必须能被回收"
+        );
+    }
+
+    /// 全员失败同样收口（completed = 没有人在等），气泡是 failed —— 两件事各说各的。
+    #[test]
+    fn an_all_failed_group_file_still_finalizes_the_parent() {
+        let conn = mem_db();
+        seed(&conn);
+        let _ = apply_group_file_ack_db(&conn, "t1", "peer-a", false).unwrap();
+        let out = apply_group_file_ack_db(&conn, "t1", "peer-b", false).unwrap();
+        assert_eq!(
+            out,
+            GroupFileAckOutcome::Applied {
+                bubble: Some("failed")
+            }
+        );
+        assert_eq!(parent_status(&conn, "t1"), "completed");
+    }
+
+    /// 已取消的成员也算「不再等」：父记录收口，但 cancelled 行不会被改成 completed。
+    #[test]
+    fn a_cancelled_member_counts_as_terminal_for_the_parent() {
+        let conn = mem_db();
+        seed(&conn);
+        conn.execute(
+            "UPDATE group_file_recipients SET status='cancelled', progress=0.0
+             WHERE transfer_id='t1' AND recipient_id='peer-b'",
+            [],
+        )
+        .unwrap();
+        let out = apply_group_file_ack_db(&conn, "t1", "peer-a", true).unwrap();
+        assert_eq!(
+            out,
+            GroupFileAckOutcome::Applied {
+                bubble: Some("delivered")
+            }
+        );
+        assert_eq!(recipient_status(&conn, "peer-b"), "cancelled");
+        assert_eq!(
+            parent_status(&conn, "t1"),
+            "completed",
+            "cancelled 是终态 ⇒ 没有人在等，父记录必须收口"
+        );
+    }
+
+    /// 父记录已经是 cancelled 时，迟到 ACK 的收尾不许把它翻成 completed。
+    #[test]
+    fn a_cancelled_parent_is_not_revived_by_a_late_ack() {
+        let conn = mem_db();
+        seed(&conn);
+        conn.execute(
+            "UPDATE group_files SET status='cancelled' WHERE transfer_id='t1'",
+            [],
+        )
+        .unwrap();
+        let _ = apply_group_file_ack_db(&conn, "t1", "peer-a", true).unwrap();
+        let _ = apply_group_file_ack_db(&conn, "t1", "peer-b", true).unwrap();
+        assert_eq!(
+            parent_status(&conn, "t1"),
+            "cancelled",
+            "用户按下的取消不许被迟到的 ACK 翻案"
+        );
     }
 
     /// ★ 真故障注入：写失败 ⇒ **一个字节都不能改**（事务回滚），且不能把气泡写成 failed。

@@ -586,6 +586,135 @@ pub fn requeue_stale_group_file_sending(
     Ok(n > 0)
 }
 
+/// 父记录收尾：这一单已经没有任何成员还在等（`pending` / `sending`）⇒ 把
+/// `group_files.status` 推进到终态 `completed`。
+///
+/// 语义是「completed = 没有成员还在等」，**不表示全员成功**：部分成员失败 / 取消时
+/// 父记录同样收口，具体成败仍由 `group_file_recipients` 的汇总与发送端气泡呈现
+/// （不新增 `partial` 状态，避免第二个事实源）。
+///
+/// 只从 `pending` / `sending` 推进：`cancelled` 是用户按下的硬终态，`completed` 已经
+/// 收口，两者都不许被一条迟到的 ACK 改回来。返回 `true` = 这次真的推进了父记录。
+pub fn finalize_group_file_parent_if_no_inflight(
+    conn: &Connection,
+    transfer_id: &str,
+) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE group_files SET status = 'completed'
+         WHERE transfer_id = ?1 AND status IN ('pending','sending')
+           AND NOT EXISTS (
+             SELECT 1 FROM group_file_recipients r
+             WHERE r.transfer_id = ?1 AND r.status IN ('pending','sending')
+           )",
+        params![transfer_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// 一次性对账的命中行（dry-run 报告与回滚清单共用）。`status` 只可能是 `sending`。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StaleGroupFileParent {
+    pub transfer_id: String,
+    pub group_id: String,
+    pub created_at: i64,
+}
+
+/// 群文件父记录对账报告。
+///
+/// `matched` 是**候选清单**（dry-run 时就是命中数）；`updated` 是 apply 真正从
+/// `sending` 推进到 `completed` 的行数（幂等：第二次 apply 应为 0）。
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct GroupFileParentReconcileReport {
+    pub dry_run: bool,
+    pub matched: Vec<StaleGroupFileParent>,
+    pub updated: usize,
+}
+
+/// 列出「父 = sending 且不存在 pending/sending 成员」的群文件行。
+///
+/// 这是老数据的唯一命中口径：成员回执早已终态、父记录却永远停在 sending。
+/// 没有任何成员行（零成员）也命中 —— 语义同样是「没有人在等」。
+pub fn list_stale_group_file_parents(conn: &Connection) -> Result<Vec<StaleGroupFileParent>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.transfer_id, f.group_id, f.created_at
+         FROM group_files f
+         WHERE f.status = 'sending'
+           AND NOT EXISTS (
+             SELECT 1 FROM group_file_recipients r
+             WHERE r.transfer_id = f.transfer_id AND r.status IN ('pending','sending')
+           )
+         ORDER BY f.created_at ASC, f.transfer_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(StaleGroupFileParent {
+            transfer_id: r.get(0)?,
+            group_id: r.get(1)?,
+            created_at: r.get(2)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 一次性对账：把「父 = sending 且不存在 pending/sending 成员」的行收口成 `completed`。
+///
+/// `dry_run = true` 时**只读**，返回命中清单（生产执行前先跑它核数字）；
+/// `dry_run = false` 时在**同一个事务**里逐行条件更新，返回真实改写行数。
+/// 回滚走 [`rollback_group_file_parent_reconcile`]（显式传回本报告的 transfer_id）。
+pub fn reconcile_stale_group_file_parents(
+    conn: &Connection,
+    dry_run: bool,
+) -> Result<GroupFileParentReconcileReport> {
+    let matched = list_stale_group_file_parents(conn)?;
+    if dry_run {
+        return Ok(GroupFileParentReconcileReport {
+            dry_run: true,
+            matched,
+            updated: 0,
+        });
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0usize;
+    for row in &matched {
+        // 条件与候选查询逐字同源：期间若有人重新开始等（并发/重投），这一行不改。
+        updated += tx.execute(
+            "UPDATE group_files SET status = 'completed'
+             WHERE transfer_id = ?1 AND status = 'sending'
+               AND NOT EXISTS (
+                 SELECT 1 FROM group_file_recipients r
+                 WHERE r.transfer_id = ?1 AND r.status IN ('pending','sending')
+               )",
+            params![row.transfer_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(GroupFileParentReconcileReport {
+        dry_run: false,
+        matched,
+        updated,
+    })
+}
+
+/// 回滚上面那次对账：只把**显式传入**且当前仍是 `completed` 的行改回 `sending`。
+///
+/// 不扫描别的行，也不碰 `pending` / `sending` / `cancelled` 的行 —— 回滚的边界
+/// 就是 apply 报告里的那份 `matched` 清单。
+pub fn rollback_group_file_parent_reconcile(
+    conn: &Connection,
+    transfer_ids: &[String],
+) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let mut restored = 0usize;
+    for id in transfer_ids {
+        restored += tx.execute(
+            "UPDATE group_files SET status = 'sending'
+             WHERE transfer_id = ?1 AND status = 'completed'",
+            params![id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(restored)
+}
+
 /// 群文件成员行的只读投影：**区分「这一格不存在」与「读库失败」**。
 ///
 /// 写侧（ACK 收尾，`transport/group_file.rs::apply_group_file_ack_db`）必须能分辨这两者：
@@ -732,10 +861,11 @@ pub fn upsert_group_file_receive(
 mod group_file_delivery_tests {
     use super::{
         cancel_group_file_recipient, cancel_group_file_recipients,
-        bump_group_file_recipient_progress, get_group_file_delivery_summary,
-        get_group_file_recipient_status, group_file_recipient_status, group_file_recipient_statuses,
-        is_group_file_cancelled, is_group_file_recipient_cancelled,
-        settle_group_file_recipient_ack,
+        bump_group_file_recipient_progress, finalize_group_file_parent_if_no_inflight,
+        get_group_file_delivery_summary, get_group_file_recipient_status, group_file_recipient_status,
+        group_file_recipient_statuses, is_group_file_cancelled, is_group_file_recipient_cancelled,
+        list_stale_group_file_parents, reconcile_stale_group_file_parents,
+        rollback_group_file_parent_reconcile, settle_group_file_recipient_ack,
         list_pending_group_files_for_recipient, list_stale_group_file_sending,
         mark_group_file_cancelled, requeue_stale_group_file_sending, update_group_file_recipient,
         upsert_group_file_receive,
@@ -1406,5 +1536,142 @@ mod group_file_delivery_tests {
                 "接收登记门对 {status} 的结论变了"
             );
         }
+    }
+
+    fn parent_status(conn: &Connection, tid: &str) -> String {
+        conn.query_row(
+            "SELECT status FROM group_files WHERE transfer_id = ?1",
+            params![tid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn parent_row(conn: &Connection, tid: &str) {
+        conn.execute(
+            "INSERT INTO group_files(transfer_id, group_id, sender_id, name, size, sha256, status, created_at)
+             VALUES(?1, 'g1', 'me', 'f.bin', 10, 'x', 'sending', 1)",
+            params![tid],
+        )
+        .unwrap();
+    }
+
+    /// 父记录只在**最后一个**成员离开 pending/sending 的那次收口；部分失败也收口
+    /// （语义是「没有人在等」，不是「全员成功」）。已 cancelled/completed 的父记录不许被翻案。
+    #[test]
+    fn parent_is_finalized_exactly_when_the_last_member_stops_waiting() {
+        let conn = mem();
+        parent_row(&conn, "t1");
+        seed(&conn, "t1", "a", "completed");
+        seed(&conn, "t1", "b", "pending");
+        assert!(
+            !finalize_group_file_parent_if_no_inflight(&conn, "t1").unwrap(),
+            "还有 pending 成员 ⇒ 父记录必须继续留在 sending"
+        );
+        assert_eq!(parent_status(&conn, "t1"), "sending");
+
+        // 最后一个成员失败也算「不再等」：父记录收口，但成员行仍是 failed（细节不改写）。
+        conn.execute(
+            "UPDATE group_file_recipients SET status = 'failed' WHERE transfer_id='t1' AND recipient_id='b'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            finalize_group_file_parent_if_no_inflight(&conn, "t1").unwrap(),
+            "所有成员都已终态 ⇒ 父记录必须推进"
+        );
+        assert_eq!(parent_status(&conn, "t1"), "completed");
+        assert_eq!(recipient_status(&conn, "t1", "b"), "failed", "父收口不谎报成员成功");
+        assert!(
+            !finalize_group_file_parent_if_no_inflight(&conn, "t1").unwrap(),
+            "已经 completed 的父记录不会被重复推进（幂等）"
+        );
+
+        // 取消是硬终态：晚到的收尾不许把父记录从 cancelled 翻成 completed。
+        seed(&conn, "t2", "a", "failed");
+        conn.execute(
+            "UPDATE group_files SET status = 'cancelled' WHERE transfer_id = 't2'",
+            [],
+        )
+        .unwrap();
+        assert!(!finalize_group_file_parent_if_no_inflight(&conn, "t2").unwrap());
+        assert_eq!(parent_status(&conn, "t2"), "cancelled");
+
+        // 零成员 = 没有人在等（语义与「全员终态」一致）。
+        parent_row(&conn, "t3");
+        assert!(finalize_group_file_parent_if_no_inflight(&conn, "t3").unwrap());
+        assert_eq!(parent_status(&conn, "t3"), "completed");
+    }
+
+    /// dry-run 必须**只读**，并把「父 = sending 且不存在 pending/sending 成员」全部列出来；
+    /// 生产库里这一格预期接近 366 条。
+    #[test]
+    fn dry_run_lists_every_stale_parent_without_writing() {
+        let conn = mem();
+        for i in 0..366 {
+            let tid = format!("stale-{i:03}");
+            parent_row(&conn, &tid);
+            seed(&conn, &tid, "peer", if i % 2 == 0 { "completed" } else { "failed" });
+        }
+        // 反例：还有人在等 / 父记录本身已终态的，都不许进命中清单。
+        parent_row(&conn, "live");
+        seed(&conn, "live", "peer", "sending");
+        parent_row(&conn, "done");
+        seed(&conn, "done", "peer", "completed");
+        conn.execute(
+            "UPDATE group_files SET status = 'completed' WHERE transfer_id = 'done'",
+            [],
+        )
+        .unwrap();
+
+        let report = reconcile_stale_group_file_parents(&conn, true).unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.matched.len(), 366, "命中数必须与老数据规模一致");
+        assert_eq!(report.updated, 0, "dry-run 一行都不许写");
+        assert_eq!(list_stale_group_file_parents(&conn).unwrap().len(), 366);
+        for i in 0..366 {
+            assert_eq!(parent_status(&conn, &format!("stale-{i:03}")), "sending");
+        }
+        assert_eq!(parent_status(&conn, "live"), "sending");
+        assert_eq!(parent_status(&conn, "done"), "completed");
+    }
+
+    /// apply 只改 dry-run 命中的那些行；幂等；回滚边界就是报告里那份 id 清单。
+    #[test]
+    fn apply_and_rollback_touch_only_the_dry_run_report_rows() {
+        let conn = mem();
+        for tid in ["stale-a", "stale-b", "stale-c"] {
+            parent_row(&conn, tid);
+            seed(&conn, tid, "peer", "completed");
+        }
+        parent_row(&conn, "live");
+        seed(&conn, "live", "peer", "pending");
+
+        let report = reconcile_stale_group_file_parents(&conn, false).unwrap();
+        assert!(!report.dry_run);
+        assert_eq!(report.updated, 3);
+        assert_eq!(report.matched.len(), 3);
+        for row in &report.matched {
+            assert_eq!(parent_status(&conn, &row.transfer_id), "completed");
+        }
+        assert_eq!(parent_status(&conn, "live"), "sending", "还有 pending 成员的行不许改");
+
+        // 第二次 apply：候选已经为空，什么都不写。
+        let again = reconcile_stale_group_file_parents(&conn, false).unwrap();
+        assert_eq!(again.matched.len(), 0);
+        assert_eq!(again.updated, 0);
+
+        // 回滚：只把报告点名的三行改回 sending；live 不动。
+        let ids: Vec<String> = report.matched.iter().map(|r| r.transfer_id.clone()).collect();
+        assert_eq!(
+            rollback_group_file_parent_reconcile(&conn, &ids).unwrap(),
+            3
+        );
+        for id in &ids {
+            assert_eq!(parent_status(&conn, id), "sending");
+        }
+        assert_eq!(parent_status(&conn, "live"), "sending");
+        // 重复回滚是幂等的（已经 sending 的行改 0 行，不是错误）。
+        assert_eq!(rollback_group_file_parent_reconcile(&conn, &ids).unwrap(), 0);
     }
 }

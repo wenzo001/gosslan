@@ -493,6 +493,62 @@ pub async fn list_group_files(
     .map_err(|e| format!("群文件列表读取被线程池中断: {e}"))?
 }
 
+/// 群文件父记录一次性对账（维护入口，不接界面）：
+/// 把「父 = sending 且不存在 pending/sending 成员」的老行收口成 `completed`。
+///
+/// `dry_run = true` 只读并返回命中清单 —— 生产执行前必须先跑这一档核数字
+/// （缺陷现场预期接近 366 条），确认后才用 `dry_run = false` 真正落库。
+/// 回滚把本次报告里的 `matched[].transfer_id` 交给 [`rollback_group_file_parents`]。
+#[tauri::command(async)]
+pub async fn reconcile_group_file_parents(
+    state: State<'_, Arc<AppState>>,
+    dry_run: bool,
+) -> Result<db::GroupFileParentReconcileReport, String> {
+    let s = state.inner().clone();
+    tokio::task::spawn_blocking(move || -> Result<db::GroupFileParentReconcileReport, String> {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let report = db::reconcile_stale_group_file_parents(&dbc, dry_run)
+            .map_err(|e| format!("群文件父记录对账失败：{e}"))?;
+        s.logger.info(
+            "group_file",
+            format!(
+                "code=GFILE_PARENT_RECONCILE dry_run={dry_run} matched={} updated={}",
+                report.matched.len(),
+                report.updated
+            ),
+        );
+        Ok(report)
+    })
+    .await
+    .map_err(|e| format!("群文件父记录对账被线程池中断: {e}"))?
+}
+
+/// 回滚 [`reconcile_group_file_parents`]：把报告里显式点名的行从 `completed` 改回 `sending`。
+///
+/// 边界就是传进来的 id 清单：不扫描别的行，也不改 `pending`/`sending`/`cancelled`。
+#[tauri::command(async)]
+pub async fn rollback_group_file_parents(
+    state: State<'_, Arc<AppState>>,
+    transfer_ids: Vec<String>,
+) -> Result<usize, String> {
+    let s = state.inner().clone();
+    tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let restored = db::rollback_group_file_parent_reconcile(&dbc, &transfer_ids)
+            .map_err(|e| format!("群文件父记录回滚失败：{e}"))?;
+        s.logger.info(
+            "group_file",
+            format!(
+                "code=GFILE_PARENT_RECONCILE_ROLLBACK requested={} restored={restored}",
+                transfer_ids.len()
+            ),
+        );
+        Ok(restored)
+    })
+    .await
+    .map_err(|e| format!("群文件父记录回滚被线程池中断: {e}"))?
+}
+
 /// 路径 → 持有状态：路径存在且**文件仍在磁盘上**才算 `local`，否则回落到 `remote`。
 fn local_path_state(path: Option<String>) -> (String, Option<String>) {
     match path {

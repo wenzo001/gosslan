@@ -1122,6 +1122,8 @@ pub fn run() {
             commands::todo_image_meta,
             commands::get_group_file_delivery_summary,
             commands::list_group_files,
+            commands::reconcile_group_file_parents,
+            commands::rollback_group_file_parents,
             commands::cancel_file_transfer,
             commands::cancel_content_fetch,
             commands::request_content,
