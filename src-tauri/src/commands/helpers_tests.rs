@@ -227,3 +227,110 @@ fn macos_clipboard_source_reads_public_file_url_on_main_thread() {
     let gutted = prod.replace("run_on_main_thread", "run_on_worker_thread");
     assert!(!gutted.contains("run_on_main_thread"));
 }
+
+// ---------------- 气泡缩略图（read_image_thumb 的纯判据） ----------------
+
+/// 动图格式不能走后端缩略图：缩成一帧 JPEG 会静默杀掉动画 ⇒ 必须回退旧路径。
+#[test]
+fn bubble_thumb_eligibility_excludes_animated_formats() {
+    for name in ["a.jpg", "a.JPEG", "a.png", "a.bmp", "a.tiff", "a.TIF"] {
+        assert!(bubble_thumb_eligible(std::path::Path::new(name)), "{name} 应该是可缩略的静态图");
+    }
+    for name in ["a.gif", "a.webp", "a.avif", "a.txt", "noext"] {
+        assert!(!bubble_thumb_eligible(std::path::Path::new(name)), "{name} 不许走后端缩略图");
+    }
+}
+
+/// 缓存键必须"同内容同键、内容变就换键"：只按 msg_id 缓存的话，续传/重发换了文件会回旧图。
+#[test]
+fn bubble_thumb_cache_names_are_content_addressed() {
+    let a = bubble_thumb_cache_name("m1", 111, 5);
+    assert_eq!(a, "m1-111-5.jpg");
+    assert_eq!(
+        a,
+        bubble_thumb_cache_name("m1", 111, 5),
+        "同内容必须同键（否则缓存永远不命中）"
+    );
+    assert_ne!(
+        a,
+        bubble_thumb_cache_name("m1", 112, 5),
+        "mtime 变（文件被续传/替换）必须换键"
+    );
+    assert_ne!(
+        a,
+        bubble_thumb_cache_name("m1", 111, 6),
+        "长度变必须换键"
+    );
+}
+
+/// 超预算时按 mtime 从旧到新删：留最新、删到回到预算内；不超预算时一个都不许动。
+#[test]
+fn prune_thumb_cache_drops_oldest_until_under_budget() {
+    let dir = std::env::temp_dir().join(format!("gosslan-thumb-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+
+    let write = |name: &str, bytes: usize, mtime_ms: u64| {
+        let p = dir.join(name);
+        std::fs::write(&p, vec![7u8; bytes]).expect("写临时缩略图");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .expect("打开临时缩略图");
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(mtime_ms))
+            .expect("设置 mtime");
+    };
+    write("old.jpg", 40, 1_000);
+    write("mid.jpg", 40, 2_000);
+    write("new.jpg", 40, 3_000);
+    prune_thumb_cache(&dir, 60);
+    assert!(!dir.join("old.jpg").exists(), "最旧的必须被删");
+    assert!(!dir.join("mid.jpg").exists(), "删到回预算内为止（剩 40 ≤ 60）");
+    assert!(dir.join("new.jpg").exists(), "最新的不许删");
+    // 不超预算：一个都不许动（否则等于缓存每写一次就被清空）。
+    prune_thumb_cache(&dir, 1024 * 1024);
+    assert!(dir.join("new.jpg").exists(), "未超预算时不许删任何文件");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 缩略图核心：大图必须真的缩到上限内、且产出合法 JPEG。
+#[test]
+fn encode_bubble_thumb_bounds_dimensions_and_emits_jpeg() {
+    let mut png: Vec<u8> = Vec::new();
+    let img = image::RgbaImage::from_pixel(800, 600, image::Rgba([10u8, 200, 30, 128]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png)
+        .expect("生成测试 PNG");
+    let out = encode_bubble_thumb(&png)
+        .expect("大图必须能缩")
+        .expect("800×600 必须真的被缩");
+    assert_eq!(&out[..2], &[0xFF, 0xD8], "输出必须是 JPEG（FFD8 魔数）");
+    let decoded = image::load_from_memory(&out).expect("输出必须能被解码");
+    assert!(
+        decoded.width() <= BUBBLE_THUMB_EDGE && decoded.height() <= BUBBLE_THUMB_EDGE,
+        "缩略图边长 {}×{} 超上限 {}",
+        decoded.width(),
+        decoded.height(),
+        BUBBLE_THUMB_EDGE
+    );
+}
+
+/// 小图不该缩：缩了只会糊，调用方应原样回原字节。
+#[test]
+fn encode_bubble_thumb_keeps_small_images_untouched() {
+    let mut png: Vec<u8> = Vec::new();
+    let img = image::RgbaImage::from_pixel(100, 80, image::Rgba([1u8, 2, 3, 255]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png)
+        .expect("生成测试 PNG");
+    assert!(
+        encode_bubble_thumb(&png).expect("小图不报错").is_none(),
+        "100×80 不该被缩（缩了只会糊）"
+    );
+}
+
+/// 坏字节必须回 Err（前端据此回退旧路径），不许 panic。
+#[test]
+fn encode_bubble_thumb_rejects_garbage_without_panicking() {
+    assert!(encode_bubble_thumb(b"definitely not an image").is_err(), "坏字节必须 Err");
+}

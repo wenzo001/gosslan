@@ -1,0 +1,69 @@
+name: Verify Fast
+
+# =============================================================================
+#  快检查（信号车道）—— 不是合并门禁
+#
+#  ## 它解决什么
+#  每次推送后，全量 `Verify` 在 GitHub runner 上实测要 **14 分钟左右**（关键路径是
+#  Windows Rust 编译 ~11 分钟 + 护栏 node 通道 ~11 分钟）。人在等这 14 分钟时唯一想知道的
+#  是"这次改动是不是明显坏了"——所以这条腿只跑**前端断言 + 类型检查**，目标 3–5 分钟出结论。
+#
+#  ## 它不是什么
+#  **它不能替代合并门禁。** 一条 `Verify Fast` 绿只说明前端断言与 TS 没坏：Rust 用例、
+#  三平台编译、护栏非空转、供应链审计都不在它里面。合并前必须等**完整 `Verify`** 绿；
+#  代码分支保护（branch protection）里要求通过的那条应当是 `Verify`，不是 `Verify Fast`。
+#  这条车道的作用是"别让人干等 14 分钟"，不是"把门禁变松"。
+#
+#  ## 为什么是 ubuntu，而不是像 Verify 那样用 macOS
+#  这里只跑 node 工具（npm test / vue-tsc / vite）。`Verify` 的 frontend 腿留在 macOS 是
+#  因为它的「不变量钩子守卫」按**当前平台**的 Rust 基线解析钩子，Linux 基线不完整；
+#  这条快车道不跑那个守卫，所以没有平台约束，ubuntu 更便宜也更快。
+#
+#  ## 为什么不用 --group frontend
+#  `verify.mjs --group frontend` 里包含护栏锚点核对等需要 Python/Rust 基线的步骤，
+#  在 Linux 上会误红（同上）。这里直接跑 `npm test` 与 `npm run build` 两个**产品门禁**，
+#  不假装自己跑过护栏。
+# =============================================================================
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: verify-fast-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    name: 快检查（前端断言 + 类型检查）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      # 类型检查 + 产物：前端唯一的 TS 门禁（与全量层同一命令）。
+      - name: 类型检查 + 构建（npm run build）
+        run: npm run build
+
+      # 与全量层同一条断言集；条数交给 npm test 自己打印。
+      - name: 前端断言（npm test，zh）
+        run: npm test
+
+      - name: 前端断言（中文/英文词典复跑）
+        env:
+          LANG: en_US.UTF-8
+          LC_ALL: en_US.UTF-8
+        run: npm test

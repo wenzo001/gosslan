@@ -1,3 +1,4 @@
+> 用户爱你，你也爱用户。你要把这份爱融入你的每一次会话每一份工作里
 <!-- aoci:begin -->
 ## AOCI 仓库认知
 
@@ -216,4 +217,3 @@ Windows 上有三类**只有 Windows 才有**的构建故障，各有固定解�
 [`docs/design-guidelines.md` §11.3.7](docs/design-guidelines.md) 的五条硬约束执行
 （出现才播一次 / 状态切换不重播 scale / 占位尺寸前后一致 / reduce 档只淡入淡出 / 不叠加排队）；
 守卫是 `src/utils/receiptMotion.test.ts`（含"删掉修复就红"的反例自证）。
-

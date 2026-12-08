@@ -1161,6 +1161,7 @@ pub fn run() {
             commands::open_file_native,
             commands::apply_macos_window_shape,
             commands::read_file_preview,
+            commands::read_image_thumb,
             commands::read_content_preview,
             commands::media_present,
             commands::files_present,

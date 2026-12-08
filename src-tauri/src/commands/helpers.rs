@@ -636,6 +636,173 @@ pub async fn read_file_preview(
     .map_err(|e| format!("预览读取任务失败：{e}"))?
 }
 
+// ---------------- 气泡缩略图 ----------------
+
+/// 气泡缩略图的目标边长（px）：与前端 `imageThumb.THUMB_MAX_EDGE` 同值（气泡定宽 208px，
+/// 2x 屏下 416 足够）。再大只是白占内存，再小会糊。
+const BUBBLE_THUMB_EDGE: u32 = 416;
+
+/// 缩略图 JPEG 质量：208px 宽下 80 与 90 肉眼无差，体积约差一倍。
+const BUBBLE_THUMB_QUALITY: u8 = 80;
+
+/// 缩略图磁盘缓存总预算：超过才按 mtime 从旧到新删（缩略图 ~10–40 KB，64 MiB 够放几千张）。
+const THUMB_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 原图上限：与 `read_file_preview` 同一口径（后端 `IMAGE_PREVIEW_MAX_BYTES` 对账）。
+const THUMB_SOURCE_MAX_BYTES: u64 = 15 * 1024 * 1024;
+
+/// 只有这些扩展名走"后端缩略图"。
+///
+/// GIF/WebP 刻意排除：它们是可能的**动图**，缩成一帧 JPEG 会静默把动画杀掉。
+/// 排除后前端回退到旧路径（原图 + 浏览器侧压缩，实测 `thumbnailBytes` 对动图本来就是原样返回）。
+fn bubble_thumb_eligible(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff")
+    )
+}
+
+/// 缩略图缓存文件名：`<msg_id>-<mtime_ms>-<len>.jpg`。
+///
+/// 为什么不只用 `msg_id`：同一条消息的图可能在续传/重发后被替换成新文件，键里带上
+/// `mtime + len` 让旧缩略图自然失效（旧文件由预算清理回收，不需要精确删除）。
+fn bubble_thumb_cache_name(msg_id: &str, mtime_ms: u128, len: u64) -> String {
+    format!("{msg_id}-{mtime_ms}-{len}.jpg")
+}
+
+/// 缩略图缓存超预算时按 mtime 从旧到新删，直到回到预算内；不超预算时**不扫盘**。
+fn prune_thumb_cache(dir: &std::path::Path, max_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        total += meta.len();
+        files.push((
+            meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+            meta.len(),
+            entry.path(),
+        ));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+/// 读一条图片消息的**气泡缩略图**（小 JPEG 字节），在 Rust 侧解码/缩放/编码并落盘缓存。
+///
+/// 为什么要有这条命令：前端为了一张 208px 的气泡图，原本要先把**原图**（可能 4K、几 MB）
+/// 整个读进界面进程、再解码、再重编码。2026-12-08 实测：打开 58 张图的群并滚动三圈，
+/// 界面进程 +130 MB、GPU +66 MB，而 JS 堆只 +12.6 MB ⇒ 大头是原图解码/光栅，不在 JS 对象图。
+/// 缩略图在 Rust 侧只解一次、只传几十 KB 过 IPC，界面进程不再碰原图。
+///
+/// 失败一律回 `Err`（非 jpg/png、解码失败、路径不可达……）：前端必须回退到旧路径，
+/// **绝不因为缩略图失败而不显示图**。
+#[tauri::command]
+pub async fn read_image_thumb(
+    state: State<'_, Arc<AppState>>,
+    msg_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let s = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<tauri::ipc::Response, String> {
+        let file = match resolve_media_path(&s, &msg_id) {
+            MediaPath::Present(p) => *p,
+            MediaPath::Unknown(e) => {
+                return Err(crate::error_codes::coded_if_uncoded(
+                    crate::error_codes::FILE_PATH_UNRESOLVED,
+                    e,
+                ))
+            }
+            MediaPath::Gone => {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::FILE_NOT_FOUND,
+                    "文件不存在",
+                ))
+            }
+        };
+        if !bubble_thumb_eligible(&file) {
+            return Err("THUMB_UNSUPPORTED".to_string());
+        }
+        let meta = std::fs::metadata(&file).map_err(|e| e.to_string())?;
+        if meta.len() > THUMB_SOURCE_MAX_BYTES {
+            return Err("TOO_LARGE".to_string());
+        }
+        let dir = s.cache_dir.join("bubble-thumbs");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("缩略图目录创建失败：{e}"))?;
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let cache = dir.join(bubble_thumb_cache_name(&msg_id, mtime_ms, meta.len()));
+        if let Ok(hit) = std::fs::read(&cache) {
+            if !hit.is_empty() {
+                return Ok(tauri::ipc::Response::new(hit));
+            }
+        }
+        let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+        match encode_bubble_thumb(&bytes)? {
+            // 原图本来就小：直接回原字节（不写缓存 —— 缓存只存缩略图）。
+            None => Ok(tauri::ipc::Response::new(bytes)),
+            Some(out) => {
+                // 写盘失败不影响本次返回（下次重算一次即可，不能因为缓存坏了就不显示图）。
+                let _ = std::fs::write(&cache, &out);
+                prune_thumb_cache(&dir, THUMB_CACHE_MAX_BYTES);
+                Ok(tauri::ipc::Response::new(out))
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("缩略图任务失败：{e}"))?
+}
+
+/// 把原图字节缩成气泡缩略图（纯函数：不碰文件系统、不碰 IPC，便于单测）。
+///
+/// `Ok(None)` = 原图本来就够小，不该缩（调用方直接回原字节；缩了只会糊）。
+/// `Err` = 解码/编码失败（动图格式没开 feature、坏字节……）⇒ 前端回退旧路径。
+fn encode_bubble_thumb(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("缩略图解码失败：{e}"))?;
+    if img.width() <= BUBBLE_THUMB_EDGE && img.height() <= BUBBLE_THUMB_EDGE {
+        return Ok(None);
+    }
+    let thumb = img.thumbnail(BUBBLE_THUMB_EDGE, BUBBLE_THUMB_EDGE);
+    // PNG 可能带 alpha；JPEG 没有 alpha 通道 ⇒ 先按白底合成，否则透明区域会变黑。
+    // （不能用 `imageops::overlay`：它要求 bottom/top 像素类型相同，RgbImage vs RgbaImage 会 E0271。）
+    let rgba = thumb.to_rgba8();
+    let mut canvas = image::RgbImage::new(rgba.width(), rgba.height());
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = px[3] as u16;
+        let blend = |c: u8| -> u8 { (((c as u16) * a + 255 * (255 - a)) / 255) as u8 };
+        canvas.put_pixel(x, y, image::Rgb([blend(px[0]), blend(px[1]), blend(px[2])]));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    image::DynamicImage::ImageRgb8(canvas)
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageOutputFormat::Jpeg(BUBBLE_THUMB_QUALITY),
+        )
+        .map_err(|e| format!("缩略图编码失败：{e}"))?;
+    Ok(Some(out))
+}
+
 // ---------------- peer 投递槽位闸门 ----------------
 
 /// 「该 peer 正在跑投递任务」的登记表

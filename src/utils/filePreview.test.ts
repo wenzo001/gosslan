@@ -161,3 +161,40 @@ test("生产接线：full/thumb/content/sticker 都用世代守卫，清理入�
   assert.match(src, /dropFilePreview\(msgId\);[\s\S]{0,80}clearNegative\(`thumb:\$\{msgId\}`\)/);
   assert.match(src, /cache\.clear\(\);\s*thumbCache\.clear\(\);\s*inflight\.reset\(\);\s*thumbInflight\.reset\(\);\s*negativeUntil\.clear\(\)/);
 });
+
+test("thumb 主路径走后端缩略图：不读原图、结果入缓存、二次不重复 IPC", async () => {
+  let fullReads = 0;
+  let thumbCalls = 0;
+  globals.__filePreviewApi.readFilePreview = async () => {
+    fullReads += 1;
+    return bytes();
+  };
+  globals.__filePreviewApi.readImageThumb = async () => {
+    thumbCalls += 1;
+    return new Uint8Array([1, 2, 3, 4]).buffer;
+  };
+  const first = await fp.loadThumbPreview("m9", "a.png");
+  assert.ok(first.url, "必须拿到缩略图 URL");
+  assert.equal(fullReads, 0, "主路径不许再读原图（这正是内存修复的全部意义）");
+  assert.equal(thumbCalls, 1);
+  assert.equal(await fp.loadThumbPreview("m9", "a.png"), first, "缩略图必须走缓存");
+  assert.equal(thumbCalls, 1, "二次挂载不许再发 IPC");
+});
+
+test("thumb 回退：后端缩略图失败时必须照常显示图（旧路径）", async () => {
+  let fullReads = 0;
+  globals.__filePreviewApi.readFilePreview = async () => {
+    fullReads += 1;
+    return bytes();
+  };
+  globals.__filePreviewApi.readImageThumb = async () => {
+    throw new Error("THUMB_UNSUPPORTED");
+  };
+  globals.__filePreviewThumbEncoder = async () => ({ bytes: new Uint8Array([7]), mime: "image/jpeg", thumbnailed: true });
+  const nativeFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({ arrayBuffer: async () => bytes() })) as typeof fetch;
+  const r = await fp.loadThumbPreview("m10", "a.gif");
+  assert.ok(r.url, "后端缩略图失败 ⇒ 必须回退并返回可渲染 URL");
+  assert.equal(fullReads, 1, "回退路径才读原图");
+  globalThis.fetch = nativeFetch;
+});

@@ -44,10 +44,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Windows：Win32_Process 一次取全量，再在 Node 侧按 ppid 归树（别在 PS 里写复杂脚本）。 */
 function listWindows() {
+  // `--pid` 指认时按 pid 取 root：生产安装包进程名是 `gosslan.exe`，但本地 release 构建
+  // （`src-tauri/target/release/gosslan.exe`）在 WMI 里可能报成 `gosslan`（无扩展名）——
+  // 只按名字过滤会把真 root 漏掉，`--pid` 这条路就永远量不到（2026-12-08 实测）。
+  const nameFilter = ROOT_PID
+    ? `ProcessId=${Number(ROOT_PID)} OR Name='msedgewebview2.exe'`
+    : `Name='${ROOT_NAME}' OR Name='msedgewebview2.exe'`;
   const ps = `
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
-$procs = Get-CimInstance Win32_Process -Filter "Name='${ROOT_NAME}' OR Name='msedgewebview2.exe'" |
+$procs = Get-CimInstance Win32_Process -Filter "${nameFilter}" |
   ForEach-Object { [pscustomobject]@{
     pid=[int]$_.ProcessId; ppid=[int]$_.ParentProcessId; name=[string]$_.Name;
     ws=[int64]$_.WorkingSetSize; priv=[int64]$_.PrivatePageCount; cmd=[string]$_.CommandLine } }

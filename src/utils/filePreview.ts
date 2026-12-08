@@ -187,13 +187,14 @@ const thumbInflight = createSingleFlight<PreviewResult>();
 /**
  * 加载某条图片消息的**气泡缩略图**。
  *
- * 与 `loadFilePreview` 的关系：先照常读原图（走它那份缓存与在途去重），再试着压成
- * 缩略图。压不动（GIF / 小图 / 解码失败 / 环境没有 canvas）就**原样返回原图** ——
- * 这条路径永远给出可渲染的 `url`，与改造前行为一致。
+ * ## 主路径（2026-12-08 起）：后端出缩略图
+ * 前端原本要先把**原图**（可能 4K、几 MB）读进界面进程、解码、再重编码——实测打开 58 张图的群
+ * 并滚动三圈，界面进程 +130 MB、GPU +66 MB，而 JS 堆只 +12.6 MB（`perf/README` 量具十）。
+ * 现在先调 `read_image_thumb`：Rust 侧只解一次、只传几十 KB 过 IPC，界面进程不碰原图。
  *
- * ⚠️ 为什么在**这里**压而不是在组件里：字节本来就在手上（刚读完），在这里压省掉
- * "把原图 objectURL 交给组件、组件再 fetch 回来解码"那一整趟；而且虚拟列表滚动时
- * 同一个 msgId 只会压一次（有缓存），不会每挂载一行就重压一遍。
+ * ## 回退路径（保留，必须保留）
+ * 后端缩略图失败（动图、旧版本、解码失败、文件不可达）⇒ 走旧逻辑：读原图 + `bubbleImageBytes`
+ * 浏览器侧压缩。**任何情况下都不许因为缩略图失败而不显示图**。
  */
 export function loadThumbPreview(msgId: string, name: string): Promise<PreviewResult> {
   const key = `thumb:${msgId}`;
@@ -203,6 +204,26 @@ export function loadThumbPreview(msgId: string, name: string): Promise<PreviewRe
 
   return thumbInflight.run(key, async (): Promise<PreviewResult> => {
     const current = () => generationOf(key) === generation;
+    // 主路径：后端缩略图。`read_image_thumb` 不存在时（旧后端/测试替身）会抛 TypeError，
+    // 同样落进 catch 回退 —— 不需要额外探测。
+    try {
+      const raw = await api.readImageThumb(msgId);
+      if (!current()) return {};
+      // 后端回传可能是 ArrayBuffer（桌面）或 number[]（WKWebView JSON 序列化），统一归一。
+      const bytes = new Uint8Array(raw);
+      if (bytes.length > 0) {
+        const url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+        if (!current()) {
+          URL.revokeObjectURL(url); // 未入缓存、由本次独占 ⇒ 由本次回收
+          return {};
+        }
+        const r: PreviewResult & { bytes?: number } = { url, bytes: bytes.length };
+        thumbCache.put(key, r);
+        return r;
+      }
+    } catch {
+      // 落回下面的旧路径；缩略图失败只影响内存，不影响"看不看得到图"。
+    }
     const orig = await loadFilePreview(msgId, "image", name);
     if (!current()) return {};
     // 原图都拿不到（在途/已清理/过大）：原样把失败态透传，气泡据此显示骨架或失败态。
