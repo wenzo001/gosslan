@@ -213,8 +213,15 @@ pub fn sweep_stale_parts(state: &AppState) -> usize {
                         .flatten()
                         .map(|r| r.status);
                     let content_statuses =
-                        crate::content::store::statuses_for_transfer_id(&dbc, tid)
-                            .unwrap_or_default();
+                        match crate::content::store::statuses_for_transfer_id(&dbc, tid) {
+                            Ok(statuses) => statuses,
+                            Err(_) => {
+                                // 读失败不能折成"没有内容在流转"；这一份本轮跳过，下一轮再判。
+                                pull_skipped += 1;
+                                *skip_reasons.entry("content_unknown").or_default() += 1;
+                                continue;
+                            }
+                        };
                     (file_status, content_statuses)
                 };
                 let verdict = pull_part_sweep_decision(
