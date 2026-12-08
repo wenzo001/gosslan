@@ -443,6 +443,14 @@ const steps = [
   },
   {
     group: "frontend",
+    name: "CHANGELOG 分卷预算",
+    why: "全文小节 ≤ keep(12)+3；超了必须由 changelog:compress 逐字搬进归档，堵住 7.16.1/7.16.2 式静默累积",
+    cwd: ROOT,
+    cmd: NPM,
+    args: ["run", "changelog:check"],
+  },
+  {
+    group: "frontend",
     name: "Markdown（markdownlint-cli2，固定版本）",
     why:
       "CI 的静态检查腿一直在跑 markdownlint，而本地 `verify:full` 过去不跑 ⇒ 行首 `#2564ff` 这类" +
