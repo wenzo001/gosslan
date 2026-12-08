@@ -686,3 +686,50 @@ jobs:
             --ignore RUSTSEC-2026-0545 \
             --ignore RUSTSEC-2026-0548 \
             --ignore RUSTSEC-2026-0620
+
+  # ---------------------------------------------------------------------------
+  #  门禁汇总（**分支保护应 require 的那一条**）
+  #
+  #  为什么需要它：GitHub 的「Require status checks」只会列出**每个 job 的检查名**
+  #  （本仓 job 名是「前端测试 / 清单（分片 0/3）」这类中文），不会出现 workflow 名 `Verify`；
+  #  而矩阵分片会随分片数改名 ⇒ 直接 require 各腿既难找又易碎。
+  #  这里加一个只做汇总的 job：它 `needs` 全部门禁腿，任何一条 failure/cancelled ⇒ 本 job 红。
+  #  分支保护只需要 require 这一条 `Verify（全量门禁汇总）`。
+  #
+  #  `if: always()` 不能省：某条腿红时若本 job 被 skipped，required check 会悬空，
+  #  GitHub 对 "skipped" 的处理会让合并按钮状态变得难解释。
+  #  为什么不算 `guards-cargo`：它只在夜间/手动跑（push 上 skipped），拉进来会让汇总在
+  #  push 上等一个永不运行的 job。
+  # ---------------------------------------------------------------------------
+  verify-gate:
+    name: Verify（全量门禁汇总）
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs: [dist, frontend, rust, android, guards-web, lint, supply-chain]
+    steps:
+      - name: 汇总各腿结果（任一 failure/cancelled ⇒ 整体红）
+        shell: bash
+        run: |
+          set -u
+          failed=0
+          check() {
+            local name="$1" result="$2"
+            echo "${name} = ${result}"
+            case "${result}" in
+              success|skipped) ;;
+              *) failed=1 ;;
+            esac
+          }
+          check "dist"         "${{ needs.dist.result }}"
+          check "frontend"     "${{ needs.frontend.result }}"
+          check "rust"         "${{ needs.rust.result }}"
+          check "android"      "${{ needs.android.result }}"
+          check "guards-web"   "${{ needs.guards-web.result }}"
+          check "lint"         "${{ needs.lint.result }}"
+          check "supply-chain" "${{ needs.supply-chain.result }}"
+          if [ "${failed}" = "1" ]; then
+            echo "::error title=门禁汇总::至少一条门禁腿没有通过（见上面的 result 行与各自 job）"
+            exit 1
+          fi
+          echo "全部门禁腿通过（skipped 视为夜间轮次的正常跳过）"
