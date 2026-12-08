@@ -3,7 +3,7 @@
 > 状态：**源码齐了，没编译、没打包、没真机验收（NOT RUN）**。
 > 本仓的构建链（Tauri + Cargo）**产不出**这个 target —— 它需要 Xcode 的 App Extension target。
 > 这里给的是可直接粘进 Xcode 的三个文件 + 步骤；协议见
-> [`docs/notes/system-share-target-design-2026-11-15.md`](../../docs/notes/system-share-target-design-2026-11-15.md)。
+> [`docs/architecture/system-share-target-design.md`](../../docs/architecture/system-share-target-design.md)。
 
 ## 1. 这三个文件各管什么
 

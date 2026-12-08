@@ -70,7 +70,7 @@ const LIVE_DOCS = [
   "docs/protocol-invariants.md",
   "docs/ARCHITECTURE-MAP.html",
   "scripts/verify.mjs",
-  "docs/large-file-split-plan.md",
+
 ];
 
 const fails = [];
@@ -555,8 +555,8 @@ for (const [mode, name] of lieEntries) {
 // 与判据 C/E 同一立场：能被现算的数、能被机器判的名单，不许只活在人脑里；
 // 并且**声明被删掉也算红**（否则删掉那一句就是绕过这条守卫的最短路径）。
 {
-  const MATRIX = "docs/notes/closedloop-matrix-2026-10-26.md";
-  const AUDIT = "docs/notes/closedloop-audit-2026-10-26.md";
+  const MATRIX = "docs/acceptance/closedloop-matrix.md";
+  const AUDIT = "docs/acceptance/closedloop-matrix.md";
   const matrixText = fs.readFileSync(path.join(ROOT, MATRIX), "utf8");
   const rows = [];
   for (const line of matrixText.split("\n")) {

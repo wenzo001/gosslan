@@ -329,6 +329,22 @@ const steps = [
   },
   {
     group: "frontend",
+    name: "文档面棘轮自证（白名单 / 日期命名 / AOCI 悬空引用）",
+    why: "2026-12-08 清理（删除 400 个时点文档/审计作业纸/旧设计画板）的永久证明：① docs/** 与根级 md 只许白名单内的四类文档，新增文档必须先改白名单；② 任何被跟踪 md 的文件名带 YYYY-MM-DD 即红（时点结论的家是 AOCI 条目与 CHANGELOG）；③ aoci.code.txt 里每个 code:<path> 关系目标必须真实存在 —— 删文件不维护索引立刻红。脚本自带 --self-test（三条判据各注入一个合成违规并断言判红），防止扫描面变空后静默通过",
+    cwd: ROOT,
+    cmd: NODE_EXE,
+    args: ["scripts/check-doc-surface.mjs", "--self-test"],
+  },
+  {
+    group: "frontend",
+    name: "文档面守卫（正式判定）",
+    why: "与上一步同一脚本，不带 --self-test 的正式扫描：白名单、日期命名、AOCI 悬空引用三条判据对着当前仓库判红/绿",
+    cwd: ROOT,
+    cmd: NODE_EXE,
+    args: ["scripts/check-doc-surface.mjs"],
+  },
+  {
+    group: "frontend",
     name: "shell 变量护栏",
     why: "挡住「$var 紧跟中文 ⇒ bash 把中文一起吞进变量名、该变量的值整段丢失」——实测 `bash -c 'echo \"$SRC（后续）\"'` 输出 `��后续）`，路径整个没了；本仓 2026-10-03 一天内两处踩到（ci-run.sh 的注释记着它，新写守卫时又犯一次），而这些行几乎都在**错误分支**上，正是排障时唯一要看的那一行",
     cwd: ROOT,
@@ -387,6 +403,8 @@ const steps = [
     // ⚠️ 解释器**必须现找**，不能硬写 `python3`：Windows 上 `python3` 常常是 Microsoft Store
     // 的占位符（`WindowsApps\python3.exe`，调用返回 9009）⇒ 这一步在 Windows 上恒红，
     // 而 CI 的 frontend 腿在 macOS 上 ⇒ 本地红、CI 绿，最像"自己改坏了"。
+    // ⚠️ Windows 默认 GBK 控制台打印中文提示里的 ⇒ 会 UnicodeEncodeError：通过的那一步也变红。
+    env: { PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
     cmd: pythonCmd ?? "python3",
     args: ["scripts/verify-guards.py", "--list"],
     skipReason: pythonCmd
@@ -569,6 +587,8 @@ if (!noGuards && !skipGuardSweep) {
       ? "全部护栏逐条「改坏必须 FAIL、恢复必须 PASS」；含 Rust 用例 ⇒ 每条都要重编译，比子集慢得多"
       : "只扫打了 frontend 标签的护栏；全量请用 --full（发版/出包前跑一次）",
     cwd: ROOT,
+    // ⚠️ 同上：中文提示含 ⇒，Windows 的 GBK 控制台会把「通过」打印成崩溃。
+    env: { PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
     cmd: python ?? "python3",
     args: ["scripts/verify-guards.py", ...(full ? [] : ["--only", "frontend"])],
     // ⚠️ 必须显式给预算：默认 60 min 会把全量扫描**从中间砍断**（cargo 通道每条一次整库

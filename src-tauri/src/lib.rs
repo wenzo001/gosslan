@@ -122,7 +122,7 @@ mod runtime_profile;
 /// `on_open_url` 都在桌面 cfg 里），所以「谁来把一条链接变成待处理分享」这一段在移动端
 /// 没有调用点；而 `share_get_pending` / `share_dismiss` 两条命令是跨平台的（`SharePrompt`
 /// 仍被用到）。这不是死代码，是**下一阶段接移动端插件回调**的入口，理由写在
-/// `docs/notes/external-integration-guide-2026-11-14.md` 的验收状态表里。
+/// `docs/external-integration-guide.md` 的验收状态表里。
 #[cfg_attr(not(desktop), allow(dead_code))]
 mod share;
 mod signals;

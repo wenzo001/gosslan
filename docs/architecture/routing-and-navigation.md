@@ -2,7 +2,7 @@
 
 > 状态：已落地（2026-10-22）  
 > 范围：主窗口、设置独立窗口、移动端底部导航；浮层（弹窗 / 菜单 / 灯箱）继续走手工返回栈  
-> 关联：`docs/design-guidelines.md` §12、`docs/architecture/frontend-performance-antipatterns.md`
+> 关联：`docs/design-guidelines.md` §12、`AOCI 认知层`
 
 本文件是导航层级、返回语义与路由落点的唯一规范。路由条数以源码现算，不在文档里留第二份手抄：
 

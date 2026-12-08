@@ -7,7 +7,7 @@
 
 ## 0. 勘误（2026-10-29 全仓审计逐行核验后补的）
 
-> 来源：`docs/notes/full-repo-audit-2026-10-29.md` + `audit-context/dup/FINDINGS.md` Part A
+> 来源：AOCI 认知层（`aoci.code.txt`） + `audit-context/dup/FINDINGS.md` Part A
 > （43 行逐行回代码核对：26 行仍准确、11 行过期、6 行结论已反转）。
 > **下面不改原表**（原表是 2026-10-22 那天的实况，留着才有对照价值），只把"今天读到的"钉在这里。
 
@@ -93,7 +93,7 @@ A38 / A39 / §3 依赖清单（漏 `mitt` `vue-i18n` `vue-router` `zod` `motion-
 - 升级：`pinia@^2.2.6` → `^3.0.4`（peer 仅 `vue ^3.5.11` + `typescript >=4.5`；4 个 store 无破坏，`npm test` 全绿）。
 - 升级：`vite@^6.0.3` → `^7.3.7`、`@vitejs/plugin-vue@^5.2.1` → `^6.0.10`（Vite 7 必须配 plugin-vue 6；`gosslan:inline-boot` 插件行为不变，build 退码 0）。
 - 新增：`@pinia/colada@^1.4.8`（MIT；**只装不接线**，产物无增量）。与 `@tanstack/vue-query` 职责重叠，迁移单独立项；在此之前 vue-query 保持唯一数据层。
-- 新增：`motion-v@2.8.0`（MIT；**精确版本**，不用 `^`；peer `vue>=3.0.0` / `@vueuse/core>=10.0.0` 均满足）。传递依赖 `framer-motion` / `motion-dom` / `motion-utils` / `hey-listen`。使用面只限三类：侧栏/底栏共享布局药丸（`layoutId`）、群任务行 FLIP、灯箱手势 `useMotionValue`；消息图片缩略图**不做** layout 补间。业务组件**不得直接 import**，统一走 `src/utils/motion/`。同机 `npm run build`：`motion` 独立 chunk gzip 51.02；vendor 114.56（拆块后不再触发 500 KB 警告）。回滚点 = 移除首批使用提交 + 依赖两行；详见 `docs/architecture/frontend-performance-antipatterns.md` §5 与 `docs/design-guidelines.md` §11.3.6。
+- 新增：`motion-v@2.8.0`（MIT；**精确版本**，不用 `^`；peer `vue>=3.0.0` / `@vueuse/core>=10.0.0` 均满足）。传递依赖 `framer-motion` / `motion-dom` / `motion-utils` / `hey-listen`。使用面只限三类：侧栏/底栏共享布局药丸（`layoutId`）、群任务行 FLIP、灯箱手势 `useMotionValue`；消息图片缩略图**不做** layout 补间。业务组件**不得直接 import**，统一走 `src/utils/motion/`。同机 `npm run build`：`motion` 独立 chunk gzip 51.02；vendor 114.56（拆块后不再触发 500 KB 警告）。回滚点 = 移除首批使用提交 + 依赖两行；详见 `docs/design-guidelines.md` §11.3.6。
 - 新增：`force-graph@^1.52.0`（MIT；Canvas + d3-force-3d，传递依赖 `kapsule` / `bezier-js` / `lodash-es` / `accessor-fn` / `float-tooltip` / `index-array-by` / `@tweenjs` / `canvas-color-tracker`）。**唯一使用面** = `src/components/NetworkTopology.vue` 的自中心网络拓扑（2026-11-10 用户拍板选它）。为什么是它：需求是几百节点内的 2D 力导向图 + 自定义节点绘制 + 点击命中，Cytoscape/ECharts 的 graph 能力过剩且样式要迁到它们自己的配置体系；force-graph 的 `nodeCanvasObject` / `nodePointerAreaPaint` 能直接读本仓 CSS 变量画节点，代码量最小。按需加载：`ResponsiveLayout.vue` 用 `defineAsyncComponent`，Vite `manualChunks` 把库与 d3 依赖收进 `topology` 独立 chunk —— 同机 `npm run build`（2026-11-10）`topology` 168.70 kB / gzip 57.65，`NetworkTopology` 14.56 kB / gzip 5.09，vendor 480.69 / gzip 150.12（未进首屏）。回滚点 = 移除 `NetworkTopology.vue` + 入口两处 + 依赖一行 + `manualChunks` 一条。
 - 新增：`reka-ui@^2.11.0`（MIT；peer Vue >= 3.4；本机安装版本 2.11.0）。
 - 新增：`@tanstack/vue-virtual@^3.13.47`（MIT；peer Vue ^2.7 || ^3；本机安装 3.13.47）。

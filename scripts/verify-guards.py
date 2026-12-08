@@ -53,6 +53,26 @@ from pathlib import Path
 
 
 
+def _with_fs_retry(fn, attempts: int = 8):
+    """Windows 上偶发 EINVAL/EIO（AV / 语言服务器同时持有句柄）：有界重试。
+
+    2026-12-09 实测：护栏注入后的写回偶发 `[Errno 22] Invalid argument`，一次失败就把源码
+    留在**注入态**，后续同文件用例锚点失效、整步连带红。这里只重试「瞬时」错误号，其余照旧抛。
+    """
+    delay = 0.05
+    last = None
+    for _ in range(attempts):
+        try:
+            return fn()
+        except OSError as exc:
+            last = exc
+            if getattr(exc, "errno", None) not in (5, 13, 22, 32, 33, 1175):
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.8)
+    raise last
+
+
 def read_source(path: Path) -> str:
     """读源码文本 —— **逐字节保真**（`newline=""` + 显式 UTF-8）。
 
@@ -70,8 +90,11 @@ def read_source(path: Path) -> str:
     2026-09-17 在 Windows + Python 3.12.10 上实测）。`Path.open()` 自 3.0 起就接受
     `newline`，与原来的语义完全一致。
     """
-    with path.open("r", encoding="utf-8", newline="") as f:
-        return f.read()
+    def _read() -> str:
+        with path.open("r", encoding="utf-8", newline="") as f:
+            return f.read()
+
+    return _with_fs_retry(_read)
 
 
 def _list_includes(root_file: Path) -> list[Path]:
@@ -149,8 +172,11 @@ def _resolve_anchor_file(root_file: Path, anchor: str) -> Path:
 
 def write_source(path: Path, text: str) -> None:
     """写回源码文本（与 [`read_source`] 对称：不翻译行尾，理由同上）。"""
-    with path.open("w", encoding="utf-8", newline="") as f:
-        f.write(text)
+    def _write() -> None:
+        with path.open("w", encoding="utf-8", newline="") as f:
+            f.write(text)
+
+    _with_fs_retry(_write)
 
 
 def npm_test_corpus() -> tuple[set[str], list[str]]:

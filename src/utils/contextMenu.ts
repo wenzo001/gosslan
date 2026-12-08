@@ -25,7 +25,7 @@ export interface ContextMenuGuard {
    *
    * ⚠️ 2026-11-07 口径回退后 `MessageItem` 一律传 `false`：触屏长按正文归自定义面板，
    * 原生选字只从面板「选择文字」进入（决策见
-   * `docs/notes/ui-pulse-redesign/decision-longpress-2026-11-07.md`）。这个分支保留给
+   * `docs/adr/0025-longpress-selection-decision.md`）。这个分支保留给
    * 「已经进入选择模式 / 已有选区」之外的落点判断，调用方不要再用它放行正文长按。
    */
   onSelectableText: boolean;

@@ -18,6 +18,8 @@
     "src-tauri/vendor/**",
     "docs/archive/**",
     ".aoci/**",
+    ".agents/**",
+    ".trae/**",
     ".workbuddy/**",
     "test-results/**"
   ]

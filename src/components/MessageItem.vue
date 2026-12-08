@@ -605,7 +605,7 @@ function closeContextMenu() {
 const sheetOpen = ref(false);
 /**
  * 移动端「选择文字」模式（2026-11-07 口径回退，见
- * `docs/notes/ui-pulse-redesign/decision-longpress-2026-11-07.md`）。
+ * `docs/adr/0025-longpress-selection-decision.md`）。
  *
  * 触屏长按正文先弹自定义面板（与图片一致）；本状态是面板里「选择文字」那一项的开关：
  * 为真时 `MessageTextBubble` 落 `.gosslan-selecting`，`style.css` 的 coarse 块才把

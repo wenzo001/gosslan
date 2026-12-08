@@ -17,7 +17,7 @@ import { t } from "@/i18n";
 
 /** 外部应用接入指南（设备快捷认证 + 分享到会话）。 */
 const INTEGRATION_DOC_URL =
-  "https://github.com/wenzo001/gosslan/blob/main/docs/notes/external-integration-guide-2026-11-14.md";
+  "https://github.com/wenzo001/gosslan/blob/main/docs/external-integration-guide.md";
 /** 通知机器人接入文档，在独立的 relay-server 仓库。 */
 const BOT_DOC_URL =
   "https://github.com/wenzo001/gosslan-relay-server/blob/main/README-v7-notify.md";

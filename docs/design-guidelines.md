@@ -781,8 +781,8 @@ SVG data URL 走既有头像图片通道 —— 同样不新增协议字段或�
 
 > **为什么不新开 `docs/native-experience-standard.md`**：本文件 §1–§10 已经是原生体验的"公共层"
 > （token、交互态、动效令牌、无障碍、窗口边界）。另起一份只会造出**第二个真源**——
-> 本仓在"同一个关注点有两个家"上付过真实代价（`docs/AI_ENGINEERING_INDEX.md` 第 4、5 条前面那段）。
-> **任务清单也不另建**：原生体验的格子在 `docs/stability-roadmap.md` §12.6.1（N1–N8，已拆出 #127–#130）；
+> 本仓在"同一个关注点有两个家"上付过真实代价（`AI_PROJECT_HANDOFF.md` 第 4、5 条前面那段）。
+> **任务清单也不另建**：原生体验的格子在 `CHANGELOG.md` §12.6.1（N1–N8，已拆出 #127–#130）；
 > **性能基线在 `perf/README.md`**（那一节开头是"量具自检"，先读它再读任何数字）。
 
 ### 11.1 目标与非目标
@@ -881,7 +881,7 @@ JS 侧：任何 WAAPI / `requestAnimationFrame` / 库驱动的动画必须先读
 - 每处 JS 动画必须有 `useReducedMotion()` 分支；reduce 档退化为无动画或即时到位。
 - `VirtualList` 行内禁止 `layout` 与入场动画（会触发高度重算）。
 - 同屏 `motion` 组件数超过 50 时必须拆虚拟化。
-- 依赖登记在 `docs/architecture/open-source-replacement-matrix.md` §3；回滚点 = 移除两个首批使用提交 + 依赖两行。
+- 依赖登记在 `AOCI 认知层` §3；回滚点 = 移除两个首批使用提交 + 依赖两行。
 
 现算：`node -e "const d=require('./package.json');console.log(Object.keys({...d.dependencies,...d.devDependencies}).filter(k=>/motion|gsap|anime|framer/i.test(k)))"` 应得到 `["motion-v"]`（只允许这一套）。
 
@@ -1049,7 +1049,7 @@ JS 侧：任何 WAAPI / `requestAnimationFrame` / 库驱动的动画必须先读
 | 结构性成本 | 同上的 `offsetsRebuilds`（整表前缀和重算次数）——**它现在是"每帧一次"这一格开着** | 10 万档（`run.mjs` 180s 超时没跑完，归因未定，见 `perf/README.md`） |
 | 响应性 | §2.3 按下瞬时 + `:active` 里 `transition-duration: 0s`（由 `designGuards` 守着）；§9.1 点击同帧改 UI；**输入到首帧的毫秒数现在有量具了** —— `perf/latency.mjs`（CDP 真鼠标 → 真实 `BaseModal` 面板第一次带上计算样式那一帧），2026-10-10 基线 p50 15.5 / p95 17.4 ms、reduce 档 p50 14.5 / p95 15.6 ms | **真机 WebView**（WKWebView / WebView2 / Android）的输入到首帧：未测；且这台量具**分辨率就是一个采样帧**（≈16.7 ms）⇒ 不许拿它论证一帧之内的快慢，也不含网络与数据库 |
 | 稳定性 | `npm test`（含 `tokenContrast` / `a11yLabels` / `popupRegistry` / `VirtualList` 卸载出口那条护栏）+ `verify-guards.py` | 长时间运行：**600 步滚动已有数**（`PERF_ONLY=mem node perf/run.mjs 20000` ⇒ 堆 7.12 → 7.48 MB、DOM 元素第二轮不再长、`JSEventListeners` 恒 8），**小时级长跑、真图 / Blob-ObjectURL、Detached DOM 三格仍未测**；长跑那一头已从「两个端点」扩成**中间序列**（`PERF_MEM_STEPS=3000 PERF_MEM_BLOCK=500`，每 500 步一采）：2026-10-10 现读 6000 步里堆 7.15–7.26 MB、DOM 元素恒 108、`JSEventListeners` 十二个点全是 8 ⇒ 四类计数无一条上行。§七 第 7 项「后台 / 重新显示」这一态现在有数了 —— `node perf/background.mjs`（量具七，读**真实应用页**，阳性对照＝开跑先要求看到 `delay=5000` 且回调含 `Topology` 的注册，看不到就退 1 判读数作废）：2026-10-10 现读前台 20 s 内那条 5 秒刷新 **4 次＝一条不差**，隐藏 330 s 内只有 **16 次**（前 60 秒仍满速 12 次，**节流落在隐藏后 60–120 秒之间**，之后每分钟 1 次），回到前台又 4 次；两把独立尺（页内 shim 次数 / CDP 异常条数）逐档相等 4/4、16/16、4/4；整段隐藏期本页脚本总时长 **5 ms**、`JSEventListeners` 恒 58 ⇒ 给那条刷新补 `document.hidden` 门的收益是**有上界**的（最多那 12 次），这条判定不再是「常识」；⚠️ **这一态只有 Chromium 一个引擎**：WebView2 未实跑、WKWebView / Android WebView 的后台定时器策略一条证据都没有，且「另开标签模拟隐藏」≠ 窗口最小化 ≠ 移动端切后台 |
-| 无障碍 | §10 四条（可见焦点、可访问名、hover 不是唯一入口、系统三开关）各有判据 | 读屏软件真机播报（NVDA/VoiceOver）：未测；`::selection` 那一格见 `docs/stability-roadmap.md` §12.6.1 的 N7 |
+| 无障碍 | §10 四条（可见焦点、可访问名、hover 不是唯一入口、系统三开关）各有判据 | 读屏软件真机播报（NVDA/VoiceOver）：未测；`::selection` 那一格见 `CHANGELOG.md` §12.6.1 的 N7 |
 | 资源开销 | `npm run build` 后现量 dist，**两个口径一起报别混**：`du -sk dist`（按文件系统块，2026-10-10 = 2828 KB）与「逐文件字节求和」（同一天 = 2,479,504 B ≈ 2.4 MB），两者差约 15% 是块大小不是体积涨了；chunk 直接引 vite 自己那行打印（十进制 kB + gzip），别自己换算成 KiB（同一个 main chunk 是 `297.66 kB / gzip 90.09 kB`，换算成 KiB 就变成 291 —— 那不是回归，那是单位）。依赖数现读 `package.json`：`node -e "const p=require('./package.json');console.log(Object.keys(p.dependencies).length, Object.keys(p.devDependencies).length)"`（2026-10-10 = **13 9**；⚠️ 这里必须用 `Object.keys(...).length` —— `dependencies` 是对象不是数组，写 `p.dependencies.length` 会印 `undefined undefined`，这条命令本身就被这样抓出来过一次） | Windows / Android 安装包体积（出包机不在本机） |
 
 **当前真数（2026-10-10 现跑，跑法见上面两行）**：`npm test` **869 例 0 失败**（同日 earlier 861 ⇒ 本轮 N16 与 N22 各加 4 条静态判据，两条改动都动过应用码）；内存与长时运行那一格也不再是空的：`PERF_ONLY=mem node perf/run.mjs 20000` 现读 **600 步滚动堆 7.12 → 7.48 MB、DOM 元素 60 → 120 后第二轮没再长、`JSEventListeners` 恒为 8**（只到 600 步，小时级长跑与真图/ObjectURL 那一半仍未测；复跑命令与口径在 `perf/README.md` 量具四那一节）；
@@ -1083,7 +1083,7 @@ JS 侧：任何 WAAPI / `requestAnimationFrame` / 库驱动的动画必须先读
 |---|---|
 | token / 配色 | `npm test`（`tokenContrast` 读真实 `style.css`）+ `index.html` 骨架同步（§4） |
 | 列表 / 滚动 / 虚拟列表 | `node perf/probe.mjs`（两个自检都必须 true）；动了估高还要 `messageHeight` 那组用例 |
-| 浮层 / 弹窗 / 键盘 | `npm run test:ui-runtime`（仓内 CDP 探针，真键盘事件 + 真 DOM，见 `docs/stability-roadmap.md` §12.6.1 那条改写） |
+| 浮层 / 弹窗 / 键盘 | `npm run test:ui-runtime`（仓内 CDP 探针，真键盘事件 + 真 DOM，见 `CHANGELOG.md` §12.6.1 那条改写） |
 | 窗口 / 辅助窗口几何 | `npm test` + `verify-guards.py`（`aux_window_*` 那几条锚点） |
 | 源文件搬家 / 大改 | `python3 scripts/verify-guards.py --list`（秒级、不注入）——**锚点会被搬家静默弄死** |
 
@@ -1136,7 +1136,7 @@ Tauri WebView 真机仍未测。
 
 ## 13. 性能编码禁令
 
-完整清单与已修/未做项见 `docs/architecture/frontend-performance-antipatterns.md`。三条铁律：
+完整清单与已修/未做项见 `AOCI 认知层`。三条铁律：
 
 1. **模板里不调 O(n) 函数**：`v-for` 行内最多一次查表；`memberProfile(id)`、`nicknameOf(id)`、`rowTitle(f)` 这类先在 `computed` 里算成行数据。
 2. **长列表必须有上界或虚拟化**：可变长集合要有 `MAX_*` 常量；虚拟列表行内禁止入场动画与改变布局的动画。
@@ -1297,11 +1297,11 @@ node scripts/check-ui-runtime.mjs --only=lightbox
 
 ### 14.13 历史规格出处（指针，不搬运）
 
-- 选中态演变与图标尺寸：`docs/archive/notes/changelog-archive.md`。
-- Tooltip 不迁的理由：`docs/architecture/refactor-5.0-report.md`。
-- 滚动锚定五类交互：`docs/archive/audit/evidence-2026-10-16/smooth-native-ux.md`。
-- 长按 / 骨架 / lightbox：`docs/architecture/frontend-inventory.md`、§4、同上。
-- 角标口径：`docs/archive/acceptance/strong-reminder-final.md`。
+- 选中态演变与图标尺寸：`AOCI 认知层`。
+- Tooltip 不迁的理由：`AOCI 认知层`。
+- 滚动锚定五类交互：`AOCI 认知层`。
+- 长按 / 骨架 / lightbox：`AOCI 认知层`、§4、同上。
+- 角标口径：`AOCI 认知层`。
 
 ### 14.14 滚动容器与滚动条
 

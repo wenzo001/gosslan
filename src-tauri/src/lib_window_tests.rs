@@ -745,7 +745,7 @@
         );
         // ⚠️ 只扫 logs.rs（include_str! 的是**生产源文件**，不是 all_commands_src 全集）：
         // 其它命令（network.rs 的 focus_window 等）历史上也有 `let _ = win.show()`，那是**另一个
-        // 已立案的问题**（见 closedloop-matrix-2026-10-26.md），不在这次辅助窗口收敛范围内。
+        // 已立案的问题**（见 closedloop-matrix.md），不在这次辅助窗口收敛范围内。
         // 搜索词必须**同样 flatten**（code_flat 去掉了空白），否则带空格的串永远匹配不上 ⇒ 空转。
         let logs_src_flat = code_flat(include_str!("commands/logs.rs"));
         assert!(

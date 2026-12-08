@@ -71,7 +71,7 @@ Outbox、虚拟列表、Tauri 原生化这些 unslop 原版不涉及的面向。
 2. 同屏最多 **2 条**；同 key 重复**合并计数**（`×N`），不叠新条。
 3. **不新增**「去设置」这类跳转动作按钮；遮挡问题用分层与位置解决，不靠多一条入口。
 4. 390 宽下任何 toast 不盖页头标题区、搜索框与列表首行：移动端 toast 固定在 TabBar 之上。
-   证据：`docs/notes/unslop-review-2026-11-06/shots/stage2/a1-toast-390-light.png`。
+   证据：2026-11-06 的 390 宽截图（时点截图已删，结论保留）。
 
 ### 2026-11-06 的 A1 修正（替换上面第 1 条的口径）
 
@@ -81,7 +81,7 @@ Outbox、虚拟列表、Tauri 原生化这些 unslop 原版不涉及的面向。
    第二行（toast 容器 `max-w-[min(92vw,32rem)]`）；原因自己超过一行才只上结论，落到页面内错误档。
 3. 技术串（错误码 / URL / 十六进制 / 栈帧 / err 对象）**只进 console**，一律不上屏。
 4. `links.refreshFail` 五档先加页面内落点：来源条下方 inline 错误行（完整原因 + 原地重试），
-   toast 只报结论。证据：`docs/notes/unslop-review-2026-11-06/shots/stage2/a1-links-refresh-fail-1400.png`。
+   toast 只报结论。证据：2026-11-06 的 1400 宽截图（时点截图已删，结论保留）。
 5. 机器判据：`src/utils/errors.test.ts` 的 `buildToastText` 四条护栏 —— 短原因必须上屏、
    原因自身超长退回结论、技术串不上屏、全 `CODE_RULES` 中英两册扫宽与扫串；另有「英文长前缀
    也必须看见原因」一条（前缀不再是预算黑洞）。

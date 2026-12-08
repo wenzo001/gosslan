@@ -69,7 +69,7 @@ JS 状态机（一串类名）决定；同一份代码在 WKWebView 有、在 Wi
 > naive 的组件样式是 css-render 在渲染时用 `document.createElement("style")` 注入的
 > （inline style），而生产包 CSP 是严格策略（`style-src 'self'`）⇒ **必然被拒**。
 > 放宽 CSP 也不行：Tauri 打包时给构建产物里的 `<style>` 注入 nonce，CSP3 规定一旦有
-> nonce `'unsafe-inline'` 就被忽略（`docs/notes/csp-candidate-2026-10-16.md` §五）。
+> nonce `'unsafe-inline'` 就被忽略（CSP3 的 nonce 规则）。
 > ⇒ 定位是「naive 当滚动内核（测量 / thumb 尺寸 / 拖拽），样式归本仓」：`style.css`
 > 里有完整的几何（宿主 `height/overflow/position`、滚动元素 `overflow`、
 > rail 的 `absolute` + 四边 inset、滑块宽度），每一行与 naive 同值。

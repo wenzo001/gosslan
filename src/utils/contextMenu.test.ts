@@ -51,7 +51,7 @@ test("MessageItem 右键边界 = 消息内容列；桌面带选区快照，触�
   assert.doesNotMatch(item, /@contextmenu\.prevent=/, "不许再有无条件 prevent");
   assert.match(item, /shouldPreventContextMenu\(/, "必须调用共享判据");
   // 2026-11-07 口径回退：触屏正文长按归自定义面板 ⇒ 落点判断必须显式传 false
-  // （决策见 docs/notes/ui-pulse-redesign/decision-longpress-2026-11-07.md）。
+  // （决策见 docs/adr/0025-longpress-selection-decision.md）。
   assert.match(item, /onSelectableText:\s*false/, "触屏 contextmenu 不再按落点放行（必须显式传 false）");
   // 触屏放行（选择模式 / 已有选区）时要 stopPropagation：App.vue 的全局兜底在那帧会再 prevent 一次。
   assert.match(item, /if \(mobile\) e\.stopPropagation\(\);/,

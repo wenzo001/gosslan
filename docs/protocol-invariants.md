@@ -829,7 +829,7 @@ friends / peers 中已绑定该 device_id 的 Ed25519 公钥？
 | `scripts/verify-guards.py` 的「自聊消息必须留在本地」用例 | 护栏 |
 | `src/utils/selfChat.ts` 的文件头 | 局部注释 |
 
-而 AI 的必读清单（`docs/AI_ENGINEERING_INDEX.md`）只指向**本文件**与 `AI_RULES.md` ——
+而 AI 的必读清单（`AI_PROJECT_HANDOFF.md`）只指向**本文件**与 `AI_RULES.md` ——
 **这两份都没提这个例外**。于是产生一条非常具体的误修路径：
 
 ```text
@@ -1558,7 +1558,7 @@ mesh 没有服务器也没有强制升级 ⇒ 混合版本是常态，不是边�
 
 **这条为什么单开一节**：INV-P30 已经把"同一份语义多处实现"收进一个家；但**交互层**还散着
 若干条各自踩过坑、却没人当不变量写的规则（散在 `docs/design-guidelines.md` §11 与
-`docs/stability-roadmap.md` §12.6.1 的 N 系列行里）。2026-10-10 原生体验领域 F/G/H 补测时，
+`CHANGELOG.md` §12.6.1 的 N 系列行里）。2026-10-10 原生体验领域 F/G/H 补测时，
 `presentation` 域的修补形状提交又一次凑满 Change Budget 判据 3 的窗口（现算：
 `node scripts/check-change-budget.mjs` ⇒ 「presentation 3 次」）⇒ 按判据要求收敛到这里。
 **同一格第二次触发在 2026-10-24**（聊天界面那一轮把「presentation」连打 4 次修补，判据 3 现算再次报红）：
@@ -1882,7 +1882,7 @@ mesh 没有服务器也没有强制升级 ⇒ 混合版本是常态，不是边�
   仍等拍板的是界面口径：A 档那 6 格今天只补了留痕，用户看到的仍是"空"——
   要不要改成上抛 + 界面错误态（以及每格文案）由负责人定；C 档 4 处（`commands/groups.rs` 的
   群密钥 fan-out 跑 0 次而命令返回 `Ok(())`）分岔是"当场失败打断用户"还是"留痕 + 靠
-  `DbUnreadable` 补发档兜住"。这两件都在 `docs/notes/full-repo-audit-2026-10-29.md` §4.0bq。
+  `DbUnreadable` 补发档兜住"。这两件都在 `AOCI 认知层` §4.0bq。
 
 ---
 

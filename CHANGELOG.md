@@ -8,11 +8,18 @@
 
 版本号统一由 `npm run version:patch|minor|major` 维护，一次改动同步 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 五处，并把本文件 `[Unreleased]` 小节落为带日期的版本小节。
 
-> 台账分卷：2026-10-07 把 4.31.41 及更早搬进归档；2026-11-03 起 `scripts/compress-changelog.mjs`
-> 按预算把更早的整节继续逐字搬入 [`docs/archive/notes/changelog-archive.md`](docs/archive/notes/changelog-archive.md)（不删、不改写）。本文件只留最近
+> 台账分卷：更早版本压成摘要；2026-11-03 起 `scripts/compress-changelog.mjs`
+> 按预算把更早的整节压成一行摘要（全文不再入库）。本文件只留最近
 > 12 个版本的全文 + 更早版本的一行摘要；新更新说明照旧写进 `[Unreleased]`，不手工维护摘要。
 
 ## [Unreleased]
+
+### 清理：以 AOCI 为唯一语义真源
+- 删除 400 个文件（`docs/notes` 106、`docs/archive` 23、`audit-context` 42、`designs/gosslan-redesign` 189、活文档 30、死代码 7），tracked 2,096 → 1,697；AOCI 索引从 1,293 条重接到 979 条对象（时点文档与旧设计画板的条目全部退场，孤儿移除 337 条，悬空关系 0）。
+- 5 篇承重文档迁移：分享目标设计 → `docs/architecture/system-share-target-design.md`；外部接入指南/活契约 → `docs/`；长按选字裁决 → `docs/adr/0025-longpress-selection-decision.md`；闭环矩阵与审计结论合并为 `docs/acceptance/closedloop-matrix.md`。
+- 发版台账改为摘要制：`compress-changelog` 不再维护归档，更早版本只留一行摘要、全文交给 git 历史（`docs/archive/notes/changelog-archive.md` 已删除）。
+- 新增 `scripts/check-doc-surface.mjs` 三道永久棘轮（docs 白名单 / 日期命名禁令 / AOCI 悬空引用，带 `--self-test`），接入 `verify.mjs`：全量门 33 → 35 步。
+- 行为零变化：只动文档、死代码与工具脚本；`npm test` 与 `verify:full` 均绿。
 
 ### 性能：气泡缩略图改由后端生成（内存修复第一刀）
 - 图片气泡不再由前端「读原图 → 解码 → 重编码」：新增 `read_image_thumb` 命令，Rust 侧解码/缩放到 416px、按白底合成 alpha、编码 JPEG 并落盘缓存（键带 `mtime+len`，64 MiB 预算按 mtime 淘汰）；前端只收几十 KB 的缩略图字节，失败（动图/旧版本/坏字节）自动回退旧路径，绝不因为缩略图失败而不显示图。
@@ -212,7 +219,7 @@
 - 群管理面板在矮窗下会保住成员列表：群公告编辑区默认收起成一行摘要（点「编辑 / 发布」再展开），视口高度不足时头尾各收一圈（免打扰副标题、发布提示、底部说明、按钮内边距），成员列表至少留得下两行并可滚动。
 
 
-## 历史版本摘要（7.4.9 及更早，全文见 [归档](docs/archive/notes/changelog-archive.md)）
+## 历史版本摘要（更早版本，全文见 git 历史）
 
 > 由 `scripts/compress-changelog.mjs` 生成（`--keep 12`）：这里只留「版本 + 一句话主旨」，
 > 全文逐字在归档；带 〔破坏性〕〔协议〕〔安全〕的版本，压缩前正文命中了对应关键字。

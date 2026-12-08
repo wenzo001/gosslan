@@ -11,8 +11,8 @@
 > - [`docs/design-guidelines.md`](design-guidelines.md) —— 视觉与交互**总规范**（圆角、交互态、配色、骨架、无障碍、导航等），仍然有效。
 > - [`docs/design-language/`](design-language/) —— 研究基线与依据（玻璃、控件、动效、密度刻度、UX 约束、来源）。
 > - 本文 —— 把上述文档中「密度/紧凑/全局统一」的部分**收敛为一份可执行标准**，并补上对标 VS Code 1.147 的取舍结论。
-> - 落地怎么改代码：见 [`docs/compact-design-landing-plan.md`](compact-design-landing-plan.md)（分阶段、含验收与复跑命令）。
-> - 交接给开发的完整索引（文档 + 画板 + 执行入口）：见 [`docs/DESIGN-HANDOFF.md`](DESIGN-HANDOFF.md)。
+> - 落地怎么改代码：见 [`docs/COMPACT-STANDARD.md`](compact-design-landing-plan.md)（分阶段、含验收与复跑命令）。
+> - 交接给开发的完整索引（文档 + 画板 + 执行入口）：见 [`docs/COMPACT-STANDARD.md`](DESIGN-HANDOFF.md)。
 > - 三者的数值必须一致；若发现不一致，动机是本文把漂移纠正，然后同步回各自的唯一事实源。
 
 ---
@@ -30,7 +30,7 @@
   **Chat UI 的既有行为**（见 [`AI_PROJECT_HANDOFF.md`](../AI_PROJECT_HANDOFF.md) §7、
   [`AI_RULES.md`](../AI_RULES.md) §31）。本文所有条目只约束**表现层**，不改这些语义。
 - **行为优先于像素**：会话行高、TabBar 四项、双 CTA、上传下载入口等既有交互习惯不变
-  （对齐 [`docs/design-language/ux-criteria.md`](design-language/ux-criteria.md) 的 G-9）。
+  （对齐 [`docs/design-guidelines.md`](design-language/ux-criteria.md) 的 G-9）。
 - **数值唯一源**：新增或修改任何间距/字号/圆角/高度，先改 token，再改消费方引用；
   禁止在组件里写字面量后回头改文档。
 
@@ -54,7 +54,7 @@ Compact 不是「一个把 UI 变小的开关」，而是 Modern UI 体系下的
 | 标签样式（1.147 从编辑器扩展到面板/侧栏） | `workbench.experimental.modernUIEditorTabStyle: connected\|pill` | 连接式：选中标签与下方内容表面连成一体；默认 connected |
 
 > ⚠️ 引用纠偏：官方对 compact 的定义是**两条**（去面板间距、收面板内距）。
-> 本仓 [`docs/design-language/density-and-scroll.md`](design-language/density-and-scroll.md) 与
+> 本仓 [`docs/design-guidelines.md`](design-language/density-and-scroll.md) 与
 > [`src/style.css`](../src/style.css) 密度注释里写的「三条（含更短的标题栏）」与官方不符——
 > 标题栏样式在 VS Code 属 `window.titleBarStyle` 的另一套设置。本次已据实修正（见 §6）。
 
@@ -88,8 +88,8 @@ Compact 不是「一个把 UI 变小的开关」，而是 Modern UI 体系下的
 
 | 标准 | 唯一事实源 | 验收 |
 | --- | --- | --- |
-| 只有一档紧凑密度：`card-pad` / `card-pad-inset` / `section-gap` / `row-min-h` / `gutter` 五个刻度 | [`src/style.css`](../src/style.css)「密度刻度」段；依据与刻度表见 [`docs/design-language/density-and-scroll.md`](design-language/density-and-scroll.md) | `node --test --experimental-strip-types src/utils/designGuards.test.ts` 的 `DE-01/DE-02` 全绿 |
-| 会话列表与消息流**不消费**密度刻度：行高由画板定，同时是触控目标 | `--gosslan-row-h-desktop` / `--gosslan-row-h-mobile` in [`src/style.css`](../src/style.css) | `docs/design-language/density-and-scroll.md` 验收表；390 截图 |
+| 只有一档紧凑密度：`card-pad` / `card-pad-inset` / `section-gap` / `row-min-h` / `gutter` 五个刻度 | [`src/style.css`](../src/style.css)「密度刻度」段；依据与刻度表见 [`docs/design-guidelines.md`](design-language/density-and-scroll.md) | `node --test --experimental-strip-types src/utils/designGuards.test.ts` 的 `DE-01/DE-02` 全绿 |
+| 会话列表与消息流**不消费**密度刻度：行高由画板定，同时是触控目标 | `--gosslan-row-h-desktop` / `--gosslan-row-h-mobile` in [`src/style.css`](../src/style.css) | `docs/design-guidelines.md` 验收表；390 截图 |
 | 内容页不许写卡片级字面量（`px-4 py-3` / `p-4` 等） | `designGuards.findRawCardPadding` | 守卫扫描 0 命中 |
 | 面板之间保持 gapless（对标 compact「去掉部件间距」），收紧只发生在面板内部 | 布局外壳 [`src/layouts/ResponsiveLayout.vue`](../src/layouts/ResponsiveLayout.vue) | 1280 亮/暗截图，无多余分隔带 |
 
@@ -131,14 +131,14 @@ Compact 不是「一个把 UI 变小的开关」，而是 Modern UI 体系下的
 | --- | --- | --- |
 | 应用级动作走统一分发 `APP_ACTION`（设置 / 加好友 / 搜索 / 日志），原生菜单、快捷键、通知点击同源 | [`src/utils/appActions.ts`](../src/utils/appActions.ts) | `emitAction` 是唯一入口（**无载荷**事件） |
 | 需要携带数据的导航（目前只有"通知点击 → 打开某条会话"）走同文件的**带载荷总线** `appNavBus`（`emitOpenConversation` / `onOpenConversation`），不把 void 事件表整体放宽 | [`src/utils/appActions.ts`](../src/utils/appActions.ts)、`src/layouts/ResponsiveLayout.vue` 的 `onNavigateToConversation` | 会话与 URL 一起切到位；`--only=notifnav` |
-| **不引入 Command Palette / 命令注册表**：产品搜索就是搜索，不是命令面板 | [`docs/architecture/open-source-replacement-matrix.md`](architecture/open-source-replacement-matrix.md) 的 Reka `CommandRoot` 结论 | 无 cmdk 类新依赖（G-4） |
+| **不引入 Command Palette / 命令注册表**：产品搜索就是搜索，不是命令面板 | [`AOCI 认知层`](architecture/open-source-replacement-matrix.md) 的 Reka `CommandRoot` 结论 | 无 cmdk 类新依赖（G-4） |
 | 自定义右键菜单保持现状，Webview 默认右键在有选区时放行 | [`src/App.vue`](../src/App.vue) 的全局右键处理 | 手动回归 |
 
 ### 3.7 状态反馈
 
 | 标准 | 唯一事实源 | 验收 |
 | --- | --- | --- |
-| Toast 走统一管理器：成功/信息/错误三态，同文案合并 ×N，同屏 ≤2；错误结论 + 一句人话原因 | `utils/toastManager.ts`；G-16；[`docs/design-language/ux-criteria.md`](design-language/ux-criteria.md) | `errors.test.ts` 的 `buildToastText` 护栏 + `--only=toast` 探针 |
+| Toast 走统一管理器：成功/信息/错误三态，同文案合并 ×N，同屏 ≤2；错误结论 + 一句人话原因 | `utils/toastManager.ts`；G-16；[`docs/design-guidelines.md`](design-language/ux-criteria.md) | `errors.test.ts` 的 `buildToastText` 护栏 + `--only=toast` 探针 |
 | 无传统底部状态栏；连接状态在 ChatHeader 内按链路显示，系统级事件用不压内容的横幅 | [`src/components/chat/ChatHeader.vue`](../src/components/chat/ChatHeader.vue)、[`src/App.vue`](../src/App.vue) 的 `CrashNotice` 等 | 手动回归 |
 | 异步交互具备加载/成功/失败/取消四态且不阻塞 UI（对标 VS Code 状态反馈的克制） | G-8 | 探针 + Code Review |
 | 状态栏/头部信息密度：间距收紧但不牺牲可读性；不新增第二个强调色 | 本文 §2.2 原则 1；G-12 | 截图对照 |
@@ -156,8 +156,8 @@ Compact 不是「一个把 UI 变小的开关」，而是 Modern UI 体系下的
 
 | 标准 | 唯一事实源 | 验收 |
 | --- | --- | --- |
-| 一条 ease、只动 color/bg/border/opacity/transform；同屏 glass ≤3 层 | [`docs/design-language/motion-system.md`](design-language/motion-system.md)、G-14 | `receiptMotion.test.ts`、`designGuards` |
-| `prefers-reduced-motion` / `prefers-reduced-transparency` / `forced-colors` / 高对比全覆盖；应用内有对应开关 | [`src/style.css`](../src/style.css) 媒体查询段；[`docs/design-language/theme-contrast.md`](design-language/theme-contrast.md) | 系统设置切换回归 |
+| 一条 ease、只动 color/bg/border/opacity/transform；同屏 glass ≤3 层 | [`docs/design-guidelines.md`](design-language/motion-system.md)、G-14 | `receiptMotion.test.ts`、`designGuards` |
+| `prefers-reduced-motion` / `prefers-reduced-transparency` / `forced-colors` / 高对比全覆盖；应用内有对应开关 | [`src/style.css`](../src/style.css) 媒体查询段；[`docs/design-guidelines.md`](design-language/theme-contrast.md) | 系统设置切换回归 |
 | 焦点环走 `--gosslan-focus-ring`，文本输入用 1px 内描边不加外框；`title` 不作为无障碍标签 | [`docs/design-guidelines.md`](design-guidelines.md) §10 | `a11yLabels` + 键盘遍历 |
 | 同屏不混线性与填充图标；hover 只做轻微加深，不位移不缩放 | 本文 §3.3、§2.2 | 截图对照 |
 
@@ -169,7 +169,7 @@ Compact 不是「一个把 UI 变小的开关」，而是 Modern UI 体系下的
 | --- | --- | --- | --- | --- |
 | 字号档位 | 同一套五档 token | 同 | 同（正文不缩到 11 以下） | `designGuards` |
 | 圆角 / 间距 | 同一套 `--gosslan-radius-*` / 密度刻度 | 同 | 同 | `check-ui-runtime.mjs --only=concentric,listmetrics` |
-| 控件规格 | 3 语义 × 4 尺寸 | 同 | 触控命中区 `.tap-safe` 补到 44 | [`docs/design-language/controls.md`](design-language/controls.md) |
+| 控件规格 | 3 语义 × 4 尺寸 | 同 | 触控命中区 `.tap-safe` 补到 44 | [`docs/design-guidelines.md`](design-language/controls.md) |
 | 图标尺寸 / 描边 | 16/20/24 · 2px | 同 | 导航 21 | `Icon.vue` |
 | 状态反馈 | toast ≤2、同文案合并 | 同 | 390 底部不压页头 | G-16 探针 |
 
@@ -195,7 +195,7 @@ Compact 不是「一个把 UI 变小的开关」，而是 Modern UI 体系下的
 
 审核中发现两处「文档 ≠ 事实」的漂移，均已就地修正（只改文档/注释文字，不改任何 token 值或代码逻辑）：
 
-1. **compact 定义条数**：[`docs/design-language/density-and-scroll.md`](design-language/density-and-scroll.md) 来源表与
+1. **compact 定义条数**：[`docs/design-guidelines.md`](design-language/density-and-scroll.md) 来源表与
    [`src/style.css`](../src/style.css) 密度注释原写「三条（含更短的标题栏）」，官方 1.136 / 1.147 / Custom Layout 文档为两条。已改为两条，并注明标题栏样式另属 `window.titleBarStyle`。
 2. **圆角梯度表**：[`docs/design-guidelines.md`](design-guidelines.md) §1.2 原写 4/6/8/12/16px，与 `src/style.css` 实际 token 6/8/10/14/20px 不符。已同步为真值并补 `--gosslan-radius-2xl`（输入外壳 22px）。
 

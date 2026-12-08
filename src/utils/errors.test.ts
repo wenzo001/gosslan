@@ -506,7 +506,7 @@ test("外部接入指南的错误码附录与源码同源（多一条/少一条�
     .filter((c) => c.startsWith("DEVICE_AUTH_") || c.startsWith("EXTERNAL_SHARE_"));
 
   const guide = fs.readFileSync(
-    path.join(ROOT, "docs", "notes", "external-integration-guide-2026-11-14.md"),
+    path.join(ROOT, "docs", "external-integration-guide.md"),
     "utf8",
   );
   const documented = new Set(guide.match(/(?:DEVICE_AUTH|EXTERNAL_SHARE)_[A-Z0-9_]+/g) ?? []);

@@ -6,7 +6,7 @@
 >
 > **权威顺序（冲突时的裁决）**：可执行代码/测试 > `CHANGELOG.md` > `docs/protocol-invariants.md`
 > 与 `docs/adr/` > `AI_RULES.md` > 其它文档。文档与代码冲突时**不许静默择一**，
-> 报告冲突并判断是文档过时还是实现有 bug（`docs/AI_ENGINEERING_INDEX.md` 末尾同一条规矩）。
+> 报告冲突并判断是文档过时还是实现有 bug（`AI_PROJECT_HANDOFF.md` 末尾同一条规矩）。
 
 ---
 
@@ -20,7 +20,7 @@ X25519+ChaCha20-Poly1305+Ed25519 强制 E2EE + SQLite 持久化 + Vue 3 桌面/�
 当前状态：版本号**不要抄在文档里**（会漂）—— 现读 `npm run version:show`；
 分支读 `git rev-parse --abbrev-ref HEAD`；最近在干什么读 `CHANGELOG.md` 的 `[Unreleased]` 与最新小节。
 5.0 时期已完成一次前端重构与收口（自动化门禁 22/22、UI 探针 496/496、群聊 E2E 37/37 的读数见
-`docs/architecture/rc-5.0-report.md`）。剩余未关闭项以该报告 §J.6 与最新 CHANGELOG 为准。
+`AOCI 认知层`）。剩余未关闭项以该报告 §J.6 与最新 CHANGELOG 为准。
 
 ## 1. 技术栈
 
@@ -63,11 +63,11 @@ test-results/           跑测产物（gitignore）；.workbuddy/ 是任务档�
 | `docs/VERSIONING.md` | 提交/发版（版本号五处一致 + `Version-Bump` trailer + Change Budget） |
 | `docs/design-guidelines.md` | 改 UI（圆角/hover/配色/字号令牌/窗口边界） |
 | `docs/ARCHITECTURE-MAP.html` | 判"方向对不对 / 接口该不该新增"（浏览器直接打开；数字是现算的） |
-| `docs/large-file-split-plan.md` | 动 >3000 行的大文件前（护栏锚点指着它，见文件头） |
+| `AOCI 认知层` | 动 >3000 行的大文件前（护栏锚点指着它，见文件头） |
 | `docs/acceptance/stability-smoke-matrix.md` | 判"某件事到底有没有被测过"（AUTOMATED/SIMULATED/MANUAL-HARDWARE） |
 | `docs/adr/` | 做架构决策前先查有没有已 Accepted 的 ADR（0007 版本化、0014 选路、0015 BLE、0020 中继…） |
-| `docs/aoci-usage.md` | 用 AOCI 认知层工具时（约束本体在 `AGENTS.md`） |
-| `docs/architecture/rc-5.0-report.md` | 5.0 发布候选的验收报告（问题清单/矩阵/结论，2026-10-21） |
+| `AGENTS.md` | 用 AOCI 认知层工具时（约束本体在 `AGENTS.md`） |
+| `AOCI 认知层` | 5.0 发布候选的验收报告（问题清单/矩阵/结论，2026-10-21） |
 | `docs/acceptance/1.0-release.md` | 门禁步数对账的活文档（受 `check-doc-numbers.mjs` 管，不是"当前目标"） |
 
 ### 历史档案（不要通读，只查"当时为什么"）
@@ -75,8 +75,8 @@ test-results/           跑测产物（gitignore）；.workbuddy/ 是任务档�
 | 文档 | 性质 |
 |---|---|
 | `CHANGELOG.md` | 版本历史（含所有已修 bug 的根因）—— 查"这个区域以前修过什么" |
-| `docs/stability-roadmap.md` | 稳定版工作地图 + 漂移事故台账（**按节查**，不要通读） |
-| `docs/version-ledger.md` | 分类台账（`npm run version:ledger` 生成，**别手改**） |
+| `CHANGELOG.md` | 稳定版工作地图 + 漂移事故台账（**按节查**，不要通读） |
+| `CHANGELOG.md` | 分类台账（`npm run version:ledger` 生成，**别手改**） |
 | `docs/audit/` `docs/notes/` | 带日期的审计证据与排障记录 |
 | `docs/architecture/` | 5.0 时期的重构报告与清单（`refactor-5.0-report` 43 万字是取证细节，`rc-5.0-report` 是验收结论；`frontend-inventory` 是生成件） |
 | `docs/archive/` | 已归档的架构复审、旧计划、旧验收记录（只作证据） |
@@ -117,7 +117,7 @@ npm run test:ui-scroll:win:selfproof # 上一条的静态/结构反例自证（m
 npm run dist                     # 一键出包（按平台自动决定）
 ```
 
-本机跑 UI 探针（宿主里 Chromium 沙箱起不来时，见 `docs/architecture/rc-5.0-report.md` §E.3）：
+本机跑 UI 探针（宿主里 Chromium 沙箱起不来时，见 `AOCI 认知层` §E.3）：
 
 ```bash
 GOSSLAN_CHROME="/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \

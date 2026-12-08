@@ -2,7 +2,7 @@
 
 > 状态：**源码齐了，没编译、没打包、没真机验收（NOT RUN）**。
 > 本仓的构建链（Tauri + Cargo）产不出 MSIX 包 —— 需要 Windows 工程与证书。
-> 协议见 [`docs/notes/system-share-target-design-2026-11-15.md`](../../docs/notes/system-share-target-design-2026-11-15.md)。
+> 协议见 [`docs/architecture/system-share-target-design.md`](../../docs/architecture/system-share-target-design.md)。
 
 ## 1. 与 macOS 侧的差别（重要）
 

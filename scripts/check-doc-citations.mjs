@@ -65,7 +65,7 @@ const LIVE_DOCS = [
   "AI_PROJECT_HANDOFF.md",
   "docs/migration-ledger.md",
   "docs/protocol-invariants.md",
-  "docs/large-file-split-plan.md",
+
   // 2026-10-21：CHANGELOG 是用户与接手者最先读的版本记录，里面的归档路径腐烂过一次
   // （C5.3 的 6 处 `docs/archive/...` 指向不存在的文件），此前不在任何判据视野里。
   "CHANGELOG.md",
@@ -209,7 +209,7 @@ const PATH_SCOPE_SKIP = new Set([
   "CHANGELOG.md",
   // 2026-10-18 的重构取证快照：它的职责就是记"当时读到/计划建的文件"（含还没建的
   // `src/utils/cn.ts` 之类），拿今天的事实源去判它必然误报 —— 与 CHANGELOG 同理。
-  "docs/architecture/refactor-5.0-report.md",
+
 ]);
 const PATH_ALLOW = new Map([
   // 故意"不新建"的文件：design-guidelines §1 写明为什么不另开一份

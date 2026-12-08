@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 /// ## 职责只有一件
 ///
 /// 把用户分享的内容**写成一份落地区文件**（协议见
-/// `docs/notes/system-share-target-design-2026-11-15.md` §3），然后结束扩展。
+/// `docs/architecture/system-share-target-design.md` §3），然后结束扩展。
 ///
 /// 它**不联网、不解析、不联系主应用** —— 主应用会自己捡起这份文件
 /// （读取端在 `src-tauri/src/incoming_share.rs`，触发点是应用启动与窗口重新获得焦点）。

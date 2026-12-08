@@ -150,7 +150,7 @@ test("MessageItem：长按判据必须走 utils/longPress 的纯函数，并传�
 /**
  * 「选择文字」→ 真能选字的 5 环链。缺任一环都等于按钮是假的：
  * ① 面板入口 → ② 状态位 → ③ 传参 → ④ 类名 → ⑤ CSS 开放 user-select。
- * 决策记录见 docs/notes/ui-pulse-redesign/decision-longpress-2026-11-07.md。
+ * 决策记录见 docs/adr/0025-longpress-selection-decision.md。
  */
 function selectionChainProblems(item: string, bubble: string, css: string): string[] {
   const bad: string[] = [];

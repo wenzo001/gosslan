@@ -3,7 +3,7 @@
 // ## 职责只有一件
 //
 // 把系统分享过来的内容**写成一份落地区文件**（协议见
-// `docs/notes/system-share-target-design-2026-11-15.md` §3），然后交还给系统。
+// `docs/architecture/system-share-target-design.md` §3），然后交还给系统。
 //
 // Windows 的分享目标**不是独立进程**，而是主应用被唤起后由
 // `DataTransferManager.DataRequested` 事件接住 ⇒ 这段代码要跑在主应用进程里

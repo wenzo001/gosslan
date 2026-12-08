@@ -16,7 +16,7 @@
  * ## 不判什么
  *
  * 真机上的搜索结果（Spotlight / 开始菜单 / 启动器）**判不了**，本文件只钉"资源写对了"。
- * 各平台能搜到什么、哪些做不到，写在 `docs/notes/app-name-and-searchability-2026-11-15.md`。
+ * 各平台能搜到什么、哪些做不到，写在 `src/utils/appName.ts` 与各平台清单里。
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";

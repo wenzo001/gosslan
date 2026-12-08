@@ -13,7 +13,7 @@
 //
 // 平台侧的**写入端不在本仓**：macOS 要 Share Extension（Xcode target）、Windows 要 MSIX
 // share target，两者都要签名打包。骨架与契约见
-// `docs/notes/system-share-target-design-2026-11-15.md`。
+// `docs/architecture/system-share-target-design.md`。
 
 use serde::{Deserialize, Serialize};
 

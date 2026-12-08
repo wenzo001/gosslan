@@ -1,7 +1,7 @@
 /**
  * 「我的网络」语义层的判据。
  *
- * 方案（`docs/notes/network-topology-visualization-plan-2026-11-16.md`）里最容易回退的
+ * 方案（`src/utils/topologySemantics.ts`）里最容易回退的
  * 三件事，这里各钉一条：
  * ① 路径种类不能混淆（Relay / Routed / Mesh Hop 是三种东西）；
  * ② **未知状态显式保留**（没有链路 ≠ 离线 ≠ 零跳）；
