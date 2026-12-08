@@ -14,6 +14,15 @@
 
 ## [Unreleased]
 
+## [7.16.4] - 2026-12-08
+
+### 修复：群文件补拉残留的 `.part` 前缀可被安全清理
+- 清扫器现在按完整 `pull-<uuid>` 对账活跃接收表、`file_transfers` 与 `content_transfers`；只有超 24h、不在活跃集合、文件台账终态且内容层不在 queued/active 时才删除，任一条件不满足只记日志。
+- `incomplete` 不再算作「在途」：补拉每次新生成 transfer_id，群续传也拒绝 ≥24h 的前缀，超期前缀不存在续传路径。之前这类残留会永久占盘（生产实测 6 个、约 29 天）。
+
+### 维护：CHANGELOG 恢复到分卷预算内
+- 7.14.1 ~ 7.4.9 共 17 节逐字搬入 `docs/archive/notes/changelog-archive.md`，主文件留 12 节全文；`changelog:check` 接入 `verify.mjs` 前端组，避免再次静默累积。
+
 ## [7.16.3] - 2026-12-08
 
 ### 修复：Windows 事件日志不再「看起来 0 条」
