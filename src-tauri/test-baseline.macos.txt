@@ -266,6 +266,7 @@ content::store::tests::backfill_download_events_is_idempotent_for_completed_rece
 content::store::tests::failure_persists_resumable_or_terminal
 content::store::tests::find_local_path_only_returns_records_with_path
 content::store::tests::record_local_makes_content_servable_with_group_scope
+content::store::tests::statuses_for_transfer_id_scopes_and_dedups
 content::store::tests::unanswered_retries_reach_cap_and_stop
 content::store::tests::unparseable_enum_text_folds_in_records_but_hides_in_filtered_reads
 content::store::tests::unreadable_column_value_surfaces_as_err_not_empty
@@ -1135,6 +1136,7 @@ network::file::tests::accepts_real_world_transfer_ids
 network::file::tests::ack_send_note_bounds_the_error_text
 network::file::tests::ack_send_note_carries_the_branch_stage_and_error_category
 network::file::tests::ack_writer_note_fires_only_for_the_complete_ack_frame
+network::file::tests::active_pull_part_sweep_keeps_even_when_old
 network::file::tests::all_recipients_share_one_session_key
 network::file::tests::ble_file_chunk_actually_fits_the_ble_fragment_layer
 network::file::tests::ble_only_link_must_not_start_a_hopeless_large_file
@@ -1157,6 +1159,7 @@ network::file::tests::fail_receive_stays_silent_for_unknown_and_mismatched_trans
 network::file::tests::file_cancel_keys_are_scoped_per_recipient
 network::file::tests::file_chunk_encrypt_roundtrip
 network::file::tests::file_offer_sealed_key_roundtrip
+network::file::tests::fresh_pull_part_sweep_keeps_even_when_terminal
 network::file::tests::full_transfer_lifecycle_still_completes
 network::file::tests::group_chunk_seq_rule_has_exactly_one_home
 network::file::tests::group_chunks_use_distinct_nonces
@@ -1195,6 +1198,8 @@ network::file::tests::one_to_one_receive_finalize_completes_the_content_ledger
 network::file::tests::other_files
 network::file::tests::permanent_send_failure_gives_up_with_the_real_reason
 network::file::tests::progress_counts_written_chunks_not_enqueued_bytes
+network::file::tests::pull_part_shape_excludes_relay_and_bare_uuid
+network::file::tests::pull_part_sweep_blocks_only_queued_or_active_content
 network::file::tests::receive_finalize_locks_are_counted_by_the_timer
 network::file::tests::receive_is_done_only_when_size_and_sha_both_prove_it
 network::file::tests::receiver_hash_lifecycle_success
@@ -1219,6 +1224,8 @@ network::file::tests::sha_mismatch_does_not_complete_the_content_ledger
 network::file::tests::size_mismatch_with_broken_ledger_still_leaves_its_stage_note
 network::file::tests::stale_attempt_frames_are_filtered_but_legacy_frames_never_are
 network::file::tests::stale_part_sweep_only_touches_our_own_uuid_shaped_files
+network::file::tests::stale_pull_part_sweep_deletes_only_with_terminal_ledgers
+network::file::tests::stale_pull_part_sweep_keeps_when_file_ledger_active
 network::file::tests::stall_verdict_boundaries
 network::file::tests::stalled_receiver_is_reclaimed_only_after_the_idle_window
 network::file::tests::stb03_receiver_critical_section_cost

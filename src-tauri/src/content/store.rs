@@ -241,6 +241,22 @@ pub fn cids_for_transfer_id(
     rows.collect()
 }
 
+/// 某个 `transfer_id` 下内容台账的**全部状态**（去重）。
+///
+/// 清扫 `pull-<uuid>.part` 的安全判据之一：只要还有一行处于
+/// `queued` / `active`，就说明这一份内容仍在流转，磁盘上的前缀不能删。
+/// `incomplete` 不拦：补拉每次新生成 `pull-<uuid>`，且群续传拒绝 ≥24h 的前缀，
+/// 超期后不存在任何能复用这份前缀的路径。
+pub fn statuses_for_transfer_id(
+    conn: &Connection,
+    transfer_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT status FROM content_transfers WHERE transfer_id=?1")?;
+    let rows = stmt.query_map(params![transfer_id], |r| r.get(0))?;
+    rows.collect()
+}
+
 /// 找一份**可用于服务**的完整内容：status=complete 且 path 非空。
 ///
 /// 返回 (peer_id, group_id, path)，多份时取最近更新的那份。
@@ -664,6 +680,32 @@ mod tests {
                 .expect("同上")
                 .is_none(),
             "怪 direction 的行不会被 Receive 那一档命中（WHERE 吃的是字面串）"
+        );
+    }
+
+    /// 清扫器按 transfer_id 汇总状态：只取本 id、去重、其它 id 不受牵连。
+    #[test]
+    fn statuses_for_transfer_id_scopes_and_dedups() {
+        let conn = mem();
+        let tid = "pull-550e8400-e29b-41d4-a716-446655440000";
+        let mut a = rec("cid-a", TransferStatus::Active, 1);
+        a.transfer_id = Some(tid.into());
+        let mut b = rec("cid-b", TransferStatus::Incomplete, 0);
+        b.transfer_id = Some(tid.into());
+        let mut c = rec("cid-c", TransferStatus::Complete, 100);
+        c.transfer_id = Some("pull-other".into());
+        upsert(&conn, &a).unwrap();
+        upsert(&conn, &b).unwrap();
+        upsert(&conn, &c).unwrap();
+
+        let mut got = statuses_for_transfer_id(&conn, tid).unwrap();
+        got.sort();
+        assert_eq!(got, vec!["active".to_string(), "incomplete".to_string()]);
+        assert!(
+            statuses_for_transfer_id(&conn, "pull-none")
+                .unwrap()
+                .is_empty(),
+            "没有该 id 的行必须返回空，而不是串到别的 transfer_id"
         );
     }
 }

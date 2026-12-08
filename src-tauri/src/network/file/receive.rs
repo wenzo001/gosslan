@@ -37,6 +37,9 @@ pub(crate) fn retained_part_path(dl: &std::path::Path, transfer_id: &str) -> Opt
     Some(dl.join(format!("{tid}.part")))
 }
 
+/// 残留 `.part` 的保留期限：超过一天且不在接收中的分片才允许清。
+const PART_SWEEP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// 这一条 `.part` 是不是"本应用自己留下的、可以清"的分片。
 ///
 /// 两个判据都要过：名字必须是 `owned_part_stem` 认可的 UUID 形状（接收目录是**用户的**
@@ -50,12 +53,116 @@ fn sweepable_part_name<'a>(
     (!active.contains(tid)).then_some(tid)
 }
 
+/// `pull-<uuid>.part` → transfer_id（`pull-<uuid>`）。
+///
+/// 只认群文件补拉这一种形态：裸 `<uuid>.part` 走原有分支；`.relay.part`（中继）、
+/// `refetch-*`、用户自己的 `draft.part` 一概不进来，避免误伤。
+fn pull_part_stem(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".part")?;
+    let uuid = stem.strip_prefix("pull-")?;
+    // 生产端固定 `Uuid::new_v4()`：长度 + 可解析双判，`pull-x.part` 这类形状不认。
+    if uuid.len() != 36 || uuid::Uuid::parse_str(uuid).is_err() {
+        return None;
+    }
+    // 必须返回**完整** `pull-<uuid>`：活跃集合、`file_transfers`、`content_transfers`
+    // 用的都是带前缀的 transfer_id；返回裸 UUID 会让三处全部 miss。
+    Some(stem)
+}
+
+/// 清扫 `pull-<uuid>.part` 时的结论（纯判据，无 IO）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullPartSweepVerdict {
+    Delete,
+    Skip(PullPartSkip),
+}
+
+/// 跳过原因（日志里按它分桶，便于确认判据确实在工作）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullPartSkip {
+    /// 仍在活跃接收表里。
+    Active,
+    /// 未满 24h（正在写或刚失败，先留着）。
+    Fresh,
+    /// 读不到 mtime（无法证明够旧）。
+    AgeUnknown,
+    /// `file_transfers` 没有这一行（台账不明 ⇒ 不删）。
+    NoFileLedger,
+    /// `file_transfers` 仍是非终态（pending/active/sent）。
+    FileNotTerminal,
+    /// `content_transfers` 仍有 queued/active。
+    ContentInProgress,
+}
+
+impl PullPartSkip {
+    fn as_str(self) -> &'static str {
+        match self {
+            PullPartSkip::Active => "active",
+            PullPartSkip::Fresh => "fresh",
+            PullPartSkip::AgeUnknown => "age_unknown",
+            PullPartSkip::NoFileLedger => "no_file_ledger",
+            PullPartSkip::FileNotTerminal => "file_not_terminal",
+            PullPartSkip::ContentInProgress => "content_in_progress",
+        }
+    }
+}
+
+/// 一条 `pull-<uuid>.part` 能不能删（纯判据）。
+///
+/// `None` = 名字不是补拉形态（调用方继续走别的分支）。任一条安全判据不满足都跳过：
+/// 1. 不在活跃接收表里（`file_receivers` / `group_file_receivers` / `relay_file_keys`）；
+/// 2. mtime 超过 24h；
+/// 3. `file_transfers` 该 id 已终态（`failed` / `cancelled` / `done`）；
+/// 4. `content_transfers` 该 id 没有 `queued` / `active` 行。
+///
+/// 3/4 是"杀进程 / WAL 中间态"的兜底：进程在 Offer 之后、终态落库之前被杀，
+/// `file_transfers` 会停在 pending/active，被 3 挡住；内容层仍在流转时被 4 挡住。
+/// `incomplete` 与 `verifying` 不在拦截名单里：补拉每次新生成 `pull-<uuid>`，
+/// `build_group_resume_receiver` 也拒绝 ≥24h 的前缀 —— 超 24h 的 incomplete 在本产品里
+/// 不可能被续传，拦它只会让最新一次失败的前缀永久残留。
+fn pull_part_sweep_decision(
+    name: &str,
+    age: Option<std::time::Duration>,
+    active: &std::collections::HashSet<String>,
+    file_status: Option<&str>,
+    content_statuses: &[String],
+) -> Option<PullPartSweepVerdict> {
+    let tid = pull_part_stem(name)?;
+    let verdict = if active.contains(tid) {
+        PullPartSweepVerdict::Skip(PullPartSkip::Active)
+    } else {
+        match age {
+            None => PullPartSweepVerdict::Skip(PullPartSkip::AgeUnknown),
+            Some(a) if (a.as_millis() as u64) <= PART_SWEEP_TTL_MS => {
+                PullPartSweepVerdict::Skip(PullPartSkip::Fresh)
+            }
+            Some(_) => match file_status {
+                None => PullPartSweepVerdict::Skip(PullPartSkip::NoFileLedger),
+                Some("failed" | "cancelled" | "done") => {
+                    if content_statuses
+                        .iter()
+                        .any(|s| matches!(s.as_str(), "queued" | "active"))
+                    {
+                        PullPartSweepVerdict::Skip(PullPartSkip::ContentInProgress)
+                    } else {
+                        PullPartSweepVerdict::Delete
+                    }
+                }
+                Some(_) => PullPartSweepVerdict::Skip(PullPartSkip::FileNotTerminal),
+            },
+        }
+    };
+    Some(verdict)
+}
+
 /// 定期清扫：删除超过 TTL、且当前不在接收中的 .part。
 ///
 /// 为什么需要（审计 §7 风险 2）：可恢复失败会**保留** .part 作续传前缀，若对端一去不回，
-/// 这些前缀会一直占空间。清扫只删"够旧 + 没人正在用"的，绝不碰活跃接收。
+/// 这些前缀会一直占空间。清扫只删"够旧 + 没人正在用 + 台账终态"的，绝不碰活跃接收。
+///
+/// 除裸 `<uuid>.part` 外，还收 `pull-<uuid>.part`（群文件补拉回程）。后者的
+/// transfer_id 每次都新生成、设计上不续传，失败后没有任何路径会改名/删除它；
+/// 只按裸 UUID 匹配会让这类文件永久留盘（生产实测 6 个、约 29 天）。
 pub fn sweep_stale_parts(state: &AppState) -> usize {
-    const TTL_MS: u64 = 24 * 60 * 60 * 1000;
     let dl = state
         .downloads_dir
         .lock()
@@ -65,9 +172,23 @@ pub fn sweep_stale_parts(state: &AppState) -> usize {
         // STB-03：分片表的全表键快照（逐片取，片间无原子性要求）。
         let a: Vec<String> = state.file_receivers.keys_snapshot();
         let b: Vec<String> = state.group_file_receivers.keys_snapshot();
-        a.into_iter().chain(b).collect()
+        // 中继那张表同样算活跃（审计 SEC-05）；中继文件是 `<id>.relay.part`，
+        // 天然不会被下面两条分支匹配，这里只是把 id 集合补全。
+        let c: Vec<String> = state
+            .relay_file_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        a.into_iter().chain(b).chain(c).collect()
     };
     let mut removed = 0;
+    let mut pull_seen = 0usize;
+    let mut pull_removed = 0usize;
+    let mut pull_skipped = 0usize;
+    let mut skip_reasons: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
     if let Ok(rd) = std::fs::read_dir(&dl) {
         for entry in rd.flatten() {
             let path = entry.path();
@@ -75,6 +196,50 @@ pub fn sweep_stale_parts(state: &AppState) -> usize {
                 continue;
             };
             if sweepable_part_name(name, &active).is_none() {
+                // 原有裸 UUID 分支保持原样；这里补群文件补拉的 `pull-<uuid>.part`。
+                let Some(tid) = pull_part_stem(name) else {
+                    continue;
+                };
+                pull_seen += 1;
+                let age = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok());
+                let (file_status, content_statuses) = {
+                    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    let file_status = db::file_transfer_row(&dbc, tid)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.status);
+                    let content_statuses =
+                        crate::content::store::statuses_for_transfer_id(&dbc, tid)
+                            .unwrap_or_default();
+                    (file_status, content_statuses)
+                };
+                let verdict = pull_part_sweep_decision(
+                    name,
+                    age,
+                    &active,
+                    file_status.as_deref(),
+                    &content_statuses,
+                )
+                .unwrap_or(PullPartSweepVerdict::Skip(PullPartSkip::AgeUnknown));
+                match verdict {
+                    PullPartSweepVerdict::Delete => {
+                        if std::fs::remove_file(&path).is_ok() {
+                            removed += 1;
+                            pull_removed += 1;
+                        } else {
+                            pull_skipped += 1;
+                            *skip_reasons.entry("remove_failed").or_default() += 1;
+                        }
+                    }
+                    PullPartSweepVerdict::Skip(reason) => {
+                        pull_skipped += 1;
+                        *skip_reasons.entry(reason.as_str()).or_default() += 1;
+                    }
+                }
                 continue;
             }
             let stale = entry
@@ -82,12 +247,26 @@ pub fn sweep_stale_parts(state: &AppState) -> usize {
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.elapsed().ok())
-                .map(|d| d.as_millis() as u64 > TTL_MS)
+                .map(|d| d.as_millis() as u64 > PART_SWEEP_TTL_MS)
                 .unwrap_or(false);
             if stale && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
+    }
+    if pull_seen > 0 {
+        let reasons = skip_reasons
+            .iter()
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        state.logger.info(
+            "file",
+            format!(
+                "code=PART_SWEEP_PULL seen={pull_seen} removed={pull_removed} skipped={pull_skipped} reasons={}",
+                if reasons.is_empty() { "-" } else { reasons.as_str() }
+            ),
+        );
     }
     // 活文件发送快照也走这趟每小时清扫（失败/取消终态不会走 finalize 即时清理）——
     // 只删 .send-snapshots 里超过 TTL 的 .bin，绝不碰用户文件（实现见 send.rs）。

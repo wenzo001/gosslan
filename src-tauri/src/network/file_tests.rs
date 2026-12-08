@@ -12,8 +12,10 @@ mod tests {
         clamp_resume_to_size, prefix_identity_usable,
         quota_error, receive_is_stale, PrefixIdentity,
         safe_file_name, safe_transfer_id, sweepable_part_name, unique_path, wire_progress_bytes,
+        pull_part_stem, pull_part_sweep_decision, PullPartSkip, PullPartSweepVerdict,
         ChunkSeq, QuotaBreach, WireLedger, FILE_RECEIVE_IDLE_ABORT_MS, MAX_CONCURRENT_RECEIVES,
         MAX_FILE_OUTBOX_RETRIES, MAX_INCOMING_FILE_BYTES, MAX_INCOMING_TOTAL_BYTES,
+        PART_SWEEP_TTL_MS,
     };
 
     /// 24h 清扫只许删"本应用自己的"分片：UUID 形状 + 不在活跃表里。
@@ -46,6 +48,172 @@ mod tests {
             sweepable_part_name(&format!("{uuid}.part"), &active),
             None,
             "正在接收的那一片绝不能被清扫（会在 hasher 半途删掉文件）"
+        );
+    }
+
+    /// 群文件补拉的 `pull-<uuid>.part`：超 24h + 台账终态才可删。
+    ///
+    /// 这类 transfer_id 每次新生成、设计上不续传，失败后没有改名/删除路径；
+    /// 只按裸 UUID 匹配会让它们永久留盘（生产实测 6 个、约 29 天）。
+    #[test]
+    fn stale_pull_part_sweep_deletes_only_with_terminal_ledgers() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let tid = format!("pull-{uuid}");
+        let name = format!("{tid}.part");
+        assert_eq!(pull_part_stem(&name), Some(tid.as_str()), "补拉形态必须被认出来");
+        let empty: HashSet<String> = HashSet::new();
+        let old = Some(Duration::from_millis(PART_SWEEP_TTL_MS + 1));
+        for status in ["failed", "cancelled", "done"] {
+            assert_eq!(
+                pull_part_sweep_decision(
+                    &name,
+                    old,
+                    &empty,
+                    Some(status),
+                    &["rejected".to_string()]
+                ),
+                Some(PullPartSweepVerdict::Delete),
+                "超 24h 且 file_transfers={status}、content 终态 ⇒ 必须删"
+            );
+        }
+    }
+
+    /// 台账仍是 `active` ⇒ 不删（杀进程 / 在途的兜底）。
+    #[test]
+    fn stale_pull_part_sweep_keeps_when_file_ledger_active() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+        let name = "pull-550e8400-e29b-41d4-a716-446655440000.part";
+        let empty: HashSet<String> = HashSet::new();
+        assert_eq!(
+            pull_part_sweep_decision(
+                name,
+                Some(Duration::from_millis(PART_SWEEP_TTL_MS + 1)),
+                &empty,
+                Some("active"),
+                &[]
+            ),
+            Some(PullPartSweepVerdict::Skip(PullPartSkip::FileNotTerminal)),
+            "file_transfers 还在 active ⇒ 一律不删"
+        );
+        assert_eq!(
+            pull_part_sweep_decision(
+                name,
+                Some(Duration::from_millis(PART_SWEEP_TTL_MS + 1)),
+                &empty,
+                None,
+                &[]
+            ),
+            Some(PullPartSweepVerdict::Skip(PullPartSkip::NoFileLedger)),
+            "台账里没有这一行 ⇒ 无法证明终态，不删"
+        );
+    }
+
+    /// 未满 24h ⇒ 不删（可能正在写，或刚失败留给用户重试）。
+    #[test]
+    fn fresh_pull_part_sweep_keeps_even_when_terminal() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+        let name = "pull-550e8400-e29b-41d4-a716-446655440000.part";
+        let empty: HashSet<String> = HashSet::new();
+        assert_eq!(
+            pull_part_sweep_decision(
+                name,
+                Some(Duration::from_millis(PART_SWEEP_TTL_MS)),
+                &empty,
+                Some("failed"),
+                &["rejected".to_string()]
+            ),
+            Some(PullPartSweepVerdict::Skip(PullPartSkip::Fresh)),
+            "恰好 24h 仍属未满，不删（边界）"
+        );
+    }
+
+    /// 仍在活跃接收表里 ⇒ 不删（哪怕文件很旧、台账终态）。
+    #[test]
+    fn active_pull_part_sweep_keeps_even_when_old() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let tid = format!("pull-{uuid}");
+        let name = format!("{tid}.part");
+        let mut active: HashSet<String> = HashSet::new();
+        active.insert(tid);
+        assert_eq!(
+            pull_part_sweep_decision(
+                &name,
+                Some(Duration::from_millis(PART_SWEEP_TTL_MS + 1)),
+                &active,
+                Some("failed"),
+                &[]
+            ),
+            Some(PullPartSweepVerdict::Skip(PullPartSkip::Active)),
+            "活跃集合命中的那一份绝不能删"
+        );
+    }
+
+    /// 内容层只有 queued/active 才是"在途"；incomplete 对补拉不可续传，放行。
+    #[test]
+    fn pull_part_sweep_blocks_only_queued_or_active_content() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+        let name = "pull-550e8400-e29b-41d4-a716-446655440000.part";
+        let empty: HashSet<String> = HashSet::new();
+        let old = Some(Duration::from_millis(PART_SWEEP_TTL_MS + 1));
+        for status in ["queued", "active"] {
+            assert_eq!(
+                pull_part_sweep_decision(
+                    name,
+                    old,
+                    &empty,
+                    Some("failed"),
+                    &[status.to_string()]
+                ),
+                Some(PullPartSweepVerdict::Skip(PullPartSkip::ContentInProgress)),
+                "content_transfers={status} ⇒ 内容仍在流转，前缀不能删"
+            );
+        }
+        for status in ["incomplete", "verifying", "complete", "rejected"] {
+            assert_eq!(
+                pull_part_sweep_decision(
+                    name,
+                    old,
+                    &empty,
+                    Some("failed"),
+                    &[status.to_string()]
+                ),
+                Some(PullPartSweepVerdict::Delete),
+                "content_transfers={status} 不是补拉的续传凭据（每次新 tid + 群续传拒绝 ≥24h）⇒ 可删"
+            );
+        }
+    }
+
+    /// `.relay.part`、裸 UUID 与非 UUID 的 `pull-*.part` 都不归补拉分支管。
+    #[test]
+    fn pull_part_shape_excludes_relay_and_bare_uuid() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(pull_part_stem("t1.relay.part"), None, "中继文件不许纳入");
+        assert_eq!(
+            pull_part_stem(&format!("pull-{uuid}.relay.part")),
+            None,
+            "带 .relay 的形态一律不认"
+        );
+        assert_eq!(
+            pull_part_stem(&format!("{uuid}.part")),
+            None,
+            "裸 UUID 走原有分支，不重复处理"
+        );
+        assert_eq!(
+            pull_part_stem("pull-not-a-uuid.part"),
+            None,
+            "名字像补拉但不是 UUID ⇒ 不认"
+        );
+        assert_eq!(
+            pull_part_stem("draft.part"),
+            None,
+            "用户文件一律不认"
         );
     }
 

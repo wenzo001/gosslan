@@ -1260,8 +1260,8 @@ fn part_sweeper_delays_only_first_round_and_keeps_hourly_cadence() {
     );
     assert_eq!(
         sweep_body.matches("std::fs::remove_file(&path)").count(),
-        1,
-        "到期文件只删一次，删后不再累计"
+        2,
+        "两条分支（裸 UUID / pull-<uuid>）各自只在确认后删一次，删后不再累计"
     );
     assert!(
         sweep_body.contains("if stale && std::fs::remove_file(&path).is_ok()"),
