@@ -638,9 +638,14 @@ pub async fn read_file_preview(
 
 // ---------------- 气泡缩略图 ----------------
 
-/// 气泡缩略图的目标边长（px）：与前端 `imageThumb.THUMB_MAX_EDGE` 同值（气泡定宽 208px，
-/// 2x 屏下 416 足够）。再大只是白占内存，再小会糊。
-const BUBBLE_THUMB_EDGE: u32 = 416;
+/// 气泡缩略图的**最大**目标边长（px）。
+///
+/// 具体用多少由前端按 `devicePixelRatio` 算（气泡最大显示 288 CSS px ⇒ 1.25x 屏要 360、
+/// 2x 屏才要 576 但这里封顶 416），后端只做 `[MIN, MAX]` 夹取。
+/// 为什么值得按 DPR 取：图片解码内存按边长平方走，1x 屏用 416 等于白占 2–4 倍。
+const BUBBLE_THUMB_EDGE_MAX: u32 = 416;
+/// 缩略图边长下限：再小在 2x 屏上会明显糊（208 CSS px × 0.5x 的极端低分屏也够用）。
+const BUBBLE_THUMB_EDGE_MIN: u32 = 96;
 
 /// 缩略图 JPEG 质量：208px 宽下 80 与 90 肉眼无差，体积约差一倍。
 const BUBBLE_THUMB_QUALITY: u8 = 80;
@@ -665,12 +670,18 @@ fn bubble_thumb_eligible(path: &std::path::Path) -> bool {
     )
 }
 
-/// 缩略图缓存文件名：`<msg_id>-<mtime_ms>-<len>.jpg`。
+/// 请求的边长夹到 `[MIN, MAX]`（前端传 DPR 换算值；坏值/0 一律夹到边界，不 panic）。
+fn bubble_thumb_edge(requested: u32) -> u32 {
+    requested.clamp(BUBBLE_THUMB_EDGE_MIN, BUBBLE_THUMB_EDGE_MAX)
+}
+
+/// 缩略图缓存文件名：`<msg_id>-<mtime_ms>-<len>-<edge>.jpg`。
 ///
 /// 为什么不只用 `msg_id`：同一条消息的图可能在续传/重发后被替换成新文件，键里带上
 /// `mtime + len` 让旧缩略图自然失效（旧文件由预算清理回收，不需要精确删除）。
-fn bubble_thumb_cache_name(msg_id: &str, mtime_ms: u128, len: u64) -> String {
-    format!("{msg_id}-{mtime_ms}-{len}.jpg")
+/// 为什么带 `edge`：同一张图在 1x 与 1.25x 屏上需要的尺寸不同，不带就会互相顶掉/串用。
+fn bubble_thumb_cache_name(msg_id: &str, mtime_ms: u128, len: u64, edge: u32) -> String {
+    format!("{msg_id}-{mtime_ms}-{len}-{edge}.jpg")
 }
 
 /// 缩略图缓存超预算时按 mtime 从旧到新删，直到回到预算内；不超预算时**不扫盘**。
@@ -713,13 +724,18 @@ fn prune_thumb_cache(dir: &std::path::Path, max_bytes: u64) {
 /// 界面进程 +130 MB、GPU +66 MB，而 JS 堆只 +12.6 MB ⇒ 大头是原图解码/光栅，不在 JS 对象图。
 /// 缩略图在 Rust 侧只解一次、只传几十 KB 过 IPC，界面进程不再碰原图。
 ///
+/// `max_edge` 由前端按 `devicePixelRatio` 换算（气泡最大显示 288 CSS px），后端夹到
+/// `[96, 416]`：1x 屏不该按 2x 屏的尺寸解码（内存按边长平方走）。
+///
 /// 失败一律回 `Err`（非 jpg/png、解码失败、路径不可达……）：前端必须回退到旧路径，
 /// **绝不因为缩略图失败而不显示图**。
 #[tauri::command]
 pub async fn read_image_thumb(
     state: State<'_, Arc<AppState>>,
     msg_id: String,
+    max_edge: u32,
 ) -> Result<tauri::ipc::Response, String> {
+    let edge = bubble_thumb_edge(max_edge);
     let s = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<tauri::ipc::Response, String> {
         let file = match resolve_media_path(&s, &msg_id) {
@@ -752,14 +768,14 @@ pub async fn read_image_thumb(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let cache = dir.join(bubble_thumb_cache_name(&msg_id, mtime_ms, meta.len()));
+        let cache = dir.join(bubble_thumb_cache_name(&msg_id, mtime_ms, meta.len(), edge));
         if let Ok(hit) = std::fs::read(&cache) {
             if !hit.is_empty() {
                 return Ok(tauri::ipc::Response::new(hit));
             }
         }
         let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
-        match encode_bubble_thumb(&bytes)? {
+        match encode_bubble_thumb(&bytes, edge)? {
             // 原图本来就小：直接回原字节（不写缓存 —— 缓存只存缩略图）。
             None => Ok(tauri::ipc::Response::new(bytes)),
             Some(out) => {
@@ -776,14 +792,15 @@ pub async fn read_image_thumb(
 
 /// 把原图字节缩成气泡缩略图（纯函数：不碰文件系统、不碰 IPC，便于单测）。
 ///
+/// `edge` 已经由 [`bubble_thumb_edge`] 夹过 `[MIN, MAX]`。
 /// `Ok(None)` = 原图本来就够小，不该缩（调用方直接回原字节；缩了只会糊）。
 /// `Err` = 解码/编码失败（动图格式没开 feature、坏字节……）⇒ 前端回退旧路径。
-fn encode_bubble_thumb(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+fn encode_bubble_thumb(bytes: &[u8], edge: u32) -> Result<Option<Vec<u8>>, String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("缩略图解码失败：{e}"))?;
-    if img.width() <= BUBBLE_THUMB_EDGE && img.height() <= BUBBLE_THUMB_EDGE {
+    if img.width() <= edge && img.height() <= edge {
         return Ok(None);
     }
-    let thumb = img.thumbnail(BUBBLE_THUMB_EDGE, BUBBLE_THUMB_EDGE);
+    let thumb = img.thumbnail(edge, edge);
     // PNG 可能带 alpha；JPEG 没有 alpha 通道 ⇒ 先按白底合成，否则透明区域会变黑。
     // （不能用 `imageops::overlay`：它要求 bottom/top 像素类型相同，RgbImage vs RgbaImage 会 E0271。）
     let rgba = thumb.to_rgba8();

@@ -241,25 +241,43 @@ fn bubble_thumb_eligibility_excludes_animated_formats() {
     }
 }
 
-/// 缓存键必须"同内容同键、内容变就换键"：只按 msg_id 缓存的话，续传/重发换了文件会回旧图。
+/// 请求边长必须夹到 [96, 416]：前端按 DPR 传值，但后端不能信任何越界/0（否则 1x 屏
+/// 可能按 2x 解码、或 0 边长生出空图）。
+#[test]
+fn bubble_thumb_edge_is_clamped_to_the_supported_range() {
+    assert_eq!(bubble_thumb_edge(288), 288);
+    assert_eq!(bubble_thumb_edge(0), 96, "0 不许变成 0 边长");
+    assert_eq!(bubble_thumb_edge(1), 96);
+    assert_eq!(bubble_thumb_edge(96), 96);
+    assert_eq!(bubble_thumb_edge(416), 416);
+    assert_eq!(bubble_thumb_edge(9999), 416, "越界必须夹到上限，不许按请求值解码");
+}
+
+/// 缓存键必须"同内容同键、内容变就换键"：只按 msg_id 缓存的话，续传/重发换了文件会回旧图；
+/// 不带 edge 的话，1x 屏生成的缩略图会被 2x 屏拿去用（糊）或互相顶掉。
 #[test]
 fn bubble_thumb_cache_names_are_content_addressed() {
-    let a = bubble_thumb_cache_name("m1", 111, 5);
-    assert_eq!(a, "m1-111-5.jpg");
+    let a = bubble_thumb_cache_name("m1", 111, 5, 288);
+    assert_eq!(a, "m1-111-5-288.jpg");
     assert_eq!(
         a,
-        bubble_thumb_cache_name("m1", 111, 5),
-        "同内容必须同键（否则缓存永远不命中）"
+        bubble_thumb_cache_name("m1", 111, 5, 288),
+        "同内容同尺寸必须同键（否则缓存永远不命中）"
     );
     assert_ne!(
         a,
-        bubble_thumb_cache_name("m1", 112, 5),
+        bubble_thumb_cache_name("m1", 112, 5, 288),
         "mtime 变（文件被续传/替换）必须换键"
     );
     assert_ne!(
         a,
-        bubble_thumb_cache_name("m1", 111, 6),
+        bubble_thumb_cache_name("m1", 111, 6, 288),
         "长度变必须换键"
+    );
+    assert_ne!(
+        a,
+        bubble_thumb_cache_name("m1", 111, 5, 360),
+        "不同 DPR 的尺寸必须分开缓存"
     );
 }
 
@@ -301,17 +319,17 @@ fn encode_bubble_thumb_bounds_dimensions_and_emits_jpeg() {
     image::DynamicImage::ImageRgba8(img)
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png)
         .expect("生成测试 PNG");
-    let out = encode_bubble_thumb(&png)
+    let out = encode_bubble_thumb(&png, 416)
         .expect("大图必须能缩")
         .expect("800×600 必须真的被缩");
     assert_eq!(&out[..2], &[0xFF, 0xD8], "输出必须是 JPEG（FFD8 魔数）");
     let decoded = image::load_from_memory(&out).expect("输出必须能被解码");
     assert!(
-        decoded.width() <= BUBBLE_THUMB_EDGE && decoded.height() <= BUBBLE_THUMB_EDGE,
+        decoded.width() <= BUBBLE_THUMB_EDGE_MAX && decoded.height() <= BUBBLE_THUMB_EDGE_MAX,
         "缩略图边长 {}×{} 超上限 {}",
         decoded.width(),
         decoded.height(),
-        BUBBLE_THUMB_EDGE
+        BUBBLE_THUMB_EDGE_MAX
     );
 }
 
@@ -324,7 +342,7 @@ fn encode_bubble_thumb_keeps_small_images_untouched() {
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png)
         .expect("生成测试 PNG");
     assert!(
-        encode_bubble_thumb(&png).expect("小图不报错").is_none(),
+        encode_bubble_thumb(&png, 416).expect("小图不报错").is_none(),
         "100×80 不该被缩（缩了只会糊）"
     );
 }
@@ -332,5 +350,8 @@ fn encode_bubble_thumb_keeps_small_images_untouched() {
 /// 坏字节必须回 Err（前端据此回退旧路径），不许 panic。
 #[test]
 fn encode_bubble_thumb_rejects_garbage_without_panicking() {
-    assert!(encode_bubble_thumb(b"definitely not an image").is_err(), "坏字节必须 Err");
+    assert!(
+        encode_bubble_thumb(b"definitely not an image", 416).is_err(),
+        "坏字节必须 Err"
+    );
 }

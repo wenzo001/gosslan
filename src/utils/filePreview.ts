@@ -185,6 +185,22 @@ const thumbCache = createBlobLru<PreviewResult & { bytes?: number }>({
 const thumbInflight = createSingleFlight<PreviewResult>();
 
 /**
+ * 气泡缩略图需要的最大边长（**设备像素**）。
+ *
+ * 气泡最大显示 288 CSS px（宽 208 / 高上限 288），所以 1x 屏只要 288、1.25x 要 360、
+ * 2x 才要 576（后端封顶 416）。按 DPR 取而不是一律 416：图片解码内存按边长平方走，
+ * 1x 屏按 416 生成等于白占 2 倍内存。夹到 [96, 416] 与后端同一口径。
+ */
+export function bubbleThumbMaxEdge(dpr?: number): number {
+  const ratio = typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0
+    ? dpr
+    : typeof window !== "undefined" && window.devicePixelRatio > 0
+      ? window.devicePixelRatio
+      : 1;
+  return Math.min(416, Math.max(96, Math.ceil(288 * ratio)));
+}
+
+/**
  * 加载某条图片消息的**气泡缩略图**。
  *
  * ## 主路径（2026-12-08 起）：后端出缩略图
@@ -207,7 +223,7 @@ export function loadThumbPreview(msgId: string, name: string): Promise<PreviewRe
     // 主路径：后端缩略图。`read_image_thumb` 不存在时（旧后端/测试替身）会抛 TypeError，
     // 同样落进 catch 回退 —— 不需要额外探测。
     try {
-      const raw = await api.readImageThumb(msgId);
+      const raw = await api.readImageThumb(msgId, bubbleThumbMaxEdge());
       if (!current()) return {};
       // 后端回传可能是 ArrayBuffer（桌面）或 number[]（WKWebView JSON 序列化），统一归一。
       const bytes = new Uint8Array(raw);

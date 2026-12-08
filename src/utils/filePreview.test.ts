@@ -162,21 +162,33 @@ test("生产接线：full/thumb/content/sticker 都用世代守卫，清理入�
   assert.match(src, /cache\.clear\(\);\s*thumbCache\.clear\(\);\s*inflight\.reset\(\);\s*thumbInflight\.reset\(\);\s*negativeUntil\.clear\(\)/);
 });
 
+test("气泡缩略图尺寸按 DPR 换算并夹到 [96,416]（1x 屏不按 2x 解码）", () => {
+  assert.equal(fp.bubbleThumbMaxEdge(1), 288, "1x 屏只要 288（气泡最大显示 288 CSS px）");
+  assert.equal(fp.bubbleThumbMaxEdge(1.25), 360, "1.25x 屏要 360");
+  assert.equal(fp.bubbleThumbMaxEdge(2), 416, "2x 屏理论要 576，但后端封顶 416");
+  assert.equal(fp.bubbleThumbMaxEdge(0.5), 144);
+  assert.equal(fp.bubbleThumbMaxEdge(0), 288, "非法 DPR 回落 1x，不许变成 0 边长");
+  assert.equal(fp.bubbleThumbMaxEdge(Number.NaN), 288);
+});
+
 test("thumb 主路径走后端缩略图：不读原图、结果入缓存、二次不重复 IPC", async () => {
   let fullReads = 0;
   let thumbCalls = 0;
+  let seenEdge: number | null = null;
   globals.__filePreviewApi.readFilePreview = async () => {
     fullReads += 1;
     return bytes();
   };
-  globals.__filePreviewApi.readImageThumb = async () => {
+  globals.__filePreviewApi.readImageThumb = async (_msgId: string, edge: number) => {
     thumbCalls += 1;
+    seenEdge = edge;
     return new Uint8Array([1, 2, 3, 4]).buffer;
   };
   const first = await fp.loadThumbPreview("m9", "a.png");
   assert.ok(first.url, "必须拿到缩略图 URL");
   assert.equal(fullReads, 0, "主路径不许再读原图（这正是内存修复的全部意义）");
   assert.equal(thumbCalls, 1);
+  assert.equal(seenEdge, 288, "Node 里没有 window ⇒ 按 1x 传 288，不许写死 416");
   assert.equal(await fp.loadThumbPreview("m9", "a.png"), first, "缩略图必须走缓存");
   assert.equal(thumbCalls, 1, "二次挂载不许再发 IPC");
 });

@@ -695,9 +695,9 @@ export const api = {
   readFilePreview: (msgId: string, maxBytes: number) =>
     invoke<ArrayBuffer | number[]>("read_file_preview", { msgId, maxBytes }),
 
-  /** 气泡缩略图（后端解码/缩放后的小 JPEG）。失败时前端回退 `readFilePreview` 的旧路径。 */
-  readImageThumb: (msgId: string) =>
-    invoke<ArrayBuffer | number[]>("read_image_thumb", { msgId }),
+  /** 气泡缩略图（后端解码/缩放后的小 JPEG）。`maxEdge` 由前端按 DPR 换算，后端夹到 [96,416]。 */
+  readImageThumb: (msgId: string, maxEdge: number) =>
+    invoke<ArrayBuffer | number[]>("read_image_thumb", { msgId, maxEdge }),
 
   /** 按 content store 的 cid 读取已落盘内容字节（合并转发卡片图片预览 + 待办描述图片缩略图共用）。
    *  cid 即 sha256；两条取回路径见后端 `read_content_preview`（store 直取 → find_source + 安全校验）。 */

@@ -40,10 +40,31 @@ const endAt = Date.now() + HOURS * 3600_000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * 真实应用的 root pid：`gosslan.exe` 可能同时存在多个（用户应用 + 隔离实例）。
+ * 取**最早启动**的那个（用户常驻应用），否则 mem-tree 会因为"同名 root 多个"直接报错，
+ * 把这一条采样误记成 missing（2026-12-08 实测）。
+ */
+function liveRootPid() {
+  try {
+    const out = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command",
+        "Get-Process gosslan -ErrorAction SilentlyContinue | Sort-Object StartTime | Select-Object -First 1 -ExpandProperty Id"],
+      { encoding: "utf8", timeout: 15_000, windowsHide: true },
+    ).trim();
+    return /^\d+$/.test(out) ? out : "";
+  } catch {
+    return "";
+  }
+}
+
 function sample() {
   const at = new Date().toISOString();
   try {
-    const out = execFileSync("node", ["perf/mem-tree.mjs", "--json"], {
+    const pid = liveRootPid();
+    if (!pid) return { at, missing: true, note: "没有 gosslan 进程" };
+    const out = execFileSync("node", ["perf/mem-tree.mjs", `--pid=${pid}`, "--json"], {
       encoding: "utf8",
       cwd: process.cwd(),
       timeout: 30_000,

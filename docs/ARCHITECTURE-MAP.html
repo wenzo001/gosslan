@@ -768,7 +768,7 @@ const CMDS = [
   ["normalize_heic_path", "helpers", "path str", "str|err"],
   ["convert_heic_data_url", "helpers", "data_url str", "str|err"],
   ["read_file_preview", "helpers", "msg_id str; max_bytes int", "Response|err"],
-["read_image_thumb", "helpers", "msg_id str", "Response|err"],
+["read_image_thumb", "helpers", "msg_id str; max_edge u32", "Response|err"],
   ["save_data_file", "helpers", "base64_data str; destination str", "()|err"],
   ["save_media_as", "helpers", "msg_id str?; cid str?; destination str", "()|err"],
   ["clear_logs", "logs", "", "()|err"],
