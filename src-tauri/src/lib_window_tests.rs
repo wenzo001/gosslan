@@ -797,6 +797,41 @@
             hide.contains("prevent_close()") && hide.contains("hide()"),
             "`install_hide_on_close` 必须是 prevent_close + hide（关闭即隐藏）"
         );
+        // 常驻 ≠ 永远：隐藏满窗口期要回收整棵 WebView（2026-12-08 实测渲染进程 109.7 MB
+        // 一直挂在进程上，直到主窗退出）。这条只判接线与四步顺序，真正的等待跑在 tokio 任务里。
+        assert!(
+            commands.contains("const AUX_TASKS_RECLAIM_SECS_DEFAULT: u64 = 300"),
+            "常驻的群任务窗必须有回收窗口期，否则关掉的窗会一直占着一整棵 WebView"
+        );
+        // 窗口期必须**读设置**（可配），且解析/夹取在 parse_reclaim_secs 一处 —— 不许在
+        // 创建路径上手抄一个数字（那样设置改了永远不生效，而且默认值会漂第二份）。
+        assert!(
+            commands.contains("SETTING_AUX_TASKS_RECLAIM_SECS: &str = \"aux_tasks_hidden_reclaim_secs\""),
+            "窗口期的设置键必须具名，且后端读写用它（不许手抄字面量）"
+        );
+        assert!(
+            commands.contains("crate::db::get_setting(&dbc, SETTING_AUX_TASKS_RECLAIM_SECS)"),
+            "窗口期必须从设置表读，读不到才回落默认"
+        );
+        let reclaim = rust_fn_body(commands, "fn install_hidden_reclaim(");
+        assert!(
+            reclaim.contains("tauri::async_runtime::spawn"),
+            "回收的等待必须在 tokio 任务里，不能占住 wry 的主线程事件循环"
+        );
+        assert!(
+            reclaim.contains("tokio::time::sleep")
+                && reclaim.contains("is_visible()")
+                && reclaim.contains("destroy()"),
+            "回收必须：睡够窗口期 → 复核仍隐藏 → destroy（少一步就会把刚重开又关掉的窗提前销毁）"
+        );
+        assert!(
+            reclaim.contains("code=AUX_WINDOW_RECLAIMED"),
+            "回收必须留具名码，否则「任务窗第二次打开变慢」无法归因"
+        );
+        assert!(
+            code_flat(commands).contains("install_hidden_reclaim(app,&win,aux_tasks_reclaim_after(app))"),
+            "回收器必须真的接进 ensure_aux_window，且窗口期来自设置读取（只写函数不接线 = 永远不跑）"
+        );
         // ⚠️ 这条只判**函数体**：`rust_fn_body` 的起点是签名，所以上面那段解释"淘汰为什么不能
         // 放在这里"的注释（里面写着 `destroy()`）不会被算进来。
         assert!(

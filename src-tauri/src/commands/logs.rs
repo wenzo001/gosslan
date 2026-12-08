@@ -228,6 +228,52 @@ const AUX_DEVTOOLS: bool = cfg!(debug_assertions);
 #[cfg(desktop)]
 const AUX_TASKS_RESIDENT: bool = true;
 
+/// 隐藏满这么久之后，把群任务窗**连 WebView 一起回收**（秒）：默认值。
+///
+/// 为什么不是"关闭即销毁"：上一条写着用户要第二次打开秒开；为什么不是"永远常驻"：
+/// 2026-12-08 实测（`perf/mem-tree.mjs`，本机线上实例）—— 隐藏的 tasks 窗是一整棵
+/// WebView2 子树，其中渲染进程 **109.7 MB**，只要进程不退出就一直挂着。
+/// 5 分钟是这两件事的切点：同一次工作流里的关→开仍是 show；离开这段状态后整棵子树还回去。
+///
+/// 现在它可由设置键 [`SETTING_AUX_TASKS_RECLAIM_SECS`] 覆盖（缺省 / 非法值回落这个默认）；
+/// 范围 [MIN, MAX] 是**刻意**的：太小会频繁冷开（每次 1–2 s），太大等于没有回收。
+#[cfg(desktop)]
+const AUX_TASKS_RECLAIM_SECS_DEFAULT: u64 = 300;
+#[cfg(desktop)]
+const AUX_TASKS_RECLAIM_SECS_MIN: u64 = 60;
+#[cfg(desktop)]
+const AUX_TASKS_RECLAIM_SECS_MAX: u64 = 3600;
+
+/// 设置键：群任务窗隐藏多久后回收（秒）。与 `db::get_setting` 同口径，缺失时**不写回**。
+#[cfg(desktop)]
+const SETTING_AUX_TASKS_RECLAIM_SECS: &str = "aux_tasks_hidden_reclaim_secs";
+
+/// 把设置里的原始字符串解析成秒：非法 ⇒ 默认；越界 ⇒ 夹到 [MIN, MAX]。
+///
+/// 为什么 0 也夹到 MIN 而不是"立刻销毁"：0 在设置表里最容易被当成"关掉这个功能"，
+/// 但落到这里会变成"一隐藏就销毁"——那是一次用户无感的冷启动放大。要关掉回收应该显式
+/// 给一个大于 MAX 的值（同样夹到 MAX，等于基本不回收），而不是靠边界值猜。
+#[cfg(desktop)]
+fn parse_reclaim_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(AUX_TASKS_RECLAIM_SECS_MIN, AUX_TASKS_RECLAIM_SECS_MAX))
+        .unwrap_or(AUX_TASKS_RECLAIM_SECS_DEFAULT)
+}
+
+/// 本次创建群任务窗时该用的回收窗口期（读设置，读不到就用默认）。
+///
+/// ⚠️ 只在**新建**窗口时读一次：设置改了之后下一次新建才生效，已挂着的计时任务不回溯。
+#[cfg(desktop)]
+fn aux_tasks_reclaim_after(app: &tauri::AppHandle) -> std::time::Duration {
+    let raw = app
+        .try_state::<std::sync::Arc<AppState>>()
+        .and_then(|state| {
+            let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::db::get_setting(&dbc, SETTING_AUX_TASKS_RECLAIM_SECS)
+        });
+    std::time::Duration::from_secs(parse_reclaim_secs(raw.as_deref()))
+}
+
 /// 串行化"创建独立窗口"这一步 —— 并发打开同一个窗口是有真实竞态的。
 ///
 /// `WebviewWindowBuilder::build()` 的重复 label 检查在 `prepare_window` 里做
@@ -319,6 +365,59 @@ fn install_hide_on_close(win: &tauri::WebviewWindow) {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
             let _ = w.hide();
+        }
+    });
+}
+
+/// 隐藏满 `after` 之后回收（`destroy`）常驻辅助窗；期间被重新显示就放弃这一次回收。
+///
+/// 计时任务必须 `spawn` 出去：这段回调跑在 wry 的主线程事件循环里（同 [`install_hide_on_close`]
+/// 的警告），等待不能占住事件循环；`destroy()` 自己会把销毁入队回主线程，所以从 tokio 线程调
+/// 是安全的 —— 这正是"销毁不得发生在窗口事件回调里"那条钉子要求的做法（见 `lib_window_tests`）。
+#[cfg(desktop)]
+fn install_hidden_reclaim(
+    app: &tauri::AppHandle,
+    win: &tauri::WebviewWindow,
+    after: std::time::Duration,
+) {
+    let app = app.clone();
+    let w = win.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { .. } = event {
+            let app = app.clone();
+            let w = w.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(after).await;
+                // 这 5 分钟里用户可能又把窗打开了；还看得见 ⇒ 这次回收作废。
+                if w.is_visible().unwrap_or(false) {
+                    return;
+                }
+                match w.destroy() {
+                    Ok(()) => {
+                        if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
+                            state.logger.info(
+                                "window",
+                                format!(
+                                    "code=AUX_WINDOW_RECLAIMED label={} hidden_secs={}",
+                                    crate::WINDOW_TASKS,
+                                    after.as_secs()
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
+                            state.logger.warn(
+                                "window",
+                                format!(
+                                    "code=AUX_WINDOW_RECLAIM_FAILED label={} error={e}",
+                                    crate::WINDOW_TASKS
+                                ),
+                            );
+                        }
+                    }
+                }
+            });
         }
     });
 }
@@ -466,6 +565,11 @@ where
         placed(&win);
         if resident {
             install_hide_on_close(&win);
+        }
+        // 群任务窗是唯一常驻的辅助窗：隐藏到**设置里的窗口期**（默认 300 s）后连整棵 WebView
+        // 一起回收（实测渲染进程 109.7 MB）。
+        if resident && label == crate::WINDOW_TASKS {
+            install_hidden_reclaim(app, &win, aux_tasks_reclaim_after(app));
         }
         if reveal {
             reveal_aux_window(app, label, &win);

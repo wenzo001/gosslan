@@ -118,11 +118,52 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  #  前端：测试 + 清单守卫 + 构建
+  #  dist：**只构建一次**前端产物（cargo 的 build.rs 要它，见文件头）
+  #
+  #  为什么要有这个 job：原先 frontend / rust×2 / android / guards-web **各自**跑一遍
+  #  `npm ci` + `npm run build`。2026-12-08 实测账单：四个 job 的 setup 合计 302 s、
+  #  build 合计 184 s。现在产物统一从 artifact 下载；真正需要 node_modules 的 job
+  #  （frontend 分片、guards-web 的 npm test 用例）仍各跑一次 `npm ci`（npm 缓存命中后约 10–30 s）。
+  # ---------------------------------------------------------------------------
+  dist:
+    name: 前端构建产物（dist）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: 安装依赖并构建前端
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  #  前端：测试 + 清单守卫（分片 3 条腿）
+  #
+  #  为什么分片：这条腿 2026-12-08 实测 749–860 s，大头是护栏非空转 + 两次 `npm test`；
+  #  `verify.mjs --shard i/3` 按声明顺序切，三片并集仍是整组（一条检查都不少），单腿墙钟约 1/3。
+  #
+  #  ⚠️ 为什么**留在 macOS**（2026-12-08 实跑否决了迁 ubuntu 的方案）：`不变量钩子守卫`
+  #  按**当前平台**的 Rust 基线（`test-baseline.<os>.txt`）解析文档里的钩子；Linux 基线缺
+  #  macOS/Windows 专属用例的条目 ⇒ 迁 ubuntu 后这条守卫当场红（守护的语义本身没问题，
+  #  是这台机器不在"主平台"上）。要迁 ubuntu 得先补一份完整的 Linux 基线，另立一单。
   # ---------------------------------------------------------------------------
   frontend:
-    name: 前端测试 / 清单 / 构建
+    name: 前端测试 / 清单（分片 ${{ matrix.shard }}/3）
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     # ⚠️ 20 分钟**太紧**（2026-10-21 实测）：这条腿在 GitHub 的 macos runner 上要 **19m41s**
     # （e66e500 那轮）—— 正好卡在 20 分钟下面。后面两轮（3961fcd / c31dda2）都被这条上限
     # 掐成 `cancelled`（GitHub 对超时给的是 cancelled，不是 failure ⇒ 注解里只剩一句
@@ -153,9 +194,9 @@ jobs:
       # 用例 + 93 条护栏」，而条数一直在动。要加/删一步 ⇒ 改 verify.mjs 的步骤表（每条必须
       # 声明 group，漏声明 verify.mjs 自己会红）。步骤级理由（--features bluetooth 不能省、
       # ci-run.sh 注解通道、fetch-depth 为 Change Budget 服务）都在 verify.mjs 的 why 里。
-      - name: 跑门禁（frontend 组 —— 清单只在 scripts/verify.mjs）
+      - name: 跑门禁（frontend 组分片 ${{ matrix.shard }}/3 —— 清单只在 scripts/verify.mjs）
         shell: bash
-        run: bash scripts/ci-run.sh "verify frontend 组" node scripts/verify.mjs --group frontend
+        run: bash scripts/ci-run.sh "verify frontend 分片 ${{ matrix.shard }}/3" node scripts/verify.mjs --group frontend --shard ${{ matrix.shard }}/3
 
   # ---------------------------------------------------------------------------
   #  Rust：单测 + 清单守卫（macOS + Windows 两条腿）
@@ -178,6 +219,7 @@ jobs:
     name: Rust 单测 / 清单（${{ matrix.os }}）
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    needs: dist
     # 定时事件只为了全量护栏 ⇒ 这两条腿不在夜间重付。
     if: github.event_name != 'schedule'
     strategy:
@@ -192,15 +234,15 @@ jobs:
       - uses: actions/checkout@v4
 
       # Tauri 的 build.rs 需要 dist/（见文件头说明），必须在 cargo 之前。
+      # 2026-12-08 起**不再本地构建**：`dist` job 只产一次，这里下载（原步骤在本机各 66/73 s）。
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
-          cache: npm
-
-      - name: 安装依赖并构建前端（cargo test 依赖 dist/）
-        run: |
-          npm ci
-          npm run build
 
       # 工具链**刻意用浮动 stable**（不钉版）：钉版实验（2026-10-22 深夜）证明
       # Windows 测试 exe 的 `0xc0000139` 与工具链无关 —— 钉到 1.98.1 后同红。
@@ -367,21 +409,22 @@ jobs:
     name: Android 编译门禁（aarch64 + armv7）
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    needs: dist
     # 定时事件只为了全量护栏 ⇒ 这条腿不在夜间重付。
     if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@v4
 
+      # Tauri 的 build.rs 需要 dist/（见文件头说明），必须在 cargo 之前。
+      # 2026-12-08 起不再本地 `npm ci && npm run build`（原步骤合计 36 s + 66 s），只下载产物。
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
-          cache: npm
-
-      # Tauri 的 build.rs 需要 dist/（见文件头说明），必须在 cargo 之前。
-      - name: 安装依赖并构建前端（cargo check 依赖 dist/）
-        run: |
-          npm ci
-          npm run build
 
       # `sdkmanager` 是 Java 工具 ⇒ 必须先有 JDK。
       - uses: actions/setup-java@v4
@@ -457,6 +500,7 @@ jobs:
   guards-cargo:
     name: 护栏非空转 · cargo 通道（分片 ${{ matrix.shard }}/3）
     runs-on: macos-latest
+    needs: dist
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     strategy:
       # 一片红不许把另外两片一起吃掉：三片各自给出"哪条护栏改坏了也不红"的读数。
@@ -480,15 +524,19 @@ jobs:
 
       # 护栏里既有前端用例（跑 `node --test <点名文件>`）也有 Rust 用例（跑 `cargo test`），
       # 而 Tauri 的 build.rs 需要 dist/ ⇒ 两样都得先备好，否则整批用例会以"编译不过"的形状红掉。
+      # 2026-12-08 起 dist 由 `dist` job 只产一次（三片原先各构建一遍）。
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
           cache: npm
 
-      - name: 安装依赖并构建前端
-        run: |
-          npm ci
-          npm run build
+      - name: 安装依赖（护栏里 68 条 `npm test` 用例需要 node_modules）
+        run: npm ci
 
       - uses: actions/setup-python@v5
         with:
@@ -517,6 +565,7 @@ jobs:
   guards-web:
     name: 护栏非空转 · node + script 通道
     runs-on: macos-latest
+    needs: dist
     # 2026-10-29（审计 TST-03）：这一腿**每次 push/PR 都跑**。原先两条腿都只在
     # schedule/dispatch 上跑 ⇒ 新增或改坏的守卫最长 24 小时无人验证。
     # 这里只挪**便宜的这条**：护栏本体实测 13.8s（`verify-guards.py --lane node --lane script`），
@@ -533,10 +582,14 @@ jobs:
           node-version-file: .node-version
           cache: npm
 
-      - name: 安装依赖并构建前端
-        run: |
-          npm ci
-          npm run build
+      # dist 统一由 `dist` job 产出（这条腿原先也各跑一遍 npm ci + build，约 43 s + 48 s）。
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: 安装依赖（护栏里 68 条 `npm test` 用例需要 node_modules）
+        run: npm ci
 
       - uses: actions/setup-python@v5
         with:

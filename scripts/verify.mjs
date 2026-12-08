@@ -49,6 +49,7 @@
  *                                     #   （快速层本来也不含护栏扫描，那里加这个参数是无操作）
  *     npm run verify -- --list    # 只列出会跑哪些步骤（加 -- --full-gate 看全量层）
  *     node scripts/verify.mjs --group <组名>      # 组名只认下面 GROUPS 那份，非法值会自报全部合法值
+ *     node scripts/verify.mjs --group <组名> --shard i/n   # 只跑该组按声明顺序切的第 i 片（CI 分片用）
  *                                 # 只跑某一个 CI job 的步骤（CI 用这个，见下面「CI 归属」）
  *
  * ### 为什么分两层（实测数据，不是猜的）
@@ -1296,11 +1297,47 @@ function printNotRun(title) {
   for (const s of others) console.log(`     · [${s.group}] ${s.name}`);
 }
 
-const active = groupFlag
+let active = groupFlag
   ? steps.filter((s) => s.group === groupFlag)
   : fullGate
     ? steps
     : steps.filter((s) => !isHeavyStep(s));
+
+/**
+ * `--shard i/n`：把本组的步骤按**声明顺序**取余切成 n 片，只跑第 i 片（i 从 0 起）。
+ *
+ * 为什么按步切：组内的步骤之间**没有顺序依赖**（依赖只在"先构建前端再 cargo"这一层，
+ * 而那条由 dist 产物 / 各自 job 保证）。这是"检查集合一条不减"的最保守切法：
+ * 三片取并集 = 整组，且不需要改写任何一步的内容。
+ *
+ * ⚠️ 只允许与 `--group` 一起用：快速层/全量层是单机一次跑完的，分片只会让 --list 与实际
+ * 跑过的清单对不上。CI 的用法见 `verify.yml` 的 frontend 矩阵。
+ */
+const shardArg = (() => {
+  const i = argv.indexOf("--shard");
+  if (i < 0) return null;
+  const raw = argv[i + 1] ?? "";
+  const m = /^(\d+)\/(\d+)$/.exec(raw);
+  if (!m) {
+    console.error(`✗ --shard 只接受 i/n 形式（如 0/3），收到 "${raw}"`);
+    process.exit(1);
+  }
+  const idx = Number(m[1]);
+  const total = Number(m[2]);
+  if (!(Number.isInteger(total) && total >= 1 && Number.isInteger(idx) && idx >= 0 && idx < total)) {
+    console.error(`✗ --shard 的 i 必须落在 [0, n)，收到 "${raw}"`);
+    process.exit(1);
+  }
+  return { idx, total };
+})();
+if (shardArg) {
+  if (!groupFlag) {
+    console.error("✗ --shard 只能和 --group 一起用（快速层/全量层分片会让实际跑过的清单对不上）");
+    process.exit(1);
+  }
+  active = active.filter((_, k) => k % shardArg.total === shardArg.idx);
+  console.log(`· 分片 ${shardArg.idx}/${shardArg.total}：本片 ${active.length} 步（按声明顺序取余，片间无重叠）`);
+}
 const heldOut = steps.length - active.length;
 
 /**

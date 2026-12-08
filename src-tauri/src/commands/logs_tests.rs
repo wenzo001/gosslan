@@ -5,6 +5,48 @@
 mod tests {
     use super::{friend_is_online, FRIEND_ONLINE_GRACE_MS};
 
+    /// 群任务窗的回收窗口期：缺省 / 脏配置回落默认，越界夹到 [MIN, MAX]。
+    ///
+    /// 为什么值得单独钉：这是一个**会被写进设置表**的数值，而设置表没有前端校验
+    /// （见 `SETTING_AUX_TASKS_RECLAIM_SECS` 的注释）。解析器一旦退化成 `parse().unwrap_or(0)`，
+    /// 后果不是"默认值没生效"，而是**每次关窗立刻销毁**（冷启动被放大成每次点开都要等 1–2 s）。
+    #[cfg(desktop)]
+    #[test]
+    fn hidden_tasks_reclaim_secs_are_bounded_and_fall_back_to_the_default() {
+        use super::{
+            parse_reclaim_secs, AUX_TASKS_RECLAIM_SECS_DEFAULT, AUX_TASKS_RECLAIM_SECS_MAX,
+            AUX_TASKS_RECLAIM_SECS_MIN,
+        };
+        assert_eq!(parse_reclaim_secs(None), AUX_TASKS_RECLAIM_SECS_DEFAULT);
+        assert_eq!(parse_reclaim_secs(Some("300")), 300);
+        assert_eq!(parse_reclaim_secs(Some(" 120 ")), 120, "设置值允许带空白");
+        assert_eq!(
+            parse_reclaim_secs(Some("1")),
+            AUX_TASKS_RECLAIM_SECS_MIN,
+            "过小会频繁冷开 ⇒ 夹到下限"
+        );
+        assert_eq!(
+            parse_reclaim_secs(Some("999999")),
+            AUX_TASKS_RECLAIM_SECS_MAX,
+            "过大等于没有回收 ⇒ 夹到上限"
+        );
+        assert_eq!(
+            parse_reclaim_secs(Some("0")),
+            AUX_TASKS_RECLAIM_SECS_MIN,
+            "0 不许变成「一隐藏就销毁」"
+        );
+        assert_eq!(
+            parse_reclaim_secs(Some("abc")),
+            AUX_TASKS_RECLAIM_SECS_DEFAULT,
+            "非法值回落默认，不许 panic"
+        );
+        assert_eq!(
+            parse_reclaim_secs(Some("-1")),
+            AUX_TASKS_RECLAIM_SECS_DEFAULT,
+            "负数解析失败 ⇒ 默认（`u64` 不让它变成 usize 大数）"
+        );
+    }
+
     /// 独立窗口的几何不变式：**永远不比主窗口大**、在主窗口内**居中**、
     /// 且最小尺寸不会把窗口顶回比目标更大。
     ///

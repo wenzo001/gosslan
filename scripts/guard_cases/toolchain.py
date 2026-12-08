@@ -656,8 +656,17 @@ CASES: list[Case] = [
         "注入形状是把 cargo 的三片改成两片：那不是「少跑 1/3 的测试」那么轻 —— 那是约 48 条"
         "Rust 护栏从此再没人证明过它们改坏了会红，而 CI 三条片全绿。",
         file=ROOT / ".github" / "workflows" / "verify.yml",
+        # ⚠️ 锚点必须包含 guards-cargo 那行注释：2026-12-08 前端腿也加了 `shard: [0, 1, 2]`
+        # 矩阵（verify --shard 分片），只锚那一行会命中两处 ⇒ 注入器当场判"源码可能已改动"。
+        # 覆盖关系要守的仍是 cargo 通道的三片，所以锚点跟着它、不跟着前端那份。
         injections=[(
+            '      # 一片红不许把另外两片一起吃掉：三片各自给出"哪条护栏改坏了也不红"的读数。\n'
+            "      fail-fast: false\n"
+            "      matrix:\n"
             "        shard: [0, 1, 2]",
+            '      # 一片红不许把另外两片一起吃掉：三片各自给出"哪条护栏改坏了也不红"的读数。\n'
+            "      fail-fast: false\n"
+            "      matrix:\n"
             "        shard: [0, 1]",
         )],
         cmd=["node", "scripts/check-ci-guard-coverage.mjs"],

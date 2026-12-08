@@ -14,6 +14,12 @@
 
 ## [Unreleased]
 
+### 性能：任务窗隐藏后回收 + CI 去重分片
+- 群任务窗关闭后隐藏满 `aux_tasks_hidden_reclaim_secs`（默认 300 s，可设范围 60–3600，非法值回落默认）就**连整棵 WebView 一起回收**：实测一个隐藏的任务窗常驻渲染进程 109.7 MB，直到进程退出。同一次工作流里关→开仍是 show；离开窗口期再开是冷启动（约 1–2 s）。
+- CI 前端腿按 `verify.mjs --shard i/3` 分 3 片（三片并集 = 整组，检查一条不少；仍留 macOS —— Linux 的 Rust 测试基线不完整，迁 ubuntu 会让「不变量钩子守卫」误红）；新增 `dist` 作业只构建一次前端产物，rust / android / guards 各腿改为下载 artifact，不再各自跑 `npm ci` + `npm run build`。
+- 新增两台量具：`perf/mem-tree.mjs`（按 ppid 归树的常驻内存账单）与 `perf/ci-bill.mjs`（CI 的 queue/setup/build/test/post 五段账单）。
+- 图片会话实测归因：打开 58 图群并滚动三圈后整树 493.8 → 721.7 MB、渲染器 116.7 → 246.9 MB，而 JS 堆仅 22.8 → 35.4 MB ⇒ 累积在 Chromium 解码/光栅，不在 JS 堆；`filePreview` 的字节上限（60 MiB / 8 MiB）没有被这次命中，调小省不到这段（详见 `perf/README.md` 量具十）。
+
 ## [7.16.4] - 2026-12-08
 
 ### 修复：群文件补拉残留的 `.part` 前缀可被安全清理

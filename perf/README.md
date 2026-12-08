@@ -17,6 +17,10 @@
 9. **泄漏的"形状"对不对**（`scripts/check-ui-runtime.mjs --only=leak`，见本文件末尾那一节）：挂真 `ChatWindow`，
    切会话 30 次再卸载，判"DOM / 监听器 / 定时器 / 堆不随批次与空闲时间增长"。**这台给判据，不给绝对值**
    ——它是全仓唯一一台"进门禁的"，但进的是形状（不增长），不是数字（多少 MB）。
+10. **整棵进程树的常驻账单**（`mem-tree.mjs`）：按 `ParentProcessId` 只归 root（`gosslan.exe`）的子树，
+    按角色分浏览器 / 渲染 / GPU / 网络 / 存储 / 崩溃处理 / 宿主，多次采样取中位。回答"1008 MB 到底在哪"。
+11. **CI 的五段账单**（`ci-bill.mjs`）：读 GitHub Actions 的 run/job/step `started_at/completed_at`，
+    拆成 queue / setup / build / test / post 并指出关键路径。回答"45 分钟里有多少是排队"。**这台不改 CI**，只报账。
 
 **这里的数字一律不进门禁**：它们随机器负载漂，钉成红只会造出假红。它们的用途是"改之前/改之后同机同构建比一比"。
 **唯一例外是第 9 台**：它钉的是"两批之间 / 两段空闲之间**没长任何东西**"这个形状，不是"堆必须小于 N MB"。
@@ -863,3 +867,74 @@ App 自身的待机定时器（静态账，都是对称清理的）：
 `utils/nowTick.ts` 一条 30s 共享 interval，引用计数归零即清；所有 `requestAnimationFrame` 都是
 **一次性 coalescer**（先 `cancel` 再排一帧，见 `ChatWindow.vue:258-266` / `VirtualList.vue:436-442`），
 没有逐帧循环；没有 5s 级轮询。
+
+---
+
+# 量具十：整棵进程树的常驻账单（`mem-tree.mjs`）
+
+2026-12-08 第一次接通。**口径只有一个**：`gosslan.exe` + 它名下全部 `msedgewebview2` 子进程的
+WorkingSet 合计（三次采样取中位）。裸加全机同名进程是错的——那天全机 28 个 webview2 得 2163 MB，
+按 ppid 归树只有 8 个进程、1050 MB，大半是别的 WebView2 应用。
+
+```bash
+node perf/mem-tree.mjs                      # 人读表（3 次采样、2s 间隔）
+node perf/mem-tree.mjs --json --json-out=%TEMP%\before.json
+node perf/mem-tree.mjs --pid=<pid>          # 多开时指认一棵树（同名 root 有多个会直接报错）
+node perf/mem-tree.mjs --root=blank-shell.exe   # 物理下界：空白 Tauri 窗口
+```
+
+2026-12-08 现读（本机 32.5 GB / 已用 80.9%，三档同机同运行时）：
+
+| 状态 | 合计 | 构成 |
+|---|---|---|
+| 线上长会话实例 | **1050.4 MB**（8 进程） | renderer 555.6（主 445.9 + 隐藏 tasks 109.7）、browser 163.4、gpu 124.2、host 120.4、network 42.4、storage 22.7、crashpad 15.0 |
+| 全新实例（同一份 DB 副本） | **549.6 MB**（7 进程） | renderer 157.7、browser 121.5、gpu 101.6、host 88.0、network 44.7、storage 22.9、crashpad 13.1 |
+| **空白 Tauri 窗口（物理下界 F）** | **341.9 MB**（7 进程） | browser 128.1、gpu 58.2、renderer 53.1、network 41.5、host 25.2、storage 22.7、crashpad 13.1 |
+
+★ **342 MB 就是这套 WebView2 运行时的地板**：任何"稳态 ≤100 MB / ≤10 MB"的目标在这条架构上
+物理不可能，要落地只能换运行时。可压缩的是 1050 → 550 那段**会话累积**（隐藏 tasks 窗 109.7 +
+主渲染器 +288 + 宿主/浏览/GPU 的增量）——先按角色归因，再谈删哪里。
+⚠️ 全新实例那一档用 `GOSSLAN_INSTANCE=9` + 独立 `WEBVIEW2_USER_DATA_FOLDER` 起（同一 WebView2 用户目录
+被两个进程锁住时，第二个实例会在建 WebView2 阶段直接退出）；测完必须杀实例并删掉 `gosslan-9.db`，
+否则它会以**同一个身份**连局域网。
+
+### 2026-12-08 图片会话归因（叠加在量具十上的第一次真实验）
+
+做法：隔离实例（DB 副本 + 局域网/蓝牙/中继设置写 0）→ CDP 打开 58 张图的群 → 滚三圈 → 每阶段
+同时读 `Performance.getMetrics`（JS 堆）与 `mem-tree.mjs`（进程树）。同一 pid、同一运行时：
+
+| 阶段 | 整树 MB | renderer | gpu | JS 堆 MB | DOM | `<img>` |
+|---|---|---|---|---|---|---|
+| 基线（空会话） | 493.8 | 116.7 | 87.9 | 22.8 | 842 | 20 |
+| 打开 58 图群 | 640.2 | 190.9 | 135.7 | 22.8 | 842 | 20 |
+| 滚 3 圈后 | 721.7 | 246.9 | 153.5 | 35.4 | 987 | 19 |
+| 空闲 1.5 s 后 | 652.0 | 201.8 | 130.5 | 24.2 | 987 | 19 |
+
+**能读出来的**：滚动三圈把整树抬了 **+228 MB**，其中渲染器 +130、GPU +66，而 **JS 堆只 +12.6 MB** ⇒
+累积不在 JS 对象图上，在 Chromium 的解码/光栅缓存与分配器高水位（空闲后只回落一部分）。
+**读不出来的**：`filePreview` 的两份字节上限（原图 60 MiB / 缩略图 8 MiB）这次都没被命中
+（这个群 58 张图合计约 29 MB），所以"把上限调小"不是这 228 MB 的解药；而页内实测
+`createImageBitmap(..., {resizeWidth:416})` 与整图解码的耗时是 1459 ms vs 1641 ms（8 次、同一张
+4000×3000 JPEG）⇒ **缩放解码在 WebView2 上没有省下解码代价**。真正的杠杆在**不让气泡走全图解码**
+（后端产缩略图/缩略图落盘），那是协议层改动，本轮未做、未验证。
+
+
+# 量具十一：CI 五段账单（`ci-bill.mjs`）
+
+```bash
+node perf/ci-bill.mjs                    # 最近一次**成功**的 Verify run
+node perf/ci-bill.mjs --run=<runId>      # 指定那次（用户说的"45 分钟"就用它复跑）
+```
+
+2026-12-08 现读（数据源：Actions API 的 step 时间戳；这里只有**秒级 step 粒度**，`npm ci`+`npm run build`
+常被合成同一步 ⇒ 可能被算进 build）：
+
+| run | 墙钟 | 关键路径 | 排队 |
+|---|---|---|---|
+| `47957912113` 成功 | **917 s（15.3 min）** | 前端腿 911 s（其中 test 860 s） | 各 job 合计 30 s |
+| `47958036902` tag 成功 | 1600 s（26.7 min） | guards-web 927 s | **合计 3286 s**（前端排 801 s、macOS rust 704 s） |
+| `48031379841` 7.16.4 红 | 796 s（13.3 min） | windows rust 791 s | 35 s（前端腿 55 s 就红） |
+
+★ 结论只到这一句：**"45 分钟"不是算力**——最近 15 次没有一次 45 分钟，最长成功 26.7 min 而它一半是排队。
+要谈提速，先把用户记得的那次 run 用 `--run=` 复跑出五段，再承诺。
+
