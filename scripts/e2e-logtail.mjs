@@ -100,14 +100,27 @@ function busyWait(ms = 200) {
 }
 
 /**
- * 对每个文件系统操作套 EBUSY/EPERM 重试；非占用类错误（含 EXDEV）原样上抛给调用方分流。
+ * 可重试的"占用类"错误码。
+ *
+ * ⚠️ Windows 上 `copyFileSync` 覆盖一个**被本进程/其他进程打开**的文件时，Node 有时把它
+ * 报成 `UNKNOWN`（errno -4094），而不是 EBUSY/EPERM —— 2026-12-09 长跑第 43 轮就栽在这：
+ * 测试全绿之后的"恢复用户原有实例库"在 `gosslan-1.db-shm` 上抛 UNKNOWN，整轮被记成失败。
+ * 句柄释放窗口只有几秒，所以把它并进重试集；非占用类错误仍原样上抛。
+ */
+const RETRYABLE_CODES = new Set(["EBUSY", "EPERM", "EACCES", "UNKNOWN"]);
+function isBusyLike(e) {
+  return RETRYABLE_CODES.has(e?.code) || e?.errno === -4094;
+}
+
+/**
+ * 对每个文件系统操作套占用重试；非占用类错误（含 EXDEV）原样上抛给调用方分流。
  * ⚠️ `fs.rmSync({force:true})` 的 force 只忽略 ENOENT，不忽略 EBUSY/EPERM ——
  *    所以 copy + unlink 这一步必须自己重试，否则跨盘兜底在占用窗口期照样整层速败。
  */
-function withBusyRetry(op, tries) {
+export function withBusyRetry(op, tries) {
   for (let i = 0; ; i++) {
     try { return op(); } catch (e) {
-      if ((e.code === "EBUSY" || e.code === "EPERM") && i < tries) {
+      if (isBusyLike(e) && i < tries) {
         busyWait(200 * (i + 1));
         continue;
       }
@@ -134,8 +147,9 @@ export function moveFile(src, dst, tries = 5) {
         }
         return;
       }
-      // EBUSY/EPERM：句柄刚释放的窗口期（2026-11-19 实测 Stop-Process 后立刻搬必撞上）
-      if ((e.code === "EBUSY" || e.code === "EPERM") && i < tries) {
+      // EBUSY/EPERM/UNKNOWN：句柄刚释放的窗口期（2026-11-19 实测 Stop-Process 后立刻搬必撞上；
+      // 2026-12-09 实测 Windows 覆盖被打开的文件还可能报 UNKNOWN）
+      if (isBusyLike(e) && i < tries) {
         busyWait();
         continue;
       }

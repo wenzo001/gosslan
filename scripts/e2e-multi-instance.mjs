@@ -308,6 +308,22 @@ import * as friendreq from "./e2e/rounds/friendreq.mjs";
 import * as bot from "./e2e/rounds/bot.mjs";
 
 
+/**
+ * 本进程打开过的 SQLite 句柄。
+ *
+ * 为什么收尾前必须全部关掉：E2E 结束时要把用户原有的实例库**覆盖回来**，而 Windows 上
+ * `copyFileSync` 覆盖一个本进程还开着的文件会报 `UNKNOWN`（errno -4094）——
+ * 2026-12-09 长跑第 43 轮就是这样：测试本身已打印「✅ 多实例 E2E 全绿（25 条断言）」，
+ * 却在恢复 `gosslan-1.db-shm` 时崩掉，把一轮全绿记成了失败。
+ */
+const OPEN_DBS = new Set();
+function trackDb(db) { OPEN_DBS.add(db); return db; }
+function closeTrackedDbs() {
+  for (const db of OPEN_DBS) { try { db.close(); } catch { /* 已关 / 已失效 */ } }
+  OPEN_DBS.clear();
+}
+
+
 
 // ── 跨轮保留判据（§十六 产物保留的第二半：历史攒多少轮）──────────────
 /// 为什么在模块级、而不是留在收尾的 `finally` 里：原来它长在最后一段，要证明"那几格断言
@@ -548,7 +564,7 @@ step("起 A/B 并等链路真的建立（routed 拨号一轮 10s）", async () =
 });
 
 step("A→B 送达 + Ack 回收 + 无重复", async () => {
-  const [aDb, bDb] = [openDb(INSTANCES[0].db, true), openDb(INSTANCES[1].db, true)];
+  const [aDb, bDb] = [trackDb(openDb(INSTANCES[0].db, true)), trackDb(openDb(INSTANCES[1].db, true))];
   const peekB = () => bDb.prepare("SELECT * FROM messages WHERE msg_id=?1").all(S.msgId);
   const outboxLeft = () => aDb.prepare("SELECT COUNT(*) c FROM outbox WHERE msg_id=?1").get(S.msgId).c;
   await waitFor(async () => peekB().length > 0, 60_000, "B 侧出现这条消息");
@@ -596,7 +612,7 @@ step("J2 文件 A→B：只有 rename 之后才算完成，且字节与 hash 一
     aRow && aRow.status === "done", "done", aRow ? aRow.status : "无行");
   check("A 侧 send 记录进度到位", aRow && aRow.progress === 1.0, 1, aRow?.progress);
 
-  const bDb = openDb(INSTANCES[1].db, true);
+  const bDb = trackDb(openDb(INSTANCES[1].db, true));
   const bRow = bDb.prepare("SELECT status,path FROM file_transfers WHERE id=?1").get(S.xferId);
   const bDup = bDb.prepare("SELECT COUNT(*) c FROM file_transfers WHERE id=?1").get(S.xferId).c;
   bDb.close();
@@ -629,12 +645,12 @@ if (MULTI) await multi.run();
 step("L-B 故障注入：两端重启后仍正确", async () => {
   await stopAll();
   await bootAndStop("重启");
-  const bDb = openDb(INSTANCES[1].db, true);
+  const bDb = trackDb(openDb(INSTANCES[1].db, true));
   const rows = bDb.prepare("SELECT * FROM messages WHERE msg_id=?1").all(S.msgId);
   bDb.close();
   check("重启后 B 侧仍只有一条、内容不变",
     rows.length === 1 && rows[0].content === "hello from harness", 1, rows.length);
-  const aDb = openDb(INSTANCES[0].db, true);
+  const aDb = trackDb(openDb(INSTANCES[0].db, true));
   const again = aDb.prepare("SELECT COUNT(*) c FROM outbox WHERE msg_id=?1").get(S.msgId).c;
   aDb.close();
   check("重启不复活已 Ack 的 outbox 行（不二次投递）", again === 0, 0, again);
@@ -867,13 +883,29 @@ try {
   for (const i of ALL_INST) {
     try { fs.copyFileSync(i.db, path.join(RUN_DIR, `after-${i.label}.db`)); } catch { /* 没有 */ }
   }
-  // 用户原来的库必须回来 —— 覆盖掉本轮写出来的测试库
+  // 用户原来的库必须回来 —— 覆盖掉本轮写出来的测试库。
+  // ⚠️ 先放掉本进程持有的 SQLite 句柄、再给 Windows 一点时间释放文件锁：
+  //    否则 copyFileSync 覆盖 gosslan-1.db-shm 会报 UNKNOWN（见 OPEN_DBS 的说明）。
+  closeTrackedDbs();
+  await sleep(300);
+  const restoreErrors = [];
   for (const [dbFile, from] of backups) {
     for (const s of ["", "-wal", "-shm"]) {
-      if (fs.existsSync(from + s)) moveFile(from + s, dbFile + s);
-      else if (fs.existsSync(dbFile + s)) fs.rmSync(dbFile + s);
+      if (fs.existsSync(from + s)) {
+        try {
+          moveFile(from + s, dbFile + s, s === "-shm" ? 20 : 8);
+        } catch (e) {
+          // `-shm` 是 SQLite 可再生的共享内存索引：真拿不到就跳过，不把已判绿的轮次记成失败。
+          // 主库与 `-wal` 不行 —— 那是用户数据本体，必须原样回来，失败要如实上抛。
+          if (s === "-shm") console.warn(`⚠ 恢复 ${path.basename(dbFile)}${s} 跳过（占用中）：${e.code ?? e.message}`);
+          else restoreErrors.push(e);
+        }
+      } else if (fs.existsSync(dbFile + s)) {
+        try { fs.rmSync(dbFile + s, { force: true }); } catch { /* 占用中：下次打开时 SQLite 自会重建 */ }
+      }
     }
   }
+  if (restoreErrors.length) throw restoreErrors[0];
   // §十六 产物保留（2026-09-26 拍板＝选项 C；**2026-09-27 二次拍板：失败轮也删这两份**）。
   // 删的只有 `src/` + `recv/` —— 可随时重生成的收发用大文件副本，字节数与哈希已写进 summary.json；
   // 日志 / DB 快照 / 截图 / summary 一律留，**红轮的整个目录仍然在跨轮上限之外（永不整轮删）**。
