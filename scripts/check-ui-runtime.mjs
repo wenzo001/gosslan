@@ -16892,8 +16892,11 @@ async function runCtxMenu(cdp, url) {
     `四边都在 0..${vp.w}x${vp.h} 且没有顶到右边`,
     JSON.stringify({ before: corner, vp }));
 
-    // ── N6-1（2026-11-01 用户拍板）：代码块气泡右键 →「复制」 ──
-    // 真挂真组件、真派发 contextmenu、真按回车，验证"菜单里的复制发的是既有那个 copy 事件"。
+    // ── N6-1 口径已变（2026-12-09）：代码块右键不再自带「只有复制」的小菜单 ──
+    // 用户原话：「长文本、代码文本的右键只有复制，撤回/引用/转发这些跟普通文本不一样」。
+    // 现在卡片不拦 contextmenu，事件照常冒泡到 `[data-msg-col]`，与普通气泡共用同一份
+    // MessageContextMenu（上面的对照夹具已经把那份菜单的坐标/键盘/关闭行为量过了）。
+    // 这一支在真渲染里只判「卡片自己不再拦截、也不再挂菜单」——正是这次修复的形状。
     await cdp.eval("window.__probe.reset()");
     await cdp.eval(`window.__probe.installMenu(${JSON.stringify(JSON.stringify({
       code: "const a = 1;\nconst b = 2;",
@@ -16911,55 +16914,27 @@ async function runCtxMenu(cdp, url) {
       const el = host && host.firstElementChild;
       if (!el) return { ok: false };
       const r = el.getBoundingClientRect();
-      el.dispatchEvent(new MouseEvent('contextmenu', {
+      // 判「卡片有没有吞掉事件」不能看 defaultPrevented：App.vue 的全局兜底本来就会
+      // preventDefault（无选区时屏蔽原生右键菜单）。真正判的是**事件有没有冒泡到 window** ——
+      // 卡片原先的 stopPropagation 会把它截住，消息列的处理器就永远收不到。
+      let reachedWindow = false;
+      const onCtx = () => { reachedWindow = true; };
+      window.addEventListener('contextmenu', onCtx);
+      const ev = new MouseEvent('contextmenu', {
         bubbles: true, cancelable: true,
         clientX: Math.round(r.left + 20), clientY: Math.round(r.top + 20),
-      }));
-      return { ok: true };
+      });
+      el.dispatchEvent(ev);
+      window.removeEventListener('contextmenu', onCtx);
+      return { ok: true, reachedWindow };
     })()`);
     await sleep(250);
     const cbm = await menu();
-    check("对照：代码块夹具挂得上且右键真的弹出了菜单（挂不上下面两条就是空跑）",
-      fired.ok === true && cbm.present === true, "present=true", JSON.stringify({ fired, cbm }));
-    check("代码块右键菜单只有一条、文案是「复制」",
-      cbm.present === true && cbm.items.length === 1 && /复制/.test(cbm.items[0]),
-      "1 条 + 复制", JSON.stringify(cbm.items));
-    await cdp.eval("window.__probe.reset()");
-    await cdp.key("ArrowDown", "ArrowDown", "", 40);
-    await cdp.key("Enter", "Enter", "\r", 13);
-    await sleep(250);
-    const cbEv = await events();
-    const cbAfter = await menu();
-    check("选中它发的是既有 copy 事件（不是自造动作），且菜单已关",
-      cbEv.some((e) => e[0] === "copy") && cbAfter.present === false,
-      "copy + 菜单消失", JSON.stringify(cbEv));
-
-    // 键盘唤起（Shift+F10 / 菜单键）时 clientX/Y 一起是 0 ⇒ 必须按块自己的矩形定位。
-    // 上面两条只走了"指针落在块内"那一支；这一支不量的话，回归成 (0,0) 也没人知道。
-    await cdp.eval("window.__probe.reset()");
-    const kbOrigin = await cdp.eval(`(() => {
-      const host = document.getElementById('probe-host');
-      const el = host && host.firstElementChild;
-      if (!el) return { ok: false };
-      const r = el.getBoundingClientRect();
-      el.dispatchEvent(new MouseEvent('contextmenu', {
-        bubbles: true, cancelable: true, clientX: 0, clientY: 0,
-      }));
-      return { ok: true, rect: [Math.round(r.left), Math.round(r.top)] };
-    })()`);
-    await sleep(250);
-    const kbMenu = await menu();
-    check("键盘唤起（clientX/Y 都是 0）时菜单按块自身矩形定位，不跑到窗口左上角",
-      // 夹具正控：块自己的矩形不能落在原点附近 —— 否则"按矩形定位"与"退回 (0,0)"读数一样，判不了。
-      // （实测这块的 left 就是 0，所以按**期望位置**离原点够远来判：24 / rect.top+24。）
-      kbOrigin.ok === true && kbOrigin.rect[0] + 24 > 10 && kbOrigin.rect[1] + 24 > 10
-        && kbMenu.present === true
-        && Math.abs(kbMenu.left - (kbOrigin.rect[0] + 24)) <= 2
-        && Math.abs(kbMenu.top - (kbOrigin.rect[1] + 24)) <= 2,
-      "期望位置离原点 > 10，且 left≈rect.left+24 / top≈rect.top+24",
-      JSON.stringify({ origin: kbOrigin, menu: { left: kbMenu.left, top: kbMenu.top } }));
-    await cdp.key("Escape", "Escape", "", 27);
-    await sleep(150);
+    check("代码块右键不再被卡片自己吞掉（事件继续冒泡到 window，消息列才接得到）",
+      fired.ok === true && fired.reachedWindow === true,
+      "reachedWindow=true", JSON.stringify(fired));
+    check("代码块上不再冒出「只有复制」的自带菜单（交给消息列的完整菜单）",
+      cbm.present === false, "present=false", JSON.stringify(cbm));
 
     // ── N6-2（2026-11-01 用户拍板）：群成员行右键 →「@他」「查看资料」 ──
     // 真挂 GroupMemberPanel（seed 一个带成员的群）、真右键、真按回车，看它发的是不是那两个事件。

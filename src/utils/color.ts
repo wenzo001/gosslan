@@ -30,6 +30,66 @@ export function luma(hex: string): number {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
+/** 全局兜底选区的着色比例：与 style.css 顶层 `::selection` 的 30% **同值**。 */
+export const SELECTION_MIX_PERCENT = 30;
+
+/** 选区与底色的最低对比度：低于这个数，「选中了哪一段」就看不出来（用户 2026-12-09 的原始症状）。 */
+export const SELECTION_MIN_SURFACE_CONTRAST = 1.5;
+
+/** 选区与正文的最低对比度：选中之后字还得读得清（AA 正文 4.5 对背景叠色放宽到 3.0）。 */
+export const SELECTION_MIN_TEXT_CONTRAST = 3.0;
+
+/** 逐档加深/提亮的候选比例：先试最轻的一档，够用就不再加浓。 */
+const SELECTION_MIX_STEPS = [0.3, 0.4, 0.5, 0.6, 0.7] as const;
+
+/**
+ * 气泡内 `::selection` 的**实色**（写在气泡根的 `--bubble-selection` 上，见 style.css）。
+ *
+ * 为什么需要（用户 2026-12-09）：「亮色主题 + 紫色，选中正文哪一段看不清」。
+ * 全局选区是 `color-mix(主题色 30%, transparent)`，而亮色下自己的气泡本身就是
+ * **主题色实底**（accent 实色 + 白字）—— 同色相叠同色相，选中范围几乎消失。
+ *
+ * 判据不是"深浅拍脑袋"，而是对三种基准色（主题色 / 黑 / 白）× 五档浓度逐格试算，
+ * 取**第一个同时满足**「与底色拉得开（≥1.5）」和「与正文拉得开（≥3.0）」的组合：
+ *  · 主题色还能拉开时优先用它（浅灰气泡上是一层主题色，最像"应用自己的选中色"）；
+ *  · 同色相气泡（亮色 accent 实底）主题色无效 ⇒ 落到黑/白；
+ *  · 深灰气泡压暗拉不开 ⇒ 自动改提亮；
+ *  · 全都达不到时取分数最高的一档（宁可低一点，也不能没有）。
+ *
+ * 文字颜色不跟着变（CSS 里 `color: inherit`），所以正文对比度由这一层算准。
+ *
+ * 调用方：`useMessageDisplay`（文本气泡 / 卡片）与 `MessageCodeBubble`（代码卡片底色）。
+ */
+export function selectionColor(bg: string, ink?: string, themeColor?: string): string {
+  // 没有正文色时（代码卡片：语法色五花八门）取与底色对比更强的那一端当「正文」，
+  // 保证选中后不会正好把最常见的那一档字色压到看不见。
+  const text =
+    ink ??
+    (contrastRatio("#ffffff", bg) >= contrastRatio("#000000", bg) ? "#ffffff" : "#000000");
+  const bases = themeColor ? [themeColor, "#000000", "#ffffff"] : ["#000000", "#ffffff"];
+  let best = bg;
+  let bestScore = -1;
+  for (const base of bases) {
+    const rgb = hexToRgb(base);
+    for (const ratio of SELECTION_MIX_STEPS) {
+      const sel = mixHex(bg, rgb, ratio);
+      // 两个目标同时要：与底色拉得开（看得见选中）、与正文拉得开（还读得清）。
+      // 取两者归一化后的较小值 —— 任何一项不达标，这个候选就不该赢。
+      const score = Math.min(
+        contrastRatio(sel, bg) / SELECTION_MIN_SURFACE_CONTRAST,
+        contrastRatio(text, sel) / SELECTION_MIN_TEXT_CONTRAST,
+      );
+      if (score >= 1) return sel;
+      if (score > bestScore + 1e-9) {
+        bestScore = score;
+        best = sel;
+      }
+    }
+  }
+  return best;
+}
+
+
 /**
  * 把颜色朝 target 混合到指定亮度（双向：提亮/压暗都支持）。
  * 原来只做"朝暗压"——但微信式浅底需要"朝白提"到目标 luma，方向搞反了 ratio 会变负。

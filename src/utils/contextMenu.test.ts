@@ -57,10 +57,14 @@ test("MessageItem 右键边界 = 消息内容列；桌面带选区快照，触�
   assert.match(item, /if \(mobile\) e\.stopPropagation\(\);/,
     "触屏放行 path 没有 stopPropagation（会被 App 全局兜底吃掉）");
   // 闸门说拦 ⇒ 先 preventDefault 再开自定义菜单；移动端只拦不弹（面板归长按）。
-  assert.match(item, /e\.preventDefault\(\);[\s\S]{0,220}?openContextMenu\(e,/,
+  // 2026-12-09 起「开菜单」分成鼠标（openContextMenu）与键盘（openContextMenuAt）两条，
+  // 但顺序不变：先 preventDefault，再进定位/弹出这一段。
+  assert.match(item, /e\.preventDefault\(\);[\s\S]{0,700}?(openContextMenu|openContextMenuAt)\(/,
     "onContextMenu 没有「先 preventDefault 再开菜单」");
-  assert.match(item, /if \(mobile\) return;[\s\S]{0,80}?openContextMenu\(e,/,
+  assert.match(item, /if \(mobile\) return;/,
     "移动端非正文区没有在 prevent 后提前 return（会误弹桌面菜单）");
+  assert.match(item, /function openContextMenuAt\([\s\S]{0,200}?app\.isMobile/,
+    "按坐标开菜单的入口没有移动端护栏（长按补发的 contextmenu 会再弹一次桌面菜单）");
 
   // ② 桌面选中复制：右键时抓选区快照，菜单里只复制它；不再在点击时读 live 选区。
   assert.match(item, /selectionTextWithin\(col\)/, "没有抓取消息内容列内的选区文本");
@@ -80,41 +84,44 @@ test("MessageItem 右键边界 = 消息内容列；桌面带选区快照，触�
 });
 
 /**
- * N6-1（2026-11-01 用户拍板）：**代码块气泡右键 →「复制」**。
+ * 2026-12-09 用户：「长文本 / 代码文本的右键只有复制，撤回、引用、转发、收藏、多选这些
+ * 跟普通文本右键完全不一样」。
  *
- * 为什么钉三条：① 右键处理器若挂在卡片外（或只剩底栏按钮），点代码区不会弹；
- * ② 菜单必须走统一外壳与统一条目样式（`.gosslan-menu-item`），否则又是一个自绘弹层；
- * ③ 菜单里的复制**必须走与底栏按钮同一个 `emit("copy")`** —— 两处各写一遍，
- *    "复制的到底是全文还是截断后的" 这类差异迟早出现。
+ * 根因是代码卡片自己接管了 `contextmenu`（N6-1 当年只给了「复制」一条）。现在卡片不再拦事件，
+ * 照常冒泡到 `[data-msg-col]`，与普通文本共用同一份 `MessageContextMenu`：
+ *  · 卡片里**不许**再出现 `@contextmenu` / `<ContextMenu>` / `stopPropagation`，
+ *    任何一条都会把消息菜单重新挡在外面；
+ *  · 「复制消息」对 code 复制的是 `message.content`（整段代码），不是折叠态的预览截断。
  */
-test("代码块右键：挂在卡片根上、走统一外壳、复制与底栏按钮同一个 emit", () => {
+test("代码块右键与普通气泡同一份菜单：卡片不再自己吞 contextmenu", () => {
   const path = join(import.meta.dirname, "..", "components", "message", "MessageCodeBubble.vue");
   const src = readFileSync(path, "utf8");
-
-  assert.match(
-    src,
-    /class="relative min-w-0 flex-1"[\s\S]{0,200}?@contextmenu="onContextMenu"/,
-    "右键处理器不在卡片根上 ⇒ 点在代码区不会弹菜单",
-  );
-  assert.match(src, /<ContextMenu v-if="ctx"/, "没有走统一的 ContextMenu 外壳");
-  assert.match(
-    src,
-    /DropdownMenuItem class="gosslan-menu-item" @select="copyFromMenu"/,
-    "菜单条目没有用统一的 .gosslan-menu-item 样式",
+  const item = readFileSync(
+    join(import.meta.dirname, "..", "components", "MessageItem.vue"),
+    "utf8",
   );
 
-  // 两处引号风格都可能出现（老代码单引号、新菜单双引号）⇒ 一律认。
-  const copies = (src.match(/emit\(["']copy["'],/g) || []).length;
-  assert.equal(copies, 2, `emit("copy") 出现 ${copies} 次 ⇒ 底栏按钮与菜单必须共用同一个出口（应恰好 2 处）`);
+  assert.doesNotMatch(src, /@contextmenu=/, "代码卡片又自己接管了右键 ⇒ 消息菜单永远弹不出来");
+  assert.doesNotMatch(src, /<ContextMenu/, "代码卡片又挂了一份自绘菜单 ⇒ 动作集合回到只有复制");
+  assert.ok(
+    !/onContextMenu[\s\S]{0,120}?stopPropagation/.test(src),
+    "右键事件被 stopPropagation 吃掉 ⇒ 冒泡不到消息列",
+  );
 
-  // 正控：把菜单那一处换成一个自造事件，第③条必须当场红。
-  const gutted = src.replace('emit("copy", code);', 'emit("copy-from-menu", code);');
+  // 接线的另一半：处理器必须挂在消息内容列上（与普通气泡同一条路径）。
+  assert.match(item, /data-msg-col[\s\S]{0,700}?@contextmenu="onContextMenu"/,
+    "消息内容列没有右键处理器 ⇒ 去掉卡片的菜单后什么都不弹了");
+  assert.match(item, /props\.message\.kind === "code" \? "code" : "text"/,
+    "「复制消息」对 code 没有走 code 那档");
+  assert.match(item, /props\.message\.content/, "复制出口必须拿整条原文，而不是折叠态预览");
+
+  // 正控：把处理器塞回卡片，第一条断言必须当场红（否则它守的是「文件里没有这四个字」）。
+  const gutted = src.replace(
+    'class="relative min-w-0 flex-1"',
+    'class="relative min-w-0 flex-1" @contextmenu="onContextMenu"',
+  );
   assert.notEqual(gutted, src, "变异没落进去 ⇒ 锚点写法变了");
-  assert.equal(
-    (gutted.match(/emit\(["']copy["'],/g) || []).length,
-    1,
-    "换掉菜单那处 emit 之后仍数到 2 处 ⇒ 这条尺子在空集上恒绿",
-  );
+  assert.match(gutted, /@contextmenu=/, "塞回处理器后仍然不命中 ⇒ 这条判据在空集上恒绿");
 });
 
 /** N6-3（2026-11-01 用户拍板）：群文件行右键 →「另存为」「打开所在目录」。 */
@@ -199,16 +206,17 @@ test("「@他」插入的 chip 必须是接收端认的形状（类名 / data-me
 });
 
 /**
- * 键盘唤起（Shift+F10 / 菜单键）时 `clientX/Y` 一起是 0 ⇒ 三处右键菜单都必须按**元素矩形**定位，
+ * 键盘唤起（Shift+F10 / 菜单键）时 `clientX/Y` 一起是 0 ⇒ 右键菜单必须按**元素矩形**定位，
  * 否则菜单跑到窗口左上角。运行时那一格由 `--only=ctxmenu` 在代码块上真读过坐标（去掉分支后实测
- * 菜单落到 `left=0/top=0`）；另外两处是同一段逻辑的复制，这里按形状把三份一起钉住 ——
- * 任何一处被删掉或改回 `e.clientX/e.clientY`，`npm test` 就红。
+ * 菜单落到 `left=0/top=0`）。代码气泡自 2026-12-09 起不再自带菜单，键盘定位改由消息内容列
+ * 那一层兜底 —— 三处（消息 / 群成员 / 群文件）一起钉住，任何一处被删掉或改回
+ * `e.clientX/e.clientY`，`npm test` 就红。
  */
 test("三处右键菜单都保留「键盘唤起按元素矩形定位」的分支", () => {
   const sites = [
     {
-      file: "message/MessageCodeBubble.vue",
-      pos: /ctx\.value = \{ x: rect\.left \+ 24, y: rect\.top \+ 24 \};/,
+      file: "MessageItem.vue",
+      pos: /openContextMenuAt\(rect\.left \+ 24, rect\.top \+ 24,/,
     },
     {
       file: "GroupMemberPanel.vue",
@@ -221,8 +229,9 @@ test("三处右键菜单都保留「键盘唤起按元素矩形定位」的分�
   ];
   for (const site of sites) {
     const src = readFileSync(join(import.meta.dirname, "..", "components", site.file), "utf8");
+    // MessageItem 那条在 0 坐标之后还要 `&& col`（要按内容列矩形定位），所以只数前缀。
     assert.equal(
-      (src.match(/if \(e\.clientX === 0 && e\.clientY === 0\)/g) ?? []).length,
+      (src.match(/if \(e\.clientX === 0 && e\.clientY === 0/g) ?? []).length,
       1,
       `${site.file}：键盘唤起分支缺失或重复（缺了菜单会跑到窗口左上角）`,
     );

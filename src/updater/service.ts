@@ -284,6 +284,9 @@ export function createUpdaterService(
           if (event.event === "Started") {
             const total = event.data?.contentLength;
             state.total = typeof total === "number" && total > 0 ? total : null;
+            // 后端下载失败会自动换一条 GitHub 线路并重发 Started（Rust `updater_download`）：
+            // 进度必须从 0 重新计，否则两条线路的字节会叠加成超过 100% 的假进度。
+            state.downloaded = 0;
           } else if (event.event === "Progress") {
             state.downloaded += event.data?.chunkLength ?? 0;
           }

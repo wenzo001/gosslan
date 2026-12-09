@@ -1171,6 +1171,18 @@ textarea::placeholder {
   color: inherit;
 }
 
+/* 气泡内选区（用户 2026-12-09：「紫色气泡选中正文哪一段看不清」）。
+   亮色主题下自己的气泡是**主题色实底**，而上面那条全局规则也用主题色 30% 叠色 ——
+   同色相压同色相，选中范围几乎消失（暗色主题的深灰气泡同理）。
+   气泡自己在 inline style 里把 `--bubble-selection` 算成**实色**
+   （`utils/color.ts::selectionColor`：主题色/黑/白 × 五档浓度，取第一个
+   「与底色 ≥1.5、与正文 ≥3.0」的组合）。这里直接铺那个实色、不改文字颜色；
+   没有这个变量的落点（对方的中性卡片、面板、输入框）继续吃上面那条全局规则。 */
+.msg-shell ::selection {
+  background: var(--bubble-selection, color-mix(in srgb, var(--gosslan-primary) 30%, transparent));
+  color: inherit;
+}
+
 /* 原生控件的强调色（复选框 / radio / range / 进度条）统一吃主题色变量 */
 input,
 select,

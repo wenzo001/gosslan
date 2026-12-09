@@ -247,6 +247,27 @@ test("下载进度：Started/Progress/Finished 累加，完成后 ready", async 
   assert.equal(s.state.total, 1000);
 });
 
+test("下载中途换线（再次 Started）：进度归零，不把两条线路的字节叠加", async () => {
+  // 后端 `updater_download` 在一条线路失败后会换下一条并重发 Started；前端必须把它
+  // 当成「重新开始」，否则 400 + 600 会显示成 1000/1000（实际第二条只下了 600）。
+  const { adapter } = fake({
+    check: async () => INFO,
+    download: async (onEvent: (e: DownloadEvent) => void) => {
+      onEvent({ event: "Started", data: { contentLength: 1000 } });
+      onEvent({ event: "Progress", data: { chunkLength: 400 } });
+      onEvent({ event: "Started", data: { contentLength: 1000 } });
+      onEvent({ event: "Progress", data: { chunkLength: 600 } });
+      onEvent({ event: "Finished" });
+    },
+  });
+  const s = service(adapter);
+  await s.check(true);
+  await s.download();
+  assert.equal(s.state.phase, "ready");
+  assert.equal(s.state.total, 1000);
+  assert.equal(s.state.downloaded, 600, "第二次 Started 后必须从 0 重新累计");
+});
+
 test("重复点击下载：单飞；下载完成后才允许安装", async () => {
   const d = deferred<void>();
   const { adapter, calls } = fake({

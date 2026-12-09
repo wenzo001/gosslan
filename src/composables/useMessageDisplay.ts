@@ -3,6 +3,7 @@ import { computed, toValue, type CSSProperties, type MaybeRefOrGetter } from "vu
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { findPreset, parsePeerStyle, readableToneOn, resolveChatColors, UI_TONE_INKS } from "@/utils/chatStyle";
+import { selectionColor } from "@/utils/color";
 import { fmtDateTime, fmtTimeDivider } from "@/utils/time";
 import { shouldShowTimeDivider } from "@/utils/previewMetrics";
 import { shouldShowNickname, type MessageGroupSide } from "@/utils/messageKinds";
@@ -103,6 +104,15 @@ export function useMessageDisplay(opts: {
         // 真实底色（hex），供子组件 mentionHighlightColor 算对比度。
         // CSS 变量字符串无法传入 contrastRatio，必须额外挂一个真实值。
         "--bubble-bg-raw": mine.value ? colors.value.mineBubble : colors.value.otherBubble,
+        // 气泡内的选区颜色（style.css 的 `.msg-shell ::selection` 直接铺它）。
+        // 亮色自己气泡 = 主题色实底；全局「主题色 30%」叠上去同色相 ⇒ 选中范围看不出来，
+        // 所以这里按**这块底色 + 正文色**现算一个同时满足「看得见、读得清」的实色
+        // （见 utils/color.selectionColor，测试矩阵在 utils/selectionColor.test.ts）。
+        "--bubble-selection": selectionColor(
+          mine.value ? colors.value.mineBubble : colors.value.otherBubble,
+          mine.value ? colors.value.mineText : colors.value.otherText,
+          app.themeColor,
+        ),
       }) as CSSProperties,
   );
 
@@ -146,6 +156,9 @@ export function useMessageDisplay(opts: {
     };
     // 真实 hex 只在自己卡片上有（对方卡片是 CSS token，读不到 hex）——供 mention 对比度现算。
     if (mineCard) vars["--bubble-bg-raw"] = colors.value.mineBubble;
+    // 自己的卡片同样吃主题色实底 ⇒ 选区基准与气泡同一条判据；对方卡片是中性格子，
+    // 不设这个变量，继续走 style.css 里「主题色 30%」的全局那条。
+    if (mineCard) vars["--bubble-selection"] = selectionColor(colors.value.mineBubble, colors.value.mineText, app.themeColor);
     return {
       ...vars,
       background: "var(--bubble-bg)",

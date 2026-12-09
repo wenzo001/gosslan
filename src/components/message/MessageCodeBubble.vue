@@ -7,8 +7,7 @@ import CodeBlock from "@/components/CodeBlock.vue";
 import { CODE_CLAMP_HEIGHT, CODE_PREVIEW_COLUMNS, CODE_PREVIEW_LINES, CODE_SURFACE, codePreviewRemainingLines } from "@/utils/previewMetrics";
 import { clampPreview } from "@/utils/previewTruncate";
 import { usePreviewColumns } from "@/composables/usePreviewColumns";
-import { DropdownMenuItem } from "reka-ui";
-import ContextMenu from "@/components/ContextMenu.vue";
+import { selectionColor } from "@/utils/color";
 
 const props = defineProps<{
   /** inline code 消息取消息正文，代码附件取本地读到的文本。 */
@@ -74,44 +73,30 @@ const previewCode = computed(() => {
 /** 头部「· N 行」永远是**文件真实行数**，不跟着截断后的预览走。 */
 const totalLines = computed(() => props.code.split("\n").length);
 
-/** 右键菜单坐标（N6-1：代码块右键 →「复制」，与底栏按钮走同一个 emit）。 */
-const ctx = ref<{ x: number; y: number } | null>(null);
-function onContextMenu(e: MouseEvent) {
-  e.preventDefault();
-  e.stopPropagation();
-  // 键盘唤起（Shift+F10 / 菜单键）时 clientX/Y 会一起是 0 ⇒ 用块自己的矩形定位，
-  // 否则菜单会跑到窗口左上角（与 FriendListItem 同款处理）。
-  if (e.clientX === 0 && e.clientY === 0) {
-    const rect = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect();
-    if (rect) {
-      ctx.value = { x: rect.left + 24, y: rect.top + 24 };
-      return;
-    }
-  }
-  ctx.value = { x: e.clientX, y: e.clientY };
-}
-function copyFromMenu() {
-  const code = props.code;
-  ctx.value = null;
-  emit("copy", code);
-}
+/**
+ * 选中色（`::selection` 的实色）：代码卡片底色可能是深色（暗色主题），
+ * 由 `selectionColor` 按底色现算一个「看得见、也读得清」的颜色 —— 与消息气泡同一个判据，
+ * 见 `utils/color.ts`。
+ */
+const selectionInk = computed(() => selectionColor(surface.value));
 </script>
 
 <template>
   <!-- 代码卡片没有四边描边 ⇒ 尾巴的描边必须显式取卡片线 token（否则 `currentColor`
        会退到正文色：尾巴是一条深色字色的线，气泡却是无边的浅卡片）。与 `--bubble-tail-fill`
        同源，两者一起保证"尾巴 = 卡片自己那条线 + 卡片底色"。 -->
+  <!-- 右键**不再**由代码卡片自己接管：卡片自带的「复制」小菜单会把撤回 / 引用 / 转发 /
+       收藏 / 多选这些消息动作挡在外面（用户 2026-12-09：「长文本、代码文本的右键只有复制」）。
+       事件照常冒泡到 `[data-msg-col]`，由 `MessageItem` 弹与普通气泡完全相同的那份菜单；
+       「复制消息」复制的就是 `message.content`（整段代码，不是折叠态截断后的预览）。 -->
   <div
     class="relative min-w-0 flex-1"
-    :style="{ '--bubble-bg': tailBg, '--bubble-line': 'var(--gosslan-card-line)' }"
-    @contextmenu="onContextMenu"
+    :style="{
+      '--bubble-bg': tailBg,
+      '--bubble-line': 'var(--gosslan-card-line)',
+      '--bubble-selection': selectionInk,
+    }"
   >
-    <ContextMenu v-if="ctx" :x="ctx.x" :y="ctx.y" @close="ctx = null">
-      <DropdownMenuItem class="gosslan-menu-item" @select="copyFromMenu">
-        <Icon name="copy" class="h-3.5 w-3.5" />
-        {{ t("common.copy") }}
-      </DropdownMenuItem>
-    </ContextMenu>
     <!-- 截断容器固定 CODE_CLAMP_HEIGHT（与 VirtualList 的估算常量同源）。
          若容器透明，CodeBlock 实际渲染高度不足该值时，底部会空出一条画布色亮缝
          （卡片与操作条之间「露出聊天背景」）；故容器自身填卡片底色兜底。

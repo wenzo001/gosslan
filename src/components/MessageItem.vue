@@ -530,14 +530,7 @@ watch(ctxMenuPopup.isActive, (mine) => {
 });
 
 function openContextMenu(e: MouseEvent, selectedText: string) {
-  if (isTip.value) return;
-  // 移动端没有右键：长按走底部 ActionSheet。部分 WebView 在长按之后仍会补发
-  // `contextmenu`（也会在长按选中文字时弹系统菜单），若这里再弹一次，就会出现
-  // 「右键菜单 + ActionSheet」同时挂在屏幕上，而两者 claim 的是**同一个**互斥 key
-  // （`menu:${msg_id}`）⇒ 谁也无法通过互斥关掉对方。
-  if (app.isMobile) return;
-  ctxMenu.value = { x: e.clientX, y: e.clientY, selectedText };
-  ctxMenuPopup.claim();
+  openContextMenuAt(e.clientX, e.clientY, selectedText);
 }
 
 /**
@@ -581,7 +574,22 @@ function onContextMenu(e: MouseEvent) {
   e.preventDefault();
   if (mobile) return;
   const col = e.currentTarget instanceof Element ? e.currentTarget : null;
+  // 键盘唤起（Shift+F10 / 菜单键）时 clientX/Y 一起是 0 ⇒ 按消息内容列的矩形定位，
+  // 否则菜单会跑到窗口左上角。代码气泡自 2026-12-09 起不再自带右键菜单（它以前在这里
+  // 单独处理过键盘定位），所以这条兜底必须由消息列这一层提供，代码块键盘唤出才不会丢。
+  if (e.clientX === 0 && e.clientY === 0 && col) {
+    const rect = col.getBoundingClientRect();
+    openContextMenuAt(rect.left + 24, rect.top + 24, selectionTextWithin(col));
+    return;
+  }
   openContextMenu(e, col ? selectionTextWithin(col) : "");
+}
+
+/** 按坐标开菜单（鼠标右键与键盘唤起共用；`selectedText` 已在这一刻快照好）。 */
+function openContextMenuAt(x: number, y: number, selectedText: string) {
+  if (isTip.value || app.isMobile) return;
+  ctxMenu.value = { x, y, selectedText };
+  ctxMenuPopup.claim();
 }
 
 /**

@@ -128,6 +128,66 @@ pub const UPDATE_ENDPOINT_GITEE: &str =
 pub const UPDATE_ENDPOINT_GITHUB: &str =
     "https://github.com/wenzo001/gosslan/releases/latest/download/latest.json";
 
+// ---------------- GitHub 的「线路」（官方直连 + 加速反代） ----------------
+//
+// GitHub Releases 在国内能不能连、有多快，取决于运营商与时段，让用户自己选源既违背
+// 「无感」，也选不准（早晚快慢会反过来）。这里把**同一份清单**的三条可达路径变成可比较、
+// 可回退的事实：检查阶段三条并发探速并择优，下载阶段失败就顺着剩下两条继续试。
+// 三条线路拿到的都是同一份 `latest.json`、同一个签名的包 —— 换线路只是换传输路径，
+// 不是换源，界面上的「GitHub」与同源校验的口径都不变。
+#[cfg_attr(not(desktop), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+pub struct GithubLane {
+    /// 可检索的线路名（日志与 fallback 记录用它；界面不展示）。
+    pub id: &'static str,
+    /// 把整条 GitHub URL 接在前面的前缀；官方直连是空串（URL 原样）。
+    pub prefix: &'static str,
+}
+
+/// 顺序是**下载回退**的顺序：先官方，失败再试两个反代。检查阶段不看顺序（并发比快慢）。
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub const GITHUB_LANES: &[GithubLane] = &[
+    GithubLane {
+        id: "official",
+        prefix: "",
+    },
+    GithubLane {
+        id: "gh-proxy.com",
+        prefix: "https://gh-proxy.com/",
+    },
+    GithubLane {
+        id: "ghfast.top",
+        prefix: "https://ghfast.top/",
+    },
+];
+
+/// 线路 → 该线路下的清单端点（`prefix + 官方端点`，反代形态是把整条 URL 拼在域名后面）。
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn github_lane_endpoint(lane: &GithubLane) -> String {
+    format!("{}{}", lane.prefix, UPDATE_ENDPOINT_GITHUB)
+}
+
+/// 把一个**规范 GitHub 包 URL** 改写到指定线路；非 `https://github.com/` 开头一律拒绝。
+///
+/// 为什么只认这一个前缀：Gitee 的包、明文 URL、以及任何别的主机拼上反代前缀都不会得到
+/// 同一个产物 —— 拿它去下载只会把「同源同包」这条契约悄悄破坏掉。
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn rewrite_url_for_lane(canonical_url: &str, lane: &GithubLane) -> Option<String> {
+    canonical_url.strip_prefix("https://github.com/")?;
+    Some(format!("{}{}", lane.prefix, canonical_url))
+}
+
+/// 按 **host** 判这条 URL 走的是哪条 GitHub 线路；不是 GitHub 线路（含明文）返回 None。
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn github_lane_of_url(raw: &str) -> Option<&'static str> {
+    match https_host(raw)?.as_str() {
+        "github.com" | "www.github.com" => Some("official"),
+        "gh-proxy.com" | "www.gh-proxy.com" => Some("gh-proxy.com"),
+        "ghfast.top" | "www.ghfast.top" => Some("ghfast.top"),
+        _ => None,
+    }
+}
+
 /// 用户**显式**选的更新源，落在 settings 表里的键。
 ///
 /// 为什么要有这个持久化：用户在设置页点了「Gitee」/「GitHub」，那是一个**明确的偏好**
@@ -156,20 +216,31 @@ pub fn endpoint_for_source(source: &str) -> Option<&'static str> {
     }
 }
 
+/// 取 https URL 的 host（小写、去端口）。**只认 https**：明文 URL 不该被当成任何可信源。
+#[cfg_attr(not(desktop), allow(dead_code))]
+fn https_host(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("https://")?;
+    Some(
+        rest.split('/')
+            .next()?
+            .split(':')
+            .next()?
+            .to_ascii_lowercase(),
+    )
+}
+
 /// 只按 **host** 判来源：path / query 里出现 `github.com` 不算，避免被构造的 URL 骗过。
 /// 也只认 https —— 明文 URL 不该被当成任何一个可信源。
+///
+/// 两个加速反代 host 也判 `github`：它们只是 GitHub 包的**传输路径**，清单与包仍同源
+/// （`artifact_matches_source("github", 反代URL)` 必须放行）；而 Gitee 清单指向反代
+/// 仍然是跨源，会被同一道校验挡下。
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn source_of_url(raw: &str) -> Option<&'static str> {
-    let rest = raw.strip_prefix("https://")?;
-    let host = rest
-        .split('/')
-        .next()?
-        .split(':')
-        .next()?
-        .to_ascii_lowercase();
-    match host.as_str() {
+    match https_host(raw)?.as_str() {
         "gitee.com" | "www.gitee.com" => Some("gitee"),
-        "github.com" | "www.github.com" => Some("github"),
+        "github.com" | "www.github.com" | "gh-proxy.com" | "www.gh-proxy.com" | "ghfast.top"
+        | "www.ghfast.top" => Some("github"),
         _ => None,
     }
 }
@@ -267,9 +338,10 @@ impl DownloadProgressGate {
 #[cfg(desktop)]
 mod desktop {
     use super::{
-        artifact_matches_source, encode_update_intent, endpoint_for_source, is_valid_update_source,
-        parse_update_intent, source_of_url, DownloadEvent, DownloadProgressGate, UpdateInfo,
-        UpdateIntent, UpdaterStatus, UPDATE_ENDPOINT_GITEE, UPDATE_ENDPOINT_GITHUB,
+        artifact_matches_source, encode_update_intent, endpoint_for_source, github_lane_endpoint,
+        github_lane_of_url, is_valid_update_source, parse_update_intent, rewrite_url_for_lane,
+        source_of_url, DownloadEvent, DownloadProgressGate, UpdateInfo, UpdateIntent,
+        UpdaterStatus, GITHUB_LANES, UPDATE_ENDPOINT_GITEE, UPDATE_ENDPOINT_GITHUB,
         UPDATE_INTENT_KEY, UPDATE_SOURCE_PREF_KEY,
     };
     use semver::Version;
@@ -291,6 +363,12 @@ mod desktop {
     pub const PHASE_INSTALLING: &str = "installing";
     /// 清单请求的硬上限：离线/DNS 失败必须在十几秒内结束，不能把启动拖住。
     const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+    /// 已经拿到一个可用候选后，再给其余 GitHub 线路的**宽限**。
+    ///
+    /// 不给宽限：一条死代理会把「检查更新」拖满自己的 12s；
+    /// 宽限太长：快线路已经能升级了，用户却还要盯着转圈等慢线路的更高版本。
+    /// 1.5s 是「足够让同城反代回话、又不会让人以为卡死」的折中。
+    pub(super) const LANE_GRACE: Duration = Duration::from_millis(1_500);
     /// 下载请求的总超时。
     ///
     /// ⚠️ 这是 reqwest 的**整请求**超时，不是"多久没数据"。120s 在手机热点 / 跨网段下
@@ -308,6 +386,11 @@ mod desktop {
         /// 来源偏好：`auto | gitee | github`。空串按 `auto`（`Default` 给不出非默认值）。
         /// 用户手动切过之后，连自动检查也沿用这个选择，不会下一秒又飘回去。
         source: Mutex<String>,
+        /// 本次检查里**同版本**的其它 GitHub 线路候选（URL 已改写到各自线路）。
+        ///
+        /// 只服务"下载失败自动换线"：换的是传输路径，版本与签名必须与当前这份完全一致，
+        /// 所以版本不同的候选一律不进来（宁可失败，也不能装到旧包）。
+        github_fallbacks: Mutex<Vec<(String, Update)>>,
         /// 可查询状态（见 [`UpdaterStatus`] 的理由）。每次跃迁都写这里并 emit。
         ///
         /// `Arc<Mutex<…>>` 而不是裸 `Mutex<…>`：下载进度的回调是 `'static` 闭包，
@@ -332,6 +415,11 @@ mod desktop {
         fn clear(&self) {
             *self.update.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.bytes.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            // 换季不清会拿上一版的备用线路去下这一版的包 —— 版本不同，签名也必然对不上。
+            self.github_fallbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         /// 改状态并广播（跃迁用，不节流）。广播本身只走 [`emit_now`] 那一处。
         fn set_status(&self, app: &AppHandle, f: impl FnOnce(&mut UpdaterStatus)) {
@@ -567,6 +655,172 @@ mod desktop {
         updater.check().await.map_err(|e| e.to_string())
     }
 
+    /// 把一条线路 URL 还原成 GitHub 规范 URL（剥掉反代前缀）；不是 GitHub 包返回 None。
+    ///
+    /// 检查阶段拿到的清单 URL 已经是规范的，但「从这份清单派生 fallback」时手里那份
+    /// 可能已经是反代 URL（胜出线路就是反代）—— 不先还原就会把前缀套两层。
+    pub(super) fn canonical_github_url(raw: &str) -> Option<&str> {
+        if raw.starts_with("https://github.com/") {
+            return Some(raw);
+        }
+        GITHUB_LANES.iter().find_map(|lane| {
+            if lane.prefix.is_empty() {
+                return None;
+            }
+            let rest = raw.strip_prefix(lane.prefix)?;
+            rest.starts_with("https://github.com/").then_some(rest)
+        })
+    }
+
+    /// 从一份 GitHub 清单派生**其它**线路的等价 `Update`：同版本/同签名，只换下载 URL。
+    ///
+    /// 为什么从 `Update` 派生而不是再查一次：签名校验只认 `signature` 与包字节，换线路
+    /// 不换包；重新查会把「同一版本」变成三个发布窗口，反而可能拿到不同的包。
+    /// 非 GitHub 包（例如 Gitee）返回空表 —— 拼反代前缀既不等价，也绝不能拿它冒充 GitHub。
+    fn github_lane_fallbacks(update: &Update) -> Vec<(String, Update)> {
+        let Some(canonical) = canonical_github_url(update.download_url.as_str()) else {
+            return Vec::new();
+        };
+        GITHUB_LANES
+            .iter()
+            .filter_map(|lane| {
+                let url = rewrite_url_for_lane(canonical, lane)?;
+                let parsed = Url::parse(&url).ok()?;
+                // 当前这份所在的线路本来就在手上，再存一遍只会让下载循环原地重试。
+                if parsed.as_str() == update.download_url.as_str() {
+                    return None;
+                }
+                let mut copy = update.clone();
+                copy.download_url = parsed;
+                Some((lane.id.to_string(), copy))
+            })
+            .collect()
+    }
+
+    /// 显式选 GitHub：把**三条线路并发查一遍**，按版本/到达先后择优。
+    ///
+    /// 与 `check_auto_race` 的差别：那一条是跨平台（Gitee vs GitHub）；这一条只在 GitHub
+    /// 内部选**线路** —— 无论选中哪条，清单与包都仍是 GitHub，界面上的源与同源校验不变。
+    ///
+    /// 等待策略：**一旦有候选就不再等死线路**。三条都等满 12s 会让「检查更新」被一个
+    /// 挂掉的代理拖到最长 12s；拿到候选后再给 `LANE_GRACE` 收更高版本，之后按已有候选裁决。
+    async fn check_github_lanes(
+        app: &AppHandle,
+    ) -> Result<(Option<Update>, Vec<(String, Update)>), String> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(GITHUB_LANES.len());
+        for lane in GITHUB_LANES {
+            let app = app.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let result = fetch_manifest(&app, &github_lane_endpoint(lane)).await;
+                let _ = tx.send((*lane, started.elapsed(), result)).await;
+            });
+        }
+        drop(tx);
+
+        // 候选只收「真正可升级」的 `Ok(Some)`；`Ok(None)` 只用来区分「已是最新」与「全挂」。
+        let mut candidates: Vec<(String, Update, Version, Duration)> = Vec::new();
+        let mut saw_authoritative_none = false;
+        let mut last_err: Option<String> = None;
+        let mut grace_deadline: Option<std::time::Instant> = None;
+        loop {
+            let item = match grace_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    match tokio::time::timeout(remaining, rx.recv()).await {
+                        Ok(item) => item,
+                        // 宽限用尽：已经有人能升级了，不再让死线路拖住检查。
+                        Err(_) => break,
+                    }
+                }
+                None => rx.recv().await,
+            };
+            let Some((lane, elapsed, result)) = item else {
+                break;
+            };
+            log_updater_info(
+                app,
+                &format!(
+                    "code=UPDATE_LANE_TRY lane={} elapsed_ms={}",
+                    lane.id,
+                    elapsed.as_millis()
+                ),
+            );
+            match result {
+                Ok(Some(update)) => {
+                    if is_not_an_upgrade(&update.current_version, &update.version) {
+                        // 旧清单不是候选，但它确实回话了 ⇒ 不能因此报「全挂」。
+                        saw_authoritative_none = true;
+                        continue;
+                    }
+                    let Ok(version) = Version::parse(&update.version) else {
+                        // `is_not_an_upgrade` 已经把不可解析的版本挡在外面，这里只是不赌。
+                        continue;
+                    };
+                    let mut update = update;
+                    // 清单与包走同一条线路：反代查到的清单，包也必须从反代下。
+                    let canonical = canonical_github_url(update.download_url.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| update.download_url.to_string());
+                    if let Some(parsed) = rewrite_url_for_lane(&canonical, &lane)
+                        .and_then(|url| Url::parse(&url).ok())
+                    {
+                        update.download_url = parsed;
+                    }
+                    if grace_deadline.is_none() {
+                        grace_deadline = Some(std::time::Instant::now() + LANE_GRACE);
+                    }
+                    candidates.push((lane.id.to_string(), update, version, elapsed));
+                }
+                Ok(None) => saw_authoritative_none = true,
+                Err(e) => {
+                    log_updater_info(
+                        app,
+                        &format!("code=UPDATE_LANE_FAILED lane={} err={e}", lane.id),
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            if saw_authoritative_none {
+                return Ok((None, Vec::new()));
+            }
+            return Err(last_err.unwrap_or_else(|| {
+                "code=UPDATE_CHECK_FAILED：GitHub 的三条线路都没查通".to_string()
+            }));
+        }
+
+        // 版本最高者胜；版本相同取先回（elapsed 最小）。
+        let mut winner = 0usize;
+        for index in 1..candidates.len() {
+            let (_, _, version, elapsed) = &candidates[index];
+            let (_, _, best_version, best_elapsed) = &candidates[winner];
+            if version > best_version || (version == best_version && elapsed < best_elapsed) {
+                winner = index;
+            }
+        }
+        let (lane_id, update, _, elapsed) = candidates.swap_remove(winner);
+        log_updater_info(
+            app,
+            &format!(
+                "code=UPDATE_LANE_WINNER lane={lane_id} version={} elapsed_ms={}",
+                update.version,
+                elapsed.as_millis()
+            ),
+        );
+        // 同版本各线路都留下（URL 已改写到各自线路）；版本不同的一律不留下 ——
+        // 装到旧包比下载慢更糟，而换线只该换传输路径。
+        let fallbacks = candidates
+            .into_iter()
+            .filter(|(_, candidate, _, _)| candidate.version == update.version)
+            .map(|(lane, candidate, _, _)| (lane, candidate))
+            .collect();
+        Ok((Some(update), fallbacks))
+    }
+
     /// 「自动」= **两个端点同时查，等两边都有结论后再挑**（2026-11-27 修正）。
     ///
     /// 旧行为是「谁先回 `Ok` 用谁」，而 `Ok(None)`（清单成功但无更新）也会立刻赢：
@@ -683,19 +937,33 @@ mod desktop {
     }
 
     /// 按指定来源查**一次**清单。`auto` 两个端点并发后按版本裁决（见 `check_auto_race`），
-    /// 指定源则只把那一个端点交给官方插件 ⇒ 清单与安装包天然同源。
+    /// 显式 `github` 在 GitHub 的三条线路里择优（见 `check_github_lanes`），
+    /// 其它指定源只把那一个端点交给官方插件 ⇒ 清单与安装包天然同源。
     async fn check_once(
         app: &AppHandle,
         state: &UpdaterSession,
         requested: &str,
     ) -> Result<Option<(UpdateInfo, String)>, String> {
-        let update = if requested == "auto" {
+        let (update, fallbacks) = if requested == "auto" {
             // 「自动」：两个端点并发，谁快用谁（见 `check_auto_race`）。
-            check_auto_race(app).await?
+            let update = check_auto_race(app).await?;
+            // 自动模式命中的如果就是 GitHub 的包，也从这**同一份**清单派生各线路备选：
+            // 用户没显式选源，但包已经在 GitHub 上，下载失败时换反代仍是同源同包。
+            let fallbacks = update
+                .as_ref()
+                .filter(|candidate| {
+                    source_of_url(candidate.download_url.as_str()) == Some("github")
+                })
+                .map(github_lane_fallbacks)
+                .unwrap_or_default();
+            (update, fallbacks)
+        } else if requested == "github" {
+            // 显式选 GitHub = 在 GitHub 的三条线路里择优，而不是只赌官方直连。
+            check_github_lanes(app).await?
         } else {
             let endpoint = endpoint_for_source(requested)
                 .ok_or_else(|| "code=UPDATE_SOURCE_INVALID：未知来源".to_string())?;
-            fetch_manifest(app, endpoint).await?
+            (fetch_manifest(app, endpoint).await?, Vec::new())
         };
         let Some(update) = update else {
             return Ok(None);
@@ -713,6 +981,8 @@ mod desktop {
             .unwrap_or("unknown")
             .to_string();
         // 指定源却拿到别家的包 = 发布事故 / 清单污染。失败关闭，不许悄悄换域下包。
+        // 反代 host 已被 `source_of_url` 判成 github，所以「GitHub 清单 + 反代包 URL」
+        // 仍然通过；Gitee 清单指向反代则在这里被挡下。
         if requested != "auto" && !artifact_matches_source(requested, update.download_url.as_str())
         {
             let msg = format!(
@@ -729,6 +999,11 @@ mod desktop {
             published_at: update.date.map(|d| d.unix_timestamp()),
             source: Some(actual.clone()),
         };
+        // 先放 fallback 再放 update：两者分属不同的锁，下载一旦看到 update 就应看到全部退路。
+        *state
+            .github_fallbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = fallbacks;
         *state.update.lock().unwrap_or_else(|e| e.into_inner()) = Some(update);
         Ok(Some((info, actual)))
     }
@@ -897,90 +1172,137 @@ mod desktop {
                         "没有可下载的更新",
                     )
                 })?;
-            let mut update = update;
-            update.timeout = Some(DOWNLOAD_TIMEOUT);
+            // 换线只换传输路径：这些 fallback 与当前这份是**同一版本/同一签名**，
+            // 由 `check_once` 从同一份清单派生（见 `github_lane_fallbacks`）。
+            let fallbacks: Vec<(String, Update)> =
+                state
+                    .github_fallbacks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
             *state.bytes.lock().unwrap_or_else(|e| e.into_inner()) = None;
             // #34：用户真的发起了下载 —— 记下版本与阶段，同时把"待重新下载"行撤掉。
             // 进度归零是刻意的：官方更新器整块内存下载，重启后只能整包重来。
             save_update_intent(&app, &update.version, "downloading");
 
+            // 当前线路先下，失败再按 `GITHUB_LANES` 的先后换反代。用 URL 去重：
+            // `check_once` 存的是「各线路」，其中可能有一条就是当前这份。
+            let current_url = update.download_url.to_string();
+            let current_lane = github_lane_of_url(update.download_url.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let mut attempts: Vec<(String, Update)> = Vec::with_capacity(1 + fallbacks.len());
+            attempts.push((current_lane, update));
+            for (lane, candidate) in fallbacks {
+                if candidate.download_url.as_str() == current_url
+                    || attempts
+                        .iter()
+                        .any(|(_, seen)| seen.download_url == candidate.download_url)
+                {
+                    continue;
+                }
+                attempts.push((lane, candidate));
+            }
+            let attempt_count = attempts.len();
+
             let cancel = Arc::new(Notify::new());
             *state.cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
-            state.set_status(&app, |st| {
-                st.phase = "downloading".to_string();
-                st.downloaded = 0;
-                st.total = None;
-                st.error = None;
-                st.resumable = false;
-            });
-            let progress = on_event.clone();
-            let callback_progress = on_event.clone();
-            let sink = app.clone();
-            let status = state.status.clone();
-            let last_emit = state.last_emit_ms.clone();
-            let gate = Arc::new(Mutex::new(DownloadProgressGate::default()));
-            let callback_gate = gate.clone();
-            let download = update.download(
-                move |chunk_length, content_length| {
-                    {
-                        let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-                        st.total = content_length.or(st.total);
-                        st.downloaded = st.downloaded.saturating_add(chunk_length as u64);
-                    }
-                    emit_throttled(&sink, &status, &last_emit);
-                    if let Some(frame) = callback_gate
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(chunk_length as u64, content_length, crate::logging::now_ms())
-                    {
-                        if frame.started {
-                            emit_now(&sink, &status);
-                            let _ = callback_progress.send(DownloadEvent::Started {
-                                content_length: frame.content_length,
-                            });
-                        }
-                        if frame.chunk_length > 0 {
-                            let _ = callback_progress.send(DownloadEvent::Progress {
-                                chunk_length: frame.chunk_length as usize,
-                            });
-                        }
-                    }
-                },
-                || {},
-            );
+            // 整个换线循环都在 cancel 的 select 里：取消后不再换下一条线路。
             let outcome = tokio::select! {
-                result = download => Some(result),
-                _ = cancel.notified() => None,
-            };
-            *state.cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            match outcome {
-                Some(Ok(bytes)) => {
-                    if let Some(frame) = gate.lock().unwrap_or_else(|e| e.into_inner()).finish() {
-                        let _ = progress.send(DownloadEvent::Progress {
-                            chunk_length: frame.chunk_length as usize,
+                result = async {
+                    let mut last_err: Option<String> = None;
+                    for (index, (lane, mut update)) in attempts.into_iter().enumerate() {
+                        update.timeout = Some(DOWNLOAD_TIMEOUT);
+                        // 每条线路都从 0 计：前端收到新的 Started 也会归零，两条线路的字节不能叠加。
+                        state.set_status(&app, |st| {
+                            st.phase = "downloading".to_string();
+                            st.downloaded = 0;
+                            st.total = None;
+                            st.error = None;
+                            st.resumable = false;
                         });
+                        let progress = on_event.clone();
+                        let callback_progress = on_event.clone();
+                        let sink = app.clone();
+                        let status = state.status.clone();
+                        let last_emit = state.last_emit_ms.clone();
+                        let gate = Arc::new(Mutex::new(DownloadProgressGate::default()));
+                        let callback_gate = gate.clone();
+                        let download = update.download(
+                            move |chunk_length, content_length| {
+                                {
+                                    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.total = content_length.or(st.total);
+                                    st.downloaded = st.downloaded.saturating_add(chunk_length as u64);
+                                }
+                                emit_throttled(&sink, &status, &last_emit);
+                                if let Some(frame) = callback_gate
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(chunk_length as u64, content_length, crate::logging::now_ms())
+                                {
+                                    if frame.started {
+                                        emit_now(&sink, &status);
+                                        let _ = callback_progress.send(DownloadEvent::Started {
+                                            content_length: frame.content_length,
+                                        });
+                                    }
+                                    if frame.chunk_length > 0 {
+                                        let _ = callback_progress.send(DownloadEvent::Progress {
+                                            chunk_length: frame.chunk_length as usize,
+                                        });
+                                    }
+                                }
+                            },
+                            || {},
+                        );
+                        match download.await {
+                            Ok(bytes) => {
+                                if let Some(frame) = gate.lock().unwrap_or_else(|e| e.into_inner()).finish() {
+                                    let _ = progress.send(DownloadEvent::Progress {
+                                        chunk_length: frame.chunk_length as usize,
+                                    });
+                                }
+                                let _ = progress.send(DownloadEvent::Finished);
+                                let bytes_len = bytes.len() as u64;
+                                // 整包是**常驻内存**的一份（`Mutex<Option<Vec<u8>>>`）⇒ 它多大就得记多大。
+                                crate::mem_diag::note_big_alloc("update_package_held", bytes_len);
+                                *state.bytes.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+                                state.set_status(&app, move |st| {
+                                    st.phase = "ready".to_string();
+                                    st.downloaded = bytes_len;
+                                    st.error = None;
+                                });
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                // 还有下一条线路才叫「换线」；最后一条失败就是整体失败。
+                                if index + 1 < attempt_count {
+                                    log_updater_info(
+                                        &app,
+                                        &format!("code=UPDATE_LANE_FALLBACK lane={lane} err={msg}"),
+                                    );
+                                }
+                                last_err = Some(msg);
+                            }
+                        }
                     }
-                    let _ = progress.send(DownloadEvent::Finished);
-                    let bytes_len = bytes.len() as u64;
-                    // 整包是**常驻内存**的一份（`Mutex<Option<Vec<u8>>>`）⇒ 它多大就得记多大。
-                    crate::mem_diag::note_big_alloc("update_package_held", bytes_len);
-                    *state.bytes.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
-                    state.set_status(&app, move |st| {
-                        st.phase = "ready".to_string();
-                        st.downloaded = bytes_len;
-                        st.error = None;
+                    let msg = last_err.unwrap_or_else(|| {
+                        "code=UPDATE_CHECK_FAILED：没有可下载的更新".to_string()
                     });
-                    Ok(())
-                }
-                Some(Err(e)) => {
-                    let msg = e.to_string();
                     let shown = msg.clone();
                     state.set_status(&app, move |st| {
                         st.phase = "failed".to_string();
                         st.error = Some(shown);
                     });
-                    Err(msg)
-                }
+                    Err::<(), String>(msg)
+                } => Some(result),
+                _ = cancel.notified() => None,
+            };
+            *state.cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            match outcome {
+                Some(result) => result,
                 // 取消时 future 被 drop：HTTP 读取停止、半包 Vec 释放；没有文件/安装器状态。
                 None => {
                     state.set_status(&app, |st| {
@@ -1365,7 +1687,7 @@ pub fn updater_close() -> Result<(), String> {
 // ---------------- 形状判据（B5：状态可查询、广播一个家、安装不可取消） ----------------
 #[cfg(all(test, desktop))]
 mod status_tests {
-    use super::desktop::{is_not_an_upgrade, PHASE_INSTALLING};
+    use super::desktop::{canonical_github_url, is_not_an_upgrade, LANE_GRACE, PHASE_INSTALLING};
 
     /// 取一个顶层函数的函数体（到下一个顶层 `}` 为止，足够覆盖这几条断言）。
     fn body_of<'a>(src: &'a str, needle: &str) -> &'a str {
@@ -1634,14 +1956,154 @@ mod status_tests {
         let insert = check.find("= Some(update)").unwrap();
         assert!(gate < insert, "降级判定必须发生在把 update 放进会话之前");
     }
+
+    /// `canonical_github_url` 是 fallback 派生的地基：反代前缀剥一层、非 GitHub 返回 None。
+    /// 少了这条，胜出线路是反代时会把前缀套两层（`https://gh-proxy.com/https://gh-proxy.com/…`）。
+    #[test]
+    fn canonical_github_url_strips_proxy_prefixes_only() {
+        assert_eq!(
+            canonical_github_url("https://github.com/w/x/a.exe"),
+            Some("https://github.com/w/x/a.exe")
+        );
+        assert_eq!(
+            canonical_github_url("https://gh-proxy.com/https://github.com/w/x/a.exe"),
+            Some("https://github.com/w/x/a.exe")
+        );
+        assert_eq!(
+            canonical_github_url("https://ghfast.top/https://github.com/w/x/a.exe"),
+            Some("https://github.com/w/x/a.exe")
+        );
+        assert_eq!(canonical_github_url("https://gitee.com/w/x/a.exe"), None);
+        assert_eq!(
+            canonical_github_url("https://gh-proxy.com/https://gitee.com/w/x"),
+            None,
+            "反代前缀后面必须仍是 GitHub URL（否则会把 Gitee 包拼成 GitHub 线路）"
+        );
+        assert_eq!(
+            canonical_github_url("https://evil.example/https://github.com/w/x"),
+            None
+        );
+    }
+
+    /// 显式选 GitHub 时必须走「三条线路并发择优」，而不是只查官方端点。
+    ///
+    /// 正控都在函数体里：`GITHUB_LANES` + `tokio::spawn`（真并发）、`is_not_an_upgrade`
+    /// （真过滤）、`rewrite_url_for_lane`（真改写）；只把调用名写进 `check_once`、
+    /// 函数体却只查官方，这几条会一起红。
+    #[test]
+    fn explicit_github_checks_every_lane_concurrently_and_rewrites_the_winner() {
+        let src = include_str!("updater.rs");
+        let once = body_of(src, "async fn check_once(");
+        assert!(
+            once.contains("requested == \"github\"") && once.contains("check_github_lanes("),
+            "显式选 GitHub 必须把三条线路一起查（只查官方就是这次要修的问题）"
+        );
+        let lanes = body_of(src, "async fn check_github_lanes(");
+        assert!(
+            lanes.contains("GITHUB_LANES") && lanes.contains("tokio::spawn("),
+            "每条线路都必须并发查（串行会把检查时间叠成 3 倍）"
+        );
+        assert!(
+            lanes.contains("fetch_manifest(") && lanes.contains("github_lane_endpoint("),
+            "线路端点必须逐条交给 fetch_manifest"
+        );
+        assert!(
+            lanes.contains("is_not_an_upgrade(") && lanes.contains("Version::parse("),
+            "候选必须过滤「不高于当前」的旧清单，并按版本/到达先后裁决"
+        );
+        assert!(
+            lanes.contains("rewrite_url_for_lane("),
+            "胜出候选的下载 URL 必须改写到同一条线路（否则清单走反代、包还走官方）"
+        );
+        assert!(
+            lanes.contains("LANE_GRACE") && lanes.contains("timeout("),
+            "拿到候选后必须有宽限上限：死代理不能把「检查更新」拖满 12s"
+        );
+        assert!(
+            lanes.contains("UPDATE_LANE_TRY")
+                && lanes.contains("UPDATE_LANE_WINNER")
+                && lanes.contains("UPDATE_LANE_FAILED"),
+            "线路尝试必须留下可检索的成败痕迹"
+        );
+        // 正控：宽限常量本身要落在「有意义」的区间（写成 12s 等于没缩短，写成 0 等于不等）。
+        assert!(LANE_GRACE <= std::time::Duration::from_millis(2_000));
+        assert!(LANE_GRACE >= std::time::Duration::from_millis(500));
+    }
+
+    /// 下载失败必须自动换线，且换线用的是**同一版本**的各线路候选。
+    ///
+    /// 取消语义不能被这次改动破坏：整个换线循环仍在 `tokio::select!` 的 cancel 里，
+    /// 取消后不许继续换下一条。
+    #[test]
+    fn download_falls_back_to_another_github_lane_on_failure() {
+        let src = include_str!("updater.rs");
+        let download = body_of(src, "pub async fn updater_download(");
+        assert!(
+            download.contains("github_fallbacks") && download.contains("UPDATE_LANE_FALLBACK"),
+            "下载失败必须顺着备选线路继续，并留下可检索的换线痕迹"
+        );
+        assert!(
+            download.contains("tokio::select!") && download.contains("cancel.notified()"),
+            "整个换线循环必须仍被取消包住（取消后不许继续换线）"
+        );
+        assert!(
+            download.contains("st.downloaded = 0") && download.contains("DownloadEvent::Started"),
+            "每条线路重新从 0 计并重发 Started，前端才不会把两条线路的字节叠加"
+        );
+        // 正控：换线循环必须真的按 attempt 数判断「还有下一条」，只写日志不重试会红。
+        assert!(
+            download.contains("attempt_count")
+                && download.contains("for (index, (lane, mut update))"),
+            "必须逐条尝试，而不是只记录一次失败就收工"
+        );
+    }
+
+    /// 会话清理必须连 fallback 一起清：上一版的备用线路不许跟着下一版下载混用。
+    #[test]
+    fn clear_drops_stale_lane_fallbacks() {
+        let src = include_str!("updater.rs");
+        let clear = body_of(src, "fn clear(&self)");
+        assert!(
+            clear.contains("github_fallbacks") && clear.contains(".clear()"),
+            "clear() 必须清空 github_fallbacks（否则上一版的备用线路会留在下一版下载里）"
+        );
+        // 正控：原有职责（update / bytes）不许被这次改动挤掉。
+        assert!(
+            clear.contains("self.update") && clear.contains("self.bytes"),
+            "clear() 仍必须清 update 与 bytes"
+        );
+    }
+
+    /// auto 命中 GitHub 包时也要派生线路 fallback；Gitee 永远不产生 GitHub 反代线路。
+    #[test]
+    fn auto_mode_derives_lane_fallbacks_only_for_github_artifacts() {
+        let src = include_str!("updater.rs");
+        let once = body_of(src, "async fn check_once(");
+        assert!(
+            once.contains("github_lane_fallbacks")
+                && once.contains("source_of_url(")
+                && once.contains("Some(\"github\")"),
+            "auto 命中 GitHub 包时必须派生各线路 fallback（且只能由 GitHub 包派生）"
+        );
+        let helper = body_of(src, "fn github_lane_fallbacks(");
+        assert!(
+            helper.contains("rewrite_url_for_lane(") && helper.contains("GITHUB_LANES"),
+            "fallback 只能通过 rewrite_url_for_lane 从同一份清单派生"
+        );
+        assert!(
+            helper.contains("return Vec::new()"),
+            "非 GitHub 包（例如 Gitee）必须返回空表，不许造出反代线路"
+        );
+    }
 }
 
 // ---------------- 跨重启更新意图的形状判据（#34） ----------------
 #[cfg(test)]
 mod intent_tests {
     use super::{
-        artifact_matches_source, encode_update_intent, endpoint_for_source, is_valid_update_source,
-        parse_update_intent, source_of_url, UpdateIntent,
+        artifact_matches_source, encode_update_intent, endpoint_for_source, github_lane_endpoint,
+        github_lane_of_url, is_valid_update_source, parse_update_intent, rewrite_url_for_lane,
+        source_of_url, UpdateIntent, GITHUB_LANES, UPDATE_ENDPOINT_GITHUB,
     };
 
     /// 取一个顶层函数的函数体（到下一个顶层 `}` 为止；与 `status_tests::body_of` 同口径）。
@@ -1836,6 +2298,152 @@ mod intent_tests {
             "GitHub 清单指向 Gitee 包必须挡下"
         );
         assert!(!artifact_matches_source("gitee", "http://gitee.com/a.exe"));
+    }
+
+    /// GitHub 线路的真值表：官方直连 + 两个「整 URL 拼在域名后面」的反代。
+    #[test]
+    fn github_lanes_are_official_plus_two_whole_url_proxies() {
+        assert_eq!(GITHUB_LANES.len(), 3, "线路表少一条就等于少一条退路");
+        assert_eq!(GITHUB_LANES[0].id, "official");
+        assert_eq!(GITHUB_LANES[0].prefix, "", "官方直连必须保持 URL 原样");
+        assert_eq!(GITHUB_LANES[1].id, "gh-proxy.com");
+        assert_eq!(GITHUB_LANES[1].prefix, "https://gh-proxy.com/");
+        assert_eq!(GITHUB_LANES[2].id, "ghfast.top");
+        assert_eq!(GITHUB_LANES[2].prefix, "https://ghfast.top/");
+
+        assert_eq!(
+            github_lane_endpoint(&GITHUB_LANES[0]),
+            UPDATE_ENDPOINT_GITHUB,
+            "官方线路的端点必须与配置逐字一致"
+        );
+        assert_eq!(
+            github_lane_endpoint(&GITHUB_LANES[1]),
+            "https://gh-proxy.com/https://github.com/wenzo001/gosslan/releases/latest/download/latest.json"
+        );
+        assert_eq!(
+            github_lane_endpoint(&GITHUB_LANES[2]),
+            "https://ghfast.top/https://github.com/wenzo001/gosslan/releases/latest/download/latest.json"
+        );
+        // 正控：拼接必须真的用上线路 prefix（否则三条线路会查到同一个端点）。
+        assert_ne!(
+            github_lane_endpoint(&GITHUB_LANES[0]),
+            github_lane_endpoint(&GITHUB_LANES[1])
+        );
+    }
+
+    /// 改写只对 `https://github.com/` 开头的包 URL 成立：Gitee / 明文 / 别家主机一律拒绝。
+    #[test]
+    fn rewrite_url_for_lane_only_rewrites_github_https_artifacts() {
+        let artifact = "https://github.com/wenzo001/gosslan/releases/download/v1/Gosslan_1.exe";
+        assert_eq!(
+            rewrite_url_for_lane(artifact, &GITHUB_LANES[0]).as_deref(),
+            Some(artifact),
+            "官方线路应当原样返回"
+        );
+        assert_eq!(
+            rewrite_url_for_lane(artifact, &GITHUB_LANES[1]).as_deref(),
+            Some("https://gh-proxy.com/https://github.com/wenzo001/gosslan/releases/download/v1/Gosslan_1.exe")
+        );
+        assert_eq!(
+            rewrite_url_for_lane(artifact, &GITHUB_LANES[2]).as_deref(),
+            Some("https://ghfast.top/https://github.com/wenzo001/gosslan/releases/download/v1/Gosslan_1.exe")
+        );
+        for bad in [
+            "https://gitee.com/fwdq/x/releases/download/v1/a.exe",
+            "http://github.com/wenzo001/x/a.exe",
+            "https://evil.example/github.com/a.exe",
+            "https://github.com.evil.example/a.exe",
+            "github.com/wenzo001/x/a.exe",
+        ] {
+            for lane in GITHUB_LANES {
+                assert_eq!(
+                    rewrite_url_for_lane(bad, lane),
+                    None,
+                    "{bad} 在 {} 下不许改写（拼前缀只会得到一个不存在的 URL）",
+                    lane.id
+                );
+            }
+        }
+        // 正控：合法 URL 必须真的能改写，否则上面一串 None 可以靠「恒返回 None」全绿。
+        assert!(rewrite_url_for_lane(artifact, &GITHUB_LANES[1]).is_some());
+    }
+
+    /// 线路只按 host 认；明文、path 里出现域名、后缀欺骗都不算。
+    #[test]
+    fn github_lane_of_url_is_decided_by_host() {
+        assert_eq!(
+            github_lane_of_url("https://github.com/w/x/a.exe"),
+            Some("official")
+        );
+        assert_eq!(
+            github_lane_of_url("https://www.github.com/w/x/a.exe"),
+            Some("official")
+        );
+        assert_eq!(
+            github_lane_of_url("https://gh-proxy.com/https://github.com/w/x/a.exe"),
+            Some("gh-proxy.com")
+        );
+        assert_eq!(
+            github_lane_of_url("https://www.gh-proxy.com/https://github.com/w/x/a.exe"),
+            Some("gh-proxy.com")
+        );
+        assert_eq!(
+            github_lane_of_url("https://ghfast.top/https://github.com/w/x/a.exe"),
+            Some("ghfast.top")
+        );
+        assert_eq!(
+            github_lane_of_url("https://www.ghfast.top/https://github.com/w/x/a.exe"),
+            Some("ghfast.top")
+        );
+        assert_eq!(
+            github_lane_of_url("http://gh-proxy.com/https://github.com/w/x/a.exe"),
+            None,
+            "明文线路不算（包会裸奔）"
+        );
+        assert_eq!(
+            github_lane_of_url("https://evil.example/gh-proxy.com/x"),
+            None,
+            "path 里出现域名不算"
+        );
+        assert_eq!(github_lane_of_url("https://gitee.com/w/x/a.exe"), None);
+    }
+
+    /// 反代 host 属于 **GitHub 源**：清单是 GitHub 时反代包 URL 必须放行，
+    /// 而 Gitee 清单指向反代仍是跨源，必须挡下。
+    #[test]
+    fn proxy_lanes_count_as_github_for_source_matching() {
+        for url in [
+            "https://gh-proxy.com/https://github.com/wenzo001/gosslan/releases/download/v1/a.exe",
+            "https://www.gh-proxy.com/https://github.com/wenzo001/gosslan/releases/download/v1/a.exe",
+            "https://ghfast.top/https://github.com/wenzo001/gosslan/releases/download/v1/a.exe",
+            "https://www.ghfast.top/https://github.com/wenzo001/gosslan/releases/download/v1/a.exe",
+        ] {
+            assert_eq!(
+                source_of_url(url),
+                Some("github"),
+                "反代只是 GitHub 包的传输路径：{url}"
+            );
+            assert!(
+                artifact_matches_source("github", url),
+                "GitHub 清单 → 反代包必须放行（同源同包，只换线路）"
+            );
+            assert!(
+                !artifact_matches_source("gitee", url),
+                "Gitee 清单 → 反代包必须挡下（跨源）"
+            );
+        }
+        assert_eq!(
+            source_of_url("http://gh-proxy.com/https://github.com/w/x"),
+            None,
+            "明文反代不算可信源"
+        );
+        assert_eq!(
+            source_of_url("https://gh-proxy.com.evil.example/https://github.com/w/x"),
+            None,
+            "后缀欺骗不算"
+        );
+        // 正控：官方直连仍判 github（反代识别不许把正常 URL 挤掉）。
+        assert_eq!(source_of_url("https://github.com/w/x"), Some("github"));
     }
 
     /// 两个命令都必须走同一个检查实现；指定源必须真的把**单端点**交给官方插件。
