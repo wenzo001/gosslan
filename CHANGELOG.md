@@ -14,6 +14,8 @@
 
 ## [Unreleased]
 
+## [7.16.5] - 2026-12-09
+
 ### 清理：以 AOCI 为唯一语义真源
 - 删除 400 个文件（`docs/notes` 106、`docs/archive` 23、`audit-context` 42、`designs/gosslan-redesign` 189、活文档 30、死代码 7），tracked 2,096 → 1,697；AOCI 索引从 1,293 条重接到 979 条对象（时点文档与旧设计画板的条目全部退场，孤儿移除 337 条，悬空关系 0）。
 - 5 篇承重文档迁移：分享目标设计 → `docs/architecture/system-share-target-design.md`；外部接入指南/活契约 → `docs/`；长按选字裁决 → `docs/adr/0025-longpress-selection-decision.md`；闭环矩阵与审计结论合并为 `docs/acceptance/closedloop-matrix.md`。
