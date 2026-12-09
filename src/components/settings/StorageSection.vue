@@ -17,11 +17,11 @@ const props = defineProps<{ active: boolean; reloadToken?: number }>();
 
 const app = useAppStore();
 const cacheInfo = ref<CacheInfo | null>(null);
-/** 已发图片（sent 托管目录）的占用读数与清理档位（30/180/360，后端白名单）。 */
+/** 已发文件（sent 托管目录，含图片与文件）的占用读数与清理档位（30/180/360，后端白名单）。 */
 const sentUsage = ref<SentUsage | null>(null);
 const sentDays = ref(180);
 const sentCleaning = ref(false);
-/** 「清理已发图片」二次确认。 */
+/** 「清理已发文件」二次确认。 */
 const confirmSentClean = ref(false);
 /** 0 = 永久 / 无限制 */
 const retentionDays = ref(0);

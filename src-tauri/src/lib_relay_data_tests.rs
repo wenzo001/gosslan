@@ -502,6 +502,9 @@
         let registered: Vec<&str> = vec![
             "commands/data_cleanup.rs",
             "commands/favorites.rs",
+            // 2026-12-09：发送前把原件复制进 sent（用户实报「自己发的图原件删了就打不开」），
+            // 整份复制在 spawn_blocking 里、且等它。
+            "commands/files.rs",
             "commands/group_announcements.rs",
             "commands/group_todo_media.rs",
             "commands/helpers.rs",
@@ -650,10 +653,13 @@
         // 发前那份整文件校验 —— 它本就在 `spawn_blocking` 里、且等它 ⇒ 属于「① 合规的一格」，
         // 与 homes 清单一起改上来（不是把没包的放行，offenders 仍为空才是那一半的证据）。
         // 2026-11-28（7.5.0）：19 → 20 是自定义表情发送复制；20 → 21 是取消备份恢复的整树删除，均在池里。
+        // 2026-12-09：上一版断言写 23（注释叙述停在 21，历史两次 +1 没补进注释）；本次新增的是
+        // `stage_outgoing_file`（发送前把原件复制进 sent）那一格 `std::fs::copy`，
+        // 同样在 `spawn_blocking` 里、且等它 ⇒ 属于「① 合规的一格」，与 homes 清单一起改上来。
         assert_eq!(
             total,
-            23,
-            "整份慢活现数到 {total} 处、登记 23 处。对不上时先分清哪一种：\\n             ① 新增的是**合规**的一格（也在池里跑）⇒ 把这一格数与 `homes` 清单一起改上来，\\n             ② 新增的是**没包的** ⇒ 先搬进 spawn_blocking（同链已有 23 处写法可抄），\\n             ③ 改了 helper 的名字 ⇒ PRIMITIVES 清单要同步，否则这条法就悄悄少了一格。"
+            24,
+            "整份慢活现数到 {total} 处、登记 24 处。对不上时先分清哪一种：\\n             ① 新增的是**合规**的一格（也在池里跑）⇒ 把这一格数与 `homes` 清单一起改上来，\\n             ② 新增的是**没包的** ⇒ 先搬进 spawn_blocking（同链已有 24 处写法可抄），\\n             ③ 改了 helper 的名字 ⇒ PRIMITIVES 清单要同步，否则这条法就悄悄少了一格。"
         );
         assert!(
             offenders.is_empty(),

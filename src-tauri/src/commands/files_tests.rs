@@ -10,9 +10,88 @@
 mod files_gate_tests {
     use super::{
         commit_each_no_short_circuit, group_file_local_state, inspect_drop_paths_blocking,
-        ledger_path_owns, path_under_any, transfer_id_of_owner,
+        ledger_path_owns, path_under_any, staged_copy_name, transfer_id_of_owner,
     };
     use std::path::Path;
+
+    /// 取一个顶层函数的函数体（到下一个列 0 的 `}` 为止；与 lib 测试同一口径）。
+    fn body_of<'a>(src: &'a str, needle: &str) -> &'a str {
+        let at = src
+            .find(needle)
+            .unwrap_or_else(|| panic!("找不到 {needle} —— 改名/搬家时判据要同步"));
+        let rest = &src[at..];
+        let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// 2026-12-09 用户实报「截图粘贴发出去，对方能看、自己点开却已丢失」。
+    /// 根因：按**文件路径**发送（拖拽/选择器/剪贴板文件/群文件/转发）只记了用户选的原件，
+    /// 原件被截图工具/微信临时目录/下载目录清掉后，发送方自己的消息就只剩一条空路径。
+    /// 修法是在发送边界复制进 `sent` 托管目录；这条钉住「单聊 + 群文件都必须经过它」。
+    #[test]
+    fn every_path_based_send_stages_a_managed_copy() {
+        let files = include_str!("files.rs");
+        let send = body_of(files, "async fn send_file(");
+        assert!(
+            send.contains("stage_outgoing_file(s, &path, sticker)"),
+            "单聊按路径发送必须先落 sent（否则原件一删，自己那条就打不开）"
+        );
+        assert!(
+            send.contains("&staging_path"),
+            "消息载荷/台账/补发队列必须引用副本路径，而不是原件"
+        );
+        assert!(
+            send.contains("staged.keep()"),
+            "事务提交后要解除孤儿回收（不 keep 会把正在用的副本删掉）"
+        );
+
+        let group = include_str!("group_announcements.rs");
+        let gsend = body_of(group, "async fn send_group_file_impl(");
+        assert!(
+            gsend.contains("stage_outgoing_file(s, &path, sticker)"),
+            "群文件/待办图片/转发必须走同一条托管副本"
+        );
+        assert!(
+            gsend.contains("staged.keep()"),
+            "群文件成功后同样要解除孤儿回收"
+        );
+
+        // 正控：把单聊那一处换掉，第一条必须当场红（否则这条判据可能只是匹配到注释）。
+        let gutted = send.replacen(
+            "stage_outgoing_file(s, &path, sticker)",
+            "stage_outgoing_file_DISABLED(s, &path, sticker)",
+            1,
+        );
+        assert!(
+            !gutted.contains("stage_outgoing_file(s, &path, sticker)"),
+            "正控失效：换掉调用后仍然匹配 ⇒ 这把尺子在空集上恒绿"
+        );
+    }
+
+    /// 副本名只保留**安全扩展名**：原件名可能含空格/路径分隔符/非 ASCII，
+    /// 直接拿来当文件名在 Windows 上会创建失败；显示名另有消息里的 `name`。
+    #[test]
+    fn staged_copy_name_keeps_only_a_safe_extension() {
+        let name = staged_copy_name(Path::new("/tmp/截图 2026.PNG"));
+        assert!(name.starts_with("file-"), "{name}");
+        assert!(name.ends_with(".png"), "大写扩展名要归一成小写：{name}");
+        assert!(
+            !name.contains(' ') && !name.contains("截图"),
+            "名字里不许带原件名（可能含空格/路径符）：{name}"
+        );
+        let no_ext = staged_copy_name(Path::new("/tmp/无扩展名"));
+        assert!(!no_ext.contains('.'), "没有扩展名就不该造一个：{no_ext}");
+        let unicode_ext = staged_copy_name(Path::new("/tmp/a.图片"));
+        assert!(
+            !unicode_ext.contains('.'),
+            "非 ASCII 扩展名一律丢掉：{unicode_ext}"
+        );
+        assert_ne!(
+            staged_copy_name(Path::new("/tmp/a.png")),
+            staged_copy_name(Path::new("/tmp/a.png")),
+            "同一原件发两次也必须得到两个不同文件名（不能互相覆盖）"
+        );
+    }
 
     /// 自家目录之内必须放行。
     #[test]

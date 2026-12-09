@@ -121,6 +121,140 @@ pub async fn save_outgoing_image(
     })
 }
 
+/// 发送前把**原件**复制进本机 `sent` 托管目录；消息、台账与补发队列都指向这份副本。
+///
+/// ## 为什么必须复制（用户 2026-12-09 实报）
+///
+/// 「截图工具截一张、粘进输入框发出去：对方能看，自己点开却是**文件已丢失**」。
+/// 根因不在传输：对端早就拿到了字节；问题在**发送方的消息只记了用户选的那个路径**。
+/// 截图工具/微信临时目录/下载目录里的原件会被各自的生命周期清掉（甚至粘贴完就删），
+/// 于是发送方自己只剩一条指向空气的路径。`sent` 是应用托管的长期副本：自动清理明确
+/// 不碰它，只由用户在设置里按 30/180/360 天手动清（见 `commands/channel.rs`）。
+///
+/// 已有同类先例且只覆盖了一部分：粘贴的**位图**走 `save_outgoing_image`、安卓选择器走
+/// `import_picked_file`，两者都落 `sent`；但按**文件路径**发送（拖拽、文件选择器、
+/// 剪贴板里的文件、群文件、转发）一直没有这一步 —— 这就是那 80 条「自己发的文件
+/// 打不开」的来源（`D:\下载\…`、微信 `RWTemp\…`、网络共享盘）。
+///
+/// ## 边界
+///
+/// · 已经在 `sent` 里的路径（粘贴图片、安卓导入、重发/转发）**不再复制**，否则每次
+///   重发都会让目录线性膨胀；
+/// · 表情（`sticker=true`）的源在表情库 `stickers/`，本身就是应用托管目录，同样不复制；
+/// · 复制失败（磁盘满/无权限/源被占用）→ **整条发送失败**，不退回"只记原路径"：
+///   那条路正是这次要修的缺陷，静默退回等于把问题藏起来；
+/// · 复制在阻塞池里做（O(体积) 同步 IO，不能占 tokio worker），落盘后收紧为仅属主可读；
+/// · 消息事务失败时由 `Drop` 删掉这份孤儿副本（与 `send_image` 的孤儿清理同一口径）。
+pub(crate) struct StagedOutgoingFile {
+    /// 消息/台账要引用的路径（可能是原件，也可能是 `sent` 里的新副本）。
+    pub path: std::path::PathBuf,
+    /// 副本大小（以落盘后的 metadata 为准，避免 TOCTOU）。
+    pub size: u64,
+    /// 仅当这次真的新建了副本时非空；`Keep` 之后不再删除。
+    created: Option<std::path::PathBuf>,
+}
+
+impl StagedOutgoingFile {
+    /// 消息已经成功落库：副本归消息所有，`Drop` 不再删它。
+    pub fn keep(mut self) -> std::path::PathBuf {
+        self.created = None;
+        self.path.clone()
+    }
+}
+
+impl Drop for StagedOutgoingFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.created.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// `sent` 里的副本文件名：保留原扩展名（显示名仍由消息里的 `name` 决定，不依赖它）。
+/// 扩展名只收 ASCII 字母数字，最长 8 位；其余一律退回无扩展名 —— 原件名可能含
+/// 路径分隔符/控制字符，直接拼进文件名在 Windows 上会创建失败。
+fn staged_copy_name(original: &std::path::Path) -> String {
+    let ext = original
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(8)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|e| !e.is_empty());
+    match ext {
+        Some(ext) => format!("file-{}.{ext}", Uuid::new_v4()),
+        None => format!("file-{}", Uuid::new_v4()),
+    }
+}
+
+/// 把要发出的文件落到 `sent`（见 [`StagedOutgoingFile`] 的完整理由）。
+pub(crate) async fn stage_outgoing_file(
+    s: &AppState,
+    original: &str,
+    sticker: bool,
+) -> Result<StagedOutgoingFile, String> {
+    let src = std::path::PathBuf::from(original);
+    let meta = std::fs::metadata(&src).map_err(|e| {
+        crate::error_codes::coded(
+            crate::logging::FAIL_CODE_FILE_SEND_UNREADABLE,
+            format!("这个文件读不到（可能已被移动、删除或没有权限）：{e}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(crate::error_codes::coded(
+            crate::error_codes::GROUP_FILE_ONLY_PLAIN,
+            "只能发送普通文件",
+        ));
+    }
+    // 表情库 / 已在 sent 的媒体：原样引用，不再复制一份。
+    let under_sent = std::fs::canonicalize(&src)
+        .ok()
+        .zip(std::fs::canonicalize(&s.sent_dir).ok())
+        .map(|(file, dir)| file.starts_with(dir))
+        .unwrap_or(false);
+    if sticker || under_sent {
+        return Ok(StagedOutgoingFile {
+            path: src,
+            size: meta.len(),
+            created: None,
+        });
+    }
+
+    let dest = s.sent_dir.join(staged_copy_name(&src));
+    let src_for_copy = src.clone();
+    let dest_for_copy = dest.clone();
+    let size = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        std::fs::create_dir_all(
+            dest_for_copy
+                .parent()
+                .ok_or_else(|| "已发文件目录不可用".to_string())?,
+        )
+        .map_err(|e| format!("创建已发文件目录失败：{e}"))?;
+        std::fs::copy(&src_for_copy, &dest_for_copy)
+            .map_err(|e| format!("复制到已发文件目录失败：{e}"))?;
+        crate::private_fs::restrict_to_owner(&dest_for_copy);
+        std::fs::metadata(&dest_for_copy)
+            .map(|m| m.len())
+            .map_err(|e| format!("读取已发文件副本信息失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("复制已发文件的任务被线程池中断：{e}"))??;
+
+    s.logger.info(
+        "file",
+        format!("code=FILE_SEND_STAGED from={} size={size}", src.display()),
+    );
+    Ok(StagedOutgoingFile {
+        path: dest.clone(),
+        size,
+        created: Some(dest),
+    })
+}
+
 /// 删除本地文件（用于图片发送初始化失败后清理孤儿文件）。
 ///
 /// ⚠️ **只允许删除下载目录或本机已发媒体目录（sent）内的文件**。读取侧早有这条边界（见 `resolve_media_path`：
@@ -1884,8 +2018,12 @@ async fn send_file(
             "只能发送普通文件（文件夹和特殊文件发不了）",
         ));
     }
-    let size = meta.len();
     let name = file::derive_file_name(&path);
+    // 用户 2026-12-09：自己发的文件必须有一份**应用托管副本**，原件被删/被临时目录清掉
+    // 之后聊天里仍能打开。台账、消息载荷、补发队列都指向这份副本（见 `stage_outgoing_file`）。
+    let staged = stage_outgoing_file(s, &path, sticker).await?;
+    let staging_path = staged.path.to_string_lossy().to_string();
+    let size = staged.size;
     let transfer_id = Uuid::new_v4().to_string();
     let subtype = file::classify_file_subtype(&name);
     // kind 只区分 image / file；subtype 通过 content JSON 保留细分
@@ -1894,7 +2032,7 @@ async fn send_file(
         s,
         &transfer_id,
         &friend_id,
-        &path,
+        &staging_path,
         &name,
         size,
         kind,
@@ -1943,7 +2081,7 @@ async fn send_file(
             size,
             "send",
             "pending",
-            Some(path.as_str()),
+            Some(staging_path.as_str()),
             0.0,
         )
         .map_err(|e| {
@@ -1958,7 +2096,7 @@ async fn send_file(
                 format!("本机没能登记表情标记：{e}"),
             )
         })?;
-        db::insert_file_outbox_with_sticker(&tx, &transfer_id, &friend_id, None, &path, &name, size, sticker).map_err(
+        db::insert_file_outbox_with_sticker(&tx, &transfer_id, &friend_id, None, &staging_path, &name, size, sticker).map_err(
             |e| {
                 crate::error_codes::coded(
                     crate::error_codes::SEND_LOCAL_WRITE_FAILED,
@@ -1973,6 +2111,8 @@ async fn send_file(
             )
         })?;
     }
+    // 消息与台账都已提交 ⇒ 托管副本归消息所有，`Drop` 不再回收它。
+    staged.keep();
     let _ = s.app.emit("message-received", &rec);
 
     let arc = state.inner().clone();

@@ -321,8 +321,8 @@ pub(crate) async fn send_group_file_impl(
     let todo_id = todo_id.unwrap_or_default();
 
     // 文件校验：存在 + 普通文件；size/name 取自本地 metadata，不进入协议
-    let p = std::path::PathBuf::from(&path);
-    let meta = std::fs::metadata(&p).map_err(|e| {
+    let original = std::path::PathBuf::from(&path);
+    let meta = std::fs::metadata(&original).map_err(|e| {
         crate::error_codes::coded(
             crate::error_codes::FILE_NOT_FOUND,
             format!("文件不存在或不可读：{e}"),
@@ -334,8 +334,13 @@ pub(crate) async fn send_group_file_impl(
             "只能发送普通文件",
         ));
     }
-    let size = meta.len();
     let name = file::derive_file_name(&path);
+    // 与单聊同一条口径（用户 2026-12-09）：群文件/待办图片/转发也都先落到 `sent`，
+    // 原件被删后发送方仍能打开；后续的 sha / 台账 / 投递一律用这份副本。
+    let staged = stage_outgoing_file(s, &path, sticker).await?;
+    let p = staged.path.clone();
+    let path = p.to_string_lossy().to_string();
+    let size = staged.size;
     // 文件级 SHA-256：256KB 分块流式计算放阻塞线程池（不整读内存、不卡 async runtime）
     let p_sha = p.clone();
     let sha256 = tokio::task::spawn_blocking(move || file::sha256_file_hex(&p_sha))
@@ -378,6 +383,8 @@ pub(crate) async fn send_group_file_impl(
                 &path,
                 db::now_ms(),
             );
+            // 待办图片没有消息行可挂，但副本仍归这条待办所有（原件删了也要能看）。
+            staged.keep();
             return Ok(Uuid::new_v4().to_string());
         }
         return Err(crate::error_codes::coded(
@@ -637,6 +644,8 @@ pub(crate) async fn send_group_file_impl(
         });
     }
 
+    // 群文件台账/气泡/投递都已建立 ⇒ 副本归这条消息所有，不再由 Drop 回收。
+    staged.keep();
     Ok(transfer_id)
 }
 
