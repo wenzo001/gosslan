@@ -17,7 +17,7 @@
 ## [7.16.5] - 2026-12-09
 
 ### 清理：以 AOCI 为唯一语义真源
-- 删除 400 个文件（`docs/notes` 106、`docs/archive` 23、`audit-context` 42、`designs/gosslan-redesign` 189、活文档 30、死代码 7），tracked 2,096 → 1,697；AOCI 索引从 1,293 条重接到 979 条对象（时点文档与旧设计画板的条目全部退场，孤儿移除 337 条，悬空关系 0）。
+- 删除 368 个文件（时点文档 / 审计作业纸 / 旧设计画板 / 死代码；其中 33 个被测试或构建钉住的承重资产按证据恢复，未删），tracked 2,097 → 1,730；AOCI 索引 1,310 → 1,004 条对象（孤儿移除 337 条、悬空关系 0、aligned=true）。
 - 5 篇承重文档迁移：分享目标设计 → `docs/architecture/system-share-target-design.md`；外部接入指南/活契约 → `docs/`；长按选字裁决 → `docs/adr/0025-longpress-selection-decision.md`；闭环矩阵与审计结论合并为 `docs/acceptance/closedloop-matrix.md`。
 - 发版台账改为摘要制：`compress-changelog` 不再维护归档，更早版本只留一行摘要、全文交给 git 历史（`docs/archive/notes/changelog-archive.md` 已删除）。
 - 新增 `scripts/check-doc-surface.mjs` 三道永久棘轮（docs 白名单 / 日期命名禁令 / AOCI 悬空引用，带 `--self-test`），接入 `verify.mjs`：全量门 33 → 35 步。

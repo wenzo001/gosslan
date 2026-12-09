@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-10-04T12:17:40Z",
-  "updated_at": "2026-12-09T00:40:23Z",
+  "updated_at": "2026-12-09T00:41:14Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -107,9 +107,9 @@
     },
     "CHANGELOG.md": {
       "role": "index",
-      "sha256": "fef9660fcf61811bebffe897fd1cb5d96b0a93140e0958a797132aa4eae03d3d",
-      "size": 97856,
-      "normalized_sha256": "fef9660fcf61811bebffe897fd1cb5d96b0a93140e0958a797132aa4eae03d3d"
+      "sha256": "6a2dcd5429553b9f0a756cf4062b0dce989ced6974f51a3b29f87ee891813185",
+      "size": 97827,
+      "normalized_sha256": "6a2dcd5429553b9f0a756cf4062b0dce989ced6974f51a3b29f87ee891813185"
     },
     "CONTEXT.md": {
       "role": "index",
