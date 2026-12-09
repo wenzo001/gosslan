@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-10-04T12:17:40Z",
-  "updated_at": "2026-12-09T00:34:39Z",
+  "updated_at": "2026-12-09T00:40:23Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -3911,9 +3911,9 @@
     },
     "src-tauri/Cargo.lock": {
       "role": "index",
-      "sha256": "aae73b7baa086f7b999a9da4223bad8d6e899da239b53c71586b0960753e8734",
+      "sha256": "001b0f7a9857a3c8b329d0f68d8683a775fbc2a11bd7ff2119c89cf6a9a59374",
       "size": 164810,
-      "normalized_sha256": "aae73b7baa086f7b999a9da4223bad8d6e899da239b53c71586b0960753e8734"
+      "normalized_sha256": "001b0f7a9857a3c8b329d0f68d8683a775fbc2a11bd7ff2119c89cf6a9a59374"
     },
     "src-tauri/Cargo.toml": {
       "role": "index",
