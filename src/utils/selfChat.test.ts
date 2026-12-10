@@ -1,4 +1,6 @@
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { isSelfConversation, isSelfMessage, selfFriendOf } from "./selfChat.ts";
 // `import type` 会被 Node 的类型剥离整句删掉 ⇒ 别名 "@/types" 不需要运行时解析。
@@ -52,3 +54,32 @@ test("selfFriendOf：设备信息 → 一条可按好友路径渲染的『自己
   assert.equal(me!.online, false, "在线状态由调用方给，不能抄设备表里那个恒 true 的自身在线位");
   assert.equal(selfFriendOf(device(), true)!.online, true);
 });
+
+/**
+ * 2026-12-10 用户需求：自聊（给自己发）也要能发图片/文件。
+ *
+ * 这是**入口级**静态判据：组件没有被单测地基挂起来，而漏掉任何一处 gate 的表现都是
+ * "粘贴/拖入/点附件没反应"——正是这次要修掉的东西。落库那一半由后端
+ * `commands/files.rs::persist_self_file` 的形状判据守着（不许建传输/补发/广播）。
+ */
+test("自聊允许发图片/文件：输入框、粘贴、附件、拖入都不许再按 selfChat 拦", () => {
+  const root = join(import.meta.dirname, "..");
+  const composer = readFileSync(join(root, "components", "chat", "MessageComposer.vue"), "utf8");
+  assert.ok(!composer.includes("selfChatTextOnly"), "输入框不许再把自聊图片/文件拦成提示");
+  assert.ok(!/v-if="!isSelfChat"/.test(composer), "附件按钮不许对自聊隐藏");
+
+  const chat = readFileSync(join(root, "components", "ChatWindow.vue"), "utf8");
+  assert.ok(
+    chat.includes("if (!convId || (!isPeerFriend.value && !isSelfChat.value)) return;"),
+    "粘贴图片入口必须放行自聊",
+  );
+  assert.ok(
+    chat.includes("if (!isGroup.value && !isPeerFriend.value && !isSelfChat.value) return;"),
+    "附件按钮入口必须放行自聊",
+  );
+  assert.ok(
+    chat.includes("(isGroup.value || isPeerFriend.value || isSelfChat.value) && !app.boardDropActive"),
+    "拖入入口必须放行自聊",
+  );
+});
+

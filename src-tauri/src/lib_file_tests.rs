@@ -1684,12 +1684,12 @@ fn file_command_rejections_are_traced_not_silent() {
     // 两种留痕出口都算（5.16.91 拆出 `reject_file_coded`：同步拒绝要在返回值里带回稳定码）。
     // B6 第七批起裸 `reject_file` 已并入带码版本，只剩一个函数定义 ⇒ 分母 = 调用点数。
     let calls = src.matches("reject_file_coded(").count() - 1;
-    assert_eq!(calls, 7, "留痕调用点数变了（{calls}）⇒ 本判据的分母要跟着改");
+    // 2026-12-10：自聊支持图片/文件后，`send/self_chat_unsupported` 那处拒绝已删除（7 → 6）。
+    assert_eq!(calls, 6, "留痕调用点数变了（{calls}）⇒ 本判据的分母要跟着改");
     for (action, reason) in [
         ("delete", "outside_downloads"),
         ("cancel_content", "no_cid"),
         ("request_content", "no_cid"),
-        ("send", "self_chat_unsupported"),
         ("send", "not_friend"),
         ("send", "not_regular_file"),
     ] {

@@ -1979,19 +1979,12 @@ async fn send_file(
     sticker: bool,
 ) -> Result<String, String> {
     let s = state.inner();
-    // 「和自己聊天」暂不支持附件（用户 2026-09-16：先只支持文本）。这里给明确原因，
-    // 而不是让用户看到下面那句"对方不是好友"——那与自聊场景完全对不上。
-    if friend_id == s.device_id {
-        return Err(reject_file_coded(
-            s,
-            "send",
-            "self_chat_unsupported",
-            crate::error_codes::FILE_SEND_SELF_CHAT,
-            "和自己聊天暂不支持图片或文件",
-        ));
-    }
-    // 好友关系检查
-    {
+    // 「和自己聊天」= 收件人就是本机 device_id：走**纯本地**落库（见 `persist_self_file`），
+    // 不建传输台账、不进补发队列、不广播；好友校验只对真对端做（自己不是好友，
+    // 拿那条判据拒自聊正是 2026-09-16「先只支持文本」时代的旧行为）。
+    let is_self = friend_id == s.device_id;
+    // 好友关系检查（仅真对端）
+    if !is_self {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         if db::get_friend(&dbc, &friend_id).is_none() {
             return Err(reject_file_coded(
@@ -2028,6 +2021,10 @@ async fn send_file(
     let subtype = file::classify_file_subtype(&name);
     // kind 只区分 image / file；subtype 通过 content JSON 保留细分
     let kind = if subtype == "image" { "image" } else { "file" };
+    if is_self {
+        // 自聊：托管副本 + 消息行就结束 —— 没有传输、没有补发、没有广播。
+        return persist_self_file(s, staged, &name, size, kind, subtype, local_id.as_deref(), sticker);
+    }
     let rec = build_file_message(
         s,
         &transfer_id,
@@ -2122,6 +2119,89 @@ async fn send_file(
     });
     Ok(transfer_id)
 }
+
+/// 自聊文件消息的唯一落库出口：托管副本 + 消息行 + 会话投影（同一笔事务）。
+///
+/// 不建 `file_transfers`、不进 `file_outbox`、不触发 `flush_pending_files`、不广播 ——
+/// 自聊没有对端，这几样全都不成立（与 `chat.rs::insert_self_message` 的三条理由同源：
+/// 没有传输 / 绝不能进 outbox / 绝不能广播）。
+/// 状态直接 `read`：本机既是发送方也是接收方，不存在"在途"；前端也不会给自聊挂回执。
+#[allow(clippy::too_many_arguments)] // 八个入参就是一条消息行的全部字段；为它造结构体只是把参数列表换个地方
+fn persist_self_file(
+    s: &AppState,
+    staged: StagedOutgoingFile,
+    name: &str,
+    size: u64,
+    kind: &str,
+    subtype: &str,
+    local_id: Option<&str>,
+    sticker: bool,
+) -> Result<String, String> {
+    let staging_path = staged.path.to_string_lossy().to_string();
+    let me = s.device_id.clone();
+    let mut rec = build_file_message(
+        s,
+        &Uuid::new_v4().to_string(),
+        &me,
+        &staging_path,
+        name,
+        size,
+        kind,
+        subtype,
+        local_id,
+        sticker,
+    );
+    // `self-` 前缀让日志/排障一眼可辨；状态 `read`（自聊没有"在途"这一档）。
+    rec.msg_id = format!("self-{}", Uuid::new_v4());
+    rec.status = "read".to_string();
+    if rec.local_id.is_none() {
+        rec.local_id = Some(rec.msg_id.clone());
+    }
+    // 名字/头像在拿 db 锁之前取好（`self_display_name` 内部还要锁 db；持锁再取就是赌锁序）。
+    let display_name = s.self_display_name();
+    let avatar = s.self_avatar();
+    let preview = if sticker {
+        "[表情]".to_string()
+    } else if kind == "image" {
+        "[图片]".to_string()
+    } else {
+        format!("[文件] {name}")
+    };
+    {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = dbc.unchecked_transaction().map_err(|e| {
+            crate::error_codes::coded(
+                crate::error_codes::SEND_LOCAL_WRITE_FAILED,
+                format!("本机没能写入自聊文件消息：{e}"),
+            )
+        })?;
+        let projection = db::ConversationProjection::Touch {
+            kind: "single",
+            name: display_name,
+            avatar,
+            preview,
+            // 自己发的消息不该让自己"有未读"（与 `insert_self_message` 同口径）
+            unread_inc: 0,
+        };
+        db::persist_message_and_project_in_tx(&tx, &rec, &projection).map_err(|e| {
+            crate::error_codes::coded(
+                crate::error_codes::SEND_LOCAL_WRITE_FAILED,
+                format!("本机没能写入自聊文件消息：{e}"),
+            )
+        })?;
+        tx.commit().map_err(|e| {
+            crate::error_codes::coded(
+                crate::error_codes::SEND_LOCAL_WRITE_FAILED,
+                format!("本机没能提交自聊文件消息：{e}"),
+            )
+        })?;
+    }
+    // 消息已提交 ⇒ 托管副本归消息所有，`Drop` 不再回收。
+    staged.keep();
+    let _ = s.app.emit("message-received", &rec);
+    Ok(rec.msg_id)
+}
+
 /// 拖进来的路径先看一眼：给"确认后再发送"的弹窗用（名字、大小、是不是目录）。
 ///
 /// 只读元数据，**不碰发送链路**：发送时后端仍会自己再校验一次（目录/不存在/不可读）。

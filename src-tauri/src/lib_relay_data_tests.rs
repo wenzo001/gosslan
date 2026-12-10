@@ -846,9 +846,11 @@
             files.len()
         );
         assert_eq!(
-            total_sites, 15,
-            "卡片类落库点现数到 {total_sites} 处、登记 15 处（2026-11-17 v6：机器人个人会话 +1，向上报错。2026-11-21 J3-2 新增的 insert_failed_receive_message 走自己的 SQL，不在本守卫的卡片族名单内——它的 Err 由调用方 SHA 分支留痕）。\
-             2026-12-03（F4 收敛）**分母仍是 15**，但集合的构成变了（别把「改名」当成「新增」）：\
+            total_sites, 16,
+            "卡片类落库点现数到 {total_sites} 处、登记 16 处（2026-11-17 v6：机器人个人会话 +1，向上报错。2026-11-21 J3-2 新增的 insert_failed_receive_message 走自己的 SQL，不在本守卫的卡片族名单内——它的 Err 由调用方 SHA 分支留痕）。\
+             2026-12-10（自聊支持图片/文件）：`files.rs::persist_self_file` 新增一家 —— 自聊文件消息走同一入口\
+             `persist_message_and_project_in_tx(`，失败 `.map_err(..)?` 向上报错，所以分母 15 → 16。\
+             2026-12-03（F4 收敛）**当时分母是 15**，但集合的构成变了（别把「改名」当成「新增」）：\
              ① 机器人个人会话 / 文件发送 / 群消息三处原来就是 `insert_message(` + 独立投影、本来就各算一家，\
              收敛后只是换成 `persist_message_and_project_in_tx(` —— 名字换了，家数不变；\
              ② Gossip 那条原来是 `insert_message_if_new_with_mention_receipt(`（旧 NAMES 看不见），\

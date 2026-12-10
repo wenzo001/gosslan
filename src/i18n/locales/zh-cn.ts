@@ -754,7 +754,6 @@ export const zhCN: MessageDict = {
   "chat.batchBacklog": "消息更新慢了，正在追赶（新消息可能会晚一点出现）",
   "settings.network.eventBridge": "实时事件链路",
   // 自聊只支持文本（用户 2026-09-16）：粘贴/拖入图片或文件时给明确提示，不静默吞掉
-  "chat.selfChatTextOnly": "和自己聊天暂不支持图片或文件",
   "chat.imageTooLarge": "图片太大（超过 {max}MB），请压缩后再粘贴",
   "chat.header.deviceDesktop": "对方设备：电脑",
   "chat.header.deviceMobile": "对方设备：手机",
@@ -919,7 +918,6 @@ export const zhCN: MessageDict = {
   "errors.rule.port": "端口被占用，可能已有一个小院儿实例在运行",
   "errors.rule.system": "系统或网络暂时不可用，请稍后重试",
   "errors.rule.peerNotFriend": "对方还不是好友，先在通讯录里添加对方再发",
-  "errors.rule.fileSelfChat": "和自己聊天暂不支持发送图片或文件，请改用文字。",
   "errors.rule.localWriteFailed": "本机没能写入这条消息（可能是磁盘已满或被占用），清理后重试一次",
   "errors.rule.readStateWrite": "已读状态没写进本机数据库，红点已恢复到与库里一致",
   "errors.rule.kindUnsupported": "对方这个版本的小院儿还不认识这种内容，已先存在本机待发队列；等对方升级客户端后在传输队列点「重新发送」",

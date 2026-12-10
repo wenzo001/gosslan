@@ -40,7 +40,6 @@ const CODE_RULES: Record<string, string> = {
   // 以前它们把 `io::Error` / `rusqlite::Error` 的英文原文直接上屏 ⇒ 用户只能读到
   // 「请稍后重试」或一段转储。这里是那批唯一的人话出口。
   SEND_PEER_NOT_FRIEND: "errors.rule.peerNotFriend",
-  FILE_SEND_SELF_CHAT: "errors.rule.fileSelfChat",
   SEND_LOCAL_WRITE_FAILED: "errors.rule.localWriteFailed",
   READ_STATE_WRITE_FAILED: "errors.rule.readStateWrite",
   // 5.16.92：能力协商从"写库前拒"改成"先入队后协商"之后新增的两格。

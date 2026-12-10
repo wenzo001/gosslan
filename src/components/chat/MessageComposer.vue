@@ -35,7 +35,6 @@ import {
 import type { MsgKind } from "@/types";
 import { MENTION_ALL_TOKEN, textMentionsName } from "@/utils/messages";
 import { isMentionLead } from "@/utils/linkify";
-import { isSelfConversation } from "@/utils/selfChat";
 import { detectCode, stripCodeFence } from "@/utils/codeDetect";
 import { requestDetectLanguage } from "@/utils/codeHighlight";
 import CodeLangMenu from "@/components/CodeLangMenu.vue";
@@ -79,14 +78,6 @@ const peerOffline = computed(
   () => !!props.convId && chat.peerOnlineOf(props.convId) === false,
 );
 
-/**
- * 当前会话是不是「和自己聊天」。自聊只支持文本（用户 2026-09-16），
- * 所以这里要拿掉附件入口、并把粘贴文件拦成一条明确提示
- * （拦不住的入口（粘贴/拖入）宁可明确报错，也不要让消息静默消失）。
- */
-const isSelfChat = computed(() =>
-  isSelfConversation({ id: props.convId ?? "" }, app.device?.device_id),
-);
 const codeMode = ref(false);
 /** 自动识别出来的代码模式：与手动开关分开，撤销只关自动那一次。 */
 const autoCode = ref(false);
@@ -1458,10 +1449,6 @@ async function onPaste(e: ClipboardEvent) {
   // 图片优先：截图位图即使同时带 "Files"（Win11 临时文件引用），也按图片入框，
   // 避免去发那个可能已被清理的临时路径。
   if (imageFiles.length > 0) {
-    if (isSelfChat.value) {
-      app.toast(t("chat.selfChatTextOnly"), "error");
-      return;
-    }
     // 先入框（可删可继续打字），按发送键时才真正发出去；不再粘贴即发送。
     // 同步捕获会话 id：指纹运算在 await 之后，切走时据此丢弃，避免发错会话。
     const convIdAtPaste = props.convId;
@@ -1484,11 +1471,6 @@ async function onPaste(e: ClipboardEvent) {
 
   const action = classifyPaste(types, items, files, filePaths.length > 0);
   if (action.kind === "files") {
-    // 自聊只支持文本（用户 2026-09-16）——粘贴文件时给明确提示，不要静默吞掉
-    if (isSelfChat.value) {
-      app.toast(t("chat.selfChatTextOnly"), "error");
-      return;
-    }
     emit("paste-files", filePaths);
     return;
   }
@@ -1755,9 +1737,8 @@ async function onPaste(e: ClipboardEvent) {
                尺寸 16px / 线宽 1.75 与两侧完全一致（见上方工具栏规格说明）。 -->
           <Icon name="square-code" class="h-5 w-5" :stroke-width="1.75" />
         </button>
-        <!-- 自聊只支持文本：不给附件入口（用户 2026-09-16）。粘贴/拖入文件时另给提示。 -->
+        <!-- 自聊也能发图片/文件（2026-12-10 用户需求）：附件入口与普通单聊一致。 -->
         <button
-          v-if="!isSelfChat"
           class="tap-safe flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-composer-control-radius)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
           :title="t('chat.composer.sendFile')" :aria-label="t('chat.composer.sendFile')"
           @click="emit('attach')"

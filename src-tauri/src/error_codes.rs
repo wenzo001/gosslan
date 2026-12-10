@@ -35,8 +35,6 @@ pub const PORT_IN_USE: &str = "PORT_IN_USE";
 
 /// 1:1 发送/发文件时对方已不是好友（写库前挡回）。
 pub const SEND_PEER_NOT_FRIEND: &str = "SEND_PEER_NOT_FRIEND";
-/// 1:1 文件发送里"和自己聊天"那一格。
-pub const FILE_SEND_SELF_CHAT: &str = "FILE_SEND_SELF_CHAT";
 /// 本机写库/入队失败（`next_clock`、消息行、会话行、outbox 行）——以前是英文 `e.to_string()`。
 pub const SEND_LOCAL_WRITE_FAILED: &str = "SEND_LOCAL_WRITE_FAILED";
 /// 已读回执写库失败（`mark_read`）——以前同样是英文串，前端只能落到"请稍后重试"。

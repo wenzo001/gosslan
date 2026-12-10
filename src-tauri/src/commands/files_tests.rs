@@ -618,4 +618,42 @@ mod files_gate_tests {
             "不许再用 Iterator::all 收尾（首 Err 短路，审计 P1）"
         );
     }
+
+    /// 2026-12-10 用户需求：自聊（收件人 = 本机 device_id）也要能发图片/文件。
+    ///
+    /// 两条边一起钉：入口必须分流到 `persist_self_file`（不再拒绝），而那条落库路径
+    /// **不许**出现传输台账 / 补发队列 / 广播刷新 —— 自聊没有对端，建了它们就违背
+    /// `insert_self_message` 的三条不变量（尤其是 outbox 永远排不掉）。
+    #[test]
+    fn self_chat_media_is_persisted_locally_without_transfer_rows() {
+        let files = include_str!("files.rs");
+        let send = body_of(files, "async fn send_file(");
+        assert!(
+            send.contains("let is_self = friend_id == s.device_id"),
+            "自聊分流判据必须写在 send_file 里（收件人 == 本机）"
+        );
+        assert!(
+            send.contains("persist_self_file(s, staged,"),
+            "自聊文件必须走本地落库出口，不许再拒绝"
+        );
+        let body = body_of(files, "fn persist_self_file(");
+        assert!(
+            body.contains("persist_message_and_project_in_tx"),
+            "消息 + 会话投影必须同一笔事务（与 send_file 同口径）"
+        );
+        assert!(body.contains("staged.keep()"), "提交后要解除托管副本的孤儿回收");
+        assert!(body.contains("rec.status = \"read\""), "自聊没有在途，状态必须是 read");
+        assert!(body.contains("message-received"), "必须通知界面把这条消息挂上来");
+        for forbidden in [
+            "upsert_transfer(",
+            "insert_file_outbox",
+            "flush_pending_files",
+            "file_outbox",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "自聊落库路径不许出现 {forbidden}：没有对端，台账/补发永远排不掉"
+            );
+        }
+    }
 }

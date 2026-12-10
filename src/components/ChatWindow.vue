@@ -1500,7 +1500,7 @@ async function onSendImage(file: File) {
   // 旧实现是 Composer 先 await 完 FileReader 再 emit，这里读到的 `activeConv`
   // 已经是"读取期间被切走之后"的那个会话 ⇒ 图片发给了另一个人（审计阶段 4 · 4.1-5）。
   const convId = chat.activeConv;
-  if (!convId || !isPeerFriend.value) return;
+  if (!convId || (!isPeerFriend.value && !isSelfChat.value)) return;
   try {
     // 读取与落盘都在这一侧做；`sendImage` 内部只把**发送**两段包了 try，
     // `save_outgoing_image` 的 reject（超 8MiB / 非法 MIME / 解码失败）以前会一路无人
@@ -1889,7 +1889,7 @@ async function sendOneFile(convId: string, picked: string) {
 async function attachFile() {
   const convId = chat.activeConv;
   if (!convId) return;
-  if (!isGroup.value && !isPeerFriend.value) return;
+  if (!isGroup.value && !isPeerFriend.value && !isSelfChat.value) return;
   // multiple: true → 支持一次选多个文件（用户 2026-09-19：「只能一个一个发」）
   const pickedRaw = await openDialog({ multiple: true });
   // Tauri plugin-dialog 的 open 在 multiple=true 时返回 string[]，false 时返回 string；
@@ -1954,10 +1954,10 @@ function isOverChatPanel(pos: { x: number; y: number }) {
   return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
-/** 准入条件与附件按钮一致：好友单聊 / 群聊才允许拖进来发；且群任务表单没在接拖放。 */
+/** 准入条件与附件按钮一致：好友单聊 / 群聊 / 自聊都允许拖进来发；且群任务表单没在接拖放。 */
 function canDropInto() {
   // 群任务表单的图片投放区命中时，拖放归它（否则同一份文件既进任务又被当聊天附件发出去）
-  return !!chat.activeConv && (isGroup.value || isPeerFriend.value) && !app.boardDropActive;
+  return !!chat.activeConv && (isGroup.value || isPeerFriend.value || isSelfChat.value) && !app.boardDropActive;
 }
 
 onMounted(() => {
