@@ -38,7 +38,7 @@ import StateBlock from "@/components/ui/StateBlock.vue";
 import type { ExternalLink, Friend, OutgoingFriendRequest, PendingRequest, ProfileTarget } from "@/types";
 import appMark from "@/assets/app-mark.png";
 import { locateFailureReason } from "@/utils/chatSearch";
-import { isMac } from "@/utils/platform";
+import { isAndroid, isIOS, isMac } from "@/utils/platform";
 import { storageGet, storageSet } from "../utils/safeStorage.ts";
 
 const AsyncPanelLoading = defineComponent({
@@ -984,10 +984,16 @@ function onResizeEnd() {
     <div v-if="app.isMobile" class="safe-top shrink-0"></div>
 
     <!-- 顶部 caption：横贯整个窗口（盖在 rail + list + chat 三列之上），微信 4.0 顶部是整条浅灰拖拽条 -->
-    <TitleBar :is-mobile="app.isMobile">
+    <!--
+      窄窗（含高倍界面缩放）在 Windows/Linux 上仍必须保留自绘标题栏：
+      这两条平台的窗口没有系统标题栏，若跟着移动布局一起隐藏，用户会失去最小化/最大化/关闭的
+      唯一可见入口（Alt+F4 不是可发现的操作）。macOS 窄窗仍按用户要求隐藏（三颗键交给 AppKit，
+      进入移动布局时一并收起，2026-10-24）；Android/iOS 本来就没有标题栏。
+    -->
+    <TitleBar :is-mobile="app.isMobile && (isAndroid || isIOS || isMac)">
       <!-- 主窗口标题栏右侧功能组（画板 DesktopChats）。辅助窗口不传插槽 ⇒ 完全保持原样。
            本人头像与在线点从 rail 移到这里：同一份身份状态只出现一次。 -->
-      <template #right>
+      <template v-if="!app.isMobile" #right>
         <!-- LAN 徽标是**按钮**（2026-11-10 用户）：桌面没有「我的」页那一栏，点标题栏这枚
              LAN · N 就是网络拓扑的入口（移动端入口仍在「我的」列表里）。
              aria-label 带上在线数：可见文本是 "LAN · N"，读屏不该比可见信息更少。 -->
