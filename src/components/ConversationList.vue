@@ -942,14 +942,14 @@ useEventListener(document, "click", closeFriendMenu);
               :data-contact-hit="hi"
               class="flex w-full items-center gap-2.5 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left transition"
               :class="hi === contactActiveIdx
-                ? 'bg-[var(--gosslan-list-active)]'
+                ? 'gosslan-row-selected'
                 : 'hover:bg-[var(--gosslan-list-hover)]'"
               @click="openContactHit(hi)"
             >
               <AvatarBox :id="h.convId" :src="null" class="h-7 w-7" />
               <span class="min-w-0 flex-1">
-                <span class="block truncate text-body text-[var(--gosslan-text)]" :title="h.name">{{ h.name }}</span>
-                <span v-if="h.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="h.sub">{{ h.sub }}</span>
+                <span class="block truncate text-body" :class="hi === contactActiveIdx ? '' : 'text-[var(--gosslan-text)]'" :title="h.name">{{ h.name }}</span>
+                <span v-if="h.sub" class="block truncate text-caption" :class="hi === contactActiveIdx ? '' : 'text-[var(--gosslan-text-2)]'" :title="h.sub">{{ h.sub }}</span>
               </span>
             </button>
             <p
@@ -1092,7 +1092,7 @@ useEventListener(document, "click", closeFriendMenu);
         <!-- 通讯录固定首项：新的朋友（好友申请入口，微信式），点击在右侧打开申请页 -->
         <button
           class="flex h-[56px] w-full cursor-pointer items-center gap-3 px-3 transition-colors"
-          :class="props.requestsActive ? 'bg-[var(--gosslan-list-active)]' : 'hover:bg-[var(--gosslan-list-hover)]'"
+          :class="props.requestsActive ? 'gosslan-row-selected' : 'hover:bg-[var(--gosslan-list-hover)]'"
           @click="emit('open-requests')"
         >
           <span class="relative shrink-0">
@@ -1106,8 +1106,8 @@ useEventListener(document, "click", closeFriendMenu);
             />
           </span>
           <span class="min-w-0 flex-1 text-left">
-            <span class="block truncate text-body leading-5 text-[var(--gosslan-text)]" :title="t('conv.newFriends')">{{ t("conv.newFriends") }}</span>
-            <span class="block truncate text-meta leading-5 text-[var(--gosslan-text-2)]" :title="chat.pendingRequests.length ? t('conv.pendingRequests', { n: chat.pendingRequests.length }) : t('friend.request.empty')">
+            <span class="block truncate text-body leading-5" :class="props.requestsActive ? '' : 'text-[var(--gosslan-text)]'" :title="t('conv.newFriends')">{{ t("conv.newFriends") }}</span>
+            <span class="block truncate text-meta leading-5" :class="props.requestsActive ? '' : 'text-[var(--gosslan-text-2)]'" :title="chat.pendingRequests.length ? t('conv.pendingRequests', { n: chat.pendingRequests.length }) : t('friend.request.empty')">
               {{ chat.pendingRequests.length ? t("conv.pendingRequests", { n: chat.pendingRequests.length }) : t("friend.request.empty") }}
             </span>
           </span>
@@ -1123,7 +1123,7 @@ useEventListener(document, "click", closeFriendMenu);
             v-for="b in botContacts"
             :key="b.botId"
             class="flex h-[56px] w-full cursor-pointer items-center gap-3 px-3 transition-colors"
-            :class="chat.activeConv === `bot:${b.botId}` ? 'bg-[var(--gosslan-list-active)]' : 'hover:bg-[var(--gosslan-list-hover)]'"
+            :class="chat.activeConv === `bot:${b.botId}` ? 'gosslan-row-selected' : 'hover:bg-[var(--gosslan-list-hover)]'"
             role="button"
             tabindex="0"
             :aria-label="b.name"
@@ -1150,8 +1150,8 @@ useEventListener(document, "click", closeFriendMenu);
               >{{ t("bot.badgeShort") }}</span>
             </button>
             <span class="min-w-0 flex-1 text-left">
-              <span class="block truncate text-body leading-5 text-[var(--gosslan-text)]" :title="b.name">{{ b.name }}</span>
-              <span class="block truncate text-meta leading-5 text-[var(--gosslan-text-2)]" :title="t('bot.listBadge')">{{ t("bot.listBadge") }}</span>
+              <span class="block truncate text-body leading-5" :class="chat.activeConv === `bot:${b.botId}` ? '' : 'text-[var(--gosslan-text)]'" :title="b.name">{{ b.name }}</span>
+              <span class="block truncate text-meta leading-5" :class="chat.activeConv === `bot:${b.botId}` ? '' : 'text-[var(--gosslan-text-2)]'" :title="t('bot.listBadge')">{{ t("bot.listBadge") }}</span>
             </span>
           </div>
         </template>
@@ -1293,10 +1293,10 @@ useEventListener(document, "click", closeFriendMenu);
       @cancel="pendingRemoveBot = null"
       @confirm="confirmRemoveBot"
     >
-      <p class="text-sm text-[var(--gosslan-text)]">
+      <p class="text-body text-[var(--gosslan-text)]">
         {{ t("bot.contact.deleteBody", { name: pendingRemoveBot?.name ?? "" }) }}
       </p>
-      <ul class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
+      <ul class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
         <li>· {{ t("bot.contact.deleteItem1") }}</li>
         <li>· {{ t("bot.contact.deleteItem2") }}</li>
       </ul>
@@ -1320,10 +1320,10 @@ useEventListener(document, "click", closeFriendMenu);
       @cancel="pendingRemoveFriend = null"
       @confirm="confirmDeleteFriend"
     >
-      <p class="text-sm text-[var(--gosslan-text)]">
+      <p class="text-body text-[var(--gosslan-text)]">
         {{ t("conv.removeFriend.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ pendingRemoveFriend?.nickname }}</span>{{ t("conv.removeFriend.bodySuffix") }}
       </p>
-      <ul class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
+      <ul class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
         <li>· {{ t("conv.removeFriend.item1") }}</li>
         <li>· {{ t("conv.removeFriend.item2") }}</li>
         <li>· {{ t("conv.removeFriend.item3") }}</li>
@@ -1338,10 +1338,10 @@ useEventListener(document, "click", closeFriendMenu);
       @cancel="pendingDelete = null"
       @confirm="confirmDeleteConv"
     >
-      <p class="text-sm text-[var(--gosslan-text)]">
+      <p class="text-body text-[var(--gosslan-text)]">
         {{ t("conv.delete.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ pendingDelete?.name }}</span>{{ t("conv.delete.bodySuffix") }}
       </p>
-      <ul class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
+      <ul class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
         <li>· {{ t("conv.delete.item1") }}</li>
         <li>· {{ t("conv.delete.item2") }}</li>
         <li>· {{ t("conv.delete.item3") }}</li>

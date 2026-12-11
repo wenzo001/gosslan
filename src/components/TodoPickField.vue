@@ -65,7 +65,7 @@ function pick(value: string) {
 
 <template>
   <div class="flex items-center justify-between gap-2">
-    <span class="text-xs text-[var(--gosslan-text-2)]">{{ label }}</span>
+    <span class="text-meta text-[var(--gosslan-text-2)]">{{ label }}</span>
     <div class="relative">
       <DropdownMenuRoot v-if="!disabled" :open="open" :modal="false" @update:open="open = $event">
         <DropdownMenuTrigger as-child>

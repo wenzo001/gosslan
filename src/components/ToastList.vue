@@ -55,7 +55,7 @@ function onOpenChange(id: string, open: boolean) {
       v-for="toast in toasts"
       :key="toast.id"
       :toast="toast"
-      class="gosslan-toast pointer-events-auto flex max-w-[min(92vw,32rem)] items-center gap-2 rounded-[var(--gosslan-radius-md)] border border-white/10 px-4 py-2 text-sm text-white shadow-[var(--gosslan-surface-float-shadow)] transition data-[limited]:hidden data-[swipe=move]:translate-x-[var(--reka-toast-swipe-move-x,0px)]"
+      class="gosslan-toast pointer-events-auto flex max-w-[min(92vw,32rem)] items-center gap-2 rounded-[var(--gosslan-radius-md)] border border-white/10 px-4 py-2 text-body text-white shadow-[var(--gosslan-surface-float-shadow)] transition data-[limited]:hidden data-[swipe=move]:translate-x-[var(--reka-toast-swipe-move-x,0px)]"
       :class="toast.data?.kind === 'error' ? 'bg-[var(--gosslan-danger)]' : 'bg-[var(--gosslan-hud)]'"
       @update:open="(open: boolean) => onOpenChange(toast.id, open)"
     >
@@ -70,7 +70,7 @@ function onOpenChange(id: string, open: boolean) {
       <span
         v-if="(toast.data?.count ?? 1) > 1"
         data-toast-count
-        class="shrink-0 rounded-[var(--gosslan-radius-sm)] bg-black/25 px-1.5 py-0.5 text-xs font-medium tabular-nums"
+        class="shrink-0 rounded-[var(--gosslan-radius-sm)] bg-black/25 px-1.5 py-0.5 text-meta font-medium tabular-nums"
       >×{{ toast.data!.count }}</span>
       <!-- 失败 toast 留 30s，始终给一个关闭出口；成功/信息 4.5s 自动收，不占这一格。 -->
       <ToastClose
@@ -86,7 +86,7 @@ function onOpenChange(id: string, open: boolean) {
       -->
       <ToastClose
         v-if="toast.data?.action"
-        class="ml-2 shrink-0 rounded-[var(--gosslan-radius-sm)] bg-black/25 px-2 py-0.5 text-xs font-medium hover:bg-black/35"
+        class="ml-2 shrink-0 rounded-[var(--gosslan-radius-sm)] bg-black/25 px-2 py-0.5 text-meta font-medium hover:bg-black/35"
         @click="toast.data.action.run()"
       >
         {{ toast.data.action.label }}

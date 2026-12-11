@@ -89,7 +89,7 @@ function onCustomColor(e: Event) {
           <button
             type="button"
             data-avatar-random
-            class="tap-safe mt-2 inline-flex items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)]"
+            class="tap-safe mt-2 inline-flex items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
             @click="randomize"
           >
             <Icon name="shuffle" class="h-3.5 w-3.5" :stroke-width="2" />
@@ -100,7 +100,7 @@ function onCustomColor(e: Event) {
     </template>
 
     <div data-avatar-options class="pb-2">
-      <p class="mb-1.5 text-xs font-medium text-[var(--gosslan-text-2)]">
+      <p class="mb-1.5 text-meta font-medium text-[var(--gosslan-text-2)]">
         {{ t("settings.profile.avatar.emoji") }}
       </p>
       <!-- 居中换行：最后一行不满时居中，而不是全部往左挤。
@@ -121,7 +121,7 @@ function onCustomColor(e: Event) {
         </button>
       </div>
 
-      <p class="mb-1.5 mt-4 text-xs font-medium text-[var(--gosslan-text-2)]">
+      <p class="mb-1.5 mt-4 text-meta font-medium text-[var(--gosslan-text-2)]">
         {{ t("settings.profile.avatar.color") }}
       </p>
       <div class="flex flex-wrap justify-center gap-1.5">

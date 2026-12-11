@@ -177,7 +177,7 @@ function onContentClick() {
             <div
               class="mx-auto mb-2 h-1 w-10 rounded-full bg-[var(--gosslan-border)]"
             />
-            <p v-if="title" class="px-3 pb-2 text-center text-xs text-[var(--gosslan-text-2)]">
+            <p v-if="title" class="px-3 pb-2 text-center text-meta text-[var(--gosslan-text-2)]">
               {{ title }}
             </p>
           </div>

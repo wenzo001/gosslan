@@ -19,8 +19,10 @@ import {
   installFrontendErrorReporting,
   mountAuxWindow,
 } from "@/boot/boot";
+import { bootUiScale } from "@/utils/uiScaleRuntime";
 
 installFrontendErrorReporting();
+bootUiScale();
 void mountAuxWindow(
   createWindowApp({
     // 日志窗口永远是"独立窗口"形态（自绘标题栏 + 窗口控制按钮）。

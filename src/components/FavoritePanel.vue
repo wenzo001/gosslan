@@ -710,7 +710,7 @@ async function confirmDelete() {
 
     <div
       v-if="loading"
-      class="flex flex-1 items-center justify-center gap-2 text-sm text-[var(--gosslan-text-2)]"
+      class="flex flex-1 items-center justify-center gap-2 text-body text-[var(--gosslan-text-2)]"
     >
       <Spinner size-class="h-4 w-4" decorative />
       {{ t("favorite.loading") }}
@@ -781,7 +781,7 @@ async function confirmDelete() {
                 v-for="f in FILTERS"
                 :key="f.key"
                 type="button"
-                class="tap-safe rounded-full px-2.5 py-1 text-xs transition"
+                class="tap-safe rounded-full px-2.5 py-1 text-meta transition"
                 :class="filterKind === f.key
                   ? 'border border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
                   : 'border border-transparent text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
@@ -803,7 +803,7 @@ async function confirmDelete() {
             <button
               class="flex w-full min-w-0 items-start gap-2.5 overflow-hidden px-3 py-2.5 text-left transition"
               :class="active?.id === row.f.id
-                ? 'bg-[var(--gosslan-list-active)] text-[var(--gosslan-list-active-text)]'
+                ? 'gosslan-row-selected'
                 : 'hover:bg-[var(--gosslan-list-hover)]'"
               @click="selectItem(row.f)"
               @contextmenu.prevent="openMenuAt($event, row.f)"
@@ -815,17 +815,18 @@ async function confirmDelete() {
                 <Icon :name="row.icon" class="h-4 w-4" />
               </span>
               <span class="min-w-0 max-w-full flex-1" :class="app.isMobile ? 'pr-7' : ''">
-                <span class="block max-w-full truncate text-body text-[var(--gosslan-text)]" :title="row.title">
+                <span class="block max-w-full truncate text-body" :class="active?.id === row.f.id ? '' : 'text-[var(--gosslan-text)]'" :title="row.title">
                   {{ row.title }}
                 </span>
                 <span
                   v-if="row.subtitle"
-                  class="mt-0.5 block truncate text-caption text-[var(--gosslan-text-2)]"
+                  class="mt-0.5 block truncate text-caption"
+                  :class="active?.id === row.f.id ? '' : 'text-[var(--gosslan-text-2)]'"
                   :title="row.subtitle"
                 >
                   {{ row.subtitle }}
                 </span>
-                <span class="mt-0.5 block text-caption text-[var(--gosslan-text-2)]">
+                <span class="mt-0.5 block text-caption" :class="active?.id === row.f.id ? '' : 'text-[var(--gosslan-text-2)]'">
                   {{ fmtConversationTime(row.f.favorited_at, t) }}
                   <template v-if="!row.f.available"> · {{ t("favorite.mediaGone") }}</template>
                 </span>
@@ -925,7 +926,7 @@ async function confirmDelete() {
             />
 
             <div v-else-if="active.kind === 'merge'" class="space-y-2">
-              <div class="text-xs text-[var(--gosslan-text-2)]">{{ mergeSummary(active.content) }}</div>
+              <div class="text-meta text-[var(--gosslan-text-2)]">{{ mergeSummary(active.content) }}</div>
               <div class="space-y-1.5">
                 <div v-for="(it, i) in activeMergeItems" :key="i" class="space-y-0.5">
                   <div class="text-caption text-[var(--gosslan-text-2)]">{{ it.sender }}</div>
@@ -1068,14 +1069,14 @@ async function confirmDelete() {
           </div>
         </div>
         </Transition>
-        <div v-if="!active" class="hidden flex-1 items-center justify-center text-xs text-[var(--gosslan-text-2)] desktop:sm:flex">
+        <div v-if="!active" class="hidden flex-1 items-center justify-center text-meta text-[var(--gosslan-text-2)] desktop:sm:flex">
           {{ t("favorite.pickOne") }}
         </div>
       </div>
 
       <!-- 删除二次确认（内联块，不再叠一个 Dialog） -->
       <div v-if="pendingDelete" class="m-3 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] p-3">
-        <p class="text-sm leading-relaxed text-[var(--gosslan-text)]">
+        <p class="text-body leading-relaxed text-[var(--gosslan-text)]">
           {{ t("favorite.deleteConfirm") }}
         </p>
         <div class="mt-3 flex justify-end gap-2">

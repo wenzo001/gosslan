@@ -1194,7 +1194,7 @@ function onResizeEnd() {
               <SelfAvatar class="h-14 w-14 shrink-0 rounded-full" />
               <div class="flex min-w-0 flex-1 flex-col">
                 <span class="truncate text-base font-medium" :title="app.device?.nickname || app.device?.device_id || t('nav.me')">{{ app.device?.nickname || app.device?.device_id || t("nav.me") }}</span>
-                <span class="truncate text-xs text-[var(--gosslan-text-2)]" :title="app.device?.device_id">{{ app.device?.device_id || "" }}</span>
+                <span class="truncate text-meta text-[var(--gosslan-text-2)]" :title="app.device?.device_id">{{ app.device?.device_id || "" }}</span>
               </div>
             </button>
             <!-- 菜单列表。不再重复放「资料」：上方头像本身已是资料入口（用户 2026-09-20）。
@@ -1203,7 +1203,7 @@ function onResizeEnd() {
             <div class="flex flex-col">
               <button class="flex items-center gap-3 px-4 py-3.5 text-left transition hover:bg-[var(--gosslan-list-hover)]" @click="openSettings()">
                 <Icon name="settings" class="h-5 w-5 text-[var(--gosslan-text-2)]" />
-                <span class="flex-1 text-sm">{{ t("nav.settings") }}</span>
+                <span class="flex-1 text-body">{{ t("nav.settings") }}</span>
               </button>
               <!-- 行间内缩分隔线（从文本列起 = px-4 + 20 图标 + gap-3 = 48px ⇒ ml-12），
                    与聊天/通讯录列表同款；末行不加。
@@ -1213,17 +1213,17 @@ function onResizeEnd() {
               <!-- 网络拓扑（2026-11-10 用户）：可视化自己 / 直连 / 中转 / 好友关系。 -->
               <button class="flex items-center gap-3 px-4 py-3.5 text-left transition hover:bg-[var(--gosslan-list-hover)]" @click="topologyOpen = true">
                 <Icon name="network" class="h-5 w-5 text-[var(--gosslan-text-2)]" />
-                <span class="flex-1 text-sm">{{ t("topology.title") }}</span>
+                <span class="flex-1 text-body">{{ t("topology.title") }}</span>
               </button>
               <div class="ml-12 h-px shrink-0 bg-[var(--gosslan-divider)]"></div>
               <button class="flex items-center gap-3 px-4 py-3.5 text-left transition hover:bg-[var(--gosslan-list-hover)]" @click="openMobileLinks">
                 <NavIcon name="links" variant="rail" class="text-[var(--gosslan-text-2)]" />
-                <span class="flex-1 text-sm">{{ t("nav.links") }}</span>
+                <span class="flex-1 text-body">{{ t("nav.links") }}</span>
               </button>
               <div class="ml-12 h-px shrink-0 bg-[var(--gosslan-divider)]"></div>
               <button class="flex items-center gap-3 px-4 py-3.5 text-left transition hover:bg-[var(--gosslan-list-hover)]" @click="openLogs()">
                 <Icon name="scroll-text" class="h-5 w-5 text-[var(--gosslan-text-2)]" />
-                <span class="flex-1 text-sm">{{ t("nav.logs") }}</span>
+                <span class="flex-1 text-body">{{ t("nav.logs") }}</span>
               </button>
             </div>
           </div></OverlayScroll>
@@ -1241,7 +1241,7 @@ function onResizeEnd() {
           v-else-if="!app.isMobile && isLinksView"
           class="flex h-full select-none flex-col items-center justify-center text-[var(--gosslan-text-2)]"
         >
-          <div class="max-w-[280px] text-center text-xs leading-relaxed opacity-70">
+          <div class="max-w-[280px] text-center text-meta leading-relaxed opacity-70">
             {{ t("layout.linksHint") }}
           </div>
         </div>
@@ -1309,7 +1309,7 @@ function onResizeEnd() {
                 <Icon name="plus" class="h-4 w-4" />
                 {{ t("common.addFriend") }}
               </PrimaryBtn>
-              <div class="text-xs opacity-70">{{ t("layout.contactHint") }}</div>
+              <div class="text-meta opacity-70">{{ t("layout.contactHint") }}</div>
             </template>
             <template v-else>
               <PrimaryBtn
@@ -1324,7 +1324,7 @@ function onResizeEnd() {
                 <Icon name="plus" class="h-4 w-4" />
                 {{ t("common.addFriend") }}
               </PrimaryBtn>
-              <div class="text-xs opacity-70">
+              <div class="text-meta opacity-70">
                 {{
                   chat.friends.length
                     ? t("conv.emptyHintHasFriends")

@@ -33,8 +33,8 @@ export default {
        */
       fontSize: {
         micro: ["11px", { lineHeight: "inherit" }],
-        caption: ["11px", { lineHeight: "inherit" }],
-        meta: ["12px", { lineHeight: "inherit" }],
+        caption: ["11px", { lineHeight: "16px" }],
+        meta: ["12px", { lineHeight: "16px" }],
         // 2026-11-06 对稿：画板 `DesktopChats .rprev` / 空态说明是 12.5px，之前被并进
         // meta(12) 当"半像素不重要"。它和 12px 的差别在**一行预览**上看得出来，补成独立档。
         fine: ["12.5px", { lineHeight: "inherit" }],
@@ -42,7 +42,7 @@ export default {
         small: ["13px", { lineHeight: "inherit" }],
         // 2026-11-06 对稿：画板 Foundations 的正文样本是 14/20，`--gosslan-text-body`
         // 也已经是 14px；这里曾是 13px，生产码里 `text-body` 与 `text-sm`(14) 并行两档。
-        body: ["14px", { lineHeight: "inherit" }],
+        body: ["14px", { lineHeight: "20px" }],
         emphasis: ["14px", { lineHeight: "inherit" }],
         // 桌面列表行姓名：画板 DesktopChats `.rname` 14.5/19（移动端 `.rname` 是 15/20，
         // 用 title 档）。之前统一按 body(14) 渲染，桌面行名比画板小 0.5px。

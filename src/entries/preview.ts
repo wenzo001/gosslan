@@ -13,7 +13,9 @@ import {
   installFrontendErrorReporting,
   mountAuxWindow,
 } from "@/boot/boot";
+import { bootUiScale } from "@/utils/uiScaleRuntime";
 
 installFrontendErrorReporting();
+bootUiScale();
 
 void mountAuxWindow(createWindowApp(PreviewWindow), () => useAppStore().init());

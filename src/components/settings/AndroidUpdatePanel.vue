@@ -155,7 +155,7 @@ const downloadLabel = computed(() =>
   <div class="settings-card-row">
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
-        <p class="text-sm text-[var(--gosslan-text)]">
+        <p class="text-body text-[var(--gosslan-text)]">
           {{ t("settings.updates.current", { version: state.currentVersion }) }}
         </p>
         <p
@@ -169,7 +169,7 @@ const downloadLabel = computed(() =>
       <button
         v-if="canCheck"
         type="button"
-        class="tap-safe inline-flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        class="tap-safe inline-flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
         :disabled="state.phase === 'checking'"
         @click="emit('check')"
       >
@@ -182,7 +182,7 @@ const downloadLabel = computed(() =>
       v-if="showCard"
       class="settings-card-inset mt-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-bg)]"
     >
-      <p class="text-sm font-medium text-[var(--gosslan-text)]">
+      <p class="text-body font-medium text-[var(--gosslan-text)]">
         {{ t("settings.updates.available", { version: state.info?.version ?? "" }) }}
       </p>
       <p v-if="state.info?.size" class="mt-0.5 text-caption tabular-nums text-[var(--gosslan-text-2)]">
@@ -243,7 +243,7 @@ const downloadLabel = computed(() =>
         </p>
         <button
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
           @click="emit('permission')"
         >
           {{ t("settings.androidUpdate.permissionAction") }}
@@ -263,7 +263,7 @@ const downloadLabel = computed(() =>
         <button
           v-if="state.phase === 'available'"
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-xs text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
           @click="emit('download')"
         >
           {{ downloadLabel }}
@@ -271,7 +271,7 @@ const downloadLabel = computed(() =>
         <button
           v-if="state.phase === 'downloading'"
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
           @click="emit('cancel')"
         >
           {{ t("settings.updates.cancel") }}
@@ -279,7 +279,7 @@ const downloadLabel = computed(() =>
         <button
           v-if="state.phase === 'ready'"
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-xs text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
           @click="confirming = true"
         >
           {{ t("settings.androidUpdate.install") }}
@@ -288,7 +288,7 @@ const downloadLabel = computed(() =>
         <button
           v-if="state.phase === 'failed' && state.retry"
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-xs text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
           @click="emit('retry')"
         >
           {{ t("settings.updates.retry") }}
@@ -296,7 +296,7 @@ const downloadLabel = computed(() =>
         <button
           v-if="state.phase !== 'downloading' && state.phase !== 'verifying'"
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
           @click="emit('dismiss')"
         >
           {{ t("settings.updates.later") }}
@@ -317,13 +317,13 @@ const downloadLabel = computed(() =>
       @cancel="confirming = false"
       @confirm="onConfirm"
     >
-      <p v-if="confirmError" class="text-sm leading-relaxed text-[var(--gosslan-text)]" role="alert">
+      <p v-if="confirmError" class="text-body leading-relaxed text-[var(--gosslan-text)]" role="alert">
         {{ confirmError }}
       </p>
-      <p v-else class="text-sm leading-relaxed text-[var(--gosslan-text)]">
+      <p v-else class="text-body leading-relaxed text-[var(--gosslan-text)]">
         {{ t("settings.androidUpdate.confirmInstall") }}
       </p>
-      <p class="text-xs text-[var(--gosslan-text-2)]">{{ t("settings.androidUpdate.confirmNote") }}</p>
+      <p class="text-meta text-[var(--gosslan-text-2)]">{{ t("settings.androidUpdate.confirmNote") }}</p>
     </ConfirmDialog>
   </div>
 </template>

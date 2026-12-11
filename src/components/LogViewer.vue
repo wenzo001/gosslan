@@ -883,11 +883,11 @@ function close() {
   <Transition v-else name="page-slide">
     <MobilePageFrame mode="overlay" :scroll="false" :title="t('logs.title')" @back="close">
       <template #actions>
-        <span class="shrink-0 text-xs text-[var(--gosslan-text-2)]">
+        <span class="shrink-0 text-meta text-[var(--gosslan-text-2)]">
           {{ t("logs.count", { n: logs.length }) }}
         </span>
         <button
-          class="tap-safe flex h-8 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] px-2 text-xs transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe flex h-8 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] px-2 text-meta transition hover:bg-[var(--gosslan-hover)]"
           :class="autoRefresh ? 'text-[var(--gosslan-accent-ink)]' : 'text-[var(--gosslan-text-2)]'"
           :title="t('logs.autoRefresh')"
           :aria-label="t('logs.autoRefresh')"
@@ -899,7 +899,7 @@ function close() {
           <span class="hidden sm:inline">{{ t("logs.autoRefresh") }}</span>
         </button>
         <button
-          class="tap-safe flex h-8 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] px-2 text-xs text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe flex h-8 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] px-2 text-meta text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
           :title="t('logs.refresh')"
           :aria-label="t('logs.refresh')"
           @click="load"
@@ -908,7 +908,7 @@ function close() {
           <span class="hidden sm:inline">{{ t("logs.refresh") }}</span>
         </button>
         <button
-          class="tap-safe flex h-8 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] px-2 text-xs transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe flex h-8 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] px-2 text-meta transition hover:bg-[var(--gosslan-hover)]"
           :class="confirmClear ? 'text-[var(--gosslan-danger-ink)]' : 'text-[var(--gosslan-text-2)]'"
           :title="t('logs.clear')"
           :aria-label="t('logs.clear')"
@@ -921,7 +921,7 @@ function close() {
           {{ copied ? t("logs.copied") : confirmClear ? t("logs.clearConfirm") : "" }}
         </span>
         <button
-          class="tap-safe flex h-8 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] px-2 text-xs transition"
+          class="tap-safe flex h-8 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] px-2 text-meta transition"
           :class="copied ? 'bg-[var(--gosslan-success-solid)] text-[var(--gosslan-on-primary)]' : 'bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)] hover:bg-[var(--gosslan-primary-hover)]'"
           :title="t('logs.copy')"
           :aria-label="t('logs.copy')"
@@ -996,7 +996,7 @@ function close() {
           :placeholder="t('logs.filterPlaceholder')"
           :aria-label="t('logs.filter')"
         />
-        <span v-if="trimmedFilter" class="shrink-0 text-xs text-[var(--gosslan-text-2)]">
+        <span v-if="trimmedFilter" class="shrink-0 text-meta text-[var(--gosslan-text-2)]">
           {{ t("logs.filterCount", { n: mergedRows.length, total: logs.length }) }}
         </span>
         <button

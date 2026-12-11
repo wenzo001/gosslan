@@ -743,7 +743,7 @@ function showSender(group: ChatSearchGroup): boolean {
           </button>
           <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
         </template>
-        <p v-if="!keyword.trim()" class="px-3 py-6 text-center text-xs text-[var(--gosslan-text-2)]">
+        <p v-if="!keyword.trim()" class="px-3 py-6 text-center text-meta text-[var(--gosslan-text-2)]">
           {{ t("search.hint") }}
         </p>
         <!-- 搜索中：用户反馈「感觉显示得比较慢、当前状态没有提示」——
@@ -779,22 +779,23 @@ function showSender(group: ChatSearchGroup): boolean {
           :key="g.conv_id"
           class="flex items-start gap-2.5 px-3 py-2.5 text-left transition"
           :class="activeGroup?.conv_id === g.conv_id
-            ? 'bg-[var(--gosslan-list-active)]'
+            ? 'gosslan-row-selected'
             : 'hover:bg-[var(--gosslan-list-hover)]'"
           @click="activeConvId = g.conv_id"
         >
           <MessageAvatar :id="g.conv_id" :name="g.name" :avatar="g.avatar" />
           <span class="min-w-0 flex-1">
             <span class="flex items-baseline gap-2">
-              <span class="min-w-0 flex-1 truncate text-body font-medium text-[var(--gosslan-text)]" :title="g.name">{{ g.name }}</span>
-              <span class="shrink-0 text-caption text-[var(--gosslan-text-2)]">{{ fmtTimeDivider(g.latest_ts, t, currentLocale()) }}</span>
+              <span class="min-w-0 flex-1 truncate text-body font-medium" :class="activeGroup?.conv_id === g.conv_id ? '' : 'text-[var(--gosslan-text)]'" :title="g.name">{{ g.name }}</span>
+              <span class="shrink-0 text-caption" :class="activeGroup?.conv_id === g.conv_id ? '' : 'text-[var(--gosslan-text-2)]'">{{ fmtTimeDivider(g.latest_ts, t, currentLocale()) }}</span>
             </span>
             <span
-              class="mt-0.5 block truncate text-xs text-[var(--gosslan-text-2)]"
+              class="mt-0.5 block truncate text-meta"
+              :class="activeGroup?.conv_id === g.conv_id ? '' : 'text-[var(--gosslan-text-2)]'"
               :title="cellText(g.messages[0])"
               v-html="highlightText(hitSnippet(cellText(g.messages[0]), keyword), keyword)"
             ></span>
-            <span class="mt-0.5 block text-caption text-[var(--gosslan-text-2)]">
+            <span class="mt-0.5 block text-caption" :class="activeGroup?.conv_id === g.conv_id ? '' : 'text-[var(--gosslan-text-2)]'">
               {{ t("search.groupCount", { n: g.total }) }}
             </span>
           </span>
@@ -858,7 +859,7 @@ function showSender(group: ChatSearchGroup): boolean {
               <div class="flex items-baseline gap-2">
                 <span
                   v-if="activeGroup && showSender(activeGroup)"
-                  class="min-w-0 truncate text-xs text-[var(--gosslan-text-2)]"
+                  class="min-w-0 truncate text-meta text-[var(--gosslan-text-2)]"
                   :title="m.sender_name"
                 >
                   {{ m.sender_name }}

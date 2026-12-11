@@ -202,6 +202,7 @@ export function createWindowApp(root: Component): App {
   };
   app.use(createPinia());
   app.directive("press-ripple", vPressRipple);
+  installWindowFocusState();
   // 异步查询缓存（每个窗口一份 QueryClient：窗口之间本来就不共享内存）。
   // · retry 1 + retryDelay 0：本地 IPC 抖动重试一次，不让用户等退避；
   // · refetchOnWindowFocus false：切回窗口不额外打 IPC（实时事件另有订阅）；
@@ -227,6 +228,23 @@ export function revealMainWindow() {
   void api.focusWindow().catch(() => {
     /* 非 Tauri 环境（纯 vite dev）会 reject，忽略即可 */
   });
+}
+
+/**
+ * 窗口聚焦状态：macOS 的列表选中行在**窗口失焦**时退回中性灰（HIG Focus and selection）。
+ *
+ * 挂在 <html> 的 `app-window-inactive` 上，由 style.css 的 `.gosslan-row-selected` 消费；
+ * 所有窗口（主窗 / 设置 / 日志 / 待办 / 预览）都走 `createWindowApp`，只装一次。
+ * 主窗口是 `visible:false` 创建、随后由前端 focus 的：初始 `hasFocus()` 可能为 false，
+ * 随后的 focus 事件会把状态纠正回来，所以这里不和启动时序赌。
+ */
+export function installWindowFocusState() {
+  const sync = () => {
+    document.documentElement.classList.toggle("app-window-inactive", !document.hasFocus());
+  };
+  window.addEventListener("focus", sync);
+  window.addEventListener("blur", sync);
+  sync();
 }
 
 /** 主窗口：外壳挂载即可交互，骨架在 routeReady 撤除，不再等全量历史。 */

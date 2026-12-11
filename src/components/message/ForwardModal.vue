@@ -105,7 +105,7 @@ const kindLabel = computed(() => KIND_LABELS[props.kind] ?? t("msg.message"));
   <BaseModal :open="open" :title="t('msg.forwardTo')" @close="emit('close')">
     <div class="space-y-3">
       <!-- 引用预览：多选时换成"已选 N 条"（逐条内容不适合塞进一行预览） -->
-      <div class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-2 text-xs text-[var(--gosslan-text-2)]">
+      <div class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-2 text-meta text-[var(--gosslan-text-2)]">
         <template v-if="multi">
           <span class="align-middle">{{ t("multi.forwardPreview", { n: props.count ?? 0 }) }}</span>
         </template>
@@ -144,11 +144,11 @@ const kindLabel = computed(() => KIND_LABELS[props.kind] ?? t("msg.message"));
         >
           <span
             v-if="c.kind === 'group'"
-            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--gosslan-avatar-radius)] bg-[var(--gosslan-rail-active)] text-xs text-[var(--gosslan-text-2)]"
+            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--gosslan-avatar-radius)] bg-[var(--gosslan-rail-active)] text-meta text-[var(--gosslan-text-2)]"
           >
             {{ t("common.group") }}
           </span>
-          <AvatarBox v-else class="h-9 w-9 shrink-0 text-sm" :id="c.id" :src="c.avatar" />
+          <AvatarBox v-else class="h-9 w-9 shrink-0 text-body" :id="c.id" :src="c.avatar" />
           <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="c.name">{{ c.name }}</span>
         </button>
         <StateBlock v-if="filtered.length === 0" kind="empty" compact :title="t('msg.noMatch')" />

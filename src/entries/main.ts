@@ -20,6 +20,8 @@ async function bootMainWindow() {
     ]);
     const app = boot.createWindowApp(appMod.default);
     app.use(routerMod.mainRouter);
+    // 界面缩放：主窗口先按存储档位应用（其它窗口各自入口同口径）。
+    void import("@/utils/uiScaleRuntime").then((m) => m.bootUiScale());
     await boot.mountMainWindow(app);
     try {
       const [updaterMod, scheduleMod] = await Promise.all([

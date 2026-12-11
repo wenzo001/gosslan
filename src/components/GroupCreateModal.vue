@@ -83,12 +83,12 @@ async function create() {
   <BaseModal :open="open" :title="t('group.create.title')" @close="emit('close')">
     <div class="mb-4">
       <div class="mb-1.5 flex items-baseline justify-between gap-2">
-        <span class="text-sm">{{ t("group.name") }}</span>
+        <span class="text-body">{{ t("group.name") }}</span>
         <CharCounter :text="name" :max="MAX_GROUP_NAME_CHARS" />
       </div>
       <input
         v-model="name"
-        class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
+        class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
         :placeholder="t('group.namePlaceholder')"
         :maxlength="MAX_GROUP_NAME_CHARS"
         enterkeyhint="done"
@@ -98,7 +98,7 @@ async function create() {
       />
     </div>
 
-    <div class="mb-1.5 text-sm">{{ t("group.selectMembers") }}</div>
+    <div class="mb-1.5 text-body">{{ t("group.selectMembers") }}</div>
     <OverlayScroll class="max-h-56">
       <!-- 选择行必须是**真按钮**：`div @click` 触屏/鼠标能用，键盘 Tab 不到、回车没反应，
            读屏也只会念成一段普通文本。`aria-pressed` 表达"选中/未选中"开关语义。 -->
@@ -117,8 +117,8 @@ async function create() {
           <Icon name="check" v-if="selected.includes(f.device_id)" class="h-3 w-3 text-[var(--gosslan-on-primary)]" />
         </div>
         <AvatarBox class="h-8 w-8" :id="f.device_id" :src="f.avatar" />
-        <span class="flex-1 text-sm">{{ f.nickname }}</span>
-        <span class="text-xs text-[var(--gosslan-text-2)]">{{ f.online ? t("common.online") : t("common.offline") }}</span>
+        <span class="flex-1 text-body">{{ f.nickname }}</span>
+        <span class="text-meta text-[var(--gosslan-text-2)]">{{ f.online ? t("common.online") : t("common.offline") }}</span>
       </button>
       <StateBlock v-if="chat.friends.length === 0" kind="empty" compact :title="t('group.noFriends')" />
     </OverlayScroll>

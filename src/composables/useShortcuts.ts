@@ -4,6 +4,7 @@ import { isMac } from "@/utils/platform";
 import { matchAppShortcut } from "@/utils/shortcuts";
 import { useAppStore } from "@/stores/useAppStore";
 import { CHAT_FONT_SIZES } from "@/utils/chatStyle";
+import { resetUiScale, stepUiScaleBy } from "@/utils/uiScaleRuntime";
 
 /**
  * 应用级键盘快捷键。
@@ -18,8 +19,8 @@ import { CHAT_FONT_SIZES } from "@/utils/chatStyle";
  *   —— 触发的是**应用级动作**而不是直接改组件状态，与原生菜单走同一条路径；
  *   —— 命中判定抽成 `matchAppShortcut` 纯函数（见 utils/shortcuts.ts），
  *      这里只负责「翻译按键 → 动作」并 dispatch；
- *   —— ⌘/Ctrl + "=" / "-" 调整消息字号（Dynamic Type 精神，三档 小/标准/大），
- *      直接改 store 而非走事件（它是连续微调、无需跨组件协作）。
+ *   —— ⌘/Ctrl + "=" / "-" / "0" 是**标准界面缩放**（Apple/浏览器口径，90–200%，全窗口）。
+ *      聊天消息字号退到 ⌘/Ctrl + ⌥(Option) + "=" / "-"（它只影响消息内容，不是界面缩放）。
  */
 
 export function useShortcuts() {
@@ -35,17 +36,34 @@ export function useShortcuts() {
 
   function onKeydown(e: KeyboardEvent) {
     const mod = isMac ? e.metaKey : e.ctrlKey;
-    if (!mod || e.altKey || e.isComposing) return;
+    if (!mod || e.isComposing) return;
 
-    // ⌘/Ctrl + "="（含 Shift 出的 "+"）放大、"-" 缩小消息字号
-    if (!e.shiftKey && e.key === "=") {
-      e.preventDefault();
-      shiftFontSize(1);
+    // ⌘/Ctrl + ⌥ = 聊天消息字号（动态字体精神；只影响消息文本，不影响整个界面）。
+    if (e.altKey) {
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        shiftFontSize(1);
+      } else if (e.key === "-") {
+        e.preventDefault();
+        shiftFontSize(-1);
+      }
       return;
     }
-    if (!e.shiftKey && e.key === "-") {
+
+    // ⌘/Ctrl + "=" / "-" / "0" = 标准界面缩放（与浏览器/Safari 同语义）。
+    if (e.key === "0" && !e.shiftKey) {
       e.preventDefault();
-      shiftFontSize(-1);
+      resetUiScale();
+      return;
+    }
+    if (e.key === "=" || e.key === "+") {
+      e.preventDefault();
+      stepUiScaleBy(1);
+      return;
+    }
+    if (e.key === "-") {
+      e.preventDefault();
+      stepUiScaleBy(-1);
       return;
     }
 

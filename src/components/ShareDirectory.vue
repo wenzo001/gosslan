@@ -573,7 +573,7 @@ async function download(e: ShareEntry) {
 <template>
   <BaseModal :open="open" :title="t('share.title', { name: friendName() })" width="max-w-lg" @close="emit('close')">
     <div class="mb-2 flex items-center justify-between">
-      <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("share.desc") }}</span>
+      <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("share.desc") }}</span>
       <button
         class="tap-safe flex h-7 w-7 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-40"
         :disabled="!peerOnline"
@@ -601,8 +601,8 @@ async function download(e: ShareEntry) {
     </div>
 
     <div class="mb-2 flex gap-2" role="tablist" :aria-label="t('share.history')">
-      <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-xs hover:bg-[var(--gosslan-hover)]" :class="historyRole === 'owner' ? 'bg-[var(--gosslan-hover)]' : ''" @click="historyRole = 'owner'">{{ t("share.historyOwner") }}</button>
-      <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-xs hover:bg-[var(--gosslan-hover)]" :class="historyRole === 'downloader' ? 'bg-[var(--gosslan-hover)]' : ''" @click="historyRole = 'downloader'">{{ t("share.historyDownloader") }}</button>
+      <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-meta hover:bg-[var(--gosslan-hover)]" :class="historyRole === 'owner' ? 'bg-[var(--gosslan-hover)]' : ''" @click="historyRole = 'owner'">{{ t("share.historyOwner") }}</button>
+      <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-meta hover:bg-[var(--gosslan-hover)]" :class="historyRole === 'downloader' ? 'bg-[var(--gosslan-hover)]' : ''" @click="historyRole = 'downloader'">{{ t("share.historyDownloader") }}</button>
     </div>
     <div class="mb-2 flex gap-2">
       <SettingsSelect
@@ -612,20 +612,20 @@ async function download(e: ShareEntry) {
         trigger-class="min-w-0 flex-1"
         class="min-w-0 flex-1"
       />
-      <input v-model="historyQuery" class="h-9 min-w-0 flex-1 rounded-[var(--gosslan-radius-sm)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-xs" :placeholder="t('share.filterPath')" :aria-label="t('share.filterPath')" />
+      <input v-model="historyQuery" class="h-9 min-w-0 flex-1 rounded-[var(--gosslan-radius-sm)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-meta" :placeholder="t('share.filterPath')" :aria-label="t('share.filterPath')" />
     </div>
-    <div v-if="historyLoading" class="py-1 text-xs text-[var(--gosslan-text-2)]">{{ t("share.loading") }}</div>
-    <div v-if="historyError" class="py-2 text-xs text-[var(--gosslan-danger-ink)]" role="alert">
+    <div v-if="historyLoading" class="py-1 text-meta text-[var(--gosslan-text-2)]">{{ t("share.loading") }}</div>
+    <div v-if="historyError" class="py-2 text-meta text-[var(--gosslan-danger-ink)]" role="alert">
       {{ t("errors.toastJoined", { prefix: t("share.historyLoadFail"), detail: historyError }) }}
     </div>
-    <div v-if="pendingHistoryDelete" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-xs" role="alert">
+    <div v-if="pendingHistoryDelete" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="alert">
       <div class="mb-1 font-medium">{{ t("share.historyDeleteTitle") }}</div>
       <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.historyDeleteBody", { path: pendingHistoryDelete.rootPath || "/" }) }}</p>
       <DangerBtn size="xs" class="mr-2" :disabled="historyDeleting" @click="confirmRemoveHistory">{{ t("share.historyDeleteConfirm") }}</DangerBtn>
       <SecondaryBtn size="xs" :disabled="historyDeleting" @click="cancelRemoveHistory">{{ t("common.cancel") }}</SecondaryBtn>
     </div>
-    <div v-if="!historyLoading && !historyError && history.length === 0" class="py-2 text-xs text-[var(--gosslan-text-2)]">{{ t("share.historyEmpty") }}</div>
-    <div v-for="event in history" :key="event.eventId" class="border-b border-[var(--gosslan-border)] py-2 text-xs">
+    <div v-if="!historyLoading && !historyError && history.length === 0" class="py-2 text-meta text-[var(--gosslan-text-2)]">{{ t("share.historyEmpty") }}</div>
+    <div v-for="event in history" :key="event.eventId" class="border-b border-[var(--gosslan-border)] py-2 text-meta">
       <div class="flex items-center gap-2">
         <div class="min-w-0 flex-1">
           <div class="truncate" :title="event.rootPath">{{ event.rootPath || "/" }}</div>
@@ -650,12 +650,12 @@ async function download(e: ShareEntry) {
       </div>
     </div>
 
-    <div v-if="showPrivacy" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-xs" role="dialog" :aria-label="t('share.privacyTitle')">
+    <div v-if="showPrivacy" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="dialog" :aria-label="t('share.privacyTitle')">
       <div class="mb-1 font-medium">{{ t("share.privacyTitle") }}</div>
       <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.privacyBody") }}</p>
       <PrimaryBtn size="xs" @click="acknowledgePrivacy">{{ t("share.privacyAccept") }}</PrimaryBtn>
     </div>
-    <div v-if="archivePlan" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-xs" role="region" :aria-label="t('share.archiveTitle')">
+    <div v-if="archivePlan" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="region" :aria-label="t('share.archiveTitle')">
       <template v-if="archivePlan.status === 'complete'">
         <div class="mb-1 font-medium">{{ t("share.archiveConfirmTitle") }}</div>
         <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.archiveSummary", { count: archivePlan.fileCount, size: formatBytes(archivePlan.totalBytes) }) }}</p>
@@ -686,7 +686,7 @@ async function download(e: ShareEntry) {
     <div
       v-if="archiveDestination"
       data-share-archive-progress
-      class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] p-3 text-xs"
+      class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] p-3 text-meta"
       role="status"
     >
       <div class="mb-1 flex items-center justify-between gap-2">
@@ -769,7 +769,7 @@ async function download(e: ShareEntry) {
           <Icon name="folder" class="h-4 w-4 shrink-0 text-[var(--gosslan-warning-ink)]" />
           <button
             type="button"
-            class="min-w-0 flex-1 truncate text-left text-sm"
+            class="min-w-0 flex-1 truncate text-left text-body"
             :title="dirErrors[e.path] || e.name"
             @click="hasChild(e.path) ? toggleDir(e.path) : undefined"
           >{{ e.name }}</button>
@@ -803,7 +803,7 @@ async function download(e: ShareEntry) {
         </template>
         <template v-else>
           <span class="w-6 shrink-0" aria-hidden="true"></span>
-          <span class="min-w-0 flex-1 truncate text-sm" :title="e.name">{{ e.name }}</span>
+          <span class="min-w-0 flex-1 truncate text-body" :title="e.name">{{ e.name }}</span>
           <span class="shrink-0 text-caption text-[var(--gosslan-text-2)]">{{ formatBytes(e.size) }}</span>
           <button
             type="button"

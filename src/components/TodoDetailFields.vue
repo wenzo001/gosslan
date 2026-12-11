@@ -354,7 +354,7 @@ function submitReply() {
     <!-- 认领：只在这一格出现 —— 需求 + 自己还不在名单里（+ 本群成员，由 canClaim 判）。
          按下之后走的是"改指派人"那条既有命令，不新增接口，也不新增一次同步。 -->
     <div v-if="canClaim" class="flex items-center justify-between gap-2">
-      <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("todo.claimHint") }}</span>
+      <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("todo.claimHint") }}</span>
       <button
         type="button"
         class="tap-safe inline-flex h-7 items-center gap-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-primary)] px-2.5 text-meta text-[var(--gosslan-accent-ink)] transition hover:opacity-80"
@@ -401,7 +401,7 @@ function submitReply() {
     <!-- 关联任务（用户 2026-11-13）：来源 + 被关联任务各自独立管理，这里只做溯源与导航。 -->
     <div class="space-y-1.5">
       <div class="flex items-center justify-between gap-2">
-        <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("todo.linkedTitle") }}</span>
+        <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("todo.linkedTitle") }}</span>
         <button
           type="button"
           class="tap-safe inline-flex items-center gap-1 rounded-[var(--gosslan-radius-md)] px-2 py-1 text-meta text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
@@ -440,7 +440,7 @@ function submitReply() {
     <!-- 图片：点缩略图看大图（交给全局那一份预览实例，见 script 里的说明）。
          用户 2026-11-20：图要摆在描述**上方** —— 先看图再读字，与聊天里的顺序一致。 -->
     <div v-if="item.images.length">
-      <div class="mb-1.5 text-xs text-[var(--gosslan-text-2)]">{{ t("todo.imagesLabel") }}</div>
+      <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("todo.imagesLabel") }}</div>
       <div class="flex flex-wrap gap-1.5">
         <TodoImageThumb
           v-for="(img, i) in item.images"
@@ -454,7 +454,7 @@ function submitReply() {
 
     <!-- 描述（全文，不截断） -->
     <div>
-      <div class="mb-1.5 text-xs text-[var(--gosslan-text-2)]">{{ t("todo.description") }}</div>
+      <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("todo.description") }}</div>
       <p
         v-if="item.description"
         class="gosslan-selectable whitespace-pre-wrap break-words text-meta leading-relaxed text-[var(--gosslan-text)]"
@@ -481,7 +481,7 @@ function submitReply() {
 
     <!-- 任务回复（用户 2026-11-13）：平铺楼层（旧→新），"谁回复谁"只引用一层，不嵌套渲染。 -->
     <div class="border-t border-[var(--gosslan-divider)] pt-3">
-      <div class="mb-1.5 text-xs text-[var(--gosslan-text-2)]">
+      <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">
         {{ t("todo.repliesTitle") }}<span v-if="repliesList.length">{{ t("todo.repliesCount", { n: repliesList.length }) }}</span>
       </div>
       <ul v-if="repliesList.length" class="gosslan-selectable space-y-2.5">
@@ -500,7 +500,7 @@ function submitReply() {
             <button
               v-if="canReply"
               type="button"
-              class="ml-auto shrink-0 text-xs text-[var(--gosslan-accent-ink)] transition hover:opacity-80"
+              class="ml-auto shrink-0 text-meta text-[var(--gosslan-accent-ink)] transition hover:opacity-80"
               @click="startReplyTo(r.replyId)"
             >
               {{ t("todo.replyAction") }}
@@ -513,7 +513,7 @@ function submitReply() {
 
       <!-- 回复输入：任意群成员可回；回复某条回复时顶部显示"回复 @X"，可取消。 -->
       <div v-if="canReply" class="mt-2.5 space-y-1.5">
-        <div v-if="replyTarget" class="flex items-center gap-2 text-xs text-[var(--gosslan-text-2)]">
+        <div v-if="replyTarget" class="flex items-center gap-2 text-meta text-[var(--gosslan-text-2)]">
           <span>{{ t("todo.replyingTo", { name: replyTargetAuthor }) }}</span>
           <button
             type="button"
@@ -529,7 +529,7 @@ function submitReply() {
             v-model="replyDraft"
             rows="2"
             :maxlength="MAX_TODO_REPLY_CHARS"
-            class="gosslan-selectable w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
+            class="gosslan-selectable w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
             :placeholder="t('todo.replyPlaceholder')"
             @keydown.meta.enter.prevent="ime.enter(submitReply, $event)"
             @keydown.ctrl.enter.prevent="ime.enter(submitReply, $event)"
@@ -538,7 +538,7 @@ function submitReply() {
           ></textarea>
           <button
             type="button"
-            class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-2 text-sm text-[var(--gosslan-on-primary)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+            class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-2 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
             :disabled="!replyDraft.trim() || replySending"
             @click="submitReply"
           >
@@ -555,7 +555,7 @@ function submitReply() {
          ⚠️ 这里**不写** `max-h-*` + `overflow-y-auto`（用户 2026-10-14：「操作记录不要在内置滚动条」）：
          这块滚动交给宿主自己的滚动区，再套一条就成"外层一条、里面一条"。 -->
     <div v-if="historyEntries.length" class="border-t border-[var(--gosslan-divider)] pt-3">
-      <div class="mb-1.5 text-xs text-[var(--gosslan-text-2)]">{{ t("todo.history.sectionTitle") }}</div>
+      <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("todo.history.sectionTitle") }}</div>
       <ul class="gosslan-selectable space-y-1">
         <li
           v-for="(entry, i) in [...historyEntries].reverse()"

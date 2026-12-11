@@ -1766,7 +1766,7 @@ watch(
          fullscreen 才补，卡片弹窗/独立窗口里就会比列表少这 16px（用户 2026-11-07：
          「标题/按钮/列表左右不对齐」）。同一条基线分形态写两套，本身就是错。 -->
     <div class="flex items-center justify-between gap-2 px-[var(--gosslan-scroll-inset)] pb-2">
-      <div class="min-w-0 flex-1 truncate text-xs text-[var(--gosslan-text-2)]" :title="t('todo.title')">
+      <div class="min-w-0 flex-1 truncate text-meta text-[var(--gosslan-text-2)]" :title="t('todo.title')">
         <template v-if="todos.length">{{ t("todo.doneCount", { n: doneCount, total: todos.length }) }}</template>
         <template v-else>{{ t("todo.title") }}</template>
       </div>
@@ -1795,7 +1795,7 @@ watch(
         type="button"
         role="tab"
         :data-filter="f.key"
-        class="tap-safe relative h-9 shrink-0 px-2.5 text-xs transition-colors"
+        class="tap-safe relative h-9 shrink-0 px-2.5 text-meta transition-colors"
         :class="filter === f.key
           ? 'font-medium text-[var(--gosslan-accent-ink)]'
           : 'text-[var(--gosslan-text-2)] hover:text-[var(--gosslan-text)]'"
@@ -2295,14 +2295,14 @@ watch(
       <!-- 标题 -->
       <div>
         <div class="mb-1.5 flex items-baseline justify-between gap-2">
-          <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("todo.titleLabel") }}</span>
+          <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("todo.titleLabel") }}</span>
           <CharCounter :text="draft.title" :max="MAX_TODO_TITLE_CHARS" />
         </div>
         <input
           v-model="draft.title"
           :maxlength="MAX_TODO_TITLE_CHARS"
           :disabled="!draftCanEditTitle"
-          class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-sm outline-none transition focus:border-[var(--gosslan-primary)] disabled:opacity-60"
+          class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none transition focus:border-[var(--gosslan-primary)] disabled:opacity-60"
           :placeholder="t('todo.titlePlaceholder')"
           @keydown.enter="ime.enter(saveDraft, $event)"
           @compositionstart="ime.onStart"
@@ -2321,7 +2321,7 @@ watch(
       <!-- 状态：仅**编辑**时出现（新建恒为「待办」，`send_group_todo` 不收状态）。
            表单里的改动要到「保存」才写库 ⇒ 这里的分段控件没有"误触改状态"的问题。 -->
       <div v-if="draft.todoId">
-        <div class="mb-1.5 text-xs text-[var(--gosslan-text-2)]">{{ t("todo.statusLabel") }}</div>
+        <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("todo.statusLabel") }}</div>
         <div class="flex gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] p-0.5">
           <button
             v-for="s in TODO_STATUSES"
@@ -2381,7 +2381,7 @@ watch(
       <!-- 描述 -->
       <div>
         <div class="mb-1.5 flex items-baseline justify-between gap-2">
-          <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("todo.descriptionLabel") }}</span>
+          <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("todo.descriptionLabel") }}</span>
           <CharCounter :text="draft.description" :max="MAX_TODO_DESC_CHARS" />
         </div>
         <textarea
@@ -2389,7 +2389,7 @@ watch(
           v-model="draft.description"
           :maxlength="MAX_TODO_DESC_CHARS"
           rows="6"
-          class="min-h-[8.5rem] w-full resize-none overflow-y-hidden rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
+          class="min-h-[8.5rem] w-full resize-none overflow-y-hidden rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
           :placeholder="t('todo.descriptionPlaceholder')"
           @input="fitDraftDesc"
           @keydown.meta.enter.prevent="ime.enter(saveDraft, $event)"
@@ -2404,7 +2404,7 @@ watch(
            虚线框 = 可拖入的目标（拖拽悬停时高亮）；点亮态只换描边色，不加尺寸（避免聚焦那一下文字跳位）。 -->
       <div>
         <div class="mb-1.5 flex items-center justify-between">
-          <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("todo.imagesLabel") }}</span>
+          <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("todo.imagesLabel") }}</span>
           <button
             type="button"
             class="tap-safe flex items-center gap-1 rounded-[var(--gosslan-radius-sm)] px-1.5 py-0.5 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
@@ -2456,7 +2456,7 @@ watch(
 
       <!-- 指派（**权限依据**，至少一人） -->
       <div>
-        <div class="mb-1.5 text-xs text-[var(--gosslan-text-2)]">{{ t("todo.pickMembers") }}</div>
+        <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("todo.pickMembers") }}</div>
         <div class="flex flex-wrap gap-1.5">
           <button
             v-for="id in assignableMembers"
@@ -2503,7 +2503,7 @@ watch(
     :title="t('todo.remove')"
     @close="pendingDelete = null"
   >
-    <p v-if="pendingDelete" class="text-sm leading-relaxed text-[var(--gosslan-text)]">
+    <p v-if="pendingDelete" class="text-body leading-relaxed text-[var(--gosslan-text)]">
       {{ t("todo.removeConfirm", { title: pendingDelete.title }) }}
     </p>
     <div class="mt-5 flex justify-end gap-2">

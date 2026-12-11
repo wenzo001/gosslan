@@ -158,7 +158,7 @@ function formatDate(seconds: number | null | undefined): string {
   <div class="settings-card-row">
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
-        <p class="text-sm text-[var(--gosslan-text)]">
+        <p class="text-body text-[var(--gosslan-text)]">
           {{ t("settings.updates.current", { version: state.currentVersion }) }}
         </p>
         <p
@@ -172,7 +172,7 @@ function formatDate(seconds: number | null | undefined): string {
       <button
         v-if="canCheck"
         type="button"
-        class="tap-safe inline-flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        class="tap-safe inline-flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
         :disabled="state.phase === 'checking'"
         @click="emit('check')"
       >
@@ -234,7 +234,7 @@ function formatDate(seconds: number | null | undefined): string {
       v-if="showUpdateCard"
       class="settings-card-inset mt-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-bg)]"
     >
-      <p class="text-sm font-medium text-[var(--gosslan-text)]">
+      <p class="text-body font-medium text-[var(--gosslan-text)]">
         {{ t("settings.updates.available", { version: state.info?.version ?? "" }) }}
       </p>
       <p v-if="state.info?.publishedAt" class="mt-0.5 text-caption text-[var(--gosslan-text-2)]">
@@ -283,7 +283,7 @@ function formatDate(seconds: number | null | undefined): string {
         <button
           v-if="state.phase === 'available' || (state.phase === 'error' && state.info)"
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-xs text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
           @click="emit('download')"
         >
           {{ state.phase === "error" ? t("settings.updates.retry") : t("settings.updates.download") }}
@@ -291,7 +291,7 @@ function formatDate(seconds: number | null | undefined): string {
         <button
           v-if="state.phase === 'downloading'"
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
           @click="emit('cancel')"
         >
           {{ t("settings.updates.cancel") }}
@@ -299,7 +299,7 @@ function formatDate(seconds: number | null | undefined): string {
         <button
           v-if="state.phase === 'ready'"
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-xs text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
           @click="confirming = true"
         >
           {{ t("settings.updates.install") }}
@@ -307,7 +307,7 @@ function formatDate(seconds: number | null | undefined): string {
         <button
           v-if="state.phase !== 'downloading' && state.phase !== 'ready'"
           type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
           @click="emit('dismiss')"
         >
           {{ t("settings.updates.later") }}
@@ -350,13 +350,13 @@ function formatDate(seconds: number | null | undefined): string {
       @cancel="confirming = false"
       @confirm="onConfirm"
     >
-      <p v-if="confirmError" class="text-sm leading-relaxed text-[var(--gosslan-text)]" role="alert">
+      <p v-if="confirmError" class="text-body leading-relaxed text-[var(--gosslan-text)]" role="alert">
         {{ confirmError }}
       </p>
-      <p v-else class="text-sm leading-relaxed text-[var(--gosslan-text)]">
+      <p v-else class="text-body leading-relaxed text-[var(--gosslan-text)]">
         {{ t("settings.updates.confirmInstall") }}
       </p>
-      <p class="text-xs text-[var(--gosslan-text-2)]">{{ t("settings.updates.confirmNote") }}</p>
+      <p class="text-meta text-[var(--gosslan-text-2)]">{{ t("settings.updates.confirmNote") }}</p>
     </ConfirmDialog>
   </div>
 </template>

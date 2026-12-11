@@ -521,11 +521,11 @@ async function openConversation(row: OperationRow) {
         class="rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] px-3 py-2"
       >
         <div class="flex items-baseline justify-between gap-3">
-          <span class="min-w-0 flex-1 truncate text-sm text-[var(--gosslan-text)]" :title="rowTitle(row)">
+          <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="rowTitle(row)">
             {{ rowTitle(row) }}
           </span>
           <span
-            class="shrink-0 text-xs tabular-nums"
+            class="shrink-0 text-meta tabular-nums"
             :class="
               row.state === 'blocked'
                 ? 'text-[var(--gosslan-warning-text-ink)]'
@@ -592,7 +592,7 @@ async function openConversation(row: OperationRow) {
       </li>
       </ul></OverlayScroll>
     </template>
-    <p v-if="rows.length > 0" class="mt-3 text-xs leading-relaxed text-[var(--gosslan-text-2)]">
+    <p v-if="rows.length > 0" class="mt-3 text-meta leading-relaxed text-[var(--gosslan-text-2)]">
       {{ t("task.note") }}
     </p>
   </BaseModal>

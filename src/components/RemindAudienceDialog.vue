@@ -61,7 +61,7 @@ function confirm() {
 
 <template>
   <BaseModal :open="open" :title="t('remind.audienceTitle')" @close="emit('close')">
-    <p class="mb-2 text-xs text-[var(--gosslan-text-2)]">
+    <p class="mb-2 text-meta text-[var(--gosslan-text-2)]">
       {{ t("remind.audienceHint") }}
     </p>
     <OverlayScroll class="gosslan-scroll max-h-72">
@@ -79,7 +79,7 @@ function confirm() {
              （2026-10-29 审计 DUP-08 顺手抓到的真缺陷）。正确出口是那个通用的盒子。 -->
         <AvatarBox class="h-9 w-9 shrink-0" :id="id" :src="memberProfile(id).avatar" />
         <span
-          class="min-w-0 flex-1 truncate text-sm text-[var(--gosslan-text)]"
+          class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]"
           :title="memberProfile(id).name"
         >
           {{ memberProfile(id).name }}
@@ -94,7 +94,7 @@ function confirm() {
       </button>
     </OverlayScroll>
     <div class="mt-5 flex items-center justify-between gap-2">
-      <span class="text-xs text-[var(--gosslan-text-2)]">
+      <span class="text-meta text-[var(--gosslan-text-2)]">
         {{ t("remind.audienceCount", { n: selected.size }) }}
       </span>
       <div class="flex gap-2">

@@ -4,7 +4,7 @@ defineProps<{ title: string; footer?: string }>();
 
 <template>
   <section>
-    <h3 class="settings-group-caption mb-2 text-xs font-medium tracking-wide text-[var(--gosslan-text-2)]">
+    <h3 class="settings-group-caption mb-2 text-meta font-medium tracking-wide text-[var(--gosslan-text-2)]">
       {{ title }}
     </h3>
     <div

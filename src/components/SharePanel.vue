@@ -258,7 +258,7 @@ async function onClose() {
       <!-- 编辑器（固定，紧凑 5 行）：内容可改；编辑提示降级为 aria-label，不再占一行。 -->
       <textarea
         v-model="draft"
-        class="h-20 w-full shrink-0 resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-app-bg)] p-2.5 text-sm text-[var(--gosslan-text)] focus:border-[var(--gosslan-primary)] focus:outline-none"
+        class="h-20 w-full shrink-0 resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-app-bg)] p-2.5 text-body text-[var(--gosslan-text)] focus:border-[var(--gosslan-primary)] focus:outline-none"
         :aria-label="t('shareToChat.editHint')"
         :maxlength="MAX_SHARE_TEXT_CHARS + 1"
       ></textarea>
@@ -277,7 +277,7 @@ async function onClose() {
         <input
           v-model="query"
           type="search"
-          class="h-9 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-app-bg)] pl-8 pr-2.5 text-sm text-[var(--gosslan-text)] focus:border-[var(--gosslan-primary)] focus:outline-none"
+          class="h-9 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-app-bg)] pl-8 pr-2.5 text-body text-[var(--gosslan-text)] focus:border-[var(--gosslan-primary)] focus:outline-none"
           :placeholder="t('shareToChat.searchPlaceholder')"
           :aria-label="t('shareToChat.searchPlaceholder')"
         />
@@ -299,14 +299,14 @@ async function onClose() {
           type="button"
           role="checkbox"
           :aria-checked="selected.includes(c.id)"
-          class="flex w-full items-center gap-2.5 px-3 py-2 text-left transition hover:bg-[var(--gosslan-hover)]"
-          :class="selected.includes(c.id) ? 'bg-[var(--gosslan-list-active)]' : ''"
+          class="flex w-full items-center gap-2.5 px-3 py-2 text-left transition"
+          :class="selected.includes(c.id) ? 'gosslan-row-selected' : 'hover:bg-[var(--gosslan-hover)]'"
           @click="toggleTarget(c.id)"
         >
           <span
             class="flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-xs)] border"
             :class="selected.includes(c.id)
-              ? 'border-[var(--gosslan-primary)] bg-[var(--gosslan-primary)] text-[var(--gosslan-on-primary)]'
+              ? 'border-current bg-transparent text-current'
               : 'border-[var(--gosslan-field-border)]'"
             aria-hidden="true"
           >
@@ -325,8 +325,8 @@ async function onClose() {
             :src="c.avatar"
           />
           <span
-            class="min-w-0 flex-1 truncate text-sm text-[var(--gosslan-text)]"
-            :class="selected.includes(c.id) ? 'font-medium' : ''"
+            class="min-w-0 flex-1 truncate text-body"
+            :class="selected.includes(c.id) ? 'font-medium' : 'text-[var(--gosslan-text)]'"
             :title="c.name"
           >{{ c.name }}</span>
         </button>

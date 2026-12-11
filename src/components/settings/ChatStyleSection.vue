@@ -90,7 +90,7 @@ const previewOtherStyle = computed(() => {
          下面一个 5 档离散滑块（step=1，min=0，max=4），两端 A 字标小/大。 -->
     <div class="settings-card-row">
       <div class="mb-2 flex items-baseline justify-between">
-        <div class="text-sm text-[var(--gosslan-text)]">{{ t("settings.chatStyle.fontSize") }}</div>
+        <div class="text-body text-[var(--gosslan-text)]">{{ t("settings.chatStyle.fontSize") }}</div>
         <div class="text-caption text-[var(--gosslan-text-2)]">
           {{ currentFontPx }}px · {{ t(CHAT_FONT_SIZES[fontIndex]?.label ?? "chatStyle.fontSize.md") }}
         </div>
@@ -150,7 +150,7 @@ const previewOtherStyle = computed(() => {
 
     <!-- 气泡配色 -->
     <div class="settings-card-row">
-      <div class="mb-2 text-sm text-[var(--gosslan-text)]">{{ t("settings.chatStyle.bubble") }}</div>
+      <div class="mb-2 text-body text-[var(--gosslan-text)]">{{ t("settings.chatStyle.bubble") }}</div>
       <div class="grid grid-cols-3 gap-2">
         <button
           v-for="p in CHAT_PRESETS"

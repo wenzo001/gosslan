@@ -251,7 +251,7 @@ const DARK: ModeSpec = {
   surfaces: {
     appBg: 0.196, bg: 0.196, list: 0.243, chat: 0.267, panel: 0.304,
     card: 0.260, field: 0.264, rail: 0.245, railActive: 0.275,
-    listActive: 0.304, caption: 0.245,
+    listActive: 0.355, caption: 0.245,
   },
   border: { border: 0.335, divider: 0.304, seam: 0.355 },
   text: { body: 0.960, off: 0.650, toggle: 0.610, rail: 0.650 },

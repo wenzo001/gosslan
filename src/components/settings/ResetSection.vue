@@ -229,7 +229,7 @@ async function confirmCleanup() {
   <div class="space-y-5">
     <SettingsGroup :title="t('settings.group.reset')">
       <button
-        class="settings-card-row flex w-full items-center justify-center gap-2 text-sm text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
+        class="settings-card-row flex w-full items-center justify-center gap-2 text-body text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
         @click="confirmRestore = true"
       >
         <Icon name="rotate-ccw" class="h-4 w-4" />
@@ -260,7 +260,7 @@ async function confirmCleanup() {
           >
             <input v-model="backupScope" type="radio" :value="scope" class="sr-only" />
             <span class="min-w-0 flex-1">
-              <span class="block text-sm font-medium text-[var(--gosslan-text)]">
+              <span class="block text-body font-medium text-[var(--gosslan-text)]">
                 {{ t(`backup.scope.${scope}.title`) }}
               </span>
               <span class="mt-0.5 block text-caption leading-relaxed text-[var(--gosslan-text-2)]">
@@ -282,7 +282,7 @@ async function confirmCleanup() {
             <input
               v-model="backupPass1"
               type="password"
-              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-sm outline-none focus:border-[var(--gosslan-primary)]"
+              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none focus:border-[var(--gosslan-primary)]"
               :aria-label="t('backup.export.passHint')"
               autocomplete="new-password"
             />
@@ -292,7 +292,7 @@ async function confirmCleanup() {
             <input
               v-model="backupPass2"
               type="password"
-              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-sm outline-none focus:border-[var(--gosslan-primary)]"
+              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none focus:border-[var(--gosslan-primary)]"
               :aria-label="t('backup.export.passAgain')"
               autocomplete="new-password"
             />
@@ -329,7 +329,7 @@ async function confirmCleanup() {
             <input
               v-model="backupPass1"
               type="password"
-              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-sm outline-none focus:border-[var(--gosslan-primary)]"
+              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none focus:border-[var(--gosslan-primary)]"
               :aria-label="t('backup.export.passHint')"
               autocomplete="off"
             />
@@ -367,7 +367,7 @@ async function confirmCleanup() {
         >
           <Icon name="trash2" class="h-4 w-4 shrink-0 text-[var(--gosslan-danger-ink)]" />
           <span class="min-w-0 flex-1">
-            <span class="block text-sm text-[var(--gosslan-text)]">
+            <span class="block text-body text-[var(--gosslan-text)]">
               {{ t(`settings.cleanup.kind.${kind}.title`) }}
             </span>
             <span class="mt-0.5 block text-caption leading-relaxed text-[var(--gosslan-text-2)]">
@@ -415,16 +415,16 @@ async function confirmCleanup() {
       @confirm="confirmCleanup"
     >
       <div class="space-y-3">
-        <p class="text-sm leading-relaxed text-[var(--gosslan-text)]">
+        <p class="text-body leading-relaxed text-[var(--gosslan-text)]">
           {{ t("settings.cleanup.warning") }}
         </p>
 
         <section class="space-y-1">
-          <h4 class="text-xs font-semibold text-[var(--gosslan-danger-ink)]">
+          <h4 class="text-meta font-semibold text-[var(--gosslan-danger-ink)]">
             {{ t("settings.cleanup.delete") }}
           </h4>
-          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("delete") }}</p>
-          <ul v-if="cleanupResources.length" class="space-y-0.5 text-xs text-[var(--gosslan-text-2)]">
+          <p class="text-meta leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("delete") }}</p>
+          <ul v-if="cleanupResources.length" class="space-y-0.5 text-meta text-[var(--gosslan-text-2)]">
             <li v-for="resource in cleanupResources" :key="`${resource.kind}:${resource.value}`" class="break-all">
               · <code>{{ resource.value === "*"
                 ? resource.kind === "tables"
@@ -436,33 +436,33 @@ async function confirmCleanup() {
         </section>
 
         <section class="space-y-1">
-          <h4 class="text-xs font-semibold text-[var(--gosslan-text)]">
+          <h4 class="text-meta font-semibold text-[var(--gosslan-text)]">
             {{ t("settings.cleanup.keep") }}
           </h4>
-          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("keep") }}</p>
+          <p class="text-meta leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("keep") }}</p>
         </section>
 
         <section class="space-y-1">
-          <h4 class="text-xs font-semibold text-[var(--gosslan-text)]">
+          <h4 class="text-meta font-semibold text-[var(--gosslan-text)]">
             {{ t("settings.cleanup.devices") }}
           </h4>
-          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("devices") }}</p>
+          <p class="text-meta leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("devices") }}</p>
         </section>
 
         <section class="space-y-1">
-          <h4 class="text-xs font-semibold text-[var(--gosslan-text)]">
+          <h4 class="text-meta font-semibold text-[var(--gosslan-text)]">
             {{ t("settings.cleanup.recovery") }}
           </h4>
-          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("recovery") }}</p>
-          <p v-if="cleanupPlan?.restartRequired" class="text-xs text-[var(--gosslan-danger-ink)]">
+          <p class="text-meta leading-relaxed text-[var(--gosslan-text-2)]">{{ cleanupText("recovery") }}</p>
+          <p v-if="cleanupPlan?.restartRequired" class="text-meta text-[var(--gosslan-danger-ink)]">
             {{ t("settings.cleanup.restart") }}
           </p>
         </section>
 
-        <ul v-if="cleanupPlan?.platformNotes.length" class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
+        <ul v-if="cleanupPlan?.platformNotes.length" class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
           <li v-for="note in cleanupPlan.platformNotes" :key="note">· {{ note }}</li>
         </ul>
-        <p v-if="cleanupPlan && !cleanupPlan.supported" class="text-xs text-[var(--gosslan-danger-ink)]">
+        <p v-if="cleanupPlan && !cleanupPlan.supported" class="text-meta text-[var(--gosslan-danger-ink)]">
           {{ t("settings.cleanup.unsupported") }}
         </p>
       </div>
@@ -479,7 +479,7 @@ async function confirmCleanup() {
       @cancel="onCancelBackupRestore"
     >
       <div class="space-y-3">
-        <p class="whitespace-pre-line text-sm leading-relaxed text-[var(--gosslan-text)]">
+        <p class="whitespace-pre-line text-body leading-relaxed text-[var(--gosslan-text)]">
           {{ t("backup.confirm.body", {
             friends: backupPreview?.friendCount ?? 0,
             messages: backupPreview?.messageCount ?? 0,
@@ -488,7 +488,7 @@ async function confirmCleanup() {
         </p>
 
         <template v-if="backupPreview?.preview">
-          <div class="grid grid-cols-2 gap-2 text-xs">
+          <div class="grid grid-cols-2 gap-2 text-meta">
             <div class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-surface-float)] p-2">
               <div class="text-[var(--gosslan-text-2)]">{{ t("backup.preview.added") }}</div>
               <div class="font-semibold text-[var(--gosslan-text)]">{{ backupPreview.preview.added }}</div>
@@ -507,14 +507,14 @@ async function confirmCleanup() {
             </div>
           </div>
 
-          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">
+          <p class="text-meta leading-relaxed text-[var(--gosslan-text-2)]">
             {{ t("backup.preview.space", {
               required: formatBytes(backupPreview.preview.requiredBytes),
               available: formatBytes(backupPreview.preview.availableBytes),
             }) }}
           </p>
           <p
-            class="text-xs leading-relaxed"
+            class="text-meta leading-relaxed"
             :class="backupPreview.preview.identityDependencyMet
               ? 'text-[var(--gosslan-text-2)]'
               : 'text-[var(--gosslan-danger-ink)]'"
@@ -523,35 +523,35 @@ async function confirmCleanup() {
               ? t("backup.preview.identityMet")
               : t("backup.preview.identityMissing") }}
           </p>
-          <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">
+          <p class="text-meta leading-relaxed text-[var(--gosslan-text-2)]">
             {{ t("backup.preview.groupKeys", { count: restoreGroupKeyConflicts.length }) }}
           </p>
-          <ul v-if="restoreGroupKeyConflicts.length" class="space-y-1 text-xs text-[var(--gosslan-danger-ink)]">
+          <ul v-if="restoreGroupKeyConflicts.length" class="space-y-1 text-meta text-[var(--gosslan-danger-ink)]">
             <li v-for="key in restoreGroupKeyConflicts" :key="key.groupId" class="break-all">
               · <code>{{ key.groupId }}</code> — {{ t(`backup.preview.groupKey.${key.resolution}`) }}
               <span v-if="key.reason" class="text-[var(--gosslan-text-2)]">({{ key.reason }})</span>
             </li>
           </ul>
-          <p v-if="backupPreview.preview.unportableRpBindings > 0" class="text-xs text-[var(--gosslan-text-2)]">
+          <p v-if="backupPreview.preview.unportableRpBindings > 0" class="text-meta text-[var(--gosslan-text-2)]">
             {{ t("backup.preview.unportableRpBindings", { count: backupPreview.preview.unportableRpBindings }) }}
           </p>
-          <p v-if="backupPreview.preview.mediaOmitted.length > 0" class="text-xs text-[var(--gosslan-warning-text-ink)]">
+          <p v-if="backupPreview.preview.mediaOmitted.length > 0" class="text-meta text-[var(--gosslan-warning-text-ink)]">
             {{ t("backup.preview.mediaOmitted", { count: backupPreview.preview.mediaOmitted.length }) }}
           </p>
           <div v-if="!backupPreview.preview.dependenciesMet" class="space-y-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] p-2">
-            <p class="text-xs font-semibold text-[var(--gosslan-danger-ink)]">
+            <p class="text-meta font-semibold text-[var(--gosslan-danger-ink)]">
               {{ t("backup.preview.blocked") }}
             </p>
-            <ul class="space-y-0.5 text-xs text-[var(--gosslan-danger-ink)]">
+            <ul class="space-y-0.5 text-meta text-[var(--gosslan-danger-ink)]">
               <li v-for="reason in backupPreview.preview.blockedReasons" :key="reason">· {{ reason }}</li>
             </ul>
           </div>
         </template>
 
-        <p v-if="backupPreview?.preview?.restartRequired || backupPreview?.scope === 'full'" class="text-xs text-[var(--gosslan-text-2)]">
+        <p v-if="backupPreview?.preview?.restartRequired || backupPreview?.scope === 'full'" class="text-meta text-[var(--gosslan-text-2)]">
           {{ t("backup.confirm.restart") }}
         </p>
-        <p class="text-xs leading-relaxed text-[var(--gosslan-text-2)]">
+        <p class="text-meta leading-relaxed text-[var(--gosslan-text-2)]">
           {{ t("backup.confirm.note") }}
         </p>
       </div>

@@ -8,7 +8,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseConfigBool } from "./configBool.ts";
-import { readStoredAppearance, LEGACY_DARK_STORAGE_KEY } from "./appearance.ts";
 
 test("开的一族写法都算真（与 Rust parse_config_bool 同表）", () => {
   for (const raw of ["1", "true", "TRUE", " On ", "yes"]) {
@@ -28,12 +27,11 @@ test("未知写法是明确的非法（null），不许被「不等于 0 就算�
   }
 });
 
-test("老数据 gosslan.dark 的两种写法仍然各归各位（迁移不许被口径统一打断）", () => {
-  const mk = (v: string | null) => ({
-    getItem: (k: string) => (k === LEGACY_DARK_STORAGE_KEY ? v : null),
-  });
-  assert.equal(readStoredAppearance(mk("1")), "dark");
-  assert.equal(readStoredAppearance(mk("0")), "light");
-  assert.equal(readStoredAppearance(mk("true")), "dark"); // 新口径也认（旧写法只认 "1" ⇒ 会被静默当"没设置过"）
-  assert.equal(readStoredAppearance(mk("yes?")), "system"); // 非法 ⇒ 按未设置
+test("外观已完全跟随系统：旧 gosslan.dark 不再被任何前端逻辑读取（清理键名仍保留）", async () => {
+  const appearance = await import("./appearance.ts");
+  assert.deepEqual(Object.keys(appearance).sort(), [
+    "APPEARANCE_STORAGE_KEY",
+    "LEGACY_DARK_STORAGE_KEY",
+    "systemPrefersDark",
+  ]);
 });

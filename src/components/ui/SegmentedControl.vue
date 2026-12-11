@@ -47,7 +47,7 @@ const emit = defineEmits<{
 
 const sizeClasses: Record<string, string> = {
   xs: "min-h-7 px-2 py-0.5 text-caption",
-  sm: "px-2.5 py-1 text-xs",
+  sm: "px-2.5 py-1 text-meta",
   default: "py-1.5 text-meta",
 };
 </script>

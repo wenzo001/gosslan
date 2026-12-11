@@ -13,7 +13,7 @@
  * 禁止的那个形态；但完全抹掉又会丢信息（升级前也可能需要人工看出那是个什么东西），
  * 所以收进一个折叠区，同时保留 kind 字面量供诊断。
  *
- * ⚠️ 纵向排版（`px-3 py-1.5` + `text-sm leading-normal`）与 `MessageTextBubble` 一致：
+ * ⚠️ 纵向排版（`px-3 py-1.5` + `text-body leading-normal`）与 `MessageTextBubble` 一致：
  * 虚拟列表按 `utils/previewMetrics.ts` 的常量估高，不一致会让相邻消息互相遮挡。
  */
 import { t } from "@/i18n";
@@ -26,10 +26,10 @@ const expanded = ref(false);
 </script>
 
 <template>
-  <div class="select-text px-3 py-2 text-sm leading-[1.4286]" :style="bubbleStyle">
+  <div class="select-text px-3 py-2 text-body leading-[1.4286]" :style="bubbleStyle">
     <div class="font-medium">{{ t("msg.unsupportedKind") }}</div>
     <button
-      class="tap-safe mt-1 text-xs opacity-70 transition hover:opacity-100"
+      class="tap-safe mt-1 text-meta opacity-70 transition hover:opacity-100"
       @click="expanded = !expanded"
     >
       {{ expanded ? t("msg.hideRawContent") : t("msg.showRawContent") }}

@@ -361,11 +361,11 @@ const confirmRemove = ref(false);
         <section class="mt-4">
           <div class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)]">
             <!-- 昵称来源明说清楚：好友表保存的是远端昵称，不是本地另起的名字。 -->
-            <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-sm">
+            <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-body">
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.nickname") }}</span>
               <span class="min-w-0 break-all text-right">
                 {{ nickname }}
-                <span v-if="isFriend && !isSelf" class="mt-0.5 block text-xs text-[var(--gosslan-text-2)]">
+                <span v-if="isFriend && !isSelf" class="mt-0.5 block text-meta text-[var(--gosslan-text-2)]">
                   {{ t("friend.profile.nicknameHint") }}
                 </span>
               </span>
@@ -376,7 +376,7 @@ const confirmRemove = ref(false);
             <div class="flex items-start justify-between gap-3 px-4 py-2.5">
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-2">
-                  <span class="text-sm text-[var(--gosslan-text-2)]">{{ t("friend.profile.safety") }}</span>
+                  <span class="text-body text-[var(--gosslan-text-2)]">{{ t("friend.profile.safety") }}</span>
                   <button
                     v-if="safetyNumber"
                     class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
@@ -429,7 +429,7 @@ const confirmRemove = ref(false);
             </div>
             </template>
             <div class="h-px bg-[var(--gosslan-divider)]"></div>
-            <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-sm">
+            <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceType") }}</span>
               <span>{{ t(deviceTypeKey(deviceType)) }}</span>
             </div>
@@ -437,14 +437,14 @@ const confirmRemove = ref(false);
                  不猜版本、也不用"未知"占位糊一面墙。 -->
             <template v-if="appVersion || versionNewer">
               <div class="h-px bg-[var(--gosslan-divider)]"></div>
-              <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-sm">
+              <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-body">
                 <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.version") }}</span>
                 <span class="text-right">
                   <span>{{ appVersion || t("friend.profile.versionUnknown") }}</span>
                   <!-- 这才是 INV-P24 要的"可解释状态"：说清差异、说清该升级哪一台 -->
                   <span
                     v-if="versionNewer"
-                    class="mt-0.5 block text-xs text-[var(--gosslan-warning-text-ink)]"
+                    class="mt-0.5 block text-meta text-[var(--gosslan-warning-text-ink)]"
                   >
                     {{ t("friend.profile.versionNewerHint") }}
                   </span>
@@ -453,27 +453,27 @@ const confirmRemove = ref(false);
             </template>
             <template v-if="addressLine">
               <div class="h-px bg-[var(--gosslan-divider)]"></div>
-              <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-sm">
+              <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
                 <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.ip") }}</span>
-                <span class="truncate font-mono text-xs" :title="addressLine">{{ addressLine }}</span>
+                <span class="truncate font-mono text-meta" :title="addressLine">{{ addressLine }}</span>
               </div>
             </template>
             <template v-if="linkInfo.tcp_port">
               <div class="h-px bg-[var(--gosslan-divider)]"></div>
-              <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-sm">
+              <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
                 <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.port") }}</span>
-                <span class="font-mono text-xs">{{ linkInfo.tcp_port }}</span>
+                <span class="font-mono text-meta">{{ linkInfo.tcp_port }}</span>
               </div>
             </template>
             <div class="h-px bg-[var(--gosslan-divider)]"></div>
-            <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-sm">
-              <span class="shrink-0 pt-0.5 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceId") }}</span>              <span class="break-all text-right font-mono text-xs">{{ friend.device_id }}</span>
+            <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-body">
+              <span class="shrink-0 pt-0.5 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceId") }}</span>              <span class="break-all text-right font-mono text-meta">{{ friend.device_id }}</span>
             </div>
             <template v-if="isFriend">
             <div class="h-px bg-[var(--gosslan-divider)]"></div>
-            <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-sm">
+            <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.e2ee") }}</span>
-              <span class="text-right text-xs text-[var(--gosslan-success-ink)]">{{ t("friend.profile.e2eeOn") }}</span>
+              <span class="text-right text-meta text-[var(--gosslan-success-ink)]">{{ t("friend.profile.e2eeOn") }}</span>
             </div>
             </template>
           </div>
@@ -482,13 +482,13 @@ const confirmRemove = ref(false);
         <section v-if="!isFriend && friend.commonGroups.length" class="mt-4">
           <div class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)]">
             <div class="px-4 py-2.5">
-              <div class="text-sm text-[var(--gosslan-text)]">{{ t("friend.profile.commonGroups") }}</div>
-              <div class="mt-0.5 text-xs text-[var(--gosslan-text-2)]">{{ t("friend.profile.commonGroupsHint") }}</div>
+              <div class="text-body text-[var(--gosslan-text)]">{{ t("friend.profile.commonGroups") }}</div>
+              <div class="mt-0.5 text-meta text-[var(--gosslan-text-2)]">{{ t("friend.profile.commonGroupsHint") }}</div>
               <div class="mt-2 flex flex-wrap gap-1.5">
                 <span
                   v-for="group in friend.commonGroups"
                   :key="group.id"
-                  class="rounded-full bg-[var(--gosslan-hover)] px-2 py-1 text-xs text-[var(--gosslan-text-2)]"
+                  class="rounded-full bg-[var(--gosslan-hover)] px-2 py-1 text-meta text-[var(--gosslan-text-2)]"
                 >
                   {{ group.name }}
                 </span>
@@ -499,11 +499,11 @@ const confirmRemove = ref(false);
 
         <section v-if="!isFriend && !isSelf" class="mt-4">
           <div class="rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4">
-            <p v-if="incomingRequest" class="text-sm text-[var(--gosslan-text)]">{{ t("friend.request.wantsToAdd") }}</p>
-            <p v-else-if="outgoingRequest?.status === 'waiting'" class="text-sm text-[var(--gosslan-text-2)]">{{ t("friend.request.waiting") }}</p>
-            <p v-else-if="outgoingRequest?.status === 'withdrawn'" class="text-sm text-[var(--gosslan-text-2)]">{{ t("friend.request.withdrawn") }}</p>
-            <p v-else class="text-sm text-[var(--gosslan-text-2)]">{{ t("friend.profile.nonFriendHint") }}</p>
-            <p v-if="relationError" class="mt-2 text-xs text-[var(--gosslan-danger-ink)]">{{ relationError }}</p>
+            <p v-if="incomingRequest" class="text-body text-[var(--gosslan-text)]">{{ t("friend.request.wantsToAdd") }}</p>
+            <p v-else-if="outgoingRequest?.status === 'waiting'" class="text-body text-[var(--gosslan-text-2)]">{{ t("friend.request.waiting") }}</p>
+            <p v-else-if="outgoingRequest?.status === 'withdrawn'" class="text-body text-[var(--gosslan-text-2)]">{{ t("friend.request.withdrawn") }}</p>
+            <p v-else class="text-body text-[var(--gosslan-text-2)]">{{ t("friend.profile.nonFriendHint") }}</p>
+            <p v-if="relationError" class="mt-2 text-meta text-[var(--gosslan-danger-ink)]">{{ relationError }}</p>
             <div class="mt-3 flex flex-wrap justify-center gap-2">
               <template v-if="incomingRequest">
                 <PrimaryBtn size="large" :disabled="relationBusy" @click="acceptRequest">{{ t("common.agree") }}</PrimaryBtn>
@@ -536,10 +536,10 @@ const confirmRemove = ref(false);
     <!-- 删除好友二次确认 -->
     <BaseModal v-if="isFriend" :open="confirmRemove" :title="t('friend.remove.title')" @close="confirmRemove = false">
       <div class="space-y-3">
-        <p class="text-sm">
+        <p class="text-body">
           {{ t("friend.remove.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ nickname }}</span>{{ t("friend.remove.bodySuffix") }}
         </p>
-        <ul class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
+        <ul class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
           <li>· {{ t("friend.remove.item1") }}</li>
           <li>· {{ t("friend.remove.item2") }}</li>
         </ul>

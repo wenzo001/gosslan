@@ -80,7 +80,7 @@ async function openLink(href: string) {
     />
     <OverlayScroll v-else class="max-h-[70vh]">
       <div
-        class="gosslan-selectable whitespace-pre-wrap break-words text-sm leading-relaxed text-[var(--gosslan-text)]"
+        class="gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed text-[var(--gosslan-text)]"
         :style="{ wordBreak: 'break-word' }"
       >
         <template v-for="(seg, i) in segments" :key="i">

@@ -15,8 +15,10 @@ import {
   installFrontendErrorReporting,
   mountAuxWindow,
 } from "@/boot/boot";
+import { bootUiScale } from "@/utils/uiScaleRuntime";
 
 installFrontendErrorReporting();
+bootUiScale();
 const app = createWindowApp(SettingsWindow);
 app.use(settingsRouter);
 void mountAuxWindow(app, () => useAppStore().init()).then(() => {

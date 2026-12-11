@@ -65,7 +65,7 @@ const TIME_DIVIDER = 38.5;
  * 失败态（多一行 failReason）与两行名字由真实测量校正兜底 —— 估算只负责首帧排布。
  */
 const FILE_CARD = 62;
-/** 提示行（系统消息 / 已撤回）：text-xs 行盒 16 + ROW_PADDING 12。 */
+/** 提示行（系统消息 / 已撤回）：text-meta 行盒 16 + ROW_PADDING 12。 */
 const SYSTEM_ROW = 28;
 /**
  * 合并转发卡片：固定高度（标题 1 行 + 最多 3 行预览 + 页脚 1 行 + 内外边距）。

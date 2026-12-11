@@ -541,7 +541,7 @@ async function confirmAction() {
            非群主**只读文本** —— 没权限就不给一个灰掉的输入框（改不了还长得像能改）。 -->
       <div>
         <div class="mb-1.5 flex items-baseline justify-between gap-2">
-          <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("group.rename.title") }}</span>
+          <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("group.rename.title") }}</span>
           <!-- 只读那一档不给读数：非群主改不了，报"多少/上限"是凭空噪声。 -->
           <CharCounter v-if="canManage" :text="nameDraft" :max="MAX_GROUP_NAME_CHARS" />
         </div>
@@ -549,7 +549,7 @@ async function confirmAction() {
           <input
             v-model="nameDraft"
             :maxlength="MAX_GROUP_NAME_CHARS"
-            class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
+            class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
             :placeholder="t('group.namePlaceholder')"
             @keydown.enter="ime.enter(saveName, $event)"
             @compositionstart="ime.onStart"
@@ -564,7 +564,7 @@ async function confirmAction() {
             {{ t("common.save") }}
           </PrimaryBtn>
         </div>
-        <p v-else class="px-3 py-2 text-sm text-[var(--gosslan-text)]">{{ group.name }}</p>
+        <p v-else class="px-3 py-2 text-body text-[var(--gosslan-text)]">{{ group.name }}</p>
       </div>
 
       <div
@@ -572,9 +572,9 @@ async function confirmAction() {
         :class="denseHeight ? 'py-1.5' : 'py-2'"
       >
         <div class="min-w-0">
-          <div class="text-sm text-[var(--gosslan-text)]">{{ t("conv.dndOn") }}</div>
+          <div class="text-body text-[var(--gosslan-text)]">{{ t("conv.dndOn") }}</div>
           <!-- 矮窗不铺副标题：这一行只是解释「仅抑制本机普通群通知」，不承重。 -->
-          <div v-if="!denseHeight" class="mt-0.5 text-xs text-[var(--gosslan-text-2)]">{{ t("conv.dnd.hint") }}</div>
+          <div v-if="!denseHeight" class="mt-0.5 text-meta text-[var(--gosslan-text-2)]">{{ t("conv.dnd.hint") }}</div>
         </div>
         <SettingsToggle
           :model-value="groupDnd"
@@ -593,15 +593,15 @@ async function confirmAction() {
         <template v-if="canManage">
           <!-- 收起态：一行摘要 + 编辑入口 -->
           <div v-if="!announceOpen" class="flex items-center gap-2">
-            <span class="shrink-0 text-xs text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
+            <span class="shrink-0 text-meta text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
             <span
-              class="min-w-0 flex-1 truncate text-sm text-[var(--gosslan-text)]"
+              class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]"
               :title="currentAnnouncement?.text || ''"
             >{{ currentAnnouncement?.text || t("group.announceEmpty") }}</span>
             <button
               type="button"
               data-announce-toggle
-              class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] px-2 py-1 text-xs text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] px-2 py-1 text-meta text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
               @click="announceOpen = true"
             >
               {{ currentAnnouncement ? t("group.announceEdit") : t("group.announcePublish") }}
@@ -610,7 +610,7 @@ async function confirmAction() {
           <!-- 展开态：label + 读数 + textarea + 发布/收起 -->
           <template v-else>
             <div class="mb-1.5 flex items-baseline justify-between gap-2">
-              <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
+              <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
               <!-- 公告是会被**整段替换**的字段：粘一条超长的进来、maxlength 静默砍掉尾巴，
                    发出去的公告就少了半段而人不知道。读数只在编辑那一档出现。 -->
               <CharCounter :text="announceDraft" :max="MAX_ANNOUNCEMENT_CHARS" />
@@ -620,7 +620,7 @@ async function confirmAction() {
               :maxlength="MAX_ANNOUNCEMENT_CHARS"
               :rows="denseHeight ? 2 : 3"
               data-announce-input
-              class="w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
+              class="w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
               :placeholder="t('group.announcePlaceholder')"
               @keydown.meta.enter.prevent="ime.enter(publishAnnouncement, $event)"
               @keydown.ctrl.enter.prevent="ime.enter(publishAnnouncement, $event)"
@@ -643,15 +643,15 @@ async function confirmAction() {
         </template>
         <template v-else>
           <div class="mb-1.5 flex items-baseline justify-between gap-2">
-            <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
+            <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
           </div>
           <p
             v-if="currentAnnouncement?.text"
-            class="gosslan-selectable whitespace-pre-wrap break-words px-3 py-2 text-sm text-[var(--gosslan-text)]"
+            class="gosslan-selectable whitespace-pre-wrap break-words px-3 py-2 text-body text-[var(--gosslan-text)]"
           >
             {{ currentAnnouncement.text }}
           </p>
-          <p v-else class="px-3 py-2 text-sm text-[var(--gosslan-text-2)]">{{ t("group.announceEmpty") }}</p>
+          <p v-else class="px-3 py-2 text-body text-[var(--gosslan-text-2)]">{{ t("group.announceEmpty") }}</p>
         </template>
       </div>
     </div>
@@ -721,7 +721,7 @@ async function confirmAction() {
           <div class="flex min-w-0 flex-1 items-center gap-1.5">
             <button
               type="button"
-              class="truncate text-left text-sm font-medium hover:underline"
+              class="truncate text-left text-body font-medium hover:underline"
               :title="row.name"
               :aria-label="row.isBot ? t('bot.openDetail', { name: row.name }) : t('group.member.viewProfile', { name: row.name })"
               @click="row.isBot ? openBotDetail(row.bot!) : toggleMemberPopover(row.id)"
@@ -845,7 +845,7 @@ async function confirmAction() {
         <div :class="denseHeight ? 'space-y-1.5' : 'space-y-2'">
           <button
             class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-dashed border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
-            :class="denseHeight ? 'py-1.5 text-xs' : 'py-2 text-sm'"
+            :class="denseHeight ? 'py-1.5 text-meta' : 'py-2 text-body'"
             @click="showAdd = true"
           >
             <Icon name="plus" class="h-4 w-4" />
@@ -854,7 +854,7 @@ async function confirmAction() {
           <!-- 添加群机器人（同样只有群主/管理员能操作） -->
           <button
             class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-soft)] text-[var(--gosslan-accent-ink)] transition hover:opacity-90"
-            :class="denseHeight ? 'py-1.5 text-xs' : 'py-2 text-sm'"
+            :class="denseHeight ? 'py-1.5 text-meta' : 'py-2 text-body'"
             @click="botWizardOpen = true"
           >
             <Icon name="sparkles" class="h-4 w-4" />
@@ -882,7 +882,7 @@ async function confirmAction() {
       <!-- 退出群聊：群主须先转让后再退出（后端会拒绝群主直接退群） -->
       <button
         v-if="!isOwner"
-        class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] py-2 text-sm text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
+        class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] py-2 text-body text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
         @click="leaveGroup"
       >
         <Icon name="log-out" class="h-4 w-4" />
@@ -934,7 +934,7 @@ async function confirmAction() {
           @click="addMember(f)"
         >
           <AvatarBox class="h-8 w-8 shrink-0" :id="f.device_id" :src="f.avatar" />
-          <span class="min-w-0 flex-1 truncate text-sm" :title="f.nickname">{{ f.nickname }}</span>
+          <span class="min-w-0 flex-1 truncate text-body" :title="f.nickname">{{ f.nickname }}</span>
           <Icon name="plus" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" />
         </button>
         <StateBlock
@@ -966,7 +966,7 @@ async function confirmAction() {
     @close="pendingConfirm = null"
   >
     <template v-if="pendingConfirm">
-      <p class="text-sm leading-relaxed text-[var(--gosslan-text-2)]">
+      <p class="text-body leading-relaxed text-[var(--gosslan-text-2)]">
         <template v-if="pendingConfirm.kind === 'transfer'">
           {{ t("group.confirmTransfer.body", { name: pendingConfirm.name }) }}
         </template>

@@ -55,7 +55,7 @@ async function onOpen() {
         <input
           v-model="draft"
           type="text"
-          class="gosslan-selectable h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
+          class="gosslan-selectable h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
           :placeholder="t('shareToChat.linkPlaceholder')"
           @keydown.enter.prevent="ime.enter(onOpen, $event)"
           @compositionstart="ime.onStart"

@@ -208,12 +208,12 @@ onBeforeUnmount(() => {
     @close="emit('close')"
   >
     <div class="space-y-3">
-      <div class="text-xs text-[var(--gosslan-text-2)]">
+      <div class="text-meta text-[var(--gosslan-text-2)]">
         {{ t("merge.count", { n: items.length }) }}
       </div>
       <div
         v-if="hasMediaWithoutCid"
-        class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-2 text-xs leading-relaxed text-[var(--gosslan-text-2)]"
+        class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-2 text-meta leading-relaxed text-[var(--gosslan-text-2)]"
       >
         {{ t("merge.mediaNotIncluded") }}
       </div>
@@ -261,12 +261,12 @@ onBeforeUnmount(() => {
               </span>
               <button
                 v-if="imageSlots[i]?.phase !== 'pulling'"
-                class="tap-safe shrink-0 rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-xs text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+                class="tap-safe shrink-0 rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-meta text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
                 @click="pull(i, it)"
               >
                 {{ imageSlots[i]?.phase === 'failed' ? t("merge.retry") : t("merge.pull") }}
               </button>
-              <span v-else class="flex shrink-0 items-center gap-1 text-xs text-[var(--gosslan-text-2)]">
+              <span v-else class="flex shrink-0 items-center gap-1 text-meta text-[var(--gosslan-text-2)]">
                 <Spinner size-class="h-3.5 w-3.5" decorative />
                 {{ t("merge.pulling") }}
               </span>

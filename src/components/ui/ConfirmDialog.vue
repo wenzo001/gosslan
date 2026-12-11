@@ -53,11 +53,11 @@ function onEnterConfirm() {
   >
     <div class="space-y-3">
       <slot>
-        <p v-if="body" class="text-sm leading-relaxed text-[var(--gosslan-text)]">{{ body }}</p>
-        <ul v-if="items.length" class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
+        <p v-if="body" class="text-body leading-relaxed text-[var(--gosslan-text)]">{{ body }}</p>
+        <ul v-if="items.length" class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
           <li v-for="(item, i) in items" :key="i">· {{ item }}</li>
         </ul>
-        <p v-if="note" class="text-xs text-[var(--gosslan-text-2)]">{{ note }}</p>
+        <p v-if="note" class="text-meta text-[var(--gosslan-text-2)]">{{ note }}</p>
       </slot>
       <div class="flex justify-end gap-2 pt-2">
         <SecondaryBtn size="large" :disabled="busy" @click="onCancel">

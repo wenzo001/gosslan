@@ -616,7 +616,7 @@ html.is-mobile {
   --gosslan-rail-active: #26282a;
   --gosslan-list: #1f2022;
   --gosslan-list-hover: rgba(248, 250, 252, 0.05);
-  --gosslan-list-active: #2e2f31;
+  --gosslan-list-active: #3b3c3e;
   --gosslan-list-active-text: var(--gosslan-text);
   --gosslan-chat: #252628;
   --gosslan-panel: #2e2f31;
@@ -1674,6 +1674,28 @@ progress {
   box-shadow: inset 0 0 0 1px var(--gosslan-border), var(--gosslan-surface-modal-shadow);
 }
 
+/* 选中行：macOS 语义（HIG focus-and-selection）——
+   窗口聚焦时 accent 实底 + on-primary 前景；窗口失焦时中性选中（来自 list-active）。
+   子元素**一律继承**这里的颜色（选中态不再各写 `list-active-text`），失焦切换只换这一处。 */
+.gosslan-row-selected {
+  background: var(--gosslan-primary-active);
+  color: var(--gosslan-on-primary);
+}
+.gosslan-row-selected:hover {
+  background: var(--gosslan-primary-hover);
+}
+html.app-window-inactive .gosslan-row-selected,
+html.app-window-inactive .gosslan-row-selected:hover {
+  background: var(--gosslan-list-active);
+  color: var(--gosslan-list-active-text);
+}
+/* 搜索命中的 <mark> 落在选中行上：不再用主题色底（会和 accent 底互相吞），改加粗继承前景。 */
+.gosslan-row-selected mark {
+  background: transparent;
+  color: inherit;
+  font-weight: 600;
+}
+
 /* 字母分组 sticky 条：不透明实底，行滚到字母下面时必须完全遮挡。 */
 .gosslan-sticky-veil {
   background: var(--gosslan-list);
@@ -2140,6 +2162,22 @@ html.has-caption {
   max-width: min(var(--gosslan-msg-max), var(--gosslan-msg-max-px));
 }
 
+/* 键盘焦点：消息列（Apple HIG：列表/内容用"高亮/焦点环"标示当前目标）。
+   消息列是内容列本身（气泡 + 昵称 + 回执），环画在它的圆角边界上，不是满宽行。 */
+.msg-stack:focus-visible {
+  outline: 2px solid var(--gosslan-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--gosslan-radius-md);
+}
+
+/* 消息区容器焦点（Esc 从某条消息退回列表时）：一条内描边表示"焦点在列表上"，
+   不抢任何一条消息的高亮。 */
+.msg-region:focus-visible {
+  outline: 2px solid var(--gosslan-focus-ring);
+  outline-offset: -2px;
+  border-radius: var(--gosslan-radius-md);
+}
+
 /* 连续消息合并那一格：**这里没有规则**。四角（相邻侧收成 --gosslan-bubble-radius-tight、
    外侧保持 --gosslan-bubble-radius）出自 `useMessageDisplay.bubbleStyle` 的**内联样式** ——
    上一版把这些声明写在样式表的 `.msg-stack[data-pos=…] .gosslan-bubble-text` 上，
@@ -2436,9 +2474,23 @@ img {
 
 /* Reka 菜单条目是 div（role=menuitem，由 roving tabindex 接管焦点），
    键盘高亮不会触发 :hover ⇒ 用库给的 data-highlighted 与 :focus-visible 补同一套底色。 */
-.gosslan-menu-item[data-highlighted],
-.gosslan-menu-item:focus-visible {
+.gosslan-menu-item[data-highlighted] {
   background: var(--gosslan-hover);
+}
+
+/* 键盘焦点按 macOS 菜单语义：accent 实底 + on-primary 前景（鼠标 hover 仍是中性灰）。
+   Reka 的 roving tabindex 会把真实焦点移到条目上，所以 `:focus-visible` 只在键盘路径出现；
+   `[data-highlighted]` 同时覆盖指针悬停，不能拿来当键盘态。 */
+.gosslan-menu-item:focus-visible {
+  background: var(--gosslan-primary-active);
+  color: var(--gosslan-on-primary);
+}
+
+/* 危险条目：键盘焦点用危险软底 + 危险文字 + 1px 内描边（accent/on-primary 对危险色不成立）。 */
+.gosslan-menu-item--danger:focus-visible {
+  background: var(--gosslan-danger-soft);
+  color: var(--gosslan-danger-ink);
+  box-shadow: inset 0 0 0 1px var(--gosslan-danger-ink);
 }
 
 /* 按下去要有反应：全局那条按压规则是 `:where(button…):active`，菜单条目不是 <button> ⇒ 够不着，

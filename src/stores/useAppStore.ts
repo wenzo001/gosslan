@@ -10,14 +10,7 @@ import { useDebounceFn } from "@vueuse/core";
 import { createInitScope, type InitScope } from "@/utils/initScope";
 import { NARROW_LAYOUT_QUERY, isAndroid, isIOS, resolveMobileLayout } from "@/utils/platform";
 import { resolveKeyboardState, type KeyboardBaseline } from "@/utils/keyboardInsets";
-import {
-  APPEARANCE_STORAGE_KEY,
-  LEGACY_DARK_STORAGE_KEY,
-  isAppearanceMode,
-  readStoredAppearance,
-  resolveDark,
-  type AppearanceMode,
-} from "@/utils/appearance";
+import { APPEARANCE_STORAGE_KEY, LEGACY_DARK_STORAGE_KEY } from "@/utils/appearance";
 import {
   CHAT_STYLE_FONT_MIGRATION_VERSION,
   clampFontSize,
@@ -39,9 +32,7 @@ import { isMac } from "@/utils/platform";
 import { pushToast, type ToastAction, type ToastKind } from "@/utils/toastManager";
 import type { AppSettings, ChannelStatus, DeviceInfo, InterfaceInfo, PreviousRunReport, RelayPolicy, RuntimeSnapshot } from "@/types";
 import { decideBleAutostart } from "@/utils/crashLoop";
-import { safeStorageBackend, storageGet, storageRemove, storageSet } from "../utils/safeStorage.ts";
-
-export type { AppearanceMode };
+import { storageGet, storageRemove, storageSet } from "../utils/safeStorage.ts";
 
 const THEME_KEY = "gosslan.themeColor";
 const FONT_KEY = "gosslan.fontFamily";
@@ -109,8 +100,10 @@ export const useAppStore = defineStore("app", () => {
   const preferredIp = ref<string | null>(null);
   const shareDir = ref<string | null>(null);
 
-  /** 外观模式（用户意图）。跟随系统时 dark 由系统偏好解析而来。 */
-  const appearance = ref<AppearanceMode>(readStoredAppearance(safeStorageBackend));
+  /**
+   * 外观：Apple HIG 不提供应用内外观开关 ⇒ **只跟随系统**（`prefers-color-scheme`）。
+   * 不再有"用户意图"这一层；旧版本存过的显式模式在 init 时清理掉。
+   */
   /**
    * 系统当前是否为深色。**在 store 创建时就同步取值**，而不是等到 init —— 
    * 这样第一次 applyDarkNow()（可能发生在 init 之前）就已经拿到正确的系统值。
@@ -121,12 +114,10 @@ export const useAppStore = defineStore("app", () => {
       : false,
   );
   /**
-   * 当前**实际**外观。解析规则在 utils/appearance.ts（纯函数 + 有测试，
-   * 且与 index.html 骨架里的那份内联实现同源、由测试对照）。
-   * 刻意做成 computed：既有代码里大量 `app.dark` 读取处无需任何改动即可继续工作，
-   * 写入则统一走 applyAppearance()。
+   * 当前实际外观：直接由系统偏好决定（应用没有自己的外观开关）。
+   * 做成 computed：既有代码里大量 `app.dark` 读取处无需任何改动。
    */
-  const dark = computed<boolean>(() => resolveDark(appearance.value, systemDark.value));
+  const dark = computed<boolean>(() => systemDark.value);
   const themeColor = ref<string>(storageGet(THEME_KEY) || "#2f6bff");
   const fontFamily = ref<string>(storageGet(FONT_KEY) || "");
 
@@ -672,10 +663,10 @@ export const useAppStore = defineStore("app", () => {
       await api.saveSettings({
         themeColor: themeColor.value,
         fontFamily: fontFamily.value,
-        // darkMode = 解析后的**结果**（跟随系统时按系统偏好算出来），保留写入以兼容旧读取方；
-        // appearanceMode = 用户的**意图**，重启后据此恢复。
+        // darkMode / appearanceMode 是后端设置结构的既有字段（换托盘图标等仍在读）：
+        // 应用只跟随系统，所以这里写解析结果 + "system"，不再代表"用户意图"。
         darkMode: dark.value,
-        appearanceMode: appearance.value,
+        appearanceMode: "system",
         notifyEnabled: notifyEnabled.value,
         notifyShowContent: notifyShowContent.value,
         remindSound: remindSound.value,
@@ -731,44 +722,17 @@ export const useAppStore = defineStore("app", () => {
   }
 
   /**
-   * 切换外观的**唯一**写入口：改模式 → 落 localStorage → 应用到 DOM → 持久化。
-   * `theme-switching` 用来在变量整体翻转的那一帧禁用全站过渡（否则会看到渐变色闪一下）。
-   */
-  function applyAppearance(mode: AppearanceMode) {
-    appearance.value = mode;
-    storageSet(APPEARANCE_STORAGE_KEY, mode);
-    markThemeSwitching(document.documentElement);
-    applyDarkNow();
-    void persistSettings();
-  }
-
-  /** 设置页的三选一：跟随系统 / 浅色 / 深色。 */
-  function setAppearance(mode: AppearanceMode) {
-    applyAppearance(mode);
-  }
-
-  /**
-   * 导航栏的快捷切换（太阳 / 月亮）：在当前**实际**外观上取反，并写成显式选择。
-   * 刻意不回落到"跟随系统"—— 快捷开关的语义就是"我现在就要另一个外观"。
-   */
-  function toggleDark() {
-    applyAppearance(dark.value ? "light" : "dark");
-  }
-
-  /**
-   * 跟随系统：监听系统外观变化。
-   * 只有 appearance === "system" 时才需要改界面；强制模式下系统怎么变都不该影响用户的选择。
+   * 系统外观变化 → 立刻重算并应用（应用没有自己的外观开关，系统变就跟着变）。
+   * `markThemeSwitching` 在变量整体翻转的那一帧禁用全站过渡，避免渐变色闪一下。
    */
   function watchSystemAppearance(): () => void {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     systemDark.value = mq.matches;
     const onChange = (e: MediaQueryListEvent) => {
       systemDark.value = e.matches;
-      if (appearance.value !== "system") return;
-      const root = document.documentElement;
-      markThemeSwitching(root);
+      markThemeSwitching(document.documentElement);
       applyDarkNow();
-      void persistSettings(); // 解析结果变了，顺手把 darkMode 刷新到位
+      void persistSettings(); // darkMode 字段（后端/托盘读）跟着刷新
     };
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
@@ -840,14 +804,9 @@ export const useAppStore = defineStore("app", () => {
     if (!s) return;
       if (s.themeColor) themeColor.value = s.themeColor;
       if (s.fontFamily != null) fontFamily.value = s.fontFamily;
-      // 外观：优先用「用户意图」(appearanceMode)；旧记录只有布尔 darkMode → 视为一次显式选择。
-      if (has("appearanceMode") && isAppearanceMode(s.appearanceMode)) {
-        appearance.value = s.appearanceMode;
-        storageSet(APPEARANCE_STORAGE_KEY, s.appearanceMode);
-      } else if (has("darkMode") && s.darkMode != null) {
-        appearance.value = s.darkMode ? "dark" : "light";
-        storageSet(APPEARANCE_STORAGE_KEY, appearance.value);
-      }
+      // 外观：只跟随系统。历史版本留下的显式模式（localStorage 与后端字段）一律忽略并清掉。
+      storageRemove(APPEARANCE_STORAGE_KEY);
+      storageRemove(LEGACY_DARK_STORAGE_KEY);
       // 通知偏好（null = 未设置，按默认 true 处理）
       if (s.notifyEnabled != null) notifyEnabled.value = s.notifyEnabled;
       if (s.notifyShowContent != null) notifyShowContent.value = s.notifyShowContent;
@@ -1104,7 +1063,6 @@ export const useAppStore = defineStore("app", () => {
     await api.resetSettings();
     themeColor.value = "#2f6bff";
     fontFamily.value = "";
-    appearance.value = "system";
     notifyEnabled.value = true;
     notifyShowContent.value = true;
     remindSound.value = true;
@@ -1125,6 +1083,8 @@ export const useAppStore = defineStore("app", () => {
     storageRemove(APPEARANCE_STORAGE_KEY);
     storageRemove(LEGACY_DARK_STORAGE_KEY);
     storageRemove(CHAT_STYLE_KEY);
+    // 界面缩放也是"外观"的一部分：恢复默认时回 100%（存储清理 + 立刻应用）。
+    void import("@/utils/uiScaleRuntime").then((m) => m.resetUiScale());
     applyThemeNow();
     applyDarkNow();
     applyChatStyleNow();
@@ -1270,9 +1230,6 @@ export const useAppStore = defineStore("app", () => {
     preferredIp,
     shareDir,
     dark,
-    /** 外观模式（用户意图）：system | light | dark */
-    appearance,
-    setAppearance,
     notifyEnabled,
     notifyShowContent,
     remindSound,
@@ -1308,7 +1265,6 @@ export const useAppStore = defineStore("app", () => {
     keyboardOpen,
     keyboardInset,
     init,
-    toggleDark,
     updateProfile,
     startNetwork,
     stopNetwork,

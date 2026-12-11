@@ -23,7 +23,7 @@ withDefaults(
        basis-48 只约束换行时机，不改变桌面端原有的单行布局。 -->
   <div class="settings-card-row flex flex-wrap items-center gap-x-3 gap-y-2">
     <div class="min-w-0 flex-1 basis-48">
-      <div class="text-sm text-[var(--gosslan-text)]">{{ label }}</div>
+      <div class="text-body text-[var(--gosslan-text)]">{{ label }}</div>
       <p
         v-if="description"
         class="mt-0.5 text-caption leading-relaxed text-[var(--gosslan-text-2)]"

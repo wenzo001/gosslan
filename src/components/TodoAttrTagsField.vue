@@ -92,7 +92,7 @@ function addCustom() {
     <template #trigger>
       <button
         type="button"
-        class="tap-safe relative flex h-10 w-full items-center gap-1 overflow-hidden rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 pr-8 text-left text-sm ring-1 ring-[var(--gosslan-field-border)] transition hover:ring-[var(--gosslan-primary)]"
+        class="tap-safe relative flex h-10 w-full items-center gap-1 overflow-hidden rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 pr-8 text-left text-body ring-1 ring-[var(--gosslan-field-border)] transition hover:ring-[var(--gosslan-primary)]"
         :title="hint ?? label"
         :aria-label="hint ?? label"
       >
@@ -111,7 +111,7 @@ function addCustom() {
     </template>
 
     <template #readonly>
-      <div class="flex min-h-10 w-full flex-wrap items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 py-1.5 text-sm ring-1 ring-[var(--gosslan-field-border)]">
+      <div class="flex min-h-10 w-full flex-wrap items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body ring-1 ring-[var(--gosslan-field-border)]">
         <template v-if="modelValue.length">
           <span
             v-for="tag in modelValue"

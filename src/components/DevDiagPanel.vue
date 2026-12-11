@@ -163,7 +163,7 @@ function ageText(ms: number | null): string {
          滚轮停在子列表上只滚那半屏，下面的内容得像剥洋葱一样一格一格滑）。
          去掉限高后靠数据源自带的上界兜底：群文件日志只留最近 50 行（`media.ts` 的
          `GROUP_FILE_DIAG_MAX`），其余三处是设备 / 连接数，天然有限。 -->
-    <div class="space-y-5 text-xs leading-relaxed">
+    <div class="space-y-5 text-meta leading-relaxed">
       <!-- 刷新 -->
       <div class="flex items-center justify-between">
         <button

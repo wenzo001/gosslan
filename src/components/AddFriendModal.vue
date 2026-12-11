@@ -395,11 +395,11 @@ async function add(peerId: string) {
     <StateBlock v-if="loading" kind="loading" compact :title="t('friend.add.scanning')" />
 
     <div v-else-if="chat.peers.length === 0" class="py-4">
-      <div class="text-center text-sm text-[var(--gosslan-text)]">{{ t("friend.add.noPeers") }}</div>
-      <p class="mx-auto mt-1.5 max-w-[42ch] text-left text-xs leading-relaxed text-[var(--gosslan-text-2)]">
+      <div class="text-center text-body text-[var(--gosslan-text)]">{{ t("friend.add.noPeers") }}</div>
+      <p class="mx-auto mt-1.5 max-w-[42ch] text-left text-meta leading-relaxed text-[var(--gosslan-text-2)]">
         {{ emptyReason }}
       </p>
-      <p class="mx-auto mt-1 max-w-[42ch] text-left text-xs leading-relaxed text-[var(--gosslan-text-2)]">
+      <p class="mx-auto mt-1 max-w-[42ch] text-left text-meta leading-relaxed text-[var(--gosslan-text-2)]">
         {{ t("friend.add.noPeers.hint") }}
       </p>
 
@@ -411,10 +411,10 @@ async function add(peerId: string) {
           class="flex items-center justify-between gap-3 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] px-3 py-2"
         >
           <div class="min-w-0">
-            <div class="text-sm text-[var(--gosslan-text)]">
+            <div class="text-body text-[var(--gosslan-text)]">
               {{ ch.channel === "lan" ? t("friend.add.channel.lan") : t("friend.add.channel.bluetooth") }}
             </div>
-            <div class="text-xs text-[var(--gosslan-text-2)]">
+            <div class="text-meta text-[var(--gosslan-text-2)]">
               {{ ch.available
                 ? (ch.running ? t("friend.add.channel.running")
                   : ch.enabled ? t("friend.add.channel.on") : t("friend.add.channel.off"))
@@ -437,24 +437,24 @@ async function add(peerId: string) {
            "局域网/蓝牙之外还开着什么"，并说清它们只连通**已是好友**的人 —— 避免用户在中转场景
            误以为"中转能搜到陌生人"（哑管道不为陌生人配对，公网首次加好友需经共同好友）。 -->
       <div class="mt-3 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] px-3 py-2">
-        <div class="text-xs font-medium text-[var(--gosslan-text-2)]">
+        <div class="text-meta font-medium text-[var(--gosslan-text-2)]">
           {{ t("friend.add.crossNet.title") }}
         </div>
         <div class="mt-1.5 flex items-center justify-between gap-3">
-          <span class="text-sm text-[var(--gosslan-text)]">{{ t("friend.add.crossNet.routed") }}</span>
-          <span class="text-xs text-[var(--gosslan-text-2)]">
+          <span class="text-body text-[var(--gosslan-text)]">{{ t("friend.add.crossNet.routed") }}</span>
+          <span class="text-meta text-[var(--gosslan-text-2)]">
             {{ routedCount > 0 ? t("friend.add.crossNet.routed.on", { n: routedCount }) : t("friend.add.crossNet.routed.off") }}
           </span>
         </div>
         <div class="mt-1 flex items-center justify-between gap-3">
-          <span class="text-sm text-[var(--gosslan-text)]">{{ t("friend.add.crossNet.relay") }}</span>
-          <span class="text-xs text-[var(--gosslan-text-2)]">
+          <span class="text-body text-[var(--gosslan-text)]">{{ t("friend.add.crossNet.relay") }}</span>
+          <span class="text-meta text-[var(--gosslan-text-2)]">
             {{ relay?.enabled
               ? (relay.connected ? t("friend.add.crossNet.relay.connected") : t("friend.add.crossNet.relay.connecting"))
               : t("friend.add.crossNet.relay.off") }}
           </span>
         </div>
-        <p class="mt-1.5 text-xs leading-relaxed text-[var(--gosslan-text-2)] opacity-80">
+        <p class="mt-1.5 text-meta leading-relaxed text-[var(--gosslan-text-2)] opacity-80">
           {{ t("friend.add.crossNet.hint") }}
         </p>
       </div>
@@ -472,7 +472,7 @@ async function add(peerId: string) {
         autocorrect="off"
         autocapitalize="off"
         spellcheck="false"
-        class="mb-2 h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
+        class="mb-2 h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
         :placeholder="t('friend.add.searchPlaceholder')"
       />
       <OverlayScroll class="gosslan-scroll max-h-72">
@@ -484,18 +484,18 @@ async function add(peerId: string) {
         >
           <AvatarBox class="h-9 w-9" :id="p.device_id" :src="p.avatar" />
           <div class="min-w-0 flex-1">
-            <div class="truncate text-sm" :title="p.nickname">{{ p.nickname }}</div>
+            <div class="truncate text-body" :title="p.nickname">{{ p.nickname }}</div>
             <!-- 链路类型**必须由后端给**（`peer.link`）：以前用 `p.ip || 蓝牙直连` 反推，
                  于是同一 Tailscale 网段（Routed）的设备也被标成"蓝牙直连"（用户 2026-09-12
                  实测反馈）。现在只有后端确认是 BLE 链路（`link === "bluetooth"`）才这么写。 -->
-            <div class="text-xs text-[var(--gosslan-text-2)]">
+            <div class="text-meta text-[var(--gosslan-text-2)]">
               {{ peerAddress(p) }}
               <span v-if="isMaybeOffline(p)"> · {{ t("friend.add.maybeOffline") }}</span>
             </div>
           </div>
           <button
             v-if="friendIds.has(p.device_id)"
-            class="tap-safe flex shrink-0 items-center gap-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs font-medium text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
+            class="tap-safe flex shrink-0 items-center gap-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta font-medium text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
             :title="t('friend.add.alreadyFriend')"
             :aria-label="t('friend.add.alreadyFriend')"
             @click="emit('chat', p.device_id)"
@@ -525,9 +525,9 @@ async function add(peerId: string) {
           <!-- 我发出、还没被处理 → 「等待对方同意」+ 可取消；撤回后保留一行终态并可再次添加 -->
           <span v-else-if="outgoingByPeer.get(p.device_id)" class="flex shrink-0 items-center gap-1.5">
             <template v-if="outgoingByPeer.get(p.device_id)!.status === 'waiting'">
-              <span class="text-xs text-[var(--gosslan-text-2)]">{{ t("friend.add.waiting") }}</span>
+              <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("friend.add.waiting") }}</span>
               <button
-                class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-xs text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+                class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-meta text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
                 :disabled="cancelling[p.device_id]"
                 @click="cancel(p.device_id)"
               >
@@ -536,7 +536,7 @@ async function add(peerId: string) {
             </template>
             <template v-else>
               <span
-                class="text-xs text-[var(--gosslan-text-2)]"
+                class="text-meta text-[var(--gosslan-text-2)]"
                 :title="outgoingByPeer.get(p.device_id)!.withdraw_confirmed ? undefined : t('friend.add.withdrawnUnconfirmedHint')"
               >
                 {{ outgoingByPeer.get(p.device_id)!.withdraw_confirmed
@@ -544,7 +544,7 @@ async function add(peerId: string) {
                   : t("friend.add.withdrawnUnconfirmed") }}
               </span>
               <button
-                class="tap-safe flex items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-2.5 py-1 text-xs font-medium text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
+                class="tap-safe flex items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-2.5 py-1 text-meta font-medium text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
                 @click="add(p.device_id)"
               >
                 <Icon name="user-plus" class="h-3 w-3" />
@@ -555,14 +555,14 @@ async function add(peerId: string) {
           <button
             v-else-if="inCooldown(p.device_id)"
             disabled
-            class="flex cursor-default items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-1.5 text-xs font-medium text-[var(--gosslan-text-2)]"
+            class="flex cursor-default items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-1.5 text-meta font-medium text-[var(--gosslan-text-2)]"
           >
             <Icon name="check" class="h-3.5 w-3.5" />
             {{ t("friend.add.done") }}
           </button>
           <button
             v-else
-            class="tap-safe flex items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-xs font-medium text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
+            class="tap-safe flex items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta font-medium text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
             @click="add(p.device_id)"
           >
             <Icon name="user-plus" class="h-3.5 w-3.5" />
@@ -572,7 +572,7 @@ async function add(peerId: string) {
       </OverlayScroll>
       <div
         v-if="filteredPeers.total > MAX_RENDER"
-        class="mt-1 text-center text-xs text-[var(--gosslan-text-2)]"
+        class="mt-1 text-center text-meta text-[var(--gosslan-text-2)]"
       >
         {{ t("friend.add.truncated", { shown: MAX_RENDER, total: filteredPeers.total }) }}
       </div>

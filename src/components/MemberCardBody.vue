@@ -43,7 +43,7 @@ const emit = defineEmits<{
     <div class="flex items-center gap-2.5">
       <AvatarBox class="h-10 w-10 shrink-0" :id="deviceId" :src="avatar" />
       <div class="min-w-0 flex-1">
-        <div class="truncate text-sm font-semibold" :title="name">{{ name }}</div>
+        <div class="truncate text-body font-semibold" :title="name">{{ name }}</div>
         <div class="mt-0.5 text-caption text-[var(--gosslan-text-2)]">
           {{ online ? t("common.online") : t("common.offline") }}
         </div>
@@ -65,7 +65,7 @@ const emit = defineEmits<{
       v-if="canStartChat"
       type="button"
       data-member-start-chat
-      class="tap-safe mt-3 flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary)] px-3 py-2 text-sm text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+      class="tap-safe mt-3 flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary)] px-3 py-2 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90"
       @click="emit('start-chat')"
     >
       <Icon name="message-circle" class="h-4 w-4" />
@@ -76,7 +76,7 @@ const emit = defineEmits<{
     <button
       type="button"
       data-member-view-profile
-      class="tap-safe mt-2 flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-md)] px-3 py-2 text-sm text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
+      class="tap-safe mt-2 flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-md)] px-3 py-2 text-body text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
       @click="emit('view-profile')"
     >
       <Icon name="user-round" class="h-4 w-4" />

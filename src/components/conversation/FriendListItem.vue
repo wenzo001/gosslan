@@ -89,7 +89,7 @@ function openFriend(friend: Friend) {
     class="relative flex cursor-pointer items-center gap-3 px-3 transition-colors"
     :class="[
       compact ? 'h-[56px]' : 'h-[64px]',
-      active ? 'bg-[var(--gosslan-list-active)]' : 'hover:bg-[var(--gosslan-list-hover)]',
+      active ? 'gosslan-row-selected' : 'hover:bg-[var(--gosslan-list-hover)]',
     ]"
     :aria-label="t('friend.listItem.aria', { name: displayName, status: friend.online ? t('common.online') : t('common.offline') })"
     @click="openFriend(friend)"
@@ -123,7 +123,8 @@ function openFriend(friend: Friend) {
         <!-- 连接类型图标（与聊天头/资料页同源判据，见 utils/peerConnectionInfo）：只在有真实链路时画。 -->
         <span
           v-if="linkIcon"
-          class="inline-flex shrink-0 items-center text-[var(--gosslan-text-2)]"
+          class="inline-flex shrink-0 items-center"
+          :class="active ? '' : 'text-[var(--gosslan-text-2)]'"
           :title="linkLabel"
           aria-hidden="true"
         >
@@ -131,7 +132,7 @@ function openFriend(friend: Friend) {
         </span>
         <div
           class="truncate text-body leading-5"
-          :class="active ? 'font-medium text-[var(--gosslan-text)]' : 'text-[var(--gosslan-text)]'"
+          :class="active ? 'font-medium' : 'text-[var(--gosslan-text)]'"
           :title="displayName"
         >
           {{ displayName }}
@@ -139,7 +140,8 @@ function openFriend(friend: Friend) {
       </div>
       <div
         v-if="!compact"
-        class="truncate text-xs leading-5 text-[var(--gosslan-text-2)]"
+        class="truncate text-meta leading-5"
+        :class="active ? '' : 'text-[var(--gosslan-text-2)]'"
         :title="friend.online ? t('common.online') : t('common.offline')"
       >
         {{ friend.online ? t("common.online") : t("common.offline") }}

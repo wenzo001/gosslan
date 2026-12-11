@@ -1830,7 +1830,7 @@ async function copyFileToClipboard() {
          纵向间距同正文块：上间距看 `needsTopPad`（分割行会自己带），下间距由消息块那层的 `pb-0.5`。 -->
     <div
       v-if="isTip"
-      class="px-4 text-center text-xs text-[var(--gosslan-text-2)]"
+      class="px-4 text-center text-meta text-[var(--gosslan-text-2)]"
       :class="needsTopPad && atGroupStart ? 'pt-2.5' : ''"
     >
       {{ message.kind === "recalled" ? t(recalledTextKey) : message.content }}
@@ -1971,6 +1971,8 @@ async function copyFileToClipboard() {
            ⚠️ 触屏长按从这一列起手（不再只挂消息行）：昵称/引用块等非正文区也能开面板。 -->
       <div
         data-msg-col
+        :data-msg-id="message.msg_id"
+        tabindex="-1"
         class="msg-stack relative flex min-w-0 flex-col"
         :data-pos="groupSide"
         :class="mine ? 'items-end' : 'items-start'"

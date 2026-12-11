@@ -77,12 +77,12 @@ async function onFingerprintTap() {
        用户 2026-09-21：「桌面版的关于和重置里没有重置」——就是这条不一致。 -->
   <SettingsGroup :title="t('settings.item.about')" :footer="t('settings.group.about.footer', { version })">
     <div class="settings-card-row">
-      <div class="text-sm text-[var(--gosslan-text)]">{{ t("settings.about.fingerprint") }}</div>
+      <div class="text-body text-[var(--gosslan-text)]">{{ t("settings.about.fingerprint") }}</div>
       <!-- 保留 `select-text`（指纹要能手动选中复制）；`role`/`tabindex`/键盘让它同时是
            一个真按钮 —— 点了要能复制（见 `onFingerprintTap`），并就地给出结果提示。 -->
       <div class="mt-1 flex flex-wrap items-baseline gap-x-2">
         <div
-          class="cursor-pointer select-text break-all font-mono text-xs leading-relaxed text-[var(--gosslan-text-2)] transition hover:text-[var(--gosslan-text)]"
+          class="cursor-pointer select-text break-all font-mono text-meta leading-relaxed text-[var(--gosslan-text-2)] transition hover:text-[var(--gosslan-text)]"
           role="button"
           tabindex="0"
           :title="t('settings.about.fingerprintCopy')"

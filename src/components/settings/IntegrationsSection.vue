@@ -32,7 +32,7 @@ const BOT_DOC_URL =
     </div>
     <!-- 两篇接入文档都放这里（用户 2026-11-17）：开发者找文档先来「第三方接入」，不用去「关于」翻。 -->
     <div class="settings-card-row mt-3">
-      <div class="text-sm text-[var(--gosslan-text)]">{{ t("settings.integrations.integrationDoc") }}</div>
+      <div class="text-body text-[var(--gosslan-text)]">{{ t("settings.integrations.integrationDoc") }}</div>
       <div class="mt-0.5 text-meta leading-relaxed text-[var(--gosslan-text-2)]">
         {{ t("settings.integrations.integrationDocHint") }}
       </div>
@@ -47,7 +47,7 @@ const BOT_DOC_URL =
       </a>
     </div>
     <div class="settings-card-row mt-3">
-      <div class="text-sm text-[var(--gosslan-text)]">{{ t("settings.integrations.botDoc") }}</div>
+      <div class="text-body text-[var(--gosslan-text)]">{{ t("settings.integrations.botDoc") }}</div>
       <div class="mt-0.5 text-meta leading-relaxed text-[var(--gosslan-text-2)]">
         {{ t("settings.integrations.botDocHint") }}
       </div>

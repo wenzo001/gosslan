@@ -439,7 +439,7 @@ async function removeEndpoint(address: string) {
   >
     <SettingsRow :label="t('settings.network.lan')" :description="lanDesc">
       <div class="flex items-center gap-2">
-        <span class="text-xs" :class="app.online ? 'text-[var(--gosslan-success-ink)]' : 'text-[var(--gosslan-text-2)]'">
+        <span class="text-meta" :class="app.online ? 'text-[var(--gosslan-success-ink)]' : 'text-[var(--gosslan-text-2)]'">
           {{ lanStateText }}
         </span>
         <!-- 开关值取通道状态（唯一真相源），与「添加好友」页同一份 -->
@@ -510,7 +510,7 @@ async function removeEndpoint(address: string) {
       :last="!app.bleAutostartHeld"
     >
       <div class="flex items-center gap-2">
-        <span class="text-xs text-[var(--gosslan-text-2)]">
+        <span class="text-meta text-[var(--gosslan-text-2)]">
           {{ btStatus?.available ? (btStatus.enabled ? t("settings.network.bluetooth.on") : t("settings.network.bluetooth.off")) : t("settings.network.bluetooth.na") }}
         </span>
         <!-- 手机端**不给开关**（用户 2026-09-12 要求：像 BitChat 那样默认就开、不用设置）：
@@ -615,11 +615,11 @@ async function removeEndpoint(address: string) {
       class="flex flex-wrap items-center justify-between gap-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-2"
       role="alert"
     >
-      <span class="text-xs text-[var(--gosslan-danger-ink)]">
+      <span class="text-meta text-[var(--gosslan-danger-ink)]">
         {{ t("settings.network.relayServer.loadFailed") }}
       </span>
       <button
-        class="tap-safe rounded-[var(--gosslan-radius-sm)] border border-[var(--gosslan-border)] px-2 py-1 text-xs transition hover:bg-[var(--gosslan-hover)]"
+        class="tap-safe rounded-[var(--gosslan-radius-sm)] border border-[var(--gosslan-border)] px-2 py-1 text-meta transition hover:bg-[var(--gosslan-hover)]"
         @click="loadRelayConfig()"
       >
         {{ t("common.retry") }}
@@ -729,7 +729,7 @@ async function removeEndpoint(address: string) {
           class="settings-card-row"
         />
         <div v-for="f in chat.friends" :key="f.device_id" class="settings-card-row flex items-center gap-3">
-          <span class="min-w-0 flex-1 truncate text-sm text-[var(--gosslan-text)]" :title="f.nickname">
+          <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="f.nickname">
             {{ f.nickname }}
           </span>
           <SettingsToggle

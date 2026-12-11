@@ -897,7 +897,7 @@ useEventListener(window, "keydown", onKey);
       <div
         v-if="open"
         class="fixed inset-x-0 bottom-0 top-[var(--gosslan-safe-top,0px)] z-[80] outline-none"
-        :style="{ background: 'rgba(0, 0, 0, 0.45)', touchAction: 'none', overscrollBehavior: 'contain', '--lb-top-h': '56px', '--lb-bottom-h': hasMultiple ? '78px' : '0px' }"
+        :style="{ background: 'var(--gosslan-overlay)', touchAction: 'none', overscrollBehavior: 'contain', '--lb-top-h': '56px', '--lb-bottom-h': hasMultiple ? '78px' : '0px' }"
         role="dialog"
         aria-modal="true"
         :aria-label="t('common.image')"
@@ -929,7 +929,7 @@ useEventListener(window, "keydown", onKey);
              ⚠️ 这些信息与缩放**只在这里出现一次**（用户 2026-11-08：底部再写一遍既重复又压图）。
              工具区并进顶栏这一行 ⇒ 不占图片可用高度；顶栏高 56px 已算进 `--lb-top-h`。 -->
         <div
-          class="absolute inset-x-0 top-0 z-[5] flex h-14 items-center gap-3 bg-[#111317] px-4"
+          class="absolute inset-x-0 top-0 z-[5] flex h-14 items-center gap-3 bg-[var(--gosslan-hud)] px-4"
           data-lightbox-topbar
           @pointerdown.stop
           @click.stop
@@ -1086,7 +1086,7 @@ useEventListener(window, "keydown", onKey);
         </template>
         <div
           v-else
-          class="flex h-48 flex-col items-center justify-center gap-3 rounded-[var(--gosslan-radius-md)] bg-black/45 px-8 text-center text-sm text-white/90 ring-1 ring-white/15"
+          class="flex h-48 flex-col items-center justify-center gap-3 rounded-[var(--gosslan-radius-md)] bg-black/45 px-8 text-center text-body text-white/90 ring-1 ring-white/15"
           style="text-shadow: 0 1px 2px rgba(0,0,0,0.55);"
         >
           <template v-if="resolving">
@@ -1098,7 +1098,7 @@ useEventListener(window, "keydown", onKey);
             <button
               v-if="current?.msgId || current?.cid || current?.favoriteId"
               type="button"
-              class="tap-safe rounded-[var(--gosslan-radius-md)] bg-white/20 px-3 py-1.5 text-xs text-white ring-1 ring-white/30 transition hover:bg-white/30"
+              class="tap-safe rounded-[var(--gosslan-radius-md)] bg-white/20 px-3 py-1.5 text-meta text-white ring-1 ring-white/30 transition hover:bg-white/30"
               @click.stop="resolveCurrent()"
             >
               {{ t("common.retry") }}

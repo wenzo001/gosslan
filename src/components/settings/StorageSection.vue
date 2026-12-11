@@ -265,7 +265,7 @@ watch(
       :description="t('settings.storage.export.desc')"
     >
       <button
-        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
         :disabled="exporting"
         :title="t('settings.storage.export.title')"
         @click="exportChat"
@@ -276,13 +276,13 @@ watch(
     </SettingsRow>
 
     <div class="settings-card-row flex items-center justify-between gap-3">
-      <span class="min-w-0 text-xs leading-5 text-[var(--gosslan-text-2)]">
+      <span class="min-w-0 text-meta leading-5 text-[var(--gosslan-text-2)]">
         {{ t("settings.storage.stats.media") }} <b>{{ cacheInfo?.media_count ?? 0 }}</b> {{ t("settings.storage.stats.unit") }} ·
         <b>{{ formatBytes(cacheInfo?.media_bytes ?? 0) }}</b><br />
         {{ t("settings.storage.stats.db") }} <b>{{ formatBytes(cacheInfo?.db_bytes ?? 0) }}</b>
       </span>
       <button
-        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
         :disabled="cleaning"
         :title="t('settings.storage.clean.title')"
         @click="askCleanNow"
@@ -305,13 +305,13 @@ watch(
     </SettingsRow>
 
     <div class="settings-card-row flex items-center justify-between gap-3">
-      <span class="min-w-0 text-xs leading-5 text-[var(--gosslan-text-2)]">
+      <span class="min-w-0 text-meta leading-5 text-[var(--gosslan-text-2)]">
         {{ t("settings.storage.sent.stats") }}
         <b>{{ sentUsage?.files ?? 0 }}</b> {{ t("settings.storage.stats.unit") }} ·
         <b>{{ formatBytes(sentUsage?.bytes ?? 0) }}</b>
       </span>
       <button
-        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
         :disabled="sentCleaning"
         :title="t('settings.storage.sent.clean.title')"
         @click="askSentClean"

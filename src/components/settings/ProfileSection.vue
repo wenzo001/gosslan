@@ -280,7 +280,7 @@ function processAvatar(file: File): Promise<string> {
             v-model="nickname"
             :maxlength="MAX_NICKNAME_CHARS"
             :aria-busy="savingProfile"
-            class="h-9 min-w-0 flex-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1 text-sm outline-none transition focus:border-[var(--gosslan-primary)]"
+            class="h-9 min-w-0 flex-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
             :placeholder="t('settings.profile.nickname.placeholder')"
             @blur="saveProfileNow"
             @keydown.enter="onNicknameKeydown"
@@ -292,21 +292,21 @@ function processAvatar(file: File): Promise<string> {
           </span>
           <!-- 在线状态与昵称同一行：窄屏时输入框收缩，不让它被 ml-auto 推到孤行。
                移动端只留状态点（用户 2026-10-23：「我在线」三个字去掉）。 -->
-          <span class="flex shrink-0 items-center gap-1.5 text-xs text-[var(--gosslan-text-2)]">
+          <span class="flex shrink-0 items-center gap-1.5 text-meta text-[var(--gosslan-text-2)]">
             <span class="h-2 w-2 rounded-full" :class="app.present ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"></span>
             <span v-if="!app.isMobile">{{ app.present ? t("settings.profile.online") : t("settings.profile.offline") }}</span>
           </span>
         </div>
         <div class="mt-1 flex flex-wrap items-center gap-2">
           <button
-            class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)]"
+            class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
             @click="avatarInput?.click()"
           >
             {{ t("settings.profile.changeAvatar") }}
           </button>
           <button
             data-default-avatar-entry
-            class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)]"
+            class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
             @click="presetOpen = true"
           >
             {{ t("settings.profile.defaultAvatar") }}

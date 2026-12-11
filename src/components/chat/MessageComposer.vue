@@ -1531,7 +1531,7 @@ async function onPaste(e: ClipboardEvent) {
           v-for="(m, i) in mentionFiltered"
           :key="m.id"
           :data-mention-index="i"
-          class="tap-safe flex w-full items-center gap-2 rounded-[var(--gosslan-radius-sm)] px-2 py-1.5 text-left text-body transition"
+          class="tap-safe flex w-full items-center gap-2 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left text-body transition"
           :class="i === mentionActive
             ? 'bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)]'
             : 'hover:bg-[var(--gosslan-hover)]'"

@@ -6,13 +6,13 @@
  *   ResponsiveLayout / TodoDetailDialog / LinksList / GroupTasksBoard /
  *   GroupMemberPanel / NetworkSection / LogViewer / ForwardModal 等。
  *
- * 三种尺寸：dense(py-2) / default(py-1.5 text-body) / large(py-2 text-sm font-medium)。
+ * 三种尺寸：dense(py-2) / default(py-1.5 text-body) / large(py-2 text-body font-medium)。
  * 根元素是 `inline-flex items-center justify-center`：垂直居中不靠 line-box（见 SecondaryBtn 的说明）。
  */
 
 withDefaults(
   defineProps<{
-    /** dense: py-2 / default: py-1.5 / large: py-2 text-sm */
+    /** dense: py-2 / default: py-1.5 / large: py-2 text-body */
     size?: "xs" | "dense" | "default" | "large";
     /** 不要 flex-1（默认按钮会占满容器宽度） */
     shrink?: boolean;
@@ -37,7 +37,7 @@ withDefaults(
       size === 'xs' ? 'min-h-7 px-2.5 py-1 text-meta' : '',
       size === 'dense' ? 'px-3 py-2 text-body' : '',
       size === 'default' ? 'px-3 py-1.5 text-body' : '',
-      size === 'large' ? 'px-4 py-2 text-sm font-medium' : '',
+      size === 'large' ? 'px-4 py-2 text-body font-medium' : '',
     ]"
   >
     <slot />

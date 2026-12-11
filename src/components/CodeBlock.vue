@@ -121,8 +121,8 @@ const borderStyle = computed(() => "border-[var(--gosslan-border)]");
           :aria-label="t('code.lang')"
           @update:model-value="emit('switch-language', $event)"
         />
-        <span v-else class="truncate text-xs" :style="{ color: toolbarFg }" :title="langLabel">{{ langLabel }}</span>
-        <span class="shrink-0 text-xs" :style="{ color: toolbarFg }">· {{ t("common.lines", { n: lineCount }) }}</span>
+        <span v-else class="truncate text-meta" :style="{ color: toolbarFg }" :title="langLabel">{{ langLabel }}</span>
+        <span class="shrink-0 text-meta" :style="{ color: toolbarFg }">· {{ t("common.lines", { n: lineCount }) }}</span>
       </div>
     </div>
     <pre

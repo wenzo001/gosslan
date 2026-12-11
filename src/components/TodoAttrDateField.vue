@@ -147,7 +147,7 @@ function onGridKey(e: KeyboardEvent) {
     <template #trigger>
       <button
         type="button"
-        class="tap-safe flex h-10 w-full items-center justify-between gap-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 text-sm text-[var(--gosslan-text)] ring-1 ring-[var(--gosslan-field-border)] transition hover:ring-[var(--gosslan-primary)]"
+        class="tap-safe flex h-10 w-full items-center justify-between gap-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 text-body text-[var(--gosslan-text)] ring-1 ring-[var(--gosslan-field-border)] transition hover:ring-[var(--gosslan-primary)]"
       >
         <span v-if="modelValue" class="min-w-0 truncate tabular-nums" :title="modelValue">{{ modelValue }}</span>
         <span v-else class="min-w-0 truncate text-[var(--gosslan-text-2)]" :title="t('todo.datePlaceholder')">{{ t("todo.datePlaceholder") }}</span>
@@ -157,7 +157,7 @@ function onGridKey(e: KeyboardEvent) {
 
     <template #readonly>
       <div
-        class="flex h-10 w-full items-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 text-sm ring-1 ring-[var(--gosslan-field-border)]"
+        class="flex h-10 w-full items-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 text-body ring-1 ring-[var(--gosslan-field-border)]"
         :class="modelValue ? 'text-[var(--gosslan-text)]' : 'text-[var(--gosslan-text-2)]'"
       >
         {{ modelValue || t("todo.datePlaceholder") }}

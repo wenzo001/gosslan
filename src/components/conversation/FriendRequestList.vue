@@ -43,10 +43,10 @@ const now = useNowMs();
         >
           <AvatarBox class="h-9 w-9 shrink-0" :id="r.peer_id" :src="null" />
           <div class="min-w-0 flex-1">
-            <div class="truncate text-sm font-medium" :title="r.nickname">{{ r.nickname }}</div>
+            <div class="truncate text-body font-medium" :title="r.nickname">{{ r.nickname }}</div>
             <!-- J1-3（旅程走查 2026-11-20，用户拍板）：waiting 且首申请超 7 天 ⇒ 已失效。
                  判定在 utils/friendRequests（纯函数、可单测）；组件只管渲染。 -->
-            <div class="text-xs text-[var(--gosslan-text-2)]">
+            <div class="text-meta text-[var(--gosslan-text-2)]">
               {{ r.status === "waiting"
                 ? outgoingRequestExpired(r, now)
                   ? t("friend.request.expired")
@@ -59,13 +59,13 @@ const now = useNowMs();
           <!-- 失效行：重新申请（作废旧申请换新 first_at）+ 移除 -->
           <template v-if="r.status === 'waiting' && outgoingRequestExpired(r, now)">
             <button
-              class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-2.5 py-1 text-xs font-medium text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
+              class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-2.5 py-1 text-meta font-medium text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
               @click="emit('restart', r)"
             >
               {{ t("friend.request.resend") }}
             </button>
             <button
-              class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-xs text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-meta text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
               @click="emit('remove', r)"
             >
               {{ t("friend.request.remove") }}
@@ -73,7 +73,7 @@ const now = useNowMs();
           </template>
           <button
             v-else-if="r.status === 'waiting'"
-            class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-xs text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+            class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-meta text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
             @click="emit('cancel', r)"
           >
             {{ t("friend.request.cancel") }}
@@ -81,7 +81,7 @@ const now = useNowMs();
           <!-- 已撤回（对端已确认）：这条申请已了结，给一个「移除」让用户清掉残行 -->
           <button
             v-else-if="r.withdraw_confirmed"
-            class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-xs text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+            class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-meta text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
             @click="emit('remove', r)"
           >
             {{ t("friend.request.remove") }}
@@ -103,8 +103,8 @@ const now = useNowMs();
       <div v-for="r in requests" :key="r.from" class="flex h-16 items-center gap-2.5 px-3">
         <AvatarBox class="h-10 w-10 shrink-0" :id="r.from" :src="r.from_avatar" />
         <div class="min-w-0 flex-1">
-          <div class="truncate text-sm font-medium" :title="r.from_nickname">{{ r.from_nickname }}</div>
-          <div class="text-xs text-[var(--gosslan-text-2)]">{{ t("friend.request.wantsToAdd") }}</div>
+          <div class="truncate text-body font-medium" :title="r.from_nickname">{{ r.from_nickname }}</div>
+          <div class="text-meta text-[var(--gosslan-text-2)]">{{ t("friend.request.wantsToAdd") }}</div>
         </div>
         <button
           class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-avatar-radius)] bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
@@ -124,7 +124,7 @@ const now = useNowMs();
     </div>
     <div
       v-else
-      class="flex items-center justify-between rounded-[var(--gosslan-radius-lg)] px-2 py-1.5 text-xs text-[var(--gosslan-text-2)]"
+      class="flex items-center justify-between rounded-[var(--gosslan-radius-lg)] px-2 py-1.5 text-meta text-[var(--gosslan-text-2)]"
     >
       <span>{{ t("friend.request.empty") }}</span>
       <button

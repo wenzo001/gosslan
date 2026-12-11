@@ -59,7 +59,7 @@ const titleClass = computed(() => {
       : "text-[var(--gosslan-text)]";
   if (props.inline) return `text-caption ${tone}`;
   return props.compact
-    ? `text-sm font-medium ${tone}`
+    ? `text-body font-medium ${tone}`
     : `font-medium text-[length:var(--gosslan-text-body)] ${tone}`;
 });
 

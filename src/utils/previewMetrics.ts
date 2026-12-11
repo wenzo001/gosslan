@@ -49,7 +49,7 @@ const TEXT_LINE_RATIO = 1.4286;
 const TEXT_BUBBLE_PADDING = 16;
 /** MessageItem 给文本气泡统一保留 1px 描边，透明描边也会计入盒模型高度。 */
 const TEXT_BUBBLE_BORDER = 2;
-/** 文本气泡内长文本操作条：mt-1.5(6) + pt-1.5(6) + border-top(1) + text-xs 行高(16)。 */
+/** 文本气泡内长文本操作条：mt-1.5(6) + pt-1.5(6) + border-top(1) + text-meta 行高(16)。 */
 const TEXT_ACTION_BAR = 29;
 
 /** CodeBlock 在消息流里以「无描边的气泡卡片」呈现（描边会与气泡尖角露出拼接感，故去掉），

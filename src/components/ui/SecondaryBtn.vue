@@ -23,7 +23,7 @@
  */
 withDefaults(
   defineProps<{
-    /** dense: px-3 py-2 text-body / default: px-3 py-1.5 text-body / large: px-4 py-2 text-sm */
+    /** dense: px-3 py-2 text-body / default: px-3 py-1.5 text-body / large: px-4 py-2 text-body */
     size?: "xs" | "dense" | "default" | "large";
     shrink?: boolean;
     disabled?: boolean;
@@ -51,7 +51,7 @@ withDefaults(
       size === 'xs' ? 'min-h-7 px-2.5 py-1 text-meta' : '',
       size === 'dense' ? 'px-3 py-2 text-body' : '',
       size === 'default' ? 'px-3 py-1.5 text-body' : '',
-      size === 'large' ? 'px-4 py-2 text-sm font-medium' : '',
+      size === 'large' ? 'px-4 py-2 text-body font-medium' : '',
     ]"
   >
     <slot />

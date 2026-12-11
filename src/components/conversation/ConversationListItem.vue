@@ -143,7 +143,8 @@ const groupMembers = computed(() => {
 </script>
 
 <template>
-  <!-- 微信 4.0：行高 ~64px、贴边；选中态中性浅灰底 + 正文深色文字（不用主题色/彩色，用户要求） -->
+  <!-- 微信 4.0：行高 ~64px、贴边；选中态按 macOS 语义：窗口聚焦 accent 实底 + on-primary，失焦回中性灰
+       （样式唯一来源是 style.css 的 `.gosslan-row-selected`；子元素在选中时一律继承、不各写颜色）。 -->
   <!-- 键盘可达（HIG "Full Keyboard Access"）：整行 role=button + tabindex，Enter/Space 激活。
        焦点环复用 style.css 的全局 :focus-visible 规则，无需额外样式。
        说明：删除键是本行的子元素，严格 ARIA 不建议在 role=button 里嵌交互元素；
@@ -155,7 +156,7 @@ const groupMembers = computed(() => {
     :data-conv-row="conv.id"
     class="group/conv relative flex h-[var(--gosslan-row-h-mobile)] cursor-pointer items-center gap-2.5 px-[var(--gosslan-row-pad-x)] transition-colors desktop:h-[var(--gosslan-row-h-desktop)]"
     :class="[active
-      ? 'bg-[var(--gosslan-list-active)] text-[var(--gosslan-list-active-text)]'
+      ? 'gosslan-row-selected'
       : 'hover:bg-[var(--gosslan-list-hover)]',
       dropActive ? 'conv-row-drop' : '']"
     :aria-label="rowAriaLabel"
@@ -206,7 +207,7 @@ const groupMembers = computed(() => {
         <span
           data-conv-name
           class="truncate text-title leading-[20px] desktop:text-row desktop:leading-[19px]"
-          :class="active ? 'font-medium text-[var(--gosslan-list-active-text)]' : 'text-[var(--gosslan-text)]'"
+          :class="active ? 'font-medium' : 'text-[var(--gosslan-text)]'"
           :title="displayName"
         >
           <!-- 置顶标识（微信同款位置：名字左侧）。纯本地偏好，对方不可见。 -->
@@ -214,13 +215,14 @@ const groupMembers = computed(() => {
             v-if="conv.pinned"
             name="pin"
             class="mr-1 inline-block h-3 w-3 shrink-0 -rotate-45 align-[-1px]"
-            :class="active ? 'opacity-90' : 'text-[var(--gosslan-text-2)]'"
+            :class="active ? '' : 'text-[var(--gosslan-text-2)]'"
             aria-hidden="true"
           /><!-- 群公告标识：该群有当前生效的公告（用户 2026-09-17：会话列表上提醒一下） -->
           <Icon
             v-if="hasAnnouncement"
             name="megaphone"
-            class="mr-1 inline-block h-3 w-3 shrink-0 align-[-1px] text-[var(--gosslan-warning-ink)]"
+            class="mr-1 inline-block h-3 w-3 shrink-0 align-[-1px]"
+            :class="active ? '' : 'text-[var(--gosslan-warning-ink)]'"
             :aria-label="t('conv.announceBadge')"
           />{{ displayName }}
         </span>
@@ -242,14 +244,15 @@ const groupMembers = computed(() => {
           >
             <Icon
               name="list-checks"
-              class="h-3.5 w-3.5 text-[var(--gosslan-accent-ink)]"
+              class="h-3.5 w-3.5"
+              :class="active ? '' : 'text-[var(--gosslan-accent-ink)]'"
               aria-hidden="true"
             />
             <UnreadBadge :count="openTasks" tone="info" />
           </span>
           <span
             class="shrink-0 whitespace-nowrap text-caption"
-            :class="active ? 'text-[var(--gosslan-list-active-text)] opacity-90' : 'text-[var(--gosslan-text-2)]'"
+            :class="active ? '' : 'text-[var(--gosslan-text-2)]'"
           >
             {{ fmtConversationTime(conv.last_ts, t) }}
           </span>
@@ -258,10 +261,10 @@ const groupMembers = computed(() => {
       <div class="mt-px flex items-center justify-between gap-1.5">
         <span
           class="truncate text-fine leading-[17px]"
-          :class="active ? 'text-[var(--gosslan-list-active-text)] opacity-90' : 'text-[var(--gosslan-text-2)]'"
+          :class="active ? '' : 'text-[var(--gosslan-text-2)]'"
           :title="conv.last_msg ? localizeLastMsg(conv.last_msg) : t('msg.noMessage')"
         >
-          <span v-if="mentioned" class="font-medium text-[var(--gosslan-danger-ink)]">{{ t("msg.mentioned") }}</span
+          <span v-if="mentioned" class="font-medium" :class="active ? '' : 'text-[var(--gosslan-danger-ink)]'">{{ t("msg.mentioned") }}</span
           >{{ conv.last_msg ? localizeLastMsg(conv.last_msg) : t("msg.noMessage") }}
         </span>
       </div>

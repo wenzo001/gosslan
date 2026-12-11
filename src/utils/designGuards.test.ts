@@ -4672,6 +4672,10 @@ const DOM_ONE_SHOT_FILES: { file: string; who: string }[] = [
   { file: "i18n/index.ts", who: "系统语言变化监听：模块单例，一份窗口一个" },
   { file: "composables/useBackLayer.ts", who: "popstate 由 installed 旗标保证全窗只挂一次" },
   {
+    file: "utils/uiScaleRuntime.ts",
+    who: "界面缩放的 storage 跨窗口同步：每个窗口入口调一次，活到窗口关闭（缩放是整窗状态，没有卸载场景）",
+  },
+  {
     file: "entries/startup-error.ts",
     who: "启动失败窗的三个按钮：这扇文档只活到用户点「重试成功」或「退出」，没有第二次挂载，也没有长跑（审计 A2）",
   },
@@ -5245,6 +5249,14 @@ test("㊿ 字号只走令牌：生产码 0 处 text-[NNpx]，且画板字阶像�
   );
 
   const cfg = readFileSync(join(srcDir691, "..", "tailwind.config.js"), "utf8");
+  /**
+   * 2026-12-11（Apple 标准批次）：字号刻度从"全部继承行高"收紧成**一套显式行高**——
+   * caption 11/16、meta 12/16、body 14/20。原先裸 text-xs/text-sm 自带 16/20px 行高，
+   * 语义档继承父级 ⇒ 同一语义的字号行高两套；全量迁移到语义档后把行高钉在这里，
+   * 迁移是像素级的（12/16、14/20 与旧裸档完全一致），并不存在"整站变紧"。
+   * 其余档位继续 inherit（它们不参与本次迁移，动它们是另一场评审）。
+   */
+  const EXPLICIT_LEADING: Record<string, string> = { caption: "16px", meta: "16px", body: "20px" };
   for (const [name, px] of [
     // 2026-11-06 第 6 段统一抬档：micro 10 → 11（与 caption 同值、语义不同）。
     ["micro", 11],
@@ -5273,12 +5285,14 @@ test("㊿ 字号只走令牌：生产码 0 处 text-[NNpx]，且画板字阶像�
     ["display", 22],
   ] as const) {
     // kebab 档位（title-lg）在 config 里必须加引号，两种写法都认；值仍被钉死。
+    const leading = EXPLICIT_LEADING[name] ?? "inherit";
     const hit =
-      cfg.includes(`${name}: ["${px}px", { lineHeight: "inherit" }]`) ||
-      cfg.includes(`"${name}": ["${px}px", { lineHeight: "inherit" }]`);
+      cfg.includes(`${name}: ["${px}px", { lineHeight: "${leading}" }]`) ||
+      cfg.includes(`"${name}": ["${px}px", { lineHeight: "${leading}" }]`);
     assert.ok(
       hit,
-      `字号令牌 ${name} 必须是 ${px}px 且 line-height: inherit（行高被默认值改掉＝整站变紧）`,
+      `字号令牌 ${name} 必须是 ${px}px 且 line-height: ${leading}` +
+        (leading === "inherit" ? "（行高被默认值改掉＝整站变紧）" : ""),
     );
   }
 });

@@ -58,7 +58,7 @@ watch(open, (v) => {
 <template>
   <div>
     <div class="mb-1.5 flex items-baseline justify-between gap-2">
-      <span class="text-xs text-[var(--gosslan-text-2)]">{{ label }}</span>
+      <span class="text-meta text-[var(--gosslan-text-2)]">{{ label }}</span>
       <span
         v-if="hint"
         class="min-w-0 truncate text-caption text-[var(--gosslan-text-2)]"

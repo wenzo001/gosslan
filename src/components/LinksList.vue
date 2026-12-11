@@ -509,7 +509,7 @@ function sourceText(l: ExternalLink): string {
       <BaseModal :open="importOpen" :title="t('links.importTitle')" @close="closeImport">
         <div class="space-y-4">
           <div>
-            <div class="mb-1.5 text-xs text-[var(--gosslan-text-2)]">{{ t("links.importFile") }}</div>
+            <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("links.importFile") }}</div>
             <button
               type="button"
               class="tap-safe flex w-full items-center justify-center gap-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-bg)] px-3 py-2 text-body text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
@@ -528,7 +528,7 @@ function sourceText(l: ExternalLink): string {
           <div class="h-px bg-[var(--gosslan-divider)]"></div>
 
           <div>
-            <div class="mb-1.5 text-xs text-[var(--gosslan-text-2)]">{{ t("links.importUrl") }}</div>
+            <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("links.importUrl") }}</div>
             <div class="flex items-center gap-2">
               <input
                 v-model="urlImport"

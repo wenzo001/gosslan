@@ -2,22 +2,19 @@
 // `gosslan:inline-boot` 插件注入；不要写成模块 —— 它必须早于样式/模块脚本执行）。
 //
 // 三件事必须在「第一批像素」之前做完，否则用户会看到闪白/闪错外观：
-//   ① 亮暗、主色与字体（键名与 utils/appearance.ts 的 APPEARANCE_STORAGE_KEY /
-//      LEGACY_DARK_STORAGE_KEY、stores/useAppStore.ts 的 THEME_KEY 与 FONT_KEY、i18n/index.ts 的
-//      STORAGE_KEY 保持一致 —— 由 appearance.test.ts 现解析两边比对）；
+//   ① 亮暗（**只跟随系统 prefers-color-scheme**，Apple HIG 不提供应用内外观开关）、
+//      主色与字体（键名与 stores/useAppStore.ts 的 THEME_KEY/FONT_KEY、i18n/index.ts 的
+//      STORAGE_KEY 保持一致 —— 由 systemAppearance.test.ts 现解析两边比对）；
 //   ② 语言（决定骨架里的 brand 文案与 <title>）；
 //   ③ macOS 平台标记（标题栏拖拽区/左侧让位用，无关高度：两平台 caption 都是 40px）。
 
       // 首屏主题：必须在样式/脚本资源就位**之前**决定亮暗与主色，
       // 否则 WebView 会先按浅色渲染再切深色（用户看到"闪一下白"）。
-      // 键名必须是 TS 侧那几个常量的当前值（appearance.ts 的两条、useAppStore 的 THEME_KEY 与 FONT_KEY、
-      // i18n 的 STORAGE_KEY）；这里只能用字面量，由 appearance.test.ts 现解析两边比对。
+      // 键名必须是 TS 侧那几个常量的当前值（useAppStore 的 THEME_KEY 与 FONT_KEY、
+      // i18n 的 STORAGE_KEY）；这里只能用字面量，由 systemAppearance.test.ts 现解析两边比对。
       //
-      // 外观三态：显式 light / dark 直接生效；"system"（或旧数据）跟随系统偏好。
-      // ⚠️ 这段是 utils/appearance.ts 里 readStoredAppearance() + resolveDark() 的**第二份实现**：
-      //    本脚本由 vite 的 gosslan:inline-boot 插件内联进 HTML，必须早于 bundle 执行，
-      //    所以它 import 不到那个模块 —— 复制是平台约束，不是偷懒。
-      //    两边一致由 appearance.test.ts 逐例真跑本脚本对照，不靠这段注释提醒。
+      // 外观：Apple HIG `dark-mode.md` 明确不要应用内外观开关 ⇒ 首帧只问 `prefers-color-scheme`。
+      // 旧版本写入的 `gosslan.appearance` / `gosslan.dark` 不再读取（由 store.init 清理）。
       (function () {
         // 逐键兜底（§6.82）：这五枚键各读各的，一枚抛错（Safari 隐私模式是**按键**抛的）只当"没这个键"，
         // 不许把后面的主色/字体/语言一起带走。本脚本内联进 HTML、import 不到 utils/safeStorage 那个家，
@@ -29,8 +26,8 @@
             return null;
           }
         }
-        // 逐件事兜底（§6.87）：外层那圈 try 原来罩着**整段**，而 `mode` 的默认值是 "system" ⇒
-        // 从没在设置里选过亮暗的大多数首帧都要走 `window.matchMedia`。那一抛（旧 WebView 没有这个 API、
+        // 逐件事兜底（§6.87）：外层那圈 try 原来罩着**整段**，而亮暗要问 `window.matchMedia`。
+        // 那一抛（旧 WebView 没有这个 API、
         // 受限环境里访问它就抛），主色、字体、`<html lang>`、`<title>`、macOS 标记**一起不做**，
         // 症状是"深色没闪，但整屏出厂蓝 + 系统字体 + 英文标题 + 38px 骨架标题栏"，而没有任何一层报错。
         // 与逐键兜底同一条道理：一件事失败只当"没做这件事"，不许带走别的事。
@@ -239,19 +236,11 @@
           };
         }
         var el = document.documentElement;
-        var mode = readBootLS("gosslan.appearance");
-        if (mode !== "system" && mode !== "light" && mode !== "dark") {
-          // 旧版本只存了 gosslan.dark 布尔值：迁移为显式模式（不静默丢弃用户偏好）
-          var legacy = readBootLS("gosslan.dark");
-          mode = legacy === "1" ? "dark" : legacy === "0" ? "light" : "system";
-        }
-        // 实际外观要在主色之后还要用到（亮/暗的最差底色不同），所以提到外层。
+        // 外观只跟随系统（HIG dark-mode.md：不给应用内外观开关）。
         var wantDark = false;
         bootStep(function () {
           // 问不到系统偏好时按浅色 —— 宁可少做一次深色，也不要瞎猜成深色闪一下。
-          wantDark =
-            mode === "dark" ||
-            (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          wantDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
           if (wantDark) el.classList.add("dark");
         });
         bootStep(function () {
@@ -267,14 +256,14 @@
         });
         bootStep(function () {
           // 用户选过字体就一起写上（与 stores/useAppStore.ts 的 FONT_KEY 同一个键，
-          // 由 appearance.test.ts 现解析两边比对）。默认档存的是空串 ⇒ 这里不动，
+          // 由 systemAppearance.test.ts 现解析两边比对）。默认档存的是空串 ⇒ 这里不动，
           // 让 style.css 的 --gosslan-font-family 默认值生效（那条默认栈只有那一个家）。
           var f = readBootLS("gosslan.fontFamily");
           if (f) el.style.setProperty("--gosslan-font-family", f);
         });
         bootStep(function () {
           // 语言首帧：跟随系统语言（与 src/i18n 的 detectSystemLocale 同一口径，
-          // 由 appearance.test.ts 逐例对照，改动请同步）。
+          // 由 systemAppearance.test.ts 逐例对照，改动请同步）。
           // 显式偏好（gosslan.locale）优先；否则 zh* → 中文，其余（含 en*）→ 英文。
           var lang = "en-US";
           var prefLang = readBootLS("gosslan.locale");

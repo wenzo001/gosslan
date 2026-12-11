@@ -97,7 +97,7 @@ watch(
           </span>
           <div class="flex items-center gap-1.5">
             <button
-              class="tap-safe flex items-center gap-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-xs transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe flex items-center gap-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-meta transition hover:bg-[var(--gosslan-hover)]"
               :title="t('settings.storage.dir.open.title')"
               @click="openDownloadsDir"
             >
@@ -105,7 +105,7 @@ watch(
               {{ t("settings.storage.dir.open") }}
             </button>
             <button
-              class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-xs transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-meta transition hover:bg-[var(--gosslan-hover)]"
               @click="changeDownloadsDir"
             >
               {{ t("settings.storage.dir.change") }}
@@ -117,7 +117,7 @@ watch(
       <!-- 共享目录 -->
       <SettingsRow :label="t('settings.share.folder')" :description="app.shareDir || t('common.notSet')" last>
         <button
-          class="tap-safe flex items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe flex items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
           @click="pickShareDir"
         >
           <Icon name="folder-open" class="h-3.5 w-3.5" />

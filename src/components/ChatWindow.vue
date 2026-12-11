@@ -2,6 +2,7 @@
 import Icon from "@/components/ui/Icon.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { t } from "@/i18n";
+import { clampMessageIndex, messageNavForKey, moveMessageIndex } from "@/utils/messageFocus";
 import Spinner from "@/components/ui/Spinner.vue";
 import { safeStorageBackend } from "../utils/safeStorage.ts";
 import { computed, nextTick, onBeforeUnmount, onMounted, onScopeDispose, ref, watch } from "vue";
@@ -228,6 +229,75 @@ const isSelfChat = computed(() => chat.activeConv === app.device?.device_id);
 const EMPTY_MESSAGES: MessageRecord[] = [];
 /** 稳定派生列表：Ack 只改目标行，总数组与未变化行引用保持稳定。 */
 const messages = ref<MessageRecord[]>([]);
+/**
+ * 消息列表的键盘可达（Apple HIG：桌面全键盘可操作）。
+ *
+ * 入口是消息区容器（Tab 到达）：拿到焦点先把焦点落到最新一条；
+ * ↑↓/Home/End 在消息间移动（roving；DOM 里只有被程序化聚焦的那条列 tabindex=-1），
+ * Shift+F10 / 菜单键 → 浏览器原生 contextmenu 冒泡到 `[data-msg-col]` 的现有处理器，
+ * 引用/转发/收藏/撤回等菜单不用另写一套。Esc：从某条消息退回消息区（保留可见的列表焦点框）。
+ */
+const msgRegionRef = ref<HTMLElement | null>(null);
+const keyboardMsgId = ref<string | null>(null);
+let suppressRegionAutoFocus = false;
+function messageIndexOf(msgId: string | null): number | null {
+  if (!msgId) return null;
+  const i = messages.value.findIndex((m) => m.msg_id === msgId);
+  return i < 0 ? null : i;
+}
+function focusMessageAt(index: number) {
+  const clamped = clampMessageIndex(index, messages.value.length);
+  if (clamped === null) return;
+  const target = messages.value[clamped];
+  keyboardMsgId.value = target.msg_id;
+  void listRef.value?.scrollToIndex?.(clamped, "bottom");
+  const findRow = () =>
+    Array.from(msgRegionRef.value?.querySelectorAll<HTMLElement>("[data-msg-id]") ?? []).find(
+      (el) => el.dataset.msgId === target.msg_id,
+    ) ?? null;
+  const attempt = (tries: number) => {
+    const el = findRow();
+    if (el) {
+      el.focus({ preventScroll: true });
+      return;
+    }
+    if (tries > 0) requestAnimationFrame(() => attempt(tries - 1));
+  };
+  void nextTick(() => attempt(12));
+}
+function onMessagesRegionFocus() {
+  if (suppressRegionAutoFocus) {
+    suppressRegionAutoFocus = false;
+    return;
+  }
+  focusMessageAt(messages.value.length - 1);
+}
+function onMessagesKeydown(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || e.altKey || e.metaKey || e.ctrlKey) return;
+  if (e.key === "Escape") {
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active.dataset.msgId) {
+      suppressRegionAutoFocus = true;
+      msgRegionRef.value?.focus();
+      e.preventDefault();
+    }
+    return;
+  }
+  const nav = messageNavForKey(e.key);
+  if (!nav) return;
+  if (messages.value.length === 0) return;
+  e.preventDefault();
+  const current = messageIndexOf(keyboardMsgId.value);
+  const next = moveMessageIndex(current, nav, messages.value.length);
+  if (next !== null) focusMessageAt(next);
+}
+watch(
+  () => chat.activeConv,
+  () => {
+    keyboardMsgId.value = null;
+    suppressRegionAutoFocus = false;
+  },
+);
 watch(
   () => chat.messages[chat.activeConv ?? ""] ?? EMPTY_MESSAGES,
   (source) => {
@@ -2315,7 +2385,7 @@ function retryHistory() {
          消息照常显示，只在列表上方补一行说明 + 重试。 -->
     <div
       v-if="groupReadsLoadFailed"
-      class="mx-4 mt-2 flex items-center justify-between gap-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs"
+      class="mx-4 mt-2 flex items-center justify-between gap-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta"
       role="alert"
     >
       <span class="min-w-0 flex-1 text-[var(--gosslan-text-2)]">{{ t("chat.groupReadsLoadFailed") }}</span>
@@ -2331,7 +2401,7 @@ function retryHistory() {
          与已读名单那条同一形状：消息照常显示，只在列表上方补一行说明。 -->
     <div
       v-if="groupDeliveryLoadFailed"
-      class="mx-4 mt-2 flex items-center justify-between gap-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-xs"
+      class="mx-4 mt-2 flex items-center justify-between gap-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta"
       role="alert"
     >
       <span class="min-w-0 flex-1 text-[var(--gosslan-text-2)]">{{ t("chat.groupDeliveryLoadFailed") }}</span>
@@ -2405,6 +2475,16 @@ function retryHistory() {
         :title="isBotChat ? t('bot.emptyChat') : t('chat.empty')"
       />
       <ErrorBoundary v-else>
+        <div
+          ref="msgRegionRef"
+          data-msg-region
+          class="msg-region relative h-full min-h-0"
+          tabindex="0"
+          role="group"
+          :aria-label="t('chat.messagesRegion')"
+          @focus="onMessagesRegionFocus"
+          @keydown="onMessagesKeydown"
+        >
         <VirtualList
           ref="listRef"
           class="h-full transition-opacity duration-[var(--gosslan-duration-fast)] ease-[var(--gosslan-ease)]"
@@ -2464,7 +2544,7 @@ function retryHistory() {
         <!-- 翻页失败：顶部一条可重试提示（不占列表高度，不打断滚动） -->
         <div
           v-if="historyError"
-          class="surface-float absolute inset-x-0 top-2 z-10 mx-auto flex w-fit max-w-[90%] items-center gap-2 rounded-full px-3 py-1.5 text-xs text-[var(--gosslan-text-2)]"
+          class="surface-float absolute inset-x-0 top-2 z-10 mx-auto flex w-fit max-w-[90%] items-center gap-2 rounded-full px-3 py-1.5 text-meta text-[var(--gosslan-text-2)]"
           role="status"
         >
           <span class="truncate" :title="t('chat.history.loadFail')">{{ t("chat.history.loadFail") }}</span>
@@ -2482,17 +2562,18 @@ function retryHistory() {
         <!-- 翻页进行中：只在超过 180ms 才出现，避免快 IPC 闪一下 -->
         <div
           v-else-if="historyShowLoading"
-          class="surface-float absolute inset-x-0 top-2 z-10 mx-auto w-fit rounded-full px-3 py-1 text-xs text-[var(--gosslan-text-2)]"
+          class="surface-float absolute inset-x-0 top-2 z-10 mx-auto w-fit rounded-full px-3 py-1 text-meta text-[var(--gosslan-text-2)]"
           role="status"
         >
           {{ t("chat.history.loading") }}
+        </div>
         </div>
       </ErrorBoundary>
 
       <!-- 窗口抖动：会话内临时灰字（不落库、不进虚拟列表，5s 后由 store 清掉） -->
       <div
         v-if="nudgeText"
-        class="surface-float pointer-events-none absolute left-1/2 z-10 -translate-x-1/2 rounded-full px-3 py-1.5 text-xs text-[var(--gosslan-text-2)]"
+        class="surface-float pointer-events-none absolute left-1/2 z-10 -translate-x-1/2 rounded-full px-3 py-1.5 text-meta text-[var(--gosslan-text-2)]"
         :style="{ bottom: `calc(${composerH}px + 1rem)` }"
       >
         {{ nudgeText }}
@@ -2514,7 +2595,7 @@ function retryHistory() {
         type="button"
         data-new-messages
         :data-count="newMessageNotice.count"
-        class="surface-float absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs text-[var(--gosslan-accent-ink)] shadow-[var(--gosslan-surface-float-shadow)] transition hover:bg-[var(--gosslan-hover)] active:scale-[0.97]"
+        class="surface-float absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-meta text-[var(--gosslan-accent-ink)] shadow-[var(--gosslan-surface-float-shadow)] transition hover:bg-[var(--gosslan-hover)] active:scale-[0.97]"
         :style="{ bottom: `calc(${composerH}px + 3.5rem)` }"
         :aria-label="t('chat.newMessages', { n: newMessageNotice.count })"
         @click="locateFirstNewMessage"
@@ -2650,7 +2731,7 @@ function retryHistory() {
       @close="announceViewOpen = false"
     >
       <template v-if="announcement">
-        <p class="gosslan-selectable whitespace-pre-wrap break-words text-sm leading-relaxed text-[var(--gosslan-text)]">
+        <p class="gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed text-[var(--gosslan-text)]">
           {{ announcement.text }}
         </p>
         <!-- 群主：删除（两段式确认，渲染在弹窗内 ⇒ 不会被遮罩挡住） -->
@@ -2701,10 +2782,10 @@ function retryHistory() {
       @confirm="confirmRemoveKeyPeer"
     >
       <template v-if="keyRotation">
-        <p class="text-sm">
+        <p class="text-body">
           {{ t("friend.remove.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ keyRotation.nickname }}</span>{{ t("friend.remove.bodySuffix") }}
         </p>
-        <ul class="space-y-1 text-xs text-[var(--gosslan-text-2)]">
+        <ul class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
           <li>· {{ t("friend.remove.item1") }}</li>
           <li>· {{ t("friend.remove.item2") }}</li>
         </ul>

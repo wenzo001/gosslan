@@ -5,6 +5,7 @@
   "windows": ["main", "settings", "logs", "preview", "tasks"],
   "permissions": [
     "core:default",
+    "core:webview:allow-set-webview-zoom",
     "core:window:allow-set-focus",
     "core:window:allow-unminimize",
     "core:window:allow-minimize",
