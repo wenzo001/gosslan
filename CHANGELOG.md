@@ -13,6 +13,8 @@
 
 ## [Unreleased]
 
+## [7.18.0] - 2026-12-11
+
 ### 改进：选中态、键盘可达与字号体系按 Apple HIG 收敛
 - **选中态**：统一 `.gosslan-row-selected` = 中性选中底 + 3px 主题色引导条（窗口失焦时去掉引导条）；文字保持正常层级颜色。此前试过整行 accent 实底——用户实测亮/暗都太突兀（自定义主题色下像色板），故退回更接近 macOS「unemphasized list selection」的克制样式。覆盖会话/好友/申请/机器人/搜索/收藏/分享/@ 列表；Windows 高对比（forced-colors）下走系统 Highlight/HighlightText。
 - **菜单键盘焦点**：鼠标悬停保持中性灰；键盘 `:focus-visible` 用 accent 实底 + `on-primary`（危险项用危险软底 + 危险文字 + 描边），与 macOS 菜单一致。
