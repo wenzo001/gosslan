@@ -948,8 +948,8 @@ useEventListener(document, "click", closeFriendMenu);
             >
               <AvatarBox :id="h.convId" :src="null" class="h-7 w-7" />
               <span class="min-w-0 flex-1">
-                <span class="block truncate text-body" :class="hi === contactActiveIdx ? '' : 'text-[var(--gosslan-text)]'" :title="h.name">{{ h.name }}</span>
-                <span v-if="h.sub" class="block truncate text-caption" :class="hi === contactActiveIdx ? '' : 'text-[var(--gosslan-text-2)]'" :title="h.sub">{{ h.sub }}</span>
+                <span class="block truncate text-body" :class="'text-[var(--gosslan-text)]'" :title="h.name">{{ h.name }}</span>
+                <span v-if="h.sub" class="block truncate text-caption" :class="'text-[var(--gosslan-text-2)]'" :title="h.sub">{{ h.sub }}</span>
               </span>
             </button>
             <p
@@ -1106,8 +1106,8 @@ useEventListener(document, "click", closeFriendMenu);
             />
           </span>
           <span class="min-w-0 flex-1 text-left">
-            <span class="block truncate text-body leading-5" :class="props.requestsActive ? '' : 'text-[var(--gosslan-text)]'" :title="t('conv.newFriends')">{{ t("conv.newFriends") }}</span>
-            <span class="block truncate text-meta leading-5" :class="props.requestsActive ? '' : 'text-[var(--gosslan-text-2)]'" :title="chat.pendingRequests.length ? t('conv.pendingRequests', { n: chat.pendingRequests.length }) : t('friend.request.empty')">
+            <span class="block truncate text-body leading-5" :class="'text-[var(--gosslan-text)]'" :title="t('conv.newFriends')">{{ t("conv.newFriends") }}</span>
+            <span class="block truncate text-meta leading-5" :class="'text-[var(--gosslan-text-2)]'" :title="chat.pendingRequests.length ? t('conv.pendingRequests', { n: chat.pendingRequests.length }) : t('friend.request.empty')">
               {{ chat.pendingRequests.length ? t("conv.pendingRequests", { n: chat.pendingRequests.length }) : t("friend.request.empty") }}
             </span>
           </span>
@@ -1150,8 +1150,8 @@ useEventListener(document, "click", closeFriendMenu);
               >{{ t("bot.badgeShort") }}</span>
             </button>
             <span class="min-w-0 flex-1 text-left">
-              <span class="block truncate text-body leading-5" :class="chat.activeConv === `bot:${b.botId}` ? '' : 'text-[var(--gosslan-text)]'" :title="b.name">{{ b.name }}</span>
-              <span class="block truncate text-meta leading-5" :class="chat.activeConv === `bot:${b.botId}` ? '' : 'text-[var(--gosslan-text-2)]'" :title="t('bot.listBadge')">{{ t("bot.listBadge") }}</span>
+              <span class="block truncate text-body leading-5" :class="'text-[var(--gosslan-text)]'" :title="b.name">{{ b.name }}</span>
+              <span class="block truncate text-meta leading-5" :class="'text-[var(--gosslan-text-2)]'" :title="t('bot.listBadge')">{{ t("bot.listBadge") }}</span>
             </span>
           </div>
         </template>

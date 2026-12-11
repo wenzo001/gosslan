@@ -1674,21 +1674,21 @@ progress {
   box-shadow: inset 0 0 0 1px var(--gosslan-border), var(--gosslan-surface-modal-shadow);
 }
 
-/* 选中行：macOS 语义（HIG focus-and-selection）——
-   窗口聚焦时 accent 实底 + on-primary 前景；窗口失焦时中性选中（来自 list-active）。
-   子元素**一律继承**这里的颜色（选中态不再各写 `list-active-text`），失焦切换只换这一处。 */
+/* 列表选中：macOS「list selection」在本应用里的克制版。
+   为什么不用整行 accent 实底（2026-12-11 用户实测：亮/暗都太突兀、不像系统选中）：
+   系统 accent 是低饱和系统蓝，而本应用允许任意自定义主题色；把高饱和主题色铺满整行，
+   在自定义色下会变成一块色板。这里改成「中性选中底 + 3px accent 引导条」：
+   文字层级保持正常（不换 on-primary），识别靠位置/形状+主题色，仍然一眼可见。
+   窗口失焦时去掉引导条（macOS 侧栏的失焦选中是纯中性底）。 */
 .gosslan-row-selected {
-  background: var(--gosslan-primary-active);
-  color: var(--gosslan-on-primary);
-}
-.gosslan-row-selected:hover {
-  background: var(--gosslan-primary-hover);
-}
-html.app-window-inactive .gosslan-row-selected,
-html.app-window-inactive .gosslan-row-selected:hover {
   background: var(--gosslan-list-active);
   color: var(--gosslan-list-active-text);
+  box-shadow: inset 3px 0 0 var(--gosslan-accent-ink);
 }
+html.app-window-inactive .gosslan-row-selected {
+  box-shadow: none;
+}
+
 /* 搜索命中的 <mark> 落在选中行上：不再用主题色底（会和 accent 底互相吞），改加粗继承前景。 */
 .gosslan-row-selected mark {
   background: transparent;
@@ -2487,6 +2487,20 @@ img {
 }
 
 /* 危险条目：键盘焦点用危险软底 + 危险文字 + 1px 内描边（accent/on-primary 对危险色不成立）。 */
+
+/* Windows 高对比 / forced-colors：选中与键盘焦点必须交给系统色（WebView2 会重映射自定义色）。 */
+@media (forced-colors: active) {
+  .gosslan-row-selected {
+    background: Highlight;
+    color: HighlightText;
+    box-shadow: none;
+  }
+  .gosslan-menu-item:focus-visible {
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+
 .gosslan-menu-item--danger:focus-visible {
   background: var(--gosslan-danger-soft);
   color: var(--gosslan-danger-ink);

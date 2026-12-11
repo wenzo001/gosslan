@@ -124,7 +124,7 @@ function openFriend(friend: Friend) {
         <span
           v-if="linkIcon"
           class="inline-flex shrink-0 items-center"
-          :class="active ? '' : 'text-[var(--gosslan-text-2)]'"
+          :class="'text-[var(--gosslan-text-2)]'"
           :title="linkLabel"
           aria-hidden="true"
         >
@@ -132,7 +132,7 @@ function openFriend(friend: Friend) {
         </span>
         <div
           class="truncate text-body leading-5"
-          :class="active ? 'font-medium' : 'text-[var(--gosslan-text)]'"
+          :class="active ? 'font-medium text-[var(--gosslan-text)]' : 'text-[var(--gosslan-text)]'"
           :title="displayName"
         >
           {{ displayName }}
@@ -141,7 +141,7 @@ function openFriend(friend: Friend) {
       <div
         v-if="!compact"
         class="truncate text-meta leading-5"
-        :class="active ? '' : 'text-[var(--gosslan-text-2)]'"
+        :class="'text-[var(--gosslan-text-2)]'"
         :title="friend.online ? t('common.online') : t('common.offline')"
       >
         {{ friend.online ? t("common.online") : t("common.offline") }}

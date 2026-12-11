@@ -786,16 +786,16 @@ function showSender(group: ChatSearchGroup): boolean {
           <MessageAvatar :id="g.conv_id" :name="g.name" :avatar="g.avatar" />
           <span class="min-w-0 flex-1">
             <span class="flex items-baseline gap-2">
-              <span class="min-w-0 flex-1 truncate text-body font-medium" :class="activeGroup?.conv_id === g.conv_id ? '' : 'text-[var(--gosslan-text)]'" :title="g.name">{{ g.name }}</span>
-              <span class="shrink-0 text-caption" :class="activeGroup?.conv_id === g.conv_id ? '' : 'text-[var(--gosslan-text-2)]'">{{ fmtTimeDivider(g.latest_ts, t, currentLocale()) }}</span>
+              <span class="min-w-0 flex-1 truncate text-body font-medium" :class="'text-[var(--gosslan-text)]'" :title="g.name">{{ g.name }}</span>
+              <span class="shrink-0 text-caption" :class="'text-[var(--gosslan-text-2)]'">{{ fmtTimeDivider(g.latest_ts, t, currentLocale()) }}</span>
             </span>
             <span
               class="mt-0.5 block truncate text-meta"
-              :class="activeGroup?.conv_id === g.conv_id ? '' : 'text-[var(--gosslan-text-2)]'"
+              :class="'text-[var(--gosslan-text-2)]'"
               :title="cellText(g.messages[0])"
               v-html="highlightText(hitSnippet(cellText(g.messages[0]), keyword), keyword)"
             ></span>
-            <span class="mt-0.5 block text-caption" :class="activeGroup?.conv_id === g.conv_id ? '' : 'text-[var(--gosslan-text-2)]'">
+            <span class="mt-0.5 block text-caption" :class="'text-[var(--gosslan-text-2)]'">
               {{ t("search.groupCount", { n: g.total }) }}
             </span>
           </span>

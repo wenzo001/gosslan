@@ -25,6 +25,8 @@ export const enUS: MessageDict = {
 
   // ---- Navigation ----
   "nav.primary": "Primary navigation",
+  "nav.lightMode": "Light Mode",
+  "nav.darkMode": "Dark Mode",
   "nav.chats": "Chats",
   "nav.contacts": "Contacts",
   "nav.favorites": "Favorites",
@@ -342,6 +344,12 @@ export const enUS: MessageDict = {
   // ---- Appearance ----
   "settings.appearance.uiScale": "Interface size",
   "settings.appearance.uiScale.desc": "Scale the whole interface (90%–200%); ⌘/Ctrl with + − 0 also works",
+  "settings.appearance.mode": "Appearance",
+  "settings.appearance.mode.desc": "Follow the system, or fix to Light / Dark",
+  "settings.appearance.mode.aria": "Appearance mode",
+  "settings.appearance.system": "Follow System",
+  "settings.appearance.light": "Light",
+  "settings.appearance.dark": "Dark",
   "settings.appearance.themeColor": "Accent Color",
   "settings.appearance.themeColor.desc": "Applied to buttons, selected states, and highlights",
   "settings.appearance.themeColor.aria": "Accent color {color}",

@@ -8,6 +8,7 @@ import {
   DropdownMenuRoot,
   DropdownMenuTrigger,
 } from "reka-ui";
+import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { useExclusivePopup } from "@/composables/useExclusivePopup";
 import { POPOVER_EDGE } from "@/utils/popoverBounds";
@@ -40,6 +41,7 @@ const emit = defineEmits<{
   (e: "open-logs"): void;
 }>();
 
+const app = useAppStore();
 const chat = useChatStore();
 
 /**
@@ -197,6 +199,14 @@ function onMoreOpen(open: boolean) {
       >
         <Icon name="download" class="h-5 w-5" />
         <span class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-[var(--gosslan-primary)]"></span>
+      </button>
+      <button
+        class="flex h-[var(--gosslan-nav-item)] w-[var(--gosslan-nav-item)] items-center justify-center rounded-[var(--gosslan-radius-lg)] text-[var(--gosslan-rail-text)] transition hover:bg-[var(--gosslan-rail-hover)]"
+        :title="app.dark ? t('nav.lightMode') : t('nav.darkMode')" :aria-label="app.dark ? t('nav.lightMode') : t('nav.darkMode')"
+        @click="app.toggleDark()"
+      >
+        <Icon name="sun" v-if="app.dark" class="h-5 w-5" />
+        <Icon name="moon" v-else class="h-5 w-5" />
       </button>
       <div class="relative">
         <DropdownMenuRoot :open="moreOpen" :modal="false" @update:open="onMoreOpen">

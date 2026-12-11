@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { useAppStore } from "@/stores/useAppStore";
+import { useAppStore, type AppearanceMode } from "@/stores/useAppStore";
 import { parseUiScale, UI_SCALE_LEVELS, uiScaleLabel, UI_SCALE_STORAGE_KEY } from "@/utils/uiScale";
 import { setUiScalePercent } from "@/utils/uiScaleRuntime";
 import { storageGet } from "@/utils/safeStorage";
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
 import SettingsRow from "@/components/settings/SettingsRow.vue";
+import SegmentedControl from "@/components/ui/SegmentedControl.vue";
 import SettingsSelect from "@/components/ui/SettingsSelect.vue";
 import { t } from "@/i18n";
 
@@ -72,13 +73,16 @@ function onFont(value: string) {
  * （见 2026-09-10 Apple HIG 审计 P0-2）。改为显式三选一，默认跟随系统。
  * 导航栏的太阳/月亮按钮仍保留为快捷开关（它总是切成显式的浅/深）。
  */
+const appearanceOptions = computed(() => [
+  { value: "system", label: t("settings.appearance.system") },
+  { value: "light", label: t("settings.appearance.light") },
+  { value: "dark", label: t("settings.appearance.dark") },
+]);
 const fontOptions = computed(() => fonts.map((f) => ({ value: f.value, label: t(f.label) })));
 
-/** 界面缩放档位（90–200%）：语义与浏览器 ⌘+/− 一致，全窗口生效。 */
+/** 界面缩放档位（90–200%）：语义与浏览器 ⌘/Ctrl +/− 一致，全窗口生效。 */
 const uiScale = ref(parseUiScale(storageGet(UI_SCALE_STORAGE_KEY)));
-const uiScaleOptions = computed(() =>
-  UI_SCALE_LEVELS.map((v) => ({ value: String(v), label: uiScaleLabel(v) })),
-);
+const uiScaleOptions = computed(() => UI_SCALE_LEVELS.map((v) => ({ value: String(v), label: uiScaleLabel(v) })));
 function onUiScale(value: string) {
   uiScale.value = setUiScalePercent(parseUiScale(value));
 }
@@ -90,6 +94,19 @@ function onUiScale(value: string) {
        桌面端导航项也读同一个键 ⇒ 「标签 = 内容」（settingsStructure 守卫钉住）。
        用户 2026-09-21：「桌面版的外观和通知里只有外观啊，为啥叫外观和通知」。 -->
   <SettingsGroup :title="t('settings.item.appearance')">
+    <SettingsRow
+      :label="t('settings.appearance.mode')"
+      :description="t('settings.appearance.mode.desc')"
+    >
+      <SegmentedControl
+        :model-value="app.appearance"
+        :options="appearanceOptions"
+        size="sm"
+        :aria-label="t('settings.appearance.mode.aria')"
+        @update:model-value="(v) => app.setAppearance(v as AppearanceMode)"
+      />
+    </SettingsRow>
+
     <SettingsRow
       :label="t('settings.appearance.uiScale')"
       :description="t('settings.appearance.uiScale.desc')"

@@ -25,6 +25,8 @@ export const zhCN: MessageDict = {
 
   // ---- 导航栏 ----
   "nav.primary": "主导航",
+  "nav.lightMode": "浅色模式",
+  "nav.darkMode": "深色模式",
   "nav.chats": "聊天",
   "nav.contacts": "通讯录",
   "nav.favorites": "收藏",
@@ -91,7 +93,7 @@ export const zhCN: MessageDict = {
   "settings.window.group.other": "其他",
   "settings.window.desc.profile": "头像、昵称与本机资料",
   "settings.window.desc.general": "语言与地区",
-  "settings.window.desc.appearance": "主题色与字体",
+  "settings.window.desc.appearance": "显示模式、主题色与字体",
   "settings.window.desc.chatStyle": "聊天气泡与消息样式",
   "settings.window.desc.notification": "允许通知与消息预览",
   "settings.window.desc.network": "局域网通道、网卡与连接状态",
@@ -337,6 +339,12 @@ export const zhCN: MessageDict = {
   // ---- 外观 ----
   "settings.appearance.uiScale": "界面大小",
   "settings.appearance.uiScale.desc": "缩放整个界面（90%–200%）；也可用 ⌘/Ctrl 加 + − 0",
+  "settings.appearance.mode": "外观",
+  "settings.appearance.mode.desc": "跟随系统，或固定为浅色 / 深色",
+  "settings.appearance.mode.aria": "外观模式",
+  "settings.appearance.system": "跟随系统",
+  "settings.appearance.light": "浅色",
+  "settings.appearance.dark": "深色",
   "settings.appearance.themeColor": "主题色",
   "settings.appearance.themeColor.desc": "应用于按钮、选中态与强调色",
   "settings.appearance.themeColor.aria": "主题色 {color}",

@@ -306,7 +306,7 @@ async function onClose() {
           <span
             class="flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-xs)] border"
             :class="selected.includes(c.id)
-              ? 'border-current bg-transparent text-current'
+              ? 'border-[var(--gosslan-primary)] bg-[var(--gosslan-primary)] text-[var(--gosslan-on-primary)]'
               : 'border-[var(--gosslan-field-border)]'"
             aria-hidden="true"
           >
@@ -325,8 +325,8 @@ async function onClose() {
             :src="c.avatar"
           />
           <span
-            class="min-w-0 flex-1 truncate text-body"
-            :class="selected.includes(c.id) ? 'font-medium' : 'text-[var(--gosslan-text)]'"
+            class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]"
+            :class="selected.includes(c.id) ? 'font-medium' : ''"
             :title="c.name"
           >{{ c.name }}</span>
         </button>

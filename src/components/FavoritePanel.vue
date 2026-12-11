@@ -815,18 +815,18 @@ async function confirmDelete() {
                 <Icon :name="row.icon" class="h-4 w-4" />
               </span>
               <span class="min-w-0 max-w-full flex-1" :class="app.isMobile ? 'pr-7' : ''">
-                <span class="block max-w-full truncate text-body" :class="active?.id === row.f.id ? '' : 'text-[var(--gosslan-text)]'" :title="row.title">
+                <span class="block max-w-full truncate text-body" :class="'text-[var(--gosslan-text)]'" :title="row.title">
                   {{ row.title }}
                 </span>
                 <span
                   v-if="row.subtitle"
                   class="mt-0.5 block truncate text-caption"
-                  :class="active?.id === row.f.id ? '' : 'text-[var(--gosslan-text-2)]'"
+                  :class="'text-[var(--gosslan-text-2)]'"
                   :title="row.subtitle"
                 >
                   {{ row.subtitle }}
                 </span>
-                <span class="mt-0.5 block text-caption" :class="active?.id === row.f.id ? '' : 'text-[var(--gosslan-text-2)]'">
+                <span class="mt-0.5 block text-caption" :class="'text-[var(--gosslan-text-2)]'">
                   {{ fmtConversationTime(row.f.favorited_at, t) }}
                   <template v-if="!row.f.available"> · {{ t("favorite.mediaGone") }}</template>
                 </span>

@@ -38,13 +38,16 @@ function cssRule(selector: string): string {
 
 test("选中语义类：聚焦 accent、失焦中性，颜色都走 token", () => {
   const active = cssRule(".gosslan-row-selected {");
-  assert.ok(active.includes("var(--gosslan-primary-active)"), "聚焦选中必须是 accent 实底");
-  assert.ok(active.includes("var(--gosslan-on-primary)"), "聚焦选中文字必须是 on-primary（token 契约保证 ≥4.5:1）");
+  // 2026-12-11 用户实测：整行 accent 实底在亮/暗里都太突兀（自定义主题色下更像色板）。
+  // 改成「中性选中底 + 3px accent 引导条」：文字保持正常层级色，识别靠条与底色。
+  assert.ok(active.includes("var(--gosslan-list-active)"), "选中底必须是中性 list-active");
+  assert.ok(active.includes("var(--gosslan-list-active-text)"), "选中文字用 list-active-text（契约 ≥4.5:1）");
+  assert.ok(active.includes("inset 3px 0 0 var(--gosslan-accent-ink)"), "必须有 3px accent 引导条提供非文字线索");
+  assert.ok(!active.includes("var(--gosslan-primary-active)"), "不许再用整行 accent 实底（用户实测太突兀）");
 
-  const inactive = cssRule("html.app-window-inactive .gosslan-row-selected,");
-  assert.ok(inactive.includes("var(--gosslan-list-active)"), "失焦选中必须退回中性 list-active（macOS 侧栏口径）");
-  assert.ok(inactive.includes("var(--gosslan-list-active-text)"), "失焦选中文字必须跟 list-active-text");
-  assert.ok(!inactive.includes("primary"), "失焦态不许还留 accent 底");
+  const inactive = cssRule("html.app-window-inactive .gosslan-row-selected {");
+  assert.ok(inactive.includes("box-shadow: none"), "失焦选中去掉引导条（macOS 侧栏的纯中性选中）");
+  assert.ok(!inactive.includes("primary"), "失焦态不许留 accent 痕迹");
 });
 
 test("暗色 list-active 必须能从面板/浮层底里分辨出来（这就是原 bug 的形状）", () => {
@@ -91,6 +94,13 @@ test("所有选中行都走唯一语义类，不许再各写 list-active 背景"
        必须改成 gosslan-row-selected（窗口聚焦/失焦两态由 CSS 统一）`,
     );
   }
+});
+
+test("Windows 高对比：选中/菜单键盘焦点交给系统 Highlight 色", () => {
+  const forced = styleCss.slice(styleCss.indexOf("@media (forced-colors: active)"));
+  assert.ok(forced.includes(".gosslan-row-selected"), "高对比下选中行必须有系统色分支");
+  assert.ok(forced.includes("HighlightText"), "高对比下选中文字必须用系统 HighlightText");
+  assert.ok(forced.includes(".gosslan-menu-item:focus-visible"), "高对比下菜单键盘焦点也要走系统色");
 });
 
 test("窗口聚焦态：所有窗口都装一次，失焦时才切 html 类", () => {

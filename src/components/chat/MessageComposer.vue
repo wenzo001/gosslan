@@ -1522,18 +1522,17 @@ async function onPaste(e: ClipboardEvent) {
         :style="{ maxHeight: `${MENTION_POP_MAX_H}px` }"
       >
         <div class="px-2 py-1 text-caption text-[var(--gosslan-text-2)]">{{ t("chat.composer.remind") }}</div>
-        <!-- 键盘选中行必须用**实底强调色**，不能再用 `--gosslan-list-active`：
-             暗色下它（#2e2f31）与 `.surface-float`（#2e2f31）同值 = 1.00:1，选中行等于不存在
-             （2026-12-11 用户截图）。主色实底 + on-primary 由 tokenContrast 契约保证
-             「文字 ≥4.5:1、实底 vs 面板 ≥3:1」，也符合 macOS「选中行用 accent 高亮」
-             （focus-and-selection.md › Best practices）。 -->
+        <!-- 键盘选中行走全站唯一的 `.gosslan-row-selected`（中性选中底 + accent 引导条）：
+             暗色下旧 `list-active` 与 `.surface-float` 同值导致"看不见选中"（2026-12-11 用户截图），
+             现在靠 accent 引导条 + 提亮后的 list-active 分辨；文字保持正常层级，
+             不再用整行实底强调色（用户实测亮/暗都太突兀，见 style.css 的说明）。 -->
         <button
           v-for="(m, i) in mentionFiltered"
           :key="m.id"
           :data-mention-index="i"
           class="tap-safe flex w-full items-center gap-2 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left text-body transition"
           :class="i === mentionActive
-            ? 'bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)]'
+            ? 'gosslan-row-selected'
             : 'hover:bg-[var(--gosslan-hover)]'"
           @mousedown.prevent
           @click="applyMention(m)"
