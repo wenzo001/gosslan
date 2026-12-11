@@ -333,3 +333,33 @@ test("@ 候选列表：↑↓ 选中项必须居中跟随滚动", () => {
   const broken = src.split("void nextTick(scrollMentionActiveIntoView);").join("");
   assert.equal((broken.match(/void nextTick\(scrollMentionActiveIntoView\);/g) ?? []).length, 0);
 });
+
+test("@ 成员列表的键盘选中行必须用实底强调色（暗色退回 list-active 会与浮层同色）", () => {
+  // 2026-12-11 用户截图：暗色模式 @ 列表的选中行"看不清"。
+  // 根因不是透明度，是**两个 token 同值**：`--gosslan-list-active`（暗 #2e2f31）与
+  // `.surface-float` 的 `--gosslan-surface-float`（暗 #2e2f31）恰好相等 ⇒ 选中行 1.00:1。
+  // 口径改为「主色实底 + on-primary 前景」：tokenContrast 契约已保证这一对 ≥4.5:1，
+  // 且实底 vs 面板 ≥3:1（控件边界可见）；与 macOS「列表选中 = accent 高亮」一致
+  // （focus-and-selection.md › Best practices）。
+  const at = composerSrc.indexOf("i === mentionActive");
+  assert.ok(at >= 0, "找不到 @ 列表选中分支 ⇒ 判据要跟着搬");
+  const branch = composerSrc.slice(at, at + 240);
+  assert.ok(
+    branch.includes("bg-[var(--gosslan-primary-active)]"),
+    "选中行必须用主色实底（暗色下与浮层底色区分）",
+  );
+  assert.ok(
+    branch.includes("text-[var(--gosslan-on-primary)]"),
+    "选中行文字必须换 on-primary（对比度由 token 契约保证）",
+  );
+  assert.ok(
+    !branch.includes("--gosslan-list-active"),
+    "不许退回 list-active：暗色 #2e2f31 = surface-float #2e2f31（用户报的不可见）",
+  );
+  // 反例自证：把修复换回旧写法，本判据必须能抓到（否则这条是空转）。
+  const broken = composerSrc.replace("bg-[var(--gosslan-primary-active)]", "bg-[var(--gosslan-list-active)]");
+  assert.notEqual(broken, composerSrc, "反例 fixture 没替换成功");
+  const brokenBranch = broken.slice(broken.indexOf("i === mentionActive"), broken.indexOf("i === mentionActive") + 240);
+  assert.ok(!brokenBranch.includes("--gosslan-primary-active"), "反例没换掉主色实底");
+});
+
