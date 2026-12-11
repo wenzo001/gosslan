@@ -1299,8 +1299,8 @@ CASES: list[Case] = [
         "同时 `tokenContrast` 里 field-border 的 3.0 契约守着颜色不许被调回接近背景。",
         file=ROOT / "src" / "components" / "GroupMemberPanel.vue",
         injections=[(
-            "border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-sm outline-none",
-            "border border-transparent bg-[var(--gosslan-field)] px-3 py-1.5 text-sm outline-none",
+            "border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none",
+            "border border-transparent bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none",
         )],
         cmd=node_test("src/utils/designGuards.test.ts"),
         cwd=ROOT,
