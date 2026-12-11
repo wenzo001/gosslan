@@ -1689,9 +1689,10 @@ html.app-window-inactive .gosslan-row-selected {
   box-shadow: none;
 }
 
-/* 搜索命中的 <mark> 落在选中行上：不再用主题色底（会和 accent 底互相吞），改加粗继承前景。 */
+/* 搜索命中的 <mark> 落在选中行上：用主题浅底 + 继承前景，保证命中词仍然醒目
+   （选中底是中性灰，mark 再用透明就只剩加粗，弱于未选中行的默认高亮）。 */
 .gosslan-row-selected mark {
-  background: transparent;
+  background: var(--gosslan-primary-light);
   color: inherit;
   font-weight: 600;
 }
