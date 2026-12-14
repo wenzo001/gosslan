@@ -45,10 +45,17 @@ import {
 } from "@/utils/todos";
 import type { TodoTagCandidate } from "@/api";
 import { fmtTodoTime } from "@/utils/time";
-import { TODO_STAGE_LABEL_KEY, todoIsOverdue, todoStage } from "@/utils/todoStage";
+import {
+  localToday,
+  TODO_STAGE_LABEL_KEY,
+  TODO_STAGE_PILL,
+  todoIsOverdue,
+  todoStage,
+} from "@/utils/todoStage";
 import { t } from "@/i18n";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
 import { useCopyToast } from "@/composables/useCopyToast";
+import { useAppStore } from "@/stores/useAppStore";
 
 const props = defineProps<{
   item: TodoItem;
@@ -81,6 +88,7 @@ const props = defineProps<{
   /** 以本任务为来源新建的任务（被关联任务）。 */
   linkedToTodos?: TodoItem[];
 }>();
+const app = useAppStore();
 
 const emit = defineEmits<{
   (e: "status", status: TodoStatus): void;
@@ -99,8 +107,15 @@ const emit = defineEmits<{
   (e: "create-linked"): void;
 }>();
 
+/** 详情里“指派”只列非主负责人：负责人已在顶部摘要，重复列一遍只是噪声（同活动行口径）。 */
+const detailAssignees = computed(() => {
+  const all = props.item.assignees ?? [];
+  return props.item.model === "v2" && props.item.ownerId
+    ? all.filter((id) => id !== props.item.ownerId)
+    : all;
+});
 const assignees = computed(() =>
-  (props.item.assignees ?? []).map((id) => props.nameOf(id)).join(t("common.sep.list")),
+  detailAssignees.value.map((id) => props.nameOf(id)).join(t("common.sep.list")),
 );
 
 function statusText(s: TodoStatus): string {
@@ -152,10 +167,8 @@ const attrsSummary = computed(() => {
     ? props.item.tags.map((x) => `#${x}`).join(" ")
     : t("todo.attrNoTags");
   const dateText = props.item.relatedOn || t("todo.attrUnset");
-  const dueText = props.item.dueAt
-    ? t("todo.myTasks.due", { date: props.item.dueAt })
-    : "";
-  return [categoryCurrent.value, dateText, dueText, tagsText].filter(Boolean).join(" · ");
+  // 截止日期不在这里重复：它是顶部责任摘要的一部分，只出现一次。
+  return [categoryCurrent.value, dateText, tagsText].filter(Boolean).join(" · ");
 });
 
 // ---------------- 操作记录（纯展示；diff 在 utils/todos.ts 的 buildTodoHistory） ----------------
@@ -313,6 +326,64 @@ function submitReply() {
 
 <template>
   <div class="space-y-4">
+    <!-- 责任摘要（ADR-0026）：当前阶段、主负责人、验收人、截止日与“为什么卡住/被退回”
+         全部收进顶部这一块。此前它们散在下方元信息里，用户要滚过优先级/属性/状态才看到
+         当前该谁做什么 —— 信息在，但不在第一眼。旧版任务不显示这一块。 -->
+    <div
+      v-if="item.model === 'v2'"
+      data-todo-stage-summary
+      class="rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] px-2.5 py-2"
+    >
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-meta">
+        <span
+          class="inline-flex items-center rounded-full px-2 py-0.5 text-caption font-medium leading-none"
+          :class="TODO_STAGE_PILL[todoStage(item)]"
+        >
+          {{ t(TODO_STAGE_LABEL_KEY[todoStage(item)]) }}
+        </span>
+        <span class="inline-flex items-baseline gap-1">
+          <span class="text-[var(--gosslan-text-2)]">{{ t("todo.ownerLabel") }}</span>
+          <span class="font-medium text-[var(--gosslan-text)]">
+            {{ item.ownerId ? nameOf(item.ownerId) : t("todo.ownerUnset") }}
+          </span>
+        </span>
+        <span v-if="item.reviewerIds.length" class="inline-flex flex-wrap items-baseline gap-1">
+          <span class="text-[var(--gosslan-text-2)]">{{ t("todo.reviewersLabel") }}</span>
+          <span
+            v-for="rid in item.reviewerIds"
+            :key="rid"
+            class="font-medium text-[var(--gosslan-text)]"
+          >{{ nameOf(rid) }}</span>
+        </span>
+        <span
+          class="inline-flex items-baseline gap-1"
+          :class="todoIsOverdue(item)
+            ? 'font-medium text-[var(--gosslan-danger-ink)]'
+            : item.dueAt === localToday()
+              ? 'font-medium text-[var(--gosslan-warning-text-ink)]'
+              : ''"
+        >
+          <span class="text-[var(--gosslan-text-2)]">{{ t("todo.dueLabel") }}</span>
+          <span v-if="item.dueAt" class="font-medium tabular-nums">{{ item.dueAt }}</span>
+          <span v-else class="text-[var(--gosslan-text-2)]">{{ t("todo.dueUnset") }}</span>
+          <template v-if="todoIsOverdue(item)"> · {{ t("todo.myTasks.overdue") }}</template>
+          <template v-else-if="item.dueAt === localToday()"> · {{ t("todo.myTasks.dueToday") }}</template>
+        </span>
+      </div>
+      <div
+        v-if="item.event?.note"
+        class="mt-1.5 flex flex-wrap items-baseline gap-x-1.5 text-meta leading-relaxed"
+      >
+        <span class="font-medium text-[var(--gosslan-text)]">
+          {{ t(TODO_EVENT_LABEL_KEY[item.event.type]) }}
+        </span>
+        <span class="text-[var(--gosslan-text-2)]" aria-hidden="true">·</span>
+        <span class="gosslan-selectable min-w-0 break-words text-[var(--gosslan-text)]">
+          {{ item.event.note }}
+        </span>
+      </div>
+    </div>
+
     <!-- 优先级三档（默认「常规」）。可用的人 = 发起人 / 关联人 / 群主：
          与「改状态」同一档，所以复用同一个 `canChangeStatus` 入参，不另起一套判权。
          状态与优先级共用 `TodoPickField` —— 观感与键盘行为只有一份，
@@ -405,6 +476,7 @@ function submitReply() {
          当前项置灰不可点 —— 误触代价从"改错状态"变成"多看一眼"。
          菜单形状与优先级 / 类型 两格同一份（`TodoPickField`）。 -->
     <TodoPickField
+      v-if="item.model !== 'v2' || !app.taskRedesignEnabled"
       :label="t('todo.statusLabel')"
       :hint="t('todo.statusChange')"
       :model-value="item.status"
@@ -419,50 +491,17 @@ function submitReply() {
          同一件事两处写会让读者对不上；要查过程就去操作记录看。 -->
     <div class="gosslan-selectable space-y-1 text-meta text-[var(--gosslan-text-2)]">
       <div v-if="item.createdAt">{{ t("todo.createdAt", { time: fmtTodoTime(item.createdAt) }) }}</div>
-      <div v-if="item.assignees?.length" :title="assignees">
+      <div v-if="detailAssignees.length" :title="assignees">
         <span>{{ t("todo.assigneesLabel") }}</span>
         <span
-          v-for="id in item.assignees"
+          v-for="id in detailAssignees"
           :key="id"
           class="ml-1 rounded-full px-1.5 py-0.5"
           :class="id === props.selfId ? 'mention-token--self' : 'bg-[var(--gosslan-hover)]'"
           >{{ props.nameOf(id) }}</span>
         </div>
-      <!-- 责任模型（ADR-0026）：负责人 / 验收人 / 截止日 / 当前阶段。旧版任务没有这些语义，
-           只在详情里标一句「责任待确认」，不把它们塞进待接手/验收流程。 -->
-      <div v-if="item.model === 'v2'" class="flex flex-wrap items-baseline gap-x-2">
-        <span>{{ t("todo.stageLabel") }}</span>
-        <span class="font-medium text-[var(--gosslan-text)]">{{ t(TODO_STAGE_LABEL_KEY[todoStage(item)]) }}</span>
-        <span class="opacity-50">·</span>
-        <span>{{ t("todo.ownerLabel") }}</span>
-        <span class="font-medium text-[var(--gosslan-text)]">
-          {{ item.ownerId ? props.nameOf(item.ownerId) : t("todo.ownerUnset") }}
-        </span>
-        <template v-if="item.reviewerIds.length">
-          <span class="opacity-50">·</span>
-          <span>{{ t("todo.reviewersLabel") }}</span>
-          <span
-            v-for="id in item.reviewerIds"
-            :key="id"
-            class="font-medium text-[var(--gosslan-text)]"
-          >{{ props.nameOf(id) }}</span>
-        </template>
-      </div>
-      <div v-if="item.dueAt" :class="todoIsOverdue(item) ? 'text-[var(--gosslan-danger-ink)]' : ''">
-        <span>{{ t("todo.dueLabel") }}</span>
-        <span class="font-medium tabular-nums">{{ item.dueAt }}</span>
-        <span v-if="todoIsOverdue(item)"> · {{ t("todo.myTasks.overdue") }}</span>
-      </div>
-      <div v-else-if="item.model === 'v2'" class="opacity-70">
-        {{ t("todo.dueLabel") }} {{ t("todo.dueUnset") }}
-      </div>
-      <div v-if="item.event" class="gosslan-selectable">
-        <span>{{ t("todo.currentEvent") }}</span>
-        <span class="font-medium text-[var(--gosslan-text)]">
-          {{ t(TODO_EVENT_LABEL_KEY[item.event.type]) }}
-        </span>
-        <span v-if="item.event.note"> · {{ item.event.note }}</span>
-      </div>
+      <!-- 旧版任务没有责任模型语义：只在详情里标一句「责任待确认」，不把它们塞进
+           待接手/验收流程。v2 的阶段/负责人/验收人/截止日/当前原因已在顶部摘要。 -->
       <div
         v-if="item.model !== 'v2' && !item.ownerId"
         class="opacity-70"

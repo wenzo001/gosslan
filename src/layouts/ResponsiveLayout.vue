@@ -1215,7 +1215,10 @@ function onResizeEnd() {
                   {{ chat.myTaskBadge }}
                 </span>
               </button>
-              <div class="ml-12 h-px shrink-0 bg-[var(--gosslan-divider)]"></div>
+              <div
+                v-if="app.taskRedesignEnabled"
+                class="ml-12 h-px shrink-0 bg-[var(--gosslan-divider)]"
+              ></div>
               <button class="flex items-center gap-3 px-4 py-3.5 text-left transition hover:bg-[var(--gosslan-list-hover)]" @click="openSettings()">
                 <Icon name="settings" class="h-5 w-5 text-[var(--gosslan-text-2)]" />
                 <span class="flex-1 text-body">{{ t("nav.settings") }}</span>

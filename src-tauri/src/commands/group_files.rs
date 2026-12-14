@@ -1661,9 +1661,9 @@ fn apply_todo_action(
             if def.owner_id != owner_id {
                 out.owner_id = owner_id;
             }
-            if due_at.is_some() {
-                out.due_at = due_at;
-            }
+            // 处理决定时截止日是“提交后的有效值”：显式清空也要落库（此前只在 Some 时覆盖，
+            // 决定框里清掉日期会被静默保留旧值）。
+            out.due_at = due_at;
             if out.owner_id.is_some() && out.status == "todo" {
                 out.status = "doing".to_string();
             }

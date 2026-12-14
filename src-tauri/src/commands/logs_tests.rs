@@ -2313,6 +2313,28 @@ mod todo_action_matrix_tests {
         );
         let decided = run(&def_blocked, "decide", "alice", true, true, false, "").unwrap();
         assert_eq!(decided.event_type, "decided");
+        // 处理决定可以同时改派负责人、清空截止日期并附带说明（详情弹框的三个可选项）。
+        let with_due = TodoPayload {
+            due_at: Some("2026-12-31".into()),
+            ..def_blocked.clone()
+        };
+        let reassigned = apply_todo_action(
+            &with_due,
+            "decide",
+            "alice",
+            true,
+            true,
+            false,
+            "改由 carol 跟进，时间另定",
+            Some("carol".into()),
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(reassigned.owner_id.as_deref(), Some("carol"));
+        assert_eq!(reassigned.due_at, None, "决定框里清空截止日必须真的落库");
+        assert_eq!(reassigned.note, "改由 carol 跟进，时间另定");
+        assert_eq!(reassigned.event_type, "decided");
         assert!(
             run(&doing, "close", "alice", true, true, false, "").is_err(),
             "关闭必须写原因"

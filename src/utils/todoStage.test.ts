@@ -10,6 +10,8 @@ import {
   buildPersonalBuckets,
   countPersonalActionItems,
   localToday,
+  TODO_STAGE_LABEL_KEY,
+  TODO_STAGE_PILL,
   todoIsOverdue,
   todoActionPermissions,
   todoMyRole,
@@ -84,6 +86,13 @@ test("阶段派生：五态 + 责任字段 + 事件只产出一个阶段", () =>
   );
   // 终态压过一切事件（旧客户端可能把 done 与旧事件一起写回）
   assert.equal(todoStage(item({ status: "done", event: event("blocked") })), "done");
+});
+
+test("每个阶段都有文案与胶囊配色（阶段胶囊不会渲染成空白/无色）", () => {
+  for (const s of ["unclaimed", "doing", "blocked", "review", "done", "closed", "legacy_overdue"] as const) {
+    assert.ok(TODO_STAGE_LABEL_KEY[s], `${s} 缺阶段文案 key`);
+    assert.ok(TODO_STAGE_PILL[s], `${s} 缺阶段胶囊配色`);
+  }
 });
 
 test("下一步责任人：无主=任何成员、阻塞=发起人、待验收=验收人、进行中=主负责人", () => {

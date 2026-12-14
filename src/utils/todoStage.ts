@@ -36,6 +36,23 @@ export const TODO_STAGE_LABEL_KEY: Record<TodoStage, string> = {
   legacy_overdue: "todo.stage.legacyOverdue",
 };
 
+/**
+ * 阶段 → 胶囊配色（soft 底 + `*-ink` 字，与 `TODO_STATUS_PILL` 同一套家风）。
+ *
+ * 只用于详情顶部摘要：待接手/待验收是“等人”，用 warning；阻塞/待决策是“卡住”，用 danger；
+ * 进行中走主色浅底；终态走成功/中性。颜色永远配文字（阶段名），不单靠颜色表意。
+ */
+export const TODO_STAGE_PILL: Record<TodoStage, string> = {
+  unclaimed: "bg-[var(--gosslan-warning-soft)] text-[var(--gosslan-warning-text-ink)]",
+  doing:
+    "bg-[color-mix(in_srgb,var(--gosslan-primary)_14%,transparent)] text-[var(--gosslan-accent-ink)]",
+  review: "bg-[var(--gosslan-warning-soft)] text-[var(--gosslan-warning-text-ink)]",
+  blocked: "bg-[var(--gosslan-danger-soft)] text-[var(--gosslan-danger-ink)]",
+  done: "bg-[var(--gosslan-success-soft)] text-[var(--gosslan-success-ink)]",
+  closed: "bg-[var(--gosslan-hover)] text-[var(--gosslan-text-2)]",
+  legacy_overdue: "bg-[var(--gosslan-warning-soft)] text-[var(--gosslan-warning-text-ink)]",
+};
+
 /** 当前下一步该谁行动（`kind` 决定文案与按钮；`id` 是具体人，没给就是“任何群成员”）。 */
 export type TodoNextActor =
   | { kind: "any_member" }

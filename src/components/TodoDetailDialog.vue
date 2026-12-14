@@ -88,6 +88,8 @@ const props = defineProps<{
   linkedToTodos?: TodoItem[];
   /** 责任模型动作门控（ADR-0026）；由看板按阶段 × 角色算好传入。 */
   actionPerms?: TodoActionPermissions;
+  /** 有动作在飞时禁用操作条按钮（与看板共用，防双击）。 */
+  busy?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -211,6 +213,7 @@ const fullCode = computed(() =>
           :can-edit-assignees="canEditAssignees"
           :can-delete="canDelete"
           :action-perms="actionPerms"
+          :busy="busy"
           @archive="emit('archive')"
           @restore="emit('restore')"
           @edit="emit('edit')"
