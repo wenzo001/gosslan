@@ -108,6 +108,7 @@ pub fn setting_allowed(scope: BackupScope, key: &str) -> bool {
                     | "appearance_mode"
                     | "notify_enabled"
                     | "notify_show_content"
+                    | "todo_reminder_enabled"
                     | "remind_sound"
                     | "remind_vibrate"
                     | "group_dnd"

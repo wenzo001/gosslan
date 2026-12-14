@@ -30,6 +30,7 @@ import { sharedPreviewColumns, sharedPreviewWidth, sharedPreviewFont } from "@/c
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { createInitScope } from "@/utils/initScope";
+import { onOpenTask } from "@/utils/appActions";
 import MessageItem from "@/components/MessageItem.vue";
 import BotDetailModal from "@/components/BotDetailModal.vue";
 import VirtualList from "@/components/VirtualList.vue";
@@ -1110,6 +1111,13 @@ function openTasks(todoId?: string, mode: "detail" | "highlight" = "detail") {
     },
   );
 }
+// 通知点击落到任务（ADR-0026 S4）：移动端没有独立任务窗，由 store 发这个应用内意图，
+// 这里收到时目标会话已经打开（`handleNotificationClick` 先 await openConversation）。
+const offOpenTask = onOpenTask((p) => {
+  if (p.convId !== chat.activeConv) return;
+  openTasks(p.todoId, "detail");
+});
+onScopeDispose(offOpenTask);
 const memberCount = computed(() => {
   const gid = activeGroupId.value;
   if (!gid) return 0;

@@ -218,6 +218,16 @@ pub const GROUP_TODO_PRIORITY_INVALID: &str = "GROUP_TODO_PRIORITY_INVALID";
 pub const GROUP_TODO_RELATED_ON_INVALID: &str = "GROUP_TODO_RELATED_ON_INVALID";
 /// 待办：标签不合法（超过条数上限，或单个标签超过长度上限）。
 pub const GROUP_TODO_TAGS_INVALID: &str = "GROUP_TODO_TAGS_INVALID";
+/// 待办：截止日期不合法（只接受 `YYYY-MM-DD` 的真实日历日）。
+pub const GROUP_TODO_DUE_INVALID: &str = "GROUP_TODO_DUE_INVALID";
+/// 待办：未知动作（责任模型的 `action` 只认白名单）。
+pub const GROUP_TODO_ACTION_INVALID: &str = "GROUP_TODO_ACTION_INVALID";
+/// 待办：状态转移非法（阶段 × 角色 × 动作不允许）。
+pub const GROUP_TODO_TRANSITION_INVALID: &str = "GROUP_TODO_TRANSITION_INVALID";
+/// 待办：动作原因不合法（该必填时为空，或超过长度上限）。
+pub const GROUP_TODO_NOTE_INVALID: &str = "GROUP_TODO_NOTE_INVALID";
+/// 待办：验收人名单不合法（超过人数上限等参数问题，不是状态转移问题）。
+pub const GROUP_TODO_REVIEWERS_INVALID: &str = "GROUP_TODO_REVIEWERS_INVALID";
 /// 公告：内容为空。
 pub const GROUP_ANNOUNCEMENT_EMPTY: &str = "GROUP_ANNOUNCEMENT_EMPTY";
 /// 公告：标识缺失。

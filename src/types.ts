@@ -932,6 +932,8 @@ export interface AppSettings {
   notifyEnabled: boolean | null;
   /** 通知是否显示消息正文（null 视为显示；关掉后只提示"收到新消息"，保护锁屏隐私）。 */
   notifyShowContent: boolean | null;
+  /** 群任务截止提醒（null 视为开启；与通知总开关分开，ADR-0026 S5）。 */
+  todoReminderEnabled: boolean | null;
   /** 强提醒是否播放系统通知声音（null 视为开；系统静音/勿扰时由系统决定不响）。 */
   remindSound: boolean | null;
   /** 强提醒是否振动（null 视为开；仅支持振动的平台生效）。 */

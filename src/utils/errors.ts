@@ -273,6 +273,12 @@ const CODE_RULES: Record<string, string> = {
   GROUP_TODO_BOT_ASSIGNEE_LOCKED: "errors.rule.groupTodoBotAssigneeLocked",
   GROUP_TODO_EDIT_FORBIDDEN: "errors.rule.groupTodoEditForbidden",
   GROUP_TODO_ARCHIVE_STATE_INVALID: "errors.rule.groupTodoArchiveStateInvalid",
+  // ADR-0026 责任模型：截止日/动作/转移/原因/验收人数。
+  GROUP_TODO_DUE_INVALID: "errors.rule.groupTodoDueInvalid",
+  GROUP_TODO_ACTION_INVALID: "errors.rule.groupTodoActionInvalid",
+  GROUP_TODO_TRANSITION_INVALID: "errors.rule.groupTodoTransitionInvalid",
+  GROUP_TODO_NOTE_INVALID: "errors.rule.groupTodoNoteInvalid",
+  GROUP_TODO_REVIEWERS_INVALID: "errors.rule.groupTodoReviewersInvalid",
   GROUP_ANNOUNCEMENT_OWNER_ONLY: "errors.rule.groupAnnouncementOwnerOnly",
   GROUP_REMIND_TARGET_REQUIRED: "errors.rule.groupRemindTargetRequired",
   GROUP_REMIND_TARGETS_GONE: "errors.rule.groupRemindTargetsGone",

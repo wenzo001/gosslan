@@ -67,8 +67,25 @@ export interface OpenConversationPayload {
   msgId: string;
 }
 
+/**
+ * 通知点击后打开**某条任务的详情**（ADR-0026 S4）。
+ *
+ * 为什么单独带载荷：任务更新是静默消息，按 `msgId` 在时间线里定位必然找不到；
+ * 桌面端走独立群任务窗口的 focus 通道，移动端没有独立窗口 ⇒ 由这里通知 ChatWindow
+ * 打开应用内任务面板并落到详情。
+ */
+export const OPEN_TASK = "gosslan:open-task";
+
+export interface OpenTaskPayload {
+  convId: string;
+  todoId: string;
+}
+
 /** 带载荷的导航总线（只服务「通知点击 → 打开会话」）。 */
-export const appNavBus = mitt<{ [OPEN_CONVERSATION]: OpenConversationPayload }>();
+export const appNavBus = mitt<{
+  [OPEN_CONVERSATION]: OpenConversationPayload;
+  [OPEN_TASK]: OpenTaskPayload;
+}>();
 
 export function emitOpenConversation(convId: string, msgId = "") {
   appNavBus.emit(OPEN_CONVERSATION, { convId, msgId });
@@ -77,6 +94,15 @@ export function emitOpenConversation(convId: string, msgId = "") {
 export function onOpenConversation(handler: (payload: OpenConversationPayload) => void): () => void {
   appNavBus.on(OPEN_CONVERSATION, handler);
   return () => appNavBus.off(OPEN_CONVERSATION, handler);
+}
+
+export function emitOpenTask(payload: OpenTaskPayload) {
+  appNavBus.emit(OPEN_TASK, payload);
+}
+
+export function onOpenTask(handler: (payload: OpenTaskPayload) => void): () => void {
+  appNavBus.on(OPEN_TASK, handler);
+  return () => appNavBus.off(OPEN_TASK, handler);
 }
 
 /** 触发一个应用级动作（菜单、快捷键、通知共用）。 */

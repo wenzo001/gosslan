@@ -24,6 +24,7 @@ import BaseModal from "@/components/BaseModal.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import { api } from "@/api";
 import { useChatStore } from "@/stores/useChatStore";
+import { useAppStore } from "@/stores/useAppStore";
 import { errorText } from "@/composables/useErrorText";
 import { panelQueryOptions } from "@/utils/panelQuery";
 import { fmtClock } from "@/utils/time";
@@ -39,6 +40,7 @@ const emit = defineEmits<{ (e: "close"): void }>();
  * 以前它就挂在「后端发了、前端没接」的例外表上写着"暂无消费者"。
  */
 const chat = useChatStore();
+const app = useAppStore();
 
 /**
  * 运行时读数（队列积压 / 链路 / 窗口 / 最近一次慢持锁，10-22 审计 R-30 / D-16）。
@@ -487,6 +489,41 @@ function ageText(ms: number | null): string {
             {{ runtime.dbHoldNote }}
           </p>
           <p v-else-if="runtime" class="mt-1 opacity-50">{{ t("diag.rtNoSlowHold") }}</p>
+        </section>
+
+        <!-- ⑨ 群任务责任模型：灰度开关（本机）+ 通知/提醒计数（S6）。
+             计数只在本进程内累计、重启清零；不记任务正文，可安全截图。 -->
+        <section>
+          <h4 class="mb-1.5 font-semibold text-body">{{ t("diag.taskRedesign") }}</h4>
+          <div class="mb-2 flex items-center justify-between gap-3">
+            <span class="opacity-70">{{ t("diag.taskRedesignSwitch") }}</span>
+            <button
+              type="button"
+              class="rounded-full px-2.5 py-0.5 text-caption font-medium transition"
+              :class="app.taskRedesignEnabled
+                ? 'bg-[var(--gosslan-success-soft)] text-[var(--gosslan-success-ink)]'
+                : 'bg-[var(--gosslan-hover)] text-[var(--gosslan-text-2)]'"
+              @click="app.setTaskRedesignEnabled(!app.taskRedesignEnabled)"
+            >
+              {{ app.taskRedesignEnabled ? t("diag.taskRedesignOn") : t("diag.taskRedesignOff") }}
+            </button>
+          </div>
+          <dl class="grid grid-cols-[1fr_auto] gap-x-4 gap-y-0.5 text-caption">
+            <dt class="opacity-70">{{ t("diag.taskDiagEventsNotified") }}</dt>
+            <dd class="text-right tabular-nums">{{ chat.taskDiag.eventsNotified }}</dd>
+            <dt class="opacity-70">{{ t("diag.taskDiagEventsDeduped") }}</dt>
+            <dd class="text-right tabular-nums">{{ chat.taskDiag.eventsDeduped }}</dd>
+            <dt class="opacity-70">{{ t("diag.taskDiagEventsStale") }}</dt>
+            <dd class="text-right tabular-nums">{{ chat.taskDiag.eventsStaleSkipped }}</dd>
+            <dt class="opacity-70">{{ t("diag.taskDiagRemindersSent") }}</dt>
+            <dd class="text-right tabular-nums">{{ chat.taskDiag.remindersSent }}</dd>
+            <dt class="opacity-70">{{ t("diag.taskDiagRemindersGrouped") }}</dt>
+            <dd class="text-right tabular-nums">{{ chat.taskDiag.remindersGrouped }}</dd>
+            <dt class="opacity-70">{{ t("diag.taskDiagRemindersDnd") }}</dt>
+            <dd class="text-right tabular-nums">{{ chat.taskDiag.remindersSkippedDnd }}</dd>
+            <dt class="opacity-70">{{ t("diag.taskDiagRemindersViewing") }}</dt>
+            <dd class="text-right tabular-nums">{{ chat.taskDiag.remindersSkippedViewing }}</dd>
+          </dl>
         </section>
       </template>
 

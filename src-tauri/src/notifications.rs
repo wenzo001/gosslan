@@ -737,6 +737,9 @@ pub struct NotificationClick {
     /// 强提醒通知：被提醒的**原消息** msg_id（点击后定位到它，不只是打开会话）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msg_id: Option<String>,
+    /// 群任务责任事件：点击后落到这条任务（`todo_update` 是静默消息，按 msg_id 定位找不到）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub todo_id: Option<String>,
 }
 
 /// 通知被点击之后要做的事：**唤起主窗口** + 告诉前端"点的是哪一条"。
@@ -748,6 +751,7 @@ pub fn on_notification_clicked(
     kind: &'static str,
     conv_id: Option<String>,
     msg_id: Option<String>,
+    todo_id: Option<String>,
 ) {
     // 托盘是桌面概念（`mod tray` 本身是 `#[cfg(desktop)]`）；移动端的系统通知自带
     // "点开就回到前台"的行为，不需要也无法从后端唤起窗口。
@@ -759,6 +763,7 @@ pub fn on_notification_clicked(
             kind,
             conv_id,
             msg_id,
+            todo_id,
         },
     );
 }

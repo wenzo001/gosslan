@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 /**
  * 群任务**看板**（无壳）：应用内弹窗（`GroupTasksPanel`）与独立窗口（`GroupTodosWindow`）
  * 共用这一份，区别只在 `standalone`（窗口形态：撑满高度、内部滚动占满剩余空间）。
@@ -68,7 +68,7 @@ import CharCounter from "@/components/ui/CharCounter.vue";
 import type { TodoFocusRequest } from "@/types";
 import type { TodoTagCandidate } from "@/api";
 import {
-  TODO_CATEGORIES, TODO_CATEGORY_LABEL_KEY, TODO_CATEGORY_ICON_CLASS, TODO_CATEGORY_PILL, TODO_PRIORITIES, TODO_PRIORITY_LABEL_KEY, TODO_PRIORITY_ICON_CLASS, TODO_PRIORITY_PILL, TODO_STATUSES, TODO_STATUS_BAR, TODO_STATUS_CLASS, TODO_STATUS_DEFAULT, TODO_STATUS_LABEL_KEY, TODO_STATUS_PILL, assigneesInGroup, autoArchiveDaysLeft, buildTodoHistory, canArchiveOrReopenTodo, canEditAssignees, canUpdateTodo, foldTodos, foldTodoReplies, foldTodoRepliesByTodo, isBotOwnedTodo, isEffectivelyArchived, isTodoTerminalStatus, parseTodo, todoCategoryName, todoCode, todoRowTimeText, type TodoHistoryEntry, type TodoImage, type TodoItem, type TodoCategory, type TodoPriority, type TodoStatus, TODO_CUSTOM_ICON_DEFAULT, type TodoCustomIcon, } from "@/utils/todos";
+  TODO_CATEGORIES, TODO_CATEGORY_LABEL_KEY, TODO_CATEGORY_ICON_CLASS, TODO_CATEGORY_PILL, TODO_PRIORITIES, TODO_PRIORITY_LABEL_KEY, TODO_PRIORITY_ICON_CLASS, TODO_PRIORITY_PILL, TODO_SELECTABLE_STATUSES, TODO_STATUSES, TODO_STATUS_BAR, TODO_STATUS_CLASS, TODO_STATUS_DEFAULT, TODO_STATUS_LABEL_KEY, TODO_STATUS_PILL, assigneesInGroup, autoArchiveDaysLeft, buildTodoHistory, canArchiveOrReopenTodo, canEditAssignees, canUpdateTodo, foldTodos, foldTodoReplies, foldTodoRepliesByTodo, isBotOwnedTodo, isEffectivelyArchived, isTodoTerminalStatus, parseTodo, todoCategoryName, todoCode, todoRowTimeText, type TodoHistoryEntry, type TodoImage, type TodoItem, type TodoCategory, type TodoPriority, type TodoStatus, TODO_CUSTOM_ICON_DEFAULT, type TodoCustomIcon, } from "@/utils/todos";
 import {
   isTodoRowsLoaded,
   todoRowsLoadState,
@@ -93,6 +93,14 @@ import {
   type SettleState,
 } from "@/utils/optimistic";
 import { t } from "@/i18n";
+import {
+  TODO_STAGE_LABEL_KEY,
+  todoActionPermissions,
+  todoIsOverdue,
+  todoStage,
+} from "@/utils/todoStage";
+import type { TodoActionPermissions } from "@/utils/todoStage";
+import { MAX_TODO_NOTE_CHARS } from "@/utils/todos";
 import { storageGet, storageSet } from "@/utils/safeStorage";
 import DangerBtn from "@/components/ui/DangerBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
@@ -604,6 +612,10 @@ const CATEGORY_ICON: Record<TodoCategory, IconName> = {
 function statusText(s: TodoStatus): string {
   return t(TODO_STATUS_LABEL_KEY[s]);
 }
+/** 阶段投影的文案（ADR-0026；旧版任务没有 stage，用旧状态分组就够）。 */
+function stageText(x: TodoItem): string {
+  return x.model === "v2" ? t(TODO_STAGE_LABEL_KEY[todoStage(x)]) : "";
+}
 
 /** 指派人名（顿号连接；空 = 未指派）。 */
 function assigneeNames(x: TodoItem): string {
@@ -631,6 +643,14 @@ function rowTimeText(x: TodoItem) {
 // ---------------- 权限（显示用的镜像，后端才是权威） ----------------
 function canChangeStatus(x: TodoItem): boolean {
   return canUpdateTodo(x, myId.value, groupCreator.value, false, groupAdmins.value, myMembership.value);
+}
+/** 行内快捷「完成」：有验收人的新模型任务必须走验收流程，不给这个绕过入口。 */
+function canQuickComplete(x: TodoItem): boolean {
+  return (
+    canChangeStatus(x) &&
+    !isTodoTerminalStatus(x.status) &&
+    !(x.model === "v2" && x.reviewerIds.length > 0)
+  );
 }
 /** 「我是不是本群成员」—— 删除已归档那一条窄档的判据（后端 `MemberLane.is_member` 的镜像）。 */
 const myMembership = computed(() => !!myId.value && groupMembers.value.includes(myId.value));
@@ -678,12 +698,101 @@ function canReopen(x: TodoItem): boolean {
 function canClaim(x: TodoItem): boolean {
   return (
     x.category === "requirement" &&
+    // v2 只走「接手」动作（claim 只加 assignees、不设 owner、不生成事件）；
+    // 保留旧版任务的认领行为。
+    x.model !== "v2" &&
     !x.archived &&
     // 机器人任务指派人被锁死，认领必被后端 LOCKED 拒 ⇒ 不给按钮（2026-11-19）
     !isBotOwnedTodo(x) &&
     !!myId.value &&
     !x.assignees.includes(myId.value) &&
     groupMembers.value.includes(myId.value)
+  );
+}
+/** 群主/管理员（责任模型动作的兜底权限；与后端 `is_admin` 同口径）。 */
+const isGroupAdmin = computed(
+  () =>
+    !!myId.value &&
+    (groupCreator.value === myId.value || groupAdmins.value.includes(myId.value)),
+);
+function actionPermsOf(x: TodoItem): TodoActionPermissions {
+  if (!app.taskRedesignEnabled) {
+    return todoActionPermissions(x, "", { isMember: false });
+  }
+  return todoActionPermissions(x, myId.value, {
+    isMember: myMembership.value,
+    isAdmin: isGroupAdmin.value,
+  });
+}
+
+// ---------------- 责任模型动作（ADR-0026 S3） ----------------
+/** 需要“写原因”的动作：先弹输入框，确认后才发命令。 */
+const actionPrompt = ref<{
+  todo: TodoItem;
+  action: "block" | "reject" | "close" | "change_due";
+  note: string;
+  dueAt: string;
+} | null>(null);
+const actionPromptTitleKey = computed(() => {
+  const a = actionPrompt.value?.action;
+  if (a === "reject") return "todo.action.rejectTitle";
+  if (a === "close") return "todo.action.closeTitle";
+  if (a === "change_due") return "todo.action.changeDueTitle";
+  return "todo.action.blockTitle";
+});
+const actionBusy = ref(false);
+function requestDetailAction(action: string) {
+  const x = detailItem.value;
+  if (!x) return;
+  if (action === "block" || action === "reject" || action === "close") {
+    actionPrompt.value = { todo: x, action, note: "", dueAt: "" };
+    return;
+  }
+  if (action === "change_due") {
+    actionPrompt.value = { todo: x, action, note: "", dueAt: x.dueAt ?? "" };
+    return;
+  }
+  void performAction(x, action, "");
+}
+async function performAction(
+  x: TodoItem,
+  action: string,
+  note: string,
+  patch?: { dueAt?: string },
+) {
+  if (!props.groupId || actionBusy.value) return;
+  actionBusy.value = true;
+  try {
+    await chat.updateTodo(props.groupId, x, {
+      action,
+      eventNote: note.trim() || undefined,
+      ...(patch?.dueAt !== undefined ? { dueAt: patch.dueAt } : {}),
+    });
+    app.toast(t("todo.actionDone"), "success");
+  } catch (e) {
+    app.toastError(e, t("todo.actionFail"));
+  } finally {
+    actionBusy.value = false;
+  }
+}
+async function confirmActionPrompt() {
+  const p = actionPrompt.value;
+  if (!p) return;
+  const note = p.note.trim();
+  if (!note) {
+    app.toast(t("todo.actionNeedReason"), "info");
+    return;
+  }
+  if (p.action === "change_due" && !p.dueAt) {
+    app.toast(t("todo.actionNeedDue"), "info");
+    return;
+  }
+  actionPrompt.value = null;
+  await performAction(
+    p.todo,
+    p.action,
+    note,
+    p.action === "change_due" ? { dueAt: p.dueAt } : undefined,
   );
 }
 
@@ -1051,6 +1160,15 @@ const draft = ref<{
   imagePaths: Record<string, string>;
   /** 关联来源任务（用户 2026-11-13）：基于某条任务新建时记其 todo_id；编辑沿用原值。 */
   linkedFrom: string | null;
+  /**
+   * 主负责人（ADR-0026）：`null` = 新建时的“自动（第一位指派人）”；
+   * `""` = 明确不设（待接手）；设备 id = 指定。编辑态从当前值初始化。
+   */
+  ownerId: string | null;
+  /** 验收人：空串 = 不设；首期 UI 只选 1 位。 */
+  reviewerId: string;
+  /** 截止日期：`YYYY-MM-DD`；空串 = 不设。 */
+  dueAt: string;
 } | null>(null);
 const saving = ref(false);
 
@@ -1108,6 +1226,9 @@ function startCreate(linkedFrom?: string) {
     images: [],
     imagePaths: {},
     linkedFrom: linkedFrom ?? null,
+    ownerId: null,
+    reviewerId: "",
+    dueAt: "",
   };
 }
 function startEdit(x: TodoItem) {
@@ -1127,6 +1248,9 @@ function startEdit(x: TodoItem) {
     images: [...x.images],
     imagePaths: {},
     linkedFrom: x.linkedFrom,
+    ownerId: x.ownerId ?? "",
+    reviewerId: x.reviewerIds[0] ?? "",
+    dueAt: x.dueAt ?? "",
   };
 }
 /**
@@ -1168,6 +1292,22 @@ function editFromDetail(x: TodoItem) {
 }
 /** 正在编辑的任务是机器人发的 ⇒ 指派人锁定（负责人恒为机器人，不可取消/换人）。 */
 const draftAssigneeLocked = computed(() => !!draft.value && isBotOwnedTodo(draft.value));
+/** 这条草稿本身是不是责任模型任务（旧版任务/机器人任务保持旧语义）。 */
+const draftIsV2 = computed(() => {
+  const d = draft.value;
+  if (!d) return false;
+  if (d.assignees.some((id) => id.startsWith("bot:"))) return false;
+  // 编辑旧版任务时不能“假装能补负责人”：看不到这些字段，保存也不会落库。
+  if (!d.todoId) return true;
+  const cur = todos.value.find((x) => x.todoId === d.todoId);
+  return cur?.model === "v2";
+});
+/** 灰度开关关闭时，责任字段/动作入口整体收起（回到旧式操作面）。 */
+const draftV2 = computed(() => app.taskRedesignEnabled && draftIsV2.value);
+/** 负责人/验收人候选：机器人假身份不能当人工责任角色。 */
+const draftHumanMembers = computed(() =>
+  assignableMembers.value.filter((id) => !id.startsWith("bot:")),
+);
 
 function toggleAssignee(id: string) {
   const d = draft.value;
@@ -1497,10 +1637,42 @@ async function saveDraft() {
   // 图标与名字同一档：非 custom 档送空串由后端清空，custom 档送白名单内的键。
   const customIcon = d.category === "custom" ? d.customIcon : "";
   saving.value = true;
+  let dueOnlyPrompt: { todo: TodoItem; dueAt: string } | null = null;
   try {
     let todoId: string;
     if (d.todoId) {
       const cur = todos.value.find((x) => x.todoId === d.todoId);
+      // 责任模型（ADR-0026）：只有当前是 v2、且这次确实改到负责人/验收人/截止日时，
+      // 才带 `action:"assign"`（让后端生成事件，S4 的通知才有依据）。旧版/机器人任务不碰。
+      const rolePatch: {
+        ownerId?: string;
+        reviewerIds?: string[];
+        dueAt?: string;
+        action?: string;
+      } = {};
+      if (cur && cur.model === "v2") {
+        const nextOwner = d.ownerId ?? "";
+        const nextReviewer = d.reviewerId;
+        const nextDue = d.dueAt;
+        const ownerChanged = nextOwner !== (cur.ownerId ?? "");
+        const reviewerChanged = nextReviewer !== (cur.reviewerIds[0] ?? "");
+        const dueChanged = nextDue !== (cur.dueAt ?? "");
+        if (dueChanged && !ownerChanged && !reviewerChanged) {
+          // 只改截止日：走 `change_due`（需原因 + owner/creator/admin 权限）。
+          // 表单先保存其余字段，再弹原因框；无权限/未改日期不落库。
+          const perms = actionPermsOf(cur);
+          if (!perms.changeDue) {
+            app.toast(t("todo.action.dueForbidden"), "error");
+            return;
+          }
+          dueOnlyPrompt = { todo: cur, dueAt: nextDue };
+        } else {
+          if (ownerChanged) rolePatch.ownerId = nextOwner;
+          if (reviewerChanged) rolePatch.reviewerIds = nextReviewer ? [nextReviewer] : [];
+          if (dueChanged) rolePatch.dueAt = nextDue;
+          if (Object.keys(rolePatch).length > 0) rolePatch.action = "assign";
+        }
+      }
       await chat.updateTodo(
         props.groupId,
         cur ?? {
@@ -1509,11 +1681,14 @@ async function saveDraft() {
           tags: d.tags,
         },
         {
-          title, assignees, status: d.status, description: d.description, images: d.images,
+          title, assignees, description: d.description, images: d.images,
+          // v2 的终态/阶段只走动作（避免编辑表单绕过验收/关闭原因）；旧版任务仍可改状态。
+          ...(cur?.model === "v2" ? {} : { status: d.status }),
           priority: d.priority, category: d.category, customCategory, customIcon,
           // 空串 = 明确清空（不能让 store 的 `??` 把它当成"没传"）
           relatedOn: d.relatedOn,
           tags: d.tags,
+          ...rolePatch,
         },
       );
       todoId = d.todoId;
@@ -1526,6 +1701,10 @@ async function saveDraft() {
         d.tags,
         // 关联来源（基于某条任务新建时带上；普通新建为 null）。
         d.linkedFrom ?? undefined,
+        // 责任模型（ADR-0026）：不指定负责人 = 自动取第一位指派人；空串才是“故意无主”。
+        d.ownerId ?? undefined,
+        d.reviewerId ? [d.reviewerId] : undefined,
+        d.dueAt || undefined,
       );
       const parsed = parseTodo(rec);
       todoId = parsed?.todoId ?? "";
@@ -1542,6 +1721,14 @@ async function saveDraft() {
       }
     }
     draft.value = null;
+    if (dueOnlyPrompt) {
+      actionPrompt.value = {
+        todo: dueOnlyPrompt.todo,
+        action: "change_due",
+        note: "",
+        dueAt: dueOnlyPrompt.dueAt,
+      };
+    }
   } catch (e) {
     app.toastError(e, t(d.todoId ? "todo.updateFail" : "todo.createFail"));
   } finally {
@@ -1556,6 +1743,28 @@ async function saveDraft() {
  */
 async function setStatus(x: TodoItem, status: string) {
   if (!props.groupId) return;
+  // 责任模型（ADR-0026）：终态转移必须走动作，才能生成事件（S4 通知与历史都靠它）。
+  // - 完成：有验收人 ⇒ 拒绝；无验收人 ⇒ `complete` 动作；
+  // - 做不了/关闭：必须写原因 ⇒ 弹原因框走 `close` 动作。
+  if (x.model === "v2") {
+    if (isTodoTerminalStatus(x.status) && (status === "todo" || status === "doing")) {
+      // 终态回退 = 重新打开（清归档位、退群负责人清理、生成 reopened 事件）。
+      await performAction(x, "reopen", "");
+      return;
+    }
+    if (status === "done") {
+      if (x.reviewerIds.length > 0) {
+        app.toast(t("todo.needReviewApproval"), "info");
+        return;
+      }
+      await performAction(x, "complete", "");
+      return;
+    }
+    if (status === "impossible") {
+      actionPrompt.value = { todo: x, action: "close", note: "", dueAt: "" };
+      return;
+    }
+  }
   if (status === x.status) {
     closeDetail();
     return;
@@ -1696,6 +1905,11 @@ async function archiveTodo(x: TodoItem) {
 }
 /** 从归档恢复：状态回到待办，后端据此清掉 archived/done_at（= 重新打开）。 */
 async function restoreTodo(x: TodoItem) {
+  // 责任模型任务走 `reopen` 动作（清归档位 + 生成事件；负责人退群时由后端清掉）。
+  if (x.model === "v2") {
+    await performAction(x, "reopen", "");
+    return;
+  }
   await setStatus(x, "todo");
 }
 
@@ -2055,6 +2269,29 @@ watch(
                     :class="id === myId ? 'mention-token--self' : 'bg-[var(--gosslan-hover)] text-[var(--gosslan-text)]'"
                   >{{ memberProfile(id).name }}</span>
                 </span>
+                <!-- 责任模型（ADR-0026）：阶段 / 负责人 / 验收人 / 截止日。
+                     旧版任务没有 stage，`stageText` 返回空串（不占位）。 -->
+                <span v-if="stageText(x)" class="text-[var(--gosslan-accent-ink)]">{{ stageText(x) }}</span>
+                <span v-if="x.ownerId" :title="t('todo.ownerLabel')">
+                  {{ t("todo.ownerLabel") }}
+                  <span class="font-medium text-[var(--gosslan-text)]">{{ memberProfile(x.ownerId).name }}</span>
+                </span>
+                <span v-if="x.reviewerIds.length" :title="t('todo.reviewersLabel')">
+                  {{ t("todo.reviewersLabel") }}
+                  <span
+                    v-for="rid in x.reviewerIds"
+                    :key="rid"
+                    class="font-medium text-[var(--gosslan-text)]"
+                  >{{ memberProfile(rid).name }}</span>
+                </span>
+                <span
+                  v-if="x.dueAt"
+                  :class="todoIsOverdue(x) ? 'font-medium text-[var(--gosslan-danger-ink)]' : ''"
+                  :title="t('todo.dueLabel')"
+                >
+                  {{ t("todo.dueLabel") }} <span class="tabular-nums">{{ x.dueAt }}</span>
+                  <template v-if="todoIsOverdue(x)"> · {{ t("todo.myTasks.overdue") }}</template>
+                </span>
                 <!-- 创建时间直接给绝对年月日时分，再配一句相对新旧；终态额外显示权威完成时间。
                      新旧只靠文字，不靠颜色；null（旧数据）统一显示“未知”。 -->
                 <span class="tabular-nums">
@@ -2108,7 +2345,7 @@ watch(
             <!-- 快捷「完成」：待办清单最高频的动作，留在行内（飞书/钉钉同做法）。
                  完成后任务仍留在列表（只换分组），不会"点错就丢"。 -->
             <button
-              v-if="canChangeStatus(x) && !isTodoTerminalStatus(x.status)"
+              v-if="canQuickComplete(x)"
               type="button"
               class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-success-soft)] hover:text-[var(--gosslan-success-ink)]"
               :title="t('todo.complete')"
@@ -2230,10 +2467,12 @@ watch(
             :can-edit-structure="canEditStructure(detailItem)"
             :can-edit-assignees="canEditAssigneesOf(detailItem)"
             :can-delete="canDelete(detailItem)"
+            :action-perms="actionPermsOf(detailItem)"
             @archive="detailItem && archiveTodo(detailItem)"
             @restore="detailItem && restoreTodo(detailItem)"
             @edit="detailItem && editFromDetail(detailItem)"
             @remove="detailItem && (pendingDelete = detailItem)"
+            @action="requestDetailAction"
           />
         </div>
       </template>
@@ -2254,6 +2493,7 @@ watch(
     :can-delete="detailItem ? canDelete(detailItem) : false"
     :can-edit-assignees="detailItem ? canEditAssigneesOf(detailItem) : false"
     :can-claim="detailItem ? canClaim(detailItem) : false"
+    :action-perms="detailItem ? actionPermsOf(detailItem) : undefined"
     :can-edit-attributes="myMembership"
     :tag-candidates="tagCandidates"
     :name-of="displayMemberName"
@@ -2280,6 +2520,7 @@ watch(
     @restore="detailItem && restoreTodo(detailItem)"
     @edit="detailItem && editFromDetail(detailItem)"
     @remove="detailItem && (pendingDelete = detailItem)"
+    @action="requestDetailAction"
   />
 
   <!-- 新建 / 编辑：表单弹窗（与「任务详情」同一套分区与字段样式）。
@@ -2320,11 +2561,11 @@ watch(
 
       <!-- 状态：仅**编辑**时出现（新建恒为「待办」，`send_group_todo` 不收状态）。
            表单里的改动要到「保存」才写库 ⇒ 这里的分段控件没有"误触改状态"的问题。 -->
-      <div v-if="draft.todoId">
+      <div v-if="draft.todoId && !draftIsV2">
         <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("todo.statusLabel") }}</div>
         <div class="flex gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] p-0.5">
           <button
-            v-for="s in TODO_STATUSES"
+            v-for="s in TODO_SELECTABLE_STATUSES"
             :key="s"
             type="button"
             class="tap-safe flex-1 whitespace-nowrap rounded-[var(--gosslan-radius-sm)] py-1.5 text-meta transition"
@@ -2482,6 +2723,91 @@ watch(
         </div>
       </div>
 
+      <!-- 责任模型（ADR-0026）：主负责人 / 验收人 / 截止日期。
+           只对真人任务开放；机器人任务（指派人含 bot:）与旧版任务不显示这些字段。 -->
+      <div v-if="draftV2" class="space-y-3">
+        <div>
+          <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("todo.formOwnerLabel") }}</div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-if="!draft.todoId"
+              type="button"
+              class="rounded-[var(--gosslan-radius-md)] border px-2 py-1 text-meta transition"
+              :class="draft.ownerId === null
+                ? 'border-[var(--gosslan-primary)] text-[var(--gosslan-accent-ink)]'
+                : 'border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
+              :aria-pressed="draft.ownerId === null"
+              @click="draft.ownerId = null"
+            >
+              {{ t("todo.formOwnerAuto") }}
+            </button>
+            <button
+              type="button"
+              class="rounded-[var(--gosslan-radius-md)] border px-2 py-1 text-meta transition"
+              :class="draft.ownerId === ''
+                ? 'border-[var(--gosslan-primary)] text-[var(--gosslan-accent-ink)]'
+                : 'border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
+              :aria-pressed="draft.ownerId === ''"
+              @click="draft.ownerId = ''"
+            >
+              {{ t("todo.formOwnerNone") }}
+            </button>
+            <button
+              v-for="id in draftHumanMembers"
+              :key="`owner-${id}`"
+              type="button"
+              class="flex items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border px-2 py-1 text-meta transition"
+              :class="draft.ownerId === id
+                ? 'border-[var(--gosslan-primary)] text-[var(--gosslan-accent-ink)]'
+                : 'border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
+              :aria-pressed="draft.ownerId === id"
+              @click="draft.ownerId = id"
+            >
+              <Icon name="check" v-if="draft.ownerId === id" class="h-3.5 w-3.5" />
+              {{ displayMemberName(id) }}
+            </button>
+          </div>
+        </div>
+        <div>
+          <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("todo.formReviewerLabel") }}</div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              class="rounded-[var(--gosslan-radius-md)] border px-2 py-1 text-meta transition"
+              :class="draft.reviewerId === ''
+                ? 'border-[var(--gosslan-primary)] text-[var(--gosslan-accent-ink)]'
+                : 'border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
+              :aria-pressed="draft.reviewerId === ''"
+              @click="draft.reviewerId = ''"
+            >
+              {{ t("todo.formReviewerNone") }}
+            </button>
+            <button
+              v-for="id in draftHumanMembers"
+              :key="`reviewer-${id}`"
+              type="button"
+              class="flex items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border px-2 py-1 text-meta transition"
+              :class="draft.reviewerId === id
+                ? 'border-[var(--gosslan-primary)] text-[var(--gosslan-accent-ink)]'
+                : 'border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
+              :aria-pressed="draft.reviewerId === id"
+              @click="draft.reviewerId = id"
+            >
+              <Icon name="check" v-if="draft.reviewerId === id" class="h-3.5 w-3.5" />
+              {{ displayMemberName(id) }}
+            </button>
+          </div>
+        </div>
+        <TodoAttrDateField
+          v-model="draft.dueAt"
+          :label="t('todo.formDueLabel')"
+          :hint="t('todo.formDueHint')"
+        />
+      </div>
+      <p v-else-if="draft.todoId && !draftIsV2" class="text-caption text-[var(--gosslan-text-2)]">
+        {{ t("todo.legacyEditHint") }}
+      </p>
+
       <!-- 操作 -->
       <div class="flex items-center justify-between gap-2 border-t border-[var(--gosslan-divider)] pt-3">
         <span class="text-caption text-[var(--gosslan-text-2)]">{{ t("todo.draftEnterHint") }}</span>
@@ -2514,6 +2840,47 @@ watch(
         {{ t("common.delete") }}
       </DangerBtn>
     </div>
+    </BaseModal>
+
+  <!-- 责任模型动作的原因输入（阻塞 / 退回 / 关闭必须写清原因，ADR-0026 §5）。
+       与删除确认同一层：渲染在详情之后 ⇒ 叠在它上面。 -->
+  <BaseModal
+    :open="!!actionPrompt"
+    :title="t(actionPromptTitleKey)"
+    width="max-w-md"
+    @close="actionPrompt = null"
+  >
+    <div v-if="actionPrompt" class="space-y-3">
+      <p class="truncate text-body text-[var(--gosslan-text)]" :title="actionPrompt.todo.title">
+        {{ actionPrompt.todo.title }}
+      </p>
+      <TodoAttrDateField
+        v-if="actionPrompt.action === 'change_due'"
+        v-model="actionPrompt.dueAt"
+        :label="t('todo.formDueLabel')"
+        :hint="t('todo.formDueHint')"
+      />
+      <div>
+        <textarea
+          v-model="actionPrompt.note"
+          rows="3"
+          :maxlength="MAX_TODO_NOTE_CHARS"
+          class="w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+          :placeholder="t('todo.actionReasonPlaceholder')"
+        ></textarea>
+        <div class="mt-1 flex justify-end">
+          <CharCounter :text="actionPrompt.note" :max="MAX_TODO_NOTE_CHARS" />
+        </div>
+      </div>
+      <div class="flex justify-end gap-2">
+        <SecondaryBtn @click="actionPrompt = null">
+          {{ t("common.cancel") }}
+        </SecondaryBtn>
+        <PrimaryBtn :disabled="!actionPrompt.note.trim()" @click="confirmActionPrompt">
+          {{ t("todo.actionConfirm") }}
+        </PrimaryBtn>
+      </div>
+    </div>
   </BaseModal>
 
   <!-- 行内状态菜单：虚拟锚点由入口右缘/下缘给出，Reka 负责 Portal、翻转与点外部。
@@ -2538,7 +2905,7 @@ watch(
       >
         <template v-if="rowMenuKind === 'status'">
           <DropdownMenuItem
-            v-for="s in TODO_STATUSES"
+            v-for="s in TODO_SELECTABLE_STATUSES"
             :key="s"
             class="gosslan-menu-item"
             :class="s === rowMenuTodo.status ? 'font-medium text-[var(--gosslan-accent-ink)]' : ''"

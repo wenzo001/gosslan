@@ -289,6 +289,10 @@ const NOT_A_GATE = new Map<string, string>([
     "utils/friendRequests.ts",
     "出站好友申请「7 天无回应 ⇒ 已失效」的年龄判定（J1-3）：只决定一行文案与操作入口，不放行任何动作",
   ],
+  [
+    "stores/chat/notifications.ts",
+    "任务事件「超过 N 分钟就不再弹系统通知」的年龄判定（ADR-0026 S4）：只决定打扰与否，不放行任何动作",
+  ],
 ]);
 
 test("手写时间差闸门不许长回第二份：间隔规则只有 defer 那一个家", () => {

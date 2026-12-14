@@ -1207,6 +1207,15 @@ function onResizeEnd() {
                  顺序：设置 → 网络拓扑 → 链接 → 日志（链接在日志上面，用户 2026-09-20）。
                  图标与桌面 NavRail 一致用 lucide 线性图标，不再用 📋 emoji（用户 2026-09-20「日志图标好奇怪」）。 -->
             <div class="flex flex-col">
+              <!-- 跨群「我的任务」（ADR-0026 S2）：TabBar 固定 4 项，一级入口收进「我的」页。 -->
+              <button v-if="app.taskRedesignEnabled" class="flex items-center gap-3 px-4 py-3.5 text-left transition hover:bg-[var(--gosslan-list-hover)]" @click="app.openMyTasks()">
+                <Icon name="list-todo" class="h-5 w-5 text-[var(--gosslan-text-2)]" />
+                <span class="flex-1 text-body">{{ t("todo.myTasks.entry") }}</span>
+                <span v-if="chat.myTaskBadge > 0" class="text-caption tabular-nums text-[var(--gosslan-text-2)]">
+                  {{ chat.myTaskBadge }}
+                </span>
+              </button>
+              <div class="ml-12 h-px shrink-0 bg-[var(--gosslan-divider)]"></div>
               <button class="flex items-center gap-3 px-4 py-3.5 text-left transition hover:bg-[var(--gosslan-list-hover)]" @click="openSettings()">
                 <Icon name="settings" class="h-5 w-5 text-[var(--gosslan-text-2)]" />
                 <span class="flex-1 text-body">{{ t("nav.settings") }}</span>

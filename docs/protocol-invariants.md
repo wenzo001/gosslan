@@ -1149,6 +1149,13 @@ mesh 没有服务器也没有强制升级 ⇒ 混合版本是常态，不是边�
 "抹过就没了"的补救不在本条范围：要恢复就得另存一份按 id 的号，那是第二个事实来源，
 按 §十五 先不动。
 
+**2026-12-14 追加（ADR-0026）**：责任模型又加了五格 —— `owner_id` / `reviewer_ids` /
+`due_at` / `model` / `event`。它们走**同一条**“没带=沿用”规矩，且必须同时落在两个沿用实现里
+（前端 `carryAbsentTodoFields` / Rust `latest_todo_def`）；`model` 是“旧任务不迁移进待接手”的
+判据，`event` 只在最新一份没带时沿用上一条动作上下文。三态（缺失/明确清空/覆盖）的语义
+与 `related_on` / `tags` 一致，判据见 `src/utils/todos.test.ts` 的「责任模型字段」与
+`commands::tests::latest_todo_def_carries_responsibility_fields_and_model`。
+
 真实后果（写在这里是为了下次别把它当"界面小问题"）：类型回「普通任务」、优先级回「常规」
 （详情里那枚认领按钮跟着消失）、固定编号变成没号 —— 而**后端那份被抹平的 def 还是判权的输入**，
 所以症状会是"某些人忽然少了几个按钮"这种查不出根因的形状。

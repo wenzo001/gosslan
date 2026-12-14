@@ -38,6 +38,11 @@ import {
   TODO_PRIORITY_DEFAULT,
   TODO_STATUSES,
   TODO_STATUS_DEFAULT,
+  MAX_TODO_NOTE_CHARS,
+  TODO_ACTIONS,
+  TODO_EVENT_TYPES,
+  TODO_MAX_REVIEWERS,
+  TODO_MODEL_V2,
 } from "./todos.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -140,6 +145,26 @@ test("跨语言契约：任务状态表与 protocol.rs 的 TODO_STATUSES 一致"
   assert.deepEqual([...TODO_STATUSES], rust, "TS 与 Rust 的任务状态表必须一致");
 });
 
+/**
+ * 跨语言契约（ADR-0026）：责任模型的动作 / 事件 / 模型版本 / 两个上限也必须两侧同源。
+ *
+ * 漂移后果同样是静默的：前端按钮发出一个后端不认的动作 ⇒ “点下去什么都没发生”；
+ * 或事件类型对不上 ⇒ 收件人算不出来。全读源码比对，不手抄第二份表。
+ */
+test("跨语言契约：责任模型动作/事件/版本/上限与 protocol.rs 一致", () => {
+  assert.deepEqual([...TODO_ACTIONS], rustTableOf(protocolRs, "TODO_ACTIONS"));
+  assert.deepEqual([...TODO_EVENT_TYPES], rustTableOf(protocolRs, "TODO_EVENT_TYPES"));
+  assert.equal(TODO_MODEL_V2, rustStringOf(protocolRs, "TODO_MODEL_V2"));
+
+  const usizeOf = (name: string): number => {
+    const m = protocolRs.match(new RegExp(`pub const ${name}: usize = (\\d+);`));
+    assert.ok(m, `protocol.rs 里找不到 ${name} 的数字 ⇒ 判据失去落点`);
+    return Number(m[1]);
+  };
+  assert.equal(TODO_MAX_REVIEWERS, usizeOf("TODO_MAX_REVIEWERS"));
+  assert.equal(MAX_TODO_NOTE_CHARS, usizeOf("MAX_TODO_NOTE_LEN"));
+});
+
 /** 从 Rust 源码里取一张 `pub const NAME: [&str; N] = ["a", "b"];` 的表。 */
 function rustTableOf(src: string, name: string): string[] {
   const at = src.indexOf(`pub const ${name}`);
@@ -151,7 +176,7 @@ function rustTableOf(src: string, name: string): string[] {
 
 /** 取 `pub const NAME: &str = "x";` 里那个字面量。 */
 function rustStringOf(src: string, name: string): string {
-  const m = src.match(new RegExp(`pub const ${name}: &str = "([a-z_]+)"`));
+  const m = src.match(new RegExp(`pub const ${name}: &str = "([a-z0-9_]+)"`));
   assert.ok(m, `找不到 ${name} 的字面量 ⇒ 默认值这条判据失去落点`);
   return m[1];
 }

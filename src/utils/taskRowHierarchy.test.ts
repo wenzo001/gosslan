@@ -35,7 +35,8 @@ test("发起人与指派人的名字比标签更抢眼，且两档列表同一�
   // 分母是两档列表里的创建人/指派人名字，不是整个文件里的 font-medium：
   // 创建人保持主文本色，指派人逐人渲染并给「我」单独高亮。
   const strong = SRC.match(/<span class="font-medium text-\[var\(--gosslan-text\)\]">/g) ?? [];
-  assert.equal(strong.length, 2, `行内"创建人名字提到主文本色"该有 2 处（活动 + 已归档），实测 ${strong.length}`);
+  // ADR-0026 追加第 3 处：行内「负责人」的名字与创建人同级强调（活动行；已归档行沿用旧两处）。
+  assert.equal(strong.length, 3, `行内"创建人/负责人名字提到主文本色"该有 3 处（活动 2 + 负责人 1），实测 ${strong.length}`);
   const assigneeNames = SRC.match(/\{\{ memberProfile\(id\)\.name \}\}/g) ?? [];
   assert.equal(assigneeNames.length, 2, "指派人名字必须两档列表都逐人渲染，才能给「指派给我」单独高亮");
   assert.equal((SRC.match(/mention-token--self/g) ?? []).length >= 2, true, "两档列表都要保留「与我相关」高亮");

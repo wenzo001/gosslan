@@ -264,7 +264,7 @@ export const api = {
     title: string,
     body: string,
     convId: string,
-    opts?: { msgId?: string; sound?: boolean; actionLabel?: string },
+    opts?: { msgId?: string; todoId?: string; sound?: boolean; actionLabel?: string },
   ) => invoke<boolean>("notify_desktop", { title, body, convId, opts }),
   /** 设置页「发送测试通知」：成功返回平台说明，失败返回真实原因（供排障）。 */
   sendTestNotification: () => invoke<string>("send_test_notification"),
@@ -442,7 +442,8 @@ export const api = {
     invoke<MessageRecord>("send_group_announcement", { groupId, text }),
   /**
    * 新建群任务（任意成员）。`assignees` 至少一人且都得是群成员（后端校验）。
-   * 任务状态初始为「待办」，四态取值见 `utils/todos.ts` 的 `TODO_STATUSES`。
+   * 任务状态初始为「待办」，取值见 `utils/todos.ts` 的 `TODO_STATUSES`。
+   * `ownerId` / `reviewerIds` / `dueAt` 是 ADR-0026 的责任模型字段（可选）。
    */
   sendGroupTodo: (
     groupId: string,
@@ -456,6 +457,9 @@ export const api = {
     relatedOn?: string,
     tags?: string[],
     linkedFrom?: string,
+    ownerId?: string,
+    reviewerIds?: string[],
+    dueAt?: string,
   ) =>
     invoke<MessageRecord>("send_group_todo", {
       groupId,
@@ -469,6 +473,9 @@ export const api = {
       relatedOn: relatedOn ?? null,
       tags: tags ?? null,
       linkedFrom: linkedFrom ?? null,
+      ownerId: ownerId ?? null,
+      reviewerIds: reviewerIds ?? null,
+      dueAt: dueAt ?? null,
     }),
   /**
    * 任务详情回复（用户 2026-11-13）：任意群成员可回，独立事件消息（kind=todo_reply）。
@@ -497,10 +504,15 @@ export const api = {
     groupId: string,
     todoId: string,
     patch: {
-      title: string;
-      assignees: string[];
-      status: string;
-      deleted: boolean;
+      /**
+       * patch 语义（ADR-0026 §2）：`undefined` = 这次不改，后端沿用库里的最新定义。
+       * 不再要求调用方把整份定义（标题/指派人/状态）一起发过来 —— 那会让
+       * “A 改标题”覆盖“B 刚改的验收人”。
+       */
+      title?: string;
+      assignees?: string[];
+      status?: string;
+      deleted?: boolean;
       description?: string;
       images?: TodoImage[];
       /** 显式归档意图：`true` = 手动归档；`undefined` = 不改（保留库中原值）。 */
@@ -526,15 +538,26 @@ export const api = {
       relatedOn?: string;
       /** 标签：`undefined` = 不带这格（后端沿用库里）；`[]` = 明确清空；数组 = 覆盖。 */
       tags?: string[];
+      /** 责任模型动作（ADR-0026 §5）：`take/assign/change_due/block/decide/...`。 */
+      action?: string;
+      /** 主负责人：`undefined` = 不改；`""` = 明确清空；设备 id = 覆盖。 */
+      ownerId?: string;
+      /** 验收人：`undefined` = 不改；`[]` = 明确清空；数组 = 覆盖。 */
+      reviewerIds?: string[];
+      /** 截止日期（`YYYY-MM-DD`）：`undefined` = 不改；`""` = 明确清空；日期 = 覆盖。 */
+      dueAt?: string;
+      /** 动作原因/说明（按动作必填，见 ADR-0026 §5）。 */
+      eventNote?: string;
     },
   ) =>
     invoke<MessageRecord>("update_group_todo", {
       groupId,
       todoId,
-      title: patch.title,
-      assignees: patch.assignees,
-      status: patch.status,
-      deleted: patch.deleted,
+      // patch 语义：`?? null` 只把 undefined 折成"这次不带"，空串/空数组必须原样传。
+      title: patch.title ?? null,
+      assignees: patch.assignees ?? null,
+      status: patch.status ?? null,
+      deleted: patch.deleted ?? null,
       description: patch.description ?? null,
       images: patch.images ?? null,
       archived: patch.archived ?? null,
@@ -546,6 +569,11 @@ export const api = {
       relatedOn: patch.relatedOn ?? null,
       // 空数组必须原样传（= 明确清空）；`?? null` 只把 undefined 折成"不带这格"。
       tags: patch.tags ?? null,
+      action: patch.action ?? null,
+      ownerId: patch.ownerId ?? null,
+      reviewerIds: patch.reviewerIds ?? null,
+      dueAt: patch.dueAt ?? null,
+      eventNote: patch.eventNote ?? null,
     }),
   /**
    * 读某群的任务标签候选（历史下拉用）：后端已按 使用次数 → 最近使用 → 字典序 排好，
@@ -1254,6 +1282,8 @@ export interface NotificationClick {
   conv_id?: string;
   /** 强提醒才有：被提醒的原消息（点开后继续定位到它，不只是打开会话）。 */
   msg_id?: string;
+  /** 群任务责任事件才有：点击后落到这条任务（`todo_update` 是静默消息，按 msg_id 定位找不到）。 */
+  todo_id?: string;
 }
 
 export type EventHandlers = {

@@ -156,6 +156,21 @@ export const useAppStore = defineStore("app", () => {
   const notifyEnabled = ref<boolean>(true);
   /** 通知是否显示消息正文（隐私开关；默认显示）。 */
   const notifyShowContent = ref<boolean>(true);
+  /** 群任务截止提醒开关（ADR-0026 S5；默认开，与通知总开关分开）。 */
+  const todoReminderEnabled = ref<boolean>(true);
+  /**
+   * 责任模型新入口的**本机灰度开关**（S6；默认开）。
+   *
+   * 只控制本机的新入口（我的任务入口/角色字段/动作按钮/截止提醒），不删数据、不改协议：
+   * 关掉后界面回到旧式操作面，已写入的 v2 字段仍被读取（不会写坏）。
+   * 存在本地而不是设置表：灰度按设备放量，不要求跨端一致；也没必要为回滚动设置契约。
+   */
+  const TASK_REDESIGN_KEY = "gosslan.taskRedesign.v1";
+  const taskRedesignEnabled = ref<boolean>(storageGet(TASK_REDESIGN_KEY) !== "0");
+  function setTaskRedesignEnabled(v: boolean) {
+    taskRedesignEnabled.value = v;
+    storageSet(TASK_REDESIGN_KEY, v ? "1" : "0");
+  }
   /** 强提醒声音（默认开；系统静音/勿扰时由系统通知通道决定不响）。 */
   const remindSound = ref<boolean>(true);
   /** 强提醒振动（默认开；仅支持振动的平台生效）。 */
@@ -202,6 +217,11 @@ export const useAppStore = defineStore("app", () => {
 
   function setNotifyShowContent(v: boolean) {
     notifyShowContent.value = v;
+    void persistSettings();
+  }
+
+  function setTodoReminderEnabled(v: boolean) {
+    todoReminderEnabled.value = v;
     void persistSettings();
   }
 
@@ -350,6 +370,19 @@ export const useAppStore = defineStore("app", () => {
   }
   function closeTaskCenter() {
     taskCenterOpen.value = false;
+  }
+  /**
+   * 跨群「我的任务」面板开关（ADR-0026 S2）。
+   *
+   * 与 `taskCenterOpen` 同一形态：开关住 store，页脚、「我的」页与面板本体共用
+   * 同一个 pinia 实例；不另开第二个“看不见的开关”。
+   */
+  const myTasksOpen = ref(false);
+  function openMyTasks() {
+    myTasksOpen.value = true;
+  }
+  function closeMyTasks() {
+    myTasksOpen.value = false;
   }
   /**
    * **聊天视图此刻是否真的可见** —— 判已读/发已读回执的唯一判据。
@@ -678,6 +711,7 @@ export const useAppStore = defineStore("app", () => {
         appearanceMode: appearance.value,
         notifyEnabled: notifyEnabled.value,
         notifyShowContent: notifyShowContent.value,
+        todoReminderEnabled: todoReminderEnabled.value,
         remindSound: remindSound.value,
         remindVibrate: remindVibrate.value,
         groupDnd: JSON.stringify(groupDnd.value),
@@ -851,6 +885,7 @@ export const useAppStore = defineStore("app", () => {
       // 通知偏好（null = 未设置，按默认 true 处理）
       if (s.notifyEnabled != null) notifyEnabled.value = s.notifyEnabled;
       if (s.notifyShowContent != null) notifyShowContent.value = s.notifyShowContent;
+      if (s.todoReminderEnabled != null) todoReminderEnabled.value = s.todoReminderEnabled;
       if (s.remindSound != null) remindSound.value = s.remindSound;
       if (s.remindVibrate != null) remindVibrate.value = s.remindVibrate;
       if (has("groupDnd")) {
@@ -1107,6 +1142,7 @@ export const useAppStore = defineStore("app", () => {
     appearance.value = "system";
     notifyEnabled.value = true;
     notifyShowContent.value = true;
+    todoReminderEnabled.value = true;
     remindSound.value = true;
     remindVibrate.value = true;
     applyPreference("system");
@@ -1277,10 +1313,14 @@ export const useAppStore = defineStore("app", () => {
     setAppearance,
     notifyEnabled,
     notifyShowContent,
+    todoReminderEnabled,
+    taskRedesignEnabled,
     remindSound,
     remindVibrate,
     setNotifyEnabled,
     setNotifyShowContent,
+    setTodoReminderEnabled,
+    setTaskRedesignEnabled,
     setRemindSound,
     setRemindVibrate,
     groupDnd,
@@ -1306,6 +1346,9 @@ export const useAppStore = defineStore("app", () => {
     taskCenterOpen,
     openTaskCenter,
     closeTaskCenter,
+    myTasksOpen,
+    openMyTasks,
+    closeMyTasks,
     chatVisible,
     keyboardOpen,
     keyboardInset,

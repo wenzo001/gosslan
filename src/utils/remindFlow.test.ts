@@ -133,7 +133,7 @@ test("点击路由：桌面事件与移动端 actionPerformed 都把 msg_id 送�
   const store = read("stores/useChatStore.ts");
   assert.match(
     store,
-    /routeNotificationClick\(p\.type, p\.conv_id, p\.msg_id\)/,
+    /routeNotificationClick\(p\.type, p\.conv_id, p\.msg_id, p\.todo_id\)/,
     "桌面 notification-clicked 事件必须透传 msg_id",
   );
   assert.match(

@@ -385,6 +385,98 @@ export function isTodoStatus(v: unknown): v is TodoStatus {
 }
 
 /**
+ * 责任模型版本（ADR-0026）：`"v2"` = 新责任模型；`""` = 旧版任务。
+ *
+ * 与 Rust `protocol::TODO_MODEL_V2` 同值，由 `messageKinds.test.ts` 对账。
+ * 这个标记是“旧任务不进待接手”的判据：没有它就无法区分
+ * 「新任务故意不设负责人」与「旧任务本来就没有负责人」。
+ */
+export const TODO_MODEL_V2 = "v2";
+
+export function isTodoModel(v: unknown): v is "" | "v2" {
+  return v === "" || v === TODO_MODEL_V2;
+}
+
+/**
+ * 责任模型的**动作**白名单（ADR-0026 §5；与 Rust `TODO_ACTIONS` 同序同值）。
+ * 归档/还原仍走 `archived` 与状态字段，不在这张表里。
+ */
+export const TODO_ACTIONS = [
+  "take",
+  "assign",
+  "change_due",
+  "block",
+  "decide",
+  "submit_review",
+  "approve",
+  "reject",
+  "complete",
+  "close",
+  "reopen",
+] as const;
+export type TodoAction = (typeof TODO_ACTIONS)[number];
+
+export function isTodoAction(v: unknown): v is TodoAction {
+  return typeof v === "string" && (TODO_ACTIONS as readonly string[]).includes(v);
+}
+
+/**
+ * 任务事件类型（`TodoPayload.event.event_type`；与 Rust `TODO_EVENT_TYPES` 同序同值）。
+ * 事件由后端按动作生成，客户端只读。
+ */
+export const TODO_EVENT_TYPES = [
+  "taken",
+  "assigned",
+  "reassigned",
+  "due_changed",
+  "blocked",
+  "decided",
+  "review_requested",
+  "review_approved",
+  "review_rejected",
+  "completed",
+  "closed",
+  "reopened",
+] as const;
+export type TodoEventType = (typeof TODO_EVENT_TYPES)[number];
+
+export function isTodoEventType(v: unknown): v is TodoEventType {
+  return typeof v === "string" && (TODO_EVENT_TYPES as readonly string[]).includes(v);
+}
+
+/** 事件类型 → i18n key（操作记录/详情“当前事件”共用；组件不许自己拼文案）。 */
+export const TODO_EVENT_LABEL_KEY: Record<TodoEventType, string> = {
+  taken: "todo.event.taken",
+  assigned: "todo.event.assigned",
+  reassigned: "todo.event.reassigned",
+  due_changed: "todo.event.dueChanged",
+  blocked: "todo.event.blocked",
+  decided: "todo.event.decided",
+  review_requested: "todo.event.reviewRequested",
+  review_approved: "todo.event.reviewApproved",
+  review_rejected: "todo.event.reviewRejected",
+  completed: "todo.event.completed",
+  closed: "todo.event.closed",
+  reopened: "todo.event.reopened",
+};
+
+/** 一次动作原因/说明的上限（与 Rust `MAX_TODO_NOTE_LEN` 同值）。 */
+export const MAX_TODO_NOTE_CHARS = 200;
+
+/** 一条任务最多几个验收人（与 Rust `TODO_MAX_REVIEWERS` 同值；首期 UI 只放 1 位）。 */
+export const TODO_MAX_REVIEWERS = 10;
+
+/**
+ * 状态选择器里**可选**的档位（`overdue` 只作遗留只读展示，不再手选）。
+ *
+ * 为什么不直接从 `TODO_STATUSES` 删掉 `overdue`：它是旧数据的真实取值，
+ * 契约表（Rust/TS/消息折叠）都必须继续认识它；只是新建/编辑不再提供这一档。
+ */
+export const TODO_SELECTABLE_STATUSES: readonly TodoStatus[] = TODO_STATUSES.filter(
+  (s) => s !== "overdue",
+);
+
+/**
  * 关联时间是否合法：**严格的** `YYYY-MM-DD` 日历日（只到年月日，不存时分秒）。
  *
  * 与 Rust `protocol::todo_related_on_is_valid` 同一口径：拒绝 `2026-02-30` 这类"形状对、日子不存在"的值，
@@ -410,6 +502,26 @@ export interface TodoImage {
   size: number;
   sha256: string;
   subtype: string;
+}
+
+/**
+ * 最近一次**动作**的上下文（ADR-0026 §3）。
+ *
+ * 由后端按动作生成（客户端不能自报），只服务两件事：
+ * ① 通知收件人在“收到消息那一刻”确定发生了什么；② 详情里显示当前阶段的原因。
+ * `prev*` 只用于通知收件人计算（如“旧主负责人”），不参与折叠/展示/判权。
+ */
+export interface TodoEventCtx {
+  /**
+   * 这一次动作的唯一标识（后端生成）。
+   * 普通编辑会沿用事件（阶段/原因不因改标题消失），所以通知去重必须按它而不是按 msg_id。
+   */
+  actionId: string;
+  type: TodoEventType;
+  note: string;
+  prevOwnerId: string | null;
+  prevAssignees: string[];
+  prevReviewerIds: string[];
 }
 
 /**
@@ -487,6 +599,19 @@ export interface TodoItem {
    * 两条任务各自独立管理，这一格只是溯源指针；null = 无关联 / 旧载荷。
    */
   linkedFrom: string | null;
+  /**
+   * 主负责人（ADR-0026）：null = 没有主负责人；`model===""` 的旧任务不参与责任模型。
+   * 真人才可当负责人，`bot:` 假身份不参与（后端校验）。
+   */
+  ownerId: string | null;
+  /** 验收人（0 到多；首期 UI 最多 1 位）。非空 = 该任务需要验收。 */
+  reviewerIds: string[];
+  /** 截止日期（`YYYY-MM-DD` 日历日，与 `relatedOn` 同一口径）；null = 未填。 */
+  dueAt: string | null;
+  /** 责任模型版本：`"v2"` = 新模型；`""` = 旧版任务。 */
+  model: "" | "v2";
+  /** 最近一次动作的上下文；null = 还没发生过动作 / 旧载荷。 */
+  event: TodoEventCtx | null;
 }
 
 /** 任务行的时间展示：绝对时间与相对新旧都由同一个纯函数产出，组件只传时钟和翻译器。 */
@@ -569,6 +694,16 @@ interface TodoAbsent {
   tags: boolean;
   /** 载荷里没带 `linked_from`（老对端不认识这一格）⇒ 折叠时沿用已知来源，别把关联抹掉。 */
   linkedFrom: boolean;
+  /** 载荷里没带 `owner_id`（老对端不认识责任模型）⇒ 沿用已知主负责人。 */
+  ownerId: boolean;
+  /** 载荷里没带 `reviewer_ids` ⇒ 沿用已知验收人。 */
+  reviewerIds: boolean;
+  /** 载荷里没带 `due_at` ⇒ 沿用已知截止日。 */
+  dueAt: boolean;
+  /** 载荷里没带 `model` ⇒ 沿用已知责任模型版本。 */
+  model: boolean;
+  /** 载荷里没带 `event` ⇒ 沿用上一条动作上下文。 */
+  event: boolean;
 }
 
 /** 完成态超过该天数后自动归档（前端计算，见 `isEffectivelyArchived`）。 */
@@ -609,6 +744,79 @@ function readTodoLinkedFrom(v: unknown): { value: string | null; absent: boolean
   return { value: s, absent: false };
 }
 
+/**
+ * 读 `owner_id` 一格（ADR-0026）：三态同 `related_on`。
+ * 键不存在 → 没说（沿用）；null/空串 → 明确没有主负责人；非空串 → 主负责人。
+ */
+function readTodoOwner(v: unknown): { value: string | null; absent: boolean } {
+  if (v === undefined) return { value: null, absent: true };
+  if (v === null) return { value: null, absent: false };
+  if (typeof v !== "string") return { value: null, absent: true };
+  const s = v.trim();
+  if (s === "") return { value: null, absent: false };
+  return { value: s, absent: false };
+}
+
+/**
+ * 读 `reviewer_ids`：数组（含空数组）= 说过；键不存在/非数组 = 没说（沿用）。
+ * 归一：trim、丢空串、按首次出现顺序去重、按上限截断（与后端同一口径）。
+ */
+function readTodoReviewers(v: unknown): { value: string[]; absent: boolean } {
+  if (!Array.isArray(v)) return { value: [], absent: true };
+  const out: string[] = [];
+  for (const x of v) {
+    if (typeof x !== "string") continue;
+    const id = x.trim();
+    if (!id || out.includes(id)) continue;
+    out.push(id);
+    if (out.length >= TODO_MAX_REVIEWERS) break;
+  }
+  return { value: out, absent: false };
+}
+
+/** 读 `due_at`：与 `related_on` 同一口径（只认真实 `YYYY-MM-DD` 日历日）。 */
+function readTodoDueAt(v: unknown): { value: string | null; absent: boolean } {
+  if (v === undefined || v === null) return { value: null, absent: v === undefined };
+  if (typeof v !== "string") return { value: null, absent: true };
+  const s = v.trim();
+  if (s === "") return { value: null, absent: false };
+  if (isTodoRelatedOn(s)) return { value: s, absent: false };
+  return { value: null, absent: true };
+}
+
+/** 读 `model`：只认 `""` / `"v2"`；键缺失或未知值 = 没说（沿用 / 按旧版处理）。 */
+function readTodoModel(v: unknown): { value: "" | "v2"; absent: boolean } {
+  if (typeof v === "string" && isTodoModel(v)) return { value: v, absent: false };
+  return { value: "", absent: true };
+}
+
+/**
+ * 读 `event`：对象 + 合法事件类型才算“说过”；键缺失 = 沿用。
+ *
+ * 事件没有“明确清空”的动作（取消阻塞/决策/关闭都会写成新事件），所以 `null` 也按
+ * “没说”处理 —— 与 Rust `latest_todo_def` 同一口径，避免两端对 null 各判一套。
+ */
+function readTodoEvent(v: unknown): { value: TodoEventCtx | null; absent: boolean } {
+  if (!v || typeof v !== "object" || Array.isArray(v)) {
+    return { value: null, absent: true };
+  }
+  const o = v as Record<string, unknown>;
+  if (!isTodoEventType(o.event_type)) return { value: null, absent: true };
+  const strings = (x: unknown): string[] =>
+    Array.isArray(x) ? x.filter((y): y is string => typeof y === "string") : [];
+  return {
+    value: {
+      actionId: typeof o.action_id === "string" ? o.action_id : "",
+      type: o.event_type,
+      note: typeof o.note === "string" ? o.note : "",
+      prevOwnerId: typeof o.prev_owner_id === "string" && o.prev_owner_id ? o.prev_owner_id : null,
+      prevAssignees: strings(o.prev_assignees),
+      prevReviewerIds: strings(o.prev_reviewer_ids),
+    },
+    absent: false,
+  };
+}
+
 export function parseTodo(rec: MessageRecord): TodoDef | null {
   // 两种 kind 同构：`todo` = 创建（Card，会通知），`todo_update` = 改状态/改标题/删除
   // （Silent，不打扰全群）。它们同属一条 LWW 序列，所以折叠时一视同仁。
@@ -620,6 +828,11 @@ export function parseTodo(rec: MessageRecord): TodoDef | null {
     // 本端表达不了就等于没说，宁可沿用自己的已知值，也不要每来一份新载荷就回落默认值抖一次）。
     const related = readTodoRelatedOn(p.related_on);
     const linked = readTodoLinkedFrom(p.linked_from);
+    const owner = readTodoOwner(p.owner_id);
+    const reviewers = readTodoReviewers(p.reviewer_ids);
+    const due = readTodoDueAt(p.due_at);
+    const model = readTodoModel(p.model);
+    const event = readTodoEvent(p.event);
     // 键不存在 = 没说；数组（含空数组）= 说过（空数组就是明确清空）。非数组算没说。
     const tagsAbsent = !Array.isArray(p.tags);
     const absent: TodoAbsent = {
@@ -630,6 +843,11 @@ export function parseTodo(rec: MessageRecord): TodoDef | null {
       relatedOn: related.absent,
       tags: tagsAbsent,
       linkedFrom: linked.absent,
+      ownerId: owner.absent,
+      reviewerIds: reviewers.absent,
+      dueAt: due.absent,
+      model: model.absent,
+      event: event.absent,
     };
     return {
       todoId: p.todo_id,
@@ -663,6 +881,11 @@ export function parseTodo(rec: MessageRecord): TodoDef | null {
       relatedOn: related.value,
       tags: tagsAbsent ? [] : normalizeTodoTags(p.tags),
       linkedFrom: linked.value,
+      ownerId: owner.value,
+      reviewerIds: reviewers.value,
+      dueAt: due.value,
+      model: model.value,
+      event: event.value,
       doneAt: typeof p.done_at === "number" ? p.done_at : null,
       createdAt: null,
       seq: rec.seq,
@@ -686,7 +909,18 @@ export function carryAbsentTodoFields(prev: TodoDef, next: TodoDef): TodoDef {
   const a = next.absent;
   if (
     !a ||
-    (!a.priority && !a.category && !a.number && !a.customIcon && !a.relatedOn && !a.tags && !a.linkedFrom)
+    (!a.priority &&
+      !a.category &&
+      !a.number &&
+      !a.customIcon &&
+      !a.relatedOn &&
+      !a.tags &&
+      !a.linkedFrom &&
+      !a.ownerId &&
+      !a.reviewerIds &&
+      !a.dueAt &&
+      !a.model &&
+      !a.event)
   ) {
     return next;
   }
@@ -707,6 +941,12 @@ export function carryAbsentTodoFields(prev: TodoDef, next: TodoDef): TodoDef {
     // 关联来源同理：老对端不认识这一格 ⇒ 不许把"它是从哪条任务来的"抹成无关联。
     linkedFrom: a.linkedFrom ? prev.linkedFrom : next.linkedFrom,
     number: a.number ? prev.number : next.number,
+    // 责任模型五格同理（ADR-0026）：老对端结构体没有这些键，它改一次标题就会把它们抹掉。
+    ownerId: a.ownerId ? prev.ownerId : next.ownerId,
+    reviewerIds: a.reviewerIds ? prev.reviewerIds : next.reviewerIds,
+    dueAt: a.dueAt ? prev.dueAt : next.dueAt,
+    model: a.model ? prev.model : next.model,
+    event: a.event ? prev.event : next.event,
   };
 }
 
@@ -801,7 +1041,7 @@ export function foldTodos(records: MessageRecord[]): TodoItem[] {
       if (a.seq !== b.seq) return b.seq - a.seq; // 新的在前
       return a.msgId < b.msgId ? 1 : -1; // 同 seq 按 msg_id 比（与 newer 同规则）
     })
-    .map(({ todoId, title, assignees, status, creator, priority, category, customCategory, customIcon, description, images, archived, relatedOn, tags, linkedFrom, doneAt }) => ({
+    .map(({ todoId, title, assignees, status, creator, priority, category, customCategory, customIcon, description, images, archived, relatedOn, tags, linkedFrom, doneAt, ownerId, reviewerIds, dueAt, model, event }) => ({
       todoId,
       number: numbers.get(todoId) ?? 0,
       title,
@@ -821,6 +1061,11 @@ export function foldTodos(records: MessageRecord[]): TodoItem[] {
       tags,
       linkedFrom,
       doneAt,
+      ownerId,
+      reviewerIds,
+      dueAt,
+      model,
+      event,
       createdAt: created.get(todoId) ?? null,
     }));
 }
@@ -960,14 +1205,20 @@ export function autoArchiveDaysLeft(
  * `myId` 为空 ⇒ 直接返回空：身份还没就绪时不许点亮一个假数字。
  */
 export function openTodosForMe<
-  T extends Pick<TodoItem, "status" | "archived" | "doneAt" | "assignees" | "creator">,
+  T extends Pick<TodoItem, "status" | "archived" | "doneAt" | "assignees" | "creator"> & {
+    ownerId?: string | null;
+    reviewerIds?: string[];
+  },
 >(items: T[], myId: string, now: number = Date.now()): T[] {
   if (!myId) return [];
   return items.filter(
     (t) =>
       !isTodoTerminalStatus(t.status) &&
       !isEffectivelyArchived(t, now) &&
-      (t.assignees.includes(myId) || t.creator === myId),
+      (t.assignees.includes(myId) ||
+        t.creator === myId ||
+        t.ownerId === myId ||
+        (t.reviewerIds ?? []).includes(myId)),
   );
 }
 
@@ -1120,7 +1371,13 @@ export function todoCardConcernsMe(rec: MessageRecord, myId: string): boolean {
   if (!myId || rec.kind !== "todo") return true;
   const d = parseTodo(rec);
   if (!d) return true;
-  return d.creator === myId || todoMentionsMe(rec, myId);
+  // 责任模型（ADR-0026 S4）：负责人/验收人也属于“建卡通知”的相关人（即使不在 assignees 里）。
+  return (
+    d.creator === myId ||
+    todoMentionsMe(rec, myId) ||
+    d.ownerId === myId ||
+    d.reviewerIds.includes(myId)
+  );
 }
 
 // ---------------- 任务详情回复（用户 2026-11-13） ----------------
@@ -1227,7 +1484,13 @@ export function todoReplyConcernsMe(
   if (!r) return false;
   const todo = findTodo(r.todoId);
   if (!todo) return false; // 定义未知 / 未加载 ⇒ 抑制，不发全群
-  return todo.creator === myId || todo.assignees.includes(myId);
+  // 责任模型（ADR-0026 S4）：负责人 / 验收人同样会收到回复通知。
+  return (
+    todo.creator === myId ||
+    todo.assignees.includes(myId) ||
+    todo.ownerId === myId ||
+    todo.reviewerIds.includes(myId)
+  );
 }
 
 // ---------------- 操作记录（全员对这条任务的改动流水） ----------------
@@ -1245,6 +1508,11 @@ export type TodoHistoryChangeKind =
   | "status"
   | "priority"
   | "category"
+  | "owner"
+  | "reviewers_add"
+  | "reviewers_remove"
+  | "due"
+  | "event"
   | "assignees_add"
   | "assignees_remove"
   | "archived"
@@ -1261,6 +1529,8 @@ export interface TodoHistoryChange {
   toCustom?: string;
   /** 指派人变更：进出的成员 id（视图层用 nameOf 解析昵称）。 */
   ids?: string[];
+  /** 事件变更：原因/说明（`event.note`）。 */
+  note?: string;
 }
 
 export interface TodoHistoryEntry {
@@ -1302,7 +1572,9 @@ export function buildTodoHistory(todoId: string, records: MessageRecord[]): Todo
   let before: TodoDef | null = null;
   for (const cur of defs) {
     const changes: TodoHistoryChange[] = [];
-    const d = cur.d;
+    // 与 `foldTodos` 同一条“没带=沿用”规矩：旧端整份重建载荷时缺新字段，
+    // 不沿用的话流水会凭空伪造「负责人被清空/验收人被移除/截止日被清除」。
+    const d: TodoDef = before ? carryAbsentTodoFields(before, cur.d) : cur.d;
     if (before === null) {
       // 库里最早的一份：正常是 kind="todo" 的创建事件；历史裁剪导致只剩 update 时也按"创建"展示。
       changes.push({ kind: "created" });
@@ -1333,10 +1605,33 @@ export function buildTodoHistory(todoId: string, records: MessageRecord[]): Todo
       }
       // 闭包里 TS 不再保持 null 收窄 ⇒ 用局部常量（逻辑上进入 else 时 before 必非空）。
       const prevDef = before;
+      // 责任模型（ADR-0026）：负责人 / 验收人 / 截止日 / 动作事件都进流水。
+      if ((d.ownerId ?? "") !== (prevDef.ownerId ?? "")) {
+        changes.push({ kind: "owner", from: prevDef.ownerId ?? "", to: d.ownerId ?? "" });
+      }
+      const reviewersAdded = d.reviewerIds.filter((id) => !prevDef.reviewerIds.includes(id));
+      const reviewersRemoved = prevDef.reviewerIds.filter((id) => !d.reviewerIds.includes(id));
+      if (reviewersAdded.length) changes.push({ kind: "reviewers_add", ids: reviewersAdded });
+      if (reviewersRemoved.length) changes.push({ kind: "reviewers_remove", ids: reviewersRemoved });
+      if ((d.dueAt ?? "") !== (prevDef.dueAt ?? "")) {
+        changes.push({ kind: "due", from: prevDef.dueAt ?? "", to: d.dueAt ?? "" });
+      }
       const added = d.assignees.filter((a) => !prevDef.assignees.includes(a));
       const removed = prevDef.assignees.filter((a) => !d.assignees.includes(a));
       if (added.length) changes.push({ kind: "assignees_add", ids: added });
       if (removed.length) changes.push({ kind: "assignees_remove", ids: removed });
+      // 动作事件（接手/改派/验收/退回/阻塞/决策/关闭/重新打开）：类型或原因变化都记一条。
+      if (
+        d.event?.type !== prevDef.event?.type ||
+        (d.event?.note ?? "") !== (prevDef.event?.note ?? "")
+      ) {
+        changes.push({
+          kind: "event",
+          from: prevDef.event?.type ?? "",
+          to: d.event?.type ?? "",
+          note: d.event?.note ?? "",
+        });
+      }
       if (d.archived && !before.archived) changes.push({ kind: "archived" });
     }
     if (changes.length) {

@@ -8,6 +8,7 @@
 import Icon from "@/components/ui/Icon.vue";
 import { computed } from "vue";
 import { isTodoTerminalStatus, type TodoItem } from "@/utils/todos";
+import type { TodoActionPermissions } from "@/utils/todoStage";
 import { t } from "@/i18n";
 import { useCopyToast } from "@/composables/useCopyToast";
 import { todoCopyText } from "@/utils/todoCopy";
@@ -21,6 +22,8 @@ const props = defineProps<{
   canEditStructure: boolean;
   canEditAssignees: boolean;
   canDelete: boolean;
+  /** 责任模型动作门控（ADR-0026）；不传 = 不显示新动作（旧版任务/机器人任务）。 */
+  actionPerms?: TodoActionPermissions;
 }>();
 
 const emit = defineEmits<{
@@ -28,9 +31,16 @@ const emit = defineEmits<{
   (e: "restore"): void;
   (e: "edit"): void;
   (e: "remove"): void;
+  /** 责任模型动作（take/submit_review/approve/reject/block/decide/close/reopen/complete）。 */
+  (e: "action", action: string): void;
 }>();
 
 const canShowEdit = computed(() => props.canEditStructure || props.canEditAssignees);
+const perms = computed(() => props.actionPerms ?? null);
+/** 需要“原因”的动作由宿主弹输入框；这里只上抛动作名。 */
+function act(action: string) {
+  emit("action", action);
+}
 
 const copyWithToast = useCopyToast();
 
@@ -50,6 +60,90 @@ function copyTask() {
 
 <template>
   <div class="flex flex-wrap items-center gap-2">
+    <!-- 责任模型主操作（ADR-0026 S3）：每行/详情只亮当前阶段该做的那一个。
+         原因输入（阻塞/退回/关闭）由宿主弹框；这里的按钮只负责上抛动作名。 -->
+    <template v-if="perms">
+      <button
+        v-if="perms.take"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+        @click="act('take')"
+      >
+        {{ t("todo.action.take") }}
+      </button>
+      <button
+        v-if="perms.submitReview"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+        @click="act('submit_review')"
+      >
+        {{ t("todo.action.submitReview") }}
+      </button>
+      <button
+        v-if="perms.approve"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+        @click="act('approve')"
+      >
+        {{ t("todo.action.approve") }}
+      </button>
+      <button
+        v-if="perms.reject"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-danger)] px-3 py-1.5 text-body text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
+        @click="act('reject')"
+      >
+        {{ t("todo.action.reject") }}
+      </button>
+      <button
+        v-if="perms.decide"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+        @click="act('decide')"
+      >
+        {{ t("todo.action.decide") }}
+      </button>
+      <button
+        v-if="perms.block"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-body text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+        @click="act('block')"
+      >
+        {{ t("todo.action.block") }}
+      </button>
+      <button
+        v-if="perms.close"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-body text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+        @click="act('close')"
+      >
+        {{ t("todo.action.close") }}
+      </button>
+      <button
+        v-if="perms.changeDue"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-body text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+        @click="act('change_due')"
+      >
+        {{ t("todo.action.changeDue") }}
+      </button>
+      <button
+        v-if="perms.reopen && !archived"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-body text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+        @click="act('reopen')"
+      >
+        {{ t("todo.action.reopen") }}
+      </button>
+      <button
+        v-if="perms.complete"
+        type="button"
+        class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+        @click="act('complete')"
+      >
+        {{ t("todo.action.complete") }}
+      </button>
+    </template>
     <!-- 底部不再放「完成」按钮（用户 2026-11-04：展开任务后那个一键完成太容易误点）：
          改状态统一由字段区的状态胶囊下拉主动选择，那里已经带权限判断。 -->
     <!-- 进入终态（完成/做不了）之后**手动**归档。

@@ -198,7 +198,7 @@ test("桌面点通知只有一条路：不注册不存在的命令，也不许�
   // ② 精确链路必须在：Rust 事件 → onNotificationClicked → routeNotificationClick
   assert.match(
     store,
-    /onNotificationClicked: \(p\) => \{\s*routeNotificationClick\(p\.type, p\.conv_id, p\.msg_id\);/,
+    /onNotificationClicked: \(p\) => \{\s*routeNotificationClick\(p\.type, p\.conv_id, p\.msg_id, p\.todo_id\);/,
     "桌面精确点击链路被删了 —— 那才是真的『点通知跳会话』",
   );
   // ③ 不许出现第二条路由：没有候选机制、没有 focus 兜底

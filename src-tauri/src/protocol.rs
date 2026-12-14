@@ -1395,7 +1395,7 @@ pub struct TodoImage {
     pub subtype: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct TodoPayload {
     pub todo_id: String,
     pub title: String,
@@ -1492,6 +1492,72 @@ pub struct TodoPayload {
     /// 只在**创建**时由命令层校验"来源确是本群任务"后写入；更新一律沿用原值。
     #[serde(default)]
     pub linked_from: Option<String>,
+    /// 主负责人（0 或 1 人，用户 2026-12-14 拍板）：推进任务、确保下一步有人负责。
+    ///
+    /// `None` = 没有主负责人（新责任模型下即「待接手」）；`Some(id)` = 该设备负责
+    /// （真人才可当负责人，`bot:` 假身份不参与）。
+    /// `#[serde(default)]` ⇒ 旧载荷（键不存在）读出来是 `None`；读取端按“没带=沿用”
+    /// 保住已知值（见 `commands/group_files.rs::latest_todo_def` 与前端
+    /// `src/utils/todos.ts::carryAbsentTodoFields`，两处必须同批改）。
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    /// 验收人（0 到多；首期 UI 最多 1 人，字段保持数组以便后续放宽）。
+    ///
+    /// 非空 ⇒ 该任务需要验收；「待验收」由最近一次 `review_requested` 事件派生，
+    /// 不落独立状态（`status` 仍是五态）。显式空数组 `[]` = 明确清空；键不存在 = 沿用。
+    #[serde(default)]
+    pub reviewer_ids: Vec<String>,
+    /// 截止日期（可选）：只到年月日的**日历日**，形如 `YYYY-MM-DD`，与 `related_on`
+    /// 同一口径（不做时区换算）。`None` = 没填 / 已清空；键不存在 = 沿用。
+    ///
+    /// 与 `related_on`（关联时间）是两个概念：本字段才参与逾期派生与截止提醒。
+    #[serde(default)]
+    pub due_at: Option<String>,
+    /// 责任模型版本：`"v2"` = 新责任模型（`send_group_todo` 创建时写），
+    /// `""` = 旧版任务（无 `owner_id`/验收/阻塞语义）。
+    ///
+    /// 只在创建时由命令层写入、更新沿用；键不存在时读取端按旧版处理。
+    /// 这是“旧任务不迁移进待接手”的判据：没有它就无法区分
+    /// 「新任务故意不设负责人」与「旧任务本来就没有负责人」。
+    #[serde(default)]
+    pub model: String,
+    /// 最近一次**动作**的事件上下文（用户 2026-12-14：通知收件人要确定性的“发生了什么”）。
+    ///
+    /// 由命令层按动作生成，**不接受客户端自报**；普通编辑（改标题/描述/标签等）保留上一份。
+    /// `None` = 还没发生过动作 / 旧载荷。
+    #[serde(default)]
+    pub event: Option<TodoEventCtx>,
+}
+
+/// 任务动作的事件上下文（`TodoPayload.event`）。
+///
+/// 为什么把“这次发生了什么”写进定义里：通知收件人必须在**收到消息那一刻**就能算出来，
+/// 而客户端对比前后定义在离线补发/乱序/多端并发下不可靠（甚至拿不到前一份）。
+/// `prev_*` 只服务通知收件人计算（例如“旧主负责人”），**不参与**折叠、展示与判权。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct TodoEventCtx {
+    /// 这一次动作的**唯一标识**（后端生成 UUID）。
+    ///
+    /// 普通编辑会沿用上一条事件（阶段/原因不能因为改标题就消失），所以接收端不能只看
+    /// “载荷里有 event”就当成一次新动作 —— 通知必须按这个 id 去重（同一次动作经多条
+    /// 投递路径/多次普通编辑重放时只弹一次）。
+    #[serde(default)]
+    pub action_id: String,
+    /// 事件类型，取值见 [`TODO_EVENT_TYPES`]。
+    #[serde(default)]
+    pub event_type: String,
+    /// 原因/说明（延期、阻塞、退回、关闭必填；上限见 [`MAX_TODO_NOTE_LEN`]）。
+    #[serde(default)]
+    pub note: String,
+    /// 这次动作发生前的主负责人（通知“旧主负责人”用）。
+    #[serde(default)]
+    pub prev_owner_id: Option<String>,
+    /// 这次动作发生前的指派人名单（通知“被移出协作的人”用）。
+    #[serde(default)]
+    pub prev_assignees: Vec<String>,
+    /// 这次动作发生前的验收人名单（改派验收人时通知旧的用）。
+    #[serde(default)]
+    pub prev_reviewer_ids: Vec<String>,
 }
 
 /// 任务详情回复的单条长度上限（字符）。回复是轻量讨论，不是第二份描述。
@@ -1607,6 +1673,82 @@ pub fn todo_related_on_is_valid(s: &str) -> bool {
     };
     (1..=days_in_month).contains(&day)
 }
+
+/// 任务**责任模型**版本号：新责任模型（主负责人 / 验收人 / 阻塞 / 截止）写 `"v2"`。
+///
+/// 与前端 `src/utils/todos.ts::TODO_MODEL_V2` 必须同值；跨语言守卫见
+/// `src/utils/messageKinds.test.ts`。空串 = 旧版任务（ADR-0026）。
+pub const TODO_MODEL_V2: &str = "v2";
+
+/// 责任模型版本是否可接受（只认空串与 `"v2"`：未知值一律拒收，避免脏版本流进群里）。
+pub fn todo_model_is_valid(s: &str) -> bool {
+    s.is_empty() || s == TODO_MODEL_V2
+}
+
+/// 截止日期是否合法：与 `related_on` 同一条“严格日历日”口径（同一格语义，不另写一份校验）。
+pub fn todo_due_at_is_valid(s: &str) -> bool {
+    todo_related_on_is_valid(s)
+}
+
+/// 任务**动作**的取值表（ADR-0026 §5）：`update_group_todo` 的 `action` 参数只认这些。
+///
+/// 与前端 `src/utils/todos.ts::TODO_ACTIONS` 必须同序同值（跨语言守卫同上）；
+/// 归档/还原仍走原来的 `archived` / 状态字段，不在本表里。
+pub const TODO_ACTIONS: [&str; 11] = [
+    "take",
+    "assign",
+    "change_due",
+    "block",
+    "decide",
+    "submit_review",
+    "approve",
+    "reject",
+    "complete",
+    "close",
+    "reopen",
+];
+
+/// 动作取值是否合法（命令层校验用；未知动作一律拒收）。
+pub fn todo_action_is_valid(s: &str) -> bool {
+    TODO_ACTIONS.contains(&s)
+}
+
+/// 任务**事件**的取值表（`TodoPayload.event.event_type`）：只由命令层按动作生成。
+///
+/// 与前端 `src/utils/todos.ts::TODO_EVENT_TYPES` 必须同序同值（跨语言守卫同上）。
+pub const TODO_EVENT_TYPES: [&str; 12] = [
+    "taken",
+    "assigned",
+    "reassigned",
+    "due_changed",
+    "blocked",
+    "decided",
+    "review_requested",
+    "review_approved",
+    "review_rejected",
+    "completed",
+    "closed",
+    "reopened",
+];
+
+/// 事件类型是否合法。
+pub fn todo_event_type_is_valid(s: &str) -> bool {
+    TODO_EVENT_TYPES.contains(&s)
+}
+
+/// 一次动作的原因/说明上限（字符数）。原因是一句话，不是第二段描述。
+///
+/// 与前端 `src/utils/todos.ts::MAX_TODO_NOTE_CHARS` 同值（跨语言守卫同上）。
+pub const MAX_TODO_NOTE_LEN: usize = 200;
+
+/// 原因/说明是否合法（空串合法 = 该事件不要求原因；长度按字符数算）。
+pub fn todo_note_is_valid(s: &str) -> bool {
+    s.chars().count() <= MAX_TODO_NOTE_LEN
+}
+
+/// 一条任务最多几个验收人。首期 UI 只放 1 位，字段上限放宽到 10 便于后续产品决定，
+/// 但后端仍要有一个硬上限（与前端 `TODO_MAX_REVIEWERS` 同值）。
+pub const TODO_MAX_REVIEWERS: usize = 10;
 
 /// 任务优先级的**唯一取值表**（三档，用户 2026-09-29：只分三级、默认中等）。
 ///

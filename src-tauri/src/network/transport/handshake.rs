@@ -616,7 +616,13 @@ pub(crate) async fn apply_friend_request(state: &Arc<AppState>, req: PendingRequ
             extra,
             false,
             move || {
-                crate::notifications::on_notification_clicked(&click_app, "friend_request", None, None)
+                crate::notifications::on_notification_clicked(
+                    &click_app,
+                    "friend_request",
+                    None,
+                    None,
+                    None,
+                )
             },
         );
     } else {

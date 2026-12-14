@@ -172,7 +172,7 @@ history 选择、导航方向与 router 实例。这样路由契约可以在 Nod
 
 点系统通知必须**落在通知里那条消息所在的会话**。链路是三段，缺任何一段都会出现"先跳到对方、一秒后又跳回原来的群"：
 
-1. 后端 `notification-clicked` → `routeNotificationClick(type, convId, msgId)`（桌面与移动共用一份路由）；
+1. 后端 `notification-clicked` → `routeNotificationClick(type, convId, msgId, todoId)`（桌面与移动共用一份路由；`todoId` 用于任务通知直达任务详情）；
 2. `handleNotificationClick`：`focusWindow()` → `openConversation(convId)` → 定位 `msgId`；
 3. **显式导航**：store 够不到路由，所以经带载荷的 `openConversation` 事件交给布局层 `router.push('/chats/:id')`。
 

@@ -27,13 +27,15 @@ import {
   TODO_PRIORITIES,
   TODO_PRIORITY_LABEL_KEY,
   TODO_PRIORITY_PILL,
-  TODO_STATUSES,
+  TODO_SELECTABLE_STATUSES,
   TODO_STATUS_LABEL_KEY,
   TODO_STATUS_PILL,
   TODO_CUSTOM_ICON_DEFAULT,
+  TODO_EVENT_LABEL_KEY,
   MAX_TODO_REPLY_CHARS,
   type TodoCategory,
   type TodoCustomIcon,
+  type TodoEventType,
   type TodoHistoryChange,
   type TodoHistoryEntry,
   type TodoItem,
@@ -43,6 +45,7 @@ import {
 } from "@/utils/todos";
 import type { TodoTagCandidate } from "@/api";
 import { fmtTodoTime } from "@/utils/time";
+import { TODO_STAGE_LABEL_KEY, todoIsOverdue, todoStage } from "@/utils/todoStage";
 import { t } from "@/i18n";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
 import { useCopyToast } from "@/composables/useCopyToast";
@@ -110,7 +113,9 @@ function statusText(s: TodoStatus): string {
  * 文案走 i18n ⇒ 必须是 computed：写成模块级常量的话，用户在设置里切语言之后
  * 菜单里还是旧文案（这类"只有切换后才露出来"的破绽最难被查）。
  */
-const statusOptions = computed(() => TODO_STATUSES.map((s) => ({ value: s, label: statusText(s) })));
+const statusOptions = computed(() =>
+  TODO_SELECTABLE_STATUSES.map((s) => ({ value: s, label: statusText(s) })),
+);
 const priorityOptions = computed(() =>
   TODO_PRIORITIES.map((p) => ({ value: p, label: t(TODO_PRIORITY_LABEL_KEY[p]) })),
 );
@@ -147,7 +152,10 @@ const attrsSummary = computed(() => {
     ? props.item.tags.map((x) => `#${x}`).join(" ")
     : t("todo.attrNoTags");
   const dateText = props.item.relatedOn || t("todo.attrUnset");
-  return [categoryCurrent.value, dateText, tagsText].join(" · ");
+  const dueText = props.item.dueAt
+    ? t("todo.myTasks.due", { date: props.item.dueAt })
+    : "";
+  return [categoryCurrent.value, dateText, dueText, tagsText].filter(Boolean).join(" · ");
 });
 
 // ---------------- 操作记录（纯展示；diff 在 utils/todos.ts 的 buildTodoHistory） ----------------
@@ -184,6 +192,32 @@ function changeText(c: TodoHistoryChange): string {
       return t("todo.history.assigneesRemove", {
         names: (c.ids ?? []).map(nameOf).join(t("common.sep.list")),
       });
+    case "owner":
+      return t("todo.history.owner", {
+        from: c.from ? nameOf(c.from) : t("todo.ownerUnset"),
+        to: c.to ? nameOf(c.to) : t("todo.ownerUnset"),
+      });
+    case "reviewers_add":
+      return t("todo.history.reviewersAdd", {
+        names: (c.ids ?? []).map(nameOf).join(t("common.sep.list")),
+      });
+    case "reviewers_remove":
+      return t("todo.history.reviewersRemove", {
+        names: (c.ids ?? []).map(nameOf).join(t("common.sep.list")),
+      });
+    case "due":
+      return t("todo.history.due", {
+        from: c.from || t("todo.dueUnset"),
+        to: c.to || t("todo.dueUnset"),
+      });
+    case "event": {
+      const label = c.to
+        ? t(TODO_EVENT_LABEL_KEY[c.to as TodoEventType] ?? `?${c.to}`)
+        : "";
+      return c.note
+        ? t("todo.history.eventWithNote", { event: label, note: c.note })
+        : label;
+    }
     case "archived": return t("todo.history.archived");
     case "restored": return t("todo.history.restored");
     case "deleted": return t("todo.history.deleted");
@@ -392,8 +426,47 @@ function submitReply() {
           :key="id"
           class="ml-1 rounded-full px-1.5 py-0.5"
           :class="id === props.selfId ? 'mention-token--self' : 'bg-[var(--gosslan-hover)]'"
-        >{{ props.nameOf(id) }}</span>
+          >{{ props.nameOf(id) }}</span>
+        </div>
+      <!-- 责任模型（ADR-0026）：负责人 / 验收人 / 截止日 / 当前阶段。旧版任务没有这些语义，
+           只在详情里标一句「责任待确认」，不把它们塞进待接手/验收流程。 -->
+      <div v-if="item.model === 'v2'" class="flex flex-wrap items-baseline gap-x-2">
+        <span>{{ t("todo.stageLabel") }}</span>
+        <span class="font-medium text-[var(--gosslan-text)]">{{ t(TODO_STAGE_LABEL_KEY[todoStage(item)]) }}</span>
+        <span class="opacity-50">·</span>
+        <span>{{ t("todo.ownerLabel") }}</span>
+        <span class="font-medium text-[var(--gosslan-text)]">
+          {{ item.ownerId ? props.nameOf(item.ownerId) : t("todo.ownerUnset") }}
+        </span>
+        <template v-if="item.reviewerIds.length">
+          <span class="opacity-50">·</span>
+          <span>{{ t("todo.reviewersLabel") }}</span>
+          <span
+            v-for="id in item.reviewerIds"
+            :key="id"
+            class="font-medium text-[var(--gosslan-text)]"
+          >{{ props.nameOf(id) }}</span>
+        </template>
       </div>
+      <div v-if="item.dueAt" :class="todoIsOverdue(item) ? 'text-[var(--gosslan-danger-ink)]' : ''">
+        <span>{{ t("todo.dueLabel") }}</span>
+        <span class="font-medium tabular-nums">{{ item.dueAt }}</span>
+        <span v-if="todoIsOverdue(item)"> · {{ t("todo.myTasks.overdue") }}</span>
+      </div>
+      <div v-else-if="item.model === 'v2'" class="opacity-70">
+        {{ t("todo.dueLabel") }} {{ t("todo.dueUnset") }}
+      </div>
+      <div v-if="item.event" class="gosslan-selectable">
+        <span>{{ t("todo.currentEvent") }}</span>
+        <span class="font-medium text-[var(--gosslan-text)]">
+          {{ t(TODO_EVENT_LABEL_KEY[item.event.type]) }}
+        </span>
+        <span v-if="item.event.note"> · {{ item.event.note }}</span>
+      </div>
+      <div
+        v-if="item.model !== 'v2' && !item.ownerId"
+        class="opacity-70"
+      >{{ t("todo.legacyResponsibility") }}</div>
       <!-- 关联时间不在这里回显：它已经是上方可编辑属性（`TodoAttrDateField`），
            再抄一行只读文本会出现"同一条信息两个家"。 -->
     </div>

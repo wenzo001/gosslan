@@ -4,7 +4,7 @@
  * 职责边界：任务的**读**（`groupTodoRows` 由入口持有、这里只写）与**写**（发到后端并入账）；
  * 时间线渲染仍由 `messaging`/ChatWindow 承担。
  */
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { api } from "@/api";
 import { StaleGuard } from "@/utils/staleGuard";
 import { createSingleFlight } from "@/utils/singleFlight";
@@ -15,7 +15,13 @@ import {
   openTodosForMe,
   putTodoRows,
   type TodoImage,
+  type TodoItem,
 } from "@/utils/todos";
+import {
+  buildPersonalBuckets,
+  countPersonalActionItems,
+  type PersonalTodoItem,
+} from "@/utils/todoStage";
 import { detailText } from "@/composables/useErrorText";
 import { t } from "@/i18n";
 import type { MessageRecord } from "@/types";
@@ -29,6 +35,7 @@ export function createTodosModule(ctx: ChatContext) {
     activeConv,
     groupTodoRows,
     myDeviceId,
+    groups,
   } = ctx.state;
   const {
     refreshGroups,
@@ -42,6 +49,49 @@ export function createTodosModule(ctx: ChatContext) {
   /** 每个群「与我相关且未完成未归档」的任务数 —— 蓝色徽标的唯一数据源（用户 2026-09-26）。
    *  两处 UI（会话列表条目、聊天头的任务图标）都从这里取，**不在界面里各数一遍**。 */
   const openTodoByConv = ref<Record<string, number>>({});
+
+  /**
+   * 任务行 → 每群折叠结果（**唯一折叠口径**）。
+   *
+   * 为什么放在 store 而不是各界面各折一次：`foldTodos` 每次都要解析整段消息、
+   * carry 缺格、算编号；看板、个人任务、徽标各折一遍就是 O(界面数 × 行数)。
+   * 这里只按 `groupTodoRows` 的引用变化重算一次，消费者都读同一份。
+   */
+  const todoFolds = computed<Record<string, TodoItem[]>>(() => {
+    const out: Record<string, TodoItem[]> = {};
+    for (const [convId, rows] of Object.entries(groupTodoRows.value)) {
+      out[convId] = foldTodos(rows);
+    }
+    return out;
+  });
+
+  /**
+   * 跨群「我的任务」投影（ADR-0026 §4）：默认视图 + 徽标的**同一份**数据源。
+   *
+   * `memberGroupIds` 用当前群列表：已退出的群不再出现在待接手（防止信息泄漏），
+   * 但历史任务仍可在群看板里查（那是另一条路径）。
+   */
+  /** 所有群折叠后的任务（带 convId/groupId）—— 个人视图与截止提醒共用。 */
+  const personalTodoItems = computed<PersonalTodoItem[]>(() => {
+    const items: PersonalTodoItem[] = [];
+    for (const [convId, list] of Object.entries(todoFolds.value)) {
+      const groupId = convId.startsWith("group:") ? convId.slice("group:".length) : convId;
+      for (const item of list) items.push({ ...item, convId, groupId });
+    }
+    return items;
+  });
+
+  /** 跨群「我的任务」投影（ADR-0026 §4）：默认视图 + 徽标的**同一份**数据源。 */
+  const personalTodos = computed(() => {
+    return buildPersonalBuckets({
+      items: personalTodoItems.value,
+      myId: myDeviceId.value,
+      memberGroupIds: new Set(groups.value.map((g) => g.id)),
+    });
+  });
+
+  /** 入口徽标数字 = 默认视图里“需要我行动”的条目数（与列表同一份投影）。 */
+  const myTaskBadge = computed(() => countPersonalActionItems(personalTodos.value));
   /** 每个群「任务相关的消息行」（后端全表读）—— 看板 / 任务面板 / 成员面板的**唯一取数口**。
    *
    *  为什么必须有它，而不能再折 `chat.messages`：徽标早就走全表读，而三处界面折的是那份
@@ -289,6 +339,9 @@ export function createTodosModule(ctx: ChatContext) {
     relatedOn?: string,
     tags?: string[],
     linkedFrom?: string,
+    ownerId?: string,
+    reviewerIds?: string[],
+    dueAt?: string,
   ): Promise<MessageRecord> {
     const rec = await api.sendGroupTodo(
       groupId,
@@ -302,6 +355,9 @@ export function createTodosModule(ctx: ChatContext) {
       relatedOn,
       tags,
       linkedFrom,
+      ownerId,
+      reviewerIds,
+      dueAt,
     );
     enqueueMessage(rec);
     return rec;
@@ -343,6 +399,7 @@ export function createTodosModule(ctx: ChatContext) {
       tags?: string[];
     },
     patch: Partial<{
+      /** patch 语义（ADR-0026 §2）：不传 = 这次不改，后端沿用库里的最新定义。 */
       title: string;
       assignees: string[];
       status: string;
@@ -366,15 +423,27 @@ export function createTodosModule(ctx: ChatContext) {
       relatedOn: string;
       /** 任务标签：不传 = 沿用 item 里的当前值；显式 `[]` = 明确清空。 */
       tags: string[];
+      /** 责任模型动作（ADR-0026 §5）；普通编辑不传。 */
+      action: string;
+      /** 主负责人：不传 = 不改；`""` = 明确清空；设备 id = 覆盖。 */
+      ownerId: string;
+      /** 验收人：不传 = 不改；`[]` = 明确清空；数组 = 覆盖。 */
+      reviewerIds: string[];
+      /** 截止日期：不传 = 不改；`""` = 明确清空；`YYYY-MM-DD` = 覆盖。 */
+      dueAt: string;
+      /** 动作原因/说明（按动作必填）。 */
+      eventNote: string;
     }> = {},
   ) {
     const rec = await api.updateGroupTodo(groupId, item.todoId, {
-      title: patch.title ?? item.title,
-      assignees: patch.assignees ?? item.assignees,
-      status: patch.status ?? item.status,
-      deleted: patch.deleted ?? false,
-      description: patch.description ?? item.description,
-      images: patch.images ?? item.images,
+      // ⚠️ patch 语义：**不要**在这里回落到 item 的整份值 —— 那正是“改标题覆盖另一端
+      // 刚写的验收人”的根因。没传就是 undefined，后端会沿用库里的最新定义。
+      title: patch.title,
+      assignees: patch.assignees,
+      status: patch.status,
+      deleted: patch.deleted,
+      description: patch.description,
+      images: patch.images,
       archived: patch.archived,
       priority: patch.priority,
       // category 曾被**漏在这一行之外**：patch 类型里声明了它、api 也收它、后端也存它，
@@ -385,11 +454,14 @@ export function createTodosModule(ctx: ChatContext) {
       // 与上面那条注释同一个坑的另一格：`custom_icon` 声明了却没转发 ⇒
       // 选完图标弹「已更新」而库里一字未动。键集合由 storeContract 那条判据对账。
       customIcon: patch.customIcon,
-      // 关联时间：不传 patch 就沿用 item 里的当前值；显式 `""` 才是"清空"。
-      // 别用 `??` —— 它会把空串当成"没传"，用户就永远删不掉日期。
-      relatedOn: patch.relatedOn !== undefined ? patch.relatedOn : (item.relatedOn ?? undefined),
-      // 标签同理：空数组是"明确清空"，不能折成 undefined（否则用户永远删不干净）。
-      tags: patch.tags !== undefined ? patch.tags : (item.tags ?? []),
+      // 空串/空数组是“明确清空”，不能折成 undefined（否则用户永远删不干净）。
+      relatedOn: patch.relatedOn,
+      tags: patch.tags,
+      action: patch.action,
+      ownerId: patch.ownerId,
+      reviewerIds: patch.reviewerIds,
+      dueAt: patch.dueAt,
+      eventNote: patch.eventNote,
     });
     enqueueMessage(rec);
   }
@@ -405,6 +477,11 @@ export function createTodosModule(ctx: ChatContext) {
 
   return {
     openTodoByConv,
+    /** 跨群「我的任务」投影 + 入口徽标（ADR-0026；与群看板共用 `todoFolds` 折叠）。 */
+    personalTodos,
+    personalTodoItems,
+    myTaskBadge,
+    todoFolds,
     groupTodoRowsErrors,
     clearGroupTodoRowsErrors,
     refreshOpenTodos,

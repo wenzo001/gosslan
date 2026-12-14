@@ -497,7 +497,7 @@ export const useChatStore = defineStore("chat", () => {
   Object.assign(apiRegistry, groupsModule);
   const mediaModule = createMediaModule(ctx);
   Object.assign(apiRegistry, mediaModule);
-  const { maybeNotify, ensureRemindChannel, handleIncomingNudge, handleIncomingRemind, routeNotificationClick, shakeSignal, nudgeNotice, notifMap, cancelNotificationTimers, subscribeTrayEvents, subscribeBotEvents } = notificationsModule;
+  const { maybeNotify, ensureRemindChannel, handleIncomingNudge, handleIncomingRemind, routeNotificationClick, startTodoReminders, taskDiag, shakeSignal, nudgeNotice, notifMap, cancelNotificationTimers, subscribeTrayEvents, subscribeBotEvents } = notificationsModule;
   // 托盘图标被点 ⇒ 跳第一条未读（用户 2026-11-16）。订阅在 store 初始化时做一次。
   void subscribeTrayEvents();
   // 后台轮询取到机器人消息 ⇒ 系统通知（只给摘要，不放正文）。
@@ -505,7 +505,7 @@ export const useChatStore = defineStore("chat", () => {
   const { refreshUpdaterStatus, markResending, refreshTransfers, scheduleTransfersRepair, cancelTransfersRepairTimer } = taskCenterModule;
   const { convIdOfMessage, flushNow, enqueueMessage, send, resend, sendReminder, shakeConversation, confirmReminder, recallMessage, setMessageRender, getRenderLang, sendReaction, sendDmReaction, deleteMessages, onMessageRecalled, onMessageRenderChanged, PENDING_ACKS_MAX, getPending, pendingAcks } = messagingModule;
   const { refreshConversations, refreshGroups, resetAfterDataCleared, clearAllData, sendReadReceipt, chatViewerLooking, groupReaderIds, unreadJump, locateRequest, clearLocateRequest, locateInLoaded, locateMessageInConv, openConversation, loadMessages, refreshGroupDeliveries, clearHistoryError, loadMoreMessages, onGroupRead, onGroupHistoryProgress, syncGroupHistoryNow, cancelGroupHistory, deleteConversation, setConversationPinned, historyLoadErrors } = conversationsModule;
-  const { openTodoByConv, groupTodoRowsErrors, ensureGroupTodoRows, refreshOpenTodos, todosLoadedOnce, loadGroupTodos, watchGroupTodos, createTodo, updateTodo, sendTodoReply, pinMessage } = todosModule;
+  const { openTodoByConv, personalTodos, personalTodoItems, myTaskBadge, todoFolds, groupTodoRowsErrors, ensureGroupTodoRows, refreshOpenTodos, todosLoadedOnce, loadGroupTodos, watchGroupTodos, createTodo, updateTodo, sendTodoReply, pinMessage } = todosModule;
   const { refreshPeers, searchNearbyPeers, refreshFriends, refreshPending, refreshOutgoingRequests, refreshKeyRotations, syncFriendKeys, sendFriendRequest, cancelFriendRequest, removeOutgoingRequest, respondRequest, removeFriend, favorites, refreshFavorites, addFavorite, removeFavorite, addFavorites } = contactsModule;
   const { activeAnnouncements, publishAnnouncement, refreshAnnouncements, deleteAnnouncement, createGroup, renameGroup, addGroupMember, removeGroupMember, appointAdmin, removeAdmin, transferGroupCreator, leaveGroup, handleSelfRemovedFromGroup } = groupsModule;
   const { sendFileTo, sendGroupFileTo, sendStickerTo, forwardStickerTo, sendImage, stalledTransfers, isTransferStalled, transferStallReason, setTransferStalled, onFileStalled, updateTransferProgress, onFileDone, onGroupFileLog, onFileFailed, groupFileDiag } = mediaModule;
@@ -853,7 +853,7 @@ export const useChatStore = defineStore("chat", () => {
       onGroupFileLog,
       // 桌面端「点了系统通知」：后端已经唤起主窗口，这里只切界面（见 routeNotificationClick）。
       onNotificationClicked: (p) => {
-        routeNotificationClick(p.type, p.conv_id, p.msg_id);
+        routeNotificationClick(p.type, p.conv_id, p.msg_id, p.todo_id);
       },
       });
       for (const f of fns) scope.onDispose(f);
@@ -903,6 +903,16 @@ export const useChatStore = defineStore("chat", () => {
       console.error("[chat] 启动提及恢复失败：保留实时事件降级状态", e);
     }
     initialized.value = true;
+
+    // 群任务截止提醒（ADR-0026 S5）：进程存活期定时 + 启动补偿；去重状态住本机。
+    // 边界已与产品确认：不写 Android 原生调度（进程被杀后靠下次启动补偿）。
+    scope.onDispose(
+      startTodoReminders(
+        () => personalTodoItems.value,
+        (groupId) =>
+          groups.value.find((g) => g.id === groupId)?.name || t("todo.myTasks.unknownGroup"),
+      ),
+    );
 
     // 移动端注册通知动作类别（「标记已读」按钮）。桌面端无此能力（Web Notification 不支持按钮），
     // 命令也不存在，故只对移动端调用。语言切换后按钮文案不随动（原生注册一次），可接受。
@@ -975,8 +985,9 @@ export const useChatStore = defineStore("chat", () => {
       if (!convId && raw.extra?.conv_id) convId = String(raw.extra.conv_id);
       // 强提醒通知：点击后还要定位到原消息（extra 由后端组通知时带上）
       const msgId = raw.extra?.msg_id != null ? String(raw.extra.msg_id) : undefined;
+      const todoId = raw.extra?.todo_id != null ? String(raw.extra.todo_id) : undefined;
       if (id != null) notifMap.delete(id);
-      routeNotificationClick(extraType, convId, msgId);
+      routeNotificationClick(extraType, convId, msgId, todoId);
     }).then((listener) => {
       // `onAction` 返回的是 PluginListener 对象（要显式 `unregister()`），
       // 之前那句 `void onAction(...)` 把返回值直接丢了 —— 回调永久挂在插件上。
@@ -1084,6 +1095,13 @@ export const useChatStore = defineStore("chat", () => {
     cancelGroupHistory,
     /** 群 → 「与我相关的未完成任务」数（蓝色徽标的数据源，判定见 `utils/todos::openTodosForMe`） */
     openTodoByConv,
+    /** 跨群「我的任务」投影（默认视图与入口徽标同一份数据源，ADR-0026）。 */
+    personalTodos,
+    myTaskBadge,
+    /** S6 灰度观测：任务事件通知/截止提醒的本轮计数（诊断面板展示，重启清零）。 */
+    taskDiag,
+    /** 每群折叠结果（`foldTodos` 的唯一家；看板/个人任务共用）。 */
+    todoFolds,
     groupTodoRows,
     groupTodoRowsErrors,
     ensureGroupTodoRows,

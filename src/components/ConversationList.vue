@@ -1214,6 +1214,26 @@ useEventListener(document, "click", closeFriendMenu);
            桌面与移动共用这一个落点；「关于」里那份保留）。
            ⚠️ 版本号必须是**纯展示**：`pointer-events-none` ⇒ 不吃点击，也绝不包成「关于」的入口。 -->
       <div class="conv-footer-row flex items-center gap-2">
+        <!-- 跨群「我的任务」（ADR-0026 S2）：与「任务中心（传输队列）」并列的页脚入口。
+             移动端 TabBar 固定 4 项，所以入口放这里 + 「我的」页菜单；徽标与面板读同一份投影。 -->
+        <button
+          v-if="app.taskRedesignEnabled"
+          type="button"
+          data-my-tasks-entry
+          class="tap-safe flex h-[42px] shrink-0 items-center gap-1.5 px-2 text-left transition hover:bg-[var(--gosslan-list-hover)]"
+          :aria-label="chat.myTaskBadge > 0 ? t('todo.myTasks.badge', { n: chat.myTaskBadge }) : t('todo.myTasks.entry')"
+          :title="chat.myTaskBadge > 0 ? t('todo.myTasks.badge', { n: chat.myTaskBadge }) : t('todo.myTasks.entry')"
+          @click="app.openMyTasks"
+        >
+          <Icon name="list-todo" class="h-4 w-4 shrink-0" />
+          <span class="hidden font-medium desktop:inline">{{ t("todo.myTasks.entry") }}</span>
+          <span
+            v-if="chat.myTaskBadge > 0"
+            class="shrink-0 text-caption font-semibold tabular-nums text-[var(--gosslan-text)]"
+          >
+            {{ chat.myTaskBadge }}
+          </span>
+        </button>
         <button
           type="button"
           data-task-entry

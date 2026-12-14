@@ -3,7 +3,14 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { OPEN_CONVERSATION, emitOpenConversation, onOpenConversation } from "./appActions.ts";
+import {
+  OPEN_CONVERSATION,
+  OPEN_TASK,
+  emitOpenConversation,
+  emitOpenTask,
+  onOpenConversation,
+  onOpenTask,
+} from "./appActions.ts";
 
 /**
  * 通知点击的落点（用户 2026-12-01，Windows 实测）：
@@ -29,6 +36,16 @@ test("带载荷的导航总线：emit / on 成对，且载荷含 convId + msgId"
   emitOpenConversation("carol", ""); // 解绑之后不该再收到
   assert.deepEqual(seen, [{ convId: "bob", msgId: "m1" }], "订阅必须收到一次载荷，解绑后为零");
   assert.equal(OPEN_CONVERSATION, "open-conversation");
+});
+
+test("任务通知点击：独立的 open-task 载荷总线（convId + todoId）", () => {
+  const seen: unknown[] = [];
+  const off = onOpenTask((p) => seen.push(p));
+  emitOpenTask({ convId: "group:g1", todoId: "todo-1" });
+  off();
+  emitOpenTask({ convId: "group:g1", todoId: "todo-2" });
+  assert.deepEqual(seen, [{ convId: "group:g1", todoId: "todo-1" }]);
+  assert.equal(OPEN_TASK, "gosslan:open-task");
 });
 
 test("通知点击：openConversation 之后必须 emit 显式导航", () => {

@@ -61,6 +61,17 @@ async function sendTestNotification() {
         @update:model-value="app.setNotifyShowContent"
       />
     </SettingsRow>
+    <SettingsRow
+      :label="t('settings.notify.todoReminder')"
+      :description="t('settings.notify.todoReminder.desc')"
+    >
+      <SettingsToggle
+        :label="t('settings.notify.todoReminder')"
+        :model-value="app.todoReminderEnabled"
+        :disabled="!app.notifyEnabled"
+        @update:model-value="app.setTodoReminderEnabled"
+      />
+    </SettingsRow>
     <SettingsRow :label="t('settings.notify.remindSound')" :description="t('settings.notify.remindSound.desc')">
       <SettingsToggle
         :label="t('settings.notify.remindSound')"

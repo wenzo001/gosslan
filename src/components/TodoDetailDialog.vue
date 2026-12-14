@@ -23,6 +23,7 @@ import {
 } from "@/utils/todos";
 import type { TodoTagCandidate } from "@/api";
 import { t } from "@/i18n";
+import type { TodoActionPermissions } from "@/utils/todoStage";
 
 const props = defineProps<{
   open: boolean;
@@ -85,6 +86,8 @@ const props = defineProps<{
   selfId?: string;
   linkedFromTodo?: TodoItem | null;
   linkedToTodos?: TodoItem[];
+  /** 责任模型动作门控（ADR-0026）；由看板按阶段 × 角色算好传入。 */
+  actionPerms?: TodoActionPermissions;
 }>();
 
 const emit = defineEmits<{
@@ -109,6 +112,8 @@ const emit = defineEmits<{
   (e: "reply", text: string, parentReplyId: string | undefined, ack: (ok: boolean) => void): void;
   (e: "open-linked", todoId: string): void;
   (e: "create-linked"): void;
+  /** 责任模型动作（take/submit_review/approve/reject/block/decide/close/reopen/complete）。 */
+  (e: "action", action: string): void;
 }>();
 
 const preview = useImagePreviewStore();
@@ -205,10 +210,12 @@ const fullCode = computed(() =>
           :can-edit-structure="canEditStructure"
           :can-edit-assignees="canEditAssignees"
           :can-delete="canDelete"
+          :action-perms="actionPerms"
           @archive="emit('archive')"
           @restore="emit('restore')"
           @edit="emit('edit')"
           @remove="emit('remove')"
+          @action="(action: string) => emit('action', action)"
         />
       </div>
     </template>

@@ -52,6 +52,12 @@ export function todoFixturePayload(deviceId, over = {}) {
     tags: [],
     // 关联来源任务：生产侧没关联时写的就是 `null`（`Option<String>`），与 `related_on` 同理。
     linked_from: null,
+    // ADR-0026 责任模型字段：生产侧新建时写 `model:"v2"`、其余三格为空（探针读编号角标，与它们无关）。
+    owner_id: null,
+    reviewer_ids: [],
+    due_at: null,
+    model: "v2",
+    event: null,
     ...over,
   };
 }

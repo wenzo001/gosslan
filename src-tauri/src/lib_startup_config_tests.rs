@@ -1055,8 +1055,8 @@ fn settings_writes_go_through_the_named_code_helper() {
     let src = concat!(include_str!("commands/settings.rs"), include_str!("commands/data_cleanup.rs"));
     assert_eq!(
         src.matches("persist_setting(").count(),
-        15,
-        "写设置的调用点数变了（含定义应为 15：移除 ambient/reduced-transparency 两项，新增 group-dnd 一项）⇒ 本判据分母要跟着改"
+        16,
+        "写设置的调用点数变了（含定义应为 16：新增群任务截止提醒开关）⇒ 本判据分母要跟着改"
     );
     assert_eq!(
         src.matches("remove_setting(").count(),

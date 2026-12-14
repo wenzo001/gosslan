@@ -18,6 +18,10 @@ pub struct Settings {
     pub notify_enabled: Option<bool>,
     /// 通知是否显示消息正文（隐私：关掉后只显示"收到新消息"，锁屏/通知中心不泄内容）。
     pub notify_show_content: Option<bool>,
+    /// 群任务截止提醒（ADR-0026 S5；缺省视为开启）。
+    ///
+    /// 与通知总开关分开：用户可能只想关掉任务到期提醒，而保留聊天消息通知。
+    pub todo_reminder_enabled: Option<bool>,
     /// 强提醒到达时是否播放系统通知声音（缺省开）。声音由**操作系统通知通道**播放，
     /// 因此系统静音 / 勿扰 / 通知关闭时天然不响，应用不另造播放器。
     pub remind_sound: Option<bool>,
@@ -46,13 +50,14 @@ pub struct Settings {
 
 /// e2ee_enabled 键保留在 reset 链中仅为清理 v0.10.0 及更早版本的残留值；
 /// v0.11.0 起 E2EE 恒开、不可关闭，该键不再被读写。
-pub(crate) const SETTINGS_KEYS: [&str; 16] = [
+pub(crate) const SETTINGS_KEYS: [&str; 17] = [
     "theme_color",
     "font_family",
     "dark_mode",
     "appearance_mode",
     "notify_enabled",
     "notify_show_content",
+    "todo_reminder_enabled",
     "remind_sound",
     "remind_vibrate",
     "group_dnd",
@@ -111,6 +116,13 @@ pub fn settings_patch_values(db: &rusqlite::Connection, changed: &[&str]) -> ser
                 map.insert(
                     key.to_string(),
                     json!(db::get_config_bool(db, "notify_show_content", true)),
+                );
+            }
+            // 任务截止提醒同样缺省开（与 get_settings 同口径）。
+            "todoReminderEnabled" => {
+                map.insert(
+                    key.to_string(),
+                    json!(db::get_config_bool(db, "todo_reminder_enabled", true)),
                 );
             }
             // 强提醒声音/振动缺省也是**开**（与 get_settings 同口径）
@@ -294,6 +306,32 @@ mod group_dnd_tests {
     }
 }
 
+/// ADR-0026 S5：截止提醒开关的默认值与“恢复默认会清掉它”必须在同一张表里。
+#[cfg(test)]
+mod todo_reminder_setting_tests {
+    use super::*;
+
+    #[test]
+    fn todo_reminder_defaults_on_and_is_cleared_by_reset() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        // 没设置过 ⇒ 默认开（与 get_settings 的 `.or(Some(true))` 同口径）。
+        assert!(crate::db::get_config_bool(&conn, "todo_reminder_enabled", true));
+        assert!(
+            SETTINGS_KEYS.contains(&"todo_reminder_enabled"),
+            "恢复默认会按 SETTINGS_KEYS 逐键删除；漏了它就会留下旧偏好"
+        );
+        // 设置成 0 ⇒ 读回 false（直接插表，避免与“设置写入必须走 persist_setting”的判据冲突）。
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('todo_reminder_enabled', '0')",
+            [],
+        )
+        .unwrap();
+        assert!(!crate::db::get_config_bool(&conn, "todo_reminder_enabled", true));
+    }
+}
+
 #[tauri::command(async)]
 pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Settings, String> {
     let s = state.inner().clone();
@@ -308,6 +346,8 @@ pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Settings, S
             // 通知默认开启、默认显示正文：缺省时按 `Some(true)`，旧记录与未设置都能有合理行为。
             notify_enabled: db::get_config_bool_opt(&dbc, "notify_enabled").or(Some(true)),
             notify_show_content: db::get_config_bool_opt(&dbc, "notify_show_content").or(Some(true)),
+            todo_reminder_enabled: db::get_config_bool_opt(&dbc, "todo_reminder_enabled")
+                .or(Some(true)),
             remind_sound: db::get_config_bool_opt(&dbc, "remind_sound").or(Some(true)),
             remind_vibrate: db::get_config_bool_opt(&dbc, "remind_vibrate").or(Some(true)),
             group_dnd: db::get_setting(&dbc, "group_dnd"),
@@ -400,6 +440,15 @@ pub async fn save_settings(
         if let Some(v) = settings.notify_show_content {
             persist_setting(&s, &dbc, "notify_show_content", if v { "1" } else { "0" })?;
             changed.push("notifyShowContent");
+        }
+        if let Some(v) = settings.todo_reminder_enabled {
+            persist_setting(
+                &s,
+                &dbc,
+                "todo_reminder_enabled",
+                if v { "1" } else { "0" },
+            )?;
+            changed.push("todoReminderEnabled");
         }
         if let Some(v) = settings.remind_sound {
             persist_setting(&s, &dbc, "remind_sound", if v { "1" } else { "0" })?;

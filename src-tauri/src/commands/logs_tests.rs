@@ -1116,6 +1116,7 @@ mod tests {
             related_on: None,
             tags: vec![],
             linked_from: None,
+            ..Default::default()
         };
         let insert = |msg_id: &str, seq: i64, p: &TodoPayload| {
             conn.execute(
@@ -1280,6 +1281,66 @@ mod tests {
     /// · 归档：任何**群成员**都可以（用户 2026-09-24「群里所有人都可以归档」）
     /// 旧载荷（**没有** `category` 这一格）必须解析成「普通任务」，且重新序列化时要带上它。
     ///
+    /// ADR-0026：责任模型五格也必须走“没带=沿用”。
+    ///
+    /// 这是老客户端兼容的第二道闸（第一道在前端 `carryAbsentTodoFields`）：旧结构体
+    /// 没有这些键，它改一次标题就会把它们从载荷里整片抹掉；服务端判权又读这份 def
+    /// ⇒ 不沿用会变成“某些人忽然少了几个按钮 / 主负责人消失”。
+    #[test]
+    fn latest_todo_def_carries_responsibility_fields_and_model() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
+        let conv = "group:g1";
+        let insert = |msg_id: &str, kind: &str, seq: i64, content: &str| {
+            conn.execute(
+                "INSERT INTO messages (msg_id, conv_id, sender_id, receiver_id, kind, content, ts, seq, status) \
+                 VALUES (?1, ?2, 'alice', 'bob', ?3, ?4, 0, ?5, 'sent')",
+                rusqlite::params![msg_id, conv, kind, content, seq],
+            )
+            .unwrap();
+        };
+        insert(
+            "m1",
+            "todo",
+            1,
+            r#"{"todo_id":"t2","title":"x","assignees":["alice"],"status":"doing","creator":"alice",
+               "model":"v2","owner_id":"alice","reviewer_ids":["bob"],"due_at":"2026-12-31",
+               "event":{"event_type":"review_requested","note":"","prev_owner_id":"alice",
+               "prev_assignees":["alice"],"prev_reviewer_ids":[]},
+               "deleted":false,"description":"","images":[],"archived":false}"#,
+        );
+        // 老客户端的一次编辑：责任模型五格**键不存在**（不是 null）
+        insert(
+            "m2",
+            "todo_update",
+            2,
+            r#"{"todo_id":"t2","title":"改过的标题","assignees":["alice"],"status":"doing","creator":"alice",
+               "deleted":false,"description":"","images":[],"archived":false}"#,
+        );
+        let def = super::latest_todo_def(&conn, conv, "t2").expect("取不到这条任务的定义");
+        assert_eq!(def.owner_id.as_deref(), Some("alice"), "没带 owner ⇒ 沿用");
+        assert_eq!(def.reviewer_ids, vec!["bob".to_string()], "没带 reviewer ⇒ 沿用");
+        assert_eq!(def.due_at.as_deref(), Some("2026-12-31"), "没带 due ⇒ 沿用");
+        assert_eq!(def.model, "v2", "没带 model ⇒ 沿用（旧端重建载荷会丢这格）");
+        let ev = def.event.expect("没带 event ⇒ 沿用上一条动作上下文");
+        assert_eq!(ev.event_type, "review_requested");
+
+        // 反向：显式 null / 空数组必须真的清空（不是又当“没说”）
+        insert(
+            "m3",
+            "todo_update",
+            3,
+            r#"{"todo_id":"t2","title":"x","assignees":["alice"],"status":"doing","creator":"alice",
+               "owner_id":null,"reviewer_ids":[],"due_at":null,
+               "deleted":false,"description":"","images":[],"archived":false}"#,
+        );
+        let def2 = super::latest_todo_def(&conn, conv, "t2").unwrap();
+        assert!(def2.owner_id.is_none(), "显式 null = 明确清空主负责人");
+        assert!(def2.reviewer_ids.is_empty(), "显式 [] = 明确清空验收人");
+        assert!(def2.due_at.is_none(), "显式 null = 明确清空截止日");
+        assert_eq!(def2.model, "v2", "model 仍然沿用（这次没说）");
+    }
+
     /// 反面钉的是缺省形状：若这一格是 `Option`，前端读出来是 undefined ⇒ 界面上那一格空白，
     /// 而对端已经存了一条"有类型"的任务 —— 同一个状态在两端两种形状。
     #[test]
@@ -1325,6 +1386,7 @@ mod tests {
             related_on: None,
             tags: vec![],
             linked_from: None,
+            ..Default::default()
         };
         // 参数顺序：(def, actor, group_creator, group_admins, edits_structure)
         // 档位只有两档（结构 = 改标题/删除；其余 = 描述/图片/指派人/状态/归档），
@@ -1388,6 +1450,9 @@ mod tests {
             custom_icon: String,
             related_on: String,
             tags: Vec<String>,
+            owner_id: Option<String>,
+            reviewer_ids: Vec<String>,
+            due_at: Option<String>,
         }
         fn req_of(def: &TodoPayload) -> Req {
             Req {
@@ -1404,6 +1469,9 @@ mod tests {
                 custom_icon: def.custom_icon.clone(),
                 related_on: def.related_on.clone().unwrap_or_default(),
                 tags: def.tags.clone(),
+                owner_id: def.owner_id.clone(),
+                reviewer_ids: def.reviewer_ids.clone(),
+                due_at: def.due_at.clone(),
             }
         }
         fn edit(r: &Req) -> super::TodoEdit<'_> {
@@ -1421,6 +1489,9 @@ mod tests {
                 custom_icon: &r.custom_icon,
                 related_on: &r.related_on,
                 tags: &r.tags,
+                owner_id: r.owner_id.as_deref(),
+                reviewer_ids: &r.reviewer_ids,
+                due_at: r.due_at.as_deref().unwrap_or(""),
             }
         }
         let def = TodoPayload {
@@ -1443,6 +1514,7 @@ mod tests {
             related_on: None,
             tags: vec![],
             linked_from: None,
+            ..Default::default()
         };
         // 成员窄档只对"什么别的都没动"的请求成立，所以每个否定用例都从**已满足**的那一位
         // 出发再加一处改动 —— 否则测的是另一个判据，不是"夹带"这一条。
@@ -1706,6 +1778,40 @@ mod tests {
             !super::reopen_only_change(&def, &edit(&r)),
             "夹带改描述不许走还原这条口子"
         );
+
+        // ---- 责任模型三格：任何成员窄档都不许夹带负责人/验收人/截止日 ----
+        for (label, mutate) in [
+            ("负责人", (|r: &mut Req| r.owner_id = Some("bob".into())) as fn(&mut Req)),
+            ("验收人", |r: &mut Req| r.reviewer_ids = vec!["bob".into()]),
+            ("截止日", |r: &mut Req| r.due_at = Some("2026-12-31".into())),
+        ] {
+            let mut r = archive_req(&def);
+            mutate(&mut r);
+            assert!(
+                !super::archive_only_change(&def, &edit(&r)),
+                "夹带改{label}不许走归档窄档"
+            );
+            let mut r = req_of(&def);
+            r.status = "todo".into();
+            mutate(&mut r);
+            assert!(
+                !super::reopen_only_change(&def, &edit(&r)),
+                "夹带改{label}不许走还原窄档"
+            );
+            let mut r = claim(&req_def, "carol", "self");
+            mutate(&mut r);
+            assert!(
+                !super::claim_only_change(&req_def, "carol", &edit(&r)),
+                "夹带改{label}不许走认领窄档"
+            );
+            let mut r = req_of(&archived_def);
+            r.deleted = true;
+            mutate(&mut r);
+            assert!(
+                !super::delete_archived_change(&archived_def, &edit(&r), now_ms),
+                "夹带改{label}不许走已归档删除窄档"
+            );
+        }
 
         // ---- 「做不了」与完成同族：可归档、可还原 ----
         let impossible_def = TodoPayload {
@@ -2093,4 +2199,192 @@ mod todo_image_size_tests {
         assert!(!super::bot_assignee_injection_violation(&bot, &["bot:b1".into(), "alice".into()]));
     }
 
+}
+
+/// ADR-0026 §5：动作矩阵。每条动作只在自己该在的阶段、由该在的人执行。
+///
+/// 为什么单独一组：通知收发、待办分组、按钮门控全都读这个“阶段 + 角色”判据；
+/// 它一旦放宽，症状是“谁都能替别人通过验收”这种**界面看不出来**的越权。
+#[cfg(test)]
+mod todo_action_matrix_tests {
+    use super::{apply_todo_action, TodoActionOutcome};
+    use crate::protocol::{TodoEventCtx, TodoPayload, TODO_MODEL_V2};
+
+    fn base(owner: Option<&str>, reviewers: &[&str], event: Option<&str>) -> TodoPayload {
+        TodoPayload {
+            todo_id: "t".into(),
+            title: "x".into(),
+            assignees: vec!["bob".into()],
+            status: "doing".into(),
+            creator: "alice".into(),
+            model: TODO_MODEL_V2.into(),
+            owner_id: owner.map(str::to_string),
+            reviewer_ids: reviewers.iter().map(|r| r.to_string()).collect(),
+            event: event.map(|e| TodoEventCtx {
+                event_type: e.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn run(
+        def: &TodoPayload,
+        action: &str,
+        actor: &str,
+        member: bool,
+        creator: bool,
+        admin: bool,
+        note: &str,
+    ) -> Result<TodoActionOutcome, String> {
+        apply_todo_action(
+            def, action, actor, member, creator, admin, note, None, vec![], None,
+        )
+    }
+
+    #[test]
+    fn take_is_only_for_unclaimed_and_assigns_actor() {
+        let unclaimed = base(None, &[], None);
+        let out = run(&unclaimed, "take", "bob", true, false, false, "").unwrap();
+        assert_eq!(out.owner_id.as_deref(), Some("bob"));
+        assert_eq!(out.event_type, "taken");
+        assert_eq!(out.status, "doing");
+        assert!(run(&base(Some("bob"), &[], None), "take", "carol", true, false, false, "").is_err());
+    }
+
+    #[test]
+    fn approve_and_reject_need_a_review_stage_and_a_reviewer() {
+        let review = base(Some("bob"), &["carol"], Some("review_requested"));
+        let ok = run(&review, "approve", "carol", true, false, false, "").unwrap();
+        assert_eq!(ok.status, "done");
+        assert_eq!(ok.event_type, "review_approved");
+        assert!(
+            run(&review, "approve", "dave", true, false, false, "").is_err(),
+            "非验收人不能通过"
+        );
+        assert!(
+            run(&base(Some("bob"), &["carol"], None), "approve", "carol", true, false, false, "").is_err(),
+            "没提交验收时不能通过"
+        );
+        assert!(
+            run(&review, "reject", "carol", true, false, false, "").is_err(),
+            "退回必须写原因"
+        );
+        let rej = run(&review, "reject", "carol", true, false, false, "还差一页").unwrap();
+        assert_eq!(rej.status, "doing");
+        assert_eq!(rej.event_type, "review_rejected");
+    }
+
+    #[test]
+    fn complete_cannot_bypass_required_review() {
+        let with_reviewer = base(Some("bob"), &["carol"], None);
+        assert!(run(&with_reviewer, "complete", "bob", true, false, false, "").is_err());
+        let blocked = TodoPayload {
+            event: Some(TodoEventCtx {
+                event_type: "blocked".into(),
+                ..Default::default()
+            }),
+            ..base(Some("bob"), &[], None)
+        };
+        assert!(
+            run(&blocked, "complete", "bob", true, false, false, "").is_err(),
+            "待决策不能直接完成：否则绕过发起人的 decide"
+        );
+        let no_reviewer = base(Some("bob"), &[], None);
+        assert_eq!(
+            run(&no_reviewer, "complete", "bob", true, false, false, "").unwrap().status,
+            "done"
+        );
+    }
+
+    #[test]
+    fn blocked_decide_close_and_reopen_follow_the_transition_table() {
+        let doing = base(Some("bob"), &[], None);
+        assert!(
+            run(&doing, "block", "carol", true, false, false, "").is_err(),
+            "非执行人不能报告阻塞"
+        );
+        let blocked = run(&doing, "block", "bob", true, false, false, "等接口").unwrap();
+        assert_eq!(blocked.event_type, "blocked");
+        let def_blocked = base(Some("bob"), &[], Some("blocked"));
+        assert!(
+            run(&def_blocked, "decide", "bob", true, false, false, "").is_err(),
+            "决策责任是发起人（主负责人只抄送）"
+        );
+        let decided = run(&def_blocked, "decide", "alice", true, true, false, "").unwrap();
+        assert_eq!(decided.event_type, "decided");
+        assert!(
+            run(&doing, "close", "alice", true, true, false, "").is_err(),
+            "关闭必须写原因"
+        );
+        assert_eq!(
+            run(&doing, "close", "alice", true, true, false, "不做了").unwrap().status,
+            "impossible"
+        );
+        let done = TodoPayload {
+            status: "done".into(),
+            ..base(Some("bob"), &[], None)
+        };
+        let reopened = run(&done, "reopen", "dave", true, false, false, "").unwrap();
+        assert_eq!(reopened.status, "doing");
+        assert_eq!(reopened.archived, Some(false));
+    }
+
+    #[test]
+    fn legacy_task_rejects_every_action() {
+        let legacy = TodoPayload {
+            model: String::new(),
+            ..base(None, &[], None)
+        };
+        assert!(run(&legacy, "take", "bob", true, false, false, "").is_err());
+    }
+
+    /// 旧端把 v2 任务写成 `overdue`：阶段仍按责任模型派生（不能被降级成 legacy 锁死动作）。
+    #[test]
+    fn v2_task_with_legacy_overdue_status_still_uses_responsibility_stage() {
+        let overdue_v2 = TodoPayload {
+            status: "overdue".into(),
+            ..base(Some("bob"), &[], None)
+        };
+        assert!(
+            run(&overdue_v2, "take", "carol", true, false, false, "").is_err(),
+            "有主负责人 ⇒ 不是待接手"
+        );
+        let out = run(&overdue_v2, "complete", "bob", true, false, false, "").unwrap();
+        assert_eq!(out.status, "done", "v2 任务仍可按责任模型完成");
+        let overdue_legacy = TodoPayload {
+            status: "overdue".into(),
+            model: String::new(),
+            ..base(Some("bob"), &[], None)
+        };
+        assert!(
+            run(&overdue_legacy, "take", "carol", true, false, false, "").is_err(),
+            "旧版任务不进入责任模型"
+        );
+    }
+
+    /// 新建任务的负责人过渡默认：没指定 ⇒ 第一个指派人；明确空串 ⇒ 故意无主；机器人 ⇒ 不参与。
+    #[test]
+    fn created_task_defaults_owner_to_first_assignee() {
+        let assignees = vec!["bob".to_string(), "carol".to_string()];
+        assert_eq!(
+            super::resolve_created_todo_owner(&assignees, None, false, false).as_deref(),
+            Some("bob"),
+            "升级后 UI 还没提供负责人选择：默认第一个指派人，避免每条新任务都进全群待接手"
+        );
+        assert!(
+            super::resolve_created_todo_owner(&assignees, None, true, false).is_none(),
+            "明确传空串 = 故意不设负责人（真正进入待接手）"
+        );
+        assert!(
+            super::resolve_created_todo_owner(&assignees, None, false, true).is_none(),
+            "机器人任务不进入人工责任模型"
+        );
+        assert_eq!(
+            super::resolve_created_todo_owner(&assignees, Some("carol".into()), false, false)
+                .as_deref(),
+            Some("carol"),
+            "显式指定的负责人优先"
+        );
+    }
 }

@@ -465,6 +465,8 @@ pub fn set_unread_badge(_app: tauri::AppHandle, count: u32) -> Result<(), String
 pub struct DesktopNotificationOpts {
     /// 仅强提醒：被提醒的原消息 msg_id（点击后继续定位到它）。
     pub msg_id: Option<String>,
+    /// 群任务责任事件：点击后落到这条任务（`todo_update` 是静默消息，按 msg_id 定位找不到）。
+    pub todo_id: Option<String>,
     /// 仅强提醒为 true：让系统通知通道发声。
     pub sound: bool,
     /// macOS 通知「打开」按钮文案（点击捕获的承重件）；不给时按语言设置补默认。
@@ -489,12 +491,14 @@ pub async fn notify_desktop(
 ) -> Result<bool, String> {
     let DesktopNotificationOpts {
         msg_id,
+        todo_id,
         sound,
         action_label,
     } = opts.unwrap_or_default();
     let s = state.inner().clone();
     let click_app = app.clone();
     let click_msg_id = msg_id.clone();
+    let click_todo_id = todo_id.clone();
     // 整段进阻塞池（审计 R-18）：读语言设置要抢那条唯一的 db 连接，而 `show*` 是真的
     // 系统通知调用（Windows toast / macOS NSUserNotificationCenter / Linux D-Bus）——
     // 这类 API 会等系统组件，正是"消息一到就卡住别的命令"的形状。
@@ -523,6 +527,7 @@ pub async fn notify_desktop(
                     "chat",
                     Some(conv_id),
                     click_msg_id,
+                    click_todo_id,
                 )
             },
         )
@@ -576,4 +581,3 @@ pub async fn send_test_notification(state: State<'_, Arc<AppState>>) -> Result<S
     .await
     .map_err(|e| format!("测试通知被线程池中断: {e}"))?
 }
-

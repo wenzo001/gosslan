@@ -355,6 +355,78 @@ test("关联时间：旧载荷没带不抹、显式 null/空串才清空、脏�
   assert.equal(foldTodos([created, dirty])[0].relatedOn, "2026-11-04", "脏值不许抹掉已知日期");
 });
 
+/**
+ * ADR-0026：主负责人 / 验收人 / 截止日 / 责任模型 / 事件也必须区分「没带」与「明确清空」。
+ *
+ * 这是老客户端兼容的第二道闸：旧结构体没有这些键，它改一次标题就会把它们整片抹掉。
+ * 反例自证：删掉 `carryAbsentTodoFields` 里任意一行新字段，下面的沿用断言就会红。
+ */
+test("责任模型字段：旧载荷没带沿用、显式清空生效", () => {
+  const created = rec(
+    "todo",
+    "m1",
+    "a",
+    {
+      todo_id: "t1", title: "x", assignees: ["a"], status: "doing", creator: "a", deleted: false,
+      description: "", images: [], archived: false, model: "v2", owner_id: "a",
+      reviewer_ids: ["b"], due_at: "2026-12-31",
+      event: {
+        event_type: "review_requested", note: "请验收",
+        prev_owner_id: "a", prev_assignees: ["a"], prev_reviewer_ids: [],
+      },
+    },
+    1,
+  );
+  // 老对端的一次编辑：这五格**键不存在**
+  const legacy = rec(
+    "todo_update",
+    "m2",
+    "b",
+    {
+      todo_id: "t1", title: "改过的标题", assignees: ["a"], status: "doing", creator: "a",
+      deleted: false, description: "", images: [], archived: false,
+    },
+    2,
+  );
+  const [kept] = foldTodos([created, legacy]);
+  assert.equal(kept.ownerId, "a", "没带 owner ⇒ 沿用");
+  assert.deepEqual(kept.reviewerIds, ["b"], "没带 reviewer ⇒ 沿用");
+  assert.equal(kept.dueAt, "2026-12-31", "没带 due ⇒ 沿用");
+  assert.equal(kept.model, "v2", "没带 model ⇒ 沿用（否则旧端编辑一次就退回旧版）");
+  assert.equal(kept.event?.type, "review_requested", "没带 event ⇒ 沿用上一条动作上下文");
+  assert.equal(kept.event?.note, "请验收");
+
+  // 显式 null / 空数组 = 明确清空；脏日期算没说（沿用）
+  const cleared = rec(
+    "todo_update",
+    "m3",
+    "a",
+    {
+      todo_id: "t1", title: "x", assignees: ["a"], status: "doing", creator: "a", deleted: false,
+      description: "", images: [], archived: false,
+      owner_id: null, reviewer_ids: [], due_at: null,
+    },
+    3,
+  );
+  const [clearedOut] = foldTodos([created, cleared]);
+  assert.equal(clearedOut.ownerId, null, "显式 null ⇒ 清空主负责人");
+  assert.deepEqual(clearedOut.reviewerIds, [], "显式 [] ⇒ 清空验收人");
+  assert.equal(clearedOut.dueAt, null, "显式 null ⇒ 清空截止日");
+  assert.equal(clearedOut.model, "v2", "model 没说 ⇒ 仍然沿用");
+
+  const dirty = rec(
+    "todo_update",
+    "m4",
+    "b",
+    {
+      todo_id: "t1", title: "x", assignees: ["a"], status: "doing", creator: "a", deleted: false,
+      description: "", images: [], archived: false, due_at: "2026-02-30",
+    },
+    4,
+  );
+  assert.equal(foldTodos([created, dirty])[0].dueAt, "2026-12-31", "脏日期不许抹掉已知截止日");
+});
+
 test("isTodoRelatedOn：只认真实存在的 YYYY-MM-DD 日历日", () => {
   for (const ok of ["2026-11-04", "2024-02-29", "2000-02-29", "2026-12-31", "2026-01-01"]) {
     assert.equal(isTodoRelatedOn(ok), true, `${ok} 应合法`);
@@ -919,10 +991,13 @@ test("徽标只数「与我相关且还活着」：完成与归档都排掉，�
     todoFixture({ todoId: "e", assignees: ["me"], archived: true }), // 手动归档 → 不计
     todoFixture({ todoId: "f", creator: "me" }), // 我创建的 → 算相关
     todoFixture({ todoId: "g", assignees: ["x"], creator: "x" }), // 与我无关 → 不计
+    // 责任模型（ADR-0026）：主负责人/验收人也算“与我相关的未完成”
+    todoFixture({ todoId: "h", assignees: ["x"], creator: "x", ownerId: "me", model: "v2" }),
+    todoFixture({ todoId: "i", assignees: ["x"], creator: "x", reviewerIds: ["me"], model: "v2" }),
   ];
   assert.deepEqual(
     openTodosForMe(items, "me").map((t) => t.todoId),
-    ["a", "b", "c", "f"],
+    ["a", "b", "c", "f", "h", "i"],
   );
 });
 
@@ -1048,6 +1123,69 @@ test("buildTodoHistory：乱序输入按 (seq,msg_id) 排，图片-only 更新�
   ];
   const h = buildTodoHistory("t1", records);
   assert.deepEqual(h.map((e) => e.changes[0].kind), ["created", "status"]);
+});
+
+test("buildTodoHistory：责任模型变更（负责人/验收人/截止/事件）也要进流水", () => {
+  const event = (type: string, note = "") => ({
+    event_type: type,
+    note,
+    prev_owner_id: null,
+    prev_assignees: [],
+    prev_reviewer_ids: [],
+  });
+  const mk = (seq: number, extra: Record<string, unknown>, kind = "todo_update"): MessageRecord =>
+    rec(kind, `mh${seq}`, "a", {
+      todo_id: "t1", title: "x", assignees: ["a"], creator: "a", status: "doing",
+      model: "v2", owner_id: "a", reviewer_ids: ["b"], due_at: "2026-12-31",
+      event: event("review_requested"),
+      ...extra,
+    }, seq);
+  const records = [
+    mk(1, {}, "todo"),
+    mk(2, {
+      owner_id: "c",
+      reviewer_ids: ["d"],
+      due_at: "2027-01-01",
+      event: event("review_approved", "验收通过"),
+    }),
+  ];
+  const h = buildTodoHistory("t1", records);
+  assert.deepEqual(
+    h[1].changes.map((c) => c.kind),
+    ["owner", "reviewers_add", "reviewers_remove", "due", "event"],
+  );
+  const owner = h[1].changes.find((c) => c.kind === "owner");
+  assert.deepEqual({ from: owner?.from, to: owner?.to }, { from: "a", to: "c" });
+  const due = h[1].changes.find((c) => c.kind === "due");
+  assert.deepEqual({ from: due?.from, to: due?.to }, { from: "2026-12-31", to: "2027-01-01" });
+  const ev = h[1].changes.find((c) => c.kind === "event");
+  assert.deepEqual({ from: ev?.from, to: ev?.to, note: ev?.note }, {
+    from: "review_requested",
+    to: "review_approved",
+    note: "验收通过",
+  });
+});
+
+test("buildTodoHistory：旧端整份重建缺新字段时沿用，不伪造责任变更", () => {
+  const created = rec("todo", "mh-old-1", "a", {
+    todo_id: "t1", title: "旧", assignees: ["a"], creator: "a", status: "doing",
+    model: "v2", owner_id: "a", reviewer_ids: ["b"], due_at: "2026-12-31",
+    event: {
+      action_id: "act-1", event_type: "review_requested", note: "",
+      prev_owner_id: "a", prev_assignees: [], prev_reviewer_ids: [],
+    },
+  }, 1);
+  // 旧客户端：只改标题，新字段整片键缺失
+  const legacy = rec("todo_update", "mh-old-2", "b", {
+    todo_id: "t1", title: "改过的标题", assignees: ["a"], creator: "a", status: "doing",
+    deleted: false, description: "", images: [], archived: false,
+  }, 2);
+  const h = buildTodoHistory("t1", [created, legacy]);
+  assert.deepEqual(
+    h[1].changes.map((c) => c.kind),
+    ["title"],
+    "旧端一次编辑只该产生 title；缺格沿用后不得冒出负责人/验收人/截止/事件变更",
+  );
 });
 
 

@@ -2245,6 +2245,96 @@ mod tests {
         assert!(p.related_on.is_none());
     }
 
+    /// ADR-0026：旧载荷没有责任模型五格时必须读成“旧版空值”，不是报错。
+    ///
+    /// 这是“旧任务不迁移、老客户端写回也不炸”的第一道契约：`serde(default)` 的缺省
+    /// 在读取端只是“没说”，真正的沿用由 `latest_todo_def` / 前端 carry 负责。
+    #[test]
+    fn old_todo_payload_without_responsibility_fields_parses_to_legacy_defaults() {
+        let old = r#"{"todo_id":"t","title":"x","assignees":["a"],"status":"todo","creator":"a","deleted":false,"description":"","images":[],"archived":false,"number":1,"priority":"normal","category":"task","custom_category":"","custom_icon":""}"#;
+        let p: TodoPayload = serde_json::from_str(old).expect("旧载荷必须可解析");
+        assert!(p.owner_id.is_none(), "旧载荷没有主负责人 ⇒ None");
+        assert!(p.reviewer_ids.is_empty(), "旧载荷没有验收人 ⇒ 空数组");
+        assert!(p.due_at.is_none(), "旧载荷没有截止日 ⇒ None");
+        assert_eq!(p.model, "", "旧载荷没有责任模型 ⇒ 空串（旧版）");
+        assert!(p.event.is_none(), "旧载荷没有事件 ⇒ None");
+    }
+
+    /// ADR-0026 §3/§5：责任模型、动作、事件、原因长度、截止日这几张表的边界。
+    #[test]
+    fn todo_responsibility_validators_reject_unknown_values() {
+        assert!(todo_model_is_valid(""));
+        assert!(todo_model_is_valid(TODO_MODEL_V2));
+        for bad in ["v1", "v3", "V2", "2"] {
+            assert!(!todo_model_is_valid(bad), "{bad} 不应是合法责任模型");
+        }
+
+        for ok in TODO_ACTIONS {
+            assert!(todo_action_is_valid(ok), "{ok} 应合法");
+        }
+        for bad in ["", "archive", "restore", "TAKE", "take "] {
+            assert!(!todo_action_is_valid(bad), "{bad} 不应是合法动作");
+        }
+
+        for ok in TODO_EVENT_TYPES {
+            assert!(todo_event_type_is_valid(ok), "{ok} 应合法");
+        }
+        for bad in ["", "created", "review", "TAKEN"] {
+            assert!(!todo_event_type_is_valid(bad), "{bad} 不应是合法事件");
+        }
+
+        assert!(todo_due_at_is_valid("2026-12-31"));
+        for bad in ["2026-02-30", "2026-12-31T00:00:00Z", ""] {
+            assert!(!todo_due_at_is_valid(bad), "{bad} 不应是合法截止日");
+        }
+
+        assert!(todo_note_is_valid(""));
+        assert!(todo_note_is_valid(&"字".repeat(MAX_TODO_NOTE_LEN)));
+        assert!(!todo_note_is_valid(&"字".repeat(MAX_TODO_NOTE_LEN + 1)));
+    }
+
+    /// 新责任字段必须能原样往返：事件上下文/验收人/截止日不会被 serde 静默吃掉。
+    #[test]
+    fn responsibility_fields_round_trip() {
+        let mut p = TodoPayload {
+            todo_id: "t".into(),
+            title: "x".into(),
+            assignees: vec!["a".into()],
+            status: "doing".into(),
+            creator: "a".into(),
+            model: TODO_MODEL_V2.into(),
+            owner_id: Some("a".into()),
+            reviewer_ids: vec!["b".into()],
+            due_at: Some("2026-12-31".into()),
+            event: Some(TodoEventCtx {
+                action_id: "act-1".into(),
+                event_type: "review_requested".into(),
+                note: String::new(),
+                prev_owner_id: Some("a".into()),
+                prev_assignees: vec!["a".into()],
+                prev_reviewer_ids: vec![],
+            }),
+            ..Default::default()
+        };
+        let back: TodoPayload =
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).expect("必须可解析");
+        assert_eq!(back.owner_id.as_deref(), Some("a"));
+        assert_eq!(back.reviewer_ids, vec!["b".to_string()]);
+        assert_eq!(back.due_at.as_deref(), Some("2026-12-31"));
+        assert_eq!(back.model, TODO_MODEL_V2);
+        let ev = back.event.expect("事件不许在往返里丢掉");
+        assert_eq!(ev.action_id, "act-1");
+        assert_eq!(ev.event_type, "review_requested");
+        assert_eq!(ev.prev_owner_id.as_deref(), Some("a"));
+        // 旧版/默认值不得因为一次往返就变成“说过”的字段：序列化仍保留 null/空数组形态。
+        p.owner_id = None;
+        p.reviewer_ids.clear();
+        p.due_at = None;
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(text.contains("\"owner_id\":null"), "显式清空要能表达成 null");
+        assert!(text.contains("\"reviewer_ids\":[]"), "显式清空要能表达成空数组");
+    }
+
     // ---------------- 机器人代发标记（2026-12-03：两端看到的一样） ----------------
     //
     // 为什么这组判据在协议层：标记的**形状**必须只有一处定义（`bot_marker` /

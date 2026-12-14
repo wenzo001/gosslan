@@ -1,0 +1,126 @@
+/**
+ * 任务事件通知的收件人/正文真值表（ADR-0026 S4）。
+ *
+ * 守的是“谁该被打扰”：漏发会让责任变更静默，误发会把全群拽进别人的任务；
+ * 事件是后端写进载荷的确定性上下文，这里按「事件类型 + 新定义 + 前值」逐项对。
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  todoEventActionKey,
+  todoEventConcernsMe,
+  todoEventRecipients,
+  todoEventText,
+} from "./todoNotify.ts";
+import type { TodoEventType, TodoItem } from "./todos.ts";
+import type { MessageRecord } from "@/types";
+
+function item(event: TodoEventType | null, over: Partial<TodoItem> = {}): TodoItem {
+  return {
+    todoId: "t1",
+    title: "写周报",
+    assignees: ["bob"],
+    status: "doing",
+    creator: "alice",
+    priority: "normal",
+    category: "task",
+    customCategory: "",
+    customIcon: "tag",
+    description: "",
+    images: [],
+    archived: false,
+    number: 1,
+    relatedOn: null,
+    tags: [],
+    doneAt: null,
+    createdAt: 1,
+    linkedFrom: null,
+    ownerId: "bob",
+    reviewerIds: ["carol"],
+    dueAt: null,
+    model: "v2",
+    event: event
+      ? {
+          actionId: "act-1",
+          type: event,
+          note: "",
+          prevOwnerId: "alice",
+          prevAssignees: ["alice"],
+          prevReviewerIds: [],
+        }
+      : null,
+    ...over,
+  };
+}
+
+function rec(payload: Record<string, unknown>, sender = "bob"): MessageRecord {
+  return {
+    id: 0,
+    msg_id: "m1",
+    conv_id: "group:g1",
+    sender_id: sender,
+    receiver_id: "g1",
+    kind: "todo_update",
+    content: JSON.stringify({ todo_id: "t1", title: "写周报", assignees: ["bob"], creator: "alice", status: "doing", ...payload }),
+    ts: Date.now(),
+    seq: 1,
+    status: "delivered",
+  };
+}
+
+test("事件收件人矩阵：责任变化给相关人，普通协作人不被误拉进验收", () => {
+  assert.deepEqual(
+    [...todoEventRecipients(item("taken"))].sort(),
+    ["alice", "bob", "carol"],
+    "接手：发起人 + 新负责人 + 验收人（prev 也要算）",
+  );
+  assert.deepEqual(
+    [...todoEventRecipients(item("review_requested"))].sort(),
+    ["carol"],
+    "提交验收：只给验收人（主负责人是提交者，不通知自己）",
+  );
+  assert.deepEqual(
+    [...todoEventRecipients(item("review_rejected"))].sort(),
+    ["alice", "bob", "carol"],
+    "退回：主负责人 + 发起人 + 验收人/协作人",
+  );
+  assert.deepEqual(
+    [...todoEventRecipients(item("blocked"))].sort(),
+    ["alice", "bob"],
+    "阻塞：决策责任人是发起人，主负责人也在场",
+  );
+  assert.deepEqual([...todoEventRecipients(item("decided"))].sort(), ["alice", "bob"]);
+  // 没有事件 ⇒ 没有人（旧客户端委托给终态兜底）
+  assert.equal(todoEventRecipients(item(null)).size, 0);
+});
+
+test("todoEventConcernsMe：只有 todo_update + 事件 + 我在收件人里才为真", () => {
+  const payload = {
+    owner_id: "bob",
+    reviewer_ids: ["carol"],
+    event: { action_id: "act-1", event_type: "review_requested", note: "", prev_owner_id: "alice", prev_assignees: [], prev_reviewer_ids: [] },
+  };
+  assert.equal(todoEventConcernsMe(rec(payload), "carol"), true);
+  assert.equal(todoEventConcernsMe(rec(payload), "alice"), false, "发起人不在这条事件的收件人里");
+  assert.equal(todoEventConcernsMe(rec(payload), "bob"), false, "操作者不通知自己");
+  assert.equal(todoEventConcernsMe({ ...rec(payload), kind: "todo" }, "carol"), false);
+  assert.equal(todoEventConcernsMe(rec({}), "carol"), false, "没有事件 ⇒ 不归责任事件管");
+});
+
+test("事件正文：按事件类型给 i18n key，并带任务标题", () => {
+  const tr = (key: string, params?: Record<string, string | number>) =>
+    `${key}|${params?.title ?? ""}`;
+  assert.equal(
+    todoEventText(item("review_requested"), tr),
+    "todo.notify.review_requested|写周报",
+  );
+  assert.equal(todoEventText(item(null), tr), "");
+});
+
+test("去重键：普通编辑沿用同一 actionId 时键不变；旧载荷无 id 用稳定快照键", () => {
+  const withId = item("review_requested");
+  assert.equal(todoEventActionKey(withId), "act-1");
+  const legacyEvent = item("review_requested");
+  legacyEvent.event = { ...legacyEvent.event!, actionId: "" };
+  assert.equal(todoEventActionKey(legacyEvent), "review_requested|alice|alice|");
+});
