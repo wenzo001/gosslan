@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Gosslan U9 · Android WebView 根节点 zoom 原型</title>
+<style>
+  :root {
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --keyboard-inset: 0px;
+  }
+  html, body { margin: 0; padding: 0; background: #101014; color: #e8e8ea; font: 14px/1.4 -apple-system, system-ui, sans-serif; }
+  #app { padding: 12px; }
+  .scroll { height: 220px; overflow-y: auto; border: 1px solid #333; border-radius: 8px; }
+  .row { height: 48px; border-bottom: 1px solid #222; display: flex; align-items: center; padding: 0 8px; }
+  /* 模拟 BaseModal：position: fixed 的整屏/卡片弹窗，挂在 body 下（Portal 宿主） */
+  #portal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.45); }
+  #portal-card {
+    position: fixed; left: 50%; top: calc(var(--safe-top) + 8px); transform: translateX(-50%);
+    width: min(320px, calc(100vw - 32px)); max-height: 60dvh; overflow: auto;
+    background: #1c1c20; border: 1px solid #444; border-radius: 12px; padding: 12px;
+  }
+  #portal-bottom {
+    position: fixed; left: 0; right: 0; bottom: var(--keyboard-inset); height: 44px;
+    background: #243; color: #9fe; display: flex; align-items: center; justify-content: center;
+  }
+  #card-hit { width: 120px; height: 44px; background: #2b4; color: #dfd; display: flex; align-items: center; justify-content: center; }
+  pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <p>U9 原型：根节点 <code>&lt;html&gt;</code> CSS zoom 与 Portal 弹窗/命中坐标/安全区/滚动的关系。</p>
+  <div class="scroll" id="scroll-box">
+    <div class="row">行 1</div><div class="row">行 2</div><div class="row">行 3</div>
+    <div class="row">行 4</div><div class="row">行 5</div><div class="row">行 6</div>
+    <div class="row">行 7</div><div class="row">行 8</div><div class="row">行 9</div>
+    <div class="row">行 10</div><div class="row">行 11</div><div class="row">行 12</div>
+  </div>
+</div>
+
+<!-- Portal 宿主：与 BaseModal/Reka 的 Teleport 一样挂在 body 下，不在 #app 内 -->
+<div id="portal-mask"></div>
+<div id="portal-card">
+  <strong>弹窗标题</strong>
+  <button id="card-hit">弹窗内命中目标</button>
+  <p>Portal 内容（在 body 下，随根节点 zoom 一起缩放才与页面一致）</p>
+  <div style="height: 600px"></div>
+</div>
+<div id="portal-bottom">底部操作条</div>
+
+<pre id="out">running…</pre>
+
+<script>
+/**
+ * U9 独立原型：在目标 Android WebView 里量「<html> zoom」是否成立。
+ *
+ * 覆盖方案 §9 U9 的验收项：Portal 弹窗（position:fixed）、遮罩覆盖全屏、安全区、
+ * 软键盘 inset、滚动、点击坐标、100dvh；每档缩放各量一遍并给出结论。
+ *
+ * 运行方式（真机/模拟器）：
+ *   adb reverse tcp:8099 tcp:8099
+ *   python3 -m http.server 8099 --directory platform/android-zoom-prototype
+ *   adb shell am start -n com.google.android.webview/.WebViewBrowserActivity \
+ *       -d http://127.0.0.1:8099/index.html
+ * 结果：页面 #out 里是 JSON；console.log 同一份（adb logcat 里 tag=chromium 可读）。
+ */
+const ZOOMS = [1, 1.25, 1.5, 2];
+const results = { ua: navigator.userAgent, dpr: window.devicePixelRatio, factors: [] };
+
+function rect(el) {
+  const r = el.getBoundingClientRect();
+  return { x: +r.x.toFixed(2), y: +r.y.toFixed(2), w: +r.width.toFixed(2), h: +r.height.toFixed(2), bottom: +r.bottom.toFixed(2) };
+}
+
+function measure(factor) {
+  const html = document.documentElement;
+  const prev = html.style.zoom;
+  html.style.zoom = factor === 1 ? "" : String(factor);
+  // 强制回流后再量
+  void html.offsetHeight;
+
+  const mask = document.getElementById("portal-mask");
+  const card = document.getElementById("portal-card");
+  const bottom = document.getElementById("portal-bottom");
+  const scrollBox = document.getElementById("scroll-box");
+  const hit = document.getElementById("card-hit");
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const maskRect = rect(mask);
+  const cardRect = rect(card);
+  const bottomRect = rect(bottom);
+  const hitRect = rect(hit);
+
+  // 命中坐标：弹窗内按钮的中心点落点必须仍是它自己
+  // （zoom 后 getBoundingClientRect 与命中坐标是否一致，正是 U9 要量的东西）
+  const hitX = hitRect.x + hitRect.w / 2;
+  const hitY = hitRect.y + hitRect.h / 2;
+  const hitEl = document.elementFromPoint(hitX, hitY);
+  const hitOk = !!hitEl && (hitEl === hit || hit.contains(hitEl));
+  const cardBtn = document.getElementById("card-hit");
+  const cbRect = rect(cardBtn);
+  const cbEl = document.elementFromPoint(cbRect.x + cbRect.w / 2, cbRect.y + cbRect.h / 2);
+  const cardButtonHitOk = !!cbEl && (cbEl === cardBtn || cardBtn.contains(cbEl));
+
+  // 弹窗中心点命中：Portal 卡片中心必须落在卡片内
+  const cardX = cardRect.x + cardRect.w / 2;
+  const cardY = cardRect.y + cardRect.h / 2;
+  const cardEl = document.elementFromPoint(cardX, cardY);
+  const cardHitOk = !!cardEl && (cardEl === card || card.contains(cardEl));
+
+  // 滚动：缩放后滚动容器仍可滚，且 scrollTop 生效
+  scrollBox.scrollTop = 0;
+  scrollBox.scrollTop = 60;
+  const scrollOk = scrollBox.scrollTop > 0;
+  const scrollMax = scrollBox.scrollHeight - scrollBox.clientHeight;
+
+  // 安全区：env(safe-area-inset-*) 的实际取值
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);";
+  document.body.appendChild(probe);
+  const cs = getComputedStyle(probe);
+  const safeTop = parseFloat(cs.paddingTop) || 0;
+  const safeBottom = parseFloat(cs.paddingBottom) || 0;
+  probe.remove();
+
+  // 视口单位：100dvh 在缩放后的实际像素
+  const vhProbe = document.createElement("div");
+  vhProbe.style.cssText = "position:fixed;top:0;left:0;width:0;height:100dvh;";
+  document.body.appendChild(vhProbe);
+  const dvhPx = vhProbe.getBoundingClientRect().height;
+  vhProbe.remove();
+
+  // 软键盘：visualViewport 高度变化即 keyboardInset 的来源
+  const vv = window.visualViewport;
+  const keyboardInset = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+
+  const out = {
+    factor,
+    viewport: { vw, vh, dpr: window.devicePixelRatio },
+    mask: maskRect,
+    maskCoversViewport: Math.abs(maskRect.w - vw) <= 1.5 && Math.abs(maskRect.h - vh) <= 1.5,
+    card: cardRect,
+    cardHitOk,
+    bottom: bottomRect,
+    bottomAboveKeyboard: bottomRect.bottom <= vh + 1.5,
+    safeArea: { safeTop, safeBottom, cardTopAtLeastSafeTop: cardRect.y >= safeTop - 1.5 },
+    scroll: { scrollOk, scrollMax: +scrollMax.toFixed(2), scrollTop: scrollBox.scrollTop },
+    hit: { hitOk, cardButtonHitOk, hitPoint: { x: +hitX.toFixed(2), y: +hitY.toFixed(2) } },
+    dvhPx: +dvhPx.toFixed(2),
+    keyboardInset: +keyboardInset.toFixed(2),
+    visualViewport: vv ? { height: vv.height, offsetTop: vv.offsetTop, scale: vv.scale } : null,
+  };
+  // 弹窗层是否**真的盖住屏幕**：5×5 网格取样，每个点都必须落在「遮罩/弹窗/底部条」这一层里
+  // （只看 rect 尺寸不够：Chromium 的 zoom 下 fixed 元素的 rect 与实际绘制/命中可能不一致）。
+  const stackEls = [mask, card, bottom];
+  const inStack = (el) => !!el && stackEls.some((s2) => s2 === el || s2.contains(el));
+  let covered = 0;
+  let total = 0;
+  const uncoveredSamples = [];
+  for (let i = 0; i < 5; i += 1) {
+    for (let j = 0; j < 5; j += 1) {
+      const x = Math.round(((vw - 4) * i) / 4) + 2;
+      const y = Math.round(((vh - 4) * j) / 4) + 2;
+      total += 1;
+      const el = document.elementFromPoint(x, y);
+      if (inStack(el)) covered += 1;
+      else if (uncoveredSamples.length < 4) uncoveredSamples.push({ x, y, tag: el ? el.tagName + "." + (el.className || "") : "null" });
+    }
+  }
+  out.stackCoverage = { covered, total, uncoveredSamples };
+  out.maskCoversViewportByHit = covered === total;
+
+  // 几何判据（zoom 会把 fixed 元素的**布局盒**按 1/zoom 缩小，绘制再放大 ⇒ 视觉与布局脱节）：
+  // · 遮罩布局盒是否仍等于视口宽高；
+  // · 弹窗是否仍水平居中；
+  // · 100dvh 是否随 zoom 变化（不变 ⇒ 依赖 dvh/vh 的布局与 zoom 后的内容不同步）。
+  out.maskRectCoversViewport = Math.abs(maskRect.w - vw) <= 1.5 && Math.abs(maskRect.h - vh) <= 1.5;
+  out.cardCenteredX = Math.abs(cardRect.x + cardRect.w / 2 - vw / 2) <= 2;
+  out.dvhTracksZoom = Math.abs(dvhPx - vh) <= 2;
+
+  out.verdict = {
+    maskRectCoversViewport: out.maskRectCoversViewport,
+    maskCoversViewportByHit: out.maskCoversViewportByHit,
+    cardCenteredX: out.cardCenteredX,
+    cardHitOk: out.cardHitOk,
+    hitOk: out.hit.hitOk,
+    cardButtonHitOk: out.hit.cardButtonHitOk,
+    scrollOk: out.scroll.scrollOk,
+    safeTopRespected: out.safeArea.cardTopAtLeastSafeTop,
+    bottomAboveKeyboard: out.bottomAboveKeyboard,
+  };
+  out.pass = Object.values(out.verdict).every(Boolean);
+  html.style.zoom = prev;
+  return out;
+}
+
+function run() {
+  for (const f of ZOOMS) {
+    try {
+      results.factors.push(measure(f));
+    } catch (e) {
+      results.factors.push({ factor: f, error: String(e) });
+    }
+  }
+  results.pass = results.factors.every((f) => f.pass === true);
+  results.note =
+    "本结果来自目标 Android WebView 原型页；桌面 setZoom 路径（WebView setZoom）不在此页覆盖范围。";
+  const json = JSON.stringify(results, null, 2);
+  document.getElementById("out").textContent = json;
+  console.log("GOSSLAN_ZOOM_PROTO " + json);
+  window.__GOSSLAN_ZOOM_PROTO__ = results;
+  // 回传给运行器（logcat 里 console 可能被裁掉，POST 更稳）：
+  // 运行器在本地起这一个 http 服务，收到 /report 即认为原型跑完。
+  try {
+    fetch("/report", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(results),
+    }).catch(() => {});
+  } catch {
+    /* 忽略：console 输出仍在 */
+  }
+}
+window.addEventListener("load", () => setTimeout(run, 50));
+</script>
+</body>
+</html>

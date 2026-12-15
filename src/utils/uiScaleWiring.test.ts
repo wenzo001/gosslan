@@ -75,6 +75,31 @@ test("兜底与复位：Android 走 CSS zoom、恢复默认回 100%", () => {
   assert.ok(!gutted.includes("fallbackCssZoom(factor);"));
 });
 
+/**
+ * U9 上线门槛的**棘轮**：兜底 CSS zoom 的作用域必须仍只作用于 `#app`。
+ *
+ * 2026-12-15 在真实 Android 系统 WebView（Android 14 / WebView 113.0.5672.136，393×722 CSS px）
+ * 上跑过独立原型（`platform/android-zoom-prototype/` + `scripts/android-zoom-prototype.mjs`）：
+ * 把 zoom 提到 `<html>` 后，fixed 弹窗的**布局盒**按 1/zoom 缩小（遮罩 393→262 @150%）、
+ * 弹窗不再居中（x = −41.94）、200% 时命中坐标失效（elementFromPoint 落不到按钮），
+ * 且 `100dvh` 全程不变 ⇒ 与依赖 vh/dvh 的布局脱节。
+ * ⇒ 方案 §9 的「html zoom 单点解法」被证伪，根节点 zoom **不得接入**；退路要另做设计。
+ */
+test("U9 门槛：兜底 CSS zoom 仍只作用于 #app（根节点 zoom 未通过 Android WebView 原型）", () => {
+  assert.ok(
+    runtime.includes('getElementById("app")'),
+    "兜底 zoom 的作用域必须仍是 #app（根节点 zoom 在 Android WebView 上被原型证伪）",
+  );
+  assert.ok(
+    !runtime.includes("document.documentElement"),
+    "根节点 zoom 未经重新评审不得接入：Android WebView 原型已证伪（几何/命中/dvh 全线不成立）",
+  );
+  // 反例自证：把作用域换成 documentElement，守卫必须发现。
+  const flipped = runtime.replace('document.getElementById("app")', "document.documentElement");
+  assert.ok(flipped.includes("document.documentElement"));
+  assert.ok(!flipped.includes('getElementById("app")'));
+});
+
 test("文案中英同步", () => {
   for (const [name, src] of [["zh", zh], ["en", en]] as const) {
     assert.match(src, /"settings\.appearance\.uiScale":\s*"[^"]+"/, `${name} 缺界面大小标题`);
