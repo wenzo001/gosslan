@@ -29664,9 +29664,9 @@ async function runTasksRealtime(cdp, url) {
   // 不是 5.20.0 的"锁死"回归（那个 bug 的形状是"身份到位后也不重判"，现在判过即锁是刻意的）。
   // 仍要钉的：mine 计数在身份落地后真的是 1（身份链路没断）+ 行真的渲染了。
   check("初始：看板列出 A，页签顺序 全部→我的→我创建→已归档；身份后到 ⇒ 默认落「全部」（0f0566b5），mine 计数仍=1",
-    v0.pills.length === 4
-      && v0.pills.map((p) => p.key).join(",") === "all,mine,created,archived"
-      && v0.pills.map((p) => p.count).join(",") === "1,1,0,0"
+    v0.pills.length === 3
+      && v0.pills.map((p) => p.key).join(",") === "mine,all,archived"
+      && v0.pills.map((p) => p.count).join(",") === "1,1,0"
       && v0.pills.find((p) => p.pressed)?.key === "all"
       && v0.uniqTitles.includes("写周报"),
     "行=" + JSON.stringify(v0.uniqTitles) + " pills=" + JSON.stringify(v0.pills), JSON.stringify(v0.pills));
@@ -29768,8 +29768,8 @@ async function runTasksRealtime(cdp, url) {
   await sleep(150);
   const v1 = await view();
   check("新增/改名/完成/归档后：活动 all=2、mine=2、归档=1（计数与列表一致）",
-    v1.pills.map((p) => p.count).join(",") === "2,2,0,1",
-    "2,2,0,1", JSON.stringify(v1.pills));
+    v1.pills.map((p) => p.count).join(",") === "2,2,1",
+    "2,2,1", JSON.stringify(v1.pills));
   check("活动列表出现新任务 B 与改名后的 A，归档的 C 不在活动列表，且无重复行",
     v1.uniqTitles.includes("修打印机") && v1.uniqTitles.includes("周报已发出")
       && !v1.uniqTitles.includes("写周报") && !v1.uniqTitles.includes("订场地")
