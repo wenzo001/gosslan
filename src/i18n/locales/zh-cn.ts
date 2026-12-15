@@ -1455,6 +1455,7 @@ export const zhCN: MessageDict = {
   "todo.pendingShip.onAria": "待提测（点击撤销）：{title}",
   "todo.pendingShip.marked": "已标记待提测（仅此设备可见）",
   "todo.pendingShip.cleared": "已取消待提测标记",
+  "todo.pendingShip.saveFail": "保存失败：本机存储不可用，标记未变更",
   "todo.pendingShip.empty": "本机还没有标记「待提测」的任务",
   "todo.completeTask": "完成任务",
   "todo.groupExpand": "展开分组",

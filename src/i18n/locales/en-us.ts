@@ -1412,6 +1412,7 @@ export const enUS: MessageDict = {
   "todo.pendingShip.onAria": "Pending QA (click to clear): {title}",
   "todo.pendingShip.marked": "Marked Pending QA (visible only on this device)",
   "todo.pendingShip.cleared": "Cleared Pending QA mark",
+  "todo.pendingShip.saveFail": "Save failed: local storage is unavailable; the mark is unchanged",
   "todo.pendingShip.empty": "No tasks marked Pending QA on this device yet",
   "todo.completeTask": "Complete task",
   "todo.groupExpand": "Expand group",

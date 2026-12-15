@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createSafeStorage, storageGet, storageRemove, storageSet } from "./safeStorage.ts";
+import { createSafeStorage, storageGet, storageKeys, storageRemove, storageSet } from "./safeStorage.ts";
 
 /**
  * `createSafeStorage` / `storageGet|Set|Remove` 的行为真值表 —— 专门在"存储会抛"的世界里跑。
@@ -85,6 +85,41 @@ test("环境里 localStorage 是 undefined ⇒ 三个包装出口同样安全", 
     assert.equal(storageGet("k"), null);
     assert.equal(storageSet("k", "v"), false);
     assert.equal(storageRemove("k"), false);
+  } finally {
+    Reflect.deleteProperty(globalThis, "localStorage");
+    if (own) Object.defineProperty(globalThis, "localStorage", own);
+  }
+});
+
+test("keys：按前缀列举已有键；不支持枚举的后端返回空数组；读取 length/key 抛也安全", () => {
+  const mem = new Map([["gosslan.a", "1"], ["gosslan.b", "2"], ["other", "3"]]);
+  const s = createSafeStorage({
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => { mem.set(k, v); },
+    removeItem: (k) => { mem.delete(k); },
+    get length() { return mem.size; },
+    key: (i) => [...mem.keys()][i] ?? null,
+  });
+  assert.deepEqual((s.keys?.() ?? []).sort(), ["gosslan.a", "gosslan.b", "other"]);
+  assert.deepEqual((s.keys?.("gosslan.") ?? []).sort(), ["gosslan.a", "gosslan.b"]);
+  assert.deepEqual(s.keys?.("none.") ?? [], []);
+  // 只实现读写删的后端不支持枚举 ⇒ 空数组不抛
+  const basic = createSafeStorage({ getItem: () => null, setItem: () => {}, removeItem: () => {} });
+  assert.deepEqual(basic.keys?.() ?? [], []);
+  // length/key 读取抛错 ⇒ 安全降级
+  const broken = createSafeStorage({
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+    get length(): number { throw new Error("denied"); },
+    key: () => { throw new Error("denied"); },
+  });
+  assert.deepEqual(broken.keys?.() ?? [], []);
+  // 全局包装在 localStorage 属性访问抛错时返回空数组
+  const own = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, get: () => { throw new Error("denied"); } });
+  try {
+    assert.deepEqual(storageKeys("gosslan."), []);
   } finally {
     Reflect.deleteProperty(globalThis, "localStorage");
     if (own) Object.defineProperty(globalThis, "localStorage", own);

@@ -40,7 +40,7 @@ import { pushToast, type ToastAction, type ToastKind } from "@/utils/toastManage
 import type { AppSettings, ChannelStatus, DeviceInfo, InterfaceInfo, PreviousRunReport, RelayPolicy, RuntimeSnapshot } from "@/types";
 import { decideBleAutostart } from "@/utils/crashLoop";
 import { safeStorageBackend, storageGet, storageRemove, storageSet } from "../utils/safeStorage.ts";
-import { TODO_PENDING_SHIP_KEY } from "@/utils/todoPendingShip";
+import { clearAllPendingShipStorage } from "@/utils/todoPendingShip";
 
 export type { AppearanceMode };
 
@@ -1183,7 +1183,7 @@ export const useAppStore = defineStore("app", () => {
     storageRemove(TASK_REDESIGN_KEY);
     storageRemove("gosslan.todoReminders.v1");
     // 个人「待提测」本机标记：恢复默认/账号从本机移除时清除对应标记。
-    storageRemove(TODO_PENDING_SHIP_KEY);
+    clearAllPendingShipStorage();
     // 界面缩放也是"外观"的一部分：恢复默认时回 100%（存储清理 + 立刻应用）。
     void import("@/utils/uiScaleRuntime").then((m) => m.resetUiScale());
     applyThemeNow();

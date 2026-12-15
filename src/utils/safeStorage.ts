@@ -24,12 +24,20 @@ export type StorageLike = {
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
   removeItem: (key: string) => void;
+  /** 可选：枚举已有键（浏览器 localStorage 自带 length/key；注入后端可按需实现）。 */
+  readonly length?: number;
+  key?: (index: number) => string | null;
 };
 
 export type SafeStorage = {
   get: (key: string) => string | null;
   set: (key: string, value: string) => boolean;
   remove: (key: string) => boolean;
+  /**
+   * 列举已有键（可按前缀过滤）。后端不支持枚举、或读取 length/key 本身抛错时
+   * 返回空数组（绝不 rethrow）。顺序不保证稳定。
+   */
+  keys?: (prefix?: string) => string[];
 };
 
 /** 把"会不会抛"收进这三个出口；传 null 表示"这台环境没有存储"。 */
@@ -59,6 +67,22 @@ export function createSafeStorage(storage: StorageLike | null): SafeStorage {
         return true;
       } catch {
         return false;
+      }
+    },
+    keys(prefix = "") {
+      if (!storage) return [];
+      try {
+        const keyAt = storage.key;
+        const length = storage.length;
+        if (typeof length !== "number" || typeof keyAt !== "function") return [];
+        const out: string[] = [];
+        for (let i = 0; i < length; i += 1) {
+          const key = keyAt.call(storage, i);
+          if (typeof key === "string" && key.startsWith(prefix)) out.push(key);
+        }
+        return out;
+      } catch {
+        return [];
       }
     },
   };
@@ -96,4 +120,9 @@ export function storageSet(key: string, value: string): boolean {
 
 export function storageRemove(key: string): boolean {
   return globalSafe().remove(key);
+}
+
+/** 列举本机存储键（可按前缀过滤）；不可用时返回空数组。 */
+export function storageKeys(prefix = ""): string[] {
+  return globalSafe().keys?.(prefix) ?? [];
 }

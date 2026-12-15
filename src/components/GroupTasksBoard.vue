@@ -109,13 +109,12 @@ import { archivedBadge, groupActiveTodos } from "@/utils/todoBoard";
 import { isTodoBoardMine, isTodoRelatedToMe } from "@/utils/todoPredicates";
 import { filterActiveBoardTodos, rowQuickAction, type BoardMainView } from "@/utils/todoBoardView";
 import {
-  TODO_PENDING_SHIP_KEY,
+  isPendingShipStorageKey,
   loadPendingShip,
   pendingShipIdsFor,
-  prunePendingShipForGroup,
-  prunePendingShipForTodo,
-  savePendingShip,
-  togglePendingShip,
+  prunePendingShipStorageForGroup,
+  prunePendingShipStorageForTodo,
+  togglePendingShipMark,
   type PendingShipMap,
 } from "@/utils/todoPendingShip";
 import { markTodoHelpSeen, readTodoHelpSeen, shouldAutoOpenTodoHelp } from "@/utils/todoHelp";
@@ -383,15 +382,18 @@ function canMarkPendingShip(x: TodoItem): boolean {
 }
 function togglePendingShipOf(x: TodoItem) {
   if (!canMarkPendingShip(x) || !props.groupId) return;
-  const was = pendingShipOf(x);
-  const next = togglePendingShip(pendingShipMap.value, myId.value, props.groupId, x.todoId, Date.now());
-  pendingShipMap.value = next;
-  savePendingShip(next);
-  app.toast(t(was ? "todo.pendingShip.cleared" : "todo.pendingShip.marked"), "success");
+  const result = togglePendingShipMark(myId.value, props.groupId, x.todoId, Date.now());
+  // 不论成败都从持久化层重读：同设备其他窗口可能刚改过（同一任务并发也收敛到同一结果）。
+  pendingShipMap.value = loadPendingShip();
+  if (!result.persisted) {
+    app.toast(t("todo.pendingShip.saveFail"), "error");
+    return;
+  }
+  app.toast(t(result.marked ? "todo.pendingShip.marked" : "todo.pendingShip.cleared"), "success");
 }
 // 同设备多窗口：沿用 localStorage 的同源 storage 事件刷新（不新建通用同步框架）。
 useEventListener(window, "storage", (e: StorageEvent) => {
-  if (e.key === TODO_PENDING_SHIP_KEY) pendingShipMap.value = loadPendingShip();
+  if (isPendingShipStorageKey(e.key)) pendingShipMap.value = loadPendingShip();
 });
 // 任务永久删除（其他端删除也会让本机折叠结果里消失）：仅当本群任务行**确实就绪**（非加载中/非读失败）
 // 时才清理本群指向已不存在任务的标记；群离线/成员或任务数据未加载时保留标记。
@@ -400,10 +402,8 @@ watch(
   ([status]) => {
     if (status !== "ready" || !props.groupId) return;
     const existing = new Set(todos.value.map((x) => x.todoId));
-    const next = prunePendingShipForGroup(pendingShipMap.value, props.groupId, existing);
-    if (next !== pendingShipMap.value) {
-      pendingShipMap.value = next;
-      savePendingShip(next);
+    if (prunePendingShipStorageForGroup(props.groupId, existing)) {
+      pendingShipMap.value = loadPendingShip();
     }
   },
   { immediate: true },
@@ -2350,10 +2350,8 @@ async function confirmDelete() {
     await chat.updateTodo(props.groupId, x, { deleted: true });
     app.toast(t("todo.removeDone"), "success");
     // 任务永久删除：清掉本机「待提测」标记里这一条。
-    const nextShip = prunePendingShipForTodo(pendingShipMap.value, props.groupId, x.todoId);
-    if (nextShip !== pendingShipMap.value) {
-      pendingShipMap.value = nextShip;
-      savePendingShip(nextShip);
+    if (prunePendingShipStorageForTodo(props.groupId, x.todoId)) {
+      pendingShipMap.value = loadPendingShip();
     }
     if (detailId.value === x.todoId) closeDetail();
   } catch (e) {

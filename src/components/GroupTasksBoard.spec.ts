@@ -3,8 +3,14 @@ import { computed, h, reactive, ref, type Component } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 import GroupTasksBoard from "./GroupTasksBoard.vue";
 import { t } from "@/i18n";
-import { storageGet, storageRemove } from "@/utils/safeStorage";
-import { TODO_PENDING_SHIP_KEY } from "@/utils/todoPendingShip";
+import { storageGet, storageRemove, storageSet } from "@/utils/safeStorage";
+import {
+  clearAllPendingShipStorage,
+  loadPendingShip,
+  pendingShipEntryKey,
+  readPendingShipMark,
+  togglePendingShipMark,
+} from "@/utils/todoPendingShip";
 
 const apiMock = vi.hoisted(() => ({
   onBotChanged: vi.fn(async () => () => {}),
@@ -424,7 +430,7 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     apiMock.sendTodoImage.mockReset();
     apiMock.sendTodoImage.mockResolvedValue(undefined);
     storageRemove("gosslan.todoHelp.seen.v1");
-    storageRemove(TODO_PENDING_SHIP_KEY);
+    clearAllPendingShipStorage();
   });
 
   it("主视图：默认「待我处理」只列与我相关的任务；切「全部任务」列出全部活动任务；已归档单独入口", async () => {
@@ -552,7 +558,8 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     await flushPromises();
     expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("true");
     expect(w.find("[data-todo-pending-ship]").text()).toContain(t("todo.pendingShip.on"));
-    expect(storageGet(TODO_PENDING_SHIP_KEY)).toContain("t1");
+    expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).not.toBeNull();
+    expect(Object.prototype.hasOwnProperty.call(loadPendingShip(), JSON.stringify(["me", "g1", "t1"]))).toBe(true);
     // 不改变共享任务状态：只做本机存储与提示，不调用 updateTodo。
     expect(chatState.updateTodo).not.toHaveBeenCalled();
 
@@ -565,7 +572,8 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     await w.find("[data-todo-pending-ship]").trigger("click");
     await flushPromises();
     expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("false");
-    expect(storageGet(TODO_PENDING_SHIP_KEY) ?? "").not.toContain("t1");
+    expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).toBeNull();
+    expect(Object.prototype.hasOwnProperty.call(loadPendingShip(), JSON.stringify(["me", "g1", "t1"]))).toBe(false);
 
     await w.find("[data-filter-pending]").trigger("click");
     await flushPromises();
@@ -574,5 +582,30 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     expect(empty.exists()).toBe(true);
     expect(empty.attributes("data-title")).toBe(t("todo.pendingShip.empty"));
     w.unmount();
+  });
+
+  it("本机「待提测」标记：其它窗口写入经 storage 事件同步；任务行未就绪/读失败时不误删", async () => {
+    const w = mountBoard();
+    await flushPromises();
+    const entryKey = pendingShipEntryKey("me", "g1", "t1");
+    expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("false");
+    storageSet(entryKey, "1234");
+    window.dispatchEvent(new StorageEvent("storage", { key: entryKey }));
+    await flushPromises();
+    expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("true");
+    storageRemove(entryKey);
+    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    await flushPromises();
+    expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("false");
+    w.unmount();
+
+    // 群任务行未就绪 / 读失败：不清理已有本机标记（只有 ready 才按现有列表清理）。
+    togglePendingShipMark("me", "g1", "t1", 2000);
+    chatState.groupTodoRows = {};
+    chatState.groupTodoRowsErrors = { "group:g1": "read failed" };
+    const w2 = mountBoard();
+    await flushPromises();
+    expect(readPendingShipMark("me", "g1", "t1")).toBe(true);
+    w2.unmount();
   });
 });
