@@ -189,6 +189,50 @@ describe("notifications 行为（T4/B5）", () => {
     expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
   });
 
+  it("正在查看但窗口隐藏或失焦：不改走 toast，仍进系统通知（hidden/focus 边界）", async () => {
+    harness.activeConv.value = "group:g1";
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-hidden" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(harness.app.toast).not.toHaveBeenCalled();
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-blur" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(harness.app.toast).not.toHaveBeenCalled();
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(2);
+  });
+
+  it("通知总开关关闭：非查看会话的任务事件不进系统通知也不 toast", async () => {
+    harness.app.notifyEnabled = false;
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-off" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(harness.app.toast).not.toHaveBeenCalled();
+    expect(apiMock.notifyDesktop).not.toHaveBeenCalled();
+  });
+
+  it("通知权限被拒：任务事件不发系统通知（不重复请求也不丢到 toast）", async () => {
+    harness.app.ensureNotifyPermission = vi.fn(async () => false);
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-denied" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(harness.app.ensureNotifyPermission).toHaveBeenCalledTimes(1);
+    expect(apiMock.notifyDesktop).not.toHaveBeenCalled();
+    expect(harness.app.toast).not.toHaveBeenCalled();
+  });
+
+  it("群免打扰 + 事件 @我（我是被指派人）：仍允许系统通知", async () => {
+    harness.app.groupDnd = { g1: true };
+    const rec = todoEventRec({ actionId: "act-dnd-mention", type: "review_requested" });
+    const content = JSON.parse(String(rec.content)) as Record<string, unknown>;
+    content.assignees = ["me"];
+    rec.content = JSON.stringify(content);
+    harness.mod.maybeNotify(rec);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+  });
+
   it("截止提醒单飞：权限查询挂起期间的重复触发不重复请求、不重复通知", async () => {
     const gate = deferred<boolean>();
     harness.app.ensureNotifyPermission = vi.fn(() => gate.promise);

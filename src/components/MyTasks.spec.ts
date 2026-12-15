@@ -199,6 +199,26 @@ describe("MyTasks 行为（T4）", () => {
     w.unmount();
   });
 
+  it("全表读取失败后点重试：成功回填后错误块消失并显示任务行", async () => {
+    chatState.groupTodoRowsErrors = { g1: "boom" };
+    const w = mountMyTasks();
+    appState.myTasksOpen = true;
+    await flushPromises();
+    expect(w.text()).toContain(t("todo.myTasks.loadFail"));
+    const retry = w.findAll("button").find((b) => b.text().includes(t("common.retry")));
+    expect(retry).toBeTruthy();
+    chatState.refreshOpenTodos.mockImplementationOnce(async () => {
+      chatState.groupTodoRowsErrors = {};
+      chatState.groupTodoRows = { "group:g1": [] };
+      chatState.personalTodos.takeover = [personal({ todoId: "t-retry" })];
+    });
+    await retry!.trigger("click");
+    await flushPromises();
+    expect(w.text()).not.toContain(t("todo.myTasks.loadFail"));
+    expect(rowButtons(w).length).toBe(1);
+    w.unmount();
+  });
+
   it("移动端打开：切聊天视图 → 打开会话 → 等落定后投递任务焦点 → 关面板", async () => {
     appState.isMobile = true;
     chatState.personalTodos.owned = [personal({ todoId: "t-mobile", ownerId: "me" })];

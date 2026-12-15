@@ -26,7 +26,7 @@ vi.mock("@tauri-apps/api/webview", () => ({
     onDragDropEvent: vi.fn(async () => () => {}),
   }),
 }));
-vi.mock("@/utils/nowTick", () => ({ useNowMs: () => ref(Date.now()) }));
+vi.mock("@/utils/nowTick", () => ({ useNowMs: () => ref(1_768_464_000_000) }));
 vi.mock("@/utils/motion", async () => {
   const { defineComponent, h: hh, ref: r } = await import("vue");
   const tags: Record<string, unknown> = {};
@@ -314,6 +314,50 @@ describe("GroupTasksBoard.saveDraft 原子保存（T4/B3）", () => {
     await flushPromises();
     expect(chatState.updateTodo).toHaveBeenCalledTimes(2);
     expect(w.findAll("button").some((b) => b.text().includes(t("todo.save")))).toBe(false);
+    w.unmount();
+  });
+
+  it("清空标题保存：提示必填、不落库、保留草稿与保存按钮", async () => {
+    const w = mountBoard();
+    await flushPromises();
+    await openDraftForEdit(w);
+    const titleInput = w.find("input:not([data-date-label])");
+    await titleInput.setValue("   ");
+    await w.findAll("button").find((b) => b.text().includes(t("todo.save")))!.trigger("click");
+    await flushPromises();
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+    expect(appState.toast).toHaveBeenCalledWith(t("todo.needTitle"), "error");
+    expect(w.findAll("button").some((b) => b.text().includes(t("todo.save")))).toBe(true);
+    w.unmount();
+  });
+
+  it("只改截止日但无改期权限：截止日字段锁定（disabled）且不弹原因框", async () => {
+    // owner 不是我、creator 不是我、不是群主/管理员 ⇒ changeDue 权限为 false ⇒ 截止日字段锁定
+    chatState.groupTodoRows = {
+      "group:g1": [todoMessage({ owner_id: "bob", assignees: ["bob"] })],
+    };
+    const w = mountBoard();
+    await flushPromises();
+    await openDraftForEdit(w);
+    const due = w.findAll("input[data-date-label]")[0];
+    expect((due.element as HTMLInputElement).disabled).toBe(true);
+    expect(w.findAll("textarea").some((x) => x.attributes("aria-label") === t("todo.actionReasonLabel"))).toBe(false);
+    w.unmount();
+  });
+
+  it("编辑期间任务被删：保存被拦、提示已删除、不落库并保留草稿", async () => {
+    const w = mountBoard();
+    await flushPromises();
+    await openDraftForEdit(w);
+    const titleInput = w.find("input:not([data-date-label])");
+    expect(titleInput.exists()).toBe(true);
+    await titleInput.setValue("任务一改");
+    chatState.groupTodoRows = { "group:g1": [] };
+    await w.findAll("button").find((b) => b.text().includes(t("todo.save")))!.trigger("click");
+    await flushPromises();
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+    expect(appState.toast).toHaveBeenCalledWith(t("todo.alreadyDeleted"), "error");
+    expect(w.findAll("button").some((b) => b.text().includes(t("todo.save")))).toBe(true);
     w.unmount();
   });
 

@@ -22,7 +22,7 @@ const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.met
 const entry = (value: string | null, prev: string | null = null): ActiveConvWrite => ({
   value,
   prev,
-  at: Date.now(),
+  at: 1_760_000_000_000,
   stack: "Error: test",
 });
 

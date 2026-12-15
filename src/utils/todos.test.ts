@@ -1467,8 +1467,9 @@ test("别人的新任务到达后，已经显示过的号一个都不漂移（�
 });
 
 // ── 编号的**显示口径**（字母 + 数字；用户 2026-09-30 那八条，全文见 INV-P29）──────
-test("实时表带上「当前是否归档」——看板与聊天卡片用同一份判定", () => {
-  const now = Date.now();
+test("实时表带上「当前是否归档」——看板与聊天卡片用同一份判定", (t) => {
+  const now = new Date(2026, 0, 15, 12, 0, 0).getTime();
+  t.mock.timers.enable({ apis: ["Date"], now });
   const rows = foldTodos([
     def("live", 1),
     { ...def("done", 2, { status: "done" as const }), content: JSON.stringify({ todo_id: "done", title: "x", number: 2, status: "done", done_at: now }) },
