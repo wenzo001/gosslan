@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import { useEventListener } from "@vueuse/core";
 import { useAuxWindowFailureReport } from "@/composables/useAuxWindowFailureReport";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
+import { useReleaseNotesAuto } from "@/composables/useReleaseNotesAuto";
 import { api } from "@/api";
 import { t } from "@/i18n";
 import { isMac } from "@/utils/platform";
@@ -59,6 +60,18 @@ const crashReport = computed(() => {
   return r && !crashDismissed.value && shouldShowCrashNotice(r.kind) ? r : null;
 });
 const stall = ref<StallView | null>(null);
+const ReleaseNotesDialog = defineAsyncComponent(() => import("@/components/ReleaseNotesDialog.vue"));
+const {
+  open: releaseNotesOpen,
+  versions: releaseNotesVersions,
+  maybeShow: maybeShowReleaseNotes,
+  close: closeReleaseNotes,
+} = useReleaseNotesAuto({
+  crash: () => !!crashReport.value,
+  mismatch: () => !!versionMismatch.value,
+  stall: () => !!stall.value,
+  currentVersion: version,
+});
 /**
  * 渲染层自愈的结局横幅（后端的 `UI_RENDERER_RECOVERED` / "建议重启"）。
  * 取走时机：每秒心跳的返回值（搭顺车，不新增轮询）。
@@ -334,9 +347,11 @@ useEventListener(window, "blur", reportActivity);
 onMounted(async () => {
   // 先起表：init 一旦卡住，卡顿提示与后端心跳都要已经在线（否则"卡在启动"永远看不见）。
   startWatchdogTimers();
+  let initFailed = false;
   try {
     await app.init();
   } catch (e) {
+    initFailed = true;
     console.error("[app] app.init 失败（偏好/设备可能未加载，继续启动）", e);
   } finally {
     startupPhases.mark("coreReady");
@@ -346,6 +361,7 @@ onMounted(async () => {
   try {
     await chat.init();
   } catch (e) {
+    initFailed = true;
     console.error("[app] chat.init 失败", e);
   } finally {
     startupPhases.mark("fullReady");
@@ -353,6 +369,8 @@ onMounted(async () => {
   }
   await applyWindowShape();
   void checkAppVersion();
+  // 升级说明自动弹窗：不 await，不阻塞启动；init 有异常时不弹也不标 seen。
+  void maybeShowReleaseNotes(initFailed);
 });
 
 // 主题切换（浅/深/跟随系统变化）时同步窗口背景色，保持圆角外与内容同色。
@@ -417,4 +435,12 @@ onUnmounted(stopWatchdogTimers);
     用户可能停在任何页面，弹在会话内会看不见。
   -->
   <SharePanel />
+  <ReleaseNotesDialog
+    v-if="releaseNotesOpen"
+    :open="releaseNotesOpen"
+    :versions="releaseNotesVersions"
+    :current-version="version"
+    auto-mode
+    @close="closeReleaseNotes"
+  />
 </template>

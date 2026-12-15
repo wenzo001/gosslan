@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, defineAsyncComponent, onMounted, ref } from "vue";
 import { useAppStore } from "@/stores/useAppStore";
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
+import SettingsRow from "@/components/settings/SettingsRow.vue";
+import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 
 import UpdatePanel from "@/components/settings/UpdatePanel.vue";
 import AndroidUpdatePanel from "@/components/settings/AndroidUpdatePanel.vue";
@@ -14,6 +16,8 @@ import { androidUpdater } from "@/updater/androidInstance";
 
 const emit = defineEmits<{ (e: "dev-open"): void }>();
 const app = useAppStore();
+const ReleaseNotesDialog = defineAsyncComponent(() => import("@/components/ReleaseNotesDialog.vue"));
+const releaseNotesOpen = ref(false);
 /** 应用内更新：桌面用 Tauri updater；Android 用独立的应用内升级；iOS 仍只能手动下载。 */
 const updatesSupported = !isAndroid && !isIOS;
 
@@ -97,6 +101,20 @@ async function onFingerprintTap() {
         </span>
       </div>
     </div>
+    <div class="ml-4 h-px bg-[var(--gosslan-divider)]" />
+    <SettingsRow
+      :label="t('settings.about.releaseNotes')"
+      :description="t('settings.about.releaseNotesDesc')"
+      last
+    >
+      <SecondaryBtn
+        size="dense"
+        :aria-label="t('settings.about.releaseNotesOpenLabel')"
+        @click="releaseNotesOpen = true"
+      >
+        {{ t("settings.about.releaseNotesOpen") }}
+      </SecondaryBtn>
+    </SettingsRow>
   </SettingsGroup>
 
   <SettingsGroup :title="t('settings.updates.title')" class="mt-5">
@@ -123,4 +141,11 @@ async function onFingerprintTap() {
       @switch-source="updater.chooseSource($event)"
     />
   </SettingsGroup>
+  <ReleaseNotesDialog
+    v-if="releaseNotesOpen"
+    :open="releaseNotesOpen"
+    :current-version="version"
+    show-history
+    @close="releaseNotesOpen = false"
+  />
 </template>
