@@ -425,6 +425,7 @@ pub struct IncomingMessage<'a> {
 
 /// B5：`message-received` 的投递来源标记（**只随本机事件传递**，不落库、不进协议/加密载荷）。
 pub const MESSAGE_DELIVERY_LIVE: &str = "live";
+#[cfg_attr(not(test), allow(dead_code))]
 pub const MESSAGE_DELIVERY_BACKFILL: &str = "backfill";
 
 /// 本机即时产生的消息/回填事件：记录字段逐项扁平保留，仅追加 `delivery`。
@@ -3828,7 +3829,9 @@ mod tests {
     /// 该字段只存在于本机 event JSON，不落库/不进协议。
     #[test]
     fn delivered_message_event_flattens_record_and_carries_delivery_only_in_event_json() {
-        use super::{DeliveredMessageEvent, MessageRecord, MESSAGE_DELIVERY_BACKFILL, MESSAGE_DELIVERY_LIVE};
+        use super::{
+            DeliveredMessageEvent, MessageRecord, MESSAGE_DELIVERY_BACKFILL, MESSAGE_DELIVERY_LIVE,
+        };
         let rec = MessageRecord {
             fail_code: None,
             id: 9,
@@ -3845,7 +3848,11 @@ mod tests {
             local_id: None,
         };
         for delivery in [MESSAGE_DELIVERY_LIVE, MESSAGE_DELIVERY_BACKFILL] {
-            let v = serde_json::to_value(DeliveredMessageEvent { record: &rec, delivery }).unwrap();
+            let v = serde_json::to_value(DeliveredMessageEvent {
+                record: &rec,
+                delivery,
+            })
+            .unwrap();
             assert_eq!(v.get("msg_id").and_then(|x| x.as_str()), Some("m2"));
             assert_eq!(v.get("seq").and_then(|x| x.as_i64()), Some(7));
             assert_eq!(v.get("delivery").and_then(|x| x.as_str()), Some(delivery));
@@ -3884,17 +3891,29 @@ mod tests {
         let mut ambiguous_emits = 0usize;
         for src in ambiguous_sources {
             ambiguous_emits += src.matches("emit(\"message-received\"").count()
-                + if src.contains("\"message-received\"") && !src.contains("emit(\"message-received\"") { 1 } else { 0 };
+                + if src.contains("\"message-received\"")
+                    && !src.contains("emit(\"message-received\"")
+                {
+                    1
+                } else {
+                    0
+                };
             assert!(
                 !src.contains("DeliveredMessageEvent"),
                 "混合入站路径不得猜测标记 live/backfill"
             );
         }
-        assert!(ambiguous_emits >= 6, "入站混合发射点审计数量异常：{ambiguous_emits}");
+        assert!(
+            ambiguous_emits >= 6,
+            "入站混合发射点审计数量异常：{ambiguous_emits}"
+        );
 
         let hist = include_str!("network/group_history.rs");
         assert!(hist.contains("GROUP_HISTORY_EVENT"));
-        assert!(!hist.contains("\"message-received\""), "历史补拉不应 emit message-received");
+        assert!(
+            !hist.contains("\"message-received\""),
+            "历史补拉不应 emit message-received"
+        );
     }
 
     #[test]
