@@ -29,6 +29,18 @@ export function uiScaleFactor(percent: UiScalePercent): number {
   return percent / 100;
 }
 
+/**
+ * 该平台是否支持应用级界面缩放。
+ *
+ * 移动端（Android / iOS）不开放整页缩放：CSS zoom 在 Android WebView 上已被原型证伪，
+ * 原生缩放桥接不在本轮范围（产品决定：移动端隐藏入口、忽略旧持久值、保留字体大小设置）。
+ * 入参用对象而不是布尔，是为了让调用方显式传平台身份（`isMobilePlatform`），
+ * 不要误传布局形态 `app.isMobile`。
+ */
+export function uiScaleSupported(p: { mobile: boolean }): boolean {
+  return !p.mobile;
+}
+
 /** 上下调一档，夹在首末档（到边界原地不动）。 */
 export function stepUiScale(current: UiScalePercent, dir: 1 | -1): UiScalePercent {
   const idx = UI_SCALE_LEVELS.indexOf(current);

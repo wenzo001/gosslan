@@ -103,6 +103,9 @@ function audit(tokens: Record<string, string>, _mode: ThemeMode): Fail[] {
     pair("--gosslan-text", bg, F.body, 4.5);
     pair("--gosslan-text-2", bg, F.secondary, 4.5);
   }
+  // 选中行底也是 `--gosslan-text-2` 的真实承载面（会话列表选中行的预览/时间等）：
+  // 暗色 list-active 比 panel 更亮，只对 panel 求解时该组合 Lc 68.4 < 70（palette 探针既有红）。
+  pair("--gosslan-text-2", "--gosslan-list-active", F.secondary, 4.5);
   pair("--gosslan-placeholder", "--gosslan-field", F.weak, 4.5);
   pair("--gosslan-card-ink", "--gosslan-card", F.body, 4.5);
   pair("--gosslan-list-active-text", "--gosslan-list-active", F.body, 4.5);
@@ -154,6 +157,17 @@ test("阈值就是契约里的那几档（调低必须让本文件红）", () =>
   // 构造性证明：3.6:1 落在 4.5 与 3.0 之间 —— 一旦把 WCAG 阈值下调到 3.0，正文这一档就会放过它。
   const ratio = wcagRatio(hexToRgb("#8a8a8a"), hexToRgb("#ffffff"));
   assert.ok(ratio > 3.0 && ratio < 4.5, `夹具比值应落在两档之间，实际 ${ratio.toFixed(2)}`);
+});
+
+test("反例自证：text-2 只对 panel 求解时在选中行底上必须被契约抓到（2026-12-15 既有红）", () => {
+  const tokens = buildThemeTokens(DEFAULT_SEED, "dark");
+  const oldFg = "#cdced1";
+  const lc = Math.abs(apcaLc(hexToRgb(oldFg), hexToRgb(tokens["--gosslan-list-active"])));
+  assert.ok(lc < APCA_LIMITS.secondary, `旧值在选中行底应低于阈值，实际 Lc=${lc.toFixed(1)}`);
+  // 用旧值替换 text-2 后跑 audit：必须报出 list-active 这一对（证明这条判据不是空转）。
+  const broken = { ...tokens, "--gosslan-text-2": oldFg };
+  const fail = audit(broken, "dark").find((f) => f.pair === "--gosslan-text-2 on --gosslan-list-active");
+  assert.ok(fail, "旧值必须被 audit 报成 --gosslan-text-2 on --gosslan-list-active 不达标");
 });
 
 test("全部内置主题 + 极端输入 + 随机采样：亮/暗两套矩阵全部达标", () => {

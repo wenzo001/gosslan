@@ -8,6 +8,7 @@ import {
   stepUiScale,
   uiScaleFactor,
   uiScaleLabel,
+  uiScaleSupported,
 } from "./uiScale.ts";
 
 test("档位就是 90/100/110/125/150/175/200（增删要同时改测试与设置页）", () => {
@@ -42,4 +43,9 @@ test("uiScaleFactor / label", () => {
   assert.equal(uiScaleFactor(100), 1);
   assert.equal(uiScaleFactor(150), 1.5);
   assert.equal(uiScaleLabel(175), "175%");
+});
+
+test("uiScaleSupported：仅桌面平台支持应用级缩放（移动端不开放）", () => {
+  assert.equal(uiScaleSupported({ mobile: false }), true);
+  assert.equal(uiScaleSupported({ mobile: true }), false);
 });

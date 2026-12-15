@@ -9,7 +9,7 @@
  * `storage` 事件同步（同源 localStorage 的跨文档事件）。
  */
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { isAndroid } from "@/utils/platform";
+import { isMobilePlatform } from "@/utils/platform";
 import { storageGet, storageSet } from "@/utils/safeStorage";
 import {
   UI_SCALE_DEFAULT,
@@ -17,11 +17,16 @@ import {
   parseUiScale,
   stepUiScale,
   uiScaleFactor,
+  uiScaleSupported,
   type UiScalePercent,
 } from "@/utils/uiScale";
 
 /** 记录当前实际生效的档位（跨窗口同步/步进都读它，不重复解析存储）。 */
 let current: UiScalePercent | null = null;
+
+function supported(): boolean {
+  return uiScaleSupported({ mobile: isMobilePlatform });
+}
 
 function appRoot(): HTMLElement | null {
   return typeof document === "undefined" ? null : document.getElementById("app");
@@ -39,18 +44,19 @@ function clearCssZoom() {
 }
 
 /**
- * 应用一个档位。失败顺序：WebView zoom → CSS zoom（Android 直接走 CSS，避免某些 WebView
- * 的 zoom 调用静默不生效）。
+ * 应用一个档位。失败顺序：WebView zoom → CSS zoom。
+ *
+ * 移动端（Android / iOS）不开放应用级缩放：忽略请求、不写 DOM、也不调用 setZoom
+ * （产品决定；Wry Android 的 zoom 是 no-op、CSS zoom 已被原型证伪）。
  */
 export async function applyUiScalePercent(percent: UiScalePercent): Promise<void> {
-  current = percent;
-  const factor = uiScaleFactor(percent);
-  if (isAndroid) {
+  if (!supported()) {
+    current = percent;
     clearCssZoom();
-    // Android WebView 没有可靠的 webview zoom 语义，直接用 CSS zoom 兜底。
-    fallbackCssZoom(factor);
     return;
   }
+  current = percent;
+  const factor = uiScaleFactor(percent);
   try {
     await getCurrentWebview().setZoom(factor);
     clearCssZoom();
@@ -59,14 +65,23 @@ export async function applyUiScalePercent(percent: UiScalePercent): Promise<void
   }
 }
 
-/** 读取存储并应用（每个窗口启动时调用一次）。 */
+/**
+ * 读取存储并应用（每个窗口启动时调用一次）。
+ *
+ * 移动端按 100% 运行且**不写回/不删除** `gosslan.uiScale`（保留桌面端共用偏好）。
+ */
 export async function applyStoredUiScale(): Promise<void> {
+  if (!supported()) {
+    await applyUiScalePercent(UI_SCALE_DEFAULT);
+    return;
+  }
   await applyUiScalePercent(parseUiScale(storageGet(UI_SCALE_STORAGE_KEY)));
 }
 
-/** 设置页改档：先落存储再应用；其它窗口收到 storage 事件后自行应用。 */
+/** 设置页改档：先落存储再应用；其它窗口收到 storage 事件后自行应用。移动端不写存储。 */
 export function setUiScalePercent(percent: UiScalePercent): UiScalePercent {
   const next = parseUiScale(String(percent));
+  if (!supported()) return next;
   storageSet(UI_SCALE_STORAGE_KEY, String(next));
   void applyUiScalePercent(next);
   return next;
@@ -74,6 +89,7 @@ export function setUiScalePercent(percent: UiScalePercent): UiScalePercent {
 
 /** 键盘步进（⌘/Ctrl +/−）：从当前生效档位走一档。 */
 export function stepUiScaleBy(dir: 1 | -1): UiScalePercent {
+  if (!supported()) return UI_SCALE_DEFAULT;
   const base = current ?? parseUiScale(storageGet(UI_SCALE_STORAGE_KEY));
   return setUiScalePercent(stepUiScale(base, dir));
 }

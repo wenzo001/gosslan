@@ -428,10 +428,13 @@ export function buildThemeTokens(seedHex: string, mode: ThemeMode): Record<strin
     mode === "light"
       ? solveDarkText(hexToRgb(surf.card), tC, seed.H, S.targets.body)
       : solveLightText(hexToRgb(surf.panel), tC, seed.H, S.targets.body);
+  // 二次文字必须对「最差的实际承载面」求解：暗色下会出现在选中行底 `list-active`（比 panel 更亮）
+  // 与卡片/列表/输入框上；亮色下最差是 card（最暗）。只对 panel 求解时暗色选中行预览落到
+  // APCA Lc 68.4 < 70（2026-12-15 palette 探针的既有红）。
   const text2 =
     mode === "light"
       ? solveDarkText(hexToRgb(surf.card), tC, seed.H, S.targets.secondary)
-      : solveLightText(hexToRgb(surf.panel), tC, seed.H, S.targets.secondary);
+      : solveLightText(hexToRgb(surf.listActive), tC, seed.H, S.targets.secondary);
   const receiptRead = solveReceiptRead(seed, mode, accentInk, text2);
   const weak =
     mode === "light"

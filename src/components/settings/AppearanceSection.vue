@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useAppStore, type AppearanceMode } from "@/stores/useAppStore";
-import { parseUiScale, UI_SCALE_LEVELS, uiScaleLabel, UI_SCALE_STORAGE_KEY } from "@/utils/uiScale";
+import { isMobilePlatform } from "@/utils/platform";
+import { parseUiScale, uiScaleLabel, uiScaleSupported, UI_SCALE_LEVELS, UI_SCALE_STORAGE_KEY } from "@/utils/uiScale";
 import { setUiScalePercent } from "@/utils/uiScaleRuntime";
 import { storageGet } from "@/utils/safeStorage";
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
@@ -80,9 +81,10 @@ const appearanceOptions = computed(() => [
 ]);
 const fontOptions = computed(() => fonts.map((f) => ({ value: f.value, label: t(f.label) })));
 
-/** 界面缩放档位（90–200%）：语义与浏览器 ⌘/Ctrl +/− 一致，全窗口生效。 */
+/** 界面缩放档位（90–200%）：语义与浏览器 ⌘/Ctrl +/− 一致，全窗口生效。移动端不开放（隐藏入口）。 */
 const uiScale = ref(parseUiScale(storageGet(UI_SCALE_STORAGE_KEY)));
 const uiScaleOptions = computed(() => UI_SCALE_LEVELS.map((v) => ({ value: String(v), label: uiScaleLabel(v) })));
+const uiScaleSupportedHere = uiScaleSupported({ mobile: isMobilePlatform });
 function onUiScale(value: string) {
   uiScale.value = setUiScalePercent(parseUiScale(value));
 }
@@ -108,6 +110,7 @@ function onUiScale(value: string) {
     </SettingsRow>
 
     <SettingsRow
+      v-if="uiScaleSupportedHere"
       :label="t('settings.appearance.uiScale')"
       :description="t('settings.appearance.uiScale.desc')"
     >

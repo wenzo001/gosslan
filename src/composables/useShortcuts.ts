@@ -1,10 +1,11 @@
 import { useEventListener } from "@vueuse/core";
 import { emitAction } from "@/utils/appActions";
-import { isMac } from "@/utils/platform";
+import { isMac, isMobilePlatform } from "@/utils/platform";
 import { matchAppShortcut } from "@/utils/shortcuts";
 import { useAppStore } from "@/stores/useAppStore";
 import { CHAT_FONT_SIZES } from "@/utils/chatStyle";
 import { resetUiScale, stepUiScaleBy } from "@/utils/uiScaleRuntime";
+import { uiScaleSupported } from "@/utils/uiScale";
 
 /**
  * 应用级键盘快捷键。
@@ -50,21 +51,23 @@ export function useShortcuts() {
       return;
     }
 
-    // ⌘/Ctrl + "=" / "-" / "0" = 标准界面缩放（与浏览器/Safari 同语义）。
-    if (e.key === "0" && !e.shiftKey) {
-      e.preventDefault();
-      resetUiScale();
-      return;
-    }
-    if (e.key === "=" || e.key === "+") {
-      e.preventDefault();
-      stepUiScaleBy(1);
-      return;
-    }
-    if (e.key === "-") {
-      e.preventDefault();
-      stepUiScaleBy(-1);
-      return;
+    // ⌘/Ctrl + "=" / "-" / "0" = 标准界面缩放（与浏览器/Safari 同语义）；移动端不开放此快捷键。
+    if (uiScaleSupported({ mobile: isMobilePlatform })) {
+      if (e.key === "0" && !e.shiftKey) {
+        e.preventDefault();
+        resetUiScale();
+        return;
+      }
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        stepUiScaleBy(1);
+        return;
+      }
+      if (e.key === "-") {
+        e.preventDefault();
+        stepUiScaleBy(-1);
+        return;
+      }
     }
 
     const action = matchAppShortcut({

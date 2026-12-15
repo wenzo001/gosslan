@@ -230,7 +230,7 @@
           var rBg = dark ? [37, 38, 40] : [255, 255, 255];
           var rAccentL = rgbOklch(seedRgb(accent)).L;
           var text2Hex = dark
-            ? solveLightText(seedRgb(hex(0.304, tC)), tC, H, T_SECONDARY, 0.58, 0.97)
+            ? solveLightText(seedRgb(hex(0.355, tC)), tC, H, T_SECONDARY, 0.58, 0.97)
             : solveDarkText(seedRgb(hex(0.917, tC)), tC, H, T_SECONDARY, 0.58, 0.16);
           var text2Ok = rgbOklch(seedRgb(text2Hex));
           var text2Rad = (text2Ok.H * Math.PI) / 180;

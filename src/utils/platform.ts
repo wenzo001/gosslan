@@ -88,6 +88,12 @@ export const isIOS =
     : false;
 
 /**
+ * 移动平台（Android / iOS）——**平台身份**，不是布局形态。
+ * 不要用 `app.isMobile`：桌面窄窗也会命中移动布局，但桌面窗口仍要保留应用级缩放。
+ */
+export const isMobilePlatform = isAndroid || isIOS;
+
+/**
  * 桌面 UA（纯函数）：Windows / macOS / Linux 都算桌面，Android / iOS 不算。
  *
  * 用途：桌面专属的系统能力开关（如「跟随系统开机启动」）在移动端要**整个隐藏**——

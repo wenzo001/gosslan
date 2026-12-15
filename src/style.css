@@ -598,7 +598,7 @@ html.is-mobile {
      漏了这一条就会继承 :root 的压暗值 —— 深底上再压暗，方向正好反了。 */
   --gosslan-accent-ink: #b6cfff;
   /* 已读回执专用档（暗色）：与 :root 成对定义，漏掉会继承亮色的压暗档。 */
-  --gosslan-receipt-read: #86aeff;
+  --gosslan-receipt-read: #8bb1ff;
   /* 主色实底控件的「填充 + 前景」暗色档 —— 与 :root 那三行**成对**，方向相反。
      暗色下必须提亮填充（否则贴在 list/panel #1e293b 上分不开），前景随之换成深墨；
      实测六档可选主色：深墨字压亮填充 5.84~8.43，亮填充 vs 暗面板 4.56~6.59，两条都过。
@@ -649,8 +649,8 @@ html.is-mobile {
      旧值 #a1a2a5 是"控件边框"的强度，被借来画分栏线就成了倒挂。 */
   --gosslan-divider-strong: #3b3c3e;
   --gosslan-text: #e8eaed;
-  --gosslan-text-2: #cdced1;
-  /* 占位符：求解器给出比次要文字**再暗一档**的值（#bfc1c4 vs #cdced1）——
+  --gosslan-text-2: #d3d4d7;
+  /* 占位符：求解器给出比次要文字**再暗一档**的值（#bfc1c4 vs #d3d4d7）——
      占位符不该和真输入值同一个亮度。 `.dark` 不覆盖就会继承亮色的 #68696c。 */
   --gosslan-placeholder: #bfc1c4;
   --gosslan-hover: rgba(248, 250, 252, 0.06);
