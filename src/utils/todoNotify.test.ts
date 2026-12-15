@@ -14,44 +14,25 @@ import {
   todoEventText,
 } from "./todoNotify.ts";
 import { parseTodo, type TodoEventType, type TodoItem } from "./todos.ts";
+import { makeTodo, makeTodoEvent } from "./testFixtures/todo.ts";
 import type { MessageRecord } from "@/types";
 
 function item(event: TodoEventType | null, over: Partial<TodoItem> = {}): TodoItem {
-  return {
-    todoId: "t1",
+  return makeTodo({
     title: "写周报",
     assignees: ["bob"],
-    status: "doing",
     creator: "alice",
-    priority: "normal",
-    category: "task",
-    customCategory: "",
-    customIcon: "tag",
-    description: "",
-    images: [],
-    archived: false,
-    number: 1,
-    relatedOn: null,
-    tags: [],
-    doneAt: null,
-    createdAt: 1,
-    linkedFrom: null,
     ownerId: "bob",
     reviewerIds: ["carol"],
-    dueAt: null,
-    model: "v2",
+    ...over,
     event: event
-      ? {
+      ? makeTodoEvent(event, {
           actionId: "act-1",
-          type: event,
-          note: "",
           prevOwnerId: "alice",
           prevAssignees: ["alice"],
-          prevReviewerIds: [],
-        }
+        })
       : null,
-    ...over,
-  };
+  });
 }
 
 function rec(payload: Record<string, unknown>, sender = "bob"): MessageRecord {

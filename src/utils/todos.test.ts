@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { makeTodo } from "./testFixtures/todo.ts";
 import {
   TODO_AUTO_ARCHIVE_DAYS,
   TODO_STATUS_BAR,
@@ -984,31 +985,20 @@ test("todoCardConcernsMe：建卡只放行创建人与被指派人；其余情�
 
 const todoFixture = (
   over: Partial<TodoItem> & Pick<TodoItem, "todoId">,
-): TodoItem => ({
-  title: "",
-  assignees: [],
-  status: TODO_STATUS_DEFAULT,
-  creator: "other",
-  priority: TODO_PRIORITY_DEFAULT,
-  category: TODO_CATEGORY_DEFAULT,
-  customCategory: "",
-  customIcon: "tag",
-  number: 0,
-  description: "",
-  images: [],
-  archived: false,
-  relatedOn: null,
-  tags: [],
-  linkedFrom: null,
-  ownerId: null,
-  reviewerIds: [],
-  dueAt: null,
-  model: "",
-  event: null,
-  doneAt: null,
-  createdAt: null,
-  ...over,
-});
+): TodoItem =>
+  makeTodo({
+    title: "",
+    assignees: [],
+    status: TODO_STATUS_DEFAULT,
+    creator: "other",
+    priority: TODO_PRIORITY_DEFAULT,
+    category: TODO_CATEGORY_DEFAULT,
+    number: 0,
+    ownerId: null,
+    model: "",
+    createdAt: null,
+    ...over,
+  });
 
 test("徽标只数「与我相关且还活着」：完成与归档都排掉，待办/进行中/延期都算", () => {
   const items: TodoItem[] = [

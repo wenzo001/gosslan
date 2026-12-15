@@ -17,32 +17,16 @@ import {
   type TodoDueReminder,
 } from "./todoReminder.ts";
 import { localToday, type PersonalTodoItem } from "./todoStage.ts";
+import { makeTodo } from "./testFixtures/todo.ts";
 
 function item(over: Partial<PersonalTodoItem> = {}): PersonalTodoItem {
   return {
-    todoId: "t1",
-    title: "写周报",
-    assignees: ["me"],
-    status: "doing",
-    creator: "alice",
-    priority: "normal",
-    category: "task",
-    customCategory: "",
-    customIcon: "tag",
-    description: "",
-    images: [],
-    archived: false,
-    number: 1,
-    relatedOn: null,
-    tags: [],
-    doneAt: null,
-    createdAt: 1,
-    linkedFrom: null,
-    ownerId: "me",
-    reviewerIds: [],
-    dueAt: null,
-    model: "v2",
-    event: null,
+    ...makeTodo({
+      title: "写周报",
+      assignees: ["me"],
+      creator: "alice",
+      ownerId: "me",
+    }),
     convId: "group:g1",
     groupId: "g1",
     ...over,
