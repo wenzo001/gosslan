@@ -121,6 +121,20 @@ function dueLabel(item: PersonalTodoItem): string {
   return t("todo.myTasks.due", { date: item.dueAt });
 }
 
+/** U4：行按钮可访问名包含可见的关键次行信息（群名/阶段/角色/截止），不只标题。 */
+function rowAriaLabel(item: PersonalTodoItem, opts: { role?: boolean; due?: boolean } = {}): string {
+  const parts = [t("todo.myTasks.open"), groupName(item), item.title || t("todo.untitled"), stageText(item)];
+  if (opts.role) {
+    const role = roleText(item);
+    if (role) parts.push(role);
+  }
+  if (opts.due) {
+    const due = dueLabel(item);
+    if (due) parts.push(due);
+  }
+  return parts.join(" · ");
+}
+
 /**
  * 打开一条任务：桌面走独立群任务窗（落到详情）；移动端走应用内任务面板所在的会话。
  * 失败要 toast —— “点了没反应”是本仓最忌讳的形状。
@@ -215,7 +229,7 @@ async function take(item: PersonalTodoItem) {
             <section v-for="s in sections" :key="s.key">
               <div class="mb-1 flex items-baseline gap-2 px-1">
                 <h3 class="text-meta font-medium text-[var(--gosslan-text)]">{{ t(s.titleKey) }}</h3>
-                <span class="text-caption tabular-nums text-[var(--gosslan-text-2)] opacity-70">{{ s.items.length }}</span>
+                <span class="text-caption tabular-nums text-[var(--gosslan-text-2)]">{{ s.items.length }}</span>
               </div>
               <p v-if="s.hintKey" class="mb-1 px-1 text-caption text-[var(--gosslan-text-2)]">
                 {{ t(s.hintKey) }}
@@ -231,7 +245,7 @@ async function take(item: PersonalTodoItem) {
                   <button
                     type="button"
                     class="tap-safe min-w-0 flex-1 text-left"
-                    :aria-label="`${t('todo.myTasks.open')}: ${groupName(item)} · ${item.title || t('todo.untitled')}`"
+                    :aria-label="rowAriaLabel(item, { role: true, due: true })"
                     @click="openItem(item)"
                   >
                     <div class="min-w-0">
@@ -289,7 +303,7 @@ async function take(item: PersonalTodoItem) {
               >
                 <Icon :name="showParticipating ? 'chevron-down' : 'chevron-right'" class="h-3.5 w-3.5 shrink-0" />
                 <span>{{ t("todo.myTasks.participating") }}</span>
-                <span class="text-caption tabular-nums text-[var(--gosslan-text-2)] opacity-70">
+                <span class="text-caption tabular-nums text-[var(--gosslan-text-2)]">
                   {{ participating.length }}
                 </span>
               </button>
@@ -302,7 +316,7 @@ async function take(item: PersonalTodoItem) {
                   <button
                     type="button"
                     class="tap-safe min-w-0 flex-1 text-left"
-                    :aria-label="`${t('todo.myTasks.open')}: ${groupName(item)} · ${item.title || t('todo.untitled')}`"
+                    :aria-label="rowAriaLabel(item, { role: true, due: true })"
                     @click="openItem(item)"
                   >
                     <div class="min-w-0">
@@ -343,7 +357,7 @@ async function take(item: PersonalTodoItem) {
               >
                 <Icon :name="showCompleted ? 'chevron-down' : 'chevron-right'" class="h-3.5 w-3.5 shrink-0" />
                 <span>{{ t("todo.myTasks.completed") }}</span>
-                <span class="text-caption tabular-nums text-[var(--gosslan-text-2)] opacity-70">
+                <span class="text-caption tabular-nums text-[var(--gosslan-text-2)]">
                   {{ t("todo.myTasks.completedCount", { n: completed.length }) }}
                 </span>
               </button>
@@ -356,7 +370,7 @@ async function take(item: PersonalTodoItem) {
                   <button
                     type="button"
                     class="tap-safe min-w-0 flex-1 text-left"
-                    :aria-label="`${t('todo.myTasks.open')}: ${groupName(item)} · ${item.title || t('todo.untitled')}`"
+                    :aria-label="rowAriaLabel(item)"
                     @click="openItem(item)"
                   >
                     <div class="min-w-0">

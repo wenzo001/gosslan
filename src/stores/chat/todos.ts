@@ -4,7 +4,7 @@
  * 职责边界：任务的**读**（`groupTodoRows` 由入口持有、这里只写）与**写**（发到后端并入账）；
  * 时间线渲染仍由 `messaging`/ChatWindow 承担。
  */
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { api } from "@/api";
 import { StaleGuard } from "@/utils/staleGuard";
 import { createSingleFlight } from "@/utils/singleFlight";
@@ -173,12 +173,24 @@ export function createTodosModule(ctx: ChatContext) {
     }
     const next: Record<string, number> = {};
     // 折叠只有一份：`foldTodos` 出当前定义，`openTodosForMe` 出"还活着且与我相关"。
+    const groupsById = new Map(groups.value.map((g) => [g.id, g]));
     for (const [cid, list] of byConv) {
-      const n = openTodosForMe(foldTodos(list), myId).length;
+      const gid = cid.startsWith("group:") ? cid.slice("group:".length) : cid;
+      const grp = groupsById.get(gid);
+      const memberCanTake = !!grp && (grp.members ?? []).includes(myId);
+      const n = openTodosForMe(foldTodos(list), myId, Date.now(), { memberCanTake }).length;
       if (n > 0) next[cid] = n;
     }
     openTodoByConv.value = next;
   }
+
+  // 群列表/成员变化时重算蓝徽标（v2 待接手口径依赖成员关系；沿用 150ms 尾沿合并）。
+  watch(
+    () => groups.value.map((g) => `${g.id}:${(g.members ?? []).join(",")}`).join("|"),
+    () => {
+      if (myDeviceId.value) refreshOpenTodos();
+    },
+  );
 
   // 与独立任务窗同一条 150ms 尾沿合并：20 条任务事件突发最多一次全表 IPC。
   const openTodoRefresh = createTrailingRefresh(() => refreshOpenTodosNow());

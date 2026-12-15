@@ -504,7 +504,7 @@ function submitReply() {
            待接手/验收流程。v2 的阶段/负责人/验收人/截止日/当前原因已在顶部摘要。 -->
       <div
         v-if="item.model !== 'v2' && !item.ownerId"
-        class="opacity-70"
+        class="text-caption text-[var(--gosslan-text-2)]"
       >{{ t("todo.legacyResponsibility") }}</div>
       <!-- 关联时间不在这里回显：它已经是上方可编辑属性（`TodoAttrDateField`），
            再抄一行只读文本会出现"同一条信息两个家"。 -->

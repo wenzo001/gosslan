@@ -1166,6 +1166,11 @@ export const useAppStore = defineStore("app", () => {
     storageRemove(APPEARANCE_STORAGE_KEY);
     storageRemove(LEGACY_DARK_STORAGE_KEY);
     storageRemove(CHAT_STYLE_KEY);
+    // P4：责任模型恢复默认开并清本地开关；提醒 lastFired 清掉以便按当天重新提醒。
+    // 升级说明/群任务帮助的 seen 键故意不清（恢复默认不应重新打扰用户弹窗）。
+    taskRedesignEnabled.value = true;
+    storageRemove(TASK_REDESIGN_KEY);
+    storageRemove("gosslan.todoReminders.v1");
     // 界面缩放也是"外观"的一部分：恢复默认时回 100%（存储清理 + 立刻应用）。
     void import("@/utils/uiScaleRuntime").then((m) => m.resetUiScale());
     applyThemeNow();

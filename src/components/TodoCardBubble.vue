@@ -34,6 +34,7 @@ import {
 } from "@/utils/todos";
 import { t } from "@/i18n";
 import { TODO_STAGE_LABEL_KEY, TODO_STAGE_PILL, todoStage } from "@/utils/todoStage";
+import { useAppStore } from "@/stores/useAppStore";
 import type { MessageRecord } from "@/types";
 
 const props = defineProps<{
@@ -169,10 +170,11 @@ function openPanelKey(e: KeyboardEvent) {
 const status = computed<TodoStatus>(
   () => live.value?.status ?? todo.value?.status ?? "todo",
 );
-/** 责任模型任务显示**阶段**（待验收/待决策/待接手…）；旧版/灰度回退仍显示五态。 */
+const app = useAppStore();
+/** 责任模型任务显示**阶段**（待验收/待决策/待接手…）；受灰度开关约束，关闭时与看板一致回旧五态。 */
 const stage = computed(() => {
   const l = live.value;
-  if (!l || l.model !== "v2") return null;
+  if (!app.taskRedesignEnabled || !l || l.model !== "v2") return null;
   return todoStage({
     status: status.value,
     ownerId: l.ownerId,

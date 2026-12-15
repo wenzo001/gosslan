@@ -1223,7 +1223,7 @@ useEventListener(document, "click", closeFriendMenu);
           class="tap-safe flex h-[42px] shrink-0 items-center gap-1.5 px-2 text-left transition hover:bg-[var(--gosslan-list-hover)]"
           :aria-label="chat.myTaskBadge > 0 ? t('todo.myTasks.badge', { n: chat.myTaskBadge }) : t('todo.myTasks.entry')"
           :title="chat.myTaskBadge > 0 ? t('todo.myTasks.badge', { n: chat.myTaskBadge }) : t('todo.myTasks.entry')"
-          @click="app.openMyTasks"
+          @click="app.openMyTasks()"
         >
           <Icon name="list-todo" class="h-4 w-4 shrink-0" />
           <span class="hidden font-medium desktop:inline">{{ t("todo.myTasks.entry") }}</span>
@@ -1240,7 +1240,7 @@ useEventListener(document, "click", closeFriendMenu);
           class="tap-safe flex h-[42px] min-w-0 flex-1 items-center gap-2 px-3 text-left transition hover:bg-[var(--gosslan-list-hover)] desktop:px-4"
           :aria-label="taskCount > 0 ? t('task.open', { n: taskCount }) : t('task.title')"
           :title="taskCount > 0 ? t('task.open', { n: taskCount }) : t('task.title')"
-          @click="app.openTaskCenter"
+          @click="app.openTaskCenter()"
         >
           <Icon name="arrow-right-left" class="h-4 w-4 shrink-0" />
           <span class="shrink-0 font-medium">{{ t("task.center") }}</span>

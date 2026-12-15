@@ -116,8 +116,19 @@ function copyTask() {
           >
             {{ t("todo.action.decide") }}
           </PrimaryBtn>
+          <!-- 未指派+无验收人时 take 与 complete 同真：只保留 take 一个实底主按钮，
+               complete 降为次要按钮（仍可点，后端允许从 unclaimed 直接完成）。 -->
+          <SecondaryBtn
+            v-if="perms.complete && perms.take"
+            size="default"
+            shrink
+            :disabled="busy"
+            @click="act('complete')"
+          >
+            {{ t("todo.action.complete") }}
+          </SecondaryBtn>
           <PrimaryBtn
-            v-if="perms.complete"
+            v-else-if="perms.complete"
             size="default"
             shrink
             :disabled="busy"

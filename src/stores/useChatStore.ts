@@ -1093,7 +1093,7 @@ export const useChatStore = defineStore("chat", () => {
     syncFriendKeys,
     syncGroupHistoryNow,
     cancelGroupHistory,
-    /** 群 → 「与我相关的未完成任务」数（蓝色徽标的数据源，判定见 `utils/todos::openTodosForMe`） */
+    /** 群 → 「与我相关的未完成任务」数（蓝色徽标数据源；含成员群内 v2 待接手，判定见 utils/todoPredicates） */
     openTodoByConv,
     /** 跨群「我的任务」投影（默认视图与入口徽标同一份数据源，ADR-0026）。 */
     personalTodos,

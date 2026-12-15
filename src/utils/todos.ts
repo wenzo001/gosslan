@@ -1221,18 +1221,28 @@ export function openTodosForMe<
   T extends Pick<TodoItem, "status" | "archived" | "doneAt" | "assignees" | "creator"> & {
     ownerId?: string | null;
     reviewerIds?: string[];
+    model?: TodoItem["model"];
+    event?: TodoItem["event"];
   },
->(items: T[], myId: string, now: number = Date.now()): T[] {
+>(items: T[], myId: string, now: number = Date.now(), opts: { memberCanTake?: boolean } = {}): T[] {
   if (!myId) return [];
-  return items.filter(
-    (t) =>
-      !isTodoTerminalStatus(t.status) &&
-      !isEffectivelyArchived(t, now) &&
-      (t.assignees.includes(myId) ||
-        t.creator === myId ||
-        t.ownerId === myId ||
-        (t.reviewerIds ?? []).includes(myId)),
-  );
+  return items.filter((t) => {
+    if (isTodoTerminalStatus(t.status) || isEffectivelyArchived(t, now)) return false;
+    if (
+      t.assignees.includes(myId) ||
+      t.creator === myId ||
+      t.ownerId === myId ||
+      (t.reviewerIds ?? []).includes(myId)
+    ) {
+      return true;
+    }
+    // 蓝徽标确认口径：成员群里的 v2 待接手任务也算「与我相关」（仅在调用方明确传 true 时）。
+    if (opts.memberCanTake !== true || t.model !== "v2") return false;
+    const ev = t.event?.type;
+    if (ev === "blocked") return false;
+    if (ev === "review_requested" && (t.reviewerIds ?? []).length > 0) return false;
+    return !t.ownerId;
+  });
 }
 
 /**

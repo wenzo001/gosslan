@@ -68,7 +68,7 @@ import CharCounter from "@/components/ui/CharCounter.vue";
 import type { TodoFocusRequest } from "@/types";
 import type { TodoTagCandidate } from "@/api";
 import {
-  TODO_CATEGORIES, TODO_CATEGORY_LABEL_KEY, TODO_CATEGORY_ICON_CLASS, TODO_CATEGORY_PILL, TODO_PRIORITIES, TODO_PRIORITY_LABEL_KEY, TODO_PRIORITY_ICON_CLASS, TODO_PRIORITY_PILL, TODO_SELECTABLE_STATUSES, TODO_STATUSES, TODO_STATUS_BAR, TODO_STATUS_CLASS, TODO_STATUS_DEFAULT, TODO_STATUS_LABEL_KEY, TODO_STATUS_PILL, assigneesInGroup, autoArchiveDaysLeft, buildTodoHistory, canArchiveOrReopenTodo, canEditAssignees, canUpdateTodo, foldTodos, foldTodoReplies, foldTodoRepliesByTodo, isBotOwnedTodo, isEffectivelyArchived, isTodoTerminalStatus, parseTodo, todoCategoryName, todoCode, todoRowTimeText, type TodoHistoryEntry, type TodoImage, type TodoItem, type TodoCategory, type TodoPriority, type TodoStatus, TODO_CUSTOM_ICON_DEFAULT, type TodoCustomIcon, } from "@/utils/todos";
+  TODO_CATEGORIES, TODO_CATEGORY_LABEL_KEY, TODO_CATEGORY_ICON_CLASS, TODO_CATEGORY_PILL, TODO_PRIORITIES, TODO_PRIORITY_LABEL_KEY, TODO_PRIORITY_ICON_CLASS, TODO_PRIORITY_PILL, TODO_SELECTABLE_STATUSES, TODO_STATUS_BAR, TODO_STATUS_CLASS, TODO_STATUS_DEFAULT, TODO_STATUS_LABEL_KEY, TODO_STATUS_PILL, assigneesInGroup, autoArchiveDaysLeft, buildTodoHistory, canArchiveOrReopenTodo, canEditAssignees, canUpdateTodo, foldTodos, foldTodoReplies, foldTodoRepliesByTodo, isBotOwnedTodo, isEffectivelyArchived, isTodoTerminalStatus, parseTodo, todoCategoryName, todoCode, todoRowTimeText, type TodoHistoryEntry, type TodoImage, type TodoItem, type TodoCategory, type TodoPriority, type TodoStatus, TODO_CUSTOM_ICON_DEFAULT, type TodoCustomIcon, } from "@/utils/todos";
 import {
   isTodoRowsLoaded,
   todoRowsLoadState,
@@ -103,7 +103,11 @@ import {
 } from "@/utils/todoStage";
 import type { TodoActionPermissions } from "@/utils/todoStage";
 import { MAX_TODO_NOTE_CHARS } from "@/utils/todos";
-import { storageGet, storageSet } from "@/utils/safeStorage";
+import { storageGet, storageRemove, storageSet } from "@/utils/safeStorage";
+import { archivedBadge, groupActiveTodos } from "@/utils/todoBoard";
+import { isTodoBoardMine } from "@/utils/todoPredicates";
+import { markTodoHelpSeen, readTodoHelpSeen, shouldAutoOpenTodoHelp } from "@/utils/todoHelp";
+import GroupTasksHelp from "@/components/GroupTasksHelp.vue";
 import DangerBtn from "@/components/ui/DangerBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
@@ -161,6 +165,7 @@ const todoLayoutTransition = computed(() =>
       },
 );
 const chat = useChatStore();
+type TodoUpdatePatch = Parameters<typeof chat.updateTodo>[2];
 /** 全局图片预览（#40）：本组件只给数组与来源标记，渲染与切换在那唯一的一份实例里。 */
 const preview = useImagePreviewStore();
 const { memberProfile, myId } = useMemberProfile();
@@ -174,6 +179,7 @@ const groupCreator = computed(() => group.value?.creator ?? "");
 const groupAdmins = computed<string[]>(() => group.value?.admins ?? []);
 /** 本群成员名单（归档/还原那条窄档的判据：只给本群成员，见 `canArchiveOrReopenTodo`）。 */
 const groupMembers = computed<string[]>(() => group.value?.members ?? []);
+const currentGroupMember = computed(() => !!myId.value && groupMembers.value.includes(myId.value));
 /**
  * 可指派 = 当前群成员。已退群的历史指派人不进候选；保存时再兜底过滤一次。
  *
@@ -434,14 +440,9 @@ onUnmounted(() => {
 });
 
 function isAssignedToMe(x: TodoItem): boolean {
-  // 「我的」= 与我责任相关（指派/主负责人/验收人），与「我的任务」/徽标的 openTodosForMe 同口径；
-  // 发起人看自己的任务走「我创建」页签，不在这里重复。
-  return (
-    !!myId.value &&
-    (x.assignees.includes(myId.value) ||
-      x.ownerId === myId.value ||
-      x.reviewerIds.includes(myId.value))
-  );
+  // 「我的」= 与我责任相关（指派/主负责人/验收人）+ 当前群成员可见的 v2 待接手，
+  // 与蓝徽标/「我的任务」同一谓词（B2 二次确认口径）。「我创建」页签仍单独判断。
+  return isTodoBoardMine(x, myId.value, { memberCanTake: currentGroupMember.value });
 }
 function isCreatedByMe(x: TodoItem): boolean {
   return !!myId.value && x.creator === myId.value;
@@ -454,13 +455,14 @@ const filteredActive = computed(() => {
   return activeTodos.value;
 });
 
-/** 按状态分组（空组不占位）——只对**筛选后的活动任务**分组。 */
-const grouped = computed(() =>
-  TODO_STATUSES.map((status) => ({
-    status,
-    items: filteredActive.value.filter((x) => x.status === status),
-  })).filter((g) => g.items.length > 0),
-);
+/** 按状态/阶段分组（空组不占位）——只对**筛选后的活动任务**分组；口径统一在 todoBoard.ts。 */
+const grouped = computed(() => groupActiveTodos(filteredActive.value, { taskRedesignEnabled: app.taskRedesignEnabled }));
+function archivedPill(x: TodoItem): string {
+  return archivedBadge(x, { taskRedesignEnabled: app.taskRedesignEnabled }).pill;
+}
+function archivedLabel(x: TodoItem): string {
+  return t(archivedBadge(x, { taskRedesignEnabled: app.taskRedesignEnabled }).labelKey);
+}
 
 /** 各筛选项的条数（分段控件上的计数）。 */
 const counts = computed<Record<TodoFilter, number>>(() => ({
@@ -583,15 +585,6 @@ watch(
     }
   },
 );
-
-/** 分组小标题的图标（与状态语汇一致：待办=空心圈、进行中=实心点、延期=时钟、做不了=叉圈、完成=对勾圈）。 */
-const STATUS_ICON: Record<TodoStatus, IconName> = {
-  todo: "circle",
-  doing: "circle-dot",
-  overdue: "clock",
-  impossible: "x-circle",
-  done: "check-circle2",
-};
 
 /**
  * 行首那两枚图标的字形（用户 2026-10-09：「任务列表的前面可以加一些小图标，
@@ -769,6 +762,9 @@ const actionPrompt = ref<{
   /** 打开弹框时的基线：decide 只回传用户真正改过的字段，避免旧值覆盖并发更新/退群负责人。 */
   origDueAt: string;
   origOwnerId: string;
+  /** B3：只改截止日时暂存表单其余字段，确认原因框后一次性原子提交。 */
+  pendingBasePatch?: TodoUpdatePatch;
+  pendingImagePaths?: string[];
 } | null>(null);
 const actionPromptTitleKey = computed(() => {
   const a = actionPrompt.value?.action;
@@ -819,6 +815,10 @@ const promptOwnerCurrent = computed(() => {
   return id ? displayMemberName(id) : t("todo.ownerUnset");
 });
 const actionBusy = ref(false);
+/** U6：请求在飞时禁用取消/关闭并吞掉 Esc/遮罩，防在飞误关丢输入。 */
+function closeActionPrompt() {
+  if (!actionBusy.value) actionPrompt.value = null;
+}
 function requestDetailAction(action: string) {
   const x = detailItem.value;
   if (!x) return;
@@ -869,16 +869,18 @@ async function performAction(
   x: TodoItem,
   action: string,
   note: string,
-  patch?: { dueAt?: string; ownerId?: string },
+  patch?: TodoUpdatePatch,
 ): Promise<boolean> {
   if (!props.groupId || actionBusy.value) return false;
   actionBusy.value = true;
   try {
+    const { dueAt, ownerId, ...rest } = patch ?? {};
     await chat.updateTodo(props.groupId, x, {
       action,
       eventNote: note.trim() || undefined,
-      ...(patch?.dueAt !== undefined ? { dueAt: patch.dueAt } : {}),
-      ...(patch?.ownerId !== undefined ? { ownerId: patch.ownerId } : {}),
+      ...rest,
+      ...(dueAt !== undefined ? { dueAt } : {}),
+      ...(ownerId !== undefined ? { ownerId } : {}),
     });
     app.toast(t("todo.actionDone"), "success");
     return true;
@@ -903,7 +905,7 @@ async function confirmActionPrompt() {
   }
   const patch =
     p.action === "change_due"
-      ? { dueAt: p.dueAt }
+      ? { ...(p.pendingBasePatch ?? {}), dueAt: p.dueAt }
       : p.action === "decide"
         ? {
             ...(p.ownerId !== p.origOwnerId ? { ownerId: p.ownerId } : {}),
@@ -917,7 +919,21 @@ async function confirmActionPrompt() {
     note,
     patch,
   );
-  if (ok) actionPrompt.value = null;
+  if (ok) {
+    actionPrompt.value = null;
+    if (p.action === "change_due" && p.pendingBasePatch) {
+      draft.value = null;
+      if (props.groupId) {
+        for (const path of p.pendingImagePaths ?? []) {
+          try {
+            await api.sendTodoImage(props.groupId, p.todo.todoId, path);
+          } catch (e) {
+            app.toastError(e, t("todo.imageSendFail"));
+          }
+        }
+      }
+    }
+  }
 }
 
 // ---------------- 任务详情（点行打开） ----------------
@@ -1048,6 +1064,7 @@ function closeDetail() {
  */
 let pendingFocus: { id: string; mode: "detail" | "highlight" } | null = null;
 function focusTodo(id: string, mode: "detail" | "highlight" = "detail") {
+  helpFocusRequested.value = true;
   const x = todos.value.find((t) => t.todoId === id);
   if (!x) {
     // 任务行可能还在路上（冷启动/换群/通知先到）：先记下，行到了再落详情。
@@ -1115,6 +1132,13 @@ function clampPaneWidth(w: number): number {
 }
 /** 实际渲染宽度：恒夹在可用范围内（窗口拖窄右栏不被挤死）。 */
 const paneLeftPx = computed(() => clampPaneWidth(paneLeftWidth.value));
+/** U8：窄窗/两栏左列 <520/移动端单栏进入 v2 紧凑行（旧任务行保持原样）。 */
+const compactBoardRows = computed(() =>
+  app.isMobile || (twoPaneMode.value ? paneLeftPx.value < 520 : rootWidth.value > 0 && rootWidth.value < 520),
+);
+function compactV2Row(x: TodoItem): boolean {
+  return compactBoardRows.value && app.taskRedesignEnabled && x.model === "v2";
+}
 const saved = Number(storageGet(PANE_STORAGE_KEY));
 if (Number.isFinite(saved) && saved > 0) paneLeftWidth.value = saved;
 function persistPaneWidth() {
@@ -1890,7 +1914,6 @@ async function saveDraft() {
   // 图标与名字同一档：非 custom 档送空串由后端清空，custom 档送白名单内的键。
   const customIcon = d.category === "custom" ? d.customIcon : "";
   saving.value = true;
-  let dueOnlyPrompt: { todo: TodoItem; dueAt: string } | null = null;
   try {
     let todoId: string;
     if (d.todoId) {
@@ -1927,13 +1950,36 @@ async function saveDraft() {
           : [];
         if (dueChanged && !ownerChanged && !reviewerChanged) {
           // 只改截止日：走 `change_due`（需原因 + owner/creator/admin 权限）。
-          // 表单先保存其余字段，再弹原因框；无权限/未改日期不落库。
+          // B3：不先保存其余字段；把表单 patch 暂存在原因框，确认后一次原子提交，
+          // 取消/失败都不落库且保留草稿。
           const perms = actionPermsOf(cur);
           if (!perms.changeDue) {
             app.toast(t("todo.action.dueForbidden"), "error");
             return;
           }
-          dueOnlyPrompt = { todo: cur, dueAt: nextDue };
+          actionPrompt.value = {
+            todo: cur,
+            action: "change_due",
+            note: "",
+            dueAt: nextDue,
+            ownerId: "",
+            origDueAt: cur.dueAt ?? "",
+            origOwnerId: "",
+            pendingBasePatch: {
+              title,
+              assignees,
+              description: d.description,
+              images: d.images,
+              priority: d.priority,
+              category: d.category,
+              customCategory,
+              customIcon,
+              relatedOn: d.relatedOn,
+              tags: d.tags,
+            },
+            pendingImagePaths: Object.values(d.imagePaths),
+          };
+          return;
         } else {
           if (ownerChanged) rolePatch.ownerId = nextOwner;
           if (reviewerChanged) rolePatch.reviewerIds = nextReviewers;
@@ -1998,17 +2044,6 @@ async function saveDraft() {
       }
     }
     draft.value = null;
-    if (dueOnlyPrompt) {
-      actionPrompt.value = {
-        todo: dueOnlyPrompt.todo,
-        action: "change_due",
-        note: "",
-        dueAt: dueOnlyPrompt.dueAt,
-        ownerId: "",
-        origDueAt: dueOnlyPrompt.todo.dueAt ?? "",
-        origOwnerId: "",
-      };
-    }
   } catch (e) {
     app.toastError(e, t(d.todoId ? "todo.updateFail" : "todo.createFail"));
   } finally {
@@ -2248,6 +2283,111 @@ watch(
     }
   },
 );
+
+// ---------------- 群任务帮助（? + 首次自动展开 + 展开即记） ----------------
+const todoHelpStorage = { get: storageGet, set: storageSet, remove: storageRemove };
+const helpOpen = ref(false);
+const helpFocusOnOpen = ref(false);
+const helpSeen = ref(readTodoHelpSeen(todoHelpStorage));
+const helpBtnRef = ref<HTMLElement | null>(null);
+const helpFocusRequested = ref(false);
+const helpPageVisible = ref(typeof document === "undefined" ? true : document.visibilityState === "visible");
+const helpPageFocused = ref(typeof document === "undefined" ? true : document.hasFocus());
+const helpHasFocusTarget = computed(() => !!props.focus?.seq || helpFocusRequested.value);
+
+function openHelp(focusHeading = false) {
+  helpFocusOnOpen.value = focusHeading;
+  helpOpen.value = true;
+  // 展开即记：自动展开与手动点 ? 展开都立即写 seen。
+  if (!helpSeen.value) {
+    helpSeen.value = true;
+    markTodoHelpSeen(todoHelpStorage);
+  }
+}
+
+function closeHelp(returnFocus = true) {
+  if (!helpOpen.value) return;
+  const card = typeof document !== "undefined" ? document.getElementById("group-tasks-help-card") : null;
+  // 只有焦点原本在卡片内时才把焦点还给 ? 按钮；自动展开未抢焦点则保持原焦点不动。
+  const hadFocusInside = !!card && typeof document !== "undefined" && card.contains(document.activeElement);
+  helpOpen.value = false;
+  helpFocusOnOpen.value = false;
+  if (returnFocus && hadFocusInside) void nextTick(() => helpBtnRef.value?.focus());
+}
+
+function toggleHelp() {
+  if (helpOpen.value) closeHelp();
+  else openHelp(true);
+}
+
+function maybeAutoOpenHelp() {
+  if (helpOpen.value || props.open === false) return;
+  if (typeof document !== "undefined") {
+    helpPageVisible.value = document.visibilityState === "visible";
+    helpPageFocused.value = document.hasFocus();
+  }
+  if (
+    shouldAutoOpenTodoHelp({
+      open: props.open === true,
+      standalone: !!props.standalone,
+      groupId: props.groupId,
+      seen: helpSeen.value,
+      hasFocusTarget: helpHasFocusTarget.value,
+      draft: !!draft.value,
+      loadError: !!rowsErrorText.value,
+      visible: helpPageVisible.value,
+      focused: helpPageFocused.value,
+    })
+  ) {
+    openHelp();
+  }
+}
+
+watch(
+  [
+    () => props.open,
+    () => props.resetSeq,
+    () => props.groupId,
+    () => !!draft.value,
+    () => rowsErrorText.value,
+    () => helpHasFocusTarget.value,
+  ],
+  () => {
+    void nextTick(() => maybeAutoOpenHelp());
+  },
+  { immediate: true },
+);
+
+watch(
+  () => props.open,
+  (v) => {
+    if (v === false) helpOpen.value = false;
+  },
+);
+watch(
+  () => props.resetSeq,
+  (seq, prev) => {
+    if (seq != null && seq !== prev) helpOpen.value = false;
+  },
+);
+
+function onHelpWindowActivity() {
+  if (typeof document === "undefined") return;
+  helpPageVisible.value = document.visibilityState === "visible";
+  helpPageFocused.value = document.hasFocus();
+  if (helpPageVisible.value && helpPageFocused.value) maybeAutoOpenHelp();
+}
+onMounted(() => {
+  window.addEventListener("focus", onHelpWindowActivity);
+  window.addEventListener("blur", onHelpWindowActivity);
+  document.addEventListener("visibilitychange", onHelpWindowActivity);
+  maybeAutoOpenHelp();
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("focus", onHelpWindowActivity);
+  window.removeEventListener("blur", onHelpWindowActivity);
+  document.removeEventListener("visibilitychange", onHelpWindowActivity);
+});
 </script>
 
 <template>
@@ -2272,15 +2412,32 @@ watch(
         <template v-if="todos.length">{{ t("todo.doneCount", { n: doneCount, total: todos.length }) }}</template>
         <template v-else>{{ t("todo.title") }}</template>
       </div>
-      <button
-        v-if="!draft"
-        class="tap-safe flex shrink-0 items-center gap-1 rounded-[var(--gosslan-radius-md)] px-2.5 py-1.5 text-body text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
-        @click="startCreate()"
-      >
-        <Icon name="plus" class="h-4 w-4" />
-        {{ t("todo.create") }}
-      </button>
+      <div class="flex shrink-0 items-center gap-1">
+        <button
+          ref="helpBtnRef"
+          type="button"
+          class="tap-safe flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
+          :title="t('todo.help.title')"
+          :aria-label="t('todo.help.title')"
+          :aria-expanded="helpOpen"
+          aria-controls="group-tasks-help-card"
+          @click="toggleHelp()"
+        >
+          <Icon name="help-circle" class="h-4 w-4" />
+        </button>
+        <button
+          v-if="!draft"
+          class="tap-safe flex shrink-0 items-center gap-1 rounded-[var(--gosslan-radius-md)] px-2.5 py-1.5 text-body text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+          @click="startCreate()"
+        >
+          <Icon name="plus" class="h-4 w-4" />
+          {{ t("todo.create") }}
+        </button>
+      </div>
     </div>
+
+    <!-- 群任务帮助：左列头部与页签之间（滚动区外），首次自动展开；不进入 onListKeydown 作用域。 -->
+    <GroupTasksHelp v-if="helpOpen" :auto-focus="helpFocusOnOpen" @close="closeHelp()" />
 
     <!-- 工具行：标签页（全部 / 我的 / 我创建 / 已归档）。
          画板形态是**底边下划线**，与行内的状态胶囊区分开：标签页表达"当前视图"，
@@ -2307,7 +2464,7 @@ watch(
         {{ t(f.labelKey) }}
         <span
           v-if="counts[f.key] !== undefined"
-          class="ml-1 tabular-nums opacity-70"
+          class="ml-1 text-caption tabular-nums font-normal"
         >{{ counts[f.key] }}</span>
         <!-- 下划线必须留在**内容盒内**（`bottom-0`，不再是 `-bottom-px`）：越出 1px 就会被
              `overflow-x-auto` 隐含的 `overflow-y: auto` 记成纵向溢出，页签上长出 8px 竖滚动条
@@ -2415,8 +2572,8 @@ watch(
             />
             <span class="truncate" :title="categoryText(x)">{{ categoryText(x) }}</span>
           </span>
-          <span class="shrink-0 inline-flex h-5 items-center justify-center rounded-full px-2 text-caption font-medium leading-none" :class="TODO_STATUS_PILL[x.status]">
-            {{ statusText(x.status) }}
+          <span class="shrink-0 inline-flex h-5 items-center justify-center rounded-full px-2 text-caption font-medium leading-none" :class="archivedPill(x)">
+            {{ archivedLabel(x) }}
           </span>
           <!-- 快捷「还原」：以前只在详情里（用户 2026-09-24：归档要有还原按钮，
                且和归档一样对全体群成员开放）。点一下 = 把这条从归档里拎回「待办」。 -->
@@ -2448,22 +2605,22 @@ watch(
 
       <!-- 活动任务：按状态分组（空组不占位） -->
       <template v-else>
-        <div v-for="g in grouped" :key="g.status">
+        <div v-for="g in grouped" :key="g.key">
           <!-- 分组小标题：带底色的条（分组之间一眼分得开，也给白底卡片一个"分节"观感）。
                左缘与下面每一行画同一道状态色条 ⇒ 整节从上到下是同一个颜色，扫一眼就分组。 -->
           <div class="relative flex items-center gap-1.5 bg-[var(--gosslan-bg)] px-3 py-1.5">
             <span
               class="absolute inset-y-0 left-0 w-0.5"
-              :class="TODO_STATUS_BAR[g.status]"
+              :class="TODO_STATUS_BAR[g.tone]"
               aria-hidden="true"
             ></span>
             <Icon
-              :name="STATUS_ICON[g.status]"
+              :name="g.icon as any"
               class="h-4 w-4 shrink-0"
-              :class="TODO_STATUS_CLASS[g.status]"
+              :class="TODO_STATUS_CLASS[g.tone]"
               :stroke-width="1.9"
             />
-            <span class="text-meta font-medium text-[var(--gosslan-text)]">{{ statusText(g.status) }}</span>
+            <span class="text-meta font-medium text-[var(--gosslan-text)]">{{ t(g.labelKey) }}</span>
             <!-- 只读计数（用户 2026-11-04 #3）：此前这一格只是一个裸数字，与上面筛选胶囊里的
                  计数长得一模一样，被当成"点它就切分组"。现在写成「共 N 条」，且这一整条
                  是纯文本（不是按钮、没有 hover / 焦点）—— 分组本身只随任务状态变化。 -->
@@ -2544,11 +2701,11 @@ watch(
                    行内不写整句（「由 X 发起」那种）—— 11px 下整句读不出主次，标签+名字两段才分得开。
                    详情弹窗里仍用完整句子（那里字号够，读得出）⇒ 同一件事两处写法不同是刻意的。 -->
               <div class="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-caption text-[var(--gosslan-text-2)]">
-                <span v-if="x.creator">
+                <span v-if="(x.creator && !compactV2Row(x)) || (compactV2Row(x) && !x.ownerId && x.creator)">
                   {{ t("todo.rowCreator") }}
                   <span class="font-medium text-[var(--gosslan-text)]">{{ memberProfile(x.creator).name }}</span>
                 </span>
-                <span v-if="rowAssignees(x).length" :title="rowAssigneeNames(x)">
+                <span v-if="rowAssignees(x).length && !compactV2Row(x)" :title="rowAssigneeNames(x)">
                   {{ t("todo.rowAssignee") }}
                   <span
                     v-for="id in rowAssignees(x)"
@@ -2563,7 +2720,7 @@ watch(
                   {{ t("todo.ownerLabel") }}
                   <span class="font-medium text-[var(--gosslan-text)]">{{ memberProfile(x.ownerId).name }}</span>
                 </span>
-                <span v-if="x.reviewerIds.length" :title="t('todo.reviewersLabel')">
+                <span v-if="x.reviewerIds.length && !compactV2Row(x)" :title="t('todo.reviewersLabel')">
                   {{ t("todo.reviewersLabel") }}
                   <span
                     v-for="rid in x.reviewerIds"
@@ -2582,23 +2739,25 @@ watch(
                 </span>
                 <!-- 创建时间直接给绝对年月日时分，再配一句相对新旧；终态额外显示权威完成时间。
                      新旧只靠文字，不靠颜色；null（旧数据）统一显示“未知”。 -->
-                <span class="tabular-nums">
+                <span v-if="!compactV2Row(x)" class="tabular-nums">
                   {{ t("todo.rowCreated") }}
                   <span class="text-[var(--gosslan-text)]">{{ rowTimeText(x).created.absolute }}</span>
                   <template v-if="rowTimeText(x).created.relative"> · {{ rowTimeText(x).created.relative }}</template>
                 </span>
-                <span v-if="rowTimeText(x).terminal" class="tabular-nums">
-                  {{ t("todo.rowTerminal") }}
-                  <span class="text-[var(--gosslan-text)]">{{ rowTimeText(x).terminal?.absolute }}</span>
-                </span>
+                <template v-if="rowTimeText(x).terminal">
+                  <span v-if="!compactV2Row(x)" class="tabular-nums">
+                    {{ t("todo.rowTerminal") }}
+                    <span class="text-[var(--gosslan-text)]">{{ rowTimeText(x).terminal?.absolute }}</span>
+                  </span>
+                </template>
                 <!-- 关联时间：只到年月日，原样显示 `YYYY-MM-DD`（不补时分，避免把"日历日"读成"某天 00:00"） -->
-                <span v-if="x.relatedOn" :title="t('todo.relatedOnLabel')">
+                <span v-if="x.relatedOn && !compactV2Row(x)" :title="t('todo.relatedOnLabel')">
                   {{ t("todo.rowRelatedOn") }}
                   <span class="font-medium tabular-nums text-[var(--gosslan-text)]">{{ x.relatedOn }}</span>
                 </span>
                 <!-- 自动归档可见（#5）：终态任务还有几天从活动列表消失；天数按
                      `TODO_AUTO_ARCHIVE_DAYS` 现算，已归档的行不显示（见 autoArchiveTip）。 -->
-                <span v-if="autoArchiveTip(x)" class="tabular-nums">{{ autoArchiveTip(x) }}</span>
+                <span v-if="autoArchiveTip(x) && !compactV2Row(x)" class="tabular-nums">{{ autoArchiveTip(x) }}</span>
               </div>
             </button>
             <!-- 行尾状态位：v2 任务显示**阶段**（待接手/待验收/待决策/进行中/已完成/已关闭），
@@ -3115,7 +3274,7 @@ watch(
     :open="!!actionPrompt"
     :title="t(actionPromptTitleKey)"
     width="max-w-md"
-    @close="actionPrompt = null"
+    @close="closeActionPrompt"
   >
     <div v-if="actionPrompt" class="space-y-3">
       <p class="truncate text-body text-[var(--gosslan-text)]" :title="actionPrompt.todo.title">
@@ -3140,14 +3299,20 @@ watch(
         :hint="t('todo.formDueHint')"
       />
       <div>
-        <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">
-          {{ t(actionReasonLabelKey) }}
+        <div class="mb-1.5 flex items-center gap-1.5 text-meta text-[var(--gosslan-text-2)]">
+          <span>{{ t(actionReasonLabelKey) }}</span>
+          <span
+            v-if="actionReasonRequired"
+            class="text-caption text-[var(--gosslan-danger-ink)]"
+          >{{ t("todo.actionRequired") }}</span>
         </div>
         <textarea
           v-model="actionPrompt.note"
           rows="3"
           :maxlength="MAX_TODO_NOTE_CHARS"
           :aria-label="t(actionReasonLabelKey)"
+          :aria-required="actionReasonRequired"
+          :disabled="actionBusy"
           class="w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
           :placeholder="t(actionReasonPlaceholderKey)"
         ></textarea>
@@ -3156,11 +3321,12 @@ watch(
         </div>
       </div>
       <div class="flex justify-end gap-2">
-        <SecondaryBtn @click="actionPrompt = null">
+        <SecondaryBtn :disabled="actionBusy" @click="closeActionPrompt">
           {{ t("common.cancel") }}
         </SecondaryBtn>
         <PrimaryBtn
           :disabled="
+            actionBusy ||
             (actionReasonRequired && !actionPrompt.note.trim()) ||
             (actionPrompt.action === 'change_due' &&
               actionPrompt.dueAt === (actionPrompt.todo.dueAt ?? ''))
