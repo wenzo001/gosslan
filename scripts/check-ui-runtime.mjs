@@ -4900,6 +4900,8 @@ async function main() {
     const popclamp = want("popclamp");
     const fieldcontrast = want("fieldcontrast");
     const palette = want("palette");
+    const tapsafe = want("tapsafe");
+    const a1a3 = want("a1a3");
     const crashnotice = want("crashnotice");
     const hangnotice = want("hangnotice");
     const recoverynotice = want("recoverynotice");
@@ -5136,6 +5138,8 @@ async function main() {
     await runSegment("popclamp", popclamp, () => runPopClamp(cdp, url));
     await runSegment("fieldcontrast", fieldcontrast, () => runFieldContrast(cdp, url));
     await runSegment("palette", palette, () => runPalette(cdp, url));
+    await runSegment("tapsafe", tapsafe, () => runTapSafe(cdp, url));
+    await runSegment("a1a3", a1a3, () => runA1A3(cdp, url));
     await runSegment("diag", diag, () => runDiag(cdp, url));
     await runSegment("updater", updater, () => runUpdater(cdp, url));
     await runSegment("avatar", avatar, () => runAvatar(cdp, url));
@@ -32227,6 +32231,555 @@ async function runPalette(cdp, url) {
 
   await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
   console.log(`· palette：${PALETTE_PRESETS.length} 内置主色 × 亮/暗 × 11 类场景，共 ${cells} 格读数`);
+}
+
+// ---------------------------------------------------------------------------
+// `--only=tapsafe`：粗指针命中区实测（U3）
+// ---------------------------------------------------------------------------
+// 用真实浏览器命中测试（elementFromPoint + Input.dispatchMouseEvent）逐个量：
+//   ① raw：把其它交互控件临时 pointer-events:none，量控件自身（含 ::after）真实命中矩形；
+//   ② actual：正常 DOM 下的有效命中矩形；
+//   ③ stolen：可见盒内是否有采样点被别的交互控件抢走；
+//   ④ overlap：raw 命中矩形是否覆盖了其它交互控件的可见盒；
+//   ⑤ click：可见盒中心 + 四角内缩 2px 发真实鼠标事件，落点必须是控件自己（捕获阶段拦截，不触发业务动作）。
+// 判据：raw/actual 宽高都 >= 44，stolen=0，overlap=0，click 全落自己。
+// DEV PROBE：粗指针由 CDP 触控模拟 + setEmulatedMedia 推导，不是 Android 真机触摸屏证据。
+
+const TAP_HELPERS = `(() => {
+  if (window.__tap) return "kept";
+  const INTER = 'button,[role="button"],[role="tab"],a[href],input,select,textarea';
+  const desc = (o) => {
+    if (!o || !o.tagName) return "?";
+    const a = o.getAttribute && o.getAttribute('aria-label');
+    const tt = o.getAttribute && o.getAttribute('title');
+    const more = o.hasAttribute && o.hasAttribute('data-todo-more') ? 'data-todo-more' : '';
+    const tx = String(o.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 16);
+    return o.tagName.toLowerCase() + '[' + (a || tt || more || tx || '?') + ']';
+  };
+  const scanFor = (el, raw) => {
+    const r = el.getBoundingClientRect();
+    const saved = [];
+    if (raw) {
+      document.querySelectorAll(INTER).forEach((o) => {
+        if (o !== el && !el.contains(o) && !o.contains(el)) {
+          saved.push([o, o.style.pointerEvents]);
+          o.style.pointerEvents = 'none';
+        }
+      });
+    }
+    let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, count = 0;
+    const L = Math.floor(r.left - 28), R = Math.ceil(r.right + 28);
+    const T = Math.floor(r.top - 28), B = Math.ceil(r.bottom + 28);
+    for (let y = T; y <= B; y += 1) {
+      for (let x = L; x <= R; x += 1) {
+        const hit = document.elementFromPoint(x + 0.5, y + 0.5);
+        if (hit && (hit === el || el.contains(hit))) {
+          count += 1;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    saved.forEach(([o, v]) => { o.style.pointerEvents = v; });
+    if (!count) return { x: 0, y: 0, w: 0, h: 0, count: 0 };
+    return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1, count };
+  };
+  window.__tap = {
+    measure(sel, idx) {
+      const el = document.querySelectorAll(sel)[idx || 0];
+      if (!el) return { ok: false, miss: sel + '#' + (idx || 0) };
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return { ok: false, zero: true, sel, idx: idx || 0 };
+      const raw = scanFor(el, true);
+      const actual = scanFor(el, false);
+      const stolen = { count: 0, sample: [] };
+      for (let y = Math.ceil(r.top + 1); y < r.bottom - 1; y += 2) {
+        for (let x = Math.ceil(r.left + 1); x < r.right - 1; x += 2) {
+          const hit = document.elementFromPoint(x + 0.5, y + 0.5);
+          if (hit && !(hit === el || el.contains(hit))) {
+            const o = hit.closest ? hit.closest(INTER) : null;
+            if (o && o !== el && !o.contains(el)) {
+              stolen.count += 1;
+              if (stolen.sample.length < 3) stolen.sample.push(desc(o));
+            }
+          }
+        }
+      }
+      const overlap = [];
+      document.querySelectorAll(INTER).forEach((o) => {
+        if (o === el || el.contains(o) || o.contains(el)) return;
+        const q = o.getBoundingClientRect();
+        if (q.width <= 0 || q.height <= 0) return;
+        const ix = Math.min(raw.x + raw.w, q.right) - Math.max(raw.x, q.left);
+        const iy = Math.min(raw.y + raw.h, q.bottom) - Math.max(raw.y, q.top);
+        if (ix > 0.5 && iy > 0.5) overlap.push({ by: desc(o), w: +ix.toFixed(1), h: +iy.toFixed(1) });
+      });
+      return {
+        ok: true, sel, idx: idx || 0, label: desc(el),
+        visible: { x: +r.left.toFixed(1), y: +r.top.toFixed(1), w: +r.width.toFixed(1), h: +r.height.toFixed(1) },
+        raw, actual, stolen, overlap,
+      };
+    },
+    mark(sel, idx, tag) {
+      const el = document.querySelectorAll(sel)[idx || 0];
+      if (!el) return false;
+      el.setAttribute('data-tap-probe', tag);
+      return true;
+    },
+    installClick() {
+      if (window.__tapClickOn) return true;
+      window.__tapClickOn = true;
+      window.__tapLastClick = null;
+      document.addEventListener('click', (e) => {
+        const t = e.target && e.target.closest ? e.target.closest('[data-tap-probe]') : null;
+        window.__tapLastClick = t ? t.getAttribute('data-tap-probe') : null;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }, true);
+      return true;
+    },
+  };
+  return "fresh";
+})()`;
+
+async function runTapSafe(cdp, url) {
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(2_800);
+  await cdp.send("Page.bringToFront").catch(() => {});
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+  }).catch(() => {});
+  await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }).catch(() => {});
+  await cdp.send("Emulation.setEmulatedMedia", {
+    media: "",
+    features: [
+      { name: "pointer", value: "coarse" },
+      { name: "any-pointer", value: "coarse" },
+      { name: "hover", value: "none" },
+      { name: "any-hover", value: "none" },
+    ],
+  }).catch(() => {});
+  await cdp.eval(PAGE_FIXTURE);
+  const media = await cdp.eval(`(() => ({
+    coarse: matchMedia('(pointer: coarse)').matches,
+    anyCoarse: matchMedia('(any-pointer: coarse)').matches,
+    hoverNone: matchMedia('(hover: none)').matches,
+    maxTouch: navigator.maxTouchPoints,
+    innerW: innerWidth,
+    innerH: innerHeight,
+    dpr: devicePixelRatio,
+  }))()`);
+  check("tapsafe 环境 = 390 窄屏 + 粗指针 + 无 hover（CDP 触控模拟）",
+    !!media && media.coarse === true && media.hoverNone === true && media.innerW === 390,
+    "pointer:coarse / hover:none / 390px", JSON.stringify(media));
+  if (!media || media.coarse !== true) {
+    checkState("tapsafe：本机引擎无法模拟 pointer:coarse", "UNSUPPORTED",
+      "pointer:coarse", JSON.stringify(media));
+    return;
+  }
+  const helper = await cdp.eval(TAP_HELPERS);
+  check("tapsafe 命中量具装上", helper === "fresh" || helper === "kept", "fresh|kept", String(helper));
+  await cdp.eval("window.__tap.installClick()");
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      invoke: async () => null,
+      transformCallback: (cb) => cb,
+      convertFileSrc: (p) => p,
+    };
+    if (!window.__TAURI_EVENT_PLUGIN_INTERNALS__) window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    try { localStorage.setItem('gosslan.todoHelp.seen.v1', '1'); } catch (e) {}
+    try { localStorage.setItem('gosslan.taskRedesign.v1', '1'); } catch (e) {}
+    return true;
+  })()`);
+
+  const install = async (cmp, props) => {
+    const r = await cdp.eval(`window.__probe.install(${JSON.stringify(cmp)}, '', ${JSON.stringify(JSON.stringify(props || {}))})`);
+    await sleep(320);
+    return r;
+  };
+
+  const clickAt = async (x, y) => {
+    await cdp.eval("window.__tapLastClick = '__none__'");
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mousePressed", x: Math.round(x), y: Math.round(y), button: "left", clickCount: 1,
+    });
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseReleased", x: Math.round(x), y: Math.round(y), button: "left", clickCount: 1,
+    });
+    return await cdp.eval("window.__tapLastClick");
+  };
+
+  const measureAll = async (scope, selector) => {
+    const infos = await cdp.eval(`(() => {
+      return [...document.querySelectorAll(${JSON.stringify(selector)})].map((el, i) => {
+        const r = el.getBoundingClientRect();
+        const a = el.getAttribute('aria-label') || el.getAttribute('title') || (el.hasAttribute('data-todo-more') ? 'data-todo-more' : '');
+        const tx = String(el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 16);
+        return { i, label: a || tx || el.tagName.toLowerCase(),
+          visible: r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth };
+      });
+    })()`);
+    const rows = [];
+    for (const info of infos) {
+      if (!info.visible) continue;
+      const tag = scope + "#" + info.i;
+      await cdp.eval("window.__tap.mark(" + JSON.stringify(selector) + "," + info.i + "," + JSON.stringify(tag) + ")");
+      const m = await cdp.eval("window.__tap.measure(" + JSON.stringify(selector) + "," + info.i + ")");
+      if (!m || m.ok !== true) {
+        check("tapsafe·" + scope + "·" + info.label + " 量具可读到控件", false, "measure ok", JSON.stringify(m));
+        continue;
+      }
+      const cx = m.visible.x + m.visible.w / 2;
+      const cy = m.visible.y + m.visible.h / 2;
+      const pts = [
+        [cx, cy],
+        [m.visible.x + 2, cy],
+        [m.visible.x + m.visible.w - 2, cy],
+        [cx, m.visible.y + 2],
+        [cx, m.visible.y + m.visible.h - 2],
+      ];
+      const badClicks = [];
+      for (const [x, y] of pts) {
+        const got = await clickAt(x, y);
+        if (got !== tag) badClicks.push({ x: Math.round(x), y: Math.round(y), got });
+      }
+      const pass = m.raw.w >= 44 && m.raw.h >= 44
+        && m.actual.w >= 44 && m.actual.h >= 44
+        && m.stolen.count === 0 && m.overlap.length === 0 && badClicks.length === 0;
+      const detail = {
+        tag, label: info.label, visible: m.visible, raw: m.raw, actual: m.actual,
+        stolen: m.stolen, overlap: m.overlap, badClicks,
+      };
+      rows.push({ pass, ...detail });
+      check(`tapsafe·${scope}·${info.label}：粗指针 raw/actual ≥44×44、不占相邻控件、5 点（中心+四边中点）真实点击都落自己`,
+        pass,
+        "raw/actual >=44×44, stolen=0, overlap=0, clicks=自己",
+        JSON.stringify(detail));
+    }
+    return rows;
+  };
+
+  // 夹具 1：GroupTasksBoard（头部 ? / 新建 / 4 个 tab / 行内快捷完成 / 更多 / 旧版状态胶囊）
+  await install("/src/components/MessageItem.vue", {
+    message: { msg_id: "warm-tap", conv_id: "warm", sender_id: "dev-me", kind: "text", content: "warm", ts: 1, seq: 1 },
+  });
+  await cdp.eval(`window.__probe.seedDevice('dev-me')`);
+  const setup = await cdp.eval(`(async () => {
+    const { api } = await import('/src/api/index.ts');
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const chat = useChatStore();
+    const group = { id: 'group-tap', name: '触控探针群', creator: 'other', members: ['dev-me', 'other'], admins: [] };
+    const rec = (msg_id, seq, p) => ({
+      msg_id, conv_id: 'group:group-tap', sender_id: 'other', kind: 'todo',
+      content: JSON.stringify(p), ts: 1700000000000 + seq, seq, status: 'sent',
+    });
+    const base = { creator: 'other', deleted: false, description: '', images: [], archived: false,
+      done_at: null, priority: 'normal', category: 'task', related_on: null, tags: [],
+      model: 'v2', owner_id: null, reviewer_ids: [], due_at: null, event: null, custom_icon: null };
+    api.getGroupTodoMessages = async () => [
+      rec('m-tap-1', 1, { ...base, todo_id: 'todo-take', number: 1, title: '待接手任务', assignees: [], status: 'todo' }),
+      rec('m-tap-2', 2, { ...base, todo_id: 'todo-done', number: 2, title: '已完成任务', assignees: ['dev-me'], owner_id: 'dev-me', status: 'done', done_at: Date.now() - 1000 }),
+      rec('m-tap-3', 3, { ...base, todo_id: 'todo-legacy', number: 3, title: '旧版任务', assignees: ['dev-me'], status: 'todo', model: '' }),
+    ];
+    api.getGroups = async () => [group];
+    api.getGroupReads = async () => [];
+    api.getFriends = async () => [];
+    api.getPeers = async () => [];
+    api.updateGroupTodo = async () => { window.__tapCalls = (window.__tapCalls || 0) + 1; throw new Error('probe-deny'); };
+    chat.groups = [group];
+    return { ok: true };
+  })()`);
+  check("tapsafe·看板夹具就绪（v2 待接手 / v2 完成 / 旧版任务）",
+    !!setup && setup.ok === true, "ok", JSON.stringify(setup));
+  const boardMounted = await install("/src/components/GroupTasksBoard.vue", {
+    reusePinia: true, groupId: "group-tap", open: true, fill: true,
+  });
+  check("tapsafe·群任务看板挂得起来", !!boardMounted && boardMounted.ok === true, "install ok", JSON.stringify(boardMounted));
+  await sleep(700);
+  const boardRows = await measureAll("看板", "#probe-host button.tap-safe");
+
+  // 夹具 2：MessageReceipt（发送中取消键 / 失败重试键）
+  const rcSending = await install("/src/components/message/MessageReceipt.vue", {
+    state: "sending", title: "", isGroup: false, canCancelSend: true, msgKey: "tap-receipt-1",
+  });
+  check("tapsafe·MessageReceipt（发送中）挂得起来", !!rcSending && rcSending.ok === true, "install ok", JSON.stringify(rcSending));
+  await sleep(150);
+  await cdp.eval("document.getElementById('probe-host').style.padding = '24px'; true");
+  const receiptRows = await measureAll("回执", "#probe-host button.tap-safe");
+
+  // 夹具 3：TodoDetailActions（操作条 + 工具组三枚图标键）
+  const item = {
+    todoId: "todo-act", title: "操作条任务", assignees: ["dev-me"], status: "todo", creator: "dev-me",
+    priority: "normal", category: "task", customCategory: "", customIcon: "task", description: "",
+    images: [], archived: false, number: 1, relatedOn: null, tags: [], doneAt: null,
+    createdAt: 1700000000000, linkedFrom: null, ownerId: "dev-me", reviewerIds: [], dueAt: null,
+    model: "v2", event: null,
+  };
+  const actProps = {
+    item, archived: false, canArchive: false, canRestore: false,
+    canEditStructure: true, canEditAssignees: true, canDelete: true,
+    actionPerms: { take: true, submitReview: false, approve: false, reject: true, block: true,
+      decide: false, close: true, reopen: false, changeDue: true, complete: true },
+  };
+  const actMounted = await install("/src/components/TodoDetailActions.vue", actProps);
+  check("tapsafe·TodoDetailActions 挂得起来", !!actMounted && actMounted.ok === true, "install ok", JSON.stringify(actMounted));
+  await sleep(150);
+  await cdp.eval("document.getElementById('probe-host').style.padding = '24px'; true");
+  const actionRows = await measureAll("详情操作", "#probe-host button.tap-safe");
+
+  const all = [...boardRows, ...receiptRows, ...actionRows];
+  const failed = all.filter((x) => !x.pass);
+  check("tapsafe 总览：全部受测小控件都通过（否则需按读数修热区/布局）",
+    all.length > 0 && failed.length === 0,
+    "未通过 0",
+    `共 ${all.length} 个，未通过 ${failed.length}：` + failed.map((x) => `${x.label}(raw ${x.raw.w}x${x.raw.h}/actual ${x.actual.w}x${x.actual.h}/stolen ${x.stolen.count}/overlap ${x.overlap.length}/clicks ${x.badClicks.length})`).join(" · ").slice(0, 900));
+
+  await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
+  await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+  await cdp.send("Emulation.setEmulatedMedia", { media: "", features: [] }).catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// `--only=a1a3`：A1 升级说明 + A3 群任务帮助的 Chromium dev 验收证据
+// ---------------------------------------------------------------------------
+// 只证明 Chromium dev + CDP 模拟（窄屏/短屏/新标签 localStorage 共享）这一档；
+// Windows/macOS/Android 真机（WebView2/WKWebView/Android 返回键/200% 缩放/跨独立窗口）不在本段证明范围。
+
+async function runA1A3(cdp, url) {
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(2_800);
+  await cdp.send("Page.bringToFront").catch(() => {});
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 390, height: 360, deviceScaleFactor: 2, mobile: true,
+  }).catch(() => {});
+  await cdp.eval(PAGE_FIXTURE);
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      invoke: async () => null,
+      transformCallback: (cb) => cb,
+      convertFileSrc: (p) => p,
+    };
+    if (!window.__TAURI_EVENT_PLUGIN_INTERNALS__) window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    localStorage.removeItem('gosslan.releaseNotes.seenVersion');
+    localStorage.removeItem('gosslan.todoHelp.seen.v1');
+    return true;
+  })()`);
+  const install = async (cmp, props) => {
+    const r = await cdp.eval(`window.__probe.install(${JSON.stringify(cmp)}, '', ${JSON.stringify(JSON.stringify(props || {}))})`);
+    await sleep(420);
+    return r;
+  };
+  const readTab = async (expr) => {
+    const targetUrl = url;
+    const created = await cdp.send("Target.createTarget", { url: targetUrl });
+    let ws2 = null;
+    for (let i = 0; i < 40 && !ws2; i += 1) {
+      await sleep(250);
+      try {
+        const list = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json();
+        const e = list.find((t) => t.id === created.targetId);
+        ws2 = e ? e.webSocketDebuggerUrl : null;
+      } catch { /* 下一轮 */ }
+    }
+    if (!ws2) return { ok: false, why: "no-ws" };
+    const c2 = await Cdp.connect(ws2);
+    try {
+      await c2.send("Runtime.enable");
+      await sleep(1_000);
+      const val = await c2.eval(expr);
+      return { ok: true, val };
+    } finally {
+      try { c2.ws.close(); } catch { /* ignore */ }
+      await cdp.send("Target.closeTarget", { targetId: created.targetId }).catch(() => {});
+    }
+  };
+
+  // ---------- A1：升级说明弹窗（渲染/历史切换/短屏/关闭/返回键/跨标签 seen） ----------
+  const envA1 = await cdp.eval(`({ vis: document.visibilityState, focus: document.hasFocus(), vh: innerHeight, vw: innerWidth })`);
+  check("a1a3·A1 环境：390×360 短屏 + 页面可见有焦点",
+    !!envA1 && envA1.vh === 360 && envA1.vw === 390 && envA1.vis === "visible" && envA1.focus === true,
+    "390×360, visible, focused", JSON.stringify(envA1));
+  const rn = await install("/src/components/ReleaseNotesDialog.vue", {
+    open: true, currentVersion: "7.19.0", showHistory: true, autoMode: false,
+  });
+  check("a1a3·A1 ReleaseNotesDialog 挂得起来", !!rn && rn.ok === true, "install ok", JSON.stringify(rn));
+  await sleep(500);
+  const rnRead = await cdp.eval(`(() => {
+    const d = document.querySelector('[role="dialog"]');
+    if (!d) return { ok: false, dialogs: document.querySelectorAll('[role="dialog"]').length };
+    const r = d.getBoundingClientRect();
+    const tabs = [...d.querySelectorAll('[role="tab"]')];
+    const body = d.querySelector('.gosslan-scroll, .overflow-y-auto') || d;
+    const cs = getComputedStyle(d);
+    return {
+      ok: true,
+      tabs: tabs.length,
+      firstVersion: tabs[0] ? tabs[0].textContent.trim() : '',
+      selected: (tabs.find((x) => x.getAttribute('aria-selected') === 'true') || {}).textContent || '',
+      textLen: (d.innerText || '').length,
+      hasCurrentVersion: (d.innerText || '').includes('7.19.0'),
+      overflowY: cs.overflowY,
+      dialogTop: +r.top.toFixed(1), dialogBottom: +r.bottom.toFixed(1), dialogH: +r.height.toFixed(1),
+      vh: innerHeight,
+      bodyClient: body.clientHeight, bodyScroll: body.scrollHeight,
+      docScroll: document.documentElement.scrollHeight,
+    };
+  })()`);
+  check("a1a3·A1 升级说明弹窗渲染当前版本 + 历史版本入口",
+    !!rnRead && rnRead.ok === true && rnRead.tabs > 1 && rnRead.selected.includes("7.19.0") && rnRead.hasCurrentVersion,
+    "tabs>1, 选中 v7.19.0, 含当前版本内容", JSON.stringify(rnRead));
+  check("a1a3·A1 短屏(360px)下弹窗不溢出视口且内容区可滚动",
+    !!rnRead && rnRead.ok === true && rnRead.dialogTop >= -1 && rnRead.dialogBottom <= rnRead.vh + 1
+      && (rnRead.bodyScroll > rnRead.bodyClient || /auto|scroll/.test(rnRead.overflowY || "")),
+    "dialog 在 0..360 内 + overflow/可滚动", JSON.stringify(rnRead));
+
+  const rnSwitch = await cdp.eval(`(async () => {
+    const d = document.querySelector('[role="dialog"]');
+    const tabs = [...d.querySelectorAll('[role="tab"]')];
+    const target = tabs[1];
+    if (!target) return { ok: false };
+    const before = d.innerText || '';
+    target.click();
+    await new Promise((r) => setTimeout(r, 300));
+    const selected = tabs.find((x) => x.getAttribute('aria-selected') === 'true');
+    return { ok: true, clicked: target.textContent.trim(), selected: selected ? selected.textContent.trim() : '', changed: (d.innerText || '') !== before };
+  })()`);
+  check("a1a3·A1 点历史版本页签 ⇒ 选中态与正文切换",
+    !!rnSwitch && rnSwitch.ok === true && rnSwitch.selected === rnSwitch.clicked && rnSwitch.changed === true,
+    "选中页签=被点页签且正文变化", JSON.stringify(rnSwitch));
+
+  const beforeEsc = await cdp.eval("window.__probe.events.filter((x) => x[0] === 'close').length");
+  await cdp.key("Escape", "Escape", "", 27);
+  await sleep(450);
+  const afterEsc = await cdp.eval("window.__probe.events.filter((x) => x[0] === 'close').length");
+  check("a1a3·A1 Esc 关闭触发一次 close（BaseModal → ReleaseNotesDialog）",
+    afterEsc === beforeEsc + 1, "close +1", `before=${beforeEsc} after=${afterEsc}`);
+
+  // 系统返回键：BaseModal 的 useBackLayer 在 open 时压一层 history，history.back() 必须回一条 close
+  await sleep(300);
+  const beforeBack = await cdp.eval("window.__probe.events.filter((x) => x[0] === 'close').length");
+  await cdp.eval("history.back()");
+  await sleep(1_000);
+  const afterBack = await cdp.eval("window.__probe.events.filter((x) => x[0] === 'close').length");
+  check("a1a3·A1 系统返回键（history.back/popstate）触发一次 close",
+    afterBack === beforeBack + 1, "close +1", `before=${beforeBack} after=${afterBack}`);
+
+  // 跨标签/跨窗口 localStorage 共享（同一 origin 同一 profile）：一个标签写 seen，新开的标签必须读到
+  const wroteSeen = await cdp.eval(`(async () => {
+    const m = await import('/src/utils/releaseNotesStorage.ts');
+    const s = await import('/src/utils/safeStorage.ts');
+    const st = { get: s.storageGet, set: s.storageSet, remove: s.storageRemove };
+    const ok = m.writeSeenVersion(st, '7.19.0');
+    return { ok, local: localStorage.getItem('gosslan.releaseNotes.seenVersion'), read: m.readSeenVersion(st) };
+  })()`);
+  const otherTabSeen = await readTab(`localStorage.getItem('gosslan.releaseNotes.seenVersion')`);
+  check("a1a3·A1 seen 写入后新标签/新窗口读到同一值（localStorage 同源共享）",
+    !!wroteSeen && wroteSeen.ok === true && wroteSeen.local === "7.19.0"
+      && !!otherTabSeen && otherTabSeen.ok === true && otherTabSeen.val === "7.19.0",
+    "localStorage 新标签读到 7.19.0", JSON.stringify({ wroteSeen, otherTabSeen }));
+
+  // ---------- A3：群任务帮助卡片（首次自动展开/不抢焦点/Esc 仅焦点在卡内关闭/短屏滚动/seen 跨标签） ----------
+  await cdp.eval("localStorage.removeItem('gosslan.todoHelp.seen.v1'); true");
+  await cdp.send("Page.bringToFront").catch(() => {});
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+  await sleep(300);
+  const envA3 = await cdp.eval("({ focus: document.hasFocus(), vis: document.visibilityState })");
+  check("a1a3·A3 环境：页面重新置前且聚焦（自动展开前提）",
+    !!envA3 && envA3.focus === true && envA3.vis === "visible", "focused + visible", JSON.stringify(envA3));
+  await install("/src/components/MessageItem.vue", {
+    message: { msg_id: "warm-a1a3", conv_id: "warm", sender_id: "dev-me", kind: "text", content: "warm", ts: 1, seq: 1 },
+  });
+  await cdp.eval("window.__probe.seedDevice('dev-me')");
+  const setup = await cdp.eval(`(async () => {
+    const { api } = await import('/src/api/index.ts');
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const chat = useChatStore();
+    const group = { id: 'group-a1a3', name: '验收探针群', creator: 'other', members: ['dev-me', 'other'], admins: [] };
+    const rec = (msg_id, seq, p) => ({
+      msg_id, conv_id: 'group:group-a1a3', sender_id: 'other', kind: 'todo',
+      content: JSON.stringify(p), ts: 1700000000000 + seq, seq, status: 'sent',
+    });
+    api.getGroupTodoMessages = async () => [
+      rec('m-a1a3-1', 1, { todo_id: 'todo-a1a3', number: 1, title: '帮助验收任务', assignees: ['dev-me'],
+        status: 'todo', creator: 'other', deleted: false, description: '', images: [], archived: false,
+        done_at: null, priority: 'normal', category: 'task', related_on: null, tags: [],
+        model: 'v2', owner_id: null, reviewer_ids: [], due_at: null, event: null, custom_icon: null }),
+    ];
+    api.getGroups = async () => [group];
+    api.getGroupReads = async () => [];
+    api.getFriends = async () => [];
+    api.getPeers = async () => [];
+    chat.groups = [group];
+    return { ok: true };
+  })()`);
+  check("a1a3·A3 看板夹具就绪", !!setup && setup.ok === true, "ok", JSON.stringify(setup));
+  const boardMount = await install("/src/components/GroupTasksBoard.vue", {
+    reusePinia: true, groupId: "group-a1a3", open: true, fill: true, hostHeight: "360px",
+  });
+  check("a1a3·A3 GroupTasksBoard 挂得起来（短屏 360px）", !!boardMount && boardMount.ok === true, "install ok", JSON.stringify(boardMount));
+  await sleep(900);
+  const helpState = await cdp.eval(`(() => {
+    const card = document.querySelector('#group-tasks-help-card');
+    if (!card) return { found: false, activeId: document.activeElement ? document.activeElement.id : '', activeTag: document.activeElement ? document.activeElement.tagName : '' };
+    const r = card.getBoundingClientRect();
+    const body = card.querySelector('.overflow-y-auto');
+    const know = [...card.querySelectorAll('button')].find((b) => (b.textContent || '').includes('知道了') || (b.textContent || '').includes('Got it'));
+    const cs = body ? getComputedStyle(body) : null;
+    return {
+      found: true,
+      cardTop: +r.top.toFixed(1), cardBottom: +r.bottom.toFixed(1), cardH: +r.height.toFixed(1),
+      vh: innerHeight,
+      bodyClient: body ? body.clientHeight : null,
+      bodyScroll: body ? body.scrollHeight : null,
+      bodyMaxH: cs ? cs.maxHeight : null,
+      bodyOverflowY: cs ? cs.overflowY : null,
+      knowBottom: know ? +know.getBoundingClientRect().bottom.toFixed(1) : null,
+      knowVisible: know ? know.getBoundingClientRect().bottom <= innerHeight + 1 : false,
+      activeId: document.activeElement ? document.activeElement.id : '',
+      activeTag: document.activeElement ? document.activeElement.tagName : '',
+      seen: localStorage.getItem('gosslan.todoHelp.seen.v1'),
+    };
+  })()`);
+  check("a1a3·A3 首次打开自动展开帮助卡片（不抢焦点：activeElement 不是卡片标题）",
+    !!helpState && helpState.found === true && helpState.activeId !== "group-tasks-help-title",
+    "卡片存在且 activeId != group-tasks-help-title", JSON.stringify(helpState));
+  check("a1a3·A3 短屏(360px)帮助正文受 40vh 限制并可内部滚动，知道了按钮在视口内",
+    !!helpState && helpState.found === true && helpState.bodyOverflowY === "auto"
+      && helpState.bodyScroll > helpState.bodyClient && helpState.knowVisible === true,
+    "body overflow-y:auto, scrollHeight>clientHeight, know 按钮可见", JSON.stringify(helpState));
+  check("a1a3·A3 展开即记 seen（localStorage 写入 1）",
+    !!helpState && helpState.seen === "1", "seen=1", JSON.stringify(helpState));
+
+  const helpOtherTab = await readTab(`localStorage.getItem('gosslan.todoHelp.seen.v1')`);
+  check("a1a3·A3 seen 在新标签/新窗口读到同一值（localStorage 同源共享）",
+    !!helpOtherTab && helpOtherTab.ok === true && helpOtherTab.val === "1",
+    "新标签读到 1", JSON.stringify(helpOtherTab));
+
+  // Esc 仅在焦点位于卡片内时收起：焦点在外部时不关，焦点移入标题后 Esc 关闭
+  await cdp.eval("document.body.focus && document.body.focus(); true");
+  const cardBeforeEsc = await cdp.eval("!!document.querySelector('#group-tasks-help-card')");
+  await cdp.key("Escape", "Escape", "", 27);
+  await sleep(350);
+  const cardAfterOutsideEsc = await cdp.eval("!!document.querySelector('#group-tasks-help-card')");
+  check("a1a3·A3 Esc（焦点在卡片外）不收起帮助卡片",
+    cardBeforeEsc === true && cardAfterOutsideEsc === true,
+    "卡片仍在", JSON.stringify({ cardBeforeEsc, cardAfterOutsideEsc }));
+  await cdp.eval("(() => { const h = document.getElementById('group-tasks-help-title'); if (h) h.focus(); return document.activeElement && document.activeElement.id; })()");
+  await sleep(120);
+  await cdp.key("Escape", "Escape", "", 27);
+  await sleep(350);
+  const cardAfterInsideEsc = await cdp.eval("!!document.querySelector('#group-tasks-help-card')");
+  check("a1a3·A3 Esc（焦点在卡片标题内）收起帮助卡片",
+    cardAfterInsideEsc === false, "卡片消失", JSON.stringify({ cardAfterInsideEsc }));
+
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+  await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
 }
 
 await main();

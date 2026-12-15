@@ -33,7 +33,7 @@ withDefaults(
     :type="type"
     :disabled="disabled"
     :aria-label="ariaLabel"
-    class="tap-safe inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger)] text-white transition hover:bg-[var(--gosslan-danger-hover)] disabled:opacity-50"
+    class="tap-safe tap-safe-own coarse:min-h-11 coarse:min-w-11 inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger)] text-white transition hover:bg-[var(--gosslan-danger-hover)] disabled:opacity-50"
     :class="[
       shrink ? 'shrink-0' : '',
       size === 'xs' ? 'min-h-7 px-2.5 py-1 text-meta' : '',

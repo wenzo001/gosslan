@@ -44,7 +44,7 @@ withDefaults(
     :type="type"
     :disabled="disabled"
     :aria-label="ariaLabel"
-    class="tap-safe inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+    class="tap-safe tap-safe-own coarse:min-h-11 coarse:min-w-11 inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
     :class="[
       variant === 'outline' ? 'border border-[var(--gosslan-border)] bg-[var(--gosslan-field)]' : '',
       shrink ? 'shrink-0' : '',

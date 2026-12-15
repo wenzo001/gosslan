@@ -5,12 +5,11 @@
  * 多版本按节分别交给 MarkdownText（唯一 v-html 落点）渲染，避免拼成巨型 source。
  */
 import { computed, ref, watch } from "vue";
-import { useI18n } from "vue-i18n";
 import BaseModal from "@/components/BaseModal.vue";
 import MarkdownText from "@/components/ui/MarkdownText.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import { useAppStore } from "@/stores/useAppStore";
-import { t } from "@/i18n";
+import { currentLocale, t } from "@/i18n";
 import { parseReleaseNotes, pickReleaseNotes, type ReleaseNoteSection } from "@/utils/releaseNotes";
 import { CHANGELOG_RAW } from "@/data/releaseNotesSource";
 import { EN_CHANGELOG } from "@/data/releaseNotesEn";
@@ -29,12 +28,11 @@ const props = withDefaults(
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const app = useAppStore();
-const { locale } = useI18n();
 
 const zhSections = parseReleaseNotes(CHANGELOG_RAW);
 const enSections = parseReleaseNotes(EN_CHANGELOG);
 const localized = computed<ReleaseNoteSection[]>(() =>
-  pickReleaseNotes(zhSections, enSections, locale.value === "en-US" ? "en-US" : "zh-CN"),
+  pickReleaseNotes(zhSections, enSections, currentLocale() === "en-US" ? "en-US" : "zh-CN"),
 );
 const availableVersions = computed(() => localized.value.map((s) => s.version));
 
@@ -58,7 +56,7 @@ const title = computed(() =>
 );
 
 watch(
-  [() => props.open, () => props.versions?.join(","), () => locale.value],
+  [() => props.open, () => props.versions?.join(","), () => currentLocale()],
   () => {
     if (!props.open) return;
     if (!installs.value.some((s) => s.version === activeVersion.value)) {

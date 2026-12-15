@@ -78,5 +78,12 @@ export default {
     function desktopVariant({ addVariant }) {
       addVariant("desktop", "html:not(.is-mobile) &");
     },
+    /**
+     * `coarse:` 变体 = 粗指针（触屏）。只用于把关键控件本体抬到 44×44，
+     * 与 `.tap-safe::after` 的伪元素扩展互补（伪元素会被 overflow-hidden / overflow-x-auto 裁剪）。
+     */
+    function coarseVariant({ addVariant }) {
+      addVariant("coarse", "@media (pointer: coarse)");
+    },
   ],
 };

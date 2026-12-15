@@ -2416,7 +2416,7 @@ onBeforeUnmount(() => {
         <button
           ref="helpBtnRef"
           type="button"
-          class="tap-safe flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
+          class="tap-safe tap-safe-own coarse:h-11 coarse:w-11 flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
           :title="t('todo.help.title')"
           :aria-label="t('todo.help.title')"
           :aria-expanded="helpOpen"
@@ -2427,7 +2427,7 @@ onBeforeUnmount(() => {
         </button>
         <button
           v-if="!draft"
-          class="tap-safe flex shrink-0 items-center gap-1 rounded-[var(--gosslan-radius-md)] px-2.5 py-1.5 text-body text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe tap-safe-own coarse:h-11 flex shrink-0 items-center gap-1 rounded-[var(--gosslan-radius-md)] px-2.5 py-1.5 text-body text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
           @click="startCreate()"
         >
           <Icon name="plus" class="h-4 w-4" />
@@ -2454,7 +2454,7 @@ onBeforeUnmount(() => {
         type="button"
         role="tab"
         :data-filter="f.key"
-        class="tap-safe relative h-9 shrink-0 px-2.5 text-meta transition-colors"
+        class="tap-safe tap-safe-own coarse:h-11 relative h-9 shrink-0 px-2.5 text-meta transition-colors"
         :class="filter === f.key
           ? 'font-medium text-[var(--gosslan-accent-ink)]'
           : 'text-[var(--gosslan-text-2)] hover:text-[var(--gosslan-text)]'"
@@ -2778,7 +2778,7 @@ onBeforeUnmount(() => {
                 <button
                   v-if="canChangeStatus(x)"
                   type="button"
-                  class="tap-safe inline-flex h-5 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full px-2 text-caption font-medium leading-none transition hover:-translate-y-0.5 hover:opacity-90 hover:shadow-sm active:translate-y-0"
+                  class="tap-safe tap-safe-tall inline-flex h-5 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full px-2 text-caption font-medium leading-none transition hover:-translate-y-0.5 hover:opacity-90 hover:shadow-sm active:translate-y-0"
                   :class="TODO_STATUS_PILL[x.status]"
                   :title="t('todo.statusLabel')"
                   :aria-label="t('todo.statusLabel')"
@@ -2805,7 +2805,7 @@ onBeforeUnmount(() => {
             <button
               v-if="canQuickComplete(x)"
               type="button"
-              class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-success-soft)] hover:text-[var(--gosslan-success-ink)]"
+              class="tap-safe tap-safe-x flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-success-soft)] hover:text-[var(--gosslan-success-ink)]"
               :title="t('todo.complete')"
               :aria-label="t('todo.complete')"
               @click.stop="completeTodo(x)"
@@ -2823,7 +2823,7 @@ onBeforeUnmount(() => {
               v-if="canArchive(x)"
               type="button"
               data-todo-more
-              class="tap-safe flex h-7 w-5 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
+              class="tap-safe tap-safe-w flex h-7 w-5 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
               :title="t('todo.moreActions')"
               :aria-label="t('todo.moreActions')"
               aria-haspopup="menu"

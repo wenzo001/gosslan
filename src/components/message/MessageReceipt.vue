@@ -179,7 +179,7 @@ function readerAvatar(id: string): string | null {
          "没发出去、已经停了"；不会自动重试，只有点这一下才会重新发送。 -->
     <button
       v-if="(state === 'failed' || state === 'cancelled' || state === 'partial_cancelled') && canRetry"
-      class="tap-safe flex h-5 w-5 items-center justify-center rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)]"
+      class="tap-safe tap-safe-lg flex h-5 w-5 items-center justify-center rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)]"
       :class="state === 'partial_cancelled' ? 'text-[var(--gosslan-warning-ink)]' : 'text-[var(--gosslan-danger-ink)]'"
       :title="retryTitle" :aria-label="t('msg.resend')"
       @click="emit('retry')"
@@ -284,7 +284,7 @@ function readerAvatar(id: string): string | null {
          语义不变：不会自动重试，只有主动点这一下才会重新发送；不操作就永远停在失败态。 -->
     <button
       v-if="state === 'failed' && canRetry"
-      class="tap-safe flex h-5 w-5 items-center justify-center rounded-[var(--gosslan-radius-xs)] text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
+      class="tap-safe tap-safe-lg flex h-5 w-5 items-center justify-center rounded-[var(--gosslan-radius-xs)] text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
       :title="retryTitle" :aria-label="t('msg.resend')"
       @click="emit('retry')"
     >
@@ -304,7 +304,7 @@ function readerAvatar(id: string): string | null {
          能算出真通道时同样可以再发一次（判据在 `utils/resendChannel`）。 -->
     <button
       v-else-if="canRetry"
-      class="tap-safe flex h-5 w-5 items-center justify-center rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)]"
+      class="tap-safe tap-safe-lg flex h-5 w-5 items-center justify-center rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)]"
       :class="state === 'partial_cancelled' ? 'text-[var(--gosslan-warning-ink)]' : 'text-[var(--gosslan-danger-ink)]'"
       :title="retryTitle" :aria-label="t('msg.resend')"
       @click="emit('retry')"
@@ -417,7 +417,7 @@ function readerAvatar(id: string): string | null {
          取消口此前只在右键/长按菜单里，用户看不见"这条还拦得下来"。 -->
     <button
       v-if="state === 'sending' && canCancelSend"
-      class="tap-safe ml-1 flex h-5 w-5 items-center justify-center rounded-[var(--gosslan-radius-xs)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+      class="tap-safe tap-safe-lg ml-1 flex h-5 w-5 items-center justify-center rounded-[var(--gosslan-radius-xs)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
       :title="t('msg.cancelSend')" :aria-label="t('msg.cancelSend')"
       data-cancel-send
       @click="emit('cancel')"

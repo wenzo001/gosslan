@@ -41,7 +41,7 @@ onMounted(async () => {
       </div>
       <button
         type="button"
-        class="tap-safe flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
+        class="tap-safe tap-safe-own coarse:h-11 coarse:w-11 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
         :title="t('todo.help.close')"
         :aria-label="t('todo.help.close')"
         @click="emit('close')"

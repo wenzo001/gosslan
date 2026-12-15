@@ -218,7 +218,7 @@ function onOpenChange(value: boolean) {
               :style="{ height: 'var(--gosslan-header-h)' }"
             >
               <button
-                class="tap-safe flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+                class="tap-safe tap-safe-own coarse:h-11 coarse:w-11 flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
                 :title="t('common.back')" :aria-label="t('common.back')"
                 @click="emit('close')"
               >
@@ -267,7 +267,7 @@ function onOpenChange(value: boolean) {
                 {{ title }}
               </DialogTitle>
               <button
-                class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
+                class="tap-safe tap-safe-own coarse:h-11 coarse:w-11 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
                 :title="t('common.close')" :aria-label="t('common.close')"
                 @click="emit('close')"
               >

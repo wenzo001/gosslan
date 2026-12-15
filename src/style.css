@@ -1453,6 +1453,20 @@ progress {
     position: absolute;
     inset: -8px 0;
   }
+  /* 宽度不足 44 的小控件按实际尺寸补横向热区（只扩到 44，不越过相邻控件）：
+     · tap-safe-x   ：28×28 图标钮 → 四边 -8（44×44）
+     · tap-safe-w   ：28 高 ×20 宽的「更多」→ 横向 -12（44×44）
+     · tap-safe-lg  ：20×20（回执取消/重发）→ 四边 -12（44×44）
+     · tap-safe-tall：20 高但已够宽（状态胶囊）→ 仅纵向 -12（高 44）
+     · tap-safe-h4  ：36×36 工具图标 → 横向 -4（宽 44；配合容器 gap ≥8px） */
+  :where(.tap-safe).tap-safe-x::after { inset: -8px; }
+  :where(.tap-safe).tap-safe-w::after { inset: -8px -12px; }
+  :where(.tap-safe).tap-safe-lg::after { inset: -12px; }
+  :where(.tap-safe).tap-safe-tall::after { inset: -12px 0; }
+  :where(.tap-safe).tap-safe-h4::after { inset: -8px -4px; }
+  /* 本体已达到 44×44（如 coarse:h-11 / coarse:min-h-11）的控件不再扩伪元素，
+     避免相邻行/相邻控件因伪元素外扩而互相压边。 */
+  :where(.tap-safe).tap-safe-own::after { display: none; }
 }
 
 /* iOS 会在聚焦 **font-size < 16px 的表单控件**时自动放大整页，而且不会自动还原 ——

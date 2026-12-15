@@ -101,7 +101,7 @@ function copyTask() {
           <button
             v-if="perms.reject"
             type="button"
-            class="tap-safe inline-flex items-center justify-center whitespace-nowrap rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-danger)] px-3 py-1.5 text-body text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)] disabled:opacity-50"
+            class="tap-safe tap-safe-own coarse:min-h-11 coarse:min-w-11 inline-flex items-center justify-center whitespace-nowrap rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-danger)] px-3 py-1.5 text-body text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)] disabled:opacity-50"
             :disabled="busy"
             @click="act('reject')"
           >
@@ -205,10 +205,10 @@ function copyTask() {
       </div>
       <!-- 工具组：视觉右缘对齐正文右缘（图标自身有 8px 内边距，负外边距把它抵掉），
            命中盒仍留在卡片内边距里。移动端把可见盒抬到 36px，比桌面 32px 更好点。 -->
-      <div class="flex shrink-0 items-center gap-0.5 -mr-2.5 desktop:-mr-2">
+      <div class="flex shrink-0 items-center gap-0.5 coarse:gap-2 -mr-2.5 desktop:-mr-2">
         <button
           type="button"
-          class="tap-safe flex h-9 w-9 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] desktop:h-8 desktop:w-8"
+          class="tap-safe tap-safe-h4 flex h-9 w-9 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] desktop:h-8 desktop:w-8"
           :title="t('todo.copyTaskHint')"
           :aria-label="t('todo.copyTask')"
           @click="copyTask"
@@ -218,7 +218,7 @@ function copyTask() {
         <button
           v-if="canShowEdit"
           type="button"
-          class="tap-safe flex h-9 w-9 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] desktop:h-8 desktop:w-8"
+          class="tap-safe tap-safe-h4 flex h-9 w-9 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] desktop:h-8 desktop:w-8"
           :title="t('todo.edit')"
           :aria-label="t('todo.edit')"
           @click="emit('edit')"
@@ -228,7 +228,7 @@ function copyTask() {
         <button
           v-if="canDelete"
           type="button"
-          class="tap-safe flex h-9 w-9 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-danger-soft)] hover:text-[var(--gosslan-danger-ink)] desktop:h-8 desktop:w-8"
+          class="tap-safe tap-safe-h4 flex h-9 w-9 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-danger-soft)] hover:text-[var(--gosslan-danger-ink)] desktop:h-8 desktop:w-8"
           :title="t('todo.remove')"
           :aria-label="t('todo.remove')"
           @click="emit('remove')"
