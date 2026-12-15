@@ -1,0 +1,238 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { computed, reactive, ref } from "vue";
+import type { MessageRecord } from "@/types";
+
+const apiMock = vi.hoisted(() => ({
+  notifyDesktop: vi.fn(async () => true),
+  requestAttention: vi.fn(async () => undefined),
+  focusWindow: vi.fn(async () => undefined),
+  shakeWindow: vi.fn(async () => undefined),
+  onTrayOpenUnread: vi.fn(async () => () => {}),
+  onBotInboxUpdated: vi.fn(async () => () => {}),
+  botList: vi.fn(async () => []),
+}));
+
+vi.mock("@/api", () => ({
+  api: apiMock,
+  emitAction: vi.fn(),
+  NAVIGATE_TO_BOTS: "bots",
+  NAVIGATE_TO_CONTACTS: "contacts",
+}));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({ label: "main" }),
+}));
+vi.mock("@tauri-apps/plugin-notification", () => ({
+  createChannel: vi.fn(async () => undefined),
+  removeChannel: vi.fn(async () => undefined),
+  sendNotification: vi.fn(),
+  Importance: { High: 4 },
+  Visibility: { Public: 1 },
+}));
+vi.mock("@/utils/appActions", () => ({
+  emitOpenConversation: vi.fn(),
+  emitOpenTask: vi.fn(),
+}));
+vi.mock("@/composables/useWindowLauncher", () => ({
+  launchAuxWindow: vi.fn(async () => undefined),
+}));
+
+import { createNotificationsModule } from "./notifications";
+import { storageGet, storageSet } from "@/utils/safeStorage";
+import { makeTodo } from "@/utils/testFixtures/todo.ts";
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeHarness() {
+  const app = reactive({
+    device: { device_id: "me", nickname: "我" },
+    isMobile: false,
+    notifyEnabled: true,
+    notifyShowContent: true,
+    groupDnd: {} as Record<string, boolean>,
+    taskRedesignEnabled: true,
+    todoReminderEnabled: true,
+    chatVisible: true,
+    chatPageActive: true,
+    remindSound: true,
+    remindVibrate: true,
+    toast: vi.fn(),
+    toastError: vi.fn(),
+    ensureNotifyPermission: vi.fn(async () => true),
+    setMobileView: vi.fn(),
+    closeMyTasks: vi.fn(),
+  });
+  const activeConv = ref<string | null>("group:g2");
+  const groups = ref([
+    { id: "g1", name: "G1", members: ["me", "bob"] },
+    { id: "g2", name: "G2", members: ["me", "bob"] },
+  ]);
+  const groupTodoRows = ref<Record<string, unknown>>({});
+  const totalUnread = computed(() => 0);
+  const state = {
+    app,
+    activeConv,
+    totalUnread,
+    groups,
+    myDeviceId: computed(() => "me"),
+    nicknameOf: (id: string) => id,
+    groupTodoRows,
+    conversations: ref([]),
+  };
+  const api = {
+    send: vi.fn(async () => undefined),
+    openConversation: vi.fn(async () => undefined),
+    locateInLoaded: vi.fn(async () => "ok"),
+  };
+  const mod = createNotificationsModule({ state, api } as never);
+  return { app, activeConv, groups, state, api, mod };
+}
+
+function todoEventRec(over: Partial<MessageRecord> & { actionId?: string; type?: string } = {}): MessageRecord {
+  const { actionId = "act-1", type = "review_requested", ...rest } = over;
+  return {
+    id: 0,
+    msg_id: `m-${actionId}-${Math.random()}`,
+    conv_id: "group:g1",
+    sender_id: "bob",
+    receiver_id: "g1",
+    kind: "todo_update",
+    content: JSON.stringify({
+      todo_id: "t1",
+      title: "写周报",
+      assignees: ["bob"],
+      status: "doing",
+      creator: "alice",
+      owner_id: "bob",
+      reviewer_ids: ["me"],
+      model: "v2",
+      event: {
+        action_id: actionId,
+        event_type: type,
+        note: "",
+        prev_owner_id: "bob",
+        prev_assignees: ["bob"],
+        prev_reviewer_ids: [],
+      },
+    }),
+    ts: Date.now(),
+    seq: 1,
+    status: "delivered",
+    ...rest,
+  };
+}
+
+describe("notifications 行为（T4/B5）", () => {
+  let harness: ReturnType<typeof makeHarness>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 15, 10, 0, 0));
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    apiMock.notifyDesktop.mockClear();
+    apiMock.notifyDesktop.mockResolvedValue(true);
+    apiMock.requestAttention.mockClear();
+    storageSet("gosslan.todoReminders.v1", "{}");
+    harness = makeHarness();
+  });
+
+  afterEach(() => {
+    harness.mod.cancelNotificationTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("任务事件 actionId 去重：同一 action_id 经多路径到达只通知一次", async () => {
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-dup" }));
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-dup" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+    expect(harness.mod.taskDiag.value.eventsDeduped).toBe(1);
+    expect(harness.mod.taskDiag.value.eventsNotified).toBe(1);
+  });
+
+  it("群免打扰：未 @我且非紧急的任务事件被拦截（不进系统通知）", async () => {
+    harness.app.groupDnd = { g1: true };
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-dnd" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(apiMock.notifyDesktop).not.toHaveBeenCalled();
+  });
+
+  it("正在查看该会话且前台可见：不发系统通知，改应用内 toast", async () => {
+    harness.activeConv.value = "group:g1";
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-viewing" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(harness.app.toast).toHaveBeenCalledTimes(1);
+    expect(apiMock.notifyDesktop).not.toHaveBeenCalled();
+  });
+
+  it("权限查询失败：本批通知退回队列并自动重排，重试成功后不丢通知", async () => {
+    harness.app.ensureNotifyPermission = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("ipc down"))
+      .mockResolvedValueOnce(true);
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-retry" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(harness.app.ensureNotifyPermission).toHaveBeenCalledTimes(1);
+    expect(apiMock.notifyDesktop).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(harness.app.ensureNotifyPermission).toHaveBeenCalledTimes(2);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+  });
+
+  it("截止提醒单飞：权限查询挂起期间的重复触发不重复请求、不重复通知", async () => {
+    const gate = deferred<boolean>();
+    harness.app.ensureNotifyPermission = vi.fn(() => gate.promise);
+    const item = {
+      ...makeTodo({
+        title: "明天到期",
+        assignees: ["me"],
+        creator: "alice",
+        ownerId: "me",
+        dueAt: "2026-12-16",
+      }),
+      convId: "group:g1",
+      groupId: "g1",
+    };
+    const stop = harness.mod.startTodoReminders(() => [item], () => "G1");
+    expect(harness.app.ensureNotifyPermission).toHaveBeenCalledTimes(1);
+    // 首轮仍在飞：模拟回到前台触发第二轮 check，必须被 checkInFlight 挡下
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(harness.app.ensureNotifyPermission).toHaveBeenCalledTimes(1);
+    gate.resolve(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+    expect(harness.mod.taskDiag.value.remindersSent).toBe(1);
+    stop();
+  });
+
+  it("正在查看会话时截止提醒跳过且不记已提醒（切走后仍可提醒）", async () => {
+    harness.activeConv.value = "group:g1";
+    const item = {
+      ...makeTodo({
+        title: "明天到期",
+        assignees: ["me"],
+        creator: "alice",
+        ownerId: "me",
+        dueAt: "2026-12-16",
+      }),
+      convId: "group:g1",
+      groupId: "g1",
+    };
+    const stop = harness.mod.startTodoReminders(() => [item], () => "G1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(harness.mod.taskDiag.value.remindersSkippedViewing).toBe(1);
+    expect(apiMock.notifyDesktop).not.toHaveBeenCalled();
+    expect(storageGet("gosslan.todoReminders.v1")).toBe("{}");
+    stop();
+  });
+});

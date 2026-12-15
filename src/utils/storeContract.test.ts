@@ -1415,7 +1415,7 @@ test("P3：各 chat 模块返回的动作名不重复，且每个模块都注册
   const storeSrc = readFileSync(join(ROOT, "stores", "useChatStore.ts"), "utf8");
   const seen = new Map<string, string>();
   const dupes: string[] = [];
-  for (const file of readdirSync(chatDir).filter((f) => f.endsWith(".ts") && f !== "runtime.ts" && !f.endsWith(".test.ts"))) {
+  for (const file of readdirSync(chatDir).filter((f) => f.endsWith(".ts") && f !== "runtime.ts" && !f.endsWith(".test.ts") && !f.endsWith(".spec.ts"))) {
     const src = readFileSync(join(chatDir, file), "utf8");
     assert.ok(
       new RegExp(`Object\\.assign\\(apiRegistry,\\s*\\w*${file.replace(".ts", "")}Module\\)`).test(storeSrc)
@@ -1446,7 +1446,7 @@ test("P3：ctx.api 跨模块调用的名字都在 ChatApi 接口中登记", () =
   const iface = runtime.slice(runtime.indexOf("export interface ChatApi {"), runtime.indexOf("export interface ChatContext"));
   const declared = new Set([...iface.matchAll(/^\s{2}([A-Za-z_]\w*):/gm)].map((m) => m[1]));
   const used = new Set<string>();
-  for (const file of readdirSync(chatDir).filter((f) => f.endsWith(".ts") && f !== "runtime.ts" && !f.endsWith(".test.ts"))) {
+  for (const file of readdirSync(chatDir).filter((f) => f.endsWith(".ts") && f !== "runtime.ts" && !f.endsWith(".test.ts") && !f.endsWith(".spec.ts"))) {
     const src = readFileSync(join(chatDir, file), "utf8");
     for (const m of src.matchAll(/const\s*\{([^}]*)\}\s*=\s*ctx\.api/g)) {
       const block = m[1].replace(/\/\/[^\n]*/g, "");
