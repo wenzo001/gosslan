@@ -3884,16 +3884,27 @@ mod tests {
         }
         assert_eq!(live_emits, 7, "本机即时 message-received 发射点应为 7 处");
 
-        let ambiguous_sources = [
-            include_str!("network/transport/handle_messaging.rs"),
-            include_str!("network/transport/gossip.rs"),
+        // B5（2026-12-15，ADR-0027）：聊天两条入站路径已有显式来源位（不靠猜）；
+        // handle_messaging 读直连帧 delivery_origin 映射 delivery，gossip 用信经验签后的来源位。
+        let hm = include_str!("network/transport/handle_messaging.rs");
+        assert!(
+            hm.contains("delivery_origin") && hm.contains("DeliveredMessageEvent"),
+            "直连接收入口必须消费 ChatMessage.delivery_origin 并映射为事件 delivery"
+        );
+        let gs = include_str!("network/transport/gossip.rs");
+        assert!(
+            gs.contains("trusted_delivery_label") && gs.contains("delivery: delivery_label"),
+            "gossip 入口必须用信经验签后的可信来源位写 IncomingMessage.delivery"
+        );
+        // 文件传输三路径不进入任务通知陈旧门：保持旧口径（不带来源位），不得擅打 live/backfill。
+        let legacy_file_sources = [
             include_str!("network/transport/group_file.rs"),
             include_str!("network/transport/handle_file.rs"),
             include_str!("network/transport/relay_file.rs"),
         ];
-        let mut ambiguous_emits = 0usize;
-        for src in ambiguous_sources {
-            ambiguous_emits += src.matches("emit(\"message-received\"").count()
+        let mut legacy_emits = 0usize;
+        for src in legacy_file_sources {
+            legacy_emits += src.matches("emit(\"message-received\"").count()
                 + if src.contains("\"message-received\"")
                     && !src.contains("emit(\"message-received\"")
                 {
@@ -3902,13 +3913,13 @@ mod tests {
                     0
                 };
             assert!(
-                !src.contains("DeliveredMessageEvent"),
-                "混合入站路径不得猜测标记 live/backfill"
+                !src.contains("DeliveredMessageEvent") && !src.contains("delivery_origin"),
+                "文件传输路径不带 B5 来源位（保持旧口径）"
             );
         }
         assert!(
-            ambiguous_emits >= 6,
-            "入站混合发射点审计数量异常：{ambiguous_emits}"
+            legacy_emits >= 3,
+            "文件传输入站发射点审计数量异常：{legacy_emits}"
         );
 
         let hist = include_str!("network/group_history.rs");
