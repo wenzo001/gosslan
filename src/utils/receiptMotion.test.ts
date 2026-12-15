@@ -78,6 +78,24 @@ function findReceiptMotionIssues(vueRaw: string, sheet: string): string[] {
     out.push("占位没有固定 16×16（h-4 w-4）⇒ 发送中(14px)→已送达(16px) 切换时宽度会变");
   }
 
+  // ②b 已读/送达不只靠颜色：已读专用档 + 加粗双勾 + 圆点；送达更轻的灰双勾。
+  const deliveredIdx = vue.indexOf('data-receipt-state="delivered"');
+  const deliveredSection = deliveredIdx >= 0 ? vue.slice(deliveredIdx, deliveredIdx + 500) : "";
+  const readIdx = vue.indexOf('data-receipt-state="read"');
+  const readSection = readIdx >= 0 ? vue.slice(readIdx, readIdx + 800) : "";
+  const deliveredStroke = /stroke-width="([0-9.]+)"/.exec(deliveredSection);
+  const readStroke = /stroke-width="([0-9.]+)"/.exec(readSection);
+  if (!deliveredSection.includes("--gosslan-text-2")) out.push("送达层没有用 --gosslan-text-2（应为较轻的灰双勾）");
+  if (!readSection.includes("--gosslan-receipt-read")) out.push("已读层没有用 --gosslan-receipt-read 专用档");
+  if (readSection.includes("--gosslan-accent-ink")) out.push("已读层又退回 --gosslan-accent-ink（灰主题下与送达对比 1.00:1）");
+  if (!deliveredStroke || !readStroke) out.push("送达/已读双勾缺少显式 stroke-width（无法形成加粗差异）");
+  else if (Number(readStroke[1]) <= Number(deliveredStroke[1])) {
+    out.push(`已读双勾描边 ${readStroke[1]} 不大于送达 ${deliveredStroke[1]}（缺少形状权重差）`);
+  }
+  const dotInRead = /class="[^"]*absolute[^"]*right-0[^"]*top-0[^"]*"[^>]*aria-hidden="true"/.test(readSection) &&
+    readSection.includes("bg-[var(--gosslan-receipt-read)]") && /rounded-full/.test(readSection) && /h-\[3px\]/.test(readSection) && /w-\[3px\]/.test(readSection);
+  if (!dotInRead) out.push("已读层缺少右上角 3px 圆点（不给色弱/灰度留第二线索）");
+
   // ③ 状态切换只许改透明度：层的过渡里出现 transform/scale 就是在"缩放跳动"。
   const layer = ruleBody(sheet, ".receipt-layer");
   if (!layer) out.push("style.css 缺 .receipt-layer 规则");
@@ -113,6 +131,25 @@ function findReceiptMotionIssues(vueRaw: string, sheet: string): string[] {
 
 test("真实文件：回执状态图标的状态切换不重建节点、不重播缩放（0 条）", () => {
   assert.deepEqual(findReceiptMotionIssues(vueSrc, css), []);
+});
+
+test("反例自证：已读层退回 accent-ink、无圆点、与送达同描边必须报红", () => {
+  const oldReadVue = `<span class="receipt-slot relative flex h-4 w-4 shrink-0 items-center justify-center" role="img">
+    <span class="receipt-layer" data-receipt-state="sending-waiting" aria-hidden="true"></span>
+    <span class="receipt-layer" data-receipt-state="sending" aria-hidden="true"></span>
+    <span class="receipt-layer" data-receipt-state="sent" aria-hidden="true"></span>
+    <span class="receipt-layer" data-receipt-state="delivered" aria-hidden="true">
+      <Icon name="check-check" class="h-4 w-4 text-[var(--gosslan-text-2)]" />
+    </span>
+    <span class="receipt-layer" data-receipt-state="read" aria-hidden="true">
+      <Icon name="check-check" class="h-4 w-4 text-[var(--gosslan-accent-ink)]" />
+    </span>
+  </span>`;
+  const issues = findReceiptMotionIssues(oldReadVue, css).join("\n");
+  assert.match(issues, /没有用 --gosslan-receipt-read/, issues);
+  assert.match(issues, /又退回 --gosslan-accent-ink/, issues);
+  assert.match(issues, /缺少显式 stroke-width/, issues);
+  assert.match(issues, /缺少右上角 3px 圆点/, issues);
 });
 
 // 反例自证：删掉修复换回旧写法 ⇒ 每条判据都必须真的红（不是空转的绿）。

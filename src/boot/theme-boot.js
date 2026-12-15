@@ -45,7 +45,7 @@
         // 主题色可读性算法（utils/themePalette.ts 的**第二份实现**）
         //
         // 本脚本必须先于 bundle 执行，import 不到那个模块 —— 复制是平台约束。
-        // 两边的输出（`seedTokens` 那 12 个 CSS 变量）由 themePalette.test.ts 逐例真跑对照，漂移即红。
+        // 两边的输出（`seedTokens` 那 13 个 CSS 变量）由 themePalette.test.ts 逐例真跑对照，漂移即红。
         // 算法说明见 docs/design-language/theme-contrast.md：OKLCH 里沿 L 轴取「刚好达标的第一档」，
         // 每档同时过 APCA |Lc| 与 WCAG 比值双约束。改这里必须同步 themePalette.ts，反之亦然。
         function clamp(v, lo, hi) {
@@ -223,12 +223,56 @@
           var reactInkMine = dark
             ? solveLightText(seedRgb(hex(reactMineHoverL, mineC)), Math.min(ok.C, 0.10), H, T_SECONDARY, 0.58, 0.97)
             : solveDarkText(seedRgb(hex(reactMineHoverL, mineC)), Math.min(ok.C, 0.10), H, T_SECONDARY, 0.58, 0.16);
+          // 已读回执专用档（与 themePalette.ts 的 solveReceiptRead 同一套算法/阈值）：
+          // 灰/近灰种子回退出厂蓝色相；WCAG>=4.5、APCA>=45、C>=0.10、对 text-2 的 OKLab ΔE>=0.155。
+          var rHue = achromatic || ok.C < 0.055 ? rgbOklch(seedRgb("#2f6bff")).H : H;
+          var rTargetC = clamp(Math.max(ok.C, 0.12), 0.12, 0.20);
+          var rBg = dark ? [37, 38, 40] : [255, 255, 255];
+          var rAccentL = rgbOklch(seedRgb(accent)).L;
+          var text2Hex = dark
+            ? solveLightText(seedRgb(hex(0.304, tC)), tC, H, T_SECONDARY, 0.58, 0.97)
+            : solveDarkText(seedRgb(hex(0.917, tC)), tC, H, T_SECONDARY, 0.58, 0.16);
+          var text2Ok = rgbOklch(seedRgb(text2Hex));
+          var text2Rad = (text2Ok.H * Math.PI) / 180;
+          var text2A = text2Ok.C * Math.cos(text2Rad);
+          var text2B = text2Ok.C * Math.sin(text2Rad);
+          var searchReceipt = function (hue) {
+            var best = null;
+            var bestDist = Infinity;
+            for (var ri = 0; ri <= 350; ri++) {
+              var rL = 0.22 + ri * 0.002;
+              var rC = Math.min(rTargetC, maxChroma(rL, hue));
+              if (rC < 0.10) continue;
+              var rHex = oklchHex(rL, rC, hue);
+              var rRgb = seedRgb(rHex);
+              if (wcagRatio(rRgb, rBg) < 4.5) continue;
+              if (Math.abs(apcaLc(rRgb, rBg)) < 45) continue;
+              var rOk = rgbOklch(rRgb);
+              if (rOk.C < 0.10) continue;
+              var rRad = (rOk.H * Math.PI) / 180;
+              var dE = Math.sqrt(
+                Math.pow(rOk.L - text2Ok.L, 2) +
+                  Math.pow(rOk.C * Math.cos(rRad) - text2A, 2) +
+                  Math.pow(rOk.C * Math.sin(rRad) - text2B, 2),
+              );
+              if (dE < 0.155) continue;
+              var rDist = Math.abs(rL - rAccentL);
+              if (rDist < bestDist) {
+                bestDist = rDist;
+                best = rHex;
+              }
+            }
+            return best;
+          };
+          var blueHue = rgbOklch(seedRgb("#2f6bff")).H;
+          var receiptRead = searchReceipt(rHue) || searchReceipt(blueHue) || accent;
           return {
             "--gosslan-primary": fill.hex,
             "--gosslan-primary-hover": dark ? hex(Math.min(0.92, fill.L + 0.035), fillC) : hex(Math.max(0.3, fill.L - 0.035), fillC),
             "--gosslan-primary-active": dark ? hex(Math.min(0.94, fill.L + 0.07), fillC) : hex(Math.max(0.28, fill.L - 0.07), fillC),
             "--gosslan-on-primary": dark ? hex(0.19, tC) : "#ffffff",
             "--gosslan-accent-ink": accent,
+            "--gosslan-receipt-read": receiptRead,
             "--gosslan-primary-light": dark ? hex(0.32, Math.min(fillC * 0.22, 0.045)) : hex(0.948, Math.min(fillC * 0.22, 0.04)),
             "--gosslan-react-bg": hex(reactBgL, reactC),
             "--gosslan-react-bg-hover": hex(reactHoverL, reactC),

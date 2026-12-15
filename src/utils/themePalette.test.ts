@@ -172,7 +172,7 @@ test("全部内置主题 + 极端输入 + 随机采样：亮/暗两套矩阵全�
 });
 
 test("运行时覆盖集与全量地图同源：seedTokens 的每一项都等于 buildThemeTokens", () => {
-  assert.equal(SEED_TOKENS.length, 12, "运行时覆盖集固定 12 项（6 个主色档 + 6 个表情胶囊档；改数量等于改性能/首帧契约）");
+  assert.equal(SEED_TOKENS.length, 13, "运行时覆盖集固定 13 项（6 个主色档 + 6 个表情胶囊档 + 1 个已读回执档；改数量等于改性能/首帧契约）");
   for (const mode of ["light", "dark"] as const) {
     for (const seed of ALL_SEEDS) {
       const all = buildThemeTokens(seed, mode);

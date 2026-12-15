@@ -4,7 +4,7 @@
 
 - 静态数值写在 [src/style.css](../../src/style.css)，是"JS 还没跑"时的首帧；
 - 运行时由 [src/utils/themePalette.ts](../../src/utils/themePalette.ts) 现算，`applyTheme` 把与主色相关的
-  12 项写到 `<html>`（主色 6 档 + 表情胶囊 6 档）；
+  13 项写到 `<html>`（主色 6 档 + 表情胶囊 6 档 + 已读回执 1 档）；
 - 两边必须逐 token 相同 —— [themePalette.test.ts](../../src/utils/themePalette.test.ts) 的「防两份实现漂移」
   一条会逐项比对，手改其中一边就会红。
 
@@ -83,4 +83,14 @@ WCAG 护栏当场变红（APCA 45 换算成 WCAG 只有 2.3~4.2）。
 - 校验方式：`scripts/check-ui-runtime.mjs --only=palette` 在真浏览器里取**实际 computed
   `background-color` + `color`**（含透明叠层、渐变叠层、父层 opacity 的有效色），
   跑 6 个内置主色 × 亮/暗 × 11 类场景；三条反例自证（固定浅色文字 / hover 透出气泡 / 降档阈值）。
+
+## 已读回执专用档 `--gosslan-receipt-read`（A2）
+
+- 语义：单聊气泡旁「已读」双勾专用色，独立于 `--gosslan-accent-ink`（不改变按钮/链接/主题文字）。
+- 求解：有彩种子沿用种子色相，目标彩度 `clamp(max(C, 0.12), 0.12, 0.20)`，沿 L 扫描 0.22–0.92；
+  灰/近灰种子（`achromatic` 或 `C < 0.055`）回退到出厂蓝 `#2f6bff` 的色相；某色相在 sRGB 下无可行档时也回退出厂蓝色相。
+- 契约（`src/utils/receiptReadToken.test.ts` 钉死，不许放宽）：对聊天画布 `--gosslan-chat`
+  WCAG ≥ 4.5、APCA `|Lc|` ≥ 45、OKLCH 彩度 ≥ 0.10、与送达灰 `--gosslan-text-2` 的 OKLab ΔE ≥ 0.15。
+- 形状线索：送达灰双勾描边 `1.75`；已读专用色双勾描边 `2.4` + 右上角 3px 圆点（灰度/色弱下也可分辨）。
+- 三处同步：`themePalette.ts`、`theme-boot.js`、`style.css`（本文件说明 append-only）。
 

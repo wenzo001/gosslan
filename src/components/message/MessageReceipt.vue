@@ -390,21 +390,25 @@ function readerAvatar(id: string): string | null {
       >
         <Icon name="check" class="h-3.5 w-3.5 text-[var(--gosslan-text-2)]" />
       </span>
-      <!-- delivered：双勾灰色 —— 对方设备已收到但还没打开看。 -->
+      <!-- delivered：双勾灰色（较轻描边 1.75）—— 对方设备已收到但还没打开看。 -->
       <span
         class="receipt-layer" :data-active="state === 'delivered'"
         data-receipt-state="delivered" aria-hidden="true"
       >
-        <Icon name="check-check" class="h-4 w-4 text-[var(--gosslan-text-2)]" />
+        <Icon name="check-check" class="h-4 w-4 text-[var(--gosslan-text-2)]" stroke-width="1.75" />
       </span>
-      <!-- read：双勾主题色 —— 对方已读（TG 是蓝色，我们用 app 主题色）。
-           用 primary 而不是 success：绿色在深色模式下容易跟"在线"状态混淆；
-           TG 选蓝色就是为了跟"送达灰色"形成明确对比。 -->
+      <!-- read：已读专用档 --gosslan-receipt-read（有彩跟主题色更饱和；灰/近灰回退系统蓝）
+           + 加粗双勾 + 右上角 3px 圆点，不只靠颜色（灰度/色弱下也能与送达区分）。
+           不用 success：绿色在深色模式下容易跟"在线"状态混淆。 -->
       <span
         class="receipt-layer" :data-active="state === 'read'"
         data-receipt-state="read" aria-hidden="true"
       >
-        <Icon name="check-check" class="h-4 w-4 text-[var(--gosslan-accent-ink)]" />
+        <Icon name="check-check" class="h-4 w-4 text-[var(--gosslan-receipt-read)]" stroke-width="2.4" />
+        <span
+          class="absolute right-0 top-0 h-[3px] w-[3px] rounded-full bg-[var(--gosslan-receipt-read)]"
+          aria-hidden="true"
+        ></span>
       </span>
     </span>
     <!-- 发送中的取消键。⚠️ 必须是上面那个 `role="img"` 图标的**兄弟节点**，不能塞进它内部：

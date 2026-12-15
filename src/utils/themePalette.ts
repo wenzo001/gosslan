@@ -12,7 +12,7 @@
  * （仓库既有护栏是 WCAG 口径：正文 7 / 次文本 4.55 / 占位 4.68 / 非文字 3.02）。
  * 双约束是必要的：只按 APCA 45 派生的图标档换算成 WCAG 只有 2.3~4.2，落码时会当场把既有护栏打红。
  *
- * 落码位置：`applyTheme` 用本模块算出的 12 个种子相关 token（主色 6 档 + 表情胶囊 6 档）覆盖
+ * 落码位置：`applyTheme` 用本模块算出的 13 个种子相关 token（主色 6 档 + 表情胶囊 6 档 + 已读回执 1 档）覆盖
  * style.css 的同名声明；
  * style.css 里剩下的静态数值也必须等于 `buildThemeTokens(出厂蓝)` 的输出 —— 这一条由
  * `themePalette.test.ts` 逐 token 断言（两份实现漂了会红）。
@@ -321,6 +321,56 @@ function solveDarkFill(hue: number, chroma: number, target: Target, ink: RGB): {
 // ---------------------------------------------------------------------------
 
 /**
+ * 已读回执专用色（--gosslan-receipt-read）。
+ * 灰/近灰种子（achromatic 或 C < 0.055）用出厂蓝的色相生成语义蓝，不影响其它 UI 跟随用户灰主题。
+ * 约束（测试钉死，不许放宽）：对聊天画布 WCAG >= 4.5、APCA |Lc| >= 45、OKLCH 彩度 >= 0.10；
+ * 可行档里取最接近 accent-ink 明度的一档，避免把主题色拉到过深档。
+ */
+function oklabOf(hex: string): [number, number, number] {
+  const { L, C, H } = rgbToOklch(hexToRgb(hex));
+  const rad = (H * Math.PI) / 180;
+  return [L, C * Math.cos(rad), C * Math.sin(rad)];
+}
+
+function solveReceiptRead(seed: Seed, mode: ThemeMode, accentInk: string, text2: string): string {
+  const useBlueHue = seed.achromatic || seed.C < 0.055;
+  const blueH = parseSeed(DEFAULT_SEED).H;
+  const targetC = clamp(Math.max(seed.C, 0.12), 0.12, 0.20);
+  const bg = hexToRgb(mode === "light" ? "#ffffff" : "#252628");
+  const accentL = rgbToOklch(hexToRgb(accentInk)).L;
+  const text2Lab = oklabOf(text2);
+
+  const search = (H: number): string | null => {
+    let bestHex: string | null = null;
+    let bestDist = Infinity;
+    for (let i = 0; i <= 350; i++) {
+      const L = 0.22 + i * 0.002;
+      const C = Math.min(targetC, maxChroma(L, H));
+      if (C < 0.10) continue;
+      const candidate = oklchToHex(L, C, H);
+      const rgb = hexToRgb(candidate);
+      if (wcagRatio(rgb, bg) < 4.5) continue;
+      if (Math.abs(apcaLc(rgb, bg)) < 45) continue;
+      if (rgbToOklch(rgb).C < 0.10) continue;
+      const lab = oklabOf(candidate);
+      const deltaE = Math.hypot(lab[0] - text2Lab[0], lab[1] - text2Lab[1], lab[2] - text2Lab[2]);
+      if (deltaE < 0.155) continue;
+      const dist = Math.abs(L - accentL);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestHex = candidate;
+      }
+    }
+    return bestHex;
+  };
+
+  // 先按种子色相（灰/近灰用出厂蓝色相）求解；若该色相在 sRGB 下无可行档（极端青绿等），
+  // 再回退出厂蓝色相，保证任意主题下已读/送达都可分辨。
+  const primaryH = useBlueHue ? blueH : seed.H;
+  return search(primaryH) ?? search(blueH) ?? accentInk;
+}
+
+/**
  * 语义色在暗色下的方向：
  *   · danger 由用户拍板「保留深底白字」（不取 M3 的浅底深字）⇒ 暗色直接沿用亮色的**深**填充，
  *     白字实测仍过 4.5；代价是它对暗面板的边界只有 ~2.6:1（数学上"白字 ≥4.5"与
@@ -382,6 +432,7 @@ export function buildThemeTokens(seedHex: string, mode: ThemeMode): Record<strin
     mode === "light"
       ? solveDarkText(hexToRgb(surf.card), tC, seed.H, S.targets.secondary)
       : solveLightText(hexToRgb(surf.panel), tC, seed.H, S.targets.secondary);
+  const receiptRead = solveReceiptRead(seed, mode, accentInk, text2);
   const weak =
     mode === "light"
       ? solveDarkText(hexToRgb(surf.field), tC, seed.H, S.targets.weak, 0.62, 0.30)
@@ -459,6 +510,7 @@ export function buildThemeTokens(seedHex: string, mode: ThemeMode): Record<strin
     "--gosslan-primary-active": active,
     "--gosslan-on-primary": onFill,
     "--gosslan-accent-ink": accentInk,
+    "--gosslan-receipt-read": receiptRead,
     "--gosslan-primary-light":
       mode === "light" ? hex(0.948, Math.min(fillC * 0.22, 0.040)) : hex(0.320, Math.min(fillC * 0.22, 0.045)),
     "--gosslan-app-bg": surf.appBg,
@@ -512,7 +564,7 @@ export function buildThemeTokens(seedHex: string, mode: ThemeMode): Record<strin
  * 只覆盖这几个而不是全部 48 项：其余 token（面/文字/语义）与种子的关系弱到色相不影响可读性
  * （中性面只继承 2% 彩度、语义色色相恒定），把它们也塞进内联样式只会让"拖动取色器时每帧
  * 重写 42 条声明"变成卡顿源；而全局观感仍由 style.css 的出厂值保证。
- * 这 12 项恰好就是过去靠 `color-mix(in srgb, …)` 现派生的那一族（6 个主色档 + 6 个表情胶囊档）——
+ * 这 13 项恰好就是过去靠 `color-mix(in srgb, …)` 现派生的那一族（6 个主色档 + 6 个表情胶囊档）——
  * 换掉它等于换掉整套派生方式。胶囊那 6 项必须跟着主色走：换主题色后它们若还停在出厂蓝，
  * 就会变成"胶囊跟气泡不是一个色系"（用户 2026-11-08 报的第二条）。
  */
@@ -522,6 +574,7 @@ export const SEED_TOKENS = [
   "--gosslan-primary-active",
   "--gosslan-on-primary",
   "--gosslan-accent-ink",
+  "--gosslan-receipt-read",
   "--gosslan-primary-light",
   "--gosslan-react-bg",
   "--gosslan-react-bg-hover",
@@ -531,7 +584,7 @@ export const SEED_TOKENS = [
   "--gosslan-react-ink-mine",
 ] as const;
 
-/** 运行时覆盖集：给定种子与外观，返回这 12 个 token 的最终取值。 */
+/** 运行时覆盖集：给定种子与外观，返回这 13 个 token 的最终取值。 */
 export function seedTokens(seedHex: string, mode: ThemeMode): Record<string, string> {
   const all = buildThemeTokens(seedHex, mode);
   const out: Record<string, string> = {};
