@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>Gosslan U9 · Android WebView 替代缩放方案原型</title>
+<style>
+  :root {
+    --sim-safe-top: 0px;
+    --sim-safe-bottom: 0px;
+    --sim-keyboard: 0px;
+    --safe-top: var(--sim-safe-top, env(safe-area-inset-top, 0px));
+    --keyboard-inset: var(--sim-keyboard, 0px);
+  }
+  html, body { margin: 0; padding: 0; height: 100%; background: #101014; color: #e8e8ea; font: 14px/1.4 -apple-system, system-ui, sans-serif; overflow: hidden; }
+  #app { padding: 12px; height: 100%; box-sizing: border-box; }
+  #stage { width: 100vw; height: 100vh; overflow: hidden; position: relative; }
+  #app-probe { width: 100px; height: 50px; background: #345; }
+  #app-hit { width: 140px; height: 44px; display: block; margin: 8px 0; }
+  .scroll { height: 220px; overflow-y: auto; border: 1px solid #333; border-radius: 8px; }
+  .row { height: 48px; border-bottom: 1px solid #222; display: flex; align-items: center; padding: 0 8px; }
+  /* 模拟 BaseModal：position: fixed 的整屏/卡片弹窗，挂在 body 下（Portal 宿主） */
+  #portal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.45); }
+  #portal-card {
+    position: fixed; left: 50%; top: calc(var(--safe-top) + 8px); transform: translateX(-50%);
+    width: min(320px, calc(100vw - 32px)); max-height: 60dvh; overflow: auto;
+    background: #1c1c20; border: 1px solid #444; border-radius: 12px; padding: 12px;
+  }
+  #portal-probe { width: 100px; height: 50px; background: #534; }
+  #portal-bottom {
+    position: fixed; left: 0; right: 0; bottom: var(--keyboard-inset); height: 44px;
+    background: #243; color: #9fe; display: flex; align-items: center; justify-content: center;
+  }
+  #card-hit { width: 120px; height: 44px; background: #2b4; color: #dfd; display: flex; align-items: center; justify-content: center; }
+</style>
+</head>
+<body>
+<pre id="out">running…</pre>
+<script>
+/**
+ * U9 替代方案原型：在目标 Android WebView 里比较几种「超出 #app 的弹窗随界面缩放」方案。
+ *
+ * 对照主线（见 index.html / plan §18.2）：「把 zoom 提到 <html>」已被证伪。
+ * 这里逐个量：缩放是否真的生效（app / portal 探针的 rect）、是否双重缩放、fixed 遮罩/弹窗
+ * 几何、命中坐标、滚动、安全区与软键盘 inset、100dvh 读数。
+ *
+ * 方案（scheme）：
+ *   control                      基准（不缩放）
+ *   app-only                     当前生产兜底：#app zoom
+ *   app+portal-host-zoom         #app zoom + 同级的 #portal-root 普通块 zoom
+ *   app+portal-host-fixed-zoom   #app zoom + #portal-root（fixed inset:0）zoom
+ *   app+portal-items-zoom        #app zoom + 逐个 portal 元素（mask/card/bottom）zoom
+ *   portal-in-app                portal 挂进 #app 内（继承 #app zoom，不再单独缩放）
+ *   stage-wrapper                #app 与 portal 一起放进 #stage 容器，只缩放 #stage
+ *
+ * 场景：normal（safe/env=0）与 simulated（safe-top 24 / keyboard 120 的合成值，验证公式随缩放仍成立）。
+ * 每档判据见 verdict，全真才 pass；结果 JSON 输出到 #out 并 console.log（同 runner 的 /report 通道）。
+ */
+const SCHEMES = [
+  "control",
+  "app-only",
+  "app+portal-host-zoom",
+  "app+portal-host-fixed-zoom",
+  "app+portal-items-zoom",
+  "portal-in-app",
+  "stage-wrapper",
+];
+const ZOOMS = [1, 1.25, 1.5, 2];
+const SEGS = [
+  { name: "normal", safeTop: 0, safeBottom: 0, keyboard: 0 },
+  { name: "simulated", safeTop: 24, safeBottom: 16, keyboard: 120 },
+];
+
+function appInner() {
+  let rows = "";
+  for (let i = 1; i <= 12; i += 1) rows += '<div class="row">行 ' + i + "</div>";
+  return (
+    '<div id="app-probe"></div><button id="app-hit">app 命中目标</button>' +
+    '<div class="scroll" id="scroll-box">' + rows + "</div>"
+  );
+}
+function portalInner() {
+  return (
+    '<div id="portal-mask"></div>' +
+    '<div id="portal-card"><strong>弹窗标题</strong>' +
+    '<button id="card-hit">弹窗内命中目标</button>' +
+    '<div id="portal-probe"></div>' +
+    "<p>Portal 内容</p><div style='height:600px'></div></div>" +
+    '<div id="portal-bottom">底部操作条</div>'
+  );
+}
+
+function rect(el) {
+  const r = el.getBoundingClientRect();
+  return { x: +r.x.toFixed(2), y: +r.y.toFixed(2), w: +r.width.toFixed(2), h: +r.height.toFixed(2), bottom: +r.bottom.toFixed(2) };
+}
+function hitTest(el) {
+  const r = el.getBoundingClientRect();
+  const x = r.x + r.width / 2;
+  const y = r.y + r.height / 2;
+  const el2 = document.elementFromPoint(x, y);
+  return { ok: !!el2 && (el2 === el || el.contains(el2)), x: +x.toFixed(2), y: +y.toFixed(2), tag: el2 ? el2.tagName + (el2.id ? "#" + el2.id : "") : "null" };
+}
+const zoomVal = (f) => (f === 1 ? "" : String(f));
+
+function build(scheme, factor, seg) {
+  document.documentElement.style.zoom = "";
+  document.documentElement.style.setProperty("--sim-safe-top", seg.safeTop + "px");
+  document.documentElement.style.setProperty("--sim-safe-bottom", seg.safeBottom + "px");
+  document.documentElement.style.setProperty("--sim-keyboard", seg.keyboard + "px");
+  let html;
+  if (scheme === "stage-wrapper") {
+    html = '<div id="stage"><div id="app">' + appInner() + '</div><div id="portal-root">' + portalInner() + "</div></div>";
+  } else if (scheme === "portal-in-app") {
+    html = '<div id="app">' + appInner() + '<div id="portal-root">' + portalInner() + "</div></div>";
+  } else {
+    html = '<div id="app">' + appInner() + '</div><div id="portal-root">' + portalInner() + "</div>";
+  }
+  document.body.innerHTML = html;
+  const app = document.getElementById("app");
+  const pr = document.getElementById("portal-root");
+  const z = zoomVal(factor);
+  if (scheme === "app-only") {
+    app.style.zoom = z;
+  } else if (scheme === "app+portal-host-zoom") {
+    app.style.zoom = z;
+    pr.style.zoom = z;
+  } else if (scheme === "app+portal-host-fixed-zoom") {
+    app.style.zoom = z;
+    pr.style.zoom = z;
+    pr.style.position = "fixed";
+    pr.style.inset = "0";
+    pr.style.pointerEvents = "none";
+    for (const c of pr.children) c.style.pointerEvents = "auto";
+  } else if (scheme === "app+portal-items-zoom") {
+    app.style.zoom = z;
+    for (const id of ["portal-mask", "portal-card", "portal-bottom"]) document.getElementById(id).style.zoom = z;
+  } else if (scheme === "stage-wrapper") {
+    document.getElementById("stage").style.zoom = z;
+  } else if (scheme === "portal-in-app") {
+    app.style.zoom = z;
+  }
+  void document.body.offsetHeight;
+}
+
+function measure(scheme, factor, seg) {
+  build(scheme, factor, seg);
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const $ = (id) => document.getElementById(id);
+  const mask = $("portal-mask");
+  const card = $("portal-card");
+  const bottom = $("portal-bottom");
+  const cardHit = $("card-hit");
+  const appProbe = $("app-probe");
+  const portalProbe = $("portal-probe");
+  const appHit = $("app-hit");
+  const scrollBox = $("scroll-box");
+
+  const maskRect = rect(mask);
+  const cardRect = rect(card);
+  const bottomRect = rect(bottom);
+  const appProbeRect = rect(appProbe);
+  const portalProbeRect = rect(portalProbe);
+
+  const cardHitRes = hitTest(card);
+  const btnHitRes = hitTest(cardHit);
+
+  // 命中覆盖：5×5 网格都要落在「遮罩/弹窗/底部条」这一层
+  let covered = 0;
+  let total = 0;
+  const uncoveredSamples = [];
+  const stack = [mask, card, bottom];
+  const inStack = (el) => !!el && stack.some((s2) => s2 === el || s2.contains(el));
+  for (let i = 0; i < 5; i += 1) {
+    for (let j = 0; j < 5; j += 1) {
+      const x = Math.round(((vw - 4) * i) / 4) + 2;
+      const y = Math.round(((vh - 4) * j) / 4) + 2;
+      total += 1;
+      const el = document.elementFromPoint(x, y);
+      if (inStack(el)) covered += 1;
+      else if (uncoveredSamples.length < 4) uncoveredSamples.push({ x, y, tag: el ? el.tagName + (el.id ? "#" + el.id : "") : "null" });
+    }
+  }
+
+  // 100dvh / 100vw 探针（在 body 上、未被缩放上下文影响时与视口对比）
+  const dvh = document.createElement("div");
+  dvh.style.cssText = "position:fixed;top:0;left:0;width:0;height:100dvh;";
+  document.body.appendChild(dvh);
+  const dvhPx = +dvh.getBoundingClientRect().height.toFixed(2);
+  dvh.remove();
+  const vwProbe = document.createElement("div");
+  vwProbe.style.cssText = "position:fixed;top:0;left:0;width:100vw;height:0;";
+  document.body.appendChild(vwProbe);
+  const vwPx = +vwProbe.getBoundingClientRect().width.toFixed(2);
+  vwProbe.remove();
+
+  // 滚动
+  scrollBox.scrollTop = 0;
+  scrollBox.scrollTop = 60;
+  const scrollOk = scrollBox.scrollTop > 0;
+  const scrollTop = scrollBox.scrollTop;
+
+  // app 内命中（先隐藏 portal，避免被遮罩挡住）
+  const pr = $("portal-root");
+  pr.style.display = "none";
+  void document.body.offsetHeight;
+  const appHitRes = hitTest(appHit);
+  pr.style.display = "";
+
+  // 该 WebView（113）里 zoom 作用于元素后：宿主布局宽 ≈ vw/factor（子元素 gBCR 返回布局 px，不放大），
+  // 因此「确实缩放且未双重缩放」用宿主/portal 盒宽 === vw/factor 判定（双重缩放会到 vw/f²）。
+  const hostEl = scheme === "stage-wrapper" ? $("stage") : $("app");
+  const hostRect = rect(hostEl);
+  const portalRootRect = rect(pr);
+  const hostZoomedOnce = Math.abs(hostRect.w - vw / factor) <= 2;
+  const portalZoomedOnce =
+    Math.abs(portalRootRect.w - vw / factor) <= 2 || Math.abs(maskRect.w - vw / factor) <= 2;
+  const expectZoom = scheme !== "control";
+  const zoomOk =
+    factor === 1 ? true : expectZoom ? hostZoomedOnce && portalZoomedOnce : !hostZoomedOnce && !portalZoomedOnce;
+  const verdict = {
+    zoomOk,
+    maskRectCoversViewport: Math.abs(maskRect.w - vw) <= 1.5 && Math.abs(maskRect.h - vh) <= 1.5,
+    maskCoversViewportByHit: covered === total,
+    cardCenteredX: Math.abs(cardRect.x + cardRect.w / 2 - vw / 2) <= 2,
+    cardHitOk: cardHitRes.ok,
+    cardButtonHitOk: btnHitRes.ok,
+    appHitOk: appHitRes.ok,
+    scrollOk,
+    safeTopRespected: cardRect.y >= seg.safeTop - 1.5,
+    bottomAboveKeyboard: bottomRect.bottom <= vh - seg.keyboard + 1.5,
+  };
+  return {
+    scheme,
+    factor,
+    seg: seg.name,
+    viewport: { vw, vh, dpr: window.devicePixelRatio },
+    appProbe: appProbeRect,
+    portalProbe: portalProbeRect,
+    mask: maskRect,
+    card: cardRect,
+    bottom: bottomRect,
+    dvhPx,
+    vwPx,
+    scrollOk,
+    scrollTop,
+    cardHitRes,
+    btnHitRes,
+    appHitRes,
+    stackCoverage: { covered, total, uncoveredSamples },
+    diag: {
+      hostRect,
+      portalRootRect,
+      hostZoomedOnce,
+      portalZoomedOnce,
+      dpr: window.devicePixelRatio,
+      vvScale: window.visualViewport ? window.visualViewport.scale : null,
+      htmlZoom: getComputedStyle(document.documentElement).zoom,
+      appZoom: getComputedStyle($("app")).zoom,
+      appRect: rect($("app")),
+      appOffsetW: $("app").offsetWidth,
+      appProbeComputedW: getComputedStyle(appProbe).width,
+      portalProbeComputedW: getComputedStyle(portalProbe).width,
+      appProbeOffsetW: appProbe.offsetWidth,
+      portalProbeOffsetW: portalProbe.offsetWidth,
+      innerW: window.innerWidth,
+      clientW: document.documentElement.clientWidth,
+    },
+    verdict,
+    pass: Object.values(verdict).every(Boolean),
+  };
+}
+
+function run() {
+  const results = { ua: navigator.userAgent, dpr: window.devicePixelRatio, schemes: SCHEMES, zooms: ZOOMS, rows: [] };
+  for (const scheme of SCHEMES) {
+    for (const seg of SEGS) {
+      for (const f of ZOOMS) {
+        try {
+          results.rows.push(measure(scheme, f, seg));
+        } catch (e) {
+          results.rows.push({ scheme, factor: f, seg: seg.name, error: String(e), pass: false });
+        }
+      }
+    }
+  }
+  const byScheme = {};
+  for (const scheme of SCHEMES) {
+    const rows = results.rows.filter((r) => r.scheme === scheme);
+    byScheme[scheme] = { pass: rows.every((r) => r.pass === true), failed: rows.filter((r) => !r.pass).map((r) => `${r.seg}@${r.factor}`) };
+  }
+  results.byScheme = byScheme;
+  results.pass = results.rows.every((r) => r.pass === true);
+  results.note = "本结果来自目标 Android WebView 原型页（替代方案比较）；桌面 setZoom 路径不在此页覆盖范围。";
+  const json = JSON.stringify(results, null, 2);
+  let out = document.getElementById("out");
+  if (!out) {
+    out = document.createElement("pre");
+    out.id = "out";
+    out.style.cssText = "position:fixed;left:0;top:0;z-index:9999;max-height:30vh;overflow:auto;margin:0;font-size:9px;background:#000;";
+    document.body.appendChild(out);
+  }
+  out.textContent = json;
+  console.log("GOSSLAN_ZOOM_PROTO " + json);
+  window.__GOSSLAN_ZOOM_PROTO__ = results;
+  try {
+    fetch("/report", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(results) }).catch(() => {});
+  } catch {
+    /* 忽略 */
+  }
+}
+window.addEventListener("load", () => setTimeout(run, 50));
+</script>
+</body>
+</html>

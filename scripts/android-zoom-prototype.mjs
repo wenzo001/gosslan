@@ -27,6 +27,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROTO_DIR = path.join(ROOT, "platform", "android-zoom-prototype");
 const AVD = process.env.GOSSLAN_ZOOM_AVD || "gosslan-zoom";
 const PORT = Number(process.env.GOSSLAN_ZOOM_PORT || 8099);
+const PAGE = process.env.GOSSLAN_ZOOM_PAGE || "index.html";
 const BOOT_TIMEOUT_MS = Number(process.env.GOSSLAN_ZOOM_BOOT_TIMEOUT_MS || 240000);
 const APK_ID = "dev.gosslan.zoomproto";
 
@@ -241,11 +242,11 @@ const server = http.createServer((req, res) => {
   res.end(fs.readFileSync(target));
 });
 await new Promise((res) => server.listen(PORT, "127.0.0.1", res));
-console.log(`· 原型页：http://127.0.0.1:${PORT}/index.html（adb reverse 到设备）`);
+console.log(`· 原型页：http://127.0.0.1:${PORT}/${PAGE}（adb reverse 到设备）`);
 adb(["-s", dev, "reverse", `tcp:${PORT}`, `tcp:${PORT}`]);
 
 // ---------------- 4) 在系统 WebView 里打开原型页 ----------------
-const url = `http://127.0.0.1:${PORT}/index.html`;
+const url = `http://127.0.0.1:${PORT}/${PAGE}`;
 adb(["-s", dev, "logcat", "-c"]);
 // 先强停：Activity 已在前台时再 start 只会走 onRestart（页面不重载 ⇒ 没有 /report）。
 adb(["-s", dev, "shell", "am", "force-stop", APK_ID]);
