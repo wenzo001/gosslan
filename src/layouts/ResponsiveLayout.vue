@@ -130,7 +130,15 @@ const tabPillTransition = computed(() =>
 const navState = computed<NavState>(() =>
   route.meta.overlay ? lastNav.value : navOfRoute(),
 );
-watch(navState, (v) => (lastNav.value = v), { immediate: true });
+watch(
+  navState,
+  (v) => {
+    lastNav.value = v;
+    // 任务提醒用来判断“真的在看聊天页”，不能只看 activeConv（人在通讯录/我的页时 activeConv 还在）。
+    app.chatPageActive = v === "chats";
+  },
+  { immediate: true },
+);
 
 /** 移动端面板：详情路由 = chat，列表路由 = list；覆盖层沿用底层。 */
 const mobileView = computed<"list" | "chat">(() =>

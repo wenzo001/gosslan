@@ -370,6 +370,14 @@ pub async fn send_group_todo(
         reviewer_ids.as_deref().unwrap_or(&[]),
     )?;
     let bot_owned = is_bot_owned_todo(&assignees);
+    // 机器人任务的指派人只能是机器人本身（历史约定 + LOCKED 校验前提）。
+    // 不拦的话「bot + 真人」会被当成 bot 任务锁死，真人指派人却永远改不了任务。
+    if bot_owned && assignees.len() != 1 {
+        return Err(crate::error_codes::coded(
+            crate::error_codes::GROUP_TODO_BOT_ASSIGNEE_LOCKED,
+            "机器人任务只能指派一个机器人，不能混入真人",
+        ));
+    }
     // 机器人任务保持旧规则：不接受人工责任字段（否则会造出「bot 任务 + 真人 owner」）。
     if bot_owned && (owner_id.is_some() || !reviewer_ids.is_empty() || due_at.is_some()) {
         return Err(crate::error_codes::coded(
@@ -424,11 +432,21 @@ pub async fn send_group_todo(
     }
     let images = images.unwrap_or_default();
     check_todo_assignees(s, &group_id, &assignees, true)?; // 创建：bot 必须存在且属于本群
-    // 编号在**建这一条**时分配一次（锁只在取号期间持有：发出去的那条路径还要再锁一次 db）。
-    let number = {
+    // 取号前先把能提前拒掉的都拒掉：编号一旦分配就消耗了，失败创建不能把号烧掉。
+    {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::next_todo_number(&dbc, &group_id).map_err(|e| e.to_string())?
-    };
+        let members = db::get_group(&dbc, &group_id)
+            .map(|g| g.members)
+            .ok_or_else(|| {
+                crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
+            })?;
+        if !members.iter().any(|m| m == &s.device_id) {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_SELF_NOT_MEMBER,
+                "你已不在该群中",
+            ));
+        }
+    }
     // 关联来源（可选，用户 2026-11-13）：给了就必须是本群已存在的任务，防止指向不存在/群外任务。
     // 空串按"没关联"处理；两条任务各自独立管理，这一格只是溯源指针。
     let linked_from = match linked_from {
@@ -451,6 +469,11 @@ pub async fn send_group_todo(
             }
         }
         None => None,
+    };
+    // 编号在**建这一条**时分配一次（锁只在取号期间持有：发出去的那条路径还要再锁一次 db）。
+    let number = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::next_todo_number(&dbc, &group_id).map_err(|e| e.to_string())?
     };
     let payload = crate::protocol::TodoPayload {
         todo_id: format!("todo-{}", Uuid::new_v4()),
@@ -1497,6 +1520,8 @@ struct TodoActionOutcome {
     status: String,
     /// `Some(false)` = 重新打开时明确清归档位；`None` = 沿用 `resolve_done_archive` 的推导。
     archived: Option<bool>,
+    /// 只改责任字段、**保留当前阶段事件**（待验收/待决策期间改派/改期，不让阶段被清掉）。
+    preserve_event: bool,
 }
 
 /// 校验并应用一次责任模型动作（**纯函数**，便于单测；ADR-0026 §5）。
@@ -1571,6 +1596,7 @@ fn apply_todo_action(
         due_at: def.due_at.clone(),
         status: def.status.clone(),
         archived: None,
+        preserve_event: false,
     };
     match action {
         "take" => {
@@ -1588,17 +1614,41 @@ fn apply_todo_action(
             if terminal {
                 return Err(denied("已结束的任务不能再改责任"));
             }
-            // 待验收/待决策是“当前等某个人做动作”的阶段；改派/改期不能静默把它清掉。
-            if matches!(stage, TodoStage::Review | TodoStage::Blocked) {
-                return Err(denied("待验收/待决策的任务请先处理当前阶段"));
-            }
             if !is_member {
                 return Err(denied("只有群成员可以改任务责任"));
             }
             let owner_changed = def.owner_id != owner_id;
+            let reviewer_changed = def.reviewer_ids != reviewer_ids;
+            let due_changed = def.due_at != due_at;
             out.owner_id = owner_id;
-            out.reviewer_ids = reviewer_ids;
+            out.reviewer_ids = reviewer_ids.clone();
             out.due_at = due_at;
+            // 待验收/待决策是一段“等某个人动作”的活跃阶段：改派/改验收人不能像以前那样
+            // 把事件一律换成 reassigned/assigned 而静默清掉阶段；但验收人全部退群、负责人
+            // 退群时又必须能改派，所以这里按“是否改变当前阶段”分流：
+            //   · Review：换/加验收人（非空）⇒ 仍待验收，生成新的 review_requested（通知新验收人）；
+            //             清空验收人 ⇒ 退出验收，按普通改派/改期落事件；
+            //             只改负责人（验收人集合不变）⇒ 保留原事件，阶段不动、不重放通知。
+            //   · Blocked：只改负责人/验收人（截止日不允许在这里改）⇒ 保留原 blocked 事件。
+            // 待验收/待决策期间改截止日会丢掉当前阶段，必须等阶段处理完或走 decide。
+            if matches!(stage, TodoStage::Review | TodoStage::Blocked) && due_changed {
+                return Err(denied("待验收/待决策的任务请先处理当前阶段再改截止日期"));
+            }
+            if matches!(stage, TodoStage::Review | TodoStage::Blocked) {
+                if stage == TodoStage::Review && reviewer_changed && !reviewer_ids.is_empty() {
+                    out.event_type = "review_requested";
+                } else if stage == TodoStage::Review && reviewer_ids.is_empty() {
+                    out.event_type = if owner_changed {
+                        if def.owner_id.is_some() { "reassigned" } else { "assigned" }
+                    } else {
+                        "assigned"
+                    };
+                } else {
+                    // 阶段不变：保留事件类型/原因；update 会清 action_id，避免把旧事件重放成新通知。
+                    out.preserve_event = true;
+                }
+                return Ok(normalize_action_outcome(out));
+            }
             // 负责人存在 ⇒ 至少进入「进行中」；被清空 ⇒ 回到「待办/待接手」。
             if owner_changed {
                 if out.owner_id.is_some() && out.status == "todo" {
@@ -1613,7 +1663,7 @@ fn apply_todo_action(
                 } else {
                     "assigned"
                 }
-            } else if def.due_at != out.due_at {
+            } else if due_changed {
                 "due_changed"
             } else {
                 "assigned"
@@ -1623,14 +1673,13 @@ fn apply_todo_action(
             if terminal {
                 return Err(denied("已结束的任务不能再改截止日期"));
             }
+            // 待验收/待决策阶段改期会把阶段事件换成 due_changed ⇒ 阶段被清掉；
+            // blocked 请走 decide（可带原因改期），review 请先退回/通过再改。
+            if matches!(stage, TodoStage::Review | TodoStage::Blocked) {
+                return Err(denied("待验收/待决策的任务请先处理当前阶段再改截止日期"));
+            }
             if !(is_owner || is_creator || is_admin) {
                 return Err(denied("只有发起人、主负责人或群主可以改截止日期"));
-            }
-            if due_at.is_none() {
-                return Err(crate::error_codes::coded(
-                    crate::error_codes::GROUP_TODO_DUE_INVALID,
-                    "请选择新的截止日期",
-                ));
             }
             if due_at == def.due_at {
                 return Err(crate::error_codes::coded(
@@ -1638,6 +1687,7 @@ fn apply_todo_action(
                     "请选择一个新的截止日期",
                 ));
             }
+            // 显式清空（due_at=None）且原值有日期 ⇒ 允许清掉；未改日期一律被上面拦下。
             out.due_at = due_at;
             out.event_type = "due_changed";
         }
@@ -1736,7 +1786,19 @@ fn apply_todo_action(
         }
         _ => unreachable!("动作白名单已校验"),
     }
-    Ok(out)
+    Ok(normalize_action_outcome(out))
+}
+
+/// 动作后的统一收口：非终态且没有主负责人时，`status` 不能留在 `doing/overdue`
+///（否则阶段投影是「待接手」、看板却按五态分到「进行中」，两处互相打架）。
+fn normalize_action_outcome(mut out: TodoActionOutcome) -> TodoActionOutcome {
+    if out.owner_id.is_none()
+        && matches!(out.status.as_str(), "doing" | "overdue")
+        && !crate::protocol::todo_status_is_terminal(&out.status)
+    {
+        out.status = "todo".to_string();
+    }
+    out
 }
 
 /// 更新一条群任务：改状态 / 改标题与指派人 / 改描述与图片 / 归档 / 删除。
@@ -1786,7 +1848,16 @@ pub async fn update_group_todo(
         let g = db::get_group(&dbc, &group_id).ok_or_else(|| "群不存在".to_string())?;
         (def, g.creator, g.admins, g.members)
     };
+    let deleted_requested = deleted;
     let deleted = deleted.unwrap_or(def.deleted);
+    // 墓碑是终态：删除不可撤销（删除确认文案也这么写）。旧端/脚本传 `deleted:false`
+    // 不能把任务复活，动作也不能在墓碑上执行。
+    if def.deleted && (action.is_some() || deleted_requested == Some(false)) {
+        return Err(crate::error_codes::coded(
+            crate::error_codes::GROUP_TODO_TRANSITION_INVALID,
+            "已删除的任务不能恢复或执行动作",
+        ));
+    }
     let title = title.unwrap_or_else(|| def.title.clone()).trim().to_string();
     let assignees = assignees.unwrap_or_else(|| def.assignees.clone());
     let status_explicit = status.clone();
@@ -1810,7 +1881,23 @@ pub async fn update_group_todo(
                 "任务状态不合法",
             ));
         }
-        check_todo_assignees(s, &group_id, &assignees, false)?; // 编辑：存量 bot 指派人可能是已删的，放行
+        // 编辑/动作只校验**本次新加的**指派人：历史指派里有人退群/被移出时，
+        // 不能因为一个没被这次请求触碰的旧 id 就把通过验收、决定、归档等全部动作拦死
+        //（与 owner/reviewer 的“只校验这次要改的那一格”同一条规矩）。
+        if assignees.is_empty() {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_TODO_ASSIGNEE_REQUIRED,
+                "请至少指派一名成员",
+            ));
+        }
+        let added_assignees: Vec<String> = assignees
+            .iter()
+            .filter(|a| !def.assignees.iter().any(|old| old == *a))
+            .cloned()
+            .collect();
+        if !added_assignees.is_empty() {
+            check_todo_assignees(s, &group_id, &added_assignees, false)?;
+        }
     }
     // 优先级只在**给了值**时校验并覆盖；没给就沿用库里那份（编辑描述不该顺手把号改掉，
     // 同理编辑状态也不该把优先级重置成"常规"）。非法值明确拒绝，不静默吞。
@@ -1837,20 +1924,52 @@ pub async fn update_group_todo(
     let mut owner_eff = match owner_id.as_deref() {
         Some(raw) => {
             let raw = raw.trim();
-            let (owner, _) = check_todo_responsibility_with_members(
-                s,
-                &members,
-                if raw.is_empty() { None } else { Some(raw) },
-                &[],
-            )?;
-            owner
+            if raw.is_empty() {
+                None
+            } else if Some(raw) == def.owner_id.as_deref() {
+                // 未改动的历史负责人（可能已退群）：保留，不因无关编辑/决定被拒。
+                Some(raw.to_string())
+            } else {
+                let (owner, _) = check_todo_responsibility_with_members(
+                    s,
+                    &members,
+                    Some(raw),
+                    &[],
+                )?;
+                owner
+            }
         }
         None => def.owner_id.clone(),
     };
     let mut reviewers_eff = match reviewer_ids.as_deref() {
         Some(raw) => {
-            let (_, reviewers) = check_todo_responsibility_with_members(s, &members, None, raw)?;
-            reviewers
+            // 与 owner 同口径：本次**新加**的验收人才校验成员/机器人资格；
+            // 历史验收人即使已退群，只要本次没被改动就不阻塞其他保存。
+            let mut out: Vec<String> = Vec::new();
+            let mut added: Vec<String> = Vec::new();
+            for item in raw {
+                let id = item.trim();
+                if id.is_empty() || out.iter().any(|x| x == id) {
+                    continue;
+                }
+                out.push(id.to_string());
+                if !def.reviewer_ids.iter().any(|x| x == id) && !added.iter().any(|x| x == id) {
+                    added.push(id.to_string());
+                }
+            }
+            if !added.is_empty() {
+                check_todo_responsibility_with_members(s, &members, None, &added)?;
+            }
+            if out.len() > crate::protocol::TODO_MAX_REVIEWERS {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::GROUP_TODO_REVIEWERS_INVALID,
+                    format!(
+                        "验收人最多 {} 位",
+                        crate::protocol::TODO_MAX_REVIEWERS
+                    ),
+                ));
+            }
+            out
         }
         None => def.reviewer_ids.clone(),
     };
@@ -1874,8 +1993,31 @@ pub async fn update_group_todo(
             "负责人/验收人/截止日期请通过对应动作修改",
         ));
     }
+    // 验收闭环：不能靠「编辑时把仍在群里的验收人删掉」再直接完成来绕过审批
+    //（旧验收人退群/被移出的清理不受限，否则会卡死；发起人/群主保留最终调整权）。
+    if action.as_deref() == Some("assign") {
+        let removed_active = def.reviewer_ids.iter().any(|r| {
+            !reviewers_eff.iter().any(|x| x == r) && members.iter().any(|m| m == r)
+        });
+        let is_creator_or_admin = def.creator == s.device_id
+            || group_creator == s.device_id
+            || group_admins.iter().any(|a| a == &s.device_id);
+        if removed_active && !is_creator_or_admin {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_TODO_EDIT_FORBIDDEN,
+                "只有发起人或群主可以移除仍在群里的验收人",
+            ));
+        }
+    }
     let is_member = members.iter().any(|m| m == &s.device_id);
     let mut archived_override: Option<bool> = None;
+    // v2 的终态 → 非终态：旧端/脚本仍可能用裸 `status` 表示「恢复」（不走 action=reopen）。
+    // 不能只改状态而跳过重开语义（退群责任人清理、reopened 事件、清归档位）。
+    let implicit_reopen = action.is_none()
+        && !deleted
+        && def.model == crate::protocol::TODO_MODEL_V2
+        && crate::protocol::todo_status_is_terminal(&def.status)
+        && !crate::protocol::todo_status_is_terminal(&status);
     let event = match action.as_deref() {
         Some(act) => {
             let outcome = apply_todo_action(
@@ -1896,15 +2038,24 @@ pub async fn update_group_todo(
             reviewers_eff = outcome.reviewer_ids;
             due_eff = outcome.due_at;
             archived_override = outcome.archived;
-            Some(crate::protocol::TodoEventCtx {
-                action_id: Uuid::new_v4().to_string(),
-                event_type: outcome.event_type.to_string(),
-                note: outcome.note,
-                // 快照只服务“新旧责任人”通知收件人计算，不参与折叠/展示/判权。
-                prev_owner_id: def.owner_id.clone(),
-                prev_assignees: def.assignees.clone(),
-                prev_reviewer_ids: def.reviewer_ids.clone(),
-            })
+            if outcome.preserve_event {
+                // 活跃阶段（待验收/待决策）里只改责任字段：事件类型/原因原样保留，
+                // 阶段不动；清掉 action_id 以免把旧事件重放成一条新通知。
+                def.event.clone().map(|mut e| {
+                    e.action_id.clear();
+                    e
+                })
+            } else {
+                Some(crate::protocol::TodoEventCtx {
+                    action_id: Uuid::new_v4().to_string(),
+                    event_type: outcome.event_type.to_string(),
+                    note: outcome.note,
+                    // 快照只服务“新旧责任人”通知收件人计算，不参与折叠/展示/判权。
+                    prev_owner_id: def.owner_id.clone(),
+                    prev_assignees: def.assignees.clone(),
+                    prev_reviewer_ids: def.reviewer_ids.clone(),
+                })
+            }
         }
         None => def.event.clone(),
     };
@@ -1914,6 +2065,19 @@ pub async fn update_group_todo(
         event.map(|mut e| {
             e.action_id.clear();
             e
+        })
+    } else {
+        event
+    };
+    let event = if implicit_reopen {
+        archived_override = Some(false);
+        Some(crate::protocol::TodoEventCtx {
+            action_id: Uuid::new_v4().to_string(),
+            event_type: "reopened".into(),
+            note: String::new(),
+            prev_owner_id: def.owner_id.clone(),
+            prev_assignees: def.assignees.clone(),
+            prev_reviewer_ids: def.reviewer_ids.clone(),
         })
     } else {
         event
@@ -1942,14 +2106,21 @@ pub async fn update_group_todo(
     }
     // 「重新打开」= 用户明确要重新确认责任人：已退群的主负责人/验收人不再挂在这条任务上
     //（读取端的“责任待确认”只服务历史数据；重新打开是一次新的责任分配）。
-    if action.as_deref() == Some("reopen") {
+    if action.as_deref() == Some("reopen") || implicit_reopen {
         if let Some(owner) = owner_eff.as_deref() {
             if !members.iter().any(|m| m == owner) {
                 owner_eff = None;
             }
         }
         reviewers_eff.retain(|r| members.iter().any(|m| m == r));
-        if owner_eff.is_none() && status == "doing" {
+        if implicit_reopen {
+            // 与 reopen 动作一致：有负责人 → 进行中；无负责人 → 待接手（待办）。
+            if owner_eff.is_some() && status == "todo" {
+                status = "doing".to_string();
+            } else if owner_eff.is_none() && status == "doing" {
+                status = "todo".to_string();
+            }
+        } else if owner_eff.is_none() && status == "doing" {
             status = "todo".to_string();
         }
     }

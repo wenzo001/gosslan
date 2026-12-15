@@ -131,6 +131,10 @@ async function applyTarget(next: string | null, opts: { reopened?: boolean } = {
     // 读失败必须留下可见出口：替换成错误态 + 重试，而不是让看板停在“暂无任务”。
     loadError.value = detailText(e);
   }
+  // 任务行就绪后再投 focus：`todosLoadedOnce` 在 loadGroupTodos 的 finally 就变真，
+  // 但任务行（groupTodoRows）是另一条 ensure 读；不等它，focusTodo 会因找不到目标而
+  // 静默丢失（窗口打开停留在第一条/没有详情）。
+  if (!loadError.value) await chat.ensureGroupTodoRows(`group:${next}`);
   const focus = await api.takeGroupTodoFocus(next).catch(() => null);
   if (!focus) return;
   if (chat.todosLoadedOnce(next)) {

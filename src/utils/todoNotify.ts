@@ -31,17 +31,21 @@ export function todoEventRecipients(item: TodoItem): Set<string> {
       add(item.creator, item.ownerId, event.prevOwnerId);
       add(...assignees, ...event.prevAssignees);
       add(...reviewers);
+      add(...event.prevReviewerIds);
       break;
     case "due_changed":
       add(item.creator, item.ownerId, event.prevOwnerId);
+      // 改期会改变实际执行人/验收人的承诺：协作人与验收人也要知道。
+      add(...assignees, ...reviewers);
       break;
     case "blocked":
       // 决策责任是发起人；主负责人要在场。
-      add(item.creator, item.ownerId, ...assignees);
+      // 验收人也要在场（确认框文案承诺“负责人和验收人都会收到通知”）。
+      add(item.creator, item.ownerId, ...assignees, ...reviewers);
       break;
     case "decided":
       add(item.ownerId, item.creator, event.prevOwnerId);
-      add(...assignees);
+      add(...assignees, ...reviewers);
       break;
     case "review_requested":
       // 只通知验收人（提交者自己知道）；发给主负责人会与“等你验收”的文案错配。

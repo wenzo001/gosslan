@@ -1103,6 +1103,13 @@ export interface TodoLive {
    * 以前只有状态与编号 ⇒ 同一条任务在聊天里"活着"、在列表里找不到，用户读成"同步坏了"。
    */
   archived: boolean;
+  /** 责任模型（ADR-0026）：聊天卡片显示阶段而不是旧五态（待验收不能写成“进行中”）。 */
+  creator: string;
+  ownerId: string | null;
+  reviewerIds: string[];
+  dueAt: string | null;
+  model: "" | "v2";
+  event: TodoEventCtx | null;
 }
 
 export function todoLiveMap(items: TodoItem[]): Map<string, TodoLive> {
@@ -1120,6 +1127,12 @@ export function todoLiveMap(items: TodoItem[]): Map<string, TodoLive> {
       customCategory: x.customCategory,
       customIcon: x.customIcon,
       archived: isEffectivelyArchived(x),
+      creator: x.creator,
+      ownerId: x.ownerId,
+      reviewerIds: x.reviewerIds,
+      dueAt: x.dueAt,
+      model: x.model,
+      event: x.event,
     });
   }
   return m;
@@ -1348,6 +1361,12 @@ export function todoTerminalForCreator(
   if (!myId || rec.kind !== "todo_update") return null;
   const d = parseTodo(rec);
   if (!d || d.deleted || !isTodoTerminalStatus(d.status) || d.creator !== myId) return null;
+  // 普通编辑会沿用上一条事件（后端清 action_id）。若事件本身就是“进入终态”的那一次
+  //（完成/关闭/验收通过），这条消息只是把旧事件带在身上 —— 不能再当成一次新的完成通知，
+  // 否则改一次标题/归档一次就重复打扰创建人（2026-12-15 流程审计）。
+  if (d.event && (d.event.type === "completed" || d.event.type === "closed" || d.event.type === "review_approved")) {
+    return null;
+  }
   return { status: d.status, title: d.title };
 }
 

@@ -5,6 +5,7 @@
  * `messaging.send`，打开会话/定位仍走 `conversations`。
  */
 import { ref, watch } from "vue";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, emitAction, NAVIGATE_TO_BOTS, NAVIGATE_TO_CONTACTS } from "@/api";
 import { emitOpenConversation } from "@/utils/appActions";
 import { trimOldest } from "@/utils/bounded";
@@ -39,6 +40,19 @@ import {
   todoReminderGroupText,
   type TodoReminderState,
 } from "@/utils/todoReminder";
+
+/**
+ * 只有主窗口负责全局通知/托盘/机器人/截止提醒；辅助窗口（群任务窗/设置窗/预览窗）也会
+ * 创建同一份 store，若不限制会重复订阅、重复弹机器人通知与提醒。
+ * 非 Tauri 环境（纯 vite/测试）拿不到窗口 label ⇒ 视为 true（保持单窗口行为）。
+ */
+function isMainWindow(): boolean {
+  try {
+    return getCurrentWindow().label === "main";
+  } catch {
+    return true;
+  }
+}
 import { t } from "@/i18n";
 import {
   createChannel,
@@ -96,9 +110,13 @@ export function createNotificationsModule(ctx: ChatContext) {
     const me = { id: myDeviceId.value, name: app.device?.nickname ?? "" };
     const directlyMentionsMe = messageDirectlyMentionsMe(rec, me)
       || todoMentionsMe(rec, me.id)
-      || todoReplyConcernsMe(rec, me.id, (id) =>
-        foldTodos(groupTodoRows.value[rec.conv_id] ?? []).find((x) => x.todoId === id),
-      );
+      // ⚠️ 只对 todo_reply 调这一条：todoReplyConcernsMe 对非回复 kind 恒真（它给 maybeNotify
+      // 做“非回复放行”用），直接放在这里会让**所有**通知的 directlyMentionsMe 为真，
+      // 群免打扰从此形同虚设（2026-12-15 流程审计实测）。
+      || (rec.kind === "todo_reply"
+        && todoReplyConcernsMe(rec, me.id, (id) =>
+          foldTodos(groupTodoRows.value[rec.conv_id] ?? []).find((x) => x.todoId === id),
+        ));
     const urgent = isUrgentNotice(rec);
     const q = notifyQueue.get(rec.conv_id);
     if (q) {
@@ -132,7 +150,7 @@ export function createNotificationsModule(ctx: ChatContext) {
       // 合并、被"正在看该会话"跳过时，用户不该被闪。循环后统一触发一次，
       // 同一批多个会话也只闪一次（逐条调用是同一次视觉事件的重复请求）。
       let anyReminded = false;
-      for (const { count, first, last } of sendable) {
+      for (const { count, last } of sendable) {
         // 窗口期间用户已切到该会话且**可见**前台 → 该会话跳过通知
         if (!document.hidden && document.hasFocus() && activeConv.value === last.conv_id) continue;
         // 群消息标题 = 「群名 · 发送者昵称」（审计 2026-11-03 第 2 项；唯一口径在 utils/notifyTitle）。
@@ -165,11 +183,15 @@ export function createNotificationsModule(ctx: ChatContext) {
             body,
             autoCancel: true,
             // 「标记已读」动作按钮：见 init 里 registerActionTypes；桌面端 Web Notification 不支持按钮
-            actionTypeId: "chat",
+            // 任务事件/提醒不走聊天动作：否则点任务通知上的「标记已读」会把整群未读清空
+            //（用户还没看到那些消息，也没处理任务）。
+            ...(todoId ? {} : { actionTypeId: "chat" }),
             extra: {
               type: "chat",
               conv_id: convId,
-              msg_id: first.msg_id ?? String(first.id),
+              // 用批次最后一条作为定位目标：最后一条是任务事件时 todo_id 会接管；
+              // 否则它是一条真正可见的消息（first 可能是静默任务事件，按它定位必失败）。
+              msg_id: last.msg_id ?? String(last.id),
               ...(todoId ? { todo_id: todoId } : {}),
             },
           });
@@ -183,7 +205,7 @@ export function createNotificationsModule(ctx: ChatContext) {
           // 现在由后端发送：失败会返回并记日志，设置页还能“发送测试通知”自检。
           // `convId` 是**点击定位**的依据：点击发生在后端，前端补不了这个信息。
           void api.notifyDesktop(title, body, convId, {
-            msgId: first.msg_id ?? String(first.id),
+            msgId: last.msg_id ?? String(last.id),
             ...(todoId ? { todoId } : {}),
           }).catch(() => {
             /* 通知失败不影响聊天本身；后端已记日志 */
@@ -204,6 +226,14 @@ export function createNotificationsModule(ctx: ChatContext) {
       // 放回队列是安全的：失败点在**任何一条通知发出之前**，不会重复提醒。
       console.warn("[notify] 权限查询失败，这批通知退回队列", e);
       mergeNoticesInto(notifyQueue, entries);
+      // 回队后必须自己再排一次：只等“下一条消息到来”时顺带 flush，会让这批通知
+      // 在安静会话里一直躺着（2026-12-15 流程审计）。
+      if (notifyTimer === null && notifyQueue.size > 0) {
+        notifyTimer = window.setTimeout(() => {
+          notifyTimer = null;
+          flushNotifications();
+        }, 3000);
+      }
     });
   }
 
@@ -228,6 +258,7 @@ export function createNotificationsModule(ctx: ChatContext) {
 
   /** 订阅托盘事件（由 store 的初始化调用一次）。 */
   function subscribeTrayEvents(): Promise<() => void> {
+    if (!isMainWindow()) return Promise.resolve(() => {});
     return api.onTrayOpenUnread(() => openFirstUnreadConversation());
   }
 
@@ -242,6 +273,7 @@ export function createNotificationsModule(ctx: ChatContext) {
    * 没有会话 id ⇒ 没有可路由的会话，必须显式说清去处。
    */
   function subscribeBotEvents(): Promise<() => void> {
+    if (!isMainWindow()) return Promise.resolve(() => {});
     return api.onBotInboxUpdated((botId, count, doNotDisturb) => {
       if (!app.notifyEnabled || count <= 0) return;
       // Rust 在投递统计的同一把 DB 锁里读出权威 DND；已知 false 直接发，零列表 IPC。
@@ -364,8 +396,14 @@ export function createNotificationsModule(ctx: ChatContext) {
   function maybeNotify(rec: MessageRecord) {
     const myId = app.device?.device_id;
     if (!myId || rec.sender_id === myId) return;
+    // 群任务**建卡**只打扰相关人（创建人 + 被指派人，用户 2026-11-02 拍板）。
+    // 判据本体在 `utils/todos::todoCardConcernsMe`（纯函数，边界由 todos.test.ts 逐条钉）；
+    // 这里只拦通知，**不动**未读与时间线 —— 卡片照旧进列表、照旧计未读，
+    // 别人建的、没派给我的活不该弹一条系统通知把我从别的事里拽出来。
+    if (!todoCardConcernsMe(rec, myId)) return;
     // 离线补发/重连会一次 emit 一批旧任务事件：只更新列表/待办，不按原通知逐条轰炸。
-    // 强提醒不在此列（`maybeNotify` 不处理 remind，它们走专用通道）。
+    // 强提醒不在此列（`maybeNotify` 不处理 remind，它们走专用通道）。放在相关人闸门之后，
+    // 诊断计数才只统计“本来会打扰我”的陈旧事件。
     if (
       (rec.kind === "todo" || rec.kind === "todo_update" || rec.kind === "todo_reply") &&
       Date.now() - rec.ts > TODO_NOTIFY_MAX_AGE_MS
@@ -373,12 +411,6 @@ export function createNotificationsModule(ctx: ChatContext) {
       bumpTaskDiag("eventsStaleSkipped");
       return;
     }
-
-    // 群任务**建卡**只打扰相关人（创建人 + 被指派人，用户 2026-11-02 拍板）。
-    // 判据本体在 `utils/todos::todoCardConcernsMe`（纯函数，边界由 todos.test.ts 逐条钉）；
-    // 这里只拦通知，**不动**未读与时间线 —— 卡片照旧进列表、照旧计未读，
-    // 别人建的、没派给我的活不该弹一条系统通知把我从别的事里拽出来。
-    if (!todoCardConcernsMe(rec, myId)) return;
 
     // 任务详情回复只打扰**任务关联人**（创建人 + 被指派人，用户 2026-11-13）。
     // todo_reply 是 Silent（不计未读、不进时间线），但"我派/我建的任务有人回复"是该知道的变化，
@@ -406,15 +438,16 @@ export function createNotificationsModule(ctx: ChatContext) {
           return;
         }
         notifiedTodoEvent.add(dedupeKey);
-        bumpTaskDiag("eventsNotified");
         trimOldest(notifiedTodoEvent, NOTIFIED_TODO_EVENT_MAX);
         const text = todoEventText(item, t);
         if (!document.hidden && document.hasFocus() && activeConv.value === rec.conv_id) {
+          bumpTaskDiag("eventsNotified");
           app.toast(text, "info");
           return;
         }
         if (!app.notifyEnabled) return;
         queueNotification(rec);
+        bumpTaskDiag("eventsNotified");
         return;
       }
     }
@@ -423,8 +456,14 @@ export function createNotificationsModule(ctx: ChatContext) {
     //（不打扰全群），但"我派的活有了结论"对创建人是个该知道的变化，单独放行；
     // 其余静默事件照旧不弹。按 msg_id 去重：同一事件经多条投递路径反复 emit 时不重复提示。
     const terminal = todoTerminalForCreator(rec, myId);
-    if (terminal !== null && !notifiedTodoDone.has(rec.msg_id)) {
-      notifiedTodoDone.add(rec.msg_id);
+    const terminalItem = rec.kind === "todo_update" ? parseTodo(rec) : null;
+    // 去重键优先用「任务 + 完成时间」：老端完成/关闭不带事件，之后任何普通编辑都带同一
+    // done_at；按 msg_id 去重会让每次编辑都再提示一次「已完成」。
+    const terminalKey = terminalItem
+      ? `${terminalItem.todoId}:${terminalItem.doneAt ?? rec.msg_id}`
+      : rec.msg_id;
+    if (terminal !== null && !notifiedTodoDone.has(terminalKey)) {
+      notifiedTodoDone.add(terminalKey);
       trimOldest(notifiedTodoDone, NOTIFIED_TODO_DONE_MAX);
       const terminalText = terminal.status === "impossible"
         ? (terminal.title
@@ -799,9 +838,15 @@ export function createNotificationsModule(ctx: ChatContext) {
     getItems: () => readonly PersonalTodoItem[],
     groupNameOf: (groupId: string) => string,
   ): () => void {
+    // 全局提醒只由主窗口负责（辅助窗口各自也创建 store，不限制会每窗各弹一遍）。
+    if (!isMainWindow()) return () => {};
     let timer: number | null = null;
     let kick: number | null = null;
+    let checkInFlight = false;
     const check = () => {
+      // 权限弹窗可能挂起、多处触发（启动/5s/60s/前台）：同一时刻只允许一轮，
+      // 否则两轮读到同一份未落盘的 lastFired 会重复弹同一提醒。
+      if (checkInFlight) return;
       if (!app.notifyEnabled || !app.todoReminderEnabled || !app.taskRedesignEnabled) return;
       const myId = myDeviceId.value;
       if (!myId) return;
@@ -820,9 +865,10 @@ export function createNotificationsModule(ctx: ChatContext) {
         new Set(groups.value.map((g) => g.id)),
       );
       if (due.length === 0) return;
+      checkInFlight = true;
       void app
         .ensureNotifyPermission()
-        .then((granted) => {
+        .then(async (granted) => {
           if (!granted) return;
           const today = localToday();
           let changed = false;
@@ -835,9 +881,13 @@ export function createNotificationsModule(ctx: ChatContext) {
               continue;
             }
             // 正看着该会话：不弹系统通知（用户已经在群里），也不记已提醒。
+            // 必须同时满足「聊天页真的在屏上」——人切到通讯录/我的页时 activeConv 仍是该群，
+            // 只看 activeConv 会把提醒静默吞掉一整天。
             if (
               !document.hidden &&
               document.hasFocus() &&
+              app.chatVisible &&
+              app.chatPageActive &&
               activeConv.value === first.convId
             ) {
               bumpTaskDiag("remindersSkippedViewing");
@@ -850,6 +900,7 @@ export function createNotificationsModule(ctx: ChatContext) {
               app.notifyShowContent,
               t,
             );
+            let sent = false;
             if (app.isMobile) {
               const id = notifSeq++;
               notifMap.set(id, first.convId);
@@ -859,7 +910,7 @@ export function createNotificationsModule(ctx: ChatContext) {
                 title,
                 body,
                 autoCancel: true,
-                actionTypeId: "chat",
+                // 截止提醒不挂聊天「标记已读」动作（否则会清空整群未读）。
                 extra: {
                   type: "chat",
                   conv_id: first.convId,
@@ -867,16 +918,20 @@ export function createNotificationsModule(ctx: ChatContext) {
                   todo_id: first.todoId,
                 },
               });
+              // 移动端 sendNotification 是 fire-and-forget（拿不到结果）；按已投递处理。
+              sent = true;
             } else {
-              void api
-                .notifyDesktop(title, body, first.convId, {
+              try {
+                sent = await api.notifyDesktop(title, body, first.convId, {
                   msgId: "",
                   todoId: first.todoId,
-                })
-                .catch(() => {
-                  /* 通知失败不影响任务本身；后端已记日志 */
                 });
+              } catch {
+                // 通知失败不影响任务本身；后端已记日志。不记已提醒，下一轮可重试。
+                sent = false;
+              }
             }
+            if (!sent) continue;
             // 一条聚合通知代表整组都提醒过了：组内每条都标记今天已提醒，避免拆开再弹。
             for (const r of group.reminders) state[r.todoId] = today;
             bumpTaskDiag("remindersSent");
@@ -887,6 +942,9 @@ export function createNotificationsModule(ctx: ChatContext) {
         })
         .catch(() => {
           /* 权限查询失败：下一轮再试，不记已提醒 */
+        })
+        .finally(() => {
+          checkInFlight = false;
         });
     };
     check(); // 启动补偿（应用没运行的那次 09:00）

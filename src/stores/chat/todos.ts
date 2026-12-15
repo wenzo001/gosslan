@@ -87,6 +87,11 @@ export function createTodosModule(ctx: ChatContext) {
       items: personalTodoItems.value,
       myId: myDeviceId.value,
       memberGroupIds: new Set(groups.value.map((g) => g.id)),
+      adminGroupIds: new Set(
+        groups.value
+          .filter((g) => g.creator === myDeviceId.value || g.admins.includes(myDeviceId.value))
+          .map((g) => g.id),
+      ),
     });
   });
 
@@ -125,6 +130,7 @@ export function createTodosModule(ctx: ChatContext) {
     const ids = conversations.value.filter((c) => c.kind === "group").map((c) => c.id);
     if (ids.length === 0) {
       openTodoByConv.value = {};
+      if (Object.keys(groupTodoRowsErrors.value).length > 0) groupTodoRowsErrors.value = {};
       return;
     }
     const mine = ++openTodoSeq;
@@ -135,6 +141,14 @@ export function createTodosModule(ctx: ChatContext) {
       // 读不到就**保留上一次徽标**（清成 0 等于断言"任务都完成了"），只登记原因 + 提示一次。
       if (mine === openTodoSeq) {
         void app.toastError(e, t("task.badgeLoadFailed"));
+        const why = detailText(e, { log: true });
+        const next = { ...groupTodoRowsErrors.value };
+        // 只给“还没读到过”的群记错误；已有旧快照的群保留旧内容 + 旧错误（若有），
+        // 至少让「我的任务」在没有任何 key 时进入错误态而不是永久转圈。
+        for (const cid of ids) {
+          if (!isTodoRowsLoaded(groupTodoRows.value, cid)) next[cid] = why;
+        }
+        groupTodoRowsErrors.value = next;
       }
       return;
     }
@@ -142,6 +156,15 @@ export function createTodosModule(ctx: ChatContext) {
     // 同一次读同时喂徽标与那三处界面（见 groupTodoRows 的注释）
     groupTodoRows.value = putTodoRows(groupTodoRows.value, ids, rows);
     clearGroupTodoRowsErrors(ids);
+    // 已退群/已删会话留下的旧错误永远清不掉，会让「我的任务」永久挂“部分失败”。
+    {
+      const stale = Object.keys(groupTodoRowsErrors.value).filter((cid) => !ids.includes(cid));
+      if (stale.length > 0) {
+        const next = { ...groupTodoRowsErrors.value };
+        for (const cid of stale) delete next[cid];
+        groupTodoRowsErrors.value = next;
+      }
+    }
     const byConv = new Map<string, MessageRecord[]>();
     for (const r of rows) {
       const list = byConv.get(r.conv_id) ?? [];

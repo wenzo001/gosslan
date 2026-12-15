@@ -219,6 +219,30 @@ test("待接手对全体群成员可见；协作人进入「我参与的」但�
   assert.equal(countPersonalActionItems(buckets), 1, "被动参与不计入待处理徽标");
 });
 
+test("群主/管理员即使不是发起人，也能在「等我决策」看到阻塞任务", () => {
+  const blocked = personal({
+    todoId: "blocked",
+    ownerId: "bob",
+    creator: "dave",
+    event: event("blocked"),
+  });
+  const asAdmin = buildPersonalBuckets({
+    items: [blocked],
+    myId: "alice",
+    memberGroupIds: new Set(["g1"]),
+    adminGroupIds: new Set(["g1"]),
+    now: 2000,
+  });
+  assert.deepEqual(asAdmin.decide.map((x) => x.todoId), ["blocked"]);
+  const asPlainMember = buildPersonalBuckets({
+    items: [blocked],
+    myId: "alice",
+    memberGroupIds: new Set(["g1"]),
+    now: 2000,
+  });
+  assert.deepEqual(asPlainMember.decide, []);
+});
+
 test("动作门控：阶段 × 角色（与后端 apply_todo_action 同一张表）", () => {
   const doing = item({ ownerId: "alice", assignees: ["bob"], reviewerIds: ["carol"] });
   const own = todoActionPermissions(doing, "alice", { isMember: true });
@@ -247,8 +271,13 @@ test("动作门控：阶段 × 角色（与后端 apply_todo_action 同一张表
   );
   assert.equal(
     todoActionPermissions(blocked, "alice", { isMember: true }).changeDue,
+    false,
+    "待决策期间改截止日走 decide（避免换掉 blocked 阶段事件）",
+  );
+  assert.equal(
+    todoActionPermissions(doing, "alice", { isMember: true }).changeDue,
     true,
-    "发起人可以改截止日",
+    "进行中任务的主负责人可以改截止日",
   );
 
   const unclaimed = item({ ownerId: null });

@@ -86,10 +86,28 @@ test("事件收件人矩阵：责任变化给相关人，普通协作人不被�
   );
   assert.deepEqual(
     [...todoEventRecipients(item("blocked"))].sort(),
-    ["alice", "bob"],
-    "阻塞：决策责任人是发起人，主负责人也在场",
+    ["alice", "bob", "carol"],
+    "阻塞：决策责任人（发起人）+ 主负责人 + 验收人",
   );
-  assert.deepEqual([...todoEventRecipients(item("decided"))].sort(), ["alice", "bob"]);
+  assert.deepEqual(
+    [...todoEventRecipients(item("decided"))].sort(),
+    ["alice", "bob", "carol"],
+    "决定：主负责人 + 发起人 + 验收人",
+  );
+  // 改期：主负责人/发起人之外，实际执行的协作人与验收人也要知道。
+  assert.deepEqual(
+    [...todoEventRecipients(item("due_changed"))].sort(),
+    ["alice", "bob", "carol"],
+    "改期：发起人 + 主负责人 + 协作人/验收人",
+  );
+  // 换验收人时被移除的旧验收人也要收到「指派有更新」。
+  const reassigned = item("assigned");
+  reassigned.event = { ...reassigned.event!, prevReviewerIds: ["dave"] };
+  assert.deepEqual(
+    [...todoEventRecipients(reassigned)].sort(),
+    ["alice", "bob", "carol", "dave"],
+    "改派：新旧验收人都算相关人",
+  );
   // 没有事件 ⇒ 没有人（旧客户端委托给终态兜底）
   assert.equal(todoEventRecipients(item(null)).size, 0);
 });

@@ -2298,6 +2298,153 @@ mod todo_action_matrix_tests {
     }
 
     #[test]
+    fn assign_in_active_stages_preserves_or_transitions_stage_on_purpose() {
+        let review = base(Some("bob"), &["carol"], Some("review_requested"));
+        // 只换负责人：保留 review_requested（阶段不动、不重放通知）。
+        let owner_only = apply_todo_action(
+            &review,
+            "assign",
+            "alice",
+            true,
+            true,
+            false,
+            "",
+            Some("dave".into()),
+            vec!["carol".into()],
+            None,
+        )
+        .unwrap();
+        assert!(owner_only.preserve_event, "只换负责人不能清掉待验收阶段");
+        assert_eq!(owner_only.owner_id.as_deref(), Some("dave"));
+
+        // 换验收人（非空）：仍待验收，生成新的 review_requested 让新验收人收到通知。
+        let reviewer_only = apply_todo_action(
+            &review,
+            "assign",
+            "alice",
+            true,
+            true,
+            false,
+            "",
+            Some("bob".into()),
+            vec!["dave".into()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(reviewer_only.event_type, "review_requested");
+        assert!(!reviewer_only.preserve_event);
+
+        // 清空验收人：退出待验收，按普通改派事件落库。
+        let cleared = apply_todo_action(
+            &review,
+            "assign",
+            "alice",
+            true,
+            true,
+            false,
+            "",
+            Some("bob".into()),
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert!(!cleared.preserve_event);
+        assert_eq!(cleared.event_type, "assigned");
+
+        // 待验收期间改截止日会把阶段事件换成 due_changed ⇒ 拒绝。
+        assert!(
+            apply_todo_action(
+                &review,
+                "assign",
+                "alice",
+                true,
+                true,
+                false,
+                "",
+                Some("bob".into()),
+                vec!["carol".into()],
+                Some("2026-12-31".into()),
+            )
+            .is_err(),
+            "待验收阶段不能靠 assign 改期把阶段清掉"
+        );
+        assert!(
+            apply_todo_action(
+                &review,
+                "change_due",
+                "bob",
+                true,
+                false,
+                false,
+                "推迟",
+                None,
+                vec![],
+                Some("2026-12-31".into()),
+            )
+            .is_err(),
+            "待验收阶段不能直接 change_due"
+        );
+
+        // Blocked 只换负责人：保留 blocked 事件。
+        let blocked = base(Some("bob"), &[], Some("blocked"));
+        let reassigned = apply_todo_action(
+            &blocked,
+            "assign",
+            "alice",
+            true,
+            true,
+            false,
+            "",
+            Some("dave".into()),
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert!(reassigned.preserve_event);
+        assert_eq!(reassigned.owner_id.as_deref(), Some("dave"));
+    }
+
+    #[test]
+    fn change_due_can_clear_and_decide_clearing_owner_normalizes_status() {
+        let with_due = TodoPayload {
+            due_at: Some("2026-12-31".into()),
+            ..base(Some("bob"), &[], None)
+        };
+        let cleared = apply_todo_action(
+            &with_due,
+            "change_due",
+            "bob",
+            true,
+            false,
+            false,
+            "不再需要截止日",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(cleared.due_at, None, "普通任务也应能清空截止日");
+        assert_eq!(cleared.event_type, "due_changed");
+
+        let blocked = base(Some("bob"), &[], Some("blocked"));
+        let chosen = apply_todo_action(
+            &blocked,
+            "decide",
+            "alice",
+            true,
+            true,
+            false,
+            "先不指定负责人",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(chosen.owner_id, None);
+        assert_eq!(chosen.status, "todo", "无主负责人时 status 必须回到 todo，不能留 doing");
+    }
+
+    #[test]
     fn blocked_decide_close_and_reopen_follow_the_transition_table() {
         let doing = base(Some("bob"), &[], None);
         assert!(

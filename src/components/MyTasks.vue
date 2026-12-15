@@ -14,7 +14,7 @@ import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import { api } from "@/api";
 import { launchAuxWindow } from "@/composables/useWindowLauncher";
-import { emitOpenTask } from "@/utils/appActions";
+import { emitOpenConversation, emitOpenTask } from "@/utils/appActions";
 import { t } from "@/i18n";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
@@ -68,9 +68,14 @@ const sections = computed<Section[]>(() => {
 
 /** 任务行读过了没有：键存在 = 这个群读到过（空数组也算），与 `utils/todos::isTodoRowsLoaded` 同口径。 */
 /** 没有任何群时不算“还没读到”（否则零群用户打开面板会一直转圈）。 */
-const hasGroups = computed(() => chat.conversations.some((c) => c.kind === "group"));
+const groupConvIds = computed(() =>
+  chat.conversations.filter((c) => c.kind === "group").map((c) => c.id),
+);
+/** 当前每个群的任务行都读到过才算 ready（只亮了一个群就显示会缺数据/误报空）。 */
 const rowsLoaded = computed(
-  () => !hasGroups.value || Object.keys(chat.groupTodoRows).length > 0,
+  () =>
+    groupConvIds.value.length === 0 ||
+    groupConvIds.value.every((id) => chat.groupTodoRows[id] !== undefined),
 );
 const errorText = computed(() => Object.values(chat.groupTodoRowsErrors).find(Boolean) ?? "");
 const loading = computed(() => !rowsLoaded.value && !errorText.value);
@@ -123,8 +128,14 @@ function dueLabel(item: PersonalTodoItem): string {
 async function openItem(item: PersonalTodoItem) {
   try {
     if (app.isMobile) {
-      await chat.openConversation(item.convId);
-      // 与会话内任务卡片/通知点击同一落点：打开应用内任务面板并落到详情。
+      // 与会话内任务卡片/通知点击同一落点：先显式进入聊天页并等路由/会话落定，
+      // 再投递任务目标（ChatWindow 挂载前 emit 会由 pending 队列兜住）。
+      // 不能只靠 activeConv watcher：目标群已经是 activeConv 时它不会触发（从「我的」页
+      // 点当前群的任务会表现为点了没反应）。
+      app.mobileView = "chat";
+      const opening = chat.openConversation(item.convId);
+      emitOpenConversation(item.convId, "");
+      await opening;
       emitOpenTask({ convId: item.convId, todoId: item.todoId });
       app.closeMyTasks();
       return;

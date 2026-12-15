@@ -97,8 +97,8 @@ pub struct TodoEventCtx {
 | 动作 | 起点 | 允许谁 | 写入 |
 |---|---|---|---|
 | `take` | unclaimed | 任意群成员 | `owner_id=actor`，event=taken |
-| `assign` | 非终态 | 任意群成员（维持现有编辑权） | 改 owner/assignees/reviewers/due，按 diff 生成 assigned/reassigned/due_changed |
-| `change_due` | 非终态 | owner / creator / 群主 / 管理员 | `due_at` + note 必填，event=due_changed |
+| `assign` | 非终态 | 任意群成员（维持现有编辑权）；**移除仍在群里的验收人**仅 creator/群主/管理员 | 改 owner/assignees/reviewers/due；doing/unclaimed 按 diff 生成 assigned/reassigned/due_changed；review 换验收人生成新的 review_requested，只改负责人/验收人（集合不变）与 blocked 改派保留原事件、阶段不动；review/blocked 期间改期被拒 |
+| `change_due` | doing / unclaimed | owner / creator / 群主 / 管理员 | `due_at`（允许清空）+ note 必填，event=due_changed；待验收/待决策请走 decide 或先处理阶段 |
 | `block` | doing / unclaimed | owner / assignees / creator | note 必填，event=blocked |
 | `decide` | blocked | creator（群主/管理员可代） | event=decided；可同时改 owner/due |
 | `submit_review` | doing | owner / assignees | event=review_requested |
@@ -117,11 +117,20 @@ pub struct TodoEventCtx {
 - 旧客户端读新载荷：忽略未知键；下一次编辑整份重发丢键 ⇒ 新端读取按“没带=沿用”保住
   （前端 `carryAbsentTodoFields` + Rust `latest_todo_def` 两处同批改）。
 - 旧客户端写 `status`：仍只可能是五态合法值；新阶段靠字段派生，不会被写坏。
+  旧客户端/脚本在 v2 终态任务上用裸 `status` 恢复时，后端按 `reopen` 语义补齐（清退群责任人、
+  reopened 事件、清归档位），不是只改字段。旧客户端把 doing/blocked 写回五态时**不会**清掉
+  `review_requested`/`blocked` 事件（阶段仍按事件派生）—— 老端可能显示已改、新端仍显示待验收/待决策，
+  这是防旧端绕过验收/决策的已知限制。
 - 旧客户端仍可直接把待验收任务标完成（绕过验收）：**已知限制**，新端只在历史与提示里
   记录；要收紧需能力位/群内升级门控，不在本 ADR 范围。
 - 旧任务（无 `model`）：不进待接手、不参与验收/阻塞/决策；详情显示「责任待确认」。
-- 回滚：字段是 additive；关闭新入口即回到旧行为。已经写入的角色/截止字段仍可被旧端
-  carry 保住，不产生脏状态。
+- 回滚（本机灰度开关）：只收起「我的任务」入口、新表单角色字段与截止提醒，不删数据/不改协议；
+  **已有 v2 任务的动作条保留**（否则 review/blocked/unclaimed 的在途任务会没有通过/退回/决定/接手入口）。
+  旧五态控件在本机重新出现，两套入口都能推进任务；已经写入的角色/截止字段仍可被旧端 carry 保住。
+- 并发：patch 合并只解决**顺序编辑**（A 改标题、B 后改验收人）时缺格沿用；多端在互未收到对方更新前
+  同时编辑，仍是整份 LWW 寄存器，后写者覆盖先写者（与既有消息 LWW 同一边界）。跨端并发冲突检测不在本 ADR 范围。
+- 退群责任：历史指派/负责人/验收人退群后不阻塞与它无关的编辑/动作；重新打开/决定时可清理；
+  读取端尚未派生「责任待确认」（v2 负责人退群仍显示原名，待接手视图不接管）。下一迭代补。
 - 无 DB 迁移：字段在消息 JSON 内，备份导入导出随消息往返。
 
 ## 7. 后果

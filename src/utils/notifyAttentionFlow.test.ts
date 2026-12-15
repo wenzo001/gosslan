@@ -172,8 +172,10 @@ test("托盘闪烁：实现了、接在提醒出口、用户回来收手", () =>
   );
 });
 
-test("普通桌面通知携带首条 msg_id，点击后只定位不重复打开会话", () => {
-  assert.match(store, /msgId: first\.msg_id \?\? String\(first\.id\)/, "普通通知没有携带首条消息 id");
+test("普通桌面通知携带批次末条 msg_id，点击后只定位不重复打开会话", () => {
+  // 合并窗口里 first 可能是静默的 todo_update（时间线不渲染）；按它定位必失败。
+  // 末条若是任务事件，todoId 会接管；否则末条就是一条真正可见的消息。
+  assert.match(store, /msgId: last\.msg_id \?\? String\(last\.id\)/, "普通通知没有携带批次末条消息 id");
   assert.match(store, /await openConversation\(convId\);[\s\S]*?const r = await locateInLoaded\(convId, msgId\)/, "点击后又走 locateMessageInConv 重复打开/重载会话");
 });
 

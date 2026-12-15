@@ -434,7 +434,14 @@ onUnmounted(() => {
 });
 
 function isAssignedToMe(x: TodoItem): boolean {
-  return !!myId.value && x.assignees.includes(myId.value);
+  // 「我的」= 与我责任相关（指派/主负责人/验收人），与「我的任务」/徽标的 openTodosForMe 同口径；
+  // 发起人看自己的任务走「我创建」页签，不在这里重复。
+  return (
+    !!myId.value &&
+    (x.assignees.includes(myId.value) ||
+      x.ownerId === myId.value ||
+      x.reviewerIds.includes(myId.value))
+  );
 }
 function isCreatedByMe(x: TodoItem): boolean {
   return !!myId.value && x.creator === myId.value;
@@ -736,13 +743,14 @@ const isGroupAdmin = computed(
 );
 function actionPermsOf(x: TodoItem): TodoActionPermissions {
   if (!app.taskRedesignEnabled) {
-    // 灰度关闭 = 回到旧式操作面：新动作收起，但「重新打开」是终态任务的唯一出路，必须保留
-    //（旧式五态菜单的“恢复”走的就是这个动作）。
-    const real = todoActionPermissions(x, myId.value, {
+    // 灰度关闭只收起新入口/新表单字段/提醒，**不收起推进已有 v2 任务所需的动作**：
+    // 否则 review/blocked/unclaimed 的在途任务会没有通过/退回/决定/接手入口而变成死路
+    //（ADR §6 的回滚承诺是“不卡住已有任务”，不是“把已进入新流程的活冻结”）。
+    // 旧五态菜单仍在本机可见（见行尾与详情），两套入口都能把任务推进到终态。
+    return todoActionPermissions(x, myId.value, {
       isMember: myMembership.value,
       isAdmin: isGroupAdmin.value,
     });
-    return { ...todoActionPermissions(x, "", { isMember: false }), reopen: real.reopen };
   }
   return todoActionPermissions(x, myId.value, {
     isMember: myMembership.value,
@@ -758,6 +766,9 @@ const actionPrompt = ref<{
   note: string;
   dueAt: string;
   ownerId: string;
+  /** 打开弹框时的基线：decide 只回传用户真正改过的字段，避免旧值覆盖并发更新/退群负责人。 */
+  origDueAt: string;
+  origOwnerId: string;
 } | null>(null);
 const actionPromptTitleKey = computed(() => {
   const a = actionPrompt.value?.action;
@@ -812,21 +823,43 @@ function requestDetailAction(action: string) {
   const x = detailItem.value;
   if (!x) return;
   if (action === "block" || action === "reject" || action === "close") {
-    actionPrompt.value = { todo: x, action, note: "", dueAt: "", ownerId: "" };
+    actionPrompt.value = {
+      todo: x,
+      action,
+      note: "",
+      dueAt: "",
+      ownerId: "",
+      origDueAt: "",
+      origOwnerId: "",
+    };
     return;
   }
   if (action === "change_due") {
-    actionPrompt.value = { todo: x, action, note: "", dueAt: x.dueAt ?? "", ownerId: "" };
-    return;
-  }
-  // 处理决定：可写决定说明、改派负责人、调整截止日期（与后端 decide 的入参一致）。
-  if (action === "decide") {
     actionPrompt.value = {
       todo: x,
       action,
       note: "",
       dueAt: x.dueAt ?? "",
-      ownerId: x.ownerId ?? "",
+      ownerId: "",
+      origDueAt: x.dueAt ?? "",
+      origOwnerId: "",
+    };
+    return;
+  }
+  // 处理决定：可写决定说明、改派负责人、调整截止日期（与后端 decide 的入参一致）。
+  if (action === "decide") {
+    const currentOwner = x.ownerId ?? "";
+    // 负责人已退群：预置为「未指定」（否则默认确认会被后端成员校验拦下）；
+    // 用户不动它就等于清掉已离群负责人，动它就改派。基线仍是旧 id，所以会被当成 dirty 发送。
+    const ownerInGroup = !currentOwner || groupMembers.value.includes(currentOwner);
+    actionPrompt.value = {
+      todo: x,
+      action,
+      note: "",
+      dueAt: x.dueAt ?? "",
+      ownerId: ownerInGroup ? currentOwner : "",
+      origDueAt: x.dueAt ?? "",
+      origOwnerId: currentOwner,
     };
     return;
   }
@@ -837,8 +870,8 @@ async function performAction(
   action: string,
   note: string,
   patch?: { dueAt?: string; ownerId?: string },
-) {
-  if (!props.groupId || actionBusy.value) return;
+): Promise<boolean> {
+  if (!props.groupId || actionBusy.value) return false;
   actionBusy.value = true;
   try {
     await chat.updateTodo(props.groupId, x, {
@@ -848,8 +881,10 @@ async function performAction(
       ...(patch?.ownerId !== undefined ? { ownerId: patch.ownerId } : {}),
     });
     app.toast(t("todo.actionDone"), "success");
+    return true;
   } catch (e) {
     app.toastError(e, t("todo.actionFail"));
+    return false;
   } finally {
     actionBusy.value = false;
   }
@@ -862,21 +897,27 @@ async function confirmActionPrompt() {
     app.toast(t("todo.actionNeedReason"), "info");
     return;
   }
-  if (p.action === "change_due" && !p.dueAt) {
+  if (p.action === "change_due" && p.dueAt === (p.todo.dueAt ?? "")) {
     app.toast(t("todo.actionNeedDue"), "info");
     return;
   }
-  actionPrompt.value = null;
-  await performAction(
-    p.todo,
-    p.action,
-    note,
+  const patch =
     p.action === "change_due"
       ? { dueAt: p.dueAt }
       : p.action === "decide"
-        ? { dueAt: p.dueAt, ownerId: p.ownerId }
-        : undefined,
+        ? {
+            ...(p.ownerId !== p.origOwnerId ? { ownerId: p.ownerId } : {}),
+            ...(p.dueAt !== p.origDueAt ? { dueAt: p.dueAt } : {}),
+          }
+        : undefined;
+  // 失败时保留弹框与输入（原因/改派/日期），用户改一下可重试；只有成功才关。
+  const ok = await performAction(
+    p.todo,
+    p.action,
+    note,
+    patch,
   );
+  if (ok) actionPrompt.value = null;
 }
 
 // ---------------- 任务详情（点行打开） ----------------
@@ -1005,9 +1046,15 @@ function closeDetail() {
  * 不弹"找不到"也不空指针。归档态要先切到「已归档」那一档，否则详情背后的列表
  * 根本不是它所在的那一屏。
  */
+let pendingFocus: { id: string; mode: "detail" | "highlight" } | null = null;
 function focusTodo(id: string, mode: "detail" | "highlight" = "detail") {
   const x = todos.value.find((t) => t.todoId === id);
-  if (!x) return;
+  if (!x) {
+    // 任务行可能还在路上（冷启动/换群/通知先到）：先记下，行到了再落详情。
+    pendingFocus = { id, mode };
+    return;
+  }
+  pendingFocus = null;
   filter.value = isEffectivelyArchived(x) ? "archived" : "all";
   // 定向跳转是"用户已经指明了要看哪一屏"，不是默认视野 ⇒ 锁住，别让随后落定的默认页签把它拽回去。
   filterSettled.value = true;
@@ -1018,6 +1065,22 @@ function focusTodo(id: string, mode: "detail" | "highlight" = "detail") {
   openDetail(x);
 }
 defineExpose({ focusTodo });
+watch(
+  () => todos.value,
+  (list) => {
+    const p = pendingFocus;
+    if (!p) return;
+    if (!list.some((t) => t.todoId === p.id)) return;
+    pendingFocus = null;
+    focusTodo(p.id, p.mode);
+  },
+);
+watch(
+  () => props.groupId,
+  () => {
+    pendingFocus = null;
+  },
+);
 
 /** 正在闪的那一行（1600ms 后清掉，比 2×0.8s 的动画略长；同一行连点会重置计时）。 */
 const flashRowId = ref<string | null>(null);
@@ -1315,11 +1378,15 @@ function startCreate(linkedFrom?: string) {
   };
 }
 function startEdit(x: TodoItem) {
-  // 已退群的历史指派人不进草稿（不编辑原数据不受影响；保存时还会再过滤一次）。
+  // 历史指派人保留在草稿里（可能已退群）：模板会以「已退群」标签显示，用户可显式移除；
+  // 只改标题时不该悄悄改动指派。机器人任务必须把 bot: 指派人保进来，否则保存必被 LOCKED 拒。
+  const keep = isBotOwnedTodo(x)
+    ? [...groupMembers.value, ...groupBotAssignees.value]
+    : [...groupMembers.value, ...x.assignees];
   draft.value = {
     todoId: x.todoId,
     title: x.title,
-    assignees: assigneesInGroup(x.assignees, assignableMembers.value),
+    assignees: assigneesInGroup(x.assignees, keep),
     status: x.status,
     category: x.category,
     customCategory: x.customCategory ?? "",
@@ -1387,10 +1454,57 @@ const draftIsV2 = computed(() => {
 });
 /** 灰度开关关闭时，责任字段/动作入口整体收起（回到旧式操作面）。 */
 const draftV2 = computed(() => app.taskRedesignEnabled && draftIsV2.value);
+/** 当前正在编辑的那条任务（新建时为 null）。 */
+const draftCurrent = computed<TodoItem | null>(() => {
+  const d = draft.value;
+  return d?.todoId ? (todos.value.find((x) => x.todoId === d.todoId) ?? null) : null;
+});
+/**
+ * 编辑表单的责任字段/截止日是否锁定：
+ *  - 终态：任何责任字段都改不了（后端动作/assign 会拒），只允许改结构/指派；
+ *  - 待验收/待决策：改负责人/验收人会丢当前阶段（后端已改成分流：验收人可换、只改负责人
+ *    保留阶段），但表单无法表达「换验收人 vs 只改负责人」的差别；为防误操作，这里先锁定
+ *    负责人/验收人，提示走动作（待决策的改派/改期在 decide 框里；待验收请先退回/通过）。
+ *  - 截止日：待验收/待决策期间后端禁止改期；其余任务只有 owner/creator/admin 才能改
+ *    （与 changeDue 动作同权限，避免“能编辑、保存被拒”）。
+ */
+const draftStageNow = computed(() => {
+  const cur = draftCurrent.value;
+  return cur && cur.model === "v2" ? todoStage(cur) : null;
+});
+const draftRoleLocked = computed(() => {
+  const s = draftStageNow.value;
+  return s === "done" || s === "closed";
+});
+const draftDueLocked = computed(() => {
+  const cur = draftCurrent.value;
+  const s = draftStageNow.value;
+  if (!cur || cur.model !== "v2" || !s) return false;
+  if (s === "review" || s === "blocked" || s === "done" || s === "closed") return true;
+  return !actionPermsOf(cur).changeDue;
+});
+const draftRoleLockedHintKey = "todo.roleLockedTerminal";
+const draftDueLockedHintKey = computed(() => {
+  const s = draftStageNow.value;
+  if (s === "done" || s === "closed") return "todo.dueLockedTerminal";
+  if (s === "review" || s === "blocked") return "todo.dueLockedActive";
+  return "todo.action.dueForbidden";
+});
 /** 负责人/验收人候选：机器人假身份不能当人工责任角色。 */
 const draftHumanMembers = computed(() =>
   assignableMembers.value.filter((id) => !id.startsWith("bot:")),
 );
+/** 草稿里保留的「已退群/不在候选」历史指派：不列出供点选，但明确告知仍保持原样。 */
+const draftHistoricalAssignees = computed(() => {
+  const out: string[] = [];
+  const d = draft.value;
+  if (d) {
+    for (const id of d.assignees) {
+      if (!assignableMembers.value.includes(id) && !out.includes(id)) out.push(id);
+    }
+  }
+  return out;
+});
 /**
  * 负责人/验收人用**单行菜单**选，不再铺两墙成员胶囊：
  * 一个 10 人群的表单里，两排成员胶囊（各 11 项）会把「谁负责/何时截止」推到首屏之外。
@@ -1440,13 +1554,16 @@ function setDraftReviewer(value: string) {
 
 function toggleAssignee(id: string) {
   const d = draft.value;
-  if (!d || !assignableMembers.value.includes(id)) return;
+  if (!d) return;
+  const selected = d.assignees.includes(id);
+  // 只允许移除已有项（含历史退群者）；新增只能在当前可指派列表里选。
+  if (!selected && !assignableMembers.value.includes(id)) return;
   // 机器人任务：指派人锁定，任何点击都不改（后端也有同款 LOCKED 校验，这里只是显示层的即时反馈）。
   if (draftAssigneeLocked.value) {
     app.toast(t("todo.botAssigneeLocked"), "info");
     return;
   }
-  d.assignees = d.assignees.includes(id) ? d.assignees.filter((a) => a !== id) : [...d.assignees, id];
+  d.assignees = selected ? d.assignees.filter((a) => a !== id) : [...d.assignees, id];
 }
 
 /**
@@ -1751,8 +1868,15 @@ async function saveDraft() {
     app.toast(t("todo.needTitle"), "error");
     return;
   }
-  // 历史指派里可能有已退群者：保存是显式编辑，按当前成员表收口；全被剔掉则不落库。
-  const assignees = assigneesInGroup(d.assignees, assignableMembers.value);
+  // 保留历史指派（可能已退群），只有用户显式移除才会消失；当前可指派列表里没有的
+  // 新 id 才被收口（正常 UI 造不出来，防陈旧草稿/脚本）。
+  const historicalAssignees = d.todoId
+    ? (todos.value.find((x) => x.todoId === d.todoId)?.assignees ?? [])
+    : [];
+  const assignees = assigneesInGroup(d.assignees, [
+    ...assignableMembers.value,
+    ...historicalAssignees,
+  ]);
   if (assignees.length === 0) {
     app.toast(t("todo.needAssignee"), "error");
     return;
@@ -1771,6 +1895,12 @@ async function saveDraft() {
     let todoId: string;
     if (d.todoId) {
       const cur = todos.value.find((x) => x.todoId === d.todoId);
+      if (!cur) {
+        // 编辑期间任务被其他端删除：不能拿兜底 item 继续发（后端会因墓碑跳过校验并返回成功，
+        // 界面 toast「已更新」但任务仍是墓碑）。直接中止并保留草稿。
+        app.toast(t("todo.alreadyDeleted"), "error");
+        return;
+      }
       // 责任模型（ADR-0026）：只有当前是 v2、且这次确实改到负责人/验收人/截止日时，
       // 才带 `action:"assign"`（让后端生成事件，S4 的通知才有依据）。旧版/机器人任务不碰。
       const rolePatch: {
@@ -1780,12 +1910,21 @@ async function saveDraft() {
         action?: string;
       } = {};
       if (cur && cur.model === "v2") {
+        const stage = todoStage(cur);
         const nextOwner = d.ownerId ?? "";
         const nextReviewer = d.reviewerId;
         const nextDue = d.dueAt;
         const ownerChanged = nextOwner !== (cur.ownerId ?? "");
         const reviewerChanged = nextReviewer !== (cur.reviewerIds[0] ?? "");
         const dueChanged = nextDue !== (cur.dueAt ?? "");
+        const assigneesChanged =
+          assignees.length !== cur.assignees.length ||
+          assignees.some((id, i) => id !== cur.assignees[i]);
+        // 多验收人（后端允许 ≤10，首期表单只编辑第一位）：改动第一位时保留其余验收人，
+        // 清空才表示全部移除 —— 不再静默把后面的验收人裁掉。
+        const nextReviewers = nextReviewer
+          ? [nextReviewer, ...cur.reviewerIds.slice(1).filter((id) => id !== nextReviewer)]
+          : [];
         if (dueChanged && !ownerChanged && !reviewerChanged) {
           // 只改截止日：走 `change_due`（需原因 + owner/creator/admin 权限）。
           // 表单先保存其余字段，再弹原因框；无权限/未改日期不落库。
@@ -1797,18 +1936,25 @@ async function saveDraft() {
           dueOnlyPrompt = { todo: cur, dueAt: nextDue };
         } else {
           if (ownerChanged) rolePatch.ownerId = nextOwner;
-          if (reviewerChanged) rolePatch.reviewerIds = nextReviewer ? [nextReviewer] : [];
+          if (reviewerChanged) rolePatch.reviewerIds = nextReviewers;
           if (dueChanged) rolePatch.dueAt = nextDue;
+          // 只改了协作人（指派）也要发 assign：让新协作人收到「任务指派有更新」通知
+          //（ADR §5：assign 可改 owner/assignees/reviewers/due 并按 diff 生成事件）。
+          // 待验收/待决策期间不新造 assign 事件（否则会覆盖当前阶段事件）；此时指派变更
+          // 作为普通字段保存，阶段/事件原样保留。
+          if (
+            assigneesChanged &&
+            app.taskRedesignEnabled &&
+            (stage === "doing" || stage === "unclaimed")
+          ) {
+            rolePatch.action = "assign";
+          }
           if (Object.keys(rolePatch).length > 0) rolePatch.action = "assign";
         }
       }
       await chat.updateTodo(
         props.groupId,
-        cur ?? {
-          todoId: d.todoId, title, assignees, status: d.status,
-          description: d.description, images: d.images, relatedOn: d.relatedOn || null,
-          tags: d.tags,
-        },
+        cur,
         {
           title, assignees, description: d.description, images: d.images,
           // v2 的终态/阶段只走动作（避免编辑表单绕过验收/关闭原因）；旧版任务仍可改状态。
@@ -1859,6 +2005,8 @@ async function saveDraft() {
         note: "",
         dueAt: dueOnlyPrompt.dueAt,
         ownerId: "",
+        origDueAt: dueOnlyPrompt.todo.dueAt ?? "",
+        origOwnerId: "",
       };
     }
   } catch (e) {
@@ -1893,7 +2041,15 @@ async function setStatus(x: TodoItem, status: string) {
       return;
     }
     if (status === "impossible") {
-      actionPrompt.value = { todo: x, action: "close", note: "", dueAt: "", ownerId: "" };
+      actionPrompt.value = {
+        todo: x,
+        action: "close",
+        note: "",
+        dueAt: "",
+        ownerId: "",
+        origDueAt: "",
+        origOwnerId: "",
+      };
       return;
     }
   }
@@ -2722,6 +2878,12 @@ watch(
             </span>
           </button>
         </div>
+        <p
+          v-if="draftHistoricalAssignees.length > 0"
+          class="mt-1 text-caption text-[var(--gosslan-text-2)]"
+        >
+          {{ t("todo.assigneesLeftHint", { n: draftHistoricalAssignees.length }) }}
+        </p>
       </div>
 
       <!-- 责任模型（ADR-0026）：主负责人 / 验收人 / 截止日期。
@@ -2734,6 +2896,7 @@ watch(
           :current="ownerPickCurrent"
           current-class="bg-[var(--gosslan-hover)] text-[var(--gosslan-text)]"
           :options="ownerPickOptions"
+          :disabled="draftRoleLocked"
           @update:model-value="setDraftOwner"
         />
         <TodoPickField
@@ -2742,13 +2905,21 @@ watch(
           :current="reviewerPickCurrent"
           current-class="bg-[var(--gosslan-hover)] text-[var(--gosslan-text)]"
           :options="reviewerPickOptions"
+          :disabled="draftRoleLocked"
           @update:model-value="setDraftReviewer"
         />
         <TodoAttrDateField
           v-model="draft.dueAt"
           :label="t('todo.formDueLabel')"
           :hint="t('todo.formDueHint')"
+          :disabled="draftDueLocked"
         />
+        <p v-if="draftRoleLocked" class="text-caption text-[var(--gosslan-text-2)]">
+          {{ t(draftRoleLockedHintKey) }}
+        </p>
+        <p v-else-if="draftDueLocked" class="text-caption text-[var(--gosslan-text-2)]">
+          {{ t(draftDueLockedHintKey) }}
+        </p>
       </div>
       <p
         v-else-if="!draftIsV2 && draftAssigneeLocked"
@@ -2991,7 +3162,8 @@ watch(
         <PrimaryBtn
           :disabled="
             (actionReasonRequired && !actionPrompt.note.trim()) ||
-            (actionPrompt.action === 'change_due' && !actionPrompt.dueAt)
+            (actionPrompt.action === 'change_due' &&
+              actionPrompt.dueAt === (actionPrompt.todo.dueAt ?? ''))
           "
           @click="confirmActionPrompt"
         >

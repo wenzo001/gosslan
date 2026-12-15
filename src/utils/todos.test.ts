@@ -911,6 +911,28 @@ test("todoTerminalForCreator：完成与做不了都提示创建人", () => {
   assert.deepEqual(todoTerminalForCreator(done, "me"), { status: "done", title: "写周报" });
   assert.equal(todoTerminalForCreator(done, ""), null, "没有本机 id → 不提示");
   assert.equal(todoTerminalForCreator(def("t3", 1, { status: "done", creator: "me" }), "me"), null, "创建消息不算终态事件");
+  // 已终态任务的普通编辑会沿用上一条“进入终态”事件（action_id 被后端清掉）：
+  // 不能再把它当一次新的完成通知（2026-12-15 流程审计）。
+  const carriedCompleted = {
+    ...def("t4", 5, {
+      status: "done",
+      creator: "me",
+      event: { event_type: "completed", note: "", prev_owner_id: "a", prev_assignees: [], prev_reviewer_ids: [] },
+    }),
+    kind: "todo_update" as MessageRecord["kind"],
+  };
+  assert.equal(todoTerminalForCreator(carriedCompleted, "me"), null, "沿用终态事件的普通编辑不重复提示");
+  // 老端完成不走 event：若它带着上一条非终态事件（如 review_requested）把状态改成终态，
+  // 仍应作为一次真正的终态迁移提示创建人。
+  const legacyCompletion = {
+    ...def("t5", 6, {
+      status: "done",
+      creator: "me",
+      event: { event_type: "review_requested", note: "", prev_owner_id: "a", prev_assignees: [], prev_reviewer_ids: [] },
+    }),
+    kind: "todo_update" as MessageRecord["kind"],
+  };
+  assert.deepEqual(todoTerminalForCreator(legacyCompletion, "me"), { status: "done", title: "写周报" });
 });
 
 /**

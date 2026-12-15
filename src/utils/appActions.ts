@@ -97,7 +97,29 @@ export function onOpenConversation(handler: (payload: OpenConversationPayload) =
 }
 
 export function emitOpenTask(payload: OpenTaskPayload) {
+  // 记一份待消费目标：Chrome 挂载前/切会话途中 emit 也不会丢（例如移动端从「我的」页
+  // 点任务时 ChatWindow 还没挂载）。监听者收到后调用 takePendingOpenTask 清掉。
+  pendingOpenTask = payload;
   appNavBus.emit(OPEN_TASK, payload);
+}
+
+let pendingOpenTask: OpenTaskPayload | null = null;
+
+/**
+ * 取走待打开的任务目标：
+ *  - 给了 convId ⇒ 只在该会话匹配时返回并消费（避免切换途中把别的会话目标吃掉）；
+ *  - 不给 ⇒ 任意目标都可取走（ChatWindow 挂载时兜底用，再按 activeConv 比对）。
+ */
+export function takePendingOpenTask(convId?: string): OpenTaskPayload | null {
+  if (!pendingOpenTask) return null;
+  if (convId !== undefined && pendingOpenTask.convId !== convId) return null;
+  const payload = pendingOpenTask;
+  pendingOpenTask = null;
+  return payload;
+}
+
+export function clearPendingOpenTask() {
+  pendingOpenTask = null;
 }
 
 export function onOpenTask(handler: (payload: OpenTaskPayload) => void): () => void {

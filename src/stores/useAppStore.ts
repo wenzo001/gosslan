@@ -335,6 +335,11 @@ export const useAppStore = defineStore("app", () => {
   );
   const mobileView = ref<"list" | "chat">("list");
   /**
+   * 桌面端当前主内容是否在聊天页（由 ResponsiveLayout 的 navState 同步）。
+   * 任务提醒用它区分“真的在看该群”与“停在其他页面但 activeConv 恰好还是该群”。
+   */
+  const chatPageActive = ref<boolean>(true);
+  /**
    * 移动端此刻是否有"整页内容盖住了聊天"（设置页 / 运行日志 / 新的朋友 / 好友资料 / 分享面板）。
    *
    * 由 `ResponsiveLayout` 统一维护（它才知道这些浮层开没开）。**判"已读"必须看它**：
@@ -1339,6 +1344,7 @@ export const useAppStore = defineStore("app", () => {
     peerStyles,
     isMobile,
     mobileView,
+    chatPageActive,
     mobileChatObscured,
     setMobileChatObscured,
     multiSelectActive,

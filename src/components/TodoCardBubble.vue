@@ -33,6 +33,7 @@ import {
   type TodoStatus,
 } from "@/utils/todos";
 import { t } from "@/i18n";
+import { TODO_STAGE_LABEL_KEY, TODO_STAGE_PILL, todoStage } from "@/utils/todoStage";
 import type { MessageRecord } from "@/types";
 
 const props = defineProps<{
@@ -97,6 +98,12 @@ const category = computed(() => live.value?.category ?? todo.value?.category ?? 
 const customCategory = computed(() => live.value?.customCategory ?? todo.value?.customCategory ?? "");
 const priority = computed(() => live.value?.priority ?? todo.value?.priority ?? "normal");
 const assignees = computed(() => live.value?.assignees ?? todo.value?.assignees ?? []);
+/** 卡片上显示的人名：负责人不在指派人里时也补进来（否则聊天卡片里看不到负责人）。 */
+const cardPeople = computed(() => {
+  const list = assignees.value;
+  const owner = live.value?.ownerId;
+  return owner && !list.includes(owner) ? [owner, ...list] : list;
+});
 /**
  * 卡片里的图走**全局那一份**预览（§12「要做就做完整」）。
  *
@@ -162,6 +169,30 @@ function openPanelKey(e: KeyboardEvent) {
 const status = computed<TodoStatus>(
   () => live.value?.status ?? todo.value?.status ?? "todo",
 );
+/** 责任模型任务显示**阶段**（待验收/待决策/待接手…）；旧版/灰度回退仍显示五态。 */
+const stage = computed(() => {
+  const l = live.value;
+  if (!l || l.model !== "v2") return null;
+  return todoStage({
+    status: status.value,
+    ownerId: l.ownerId,
+    reviewerIds: l.reviewerIds,
+    model: l.model,
+    event: l.event,
+    creator: l.creator,
+    assignees: l.assignees,
+  });
+});
+const pillClass = computed(() =>
+  props.mine
+    ? "bg-[var(--card-chip)] text-[var(--card-ink)]"
+    : stage.value
+      ? TODO_STAGE_PILL[stage.value]
+      : TODO_STATUS_PILL[status.value],
+);
+const pillText = computed(() =>
+  stage.value ? t(TODO_STAGE_LABEL_KEY[stage.value]) : statusText(status.value),
+);
 /**
  * 卡片上那串编号（字母 + 数字）。口径整份在 `utils/todos.ts` 的 `todoCode`，这里只负责取用：
  * 字母取**当前**类型（折叠表里那一份），查不到才退回创建快照 ⇒「改成缺陷了还写着 R」不会发生；
@@ -189,12 +220,6 @@ const categoryClass = computed(() => {
   if (key === "custom") return "text-[var(--card-ink)]";
   return "text-[var(--card-ink-soft)]";
 });
-const statusPillClass = computed(() =>
-  props.mine
-    ? "bg-[var(--card-chip)] text-[var(--card-ink)]"
-    : TODO_STATUS_PILL[status.value],
-);
-
 function statusText(s: TodoStatus): string {
   return t(TODO_STATUS_LABEL_KEY[s]);
 }
@@ -261,9 +286,9 @@ function statusText(s: TodoStatus): string {
       >
         {{ title || t("todo.title") }}
       </span>
-      <!-- 状态胶囊走共享映射（`TODO_STATUS_PILL`）；字号 11px 是设计规范的最小可用档。 -->
-      <span class="shrink-0 inline-flex h-[18px] items-center justify-center rounded-full px-1.5 text-caption font-medium leading-none" :class="statusPillClass">
-        {{ statusText(status) }}
+      <!-- 状态胶囊：v2 走阶段（`TODO_STAGE_PILL`），旧版/灰度回退走五态（`TODO_STATUS_PILL`）。 -->
+      <span class="shrink-0 inline-flex h-[18px] items-center justify-center rounded-full px-1.5 text-caption font-medium leading-none" :class="pillClass">
+        {{ pillText }}
       </span>
       <!-- 「已删除 / 已归档」：让聊天卡片与看板说同一件事。
            没有这一格时，已删除任务在聊天里仍是一张"活着"的卡（列表里已经没有了），
@@ -346,7 +371,7 @@ function statusText(s: TodoStatus): string {
 
     <div class="mt-1.5 flex min-w-0 flex-wrap items-center gap-1 px-3">
       <span
-        v-for="a in assignees"
+        v-for="a in cardPeople"
         :key="a"
         class="truncate rounded-full px-1.5 py-0.5 text-caption"
         :class="a === myId ? 'mention-token--self' : 'bg-[var(--card-chip)] text-[var(--card-ink)]'"
@@ -354,7 +379,7 @@ function statusText(s: TodoStatus): string {
       >
         {{ memberProfile(a).name }}
       </span>
-      <span v-if="assignees.length === 0" class="text-caption text-[var(--card-ink-soft)]">
+      <span v-if="cardPeople.length === 0" class="text-caption text-[var(--card-ink-soft)]">
         {{ t("todo.assigneesEmpty") }}
       </span>
     </div>

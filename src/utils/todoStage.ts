@@ -171,7 +171,9 @@ export function todoActionPermissions(
     decide: stage === "blocked" && (isCreator || isAdmin),
     close: !terminal && (isCreator || isOwner || isAdmin),
     reopen: terminal && opts.isMember,
-    changeDue: !terminal && (isCreator || isOwner || isAdmin),
+    // 待验收/待决策阶段改期会换掉当前阶段事件（后端禁止；blocked 改期走 decide）。
+    changeDue:
+      (stage === "doing" || stage === "unclaimed") && (isCreator || isOwner || isAdmin),
     complete:
       (stage === "doing" || stage === "unclaimed") &&
       item.reviewerIds.length === 0 &&
@@ -234,6 +236,8 @@ export interface PersonalBucketsInput {
    * 生产必须传，否则“已被移出群的人仍能看到待接手”会变成信息泄漏。
    */
   memberGroupIds?: ReadonlySet<string>;
+  /** 我是群主/管理员的群：blocked 任务的决定责任后端允许群主/管理员代行，桶也要看得见。 */
+  adminGroupIds?: ReadonlySet<string>;
   now?: number;
 }
 
@@ -273,6 +277,15 @@ export function buildPersonalBuckets(input: PersonalBucketsInput): PersonalTodoB
       if (member(item)) buckets.takeover.push(item);
       continue;
     }
+    // 群主/管理员即使不是发起人，也能在后端 decide；待决策桶必须与后端权限同源。
+    if (
+      item.model === "v2" &&
+      todoStage(item) === "blocked" &&
+      (item.creator === input.myId || input.adminGroupIds?.has(item.groupId))
+    ) {
+      buckets.decide.push(item);
+      continue;
+    }
     if (!role) continue;
     if (item.model !== "v2") {
       buckets.legacy.push(item);
@@ -281,10 +294,6 @@ export function buildPersonalBuckets(input: PersonalBucketsInput): PersonalTodoB
     const stage = todoStage(item);
     if (stage === "review" && item.reviewerIds.includes(input.myId)) {
       buckets.review.push(item);
-      continue;
-    }
-    if (stage === "blocked" && item.creator === input.myId) {
-      buckets.decide.push(item);
       continue;
     }
     if (item.ownerId === input.myId) {

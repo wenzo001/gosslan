@@ -30,7 +30,7 @@ import { sharedPreviewColumns, sharedPreviewWidth, sharedPreviewFont } from "@/c
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { createInitScope } from "@/utils/initScope";
-import { onOpenTask } from "@/utils/appActions";
+import { onOpenTask, takePendingOpenTask } from "@/utils/appActions";
 import MessageItem from "@/components/MessageItem.vue";
 import BotDetailModal from "@/components/BotDetailModal.vue";
 import VirtualList from "@/components/VirtualList.vue";
@@ -1115,8 +1115,20 @@ function openTasks(todoId?: string, mode: "detail" | "highlight" = "detail") {
 // 这里收到时目标会话已经打开（`handleNotificationClick` 先 await openConversation）。
 const offOpenTask = onOpenTask((p) => {
   if (p.convId !== chat.activeConv) return;
+  takePendingOpenTask(p.convId);
   openTasks(p.todoId, "detail");
 });
+/**
+ * 消费「待打开任务」：通知/我的任务可能在 ChatWindow 挂载前或切群途中发出 emit，
+ * 监听者还不存在时会丢；emitOpenTask 同时把目标存在总线里，这里在挂载与切群后补消费一次。
+ */
+function consumePendingOpenTask() {
+  const p = takePendingOpenTask(chat.activeConv ?? "");
+  if (p) openTasks(p.todoId, "detail");
+}
+onMounted(() => nextTick(consumePendingOpenTask));
+watch(() => chat.activeConv, () => nextTick(consumePendingOpenTask));
+watch(() => activeGroupId.value, () => nextTick(consumePendingOpenTask));
 onScopeDispose(offOpenTask);
 const memberCount = computed(() => {
   const gid = activeGroupId.value;

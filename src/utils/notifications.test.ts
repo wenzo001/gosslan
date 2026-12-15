@@ -21,6 +21,17 @@ test("群免打扰：普通消息抑制，明确 @我与紧急任务穿透，单
   assert.equal(noticePassesGroupDnd("friend-1", { "friend-1": true }, false, false), true);
 });
 
+test("群免打扰接线：todoReplyConcernsMe 只对 todo_reply 生效，非回复不得恒真放行", () => {
+  const src = readFileSync(ROOT + "/stores/chat/notifications.ts", "utf8");
+  // 该函数对非回复 kind 恒返回 true（服务 maybeNotify 的“非回复放行”）；直接放进
+  // directlyMentionsMe 的 OR 链会让 DND 永远放行（2026-12-15 流程审计实测）。
+  assert.match(
+    src,
+    /rec\.kind === "todo_reply"\s*&&\s*todoReplyConcernsMe\(/u,
+    "directlyMentionsMe 里必须先用 rec.kind === 'todo_reply' 圈住 todoReplyConcernsMe",
+  );
+});
+
 test("显示正文·单条：通知正文就是消息本身，不套模板", () => {
   assert.equal(
     notificationBody({ showContent: true, count: 1, sender: "张三", preview: "你好" }, tr),

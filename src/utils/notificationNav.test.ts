@@ -10,6 +10,7 @@ import {
   emitOpenTask,
   onOpenConversation,
   onOpenTask,
+  takePendingOpenTask,
 } from "./appActions.ts";
 
 /**
@@ -46,6 +47,13 @@ test("任务通知点击：独立的 open-task 载荷总线（convId + todoId）
   emitOpenTask({ convId: "group:g1", todoId: "todo-2" });
   assert.deepEqual(seen, [{ convId: "group:g1", todoId: "todo-1" }]);
   assert.equal(OPEN_TASK, "gosslan:open-task");
+});
+
+test("待打开任务目标会保留到消费：ChatWindow 未挂载/切会话途中 emit 不丢", () => {
+  emitOpenTask({ convId: "group:g9", todoId: "todo-9" });
+  assert.equal(takePendingOpenTask("group:other"), null, "会话不匹配时不能把目标吃掉");
+  assert.deepEqual(takePendingOpenTask("group:g9"), { convId: "group:g9", todoId: "todo-9" });
+  assert.equal(takePendingOpenTask("group:g9"), null, "消费一次即清空");
 });
 
 test("通知点击：openConversation 之后必须 emit 显式导航", () => {
