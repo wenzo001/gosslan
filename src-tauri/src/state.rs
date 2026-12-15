@@ -423,6 +423,19 @@ pub struct IncomingMessage<'a> {
     pub mention_targets: Option<&'a [crate::protocol::MentionTarget]>,
 }
 
+/// B5：`message-received` 的投递来源标记（**只随本机事件传递**，不落库、不进协议/加密载荷）。
+pub const MESSAGE_DELIVERY_LIVE: &str = "live";
+pub const MESSAGE_DELIVERY_BACKFILL: &str = "backfill";
+
+/// 本机即时产生的消息/回填事件：记录字段逐项扁平保留，仅追加 `delivery`。
+/// 只用于本机 event JSON，不写入 `messages` 表，也不参与签名/加密。
+#[derive(Serialize, Debug)]
+pub struct DeliveredMessageEvent<'a> {
+    #[serde(flatten)]
+    pub record: &'a MessageRecord,
+    pub delivery: &'static str,
+}
+
 /// 一条收藏（与前端一致）。
 ///
 /// `content` 是**收藏当时的快照**：图片/文件类收藏的 `content.path` 已被改写成收藏副本路径
@@ -3811,6 +3824,79 @@ mod tests {
     /// 为什么值得单独钉：这条形状只被 `network/transport/gossip.rs` 一处用到，前端又是按
     /// 属性名读的 —— 名字漂了（`mention_ids` vs `mentions`）两侧都不会报错，表现是
     /// 「@ 了我不亮」，正是本格修的那类"判不到根"的缺陷。
+    /// B5：本机即时事件必须扁平保留记录字段并附带 `delivery=live`；backfill 常量同形。
+    /// 该字段只存在于本机 event JSON，不落库/不进协议。
+    #[test]
+    fn delivered_message_event_flattens_record_and_carries_delivery_only_in_event_json() {
+        use super::{DeliveredMessageEvent, MessageRecord, MESSAGE_DELIVERY_BACKFILL, MESSAGE_DELIVERY_LIVE};
+        let rec = MessageRecord {
+            fail_code: None,
+            id: 9,
+            msg_id: "m2".to_string(),
+            conv_id: "group:g1".to_string(),
+            sender_id: "dev-a".to_string(),
+            receiver_id: "g1".to_string(),
+            kind: "todo_update".to_string(),
+            content: "{}".to_string(),
+            ts: 123,
+            seq: 7,
+            status: "delivered".to_string(),
+            mention_targets: None,
+            local_id: None,
+        };
+        for delivery in [MESSAGE_DELIVERY_LIVE, MESSAGE_DELIVERY_BACKFILL] {
+            let v = serde_json::to_value(DeliveredMessageEvent { record: &rec, delivery }).unwrap();
+            assert_eq!(v.get("msg_id").and_then(|x| x.as_str()), Some("m2"));
+            assert_eq!(v.get("seq").and_then(|x| x.as_i64()), Some(7));
+            assert_eq!(v.get("delivery").and_then(|x| x.as_str()), Some(delivery));
+        }
+        assert_ne!(MESSAGE_DELIVERY_LIVE, MESSAGE_DELIVERY_BACKFILL);
+    }
+
+    /// B5 发射点审计：本机即时 7 处带 `MESSAGE_DELIVERY_LIVE`；6 处入站路径混合实时与 outbox 补发
+    /// （同一 wire 帧无来源位）按约定保留现状（无 delivery，走前端旧回退）；
+    /// 群历史补拉只落库 + 发 `group-history-progress`，不 emit `message-received`。
+    #[test]
+    fn message_received_emit_sites_are_audited_for_delivery_classification() {
+        let live_sources = [
+            include_str!("commands/bots.rs"),
+            include_str!("commands/files.rs"),
+            include_str!("commands/group_announcements.rs"),
+            include_str!("commands/share.rs"),
+            include_str!("commands/window.rs"),
+            include_str!("network/file/send.rs"),
+        ];
+        let mut live_emits = 0usize;
+        for src in live_sources {
+            let count = src.matches("MESSAGE_DELIVERY_LIVE").count();
+            live_emits += count;
+            assert!(count > 0, "本机即时路径必须带 MESSAGE_DELIVERY_LIVE");
+        }
+        assert_eq!(live_emits, 7, "本机即时 message-received 发射点应为 7 处");
+
+        let ambiguous_sources = [
+            include_str!("network/transport/handle_messaging.rs"),
+            include_str!("network/transport/gossip.rs"),
+            include_str!("network/transport/group_file.rs"),
+            include_str!("network/transport/handle_file.rs"),
+            include_str!("network/transport/relay_file.rs"),
+        ];
+        let mut ambiguous_emits = 0usize;
+        for src in ambiguous_sources {
+            ambiguous_emits += src.matches("emit(\"message-received\"").count()
+                + if src.contains("\"message-received\"") && !src.contains("emit(\"message-received\"") { 1 } else { 0 };
+            assert!(
+                !src.contains("DeliveredMessageEvent"),
+                "混合入站路径不得猜测标记 live/backfill"
+            );
+        }
+        assert!(ambiguous_emits >= 6, "入站混合发射点审计数量异常：{ambiguous_emits}");
+
+        let hist = include_str!("network/group_history.rs");
+        assert!(hist.contains("GROUP_HISTORY_EVENT"));
+        assert!(!hist.contains("\"message-received\""), "历史补拉不应 emit message-received");
+    }
+
     #[test]
     fn incoming_message_flattens_the_record_and_carries_three_state_mentions() {
         use super::{IncomingMessage, MessageRecord};

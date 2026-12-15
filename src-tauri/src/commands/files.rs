@@ -2110,7 +2110,7 @@ async fn send_file(
     }
     // 消息与台账都已提交 ⇒ 托管副本归消息所有，`Drop` 不再回收它。
     staged.keep();
-    let _ = s.app.emit("message-received", &rec);
+    let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE });
 
     let arc = state.inner().clone();
     let fid = friend_id.clone();
@@ -2198,7 +2198,7 @@ fn persist_self_file(
     }
     // 消息已提交 ⇒ 托管副本归消息所有，`Drop` 不再回收。
     staged.keep();
-    let _ = s.app.emit("message-received", &rec);
+    let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE });
     Ok(rec.msg_id)
 }
 

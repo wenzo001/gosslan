@@ -115,7 +115,7 @@ fn no_whole_file_scan_before_the_file_bubble() {
         "投递任务算出的 cid 必须回填发送行，否则本地合并卡片按 cid 找不回字节"
     );
     assert!(
-        body.contains("backfilled") && body.contains("emit(\"message-received\", &rec)"),
+        body.contains("backfilled") && body.contains("emit(\"message-received\"") && body.contains("MESSAGE_DELIVERY_LIVE"),
         "回填改了库就必须通知前端：只写库时内存里那条记录仍是 cid 空的版本，\
              同一会话把刚发的文件转成合并卡片会丢掉对端的拉取钥匙（v4.22.16 的回归）"
     );

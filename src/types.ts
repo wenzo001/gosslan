@@ -193,6 +193,12 @@ export interface MessageRecord {
    */
   mention_ids?: string[] | null;
   /**
+   * B5：仅随 `message-received` 事件投递的瞬时来源（不落库、不进协议）：
+   * "live" = 实时接收，不按发送方时钟判陈旧；"backfill" = 离线补发/历史回放；
+   * 缺省（旧事件/旧后端）沿用原有 rec.ts 窗口判断。
+   */
+  delivery?: "live" | "backfill" | null;
+  /**
    * 每条 @ 在正文里的**落点**（#122：群里两个人同名时，只有被点名的那一段该算"@到我"）。
    * 与 `mention_ids` 同样三态；结构与后端 `protocol::MentionTarget` 一字不差
    * （`n` = 该昵称在正文里第几次以 `@昵称` 出现，1 起 —— 不用字符偏移是因为 Rust 按字节、

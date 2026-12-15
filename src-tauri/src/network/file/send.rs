@@ -331,7 +331,7 @@ async fn send_file_from_path_at_inner(
             db::get_message_record(&dbc, &msg_id)
         };
         if let Some(rec) = rec {
-            let _ = state.app.emit("message-received", &rec);
+            let _ = state.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE });
         }
     }
     let receiver_pubkey = match resolve_effective_x25519(state, peer_id) {

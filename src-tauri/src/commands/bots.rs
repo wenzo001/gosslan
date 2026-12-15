@@ -1239,7 +1239,7 @@ async fn deliver_event(
             // 载荷是完整的 MessageRecord（与正常入站消息同形）；前端 onMessage 只把它
             // enqueue 进内存队列，不会重复写库。
             if let Some(rec) = emitted {
-                let _ = s.app.emit("message-received", &rec);
+                let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE });
             }
             Ok(())
         }

@@ -29,6 +29,7 @@ import {
   todoTerminalForCreator,
 } from "@/utils/todos";
 import { todoEventActionKey, todoEventConcernsMe, todoEventText } from "@/utils/todoNotify";
+import { isStaleTodoEvent } from "@/utils/todoStale";
 import { launchAuxWindow } from "@/composables/useWindowLauncher";
 import { emitOpenTask } from "@/utils/appActions";
 import { storageGet, storageSet } from "@/utils/safeStorage";
@@ -406,7 +407,12 @@ export function createNotificationsModule(ctx: ChatContext) {
     // 诊断计数才只统计“本来会打扰我”的陈旧事件。
     if (
       (rec.kind === "todo" || rec.kind === "todo_update" || rec.kind === "todo_reply") &&
-      Date.now() - rec.ts > TODO_NOTIFY_MAX_AGE_MS
+      isStaleTodoEvent({
+        recvTs: rec.ts,
+        localNow: Date.now(),
+        delivery: rec.delivery,
+        maxAgeMs: TODO_NOTIFY_MAX_AGE_MS,
+      })
     ) {
       bumpTaskDiag("eventsStaleSkipped");
       return;
