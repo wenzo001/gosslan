@@ -443,8 +443,8 @@ CASES: list[Case] = [
         "而移动端靠 mobileView 平移切换，不切过去就还停在会话列表上",
         file=ROOT / "src" / "layouts" / "ResponsiveLayout.vue",
         injections=[(
-            '  if (app.isMobile) app.mobileView = "chat";\n  void router.push({ name: "requests" });\n}',
-            '  void router.push({ name: "requests" });\n}',
+            '  if (app.isMobile) app.setMobileView("chat");\n  void pushRoute(router, { name: "requests" });\n}',
+            '  void pushRoute(router, { name: "requests" });\n}',
         )],
         cmd=node_test("src/utils/channelState.test.ts"),
         cwd=ROOT,

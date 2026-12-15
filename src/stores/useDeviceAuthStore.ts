@@ -145,7 +145,7 @@ export const useDeviceAuthStore = defineStore("deviceAuth", () => {
   }
 
   return {
-    pending, busy, bindings, denyNeedsRetry,
+    guard, pending, busy, bindings, denyNeedsRetry,
     setPending, clear, handleLink, refreshPending, approve, deny, loadBindings, revoke, remove,
   };
 });

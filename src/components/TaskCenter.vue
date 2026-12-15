@@ -2,6 +2,7 @@
 import { computed, ref } from "vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { useRouter } from "vue-router";
+import { pushRoute } from "@/router/navigation";
 import BaseModal from "@/components/BaseModal.vue";
 import Spinner from "@/components/ui/Spinner.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
@@ -419,7 +420,7 @@ async function openConversation(row: OperationRow) {
     //   排在推送之后执行，把人退回原来那一屏 —— 负责人 2026-10-26 实报的「不报错了但屏幕没换」
     //   就是这一发（同族先例与修法：`ResponsiveLayout.openChatFromFriend`、`useBackLayer.ts` 顶部）。
     //   等导航落定再关：URL 已变，那次 back 自己只摘登记、不退历史。
-    await router.push({ name: "conversation", params: { convId: cid } });
+    await pushRoute(router, { name: "conversation", params: { convId: cid } });
   } finally {
     // 导航被守卫挡掉也要关，否则任务中心永远挂在那一屏上。
     app.closeTaskCenter();

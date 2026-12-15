@@ -3,6 +3,7 @@ import Icon from "@/components/ui/Icon.vue";
 import { currentLocale, t } from "@/i18n";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { pushRoute } from "@/router/navigation";
 import { useQueryClient } from "@tanstack/vue-query";
 import { useBotsQuery } from "@/composables/useBotsQuery";
 import { invalidateBots } from "@/utils/botsQuery";
@@ -398,9 +399,9 @@ function openContactHit(idx?: number) {
   // 群成员点开是进那个群（对端 id = group:<gid>），好友点开是进单聊。
   // 走与「联系人右键 → 发起聊天」同一条链（chat.openConversation + 路由）。
   const opening = chat.openConversation(hit.convId);
-  void router.push({ name: "conversation", params: { convId: hit.convId } });
+  void pushRoute(router, { name: "conversation", params: { convId: hit.convId } });
   void opening;
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
 }
 
 /** 下拉里的 ↑↓ 键盘走位。 */
@@ -484,9 +485,9 @@ onMounted(() => {
 onUnmounted(() => { botScope.dispose(); });
 function openBotContact(b: BotView) {
   const id = `bot:${b.botId}`;
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
   void chat.openConversation(id);
-  void router.push({ name: "conversation", params: { convId: id } });
+  void pushRoute(router, { name: "conversation", params: { convId: id } });
 }
 
 // ---- 通讯录里的机器人：点头像看详情 / 右键删除 / 删除后立即消失（用户 2026-11-18）
@@ -530,8 +531,8 @@ async function confirmRemoveBot() {
     void invalidateBots(queryClient);
     // 后端把会话也删了 ⇒ 正看着它就先回列表，再刷新（否则停在已删会话上）。
     if (chat.activeConv === `bot:${b.botId}`) {
-      chat.activeConv = null;
-      void router.push({ name: "chats" });
+      chat.clearActiveConversation();
+      void pushRoute(router, { name: "chats" });
     }
     void chat.refreshConversations();
     app.toast(t("bot.deleted"), "success");
@@ -545,18 +546,18 @@ async function confirmRemoveBot() {
 function onBotDeletedFromDetail(botId: string) {
   void invalidateBots(queryClient);
   if (chat.activeConv === `bot:${botId}`) {
-    chat.activeConv = null;
-    void router.push({ name: "chats" });
+    chat.clearActiveConversation();
+    void pushRoute(router, { name: "chats" });
   }
   void chat.refreshConversations();
 }
 
 async function openConv(conv: Conversation) {
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
   // 先同步写 activeConv（openConversation 第一行），再落路由：路由 watcher 看到已打开就跳过，
   // 不会重复拉一次消息；点下去那一帧面板已经开始平移。
   const opening = chat.openConversation(conv.id);
-  void router.push({ name: "conversation", params: { convId: conv.id } });
+  void pushRoute(router, { name: "conversation", params: { convId: conv.id } });
   void opening;
 }
 /**
@@ -567,9 +568,9 @@ async function openConv(conv: Conversation) {
  */
 function openFriend(f: Friend) {
   const opening = chat.openConversation(f.device_id);
-  void router.push({ name: "conversation", params: { convId: f.device_id } });
+  void pushRoute(router, { name: "conversation", params: { convId: f.device_id } });
   void opening;
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
 }
 
 /** 右键/长按菜单的「查看资料」：资料页打开链路不变（仍走父级的 open-friend）。 */
@@ -578,7 +579,7 @@ function openFriendProfileFromMenu() {
   closeFriendMenu();
   if (!f) return;
   emit("open-friend", f);
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
 }
 
 /**

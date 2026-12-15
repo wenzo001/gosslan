@@ -86,7 +86,7 @@ test("拖放：落进图片区要加进任务，同时把聊天那侧的接收�
   assert.match(SRC, /onDragDropEvent/, "拖放订阅被整段删了 ⇒ 文件会被聊天那侧收走并发出去");
   assert.match(
     SRC,
-    /app\.boardDropActive = hit;/,
+    /app\.setBoardDropActive\(hit\);/,
     "抑制逻辑没了 ⇒ 同一份文件会同时被聊天那侧发出去",
   );
 });

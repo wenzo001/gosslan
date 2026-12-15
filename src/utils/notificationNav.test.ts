@@ -90,7 +90,7 @@ test("布局层订阅这个意图并 push 到该会话（已在该会话则不�
   );
   const at = layoutSrc.indexOf("function onNavigateToConversation");
   const body = layoutSrc.slice(at, at + 700);
-  assert.match(body, /router\.push\(\{ name: "conversation", params: \{ convId: payload\.convId \} \}\)/, "必须 push 到目标会话");
+  assert.match(body, /pushRoute\(router, \{ name: "conversation", params: \{ convId: payload\.convId \} \}\)/, "必须 push 到目标会话");
   assert.match(body, /route\.params\.convId/, "同一条会话上要早退（避免重复 push 触发导航错误）");
   assert.match(layoutSrc, /onOpenConversation\(onNavigateToConversation\)/, "订阅必须登记到 appActionScope（卸载要解绑）");
 });

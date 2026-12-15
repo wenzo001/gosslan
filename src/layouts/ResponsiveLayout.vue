@@ -4,7 +4,9 @@ import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { t } from "@/i18n";
 import { computed, defineAsyncComponent, defineComponent, h, ref, onMounted, onUnmounted, watch, watchEffect, type Component } from "vue";
 import { useRoute, useRouter, type RouteLocationRaw } from "vue-router";
+import { pushRoute, replaceRoute } from "@/router/navigation";
 import { navigationDirection } from "@/router/main";
+import { goBackOr, resolveMobileRouteState } from "@/router/navigation";
 import { motion, useReducedMotion } from "@/utils/motion";
 import { motionEase, motionSeconds } from "@/utils/motionTokens";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -135,20 +137,18 @@ watch(
   (v) => {
     lastNav.value = v;
     // 任务提醒用来判断“真的在看聊天页”，不能只看 activeConv（人在通讯录/我的页时 activeConv 还在）。
-    app.chatPageActive = v === "chats";
+    app.setChatPageActive(v === "chats");
   },
   { immediate: true },
 );
 
 /** 移动端面板：详情路由 = chat，列表路由 = list；覆盖层沿用底层。 */
-const mobileView = computed<"list" | "chat">(() =>
-  route.meta.overlay ? lastPane.value : route.meta.pane === "detail" ? "chat" : "list",
-);
+const mobileView = computed<"list" | "chat">(() => resolveMobileRouteState(route, lastPane.value));
 watch(
   mobileView,
   (v) => {
     lastPane.value = v;
-    app.mobileView = v;
+    app.setMobileView(v);
   },
   { immediate: true },
 );
@@ -169,16 +169,10 @@ const isLinksView = computed(
   () => route.name === "links" || route.name === "me-links",
 );
 
-/** 有历史条目才 back（否则深链进来会退出应用）；没有就走 fallback。 */
-function canGoBack(): boolean {
-  const state = window.history.state as { back?: string | null } | null;
-  return Boolean(state && state.back);
-}
 function goBack(fallback: string) {
   // 深链直达时没有上一跳：用 replace 落到安全目标，别在同一条链上再压一层
   // （否则用户从安全目标再按一次返回又回到那条深链，形成往返循环）。
-  if (canGoBack()) router.back();
-  else void router.replace(fallback);
+  void goBackOr(router, fallback);
 }
 
 /** 一级 tab 的目标路由。桌面「聊天」保留当前会话，移动端回列表。 */
@@ -216,10 +210,10 @@ const paneAnimate = ref(true);
 function selectMobileTab(nav: NavState, mv: "list" | "chat") {
   paneAnimate.value = false;
   // 先写 store：底栏/主面板本帧就到位，路由随后落库（用户 2026-09-24 #29「切换要瞬间响应」）。
-  app.mobileView = mv;
+  app.setMobileView(mv);
   // 一级 tab 是平级切换，不进返回历史：Android 返回键在根 tab 上应当退出应用，
   // 而不是在「聊天→通讯录→收藏」之间来回倒带。详情仍用 push（见各 open* 函数）。
-  void router.replace(routeForTab(nav)).finally(() => {
+  void replaceRoute(router, routeForTab(nav)).finally(() => {
     requestAnimationFrame(() => requestAnimationFrame(() => (paneAnimate.value = true)));
   });
 }
@@ -287,7 +281,7 @@ const showMobileTabBar = computed(
 function closeFavorites() {
   // 收藏是 tab，关闭走 tab 选择：瞬时切回聊天列表，不做平移（见 `selectMobileTab`）。
   if (app.isMobile) selectMobileTab("chats", "list");
-  else void router.push({ name: "chats" });
+  else void pushRoute(router, { name: "chats" });
 }
 
 /** NavRail 切换：写入路由（一级 tab 的唯一出口）。 */
@@ -297,7 +291,7 @@ function onUpdateNavState(v: NavState) {
     return;
   }
   // 桌面点「聊天」保留当前会话；点「通讯录」回到列表（修 D-B：不再停在旧资料页）。
-  void router.push(routeForTab(v));
+  void pushRoute(router, routeForTab(v));
 }
 
 /**
@@ -310,7 +304,7 @@ function onUpdateNavState(v: NavState) {
 function openSettings() {
   if (app.isMobile) {
     // 覆盖层路由：不改变底层 tab / 面板（见 `navState` / `mobileView` 的 overlay 分支）。
-    void router.push({ name: "settings" });
+    void pushRoute(router, { name: "settings" });
     return;
   }
   // 独立窗口：单飞 + 连点防抖（`useWindowLauncher`）。窗口实例唯一性由后端保证。
@@ -345,7 +339,7 @@ function closeSettings() {
 /** 打开运行日志：桌面端开独立窗口，移动端跳全屏页面（带返回）。 */
 function openLogs() {
   if (app.isMobile) {
-    void router.push({ name: "logs" });
+    void pushRoute(router, { name: "logs" });
     return;
   }
   void launchAuxWindow("logs", () => api.openLogWindow()).catch((e) =>
@@ -364,7 +358,7 @@ function closeLogs() {
  */
 function openProfile() {
   if (app.isMobile) {
-    void router.push({ name: "profile" });
+    void pushRoute(router, { name: "profile" });
     return;
   }
   openSettings();
@@ -379,8 +373,8 @@ function closeProfile() {
  * 不能复用一级 tab 的 replace（那会把「我的」这条历史替换掉，返回直接跳去更早的页面）。
  */
 function openMobileLinks() {
-  app.mobileView = "chat";
-  void router.push({ name: "me-links" });
+  app.setMobileView("chat");
+  void pushRoute(router, { name: "me-links" });
 }
 
 /** 移动端链接页返回：链接是从「我的」下钻进来的，返回即回到「我的」页。 */
@@ -420,7 +414,7 @@ function openSearchHistory(keyword: string) {
   const q = keyword.trim();
   // 同一关键词重复回车不该再压一条历史（否则返回要按两次才离开搜索）。
   if (route.name === "search" && String(route.query.q ?? "") === q) return;
-  void router.push({ name: "search", query: q ? { q } : {} });
+  void pushRoute(router, { name: "search", query: q ? { q } : {} });
 }
 
 function closeSearch() {
@@ -444,10 +438,10 @@ function toastLocateFailure(result: "found" | "not-found" | "error") {
 }
 
 async function onOpenSearchHit(payload: { convId: string; msgId: string }) {
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
   // 先同步打开会话（activeConv 立刻写），路由 watcher 看到已打开就不会重复拉一次。
   const opening = chat.openConversation(payload.convId);
-  await router.replace({ name: "conversation", params: { convId: payload.convId } });
+  await replaceRoute(router, { name: "conversation", params: { convId: payload.convId } });
   try {
     await opening;
   } catch (e) {
@@ -461,7 +455,7 @@ async function onOpenSearchHit(payload: { convId: string; msgId: string }) {
 
 /** 全局搜索 → 收藏：跳到收藏详情页（replace 离开 /search，搜索弹窗随导航自动关闭）。 */
 function onOpenFavorite(favId: string) {
-  void router.replace({ name: "favorite", params: { favId } });
+  void replaceRoute(router, { name: "favorite", params: { favId } });
 }
 
 /**
@@ -477,13 +471,13 @@ function onOpenFavorite(favId: string) {
  * 后退目标"，只摘登记、不退历史（移动端返回键于是回到通讯录，而不是退出应用）。
  */
 async function openChatFromFriend(peerId: string) {
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
   const opening = chat.openConversation(peerId);
   void opening.catch((e: unknown) => {
     app.toastError(e, t("common.operationFail"));
   });
   try {
-    await router.push({ name: "conversation", params: { convId: peerId } });
+    await pushRoute(router, { name: "conversation", params: { convId: peerId } });
   } finally {
     // 导航被守卫挡掉也要关弹窗，否则弹窗永远关不上。
     addFriendOpen.value = false;
@@ -492,8 +486,8 @@ async function openChatFromFriend(peerId: string) {
 
 function openFriendProfile(f: Friend) {
   applyProfileTarget(resolveProfileTarget(f.device_id));
-  if (app.isMobile) app.mobileView = "chat";
-  void router.push({ name: "friend", params: { friendId: f.device_id } });
+  if (app.isMobile) app.setMobileView("chat");
+  void pushRoute(router, { name: "friend", params: { friendId: f.device_id } });
 }
 
 /** 「新的朋友」页：右侧主区展示好友申请列表（微信式） */
@@ -504,22 +498,22 @@ function openRequests() {
   // ⚠️ 移动端：申请页渲染在**右侧主面板**里，而移动端靠 `mobileView` 平移切换面板 ——
   // 不切过去的话用户还停在会话列表上，表现就是「点了『新的朋友』没反应」
   // （用户 2026-09-12 安卓实测）。与 `openFriendProfile` / `openSearchHistory` 同一处理。
-  if (app.isMobile) app.mobileView = "chat";
-  void router.push({ name: "requests" });
+  if (app.isMobile) app.setMobileView("chat");
+  void pushRoute(router, { name: "requests" });
 }
 
 /** 收起「新的朋友」页：有会话在聊时切回「聊天」tab，
  *  否则会出现右侧在聊、左侧还停在通讯录的错位。 */
 function closeRequests() {
   // 移动端返回会话列表（iOS push/pop 语义：申请页是从列表推进去的一层）
-  if (app.isMobile) app.mobileView = "list";
+  if (app.isMobile) app.setMobileView("list");
   if (app.isMobile) {
     // 申请页的父级是通讯录（不是聊天）：深链直达、无上一跳时也要回得去。
     goBack("/contacts");
     return;
   }
-  if (chat.activeConv) void router.push({ name: "conversation", params: { convId: chat.activeConv } });
-  else void router.push({ name: "contacts" });
+  if (chat.activeConv) void pushRoute(router, { name: "conversation", params: { convId: chat.activeConv } });
+  else void pushRoute(router, { name: "contacts" });
 }
 
 async function acceptRequest(r: PendingRequest) {
@@ -578,7 +572,7 @@ async function sendMessageTo(id: string) {
   // `openConversation` 第一行就同步写下 `activeConv`，其后才是骨架 + 异步拉消息；
   // 把 `mobileView` 写在 await 之后 ⇒ 移动端点「发消息」要等完两轮 IPC 才翻页，
   // 点下去那一下毫无反应。与 `ConversationList.openConv` 同一顺序。
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
   // 「自己」的会话行可能还不存在：先 ensure（后端有 self 分支，会用本机昵称/头像命名），
   // 否则列表里会显示成一串 gosslan-xxxx。
   // ⚠️ 这次 ensure **失败也必须继续往下走**（实测：ensure 一 reject，这个 `await` 就把后面的
@@ -589,7 +583,7 @@ async function sendMessageTo(id: string) {
   // 先同步写 activeConv，再落路由：路由 watcher 看到已打开就不会重复拉一次，
   // 同时地址栏/返回链立刻正确。
   const opening = chat.openConversation(id);
-  void router.push({ name: "conversation", params: { convId: id } });
+  void pushRoute(router, { name: "conversation", params: { convId: id } });
   await opening;
 }
 
@@ -599,7 +593,7 @@ async function removeFriend(f: ProfileTarget) {
     await chat.removeFriend(f.device_id);
     app.toast(t("conv.toast.friendRemoved", { name: f.nickname }), "info");
     // 人已经从好友表删掉：留在 /contacts/:id 会是一张空资料页。
-    void router.push({ name: "contacts" });
+    void pushRoute(router, { name: "contacts" });
   } catch (e) {
     app.toastError(e, t("common.deleteFail"));
   }
@@ -619,7 +613,7 @@ watch(
       if (current && current !== convId) return;
       if (current !== convId) {
         const target = { name: "conversation", params: { convId } } as const;
-        void router.push(target);
+        void pushRoute(router, target);
       }
     }
   },
@@ -661,8 +655,8 @@ watch(
 
 // 通知点击跳转：好友申请通知 → 切换到联系人视图
 function onNavigateToContacts() {
-  if (app.isMobile) app.mobileView = "list";
-  void router.push({ name: "contacts" });
+  if (app.isMobile) app.setMobileView("list");
+  void pushRoute(router, { name: "contacts" });
 }
 
 /**
@@ -673,7 +667,7 @@ function onNavigateToContacts() {
  */
 function onNavigateToBots() {
   if (app.isMobile) {
-    void router.push({ name: "settings-section", params: { key: "about" } });
+    void pushRoute(router, { name: "settings-section", params: { key: "about" } });
     return;
   }
   // 桌面端设置是**独立窗口** ⇒ 复用 `openSettings()`（它已走 launchAuxWindow 的
@@ -692,10 +686,10 @@ function onNavigateToBots() {
  * 「点系统通知 → 先跳到对方窗口 → 又跳回群里」。所以这里补上显式导航，让两边一致。
  */
 function onNavigateToConversation(payload: { convId: string }) {
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
   const current = route.name === "conversation" ? String(route.params.convId ?? "") : "";
   if (current === payload.convId) return;
-  void router.push({ name: "conversation", params: { convId: payload.convId } });
+  void pushRoute(router, { name: "conversation", params: { convId: payload.convId } });
 }
 
 // ---------------- 应用级动作：原生菜单与键盘快捷键共用 ----------------
@@ -703,7 +697,7 @@ function onNavigateToConversation(payload: { convId: string }) {
 // 真正的动作在这里执行 —— 保证两条路径行为完全一致。
 function onAddFriendAction() {
   addFriendOpen.value = true;
-  if (app.isMobile) app.mobileView = "list";
+  if (app.isMobile) app.setMobileView("list");
 }
 useShortcuts();
 
@@ -801,7 +795,7 @@ watch(
       const id = String(friendId ?? "");
       if (!resolveProfileTarget(id)) {
         app.toast(t("layout.routeMissing"), "info");
-        void router.replace({ name: "contacts" });
+        void replaceRoute(router, { name: "contacts" });
       }
       return;
     }
@@ -814,7 +808,7 @@ watch(
       : chat.conversationsLoaded && chat.friendsLoaded;
     if (!canJudge) return;
     app.toast(t("layout.routeMissing"), "info");
-    void router.replace({ name: "chats" });
+    void replaceRoute(router, { name: "chats" });
   },
   { immediate: true },
 );
@@ -827,25 +821,25 @@ watch(
   () => [app.isMobile, route.name] as const,
   ([mobile, name]) => {
     if (mobile) {
-      if (name === "links") void router.replace({ name: "me-links" });
+      if (name === "links") void replaceRoute(router, { name: "me-links" });
       return;
     }
     if (name === "me") {
-      void router.replace({ name: "chats" });
+      void replaceRoute(router, { name: "chats" });
       return;
     }
     if (name === "me-links") {
-      void router.replace({ name: "links" });
+      void replaceRoute(router, { name: "links" });
       return;
     }
     if (name === "profile" || name === "settings" || name === "settings-section") {
       openSettings();
-      void router.replace({ name: "chats" });
+      void replaceRoute(router, { name: "chats" });
       return;
     }
     if (name === "logs") {
       openLogs();
-      void router.replace({ name: "chats" });
+      void replaceRoute(router, { name: "chats" });
     }
   },
   { immediate: true },
@@ -1552,7 +1546,7 @@ function onResizeEnd() {
     <NetworkTopology
       v-if="topologyOpen"
       @close="topologyOpen = false"
-      @open-chat="(id) => { topologyOpen = false; void chat.openConversation(id); if (app.isMobile) app.mobileView = 'chat'; }"
+      @open-chat="(id) => { topologyOpen = false; void chat.openConversation(id); if (app.isMobile) app.setMobileView('chat'); }"
     />
 
     <!-- Toast：主窗口与独立窗口共用的 HUD（见 `ToastHud.vue` 的说明）。 -->

@@ -1014,13 +1014,13 @@ CASES: list[Case] = [
         file=ROOT / "src" / "layouts" / "ResponsiveLayout.vue",
         injections=[(
             """  try {
-    await router.push({ name: "conversation", params: { convId: peerId } });
+    await pushRoute(router, { name: "conversation", params: { convId: peerId } });
   } finally {
     // 导航被守卫挡掉也要关弹窗，否则弹窗永远关不上。
     addFriendOpen.value = false;
   }""",
             """  addFriendOpen.value = false;
-  void router.push({ name: "conversation", params: { convId: peerId } });""",
+  void pushRoute(router, { name: "conversation", params: { convId: peerId } });""",
         )],
         cmd=["node", "--test", "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
              "src/utils/designGuards.test.ts"],

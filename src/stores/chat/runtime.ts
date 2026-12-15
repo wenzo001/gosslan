@@ -131,7 +131,46 @@ export const GROUP_HISTORY_GAPS_KEY = "gosslan.groupHistoryGaps";
  * 由 `useChatStore` 统一登记。跨模块调用在模块创建时拿到的是转发器，因此 `undefined`
  * 只会在真的漏登记时出现（单测 `storeContract` 会拦公开 API，漏登记会在运行期报错）。
  */
-export type ChatApi = Record<string, any>;
+/**
+ * P3：跨模块动作的**显式名字面**。旧形状 `Record<string, any>` 让漏登记/改名只在
+ * 运行期以 `chat api "x" is not registered yet` 出现；现在每个跨模块调用的动作名
+ * 必须在这里登记，改名/漏登记会先在类型检查阶段红。
+ * 签名保持宽松（跨模块参数各异，模块返回类型由各自具名函数约束），名字面是这里要守的契约。
+ */
+type ChatApiMethod = (...args: any[]) => any;
+export interface ChatApi {
+  applyIncoming: ChatApiMethod;
+  captureSummary: ChatApiMethod;
+  chatViewerLooking: ChatApiMethod;
+  clearNotifMap: ChatApiMethod;
+  clearPendingBatch: ChatApiMethod;
+  clearPendingReplaceAndAcks: ChatApiMethod;
+  clearUnreadJump: ChatApiMethod;
+  dropOptimistic: ChatApiMethod;
+  dropOptimisticOp: ChatApiMethod;
+  enforceMessageCacheBound: ChatApiMethod;
+  enqueueMessage: ChatApiMethod;
+  hydrateRenderLangs: ChatApiMethod;
+  loadMessages: ChatApiMethod;
+  locateInLoaded: ChatApiMethod;
+  openConversation: ChatApiMethod;
+  optimisticOpRow: ChatApiMethod;
+  refreshConversations: ChatApiMethod;
+  refreshFriends: ChatApiMethod;
+  refreshGroups: ChatApiMethod;
+  refreshOpenTodos: ChatApiMethod;
+  refreshOutgoingRequests: ChatApiMethod;
+  refreshPeers: ChatApiMethod;
+  refreshPending: ChatApiMethod;
+  refreshTransfers: ChatApiMethod;
+  refreshUpdaterStatus: ChatApiMethod;
+  restoreSummaryIfOurs: ChatApiMethod;
+  scheduleTransfersRepair: ChatApiMethod;
+  send: ChatApiMethod;
+  showNudgeNotice: ChatApiMethod;
+  showOptimisticOp: ChatApiMethod;
+  touchCacheOrder: ChatApiMethod;
+}
 
 export interface ChatContext {
   state: ChatState;
@@ -152,5 +191,5 @@ export function createChatApi(registry: Record<string, unknown>): ChatApi {
         return fn(...args);
       };
     },
-  }) as ChatApi;
+  }) as unknown as ChatApi;
 }

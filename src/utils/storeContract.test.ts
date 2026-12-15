@@ -1408,3 +1408,51 @@ test("chat store 判据聚合器不是空转：入口与模块正文都必须在
   assert.ok(!src.includes("function __nonexistent_probe__("), "聚合串把不存在的符号也当命中 ⇒ 上面的断言是空转");
 });
 
+
+// ---------------- P3：chat 模块返回名登记 / 不重复 ----------------
+test("P3：各 chat 模块返回的动作名不重复，且每个模块都注册进 apiRegistry", () => {
+  const chatDir = join(ROOT, "stores", "chat");
+  const storeSrc = readFileSync(join(ROOT, "stores", "useChatStore.ts"), "utf8");
+  const seen = new Map<string, string>();
+  const dupes: string[] = [];
+  for (const file of readdirSync(chatDir).filter((f) => f.endsWith(".ts") && f !== "runtime.ts" && !f.endsWith(".test.ts"))) {
+    const src = readFileSync(join(chatDir, file), "utf8");
+    assert.ok(
+      new RegExp(`Object\\.assign\\(apiRegistry,\\s*\\w*${file.replace(".ts", "")}Module\\)`).test(storeSrc)
+        || storeSrc.includes(`Object.assign(apiRegistry, ${file.replace(".ts", "")}Module)`),
+      `${file} 未被注册进 apiRegistry（模块名推导或接线变了？）`,
+    );
+    const at = src.lastIndexOf("\n  return {");
+    if (at < 0) continue;
+    const tail = src.slice(at + "\n  return {".length);
+    const close = tail.indexOf("\n  };");
+    const block = (close >= 0 ? tail.slice(0, close) : tail)
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/[^\n]*/g, "");
+    for (const line of block.split("\n")) {
+      const m = /^\s*([A-Za-z_]\w*)\s*,?/.exec(line);
+      if (!m) continue;
+      const name = m[1];
+      if (seen.has(name)) dupes.push(`${name}（${seen.get(name)} 与 ${file}）`);
+      else seen.set(name, file);
+    }
+  }
+  assert.deepEqual(dupes, [], `模块返回名重复会互相覆盖：${dupes.join(" / ")}`);
+});
+
+test("P3：ctx.api 跨模块调用的名字都在 ChatApi 接口中登记", () => {
+  const chatDir = join(ROOT, "stores", "chat");
+  const runtime = readFileSync(join(chatDir, "runtime.ts"), "utf8");
+  const iface = runtime.slice(runtime.indexOf("export interface ChatApi {"), runtime.indexOf("export interface ChatContext"));
+  const declared = new Set([...iface.matchAll(/^\s{2}([A-Za-z_]\w*):/gm)].map((m) => m[1]));
+  const used = new Set<string>();
+  for (const file of readdirSync(chatDir).filter((f) => f.endsWith(".ts") && f !== "runtime.ts" && !f.endsWith(".test.ts"))) {
+    const src = readFileSync(join(chatDir, file), "utf8");
+    for (const m of src.matchAll(/const\s*\{([^}]*)\}\s*=\s*ctx\.api/g)) {
+      const block = m[1].replace(/\/\/[^\n]*/g, "");
+      for (const n of block.matchAll(/[A-Za-z_]\w*/g)) used.add(n[0]);
+    }
+  }
+  const missing = [...used].filter((n) => !declared.has(n)).sort();
+  assert.deepEqual(missing, [], `ChatApi 接口缺登记：${missing.join(", ")}`);
+});

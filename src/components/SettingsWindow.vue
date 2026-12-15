@@ -12,6 +12,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { useRoute, useRouter } from "vue-router";
+import { pushRoute, replaceRoute } from "@/router/navigation";
 import { useEventListener } from "@vueuse/core";
 import {
   DESKTOP_LEGACY_LANDING,
@@ -109,13 +110,13 @@ watch(
         "info",
       );
     }
-    void router.replace({ name: "settings-section", params: { key: canonical ?? res.key } });
+    void replaceRoute(router, { name: "settings-section", params: { key: canonical ?? res.key } });
   },
   { immediate: true },
 );
 
 function openSection(key: SectionKey) {
-  void router.push({ name: "settings-section", params: { key } });
+  void pushRoute(router, { name: "settings-section", params: { key } });
 }
 
 /** 只有"上一跳仍在设置分区里"才显示/响应返回；从主窗口刚打开时 back 指向别处。 */
@@ -128,7 +129,7 @@ function syncBackState() {
 }
 function goBackSection() {
   if (canGoBack.value) router.back();
-  else void router.replace({ name: "settings-section", params: { key: "profile" } });
+  else void replaceRoute(router, { name: "settings-section", params: { key: "profile" } });
 }
 const removeAfterEach = router.afterEach(syncBackState);
 onUnmounted(removeAfterEach);
@@ -233,7 +234,7 @@ function consumePendingSection() {
       "info",
     );
   }
-  void router.push({ name: "settings-section", params: { key: res.key } });
+  void pushRoute(router, { name: "settings-section", params: { key: res.key } });
   if (res.key === "about" && updater.state.phase === "idle") void updater.check(true);
 }
 onMounted(() => {

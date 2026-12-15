@@ -1029,7 +1029,7 @@ test("点自己的头像会进入资料页（不是 return 掉）", () => {
     !/id === app\.device\?\.device_id\) return;/.test(comp),
     "自己那一支又被 return 掉了 ⇒ 点自己头像没反应",
   );
-  assert.match(comp, /id === app\.device\?\.device_id[\s\S]{0,240}?router\.push\(\{ name: app\.isMobile \? "profile" : "settings" \}\)/,
+  assert.match(comp, /id === app\.device\?\.device_id[\s\S]{0,240}?pushRoute\(router, \{ name: app\.isMobile \? "profile" : "settings" \}\)/,
     "自己那一支没有跳到资料页（移动端 profile / 桌面 settings）");
 });
 // 原生 <select> 已迁到 Reka。正控用**真实组件**注入，证明扫描器确实读的是模板：
@@ -3816,14 +3816,14 @@ test("浮层与导航同帧时：弹窗必须在路由落地之后才关（同 U
   const end = rl.indexOf("\n}", at);
   assert.ok(at > 0 && end > at, "锚点缺失：发起聊天的处理函数被改名或没正常闭合");
   const body = rl.slice(at, end);
-  const pushAt = body.indexOf("await router.push(");
+  const pushAt = body.indexOf("await pushRoute(router, ");
   const closeAt = body.indexOf("addFriendOpen.value = false");
   assert.ok(pushAt > 0, "必须 await 导航（不 await 就是旧顺序）");
   assert.ok(closeAt > 0, "弹窗仍要在这一帧里关掉");
   assert.ok(pushAt < closeAt, "导航必须排在关弹窗之前，否则同 URL 条目会把聊天页退掉");
   assert.match(body, /finally\s*\{[\s\S]{0,120}addFriendOpen\.value = false/,
     "关弹窗必须在 finally 里：导航被守卫挡掉时不许把弹窗卡成永远关不上");
-  assert.doesNotMatch(body, /void router\.push\(/, "退回 fire-and-forget 的 push 就是重新引入这个缺陷");
+  assert.doesNotMatch(body, /void (?:router\.push|pushRoute)\(/, "退回 fire-and-forget 的 push 就是重新引入这个缺陷");
 
   // 端口的两条腿也要在：拒绝回退要如实回报，纯逻辑必须按回报决定要不要减计数/预吃 pop
   // （否则用户下一次真按返回键会被静默吞掉）；而且判据要**按层**拿 URL —— 只记最后一次压入
@@ -4835,7 +4835,7 @@ test("㊾ 「localStorage 会抛」这一族只有一个家（§6.80 新增）",
     lines.forEach((line, i) => {
       const t = line.trim();
       if (t.startsWith("//") || t.startsWith("*") || t.startsWith("/*")) return;
-      for (const m of line.matchAll(DIRECT)) offenders.push(rel + ":" + (i + 1) + " " + t.slice(0, 48));
+      if ([...line.matchAll(DIRECT)].length) offenders.push(rel + ":" + (i + 1) + " " + t.slice(0, 48));
     });
     const c = (lines.join("\n").match(/\bstorage(?:Get|Set|Remove)\s*\(/g) || []).length;
     if (c > 0) {
@@ -4875,8 +4875,7 @@ test("㊾ 「localStorage 会抛」这一族只有一个家（§6.80 新增）",
  * `scripts/check-ui-runtime.mjs` 的 `--only=lightbox` 段（钉 44px 后量 delta，改坏即红）。
  * ⚠️ `env()` 在 Chrome 恒 0 ⇒ 移动端那一半**浏览器里证不了**，只有真机可证（登记在 §6.91 末）。
  */
-const walk691 = (dir) => {
-  const out = [];
+const walk691 = (dir: string, out: string[] = []): string[] => {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, e.name);
     if (e.isDirectory()) out.push(...walk691(full));
@@ -4890,7 +4889,7 @@ const srcDir691 = join(import.meta.dirname, "..");
  * 我在 BaseModal 的注释里逐字引用过它 ⇒ 整份文件当文本搜会读到注释、把已经改对的代码
  * 判成红（反向也一样：注释里提一个字就能喂饱一条缺席判据）。先剥 HTML/块/行注释。
  */
-const code691 = (src) =>
+const code691 = (src: string): string =>
   src.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\/\/.*$/gm, "");
 /** 同一表达式里既读 window 那枚又加 env ⇒ 双计（本批要消灭的形状）。 */
 const SUM_RE = /--gosslan-window-safe-top[^)]*\)\s*\+\s*env\(safe-area-inset-top/;
@@ -4960,14 +4959,14 @@ const PATH_ATTR_692 = /d\s*[:=]\s*"M/;   // 两种写法都算：模板属性 d=
 // （用户 2026-10-23：尾巴上边不丝滑、与气泡边框接不上），而且必须是**一个家** ——
 // 五个气泡组件都改成引用它，禁止各自再画一份。
 const SVG_HOMES_692 = ["components/TitleBar.vue", "components/message/BubbleTail.vue"];
-const listVue692 = (dir, acc = []) => {
+const listVue692 = (dir: string, acc: string[] = []): string[] => {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     if (e.isDirectory()) listVue692(join(dir, e.name), acc);
     else if (e.name.endsWith(".vue")) acc.push(join(dir, e.name));
   }
   return acc;
 };
-const rel692 = (p) => p.slice(srcDir691.length + 1).split("\\").join("/");
+const rel692 = (p: string): string => p.slice(srcDir691.length + 1).split("\\").join("/");
 
 test("51 分母：src 下的 .vue 数不许少于 60（分母塌了整条判据会白过）", () => {
   const n = listVue692(srcDir691).length;
@@ -5098,8 +5097,8 @@ const GUARD_REF_693 = /useImeEnterGuard|isImeKey/;
  * 所以「引了这个家」还不够，内联绑定必须写成 `ime.enter(fn, $event)`（或把返回值绑成处理器）。
  */
 const INLINE_KEY_ATTR_693 = /(?:@|v-on:)(?:keydown|keyup)(?:\.[a-z-]+)*\s*=\s*"([^"]*)"/gi;
-function inlineEnterWithoutEvent693(text) {
-  const bad = [];
+function inlineEnterWithoutEvent693(text: string): string[] {
+  const bad: string[] = [];
   for (const { tag, attrs } of startTags693(text)) {
     for (const m of attrs.matchAll(INLINE_KEY_ATTR_693)) {
       if (/ime\.enter\(/.test(m[1]) && !/\$event/.test(m[1])) bad.push(`${tag}: ${m[1]}`);
@@ -5109,8 +5108,8 @@ function inlineEnterWithoutEvent693(text) {
 }
 
 /** 从源码里摘出每个**起始标签**的 `{tag, attrs}`（属性里的引号、跨行都算进同一个元素）。 */
-function startTags693(text) {
-  const out = [];
+function startTags693(text: string): Array<{ tag: string; attrs: string }> {
+  const out: Array<{ tag: string; attrs: string }> = [];
   for (let i = 0; i < text.length; i++) {
     if (text[i] !== "<") continue;
     if (text[i + 1] === "!" || text[i + 1] === "/") continue;
@@ -5131,7 +5130,7 @@ function startTags693(text) {
   return out;
 }
 /** 该源码里「可编辑元素 + 挂了 key/keyup 绑定」的那些起始标签。 */
-const editableKeyBinds693 = (text) =>
+const editableKeyBinds693 = (text: string): Array<{ tag: string; attrs: string }> =>
   startTags693(text).filter(({ tag, attrs }) =>
     (EDITABLE_TAG_693.test(tag) || /contenteditable/i.test(attrs)) && KEY_BIND_693.test(attrs));
 
@@ -5685,7 +5684,7 @@ test("群聊头像先弹成员卡；卡片内「查看资料」才进统一资�
     join(import.meta.dirname, "..", "composables", "useOpenProfile.ts"),
     "utf8",
   );
-  assert.match(opener, /router\.push\(\{ name: "friend", params: \{ friendId: id \} \}\)/,
+  assert.match(opener, /pushRoute\(router, \{ name: "friend", params: \{ friendId: id \} \}\)/,
     "查看资料没有进入通讯录同一个好友资料路由");
   assert.match(chat, /if \(isGroup\.value\) membersOpen\.value = true/, "群内非好友查看资料没有兜底");
 });
@@ -5709,7 +5708,7 @@ test("成员卡「查看资料」等导航落地再关面板（先关会把资�
   assert.match(opener, /async function openProfileAndWait/, "统一入口没有可等待的版本");
   assert.match(
     opener,
-    /await router\.push\(\{ name: "friend", params: \{ friendId: id \} \}\)/,
+    /await pushRoute\(router, \{ name: "friend", params: \{ friendId: id \} \}\)/,
     "可等待版本没有 await 真正那次 push",
   );
 });
@@ -6077,20 +6076,20 @@ test("搜索关键词参与 URL，且外部前进后退能回灌输入框", () =
   const src = readFileSync(
     join(import.meta.dirname, "..", "components", "search", "ChatSearchDialog.vue"), "utf8");
   assert.match(src, /function syncKeywordToRoute\(\)/, "搜索没有把关键词写回 URL 的单一出口");
-  assert.match(src, /router\.replace\(\{ name: "search", query \}\)/, "搜索写 URL 没有走 replace（会堆历史）");
+  assert.match(src, /replaceSearchQuery\(router, query\)/, "搜索写 URL 没有走 replace（会堆历史）");
   assert.match(src, /watch\(\s*\(\) => props\.initialKeyword/, "外部 URL 变化没有回灌搜索框");
   assert.match(src, /if \(!props\.routeDriven\) emit\("close"\);/, "命中跳转在路由驱动时仍会并发关闭（双退）");
 });
 
 test("移动端 tab 切换不堆历史，深链无上一跳时用 replace 落安全目标", () => {
   const layout = readFileSync(join(import.meta.dirname, "..", "layouts", "ResponsiveLayout.vue"), "utf8");
-  assert.match(layout, /void router\.replace\(routeForTab\(nav\)\)/, "tab 切换仍在 push（返回键会在 tab 间倒带）");
-  assert.match(layout, /void router\.replace\(fallback\)/, "goBack 无历史时仍 push（会形成返回循环）");
-  assert.match(layout, /function openMobileLinks\(\)[\s\S]{0,240}router\.push\(\{ name: "me-links" \}\)/, "移动端链接下钻没有 push（返回回不到「我的」）");
+  assert.match(layout, /void replaceRoute\(router, routeForTab\(nav\)\)/, "tab 切换仍在 push（返回键会在 tab 间倒带）");
+  assert.match(layout, /goBackOr\(router, fallback\)/, "goBack 无历史时仍 push（会形成返回循环）");
+  assert.match(layout, /function openMobileLinks\(\)[\s\S]{0,240}pushRoute\(router, \{ name: "me-links" \}\)/, "移动端链接下钻没有 push（返回回不到「我的」）");
   assert.match(layout, /@click="openMobileLinks"/, "「我的 → 链接」没有走下钻入口");
-  assert.match(layout, /if \(name === "links"\) void router\.replace\(\{ name: "me-links" \}\)/, "移动端 /links 没有归一");
-  assert.match(layout, /openSettings\(\);\s*\n\s*void router\.replace\(\{ name: "chats" \}\)/, "桌面设置深链没有映射成窗口动作");
-  assert.match(layout, /openLogs\(\);\s*\n\s*void router\.replace\(\{ name: "chats" \}\)/, "桌面日志深链没有映射成窗口动作");
+  assert.match(layout, /if \(name === "links"\) void replaceRoute\(router, \{ name: "me-links" \}\)/, "移动端 /links 没有归一");
+  assert.match(layout, /openSettings\(\);\s*\n\s*void replaceRoute\(router, \{ name: "chats" \}\)/, "桌面设置深链没有映射成窗口动作");
+  assert.match(layout, /openLogs\(\);\s*\n\s*void replaceRoute\(router, \{ name: "chats" \}\)/, "桌面日志深链没有映射成窗口动作");
 });
 
 test("无效路径参数有明确回退（不是 UI 空态挂着错 URL）", () => {
@@ -6109,19 +6108,19 @@ test("无效路径参数有明确回退（不是 UI 空态挂着错 URL）", () 
   const nextAt = layout.indexOf('if (name !== "conversation")', friendAt);
   assert.ok(friendAt > 0 && nextAt > friendAt, "锚点缺失：好友深链校验分支或下一档的判断被改名");
   const friendBranch = layout.slice(friendAt, nextAt);
-  assert.match(friendBranch, /router\.replace\(\{ name: "contacts" \}\)/, "无效好友没有回通讯录");
+  assert.match(friendBranch, /(?:replaceRoute\(router, |router\.replace\()\{ name: "contacts" \}\)/, "无效好友没有回通讯录");
   // 「自己」不是自己的好友，但它是**合法**的资料页对象（用户 2026-10-23：点联系人里自己那行
   // 被弹回通讯录并提示"内容不存在"）。这一档与会话那一档必须同一个口径。
   assert.match(friendBranch, /resolveProfileTarget\(id\)/, "好友/非好友深链没有走统一对象解析");
   assert.match(layout, /if \(id === app\.device\?\.device_id\) return true;/, "会话存在性判据不再认自聊 id");
   const fav = readFileSync(join(import.meta.dirname, "..", "components", "FavoritePanel.vue"), "utf8");
   assert.match(fav, /loadedOnce/, "收藏无效参数判据没有等待首轮读取");
-  assert.match(fav, /t\("favorite\.notFound"\)[\s\S]{0,120}router\.replace\(\{ name: "favorites" \}\)/, "无效 favId 没有回列表");
+  assert.match(fav, /t\("favorite\.notFound"\)[\s\S]{0,120}(?:replaceRoute\(router, |router\.replace\()\{ name: "favorites" \}\)/, "无效 favId 没有回列表");
   const settings = readFileSync(join(import.meta.dirname, "..", "components", "SettingsPanel.vue"), "utf8");
   assert.match(settings, /resolveMobileSectionKey/, "未知设置分区没有走统一解析器");
   assert.match(
     settings,
-    /!res\.aliased && !res\.fallback[\s\S]{0,240}settings\.toast\.sectionFallback[\s\S]{0,160}router\.replace\(\{ name: "settings-section", params: \{ key: res\.key \} \}\)/,
+    /!res\.aliased && !res\.fallback[\s\S]{0,240}settings\.toast\.sectionFallback[\s\S]{0,160}(?:replaceRoute\(router, |router\.replace\()\{ name: "settings-section", params: \{ key: res\.key \} \}\)/,
     "未知设置分区没有归一到真实落点并提示",
   );
 });
@@ -8522,7 +8521,7 @@ test("SC-02 真实树：内容页滚动容器必须消费 .gosslan-scroll", () =
 
 test("SC-02 反例自证：删掉缩进 / 加回 gutter / 改档位宽度 都必须红", () => {
   const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
-  const mut = (from: RegExp, to: string) => {
+  const mut = (from: string | RegExp, to: string) => {
     const out = css.replace(from, to);
     assert.notEqual(out, css, `反例自证：${from} 没被替换到，锚点已漂`);
     return out;
@@ -8916,7 +8915,7 @@ test("SC-01 真实树：消息里的焦点环必须内缩（外扩环会被列�
 
 test("SC-01 反例自证：加回 gutter / 复活 .scrollbar-both / 加回补偿 hack 都必须红", () => {
   const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
-  const mut = (from: RegExp, to: string) => {
+  const mut = (from: string | RegExp, to: string) => {
     const out = css.replace(from, to);
     assert.notEqual(out, css, `反例自证：${from} 没被替换到，锚点已漂`);
     return out;
@@ -9086,7 +9085,7 @@ test("PC-01 边距只有一个来源：全站 collision-padding 都吃 POPOVER_E
 
 test("PC-01 反例自证：删限高 / 删内部滚动 / 边距归零都必须红", () => {
   const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
-  const mut = (from: RegExp, to: string) => {
+  const mut = (from: string | RegExp, to: string) => {
     const out = css.replace(from, to);
     if (out === css) throw new Error(`反例自证：${from} 没被替换到，锚点已漂`);
     return out;
@@ -9776,7 +9775,7 @@ test("PG-04 Android 工程资源必须与图标生成产物一致", () => {
     if (path.endsWith(".png")) {
       const density = relative.match(/mipmap-(mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi)/)?.[1];
       assert.ok(density, relative);
-      const base = { mdpi: 48, hdpi: 72, xhdpi: 96, xxhdpi: 144, xxxhdpi: 192 }[density];
+      const base = ({ mdpi: 48, hdpi: 72, xhdpi: 96, xxhdpi: 144, xxxhdpi: 192 } as Record<string, number>)[density] ?? 48;
       const adaptiveLayer = /ic_launcher_(?:foreground|background|monochrome)\.png$/.test(relative);
       const expected = adaptiveLayer ? base * 2.25 : base;
       assert.equal(png.readUInt32BE(16), expected, `${relative}: width`);

@@ -146,7 +146,7 @@ async function openItem(item: PersonalTodoItem) {
       // 再投递任务目标（ChatWindow 挂载前 emit 会由 pending 队列兜住）。
       // 不能只靠 activeConv watcher：目标群已经是 activeConv 时它不会触发（从「我的」页
       // 点当前群的任务会表现为点了没反应）。
-      app.mobileView = "chat";
+      app.setMobileView("chat");
       const opening = chat.openConversation(item.convId);
       emitOpenConversation(item.convId, "");
       await opening;

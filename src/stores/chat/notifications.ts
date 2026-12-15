@@ -28,7 +28,7 @@ import {
   todoReplyConcernsMe,
   todoTerminalForCreator,
 } from "@/utils/todos";
-import { todoEventActionKey, todoEventConcernsMe, todoEventText } from "@/utils/todoNotify";
+import { isNewTodoActionEvent, todoEventActionKey, todoEventConcernsMe, todoEventText } from "@/utils/todoNotify";
 import { isStaleTodoEvent } from "@/utils/todoStale";
 import { launchAuxWindow } from "@/composables/useWindowLauncher";
 import { emitOpenTask } from "@/utils/appActions";
@@ -436,7 +436,7 @@ export function createNotificationsModule(ctx: ChatContext) {
       const item = parseTodo(rec);
       // 只有**新动作**才通知：普通编辑沿用的 event 没有 actionId（后端会清掉），
       // 否则改一次标题就会把上一条“等你验收/待决策”重放给相关人。
-      if (item?.event?.actionId && todoEventConcernsMe(rec, myId)) {
+      if (item && isNewTodoActionEvent(item) && todoEventConcernsMe(rec, myId)) {
         // 去重键 = 动作标识（普通编辑沿用旧事件时不重复弹；旧事件无 id 时用稳定快照键）。
         const dedupeKey = todoEventActionKey(item) || rec.msg_id;
         if (notifiedTodoEvent.has(dedupeKey)) {
@@ -730,7 +730,7 @@ export function createNotificationsModule(ctx: ChatContext) {
   }
 
   async function handleNotificationClick(convId: string, msgId?: string, todoId?: string) {
-    if (app.isMobile) app.mobileView = "chat";
+    if (app.isMobile) app.setMobileView("chat");
     // 先切会话，并把**导航意图立刻**发出去 —— 不等消息加载完。
     //
     // `openConversation` 第一行就同步写下 `activeConv`，而消息加载要等几百毫秒；

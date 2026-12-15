@@ -412,7 +412,7 @@ test("设置深链矩阵：每个路由键的桌面落点/移动落点/未知键
     "桌面回落没有可理解的提示",
   );
   assert.ok(
-    win.includes('router.replace({ name: "settings-section", params: { key: canonical ?? res.key } })'),
+    win.includes('replaceRoute(router, { name: "settings-section", params: { key: canonical ?? res.key } })'),
     "桌面未知路由键不再 replace 到解析后的落点",
   );
   assert.ok(panel.includes("resolveMobileSectionKey"), "移动端分区不再走解析器");
@@ -421,7 +421,7 @@ test("设置深链矩阵：每个路由键的桌面落点/移动落点/未知键
     "移动端回落没有可理解的提示",
   );
   assert.ok(
-    panel.includes('router.replace({ name: "settings-section", params: { key: res.key } })'),
+    panel.includes('replaceRoute(router, { name: "settings-section", params: { key: res.key } })'),
     "移动端未知分区不再归一 URL",
   );
 });

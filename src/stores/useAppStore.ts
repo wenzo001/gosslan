@@ -150,6 +150,9 @@ export const useAppStore = defineStore("app", () => {
    * 又被当聊天附件发出去。ChatWindow 的 `canDropInto` 读这个标志让位。
    */
   const boardDropActive = ref(false);
+  function setBoardDropActive(v: boolean) {
+    boardDropActive.value = v;
+  }
 
   // ---------------- 通知偏好 ----------------
   /** 桌面通知开关（后端持久化；默认开）。 */
@@ -334,11 +337,18 @@ export const useAppStore = defineStore("app", () => {
         }),
   );
   const mobileView = ref<"list" | "chat">("list");
+  /** R1/P1：mobileView 只允许经此 action 改写（页面/布局不得直写 store 状态）。 */
+  function setMobileView(v: "list" | "chat") {
+    mobileView.value = v;
+  }
   /**
    * 桌面端当前主内容是否在聊天页（由 ResponsiveLayout 的 navState 同步）。
    * 任务提醒用它区分“真的在看该群”与“停在其他页面但 activeConv 恰好还是该群”。
    */
   const chatPageActive = ref<boolean>(true);
+  function setChatPageActive(v: boolean) {
+    chatPageActive.value = v;
+  }
   /**
    * 移动端此刻是否有"整页内容盖住了聊天"（设置页 / 运行日志 / 新的朋友 / 好友资料 / 分享面板）。
    *
@@ -1310,6 +1320,7 @@ export const useAppStore = defineStore("app", () => {
     setChannelEnabled,
     /** 通道开关是否正在等后端确认（乐观更新期间给开关加 loading 态用）。 */
     isChannelPending,
+    channelPending,
     device,
     interfaces,
     online,
@@ -1318,6 +1329,7 @@ export const useAppStore = defineStore("app", () => {
     preferredIp,
     shareDir,
     dark,
+    systemDark,
     /** 外观模式（用户意图）：system | light | dark */
     appearance,
     setAppearance,
@@ -1346,10 +1358,13 @@ export const useAppStore = defineStore("app", () => {
     fontFamily,
     chatStyle,
     boardDropActive,
+    setBoardDropActive,
     peerStyles,
     isMobile,
     mobileView,
+    setMobileView,
     chatPageActive,
+    setChatPageActive,
     mobileChatObscured,
     setMobileChatObscured,
     multiSelectActive,

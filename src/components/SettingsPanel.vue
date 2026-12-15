@@ -2,6 +2,7 @@
 import Icon from "@/components/ui/Icon.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { routeLocationKey, routerKey } from "vue-router";
+import { pushRoute, replaceRoute } from "@/router/navigation";
 import { computed, inject, nextTick, ref, watch } from "vue";
 import { useAppStore } from "@/stores/useAppStore";
 import BaseModal from "@/components/BaseModal.vue";
@@ -119,7 +120,7 @@ watch(
       t("settings.toast.sectionFallback", { section: t(SECTIONS[res.key].titleKey) }),
       "info",
     );
-    void router.replace({ name: "settings-section", params: { key: res.key } });
+    void replaceRoute(router, { name: "settings-section", params: { key: res.key } });
   },
   { immediate: true },
 );
@@ -128,11 +129,11 @@ function selectSection(key: string) {
   // 移动端「Profile」与「我的」头像进的是同一个资料页：只有一份宽度/按钮布局，
   // 不再在设置壳里再摆一份 ProfileSection（两套内边距会让窄屏按钮换行不一致）。
   if (key === "profile" && props.routeDriven && routeIsSettings.value && router) {
-    void router.push({ name: "profile" });
+    void pushRoute(router, { name: "profile" });
     return;
   }
   if (props.routeDriven && routeIsSettings.value && router) {
-    void router.push({ name: "settings-section", params: { key } });
+    void pushRoute(router, { name: "settings-section", params: { key } });
     return;
   }
   localMobileNav.value = key;
@@ -167,7 +168,7 @@ function onSettingsBack() {
   if (props.routeDriven && router && route?.name === "settings-section") {
     const back = (window.history.state as { back?: string | null } | null)?.back;
     if (back) router.back();
-    else void router.replace({ name: "settings" });
+    else void replaceRoute(router, { name: "settings" });
     return;
   }
   localMobileNav.value = null;

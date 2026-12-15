@@ -25,6 +25,7 @@ import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { refDebounced } from "@vueuse/core";
 import { routeLocationKey, routerKey } from "vue-router";
+import { pushRoute, replaceRoute } from "@/router/navigation";
 import { DropdownMenuItem, DropdownMenuSeparator } from "reka-ui";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
@@ -81,7 +82,7 @@ function onFavBack() {
   if (router && route?.name === "favorite") {
     const back = (window.history.state as { back?: string | null } | null)?.back;
     if (back) router.back();
-    else void router.replace({ name: "favorites" });
+    else void replaceRoute(router, { name: "favorites" });
     return;
   }
   if (active.value) active.value = null;
@@ -169,7 +170,7 @@ watch(
     if (!router || !route || route.name !== "favorite" || !loadedOnce.value || failed.value) return;
     if (!routeFavId.value || items.value.some((f) => f.id === routeFavId.value)) return;
     app.toast(t("favorite.notFound"), "info");
-    void router.replace({ name: "favorites" });
+    void replaceRoute(router, { name: "favorites" });
   },
   { immediate: true },
 );
@@ -471,8 +472,8 @@ function selectItem(f: FavoriteEntry) {
     const target = { name: "favorite", params: { favId: f.id } } as const;
     // 列表→详情用 push（返回能回到列表）；详情内换一条用 replace，切几次都不会
     // 在历史里留下「上一条、上上一条」，返回仍是干净的列表。
-    if (route.name === "favorite") void router.replace(target);
-    else void router.push(target);
+    if (route.name === "favorite") void replaceRoute(router, target);
+    else void pushRoute(router, target);
   }
 }
 
@@ -664,12 +665,12 @@ async function locate(f: FavoriteEntry) {
   // 用户 2026-09-24 #29「切换要瞬间响应」）。`locateMessageInConv` 会从最新一页往前
   // **逐页翻到 MAX_PAGES** 才可能报"没找到"，把它整个 await 在翻页之前 =
   // 点一条收藏后收藏页原地卡住几轮读库；找不到时如实 toast，人已经在会话里。
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
   if (!router) emit("close");
   // locateMessageInConv 内部会同步写 activeConv；先发起它再落路由，
   // 路由 watcher 看到已打开就不会重复加载。
   const locating = chat.locateMessageInConv(f.conv_id, f.msg_id);
-  void router?.push({ name: "conversation", params: { convId: f.conv_id } });
+  if (router) void pushRoute(router, { name: "conversation", params: { convId: f.conv_id } });
   const r = await locating;
   if (r !== "found") app.toast(t("favorite.msgGone"), "info");
 }
@@ -692,7 +693,7 @@ async function confirmDelete() {
     thumbs.value = rest;
     if (active.value?.id === f.id) {
       active.value = null;
-      if (router && route?.name === "favorite") void router.replace({ name: "favorites" });
+      if (router && route?.name === "favorite") void replaceRoute(router, { name: "favorites" });
     }
     app.toast(t("favorite.deleted"), "success");
   } catch (e) {

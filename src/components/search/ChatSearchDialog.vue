@@ -19,6 +19,7 @@ import OverlayScroll from "@/components/ui/OverlayScroll.vue";
  */
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { routeLocationKey, routerKey } from "vue-router";
+import { replaceSearchQuery } from "@/router/navigation";
 import { useQuery } from "@tanstack/vue-query";
 import { useDebounceFn } from "@vueuse/core";
 import {
@@ -102,7 +103,7 @@ function syncKeywordToRoute() {
   const query = { ...route.query };
   if (kw) query.q = kw;
   else delete query.q;
-  void router.replace({ name: "search", query });
+  void replaceSearchQuery(router, query);
 }
 
 const keyword = ref("");

@@ -15,6 +15,7 @@ import {
   type SavedScroll,
 } from "@/utils/scrollRestore";
 import { useRouter } from "vue-router";
+import { pushRoute } from "@/router/navigation";
 import { useQueryClient } from "@tanstack/vue-query";
 import { useBotsQuery } from "@/composables/useBotsQuery";
 import { invalidateBots } from "@/utils/botsQuery";
@@ -86,10 +87,10 @@ const router = useRouter();
 
 /** 返回：先退一层路由（回到进入来源），深链进来的才回落到会话列表。 */
 function onBackToList() {
-  app.mobileView = "list";
+  app.setMobileView("list");
   const state = window.history.state as { back?: string | null } | null;
   if (state?.back) router.back();
-  else void router.push({ name: "chats" });
+  else void pushRoute(router, { name: "chats" });
 }
 const chat = useChatStore();
 
@@ -1069,7 +1070,7 @@ async function openSenderProfile(senderId: string) {
 }
 
 async function startMemberChat(id: string) {
-  if (app.isMobile) app.mobileView = "chat";
+  if (app.isMobile) app.setMobileView("chat");
   // 告诉 activeConv watcher：这次切会话是有意发起聊天，会话面板由我在导航落定后关，
   // 别抢先关 —— 否则 BaseModal 的 useBackLayer 会在 vue-router 写 URL 前 history.back()，
   // 把刚推进的会话路由原路退回（症状：点了没反应、人还停在群聊）。
@@ -1077,7 +1078,7 @@ async function startMemberChat(id: string) {
   const opening = chat.openConversation(id);
   void opening.catch((e: unknown) => app.toastError(e, t("common.operationFail")));
   try {
-    await router.push({ name: "conversation", params: { convId: id } });
+    await pushRoute(router, { name: "conversation", params: { convId: id } });
   } finally {
     // 导航落定后再关面板：URL 已变，useBackLayer 只摘登记、不 history.back()。
     startingChatFromPanel = false;

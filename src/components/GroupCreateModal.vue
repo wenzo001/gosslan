@@ -4,6 +4,7 @@ import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { t } from "@/i18n";
 import { ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { pushRoute } from "@/router/navigation";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import BaseModal from "@/components/BaseModal.vue";
@@ -68,7 +69,7 @@ async function create() {
         // ⚠️ 关弹窗必须排在导航落地之后：`BaseModal` 默认那层返回键在释放时会 `history.back()`，
         //   而 Vue 的 watcher 早于 vue-router 写历史条目 ⇒ 先关会把刚进来的群聊页原路退回
         //   （负责人 2026-10-26 在任务中心实报的那格，同一族；修见 `TaskCenter.openConversation`）。
-        await router.push({ name: "conversation", params: { convId: `group:${g.id}` } });
+        await pushRoute(router, { name: "conversation", params: { convId: `group:${g.id}` } });
       } finally {
         emit("close");
       }

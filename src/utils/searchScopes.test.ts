@@ -81,7 +81,7 @@ test("全局搜索（新 A）：收藏是第三个带图标分区，点命中 em
   assert.match(layoutSrc, /@open-favorite="onOpenFavorite"/, "父组件必须接 @open-favorite");
   assert.match(
     layoutSrc,
-    /function onOpenFavorite\(favId: string\)[\s\S]{0,200}router\.replace\(\{ name: "favorite"/,
+    /function onOpenFavorite\(favId: string\)[\s\S]{0,200}(?:replaceRoute\(router, |router\.replace\()\{ name: "favorite"/,
     "onOpenFavorite 必须 router.replace 到 /favorites/:id",
   );
   // 中英两份文案都得有收藏分区标题（en 端不许空白）。

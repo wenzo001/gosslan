@@ -82,5 +82,5 @@ export const useShareStore = defineStore("externalShare", () => {
     pending.value = null;
   }
 
-  return { pending, visible, setPending, load, dismiss, handleLink, shouldToastNow, clear };
+  return { pending, visible, lastErrorAt, setPending, load, dismiss, handleLink, shouldToastNow, clear };
 });

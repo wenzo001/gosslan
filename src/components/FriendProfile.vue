@@ -21,6 +21,7 @@ import {
 } from "@/utils/peerConnectionInfo";
 import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { pushRoute } from "@/router/navigation";
 import { useAppStore } from "@/stores/useAppStore";
 import { useStableValue } from "@/composables/useStableValue";
 import { selfFriendOf } from "@/utils/selfChat";
@@ -49,10 +50,10 @@ const router = useRouter();
 
 /** 返回来源页；桌面端与移动端同一套（修 D-B：桌面资料页不再无路可退）。 */
 function goBack() {
-  app.mobileView = "list";
+  app.setMobileView("list");
   const state = window.history.state as { back?: string | null } | null;
   if (state?.back) router.back();
-  else void router.push({ name: "contacts" });
+  else void pushRoute(router, { name: "contacts" });
 }
 const chat = useChatStore();
 const isFriend = computed(() => props.friend.isFriend);

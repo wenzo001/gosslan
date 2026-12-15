@@ -341,12 +341,12 @@ export const useChatStore = defineStore("chat", () => {
    * 见 `utils/peerMerge::mergePeerNames`）。这里让昵称列**引用稳定**：昵称没变就不换 Map。
    * `peers` 本身照旧每拍更新 —— 拓扑页的 RTT / 离线判定读的是它，不受影响。
    */
-  const peerNameById = shallowRef<ReadonlyMap<string, string>>(new Map());
+  const _peerNameById = shallowRef<ReadonlyMap<string, string>>(new Map());
   watch(
     peers,
     (list) => {
-      const next = mergePeerNames(peerNameById.value, list);
-      if (next) peerNameById.value = next;
+      const next = mergePeerNames(_peerNameById.value, list);
+      if (next) _peerNameById.value = next;
     },
     { flush: "sync", immediate: true },
   );
@@ -363,7 +363,7 @@ export const useChatStore = defineStore("chat", () => {
         selfId: app.device?.device_id ?? "",
         selfNickname: app.device?.nickname ?? "",
         friendNickname: f?.nickname,
-        peerNickname: peerNameById.value.get(id),
+        peerNickname: _peerNameById.value.get(id),
         snapshotNickname: memberNames.value[id],
       },
       { me: t("common.me"), unknownMember: t("common.unknownMember") },
@@ -504,7 +504,7 @@ export const useChatStore = defineStore("chat", () => {
   void subscribeBotEvents();
   const { refreshUpdaterStatus, markResending, refreshTransfers, scheduleTransfersRepair, cancelTransfersRepairTimer } = taskCenterModule;
   const { convIdOfMessage, flushNow, enqueueMessage, send, resend, sendReminder, shakeConversation, confirmReminder, recallMessage, setMessageRender, getRenderLang, sendReaction, sendDmReaction, deleteMessages, onMessageRecalled, onMessageRenderChanged, PENDING_ACKS_MAX, getPending, pendingAcks } = messagingModule;
-  const { refreshConversations, refreshGroups, resetAfterDataCleared, clearAllData, sendReadReceipt, chatViewerLooking, groupReaderIds, unreadJump, locateRequest, clearLocateRequest, locateInLoaded, locateMessageInConv, openConversation, loadMessages, refreshGroupDeliveries, clearHistoryError, loadMoreMessages, onGroupRead, onGroupHistoryProgress, syncGroupHistoryNow, cancelGroupHistory, deleteConversation, setConversationPinned, historyLoadErrors } = conversationsModule;
+  const { clearActiveConversation, refreshConversations, refreshGroups, resetAfterDataCleared, clearAllData, sendReadReceipt, chatViewerLooking, groupReaderIds, unreadJump, locateRequest, clearLocateRequest, locateInLoaded, locateMessageInConv, openConversation, loadMessages, refreshGroupDeliveries, clearHistoryError, loadMoreMessages, onGroupRead, onGroupHistoryProgress, syncGroupHistoryNow, cancelGroupHistory, deleteConversation, setConversationPinned, historyLoadErrors } = conversationsModule;
   const { openTodoByConv, personalTodos, personalTodoItems, myTaskBadge, todoFolds, groupTodoRowsErrors, ensureGroupTodoRows, refreshOpenTodos, todosLoadedOnce, loadGroupTodos, watchGroupTodos, createTodo, updateTodo, sendTodoReply, pinMessage } = todosModule;
   const { refreshPeers, searchNearbyPeers, refreshFriends, refreshPending, refreshOutgoingRequests, refreshKeyRotations, syncFriendKeys, sendFriendRequest, cancelFriendRequest, removeOutgoingRequest, respondRequest, removeFriend, favorites, refreshFavorites, addFavorite, removeFavorite, addFavorites } = contactsModule;
   const { activeAnnouncements, publishAnnouncement, refreshAnnouncements, deleteAnnouncement, createGroup, renameGroup, addGroupMember, removeGroupMember, appointAdmin, removeAdmin, transferGroupCreator, leaveGroup, handleSelfRemovedFromGroup } = groupsModule;
@@ -1035,6 +1035,13 @@ export const useChatStore = defineStore("chat", () => {
   return {
     peers,
     friends,
+    friendById,
+    myDeviceId,
+    memberNames,
+    rawPendingRequests,
+    rawOutgoingRequests,
+    resendingIds,
+    resumedTransferIds,
     peerOnlineOf,
     notifyOfflineQueue,
     isTransferResumed,
@@ -1120,6 +1127,7 @@ export const useChatStore = defineStore("chat", () => {
     removeFavorite,
     deleteMessages,
     openConversation,
+    clearActiveConversation,
     loadMessages,
     messageLoadErrors,
     loadMoreMessages,

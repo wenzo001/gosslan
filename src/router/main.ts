@@ -6,6 +6,7 @@ import {
   type RouterHistory,
 } from "vue-router";
 import { MAIN_ROUTES } from "./mainRoutes";
+import { resolveNavigationDirection } from "./navigation";
 
 export { MAIN_ROUTES, type MainRouteName } from "./mainRoutes";
 
@@ -45,7 +46,5 @@ export const mainRouter = createRouter({
 /** 进入方向：深→浅 = 反向转场。在导航确认前就写好，转场读到的不会慢一拍。 */
 export const navigationDirection = ref<"forward" | "back">("forward");
 mainRouter.beforeEach((to, from) => {
-  const toDepth = Number(to.meta.depth ?? 0);
-  const fromDepth = Number(from.meta.depth ?? 0);
-  navigationDirection.value = toDepth < fromDepth ? "back" : "forward";
+  navigationDirection.value = resolveNavigationDirection(from.meta, to.meta);
 });

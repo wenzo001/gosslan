@@ -200,14 +200,14 @@ test("移动端「新的朋友」必须切到主面板（否则点了像没反�
   );
   assert.match(
     open,
-    /if \(app\.isMobile\) app\.mobileView = "chat"/,
+    /if \(app\.isMobile\) app\.setMobileView\("chat"\)/,
     "移动端打开申请页必须切到主面板（chat），否则用户还停在会话列表上",
   );
   const close = layout.slice(
     layout.indexOf("function closeRequests()"),
     layout.indexOf("function closeRequests()") + 500,
   );
-  assert.match(close, /if \(app\.isMobile\) app\.mobileView = "list"/, "关闭时返回会话列表");
+  assert.match(close, /if \(app\.isMobile\) app\.setMobileView\("list"\)/, "关闭时返回会话列表");
 });
 
 test("安卓文件选择：选择器的返回值必须先落地成真实路径再发送", () => {
@@ -578,7 +578,7 @@ test("切会话的三处入口：翻页/收页必须排在读数据之前", () =
   const send = body(layout, "async function sendMessageTo", "\nasync function removeFriend");
   mustComeFirst(
     send,
-    'app.mobileView = "chat"',
+    'app.setMobileView("chat")',
     "chat.openConversation",
     "「发消息」：翻页必须排在 openConversation 之前",
   );
@@ -586,14 +586,14 @@ test("切会话的三处入口：翻页/收页必须排在读数据之前", () =
   mustComeFirst(
     send,
     "const opening = chat.openConversation",
-    "router.push",
+    "pushRoute(router",
     "「发消息」：先写 activeConv 再落路由，避免 watcher 重复加载",
   );
 
   const store = read("stores/useChatStore.ts");
   mustComeFirst(
     body(store, "async function handleNotificationClick", "\n  /**\n   * 通知点击的**统一路由**"),
-    'app.mobileView = "chat"',
+    'app.setMobileView("chat")',
     "openConversation(convId)",
     "点通知进会话：翻页必须排在 openConversation 之前",
   );
@@ -609,7 +609,7 @@ test("切会话的三处入口：翻页/收页必须排在读数据之前", () =
   mustComeFirst(
     favLocate,
     "const locating = chat.locateMessageInConv",
-    "router?.push",
+    "pushRoute(router",
     "收藏跳转：先写 activeConv 再落路由，避免 watcher 重复加载",
   );
 });

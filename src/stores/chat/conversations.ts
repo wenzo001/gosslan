@@ -954,7 +954,13 @@ export function createConversationsModule(ctx: ChatContext) {
     }
   }
 
+  /** P1：清空当前会话（原 ConversationList 直写 chat.activeConv = null 的 action 出口）。 */
+  function clearActiveConversation() {
+    activeConv.value = null;
+  }
+
   return {
+    clearActiveConversation,
     refreshConversations,
     refreshGroups,
     resetAfterDataCleared,

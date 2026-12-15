@@ -1,4 +1,5 @@
 import { useRouter } from "vue-router";
+import { pushRoute } from "@/router/navigation";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { t } from "@/i18n";
@@ -122,7 +123,7 @@ export function useOpenProfile(opts: OpenProfileOptions = {}) {
    */
   async function navigateToProfile(id: string): Promise<boolean> {
     if (id === app.device?.device_id) {
-      await router.push({ name: app.isMobile ? "profile" : "settings" });
+      await pushRoute(router, { name: app.isMobile ? "profile" : "settings" });
       return true;
     }
     if (!resolveProfileTarget(id)) {
@@ -133,8 +134,8 @@ export function useOpenProfile(opts: OpenProfileOptions = {}) {
       app.toast(t("chat.header.profileUnavailable"), "info");
       return false;
     }
-    if (app.isMobile) app.mobileView = "chat";
-    await router.push({ name: "friend", params: { friendId: id } });
+    if (app.isMobile) app.setMobileView("chat");
+    await pushRoute(router, { name: "friend", params: { friendId: id } });
     return true;
   }
 

@@ -1802,17 +1802,17 @@ async function subscribeImageDrop() {
       if (p.type === "enter" || p.type === "over") {
         const hit = hitDropZone(p.position);
         imageDragOver.value = hit;
-        app.boardDropActive = hit;
+        app.setBoardDropActive(hit);
         return;
       }
       if (p.type === "drop") {
         const hit = hitDropZone(p.position);
-        app.boardDropActive = false;
+        app.setBoardDropActive(false);
         imageDragOver.value = false;
         if (hit && p.paths.length) void addImageFromPaths(p.paths);
         return;
       }
-      app.boardDropActive = false; // leave
+      app.setBoardDropActive(false); // leave
       imageDragOver.value = false;
     });
     scope.onDispose(un);
@@ -1824,7 +1824,7 @@ async function subscribeImageDrop() {
 function unsubscribeImageDrop() {
   dropScope?.dispose();
   dropScope = null;
-  app.boardDropActive = false;
+  app.setBoardDropActive(false);
   imageDragOver.value = false;
 }
 

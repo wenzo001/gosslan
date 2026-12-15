@@ -91,7 +91,7 @@ function install() {
  * 把「一层 UI 是否打开」绑定到历史条目上。`active` 变真压条目，变假回收。
  *
  * ```ts
- * useBackLayer(() => app.isMobile && app.mobileView === "chat", () => (app.mobileView = "list"));
+ * useBackLayer(() => app.isMobile && app.mobileView === "chat", () => app.setMobileView("list"));
  * ```
  * 返回"手动释放"函数（组件卸载时自动调用）。
  */
