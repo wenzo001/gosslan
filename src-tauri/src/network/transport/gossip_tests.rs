@@ -408,6 +408,7 @@ fn test_envelope(payload_len: usize, kind: GossipKind) -> GossipEnvelope {
         target: None,
       delivery_origin: None,
       origin_sig: None,
+      relay_replay: None,
     }
 }
 
@@ -706,4 +707,72 @@ fn relay_forward_rate_window() {
     assert!(relay_forward_allowed(100, RELAY_FORWARD_PER_SEC, 101), "下一秒自动归零");
     // 时钟回拨（now < window）也按"新窗口"处理：宁可多放几帧，也不要把转发永久卡死
     assert!(relay_forward_allowed(100, RELAY_FORWARD_PER_SEC, 99));
+}
+
+/// B5 目标二：中继补递证明接线（源码形状 + 反例自证）——
+/// 缓存补递由缓存持有者签、handle_gossip 只认当前已认证链路对端验签、
+/// 转发时已验证状态逐跳重签且无效证明清除、发送方 replay 标记与中继证明都不被覆盖。
+#[test]
+fn b5_relay_replay_is_signed_on_replay_and_reforwarded_only_when_verified() {
+    fn body<'a>(src: &'a str, sig: &str) -> &'a str {
+        let start = src
+            .find(sig)
+            .unwrap_or_else(|| panic!("源码里找不到 `{sig}` —— 护栏需要同步更新"));
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").map(|i| i + 1).unwrap_or(rest.len());
+        &rest[..end]
+    }
+    let src = crate::network::transport_src_for_guards();
+
+    // 中继缓存补递（#77）：发出前用本机身份签中继补递证明。
+    let replay_once = body(&src, "async fn replay_group_frames_once(");
+    assert!(
+        replay_once.contains("set_relay_replay(&state.identity, &state.device_id)"),
+        "中继缓存补递必须由缓存持有者签 relay_replay 证明（否则接收端会当 live）"
+    );
+    assert!(
+        replay_once.find("set_relay_replay").unwrap() < replay_once.find("try_send").unwrap(),
+        "必须在 try_send 之前签好中继补递证明"
+    );
+
+    // 接收：只认当前已认证链路对端（peers.keys_verified 的 ed25519），不信任信封自报公钥。
+    let gossip = body(&src, "async fn handle_gossip(");
+    assert!(
+        gossip.contains("verified_peer_anchor(peers.get(peer_id))")
+            && gossip.contains("verified_relay_replay_by(peer_id"),
+        "中继补递证明必须用当前已认证链路对端的公钥验证"
+    );
+    assert!(
+        gossip.contains("trusted_delivery_label_with_relay(relay_replay_verified)"),
+        "handle_gossip 的事件来源判定必须综合已验中继补递证明与发送方来源位"
+    );
+    assert!(
+        gossip.contains("fwd.set_relay_replay(&state.identity, &state.device_id)"),
+        "普通中继转发已验证的 replay 状态时必须用本机身份重签（下一跳链路对端是本机）"
+    );
+    assert!(
+        gossip.contains("fwd.relay_replay = None"),
+        "无效/非本链路对端签的中继证明不得继续传播"
+    );
+    // 反例自证：把要求的关键行抽掉必须能被上面的判据形状识别（不是空转）。
+    let stripped = gossip.replacen("fwd.set_relay_replay(&state.identity, &state.device_id)", "", 1);
+    assert!(!stripped.contains("fwd.set_relay_replay(&state.identity, &state.device_id)"));
+
+    // 发送路径：直连 outbox 补发 / 跨跳补发 / 群 outbox 补发都显式标 replay。
+    let flush_direct = body(&src, "pub async fn flush_outbox(");
+    assert!(
+        flush_direct.contains("DeliveryOrigin::Replay")
+            && flush_direct.contains("delivery_origin, .."),
+        "直连 outbox 补发必须显式标 Replay（不改 payload/msg_id）"
+    );
+    let flush_relay = body(&src, "pub async fn flush_outbox_via_relay(");
+    assert!(
+        flush_relay.contains("set_delivery_origin(&state.identity, crate::protocol::DeliveryOrigin::Replay)"),
+        "跨跳 outbox 补发必须改写信封来源位为 Replay 并重签 origin_sig"
+    );
+    let flush_group = body(&src, "pub async fn flush_group_outbox(");
+    assert!(
+        flush_group.contains("set_delivery_origin(&state.identity, crate::protocol::DeliveryOrigin::Replay)"),
+        "群 outbox 补发必须改写信封来源位为 Replay 并重签 origin_sig"
+    );
 }

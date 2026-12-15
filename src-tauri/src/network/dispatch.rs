@@ -243,6 +243,7 @@ mod tests {
             seq: 0,
             delivery_origin: None,
             origin_sig: None,
+            relay_replay: None,
         };
         let msg = Message::Gossip { envelope: env };
         assert_eq!(message_priority(&msg), MessagePriority::Low);

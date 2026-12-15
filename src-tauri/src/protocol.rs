@@ -2451,6 +2451,25 @@ impl DeliveryOrigin {
     }
 }
 
+/// B5（2026-12-15）：中继缓存补递证明（独立于发送方来源位）。
+///
+/// 它表达的是「**本次传递**经过中继缓存补递/已验证 replay 的普通转发」，不是发送方
+/// 原始来源。签名主体是执行补递的**当前链路对端**（`relay_id`），接收侧必须用
+/// 已认证链路对端的 Ed25519 公钥验签且要求 `relay_id == 链路对端 id`，不得信任信封
+/// 自报的公钥、也不能只看字段形状。
+///
+/// 签名材料绑定：`message_id`、原发送方 `sender_id`、`relay_id` 与固定状态 `replay`：
+/// `"gosslan-relay-replay-v1\0{message_id}\0{sender_id}\0{relay_id}\0replay"`。
+/// 字段可选且不参与旧 `signing_bytes`/`message_id`/`sender_sig` 与发送方 `origin_sig`，
+/// 旧端忽略未知键；缺失/无效时按旧时间窗口径处理。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RelayReplayProof {
+    /// 执行本次缓存补递/转发的节点 id（必须等于当前已认证链路对端 id）。
+    pub relay_id: String,
+    /// 该节点对签名材料的 Ed25519 签名（base64）。
+    pub sig: String,
+}
+
 /// Gossip 广播信封（Epidemic 协议消息体）。
 /// - `message_id`：SHA-256 十六进制（去重键）
 /// - `sender_pubkey` / `sender_ed25519`：发送方 X25519 / Ed25519 公钥
@@ -2500,6 +2519,9 @@ pub struct GossipEnvelope {
     /// B5：对 `(message_id, sender_id, delivery_origin)` 的 Ed25519 签名（用 sender_ed25519 验签）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_sig: Option<String>,
+    /// B5：中继缓存补递证明（可选；旧端忽略）。不参与旧 `signing_bytes`/`origin_sig`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_replay: Option<RelayReplayProof>,
 }
 
 impl GossipEnvelope {
@@ -2581,6 +2603,60 @@ impl GossipEnvelope {
             DeliveryOrigin::Live => Some("live"),
             DeliveryOrigin::Replay => Some("backfill"),
         }
+    }
+
+    /// B5：中继补递证明的签名材料（绑定消息、原发送方、签名者与补递状态）。
+    pub fn relay_replay_signing_bytes(&self, relay_id: &str) -> Vec<u8> {
+        format!(
+            "gosslan-relay-replay-v1\0{}\0{}\0{}\0replay",
+            self.message_id, self.sender_id, relay_id
+        )
+        .into_bytes()
+    }
+
+    /// B5：本机执行中继缓存补递/转发已验证 replay 状态时，写入并签名自己的中继补递证明。
+    /// 不修改发送方 `delivery_origin` / `origin_sig` / 旧 `sender_sig` 与 `message_id`。
+    pub fn set_relay_replay(&mut self, identity: &crate::crypto::Identity, relay_id: &str) {
+        let sig = identity.sign_b64(&self.relay_replay_signing_bytes(relay_id));
+        self.relay_replay = Some(RelayReplayProof {
+            relay_id: relay_id.to_string(),
+            sig,
+        });
+    }
+
+    /// B5：校验中继补递证明：必须存在、`relay_id` 等于当前已认证链路对端 id，
+    /// 且用**该链路对端已认证 Ed25519 公钥**验签通过。缺失/篡改/冒充/空身份一律 false
+    /// （调用方仅忽略该证明，不丢消息、不拆链）。
+    pub fn verified_relay_replay_by(&self, link_peer_id: &str, link_peer_ed25519: &str) -> bool {
+        let Some(proof) = self.relay_replay.as_ref() else {
+            return false;
+        };
+        if link_peer_id.is_empty() || link_peer_ed25519.is_empty() {
+            return false;
+        }
+        if proof.relay_id != link_peer_id {
+            return false;
+        }
+        crate::crypto::verify_signature(
+            link_peer_ed25519,
+            &self.relay_replay_signing_bytes(link_peer_id),
+            &proof.sig,
+        )
+    }
+
+    /// B5：综合来源判定（`verified_relay_replay` 必须由调用方用当前已认证链路对端验出）。
+    /// 优先级：
+    /// - 有效中继 replay 证明 或 有效发送方 replay 标记 ⇒ `backfill`；
+    /// - 有效发送方 live 且无有效中继 replay 证明 ⇒ `live`；
+    /// - 其余（缺失/旧版本/无效证明）⇒ `None`（沿用旧时间窗）。
+    pub fn trusted_delivery_label_with_relay(
+        &self,
+        verified_relay_replay: bool,
+    ) -> Option<&'static str> {
+        if verified_relay_replay {
+            return Some("backfill");
+        }
+        self.trusted_delivery_label()
     }
 }
 

@@ -1361,6 +1361,7 @@ network::transport::tests::ack_unknown_msg_id_is_silently_dropped
 network::transport::tests::all_links_closed_returns_err
 network::transport::tests::anchor_backfill_writes_only_ed25519_and_keeps_first_x25519
 network::transport::tests::announced_attacker_key_cannot_bind_and_impersonate
+network::transport::tests::b5_relay_replay_is_signed_on_replay_and_reforwarded_only_when_verified
 network::transport::tests::badge_follows_selection_not_insertion_order
 network::transport::tests::ble_link_is_neither_lan_nor_preferred_over_tcp
 network::transport::tests::bounded_profile_caps_nickname_and_avatar
@@ -1529,6 +1530,8 @@ protocol::tests::announce_without_signature_is_legacy_not_rejected
 protocol::tests::audience_hint_collapses_long_name_lists
 protocol::tests::b5_delivery_origin_wire_serde_and_legacy_compat
 protocol::tests::b5_envelope_delivery_origin_is_authenticated
+protocol::tests::b5_relay_replay_is_link_peer_bound_and_classifies_origins
+protocol::tests::b5_relay_replay_preserves_sender_signature_and_dedups
 protocol::tests::blocked_hint_distinguishes_unknown_from_declared_unsupported
 protocol::tests::bot_mark_from_value_rejects_broken_shapes
 protocol::tests::bot_marker_carries_names_with_hashes_and_cjk

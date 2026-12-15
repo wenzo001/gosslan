@@ -502,6 +502,7 @@ mod tests {
             target: None,
           delivery_origin: None,
           origin_sig: None,
+          relay_replay: None,
         }
     }
 
@@ -2476,16 +2477,192 @@ mod tests {
         match serde_json::from_str::<LegacyMessage>(new_json).expect("旧端须忽略未知字段") {
             LegacyMessage::ChatMessage { msg_id } => assert_eq!(msg_id, "m"),
         }
-        // 信封：旧 JSON（无来源键）可解析为 None；None 时序列化不出现新键。
+        // 信封：旧 JSON（无来源键/中继补递键）可解析为 None；None 时序列化不出现新键。
         let old_env = env();
         let mut v = serde_json::to_value(&old_env).unwrap();
         let obj = v.as_object_mut().unwrap();
         obj.remove("delivery_origin");
         obj.remove("origin_sig");
+        obj.remove("relay_replay");
         let back: GossipEnvelope = serde_json::from_value(v).expect("旧信封 JSON 必须可解析");
         assert_eq!(back.delivery_origin, None);
         assert_eq!(back.verified_delivery_origin(), None);
+        assert_eq!(back.relay_replay, None);
+        assert!(!back.verified_relay_replay_by("dev-b", "ek"));
         let out = serde_json::to_string(&back).unwrap();
-        assert!(!out.contains("delivery_origin") && !out.contains("origin_sig"), "缺省不得写新键");
+        assert!(
+            !out.contains("delivery_origin")
+                && !out.contains("origin_sig")
+                && !out.contains("relay_replay"),
+            "缺省不得写新键"
+        );
+        // 旧端镜像结构（无新字段）仍可解析带 relay_replay 的新信封（未知键被忽略）。
+        let mut new_v = serde_json::to_value(&old_env).unwrap();
+        let new_obj = new_v.as_object_mut().unwrap();
+        new_obj.insert(
+            "relay_replay".into(),
+            serde_json::json!({ "relay_id": "dev-b", "sig": "c2ln" }),
+        );
+        #[derive(Deserialize)]
+        struct LegacyEnvelope {
+            message_id: String,
+            sender_id: String,
+        }
+        let legacy: LegacyEnvelope =
+            serde_json::from_value(new_v).expect("旧端须忽略未知 relay_replay 字段");
+        assert_eq!(legacy.sender_id, old_env.sender_id);
+        assert_eq!(legacy.message_id, old_env.message_id);
+    }
+
+    /// B5 目标二：中继缓存补递证明的签名绑定（message_id + 原发送方 + 签名者 + replay）、
+    /// 必须由当前已认证链路对端验证；来源判定优先级与无效证明的兼容回退。
+    #[test]
+    fn b5_relay_replay_is_link_peer_bound_and_classifies_origins() {
+        let sender = Identity::generate();
+        let relay_b = Identity::generate();
+        let relay_c = Identity::generate();
+        let attacker = Identity::generate();
+
+        let mut e = GossipEnvelope {
+            message_id: String::new(),
+            sender_id: "dev-a".into(),
+            nonce: "nonce-b5-relay".into(),
+            sender_pubkey: sender.x25519_public_b64(),
+            sender_ed25519: sender.ed25519_public_b64(),
+            sender_sig: String::new(),
+            ttl: 5,
+            kind: crate::protocol::GossipKind::Group,
+            group_id: Some("g1".into()),
+            group_name: None,
+            group_creator: None,
+            group_members: vec!["dev-a".into(), "dev-b".into(), "dev-c".into()],
+            payload: "ciphertext".into(),
+            ts: 1,
+            seq: 1,
+            encrypted: true,
+            target: None,
+            delivery_origin: None,
+            origin_sig: None,
+            relay_replay: None,
+        };
+        e.compute_message_id();
+        e.sender_sig = sender.sign_b64(&e.signing_bytes());
+
+        // 1) live 首次投递：发送方 live 签名有效、无中继补递证明 ⇒ live。
+        e.set_delivery_origin(&sender, crate::protocol::DeliveryOrigin::Live);
+        assert_eq!(
+            e.verified_delivery_origin(),
+            Some(crate::protocol::DeliveryOrigin::Live)
+        );
+        assert_eq!(e.trusted_delivery_label_with_relay(false), Some("live"));
+
+        // 2) 中继缓存补递：B 签中继证明；即使发送方原标 live，也优先判 backfill。
+        e.set_relay_replay(&relay_b, "dev-b");
+        assert!(e.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
+        assert_eq!(e.trusted_delivery_label_with_relay(true), Some("backfill"));
+
+        // 3) 冒充其他链路身份：链路对端是 C 时用 C 公钥验 B 的证明失败；
+        //    把 relay_id 改成 C 但签名仍是 B 的也失败。
+        assert!(!e.verified_relay_replay_by("dev-c", &relay_c.ed25519_public_b64()));
+        let mut claimed_c = e.clone();
+        claimed_c.relay_replay.as_mut().unwrap().relay_id = "dev-c".into();
+        assert!(!claimed_c.verified_relay_replay_by("dev-c", &relay_c.ed25519_public_b64()));
+        // 签名者不是 B（攻击者私钥）⇒ 拒绝。
+        let mut forged = e.clone();
+        forged.set_relay_replay(&attacker, "dev-b");
+        assert!(!forged.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
+        // 4) 错误签名（篡改签名字节）⇒ 拒绝。
+        let mut bad_sig = e.clone();
+        let mut sig = bad_sig.relay_replay.as_ref().unwrap().sig.clone();
+        sig.push('A');
+        bad_sig.relay_replay.as_mut().unwrap().sig = sig;
+        assert!(!bad_sig.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
+        // 5) 篡改绑定字段（message_id 被替换）⇒ 证明失效。
+        let mut moved = e.clone();
+        moved.message_id.push('x');
+        assert!(!moved.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
+        // 篡改发送方身份（sender_id）⇒ 证明失效。
+        let mut moved_sender = e.clone();
+        moved_sender.sender_id = "dev-other".into();
+        assert!(!moved_sender.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
+        // 6) 无效证明不丢消息/不拆链：忽略该证明，仍按发送方有效来源判定；
+        //    无发送方来源 + 无效证明 ⇒ None（沿旧时间窗）。
+        assert_eq!(bad_sig.trusted_delivery_label_with_relay(false), Some("live"));
+        let mut no_origin = e.clone();
+        no_origin.delivery_origin = None;
+        no_origin.origin_sig = None;
+        assert_eq!(no_origin.trusted_delivery_label_with_relay(false), None);
+
+        // 7) 有效发送方 replay 标记（无中继证明）⇒ backfill。
+        e.set_delivery_origin(&sender, crate::protocol::DeliveryOrigin::Replay);
+        assert_eq!(e.verified_delivery_origin(), Some(crate::protocol::DeliveryOrigin::Replay));
+        assert_eq!(e.trusted_delivery_label_with_relay(false), Some("backfill"));
+
+        // 8) 多跳传播 replay 状态：B 补递证明在 C 处验过；C 转发时用自身身份重签，
+        //    D（链路对端 C）可验 C 的证明；未重签的旧 B 证明对 C 这条链路不再成立。
+        e.set_delivery_origin(&sender, crate::protocol::DeliveryOrigin::Live);
+        let mut hop_c = e.clone();
+        hop_c.set_relay_replay(&relay_c, "dev-c");
+        assert!(hop_c.verified_relay_replay_by("dev-c", &relay_c.ed25519_public_b64()));
+        assert!(!hop_c.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
+        assert_eq!(hop_c.trusted_delivery_label_with_relay(true), Some("backfill"));
+        // 未由 C 重签、原样保留 B 证明时，D 以链路对端 C 验证会失败（必须逐跳重签，不允许冒充）。
+        let stale_proof = e.clone();
+        assert!(stale_proof.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
+        assert!(!stale_proof.verified_relay_replay_by("dev-c", &relay_c.ed25519_public_b64()));
+    }
+
+    /// B5 目标二：中继补递证明不改变发送方身份签名/message_id（旧端验签与去重键不变），
+    /// 改写中继证明后同一 message_id 在传播层仍只消费一次（不重复通知）。
+    #[test]
+    fn b5_relay_replay_preserves_sender_signature_and_dedups() {
+        let sender = Identity::generate();
+        let relay_b = Identity::generate();
+        let relay_c = Identity::generate();
+        let mut e = GossipEnvelope {
+            message_id: String::new(),
+            sender_id: "dev-a".into(),
+            nonce: "nonce-b5-dedup".into(),
+            sender_pubkey: sender.x25519_public_b64(),
+            sender_ed25519: sender.ed25519_public_b64(),
+            sender_sig: String::new(),
+            ttl: 5,
+            kind: crate::protocol::GossipKind::Group,
+            group_id: Some("g1".into()),
+            group_name: None,
+            group_creator: None,
+            group_members: vec!["dev-a".into(), "dev-b".into(), "dev-c".into()],
+            payload: "ciphertext-2".into(),
+            ts: 2,
+            seq: 2,
+            encrypted: true,
+            target: None,
+            delivery_origin: None,
+            origin_sig: None,
+            relay_replay: None,
+        };
+        e.compute_message_id();
+        e.sender_sig = sender.sign_b64(&e.signing_bytes());
+        e.set_delivery_origin(&sender, crate::protocol::DeliveryOrigin::Live);
+        let (mid, ssig, osig, origin) = (
+            e.message_id.clone(),
+            e.sender_sig.clone(),
+            e.origin_sig.clone(),
+            e.delivery_origin,
+        );
+        e.set_relay_replay(&relay_b, "dev-b");
+        assert_eq!(e.message_id, mid, "中继补递证明不得改 message_id");
+        assert_eq!(e.sender_sig, ssig, "不得改发送方旧签名");
+        assert_eq!(e.origin_sig, osig, "不得改发送方来源位签名");
+        assert_eq!(e.delivery_origin, origin, "不得覆盖发送方来源位");
+        let mut hop = e.clone();
+        hop.set_relay_replay(&relay_c, "dev-c");
+        assert_eq!(hop.message_id, mid);
+        assert_eq!(hop.sender_sig, ssig);
+
+        // 同一 message_id 经过中继改写后仍是同一业务身份 ⇒ 传播层去重只放一次（不重复通知）。
+        let mut engine = crate::gossip_engine::GossipEngine::new(100, 10, 4, 6);
+        assert!(engine.is_new(&e.message_id), "首次到达");
+        assert!(!engine.is_new(&hop.message_id), "带另一中继证明的同消息必须判重，不重复通知");
     }
 }

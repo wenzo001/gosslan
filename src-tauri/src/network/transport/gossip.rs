@@ -49,6 +49,9 @@ async fn replay_group_frames_once(state: &std::sync::Arc<crate::state::AppState>
     for mut env in frames {
         // `eligible` 已保证 ttl >= 2 ⇒ 这里 -= 不会下溢，递出去的副本对端还能再转
         env.ttl -= 1;
+        // B5：中继缓存补递属于**传递层** replay：由缓存持有者（本机）签中继补递证明；
+        // 不覆盖发送方 delivery_origin/origin_sig，发送方身份签名保持不变。
+        env.set_relay_replay(&state.identity, &state.device_id);
         if try_send(state, peer, &Message::Gossip { envelope: env })
             .await
             .is_ok()
@@ -988,6 +991,14 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
         }
         mesh_ttl
     };
+    // B5：中继补递证明只能由**当前已认证链路对端**签：只认验签过的 peers 条目，
+    // 不信信内自报公钥；缺失/无效/冒充一律 false（忽略该证明，不丢消息、不拆链）。
+    let relay_replay_verified = {
+        let peers = state.peers.lock().unwrap_or_else(|e| e.into_inner());
+        verified_peer_anchor(peers.get(peer_id))
+            .and_then(|(ed25519, _)| ed25519)
+            .is_some_and(|key| env.verified_relay_replay_by(peer_id, &key))
+    };
     // 2. 同步发送方公钥：GossipEnvelope 已携带 x25519_pubkey 用于解密，
     //    但此前未写入 peers/friends，导致后续 outbox 重发的直发 ChatMessage
     //    在 open_direct_content() 中因缺 pubkey 被丢弃。此处仅更新已有 peer
@@ -1225,6 +1236,15 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
         let mut fwd = env.clone();
         // TTL 的唯一真相是 MeshRouter（`max_ttl` 裁剪 + 递减），不是在信封自报值上再减一。
         fwd.ttl = fwd_ttl;
+        // B5：普通中继继续传播已验证的 replay 状态：
+        // - 入站中继补递证明已验证 ⇒ 用本机身份重签（下一跳的链路对端才是本机）；
+        // - 无效/非本链路对端签的证明不继续传（消息本身仍按原逻辑转发）；
+        // - 发送方 delivery_origin/origin_sig 原样保留，不被中继覆盖。
+        if relay_replay_verified {
+            fwd.set_relay_replay(&state.identity, &state.device_id);
+        } else if fwd.relay_replay.is_some() {
+            fwd.relay_replay = None;
+        }
         // 记下这条**准备转发出去的原样信封**（#77）：窗口内新建成链路的成员由
         // `replay_group_frames_to` 补递一次。只记 Group + 成员表非空的（口径同
         // `group_envelope_consumable`）。
@@ -1763,8 +1783,10 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                 );
             }
             if let Some(pt) = plaintext {
-                // B5：来源位（经 origin_sig 验签；缺省/篡改 ⇒ None，按旧口径）。
-                let delivery_label = env.trusted_delivery_label();
+                // B5：综合来源判定（发送方 origin_sig + 已认证链路对端的中继补递证明；
+                // 缺失/旧版本/无效证明 ⇒ None，沿用旧时间窗口径）。
+                let delivery_label =
+                    env.trusted_delivery_label_with_relay(relay_replay_verified);
                 let crate::protocol::GossipPlaintext {
                     kind,
                     content,

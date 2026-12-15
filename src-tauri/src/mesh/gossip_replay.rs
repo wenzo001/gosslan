@@ -200,6 +200,7 @@ mod tests {
             target: None,
             delivery_origin: None,
             origin_sig: None,
+            relay_replay: None,
         }
     }
 
