@@ -143,6 +143,21 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
         pendingVersions = decision.versions;
         pendingMarkSeen = decision.markSeen;
       }
+      // 竞态收口：动态加载正文/解析 releaseNotes 期间，权限框（设备认证/分享）、
+      // Crash/版本/卡顿、已有 dialog、窗口失焦或隐藏都可能出现；加载完成后必须
+      // 再判一次阻塞条件，绝不把“加载期间被挡住”当成已展示（更不能写 seen）。
+      if (blockedNow()) {
+        if (!blockedWaitUsed) {
+          blockedWaitUsed = true;
+          bindRetryOnce();
+        } else {
+          // 重试轮再次被挡：同一启动周期只重试一次，静默放弃且不标 seen。
+          done = true;
+          pendingVersions = null;
+          pendingMarkSeen = null;
+        }
+        return;
+      }
       versions.value = pendingVersions;
       autoShowing.value = true;
       open.value = true;
@@ -180,6 +195,9 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
     [() => opts.crash(), () => opts.mismatch(), () => opts.stall(), () => deviceAuth.pending, () => share.pending],
     () => {
       if (autoShowing.value && blockedNow()) hideAuto();
+      // 加载期间被权限/分享等阻塞、且正文已加载完成时，条件解除后立即重走一次检查；
+      // 不依赖用户再切回焦点（同一次启动周期仍受 blockedWaitUsed 的单次重试约束）。
+      else if (!autoShowing.value && blockedWaitUsed && pendingVersions) void attemptShow();
     },
   );
 
