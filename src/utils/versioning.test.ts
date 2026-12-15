@@ -91,7 +91,7 @@ test("提交信息里的 Version-Bump 声明", () => {
 });
 
 test("类型到级别的默认映射完整（新增类型必须显式表态）", () => {
-  for (const [type, level] of Object.entries(TYPE_LEVEL)) {
+  for (const [type, level] of Object.entries(TYPE_LEVEL) as Array<[string, string]>) {
     assert.ok(["patch", "minor", "major"].includes(level), `${type} → ${level} 非法`);
   }
   assert.equal(TYPE_LEVEL.feat, "minor");
@@ -102,7 +102,7 @@ test("声明门禁只看未推送提交（#123：历史 151 条不该天天响�
   const rows = [{ short: "aaaa111" }, { short: "bbb2222" }, { short: "ccc3333" }];
   // 已推送的那条要被排除
   assert.deepEqual(
-    filterUnpushed(rows, new Set(["bbb2222"])).map((r) => r.short),
+    filterUnpushed(rows, new Set(["bbb2222"])).map((r: { short: string }) => r.short),
     ["aaaa111", "ccc3333"],
   );
   // 没有 upstream（pushedSet 为空）⇒ 回退成全范围，不许把门禁静默变成"什么都不判"

@@ -5,7 +5,6 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readChatStoreSrc } from "../../scripts/chatStoreSrc.ts";
 import {

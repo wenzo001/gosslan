@@ -13,16 +13,16 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createBlobLru, type BlobLruOptions } from "./blobLru.ts";
+import { createBlobLru, type BlobLruEntry, type BlobLruOptions } from "./blobLru.ts";
 
 /** 造一个可观测的 LRU：字节数由 caller 直接给，revoke 记进数组。 */
-function makeLru(overrides: Partial<BlobLruOptions> = {}) {
+function makeLru<T extends BlobLruEntry = BlobLruEntry>(overrides: Partial<BlobLruOptions<T>> = {}) {
   const revoked: string[] = [];
-  const lru = createBlobLru({
+  const lru = createBlobLru<T>({
     maxBytes: 100,
     revoke: (url: string) => revoked.push(url),
     ...overrides,
-  });
+  } as BlobLruOptions<T>);
   return { lru, revoked };
 }
 
@@ -109,7 +109,7 @@ test("clear：全部 revoke，账本归零", () => {
 });
 
 test("没有 url 的条目（失败/纯文本结果）不参与字节账本，也不逐出别人", () => {
-  const { lru, revoked } = makeLru({ maxBytes: 30 });
+  const { lru, revoked } = makeLru<{ note?: string } & BlobLruEntry>({ maxBytes: 30 });
   lru.put("note", { note: "文件过大" });
   lru.put("a", { url: "blob:a", bytes: 10 });
   assert.equal(lru.bytes(), 10, "无 url 的条目按 0 字节计");
@@ -155,7 +155,7 @@ test("maxBytes 为负数 ⇒ 同样一条都不留（不静默忽略）", () => 
 
 test("value 允许自定义取 url / 取字节（给 data URL 这类形态留口子）", () => {
   const revoked: string[] = [];
-  const lru = createBlobLru<{ src: string; n: number }>({
+  const lru = createBlobLru<{ src: string; n: number } & BlobLruEntry>({
     maxBytes: 30,
     revoke: (url: string) => revoked.push(url),
     urlOf: (v) => v.src,

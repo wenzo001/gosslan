@@ -97,7 +97,7 @@ test("添加好友列表排序：好友优先 → 直连优先 → 最近 Presen
     peer("f", { link: null, last_seen: 1, nickname: "阿F" }),
     peer("b", { link: "lan", last_seen: 40, nickname: "阿B" }),
   ];
-  const sorted = sortPeersForAdd(list, { friendIds: friends, now: 100 });
+  const sorted = sortPeersForAdd(list, { friendIds: friends });
   assert.deepEqual(
     sorted.map((p) => p.device_id),
     ["f", "b", "a", "z"],
@@ -108,7 +108,7 @@ test("添加好友列表排序：好友优先 → 直连优先 → 最近 Presen
 test("添加好友列表排序是纯函数：不修改入参", () => {
   const list = [peer("b", { link: null }), peer("a", { link: "lan" })];
   const before = list.map((p) => p.device_id);
-  sortPeersForAdd(list, { friendIds: new Set(), now: 100 });
+  sortPeersForAdd(list, { friendIds: new Set() });
   assert.deepEqual(list.map((p) => p.device_id), before, "排序必须返回新数组，store 里的顺序不许被动");
 });
 

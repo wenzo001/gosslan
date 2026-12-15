@@ -36,7 +36,7 @@ test("四个桌面平台配对正确，webview2 档不进入更新清单", () =>
   assert.equal(m.platforms["darwin-aarch64"].url.endsWith("Gosslan-arm64.app.tar.gz"), true);
   assert.equal(m.platforms["windows-x86_64"].url.endsWith("Gosslan_5.5.0_x64-setup.exe"), true);
   assert.ok(!JSON.stringify(m).includes("webview2"), "内置 WebView2 档不能出现在清单里");
-  for (const p of Object.values(m.platforms)) assert.ok(p.signature.length > 20);
+  for (const p of Object.values(m.platforms) as Array<{ signature: string }>) assert.ok(p.signature.length > 20);
 });
 
 test("缺平台 / tag 与版本不一致 / 空签名都必须红", () => {
@@ -151,7 +151,7 @@ test("相邻重复的版本标题：量具先证明它会变空，判据必须�
   assert.notEqual(mutated, text, "变异没改到内容，这条正控不作数");
   const tmp = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "gosslan-changelog-")), "CHANGELOG.md");
   fs.writeFileSync(tmp, mutated);
-  const found = changelogProblems(tmp).filter((p) => p.includes(m[1]));
+  const found = changelogProblems(tmp).filter((p: string) => p.includes(m[1]));
   assert.equal(found.length, 1, `重复标题必须被点名恰好一次，实际：${JSON.stringify(found)}`);
   assert.match(found[0], /更新说明/);
 });

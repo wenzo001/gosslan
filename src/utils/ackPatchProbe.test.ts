@@ -17,7 +17,7 @@ function message(msg_id: string, kind: MessageRecord["kind"]): MessageRecord {
     seq: 1,
     status: "sending",
     fail_code: null,
-  } as MessageRecord;
+  } as unknown as MessageRecord;
 }
 
 /** F-11 修复前基线探针：Ack 走不可变补丁时，根表、目标数组与派生列表都会换引用。 */

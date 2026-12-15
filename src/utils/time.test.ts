@@ -176,7 +176,7 @@ test("接线判据：相对日期只有一份实现，且**每一处**调用都�
    * 哪天这 4 处调用被删/改名，分母照样掉回 8 并红。
    */
   const CALL = /fmt(?:ConversationTime|TimeDivider|TodoTime)\(/g;
-  const totalOf = (s: string) => (s.match(CALL) ?? []).length;
+  // const totalOf = (s: string) => (s.match(CALL) ?? []).length;
   let total = 0;
   const bad: string[] = [];
   for (const f of walk(ROOT)) {

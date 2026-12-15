@@ -107,7 +107,7 @@ test("thumb 陈旧回退绝不 revoke 共享原图 URL；dropThumb 只清 thumb"
   const original = await fp.loadFilePreview("m4", "image", "a.png");
   const raw = deferred<{ arrayBuffer: () => Promise<ArrayBuffer> }>();
   const nativeFetch = globalThis.fetch;
-  globalThis.fetch = (() => raw.promise) as typeof fetch;
+  globalThis.fetch = (() => raw.promise) as unknown as typeof fetch;
   const old = fp.loadThumbPreview("m4", "a.png");
   await Promise.resolve();
   fp.dropThumbPreview("m4");
@@ -126,7 +126,7 @@ test("clearFilePreviews 同时清 full/thumb 并只 revoke 缓存拥有的 URL",
   const nativeCreate = URL.createObjectURL.bind(URL);
   URL.createObjectURL = () => `blob:owned-${++creates}`;
   const nativeFetch = globalThis.fetch;
-  globalThis.fetch = (async () => ({ arrayBuffer: async () => bytes() })) as typeof fetch;
+  globalThis.fetch = (async () => ({ arrayBuffer: async () => bytes() })) as unknown as typeof fetch;
   const full = await fp.loadFilePreview("m5", "image", "a.png");
   const thumb = await fp.loadThumbPreview("m5", "a.png");
   assert.notEqual(full.url, thumb.url);
@@ -204,7 +204,7 @@ test("thumb 回退：后端缩略图失败时必须照常显示图（旧路径�
   };
   globals.__filePreviewThumbEncoder = async () => ({ bytes: new Uint8Array([7]), mime: "image/jpeg", thumbnailed: true });
   const nativeFetch = globalThis.fetch;
-  globalThis.fetch = (async () => ({ arrayBuffer: async () => bytes() })) as typeof fetch;
+  globalThis.fetch = (async () => ({ arrayBuffer: async () => bytes() })) as unknown as typeof fetch;
   const r = await fp.loadThumbPreview("m10", "a.gif");
   assert.ok(r.url, "后端缩略图失败 ⇒ 必须回退并返回可渲染 URL");
   assert.equal(fullReads, 1, "回退路径才读原图");

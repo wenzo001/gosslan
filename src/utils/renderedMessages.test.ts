@@ -38,7 +38,7 @@ test("静默插删同长度：只替换变化区间，未变行引用稳定", ()
   reconcileRenderedMessages(rendered, [a, b, c], () => true);
   let splices = 0;
   const splice = rendered.splice.bind(rendered);
-  Object.defineProperty(rendered, "splice", { value: (...args) => { splices += 1; return splice(...args); }, configurable: true });
+  Object.defineProperty(rendered, "splice", { value: (...args: any[]) => { splices += 1; return (splice as (...a: any[]) => any)(...args); }, configurable: true });
   reconcileRenderedMessages(rendered, [a, c, d], () => true);
   assert.deepEqual(rendered, [a, c, d]);
   assert.equal(rendered[0], a);
@@ -52,7 +52,7 @@ test("静默删除中间行：splice 只删变化区间，绝不整表替换", (
   reconcileRenderedMessages(rendered, rows, () => true);
   let removed = -1;
   const splice = rendered.splice.bind(rendered);
-  Object.defineProperty(rendered, "splice", { value: (start, count, ...items) => { removed = count; return splice(start, count, ...items); }, configurable: true });
+  Object.defineProperty(rendered, "splice", { value: (start: number, count: number, ...items: MessageRecord[]) => { removed = count; return (splice as (...a: any[]) => any)(start, count, ...items); }, configurable: true });
   reconcileRenderedMessages(rendered, [rows[0], rows[1], rows[3], rows[4]], () => true);
   assert.equal(removed, 1, "整表 splice 会报 5；这里只允许删中间一行");
   assert.deepEqual(rendered, [rows[0], rows[1], rows[3], rows[4]]);

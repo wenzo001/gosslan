@@ -92,7 +92,7 @@ function msgOp(over: Partial<PendingMessageOpView>): PendingMessageOpView {
   };
 }
 
-const byId = (rows: { id: string }[], id: string) => rows.find((r) => r.id === id);
+const byId = <T extends { id: string }>(rows: T[], id: string): T => rows.find((r) => r.id === id) as T;
 
 test("终态一律不列：done / failed / cancelled 都不进任务中心", () => {
   const rows = deriveOperations({

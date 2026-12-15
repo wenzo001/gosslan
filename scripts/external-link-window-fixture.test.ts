@@ -70,7 +70,7 @@ test("narrow bridge exists only on the exact configured origin and base path", (
 
 test("bridge emits the existing custom share scheme with bounded fields and a token", () => {
   const h = harness();
-  h.window.gosslanShare.share({
+  (h.window as any).gosslanShare.share({
     url: "https://example.test/article",
     title: "标题",
     text: "hello world",
@@ -89,12 +89,12 @@ test("bridge emits the existing custom share scheme with bounded fields and a to
 test("bridge rejects calls without transient user activation", () => {
   const h = harness();
   h.navigator.userActivation.isActive = false;
-  assert.throws(() => h.window.gosslanShare.share({ title: "hello" }), /user gesture/);
+  assert.throws(() => (h.window as any).gosslanShare.share({ title: "hello" }), /user gesture/);
 });
 
 test("bridge rejects unknown, non-string, empty, per-field oversized and encoded oversized payloads", () => {
   const h = harness();
-  const share = h.window.gosslanShare.share;
+  const share = (h.window as any).gosslanShare.share;
   assert.throws(() => share(null), /expects an object/);
   assert.throws(() => share({ title: 1 }), /must be a string/);
   assert.throws(() => share({ secret: "x" }), /Unknown share field/);
@@ -106,11 +106,11 @@ test("bridge rejects unknown, non-string, empty, per-field oversized and encoded
 
 test("SPA history mutations remove and reinstall the bridge after revalidation", () => {
   const h = harness();
-  assert.equal(typeof h.window.gosslanShare?.share, "function");
+  assert.equal(typeof (h.window as any).gosslanShare?.share, "function");
   h.history.pushState({}, "", "/outside");
-  assert.equal(h.window.gosslanShare, undefined);
+  assert.equal((h.window as any).gosslanShare, undefined);
   h.history.replaceState({}, "", "/gosslan/again");
-  assert.equal(typeof h.window.gosslanShare?.share, "function");
+  assert.equal(typeof (h.window as any).gosslanShare?.share, "function");
 });
 
 test("bridge template never references Tauri IPC and local HTML fixture covers navigation probes", () => {

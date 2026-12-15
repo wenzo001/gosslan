@@ -30,6 +30,8 @@ function payload(p: Partial<Parameters<typeof composeShareText>[0]>) {
     title: null,
     text: null,
     claimedOrigin: null,
+    to: null,
+    toKind: null,
     ...p,
   };
 }

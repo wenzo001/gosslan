@@ -42,7 +42,6 @@ import {
   TODO_CATEGORIES,
   TODO_CATEGORY_DEFAULT,
   TODO_CATEGORY_LETTER,
-  TODO_CODE_DIGITS,
   todoCode,
   todoLiveMap,
   todoRowTimeText,
@@ -993,12 +992,19 @@ const todoFixture = (
   priority: TODO_PRIORITY_DEFAULT,
   category: TODO_CATEGORY_DEFAULT,
   customCategory: "",
+  customIcon: "tag",
   number: 0,
   description: "",
   images: [],
   archived: false,
   relatedOn: null,
   tags: [],
+  linkedFrom: null,
+  ownerId: null,
+  reviewerIds: [],
+  dueAt: null,
+  model: "",
+  event: null,
   doneAt: null,
   createdAt: null,
   ...over,
@@ -1604,8 +1610,8 @@ test("改派别人之后，新被指派人也能改优先级（判权与「谁�
   const rows = foldTodos([numRec("m1", 5, '{"todo_id":"t1","title":"甲","assignees":["b"],"priority":"low"}')]);
   const it = rows[0]!;
   assert.equal(it.priority, "low");
-  assert.equal(canUpdateTodo(it, "b", "g"), true); // 关联人
-  assert.equal(canUpdateTodo(it, "z", "g"), false); // 路人（既非发起人也不是群主）
+  assert.equal(canUpdateTodo(it, "b", "g", false), true); // 关联人
+  assert.equal(canUpdateTodo(it, "z", "g", false), false); // 路人（既非发起人也不是群主）
 });
 
 // ── 任务行首屏三态 ──────────────────────────────────────────────

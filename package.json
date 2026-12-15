@@ -114,7 +114,9 @@
     "selfproof:sync": "node scripts/check-selfproof-baseline.mjs --sync",
     "ci:status": "node scripts/ci-status.mjs",
     "map:stats": "node scripts/arch-map-stats.mjs",
-    "coverage:features": "node scripts/feature-coverage.mjs"
+    "coverage:features": "node scripts/feature-coverage.mjs",
+    "test:unit:vue": "vitest run",
+    "typecheck:test": "vue-tsc --noEmit -p tsconfig.test.json"
   },
   "dependencies": {
     "@tanstack/vue-query": "^5.104.4",
@@ -142,15 +144,18 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@pinia/testing": "^1.0.2",
     "@tauri-apps/cli": "^2.12.6",
     "@types/node": "^22.10.2",
     "@vitejs/plugin-vue": "^6.0.10",
+    "@vue/test-utils": "^2.6.0",
     "autoprefixer": "^10.4.20",
     "happy-dom": "^21.0.4",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.2",
     "vite": "^7.3.7",
+    "vitest": "^4.0.18",
     "vue-tsc": "^2.1.10"
   }
 }

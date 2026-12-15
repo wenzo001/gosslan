@@ -125,7 +125,7 @@ test("pickerCells：矩阵段永远是全表原样，与常用攒了多少无关
     { "[D]": { n: 9, t: 1 } },
     { "[A]": { n: 5, t: 1 }, "[C]": { n: 4, t: 2 }, "[D]": { n: 3, t: 3 } },
   ]) {
-    const g = pickerCells(TABLE, usage, 2);
+    const g = pickerCells(TABLE, usage as Parameters<typeof pickerCells>[1], 2);
     assert.deepEqual(
       g.items.slice(g.frequentCount),
       TABLE,

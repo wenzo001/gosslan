@@ -9,7 +9,7 @@ import { evaluate, defaultCollectors } from "./sign-readiness.mjs";
  * （§十那条老规矩在发版判定上的第二次落地）。所以核心不是"缺了几项"，
  * 而是 `unknown` 这一态绝不能通往 ready=true。
  */
-const fact = (mac, notary, win) => ({
+const fact = (mac: string, notary: string, win: string) => ({
   macIdentity: { state: mac, evidence: "stub" },
   notarizeCreds: { state: notary, evidence: "stub" },
   winCert: { state: win, evidence: "stub" },

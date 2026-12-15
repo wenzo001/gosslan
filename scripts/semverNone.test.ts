@@ -46,12 +46,12 @@ function removeTempRepo(dir: string): void {
  * `[plan]` 零影响豁免 ⇒ 测出来的是"豁免生效"，不是"none 生效"（红的是夹具，不是判据）。
  * 标题也刻意**不带** `[plan]`：这样"算已声明"只可能由 `none` 这一档给出来。
  */
-const row = (paths, trailer = "none") => ({
+const row = (paths: string[], trailer = "none") => ({
   subject: "docs(x): 台账订正",
   message: `docs(x): 台账订正\n\nVersion-Bump: ${trailer}`,
   level: "patch",
   paths,
-  touchesCode: paths.some((x) => isAppCodePath(x)),
+  touchesCode: paths.some((x: string) => isAppCodePath(x)),
 });
 
 test("正向：纯文档 + none ⇒ 解析认这一档、算已声明、不欠版本号", () => {
@@ -168,8 +168,8 @@ test("钩子路径：纯文档无 trailer 放行；四个清单都动却无声�
     git("init", "-q");
     git("config", "user.email", "t@example.com");
     git("config", "user.name", "t");
-    const manifests = VERSION_FILES.filter((p) => p !== "src-tauri/Cargo.lock");
-    for (const p of [...manifests, "src/utils/a.ts"]) {
+    const manifests = VERSION_FILES.filter((p: string) => p !== "src-tauri/Cargo.lock");
+    for (const p of [...(manifests as string[]), "src/utils/a.ts"]) {
       mkdirSync(path.dirname(path.join(dir, p)), { recursive: true });
       writeFileSync(path.join(dir, p), "{}\n");
     }
@@ -218,8 +218,8 @@ test("钩子路径边界：只动 1–3 个清单（含只改 package.json 脚�
     git("init", "-q");
     git("config", "user.email", "t@example.com");
     git("config", "user.name", "t");
-    const manifests = VERSION_FILES.filter((p) => p !== "src-tauri/Cargo.lock");
-    for (const p of [...manifests, "src/utils/a.ts"]) {
+    const manifests = VERSION_FILES.filter((p: string) => p !== "src-tauri/Cargo.lock");
+    for (const p of [...(manifests as string[]), "src/utils/a.ts"]) {
       mkdirSync(path.dirname(path.join(dir, p)), { recursive: true });
       writeFileSync(path.join(dir, p), "{}\n");
     }

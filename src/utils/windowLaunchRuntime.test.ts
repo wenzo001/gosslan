@@ -9,9 +9,7 @@ import assert from "node:assert/strict";
 import {
   launchAuxWindow,
   __isOpeningForTest,
-  type WindowTimer,
 } from "../composables/useWindowLauncher.ts";
-import { WINDOW_LAUNCH_TIMEOUT_MS } from "./windowLaunch.ts";
 
 function fakeTimer() {
   let cb: (() => void) | null = null;
@@ -19,7 +17,7 @@ function fakeTimer() {
     set(fn: () => void, _ms: number) { cb = fn; return 1; },
     clear() { cb = null; },
     fire() { const f = cb; cb = null; f?.(); },
-  } satisfies WindowTimer;
+  };
 }
 
 test("IPC 永不 settle：超时后 opening 被释放，下一次点击能重新发起", async () => {

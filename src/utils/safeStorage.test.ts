@@ -73,7 +73,7 @@ test("★连「访问 localStorage 这个属性」都会抛 ⇒ 三个包装出�
     assert.equal(storageSet("gosslan.themeColor", "#000"), false);
     assert.equal(storageRemove("gosslan.themeColor"), false);
   } finally {
-    delete globalThis.localStorage;
+    Reflect.deleteProperty(globalThis, "localStorage");
     if (own) Object.defineProperty(globalThis, "localStorage", own);
   }
 });
@@ -86,7 +86,7 @@ test("环境里 localStorage 是 undefined ⇒ 三个包装出口同样安全", 
     assert.equal(storageSet("k", "v"), false);
     assert.equal(storageRemove("k"), false);
   } finally {
-    delete globalThis.localStorage;
+    Reflect.deleteProperty(globalThis, "localStorage");
     if (own) Object.defineProperty(globalThis, "localStorage", own);
   }
 });

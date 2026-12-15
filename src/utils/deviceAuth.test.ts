@@ -27,6 +27,7 @@ function prompt(requestId: string, requested: string[] = ["device_subject"]): De
     action: "link",
     account_hint: "",
     requested_claims: requested,
+    requested_scopes: [],
     expires_at_ms: 4_000_000_000_000,
     nickname_default: false,
   };
@@ -93,7 +94,7 @@ test("guard：setPending/clear 推进代际，异步回填凭代际对账（#8�
 
   guardSetPending(g, prompt("req-1"));
   assert.equal(g.generation, 1);
-  assert.equal(g.pending?.request_id, "req-1");
+  assert.equal((g.pending as { request_id: string } | null)?.request_id, "req-1");
 
   // 刷新（同一事务）：代际未变 ⇒ 生效，且**不**推进代际（否则会误伤在途批准）。
   const captured = g.generation;
@@ -112,7 +113,7 @@ test("guard：setPending/clear 推进代际，异步回填凭代际对账（#8�
   guardSetPending(g, prompt("req-2"));
   const gen2 = g.generation;
   assert.equal(guardConsume(g, captured), false, "旧代际消费不生效");
-  assert.equal(g.pending?.request_id, "req-2", "新事务不被旧消费清掉");
+  assert.equal((g.pending as { request_id: string } | null)?.request_id, "req-2", "新事务不被旧消费清掉");
   // 当前代际消费：生效并推进代际。
   assert.equal(guardConsume(g, gen2), true);
   assert.equal(g.pending, null);

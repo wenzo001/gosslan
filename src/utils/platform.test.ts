@@ -372,10 +372,10 @@ test("移动布局宽度档只有一个家：JS 不许裸抄、CSS 与 Tailwind 
 // 生产 CSP 拒绝运行时 style 标签，所以同时钉三件事：
 // ① 不再 import naive-ui，也不创建 style 标签；② n-scrollbar-* DOM/API/几何/拖拽接线齐全；
 // ③ 内边距仍搬到 content，hover/is-scrolling 显隐与 true overlay 几何不回退。
-function findScrollbarIssues(cssRaw, vue) {
+function findScrollbarIssues(cssRaw: string, vue: string): string[] {
   // 只看真规则：注释里为了说明「故意不这么写」会引完整语法，不剥离就会误报。
   const css = stripCssComments(cssRaw);
-  const issues = [];
+  const issues: string[] = [];
   if (/from\s+["']naive-ui["']/.test(vue)) issues.push("禁止 import naive-ui：滚动内核会重新注入运行时 style");
   if (/from\s+["']overlayscrollbars["']/.test(vue)) issues.push("旧内核 OverlayScrollbars 必须彻底退场（两套几何会互相打架）");
   if (/\bcreateElement\(\s*["']style["']\s*\)/.test(vue)) issues.push("禁止创建 style 标签（生产 CSP style-src 'self' 会拒绝）");
@@ -450,12 +450,12 @@ function findScrollbarIssues(cssRaw, vue) {
 }
 
 /** 取出 style.css 里每个 `@media (hover: none)` 块的正文（扁平块足够，本仓没有嵌套）。 */
-function hoverNoneBlocks(css) {
+function hoverNoneBlocks(css: string): string[] {
   return [...css.matchAll(/@media\s*\(\s*hover:\s*none\s*\)\s*\{([\s\S]*?)\n\}/g)].map((m) => m[1]);
 }
 
 /** 剥掉 CSS 注释：判据只对真规则生效。 */
-function stripCssComments(css) {
+function stripCssComments(css: string): string {
   return css.replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
@@ -468,7 +468,7 @@ test("滚动条走无运行时 style 的原生内核，DOM/API/几何/拖拽接�
 test("滚动条判据反例自证：import naive / 创建 style / 丢几何拖拽 / 去掉显隐内边距都必须红", () => {
   const vue0 = readFileSync(join(SRC_DIR, "components/ui/OverlayScroll.vue"), "utf8");
   const css0 = readFileSync(join(SRC_DIR, "style.css"), "utf8");
-  const mut = (src, from, to) => {
+  const mut = (src: string, from: string | RegExp, to: string): string => {
     const out = src.replace(from, to);
     assert.notEqual(out, src, `反例自证：${from} 没被替换到，锚点已漂`);
     return out;
@@ -609,13 +609,13 @@ test("滚动纯几何：轨道不足 24px 时收缩到轨道，横向按 scrollW
  * 原生滚动内核的几何必须在**外部 CSS** 里齐全。
  * 「少抄一条」= 少一块布局，dev/生产都靠这份 CSS；判据补源码审阅的盲区。
  */
-function findOverlayGeometryIssues(cssRaw) {
+function findOverlayGeometryIssues(cssRaw: string): string[] {
   const css = stripCssComments(cssRaw);
-  const issues = [];
-  const flat = (x) => x.replace(/\s+/g, " ");
+  const issues: string[] = [];
+  const flat = (x: string): string => x.replace(/\s+/g, " ");
 
   /** 同名规则可能分在多条里（级联），合并后再判 —— 但一条都没有就必须报。 */
-  const need = (sel, decls, label) => {
+  const need = (sel: string, decls: string[], label: string) => {
     const blocks = [...css.matchAll(new RegExp(escapeRe(sel) + "\\s*\\{([^}]*)\\}", "g"))].map((m) => m[1]);
     if (blocks.length === 0) {
       issues.push(`缺 ${sel} 的几何（${label}）`);
@@ -723,7 +723,7 @@ test("原生滚动内核的几何全部写在外部 CSS 里", () => {
 test("外部 CSS 几何判据反例自证：少任何一条都必须红", () => {
   const css0 = readFileSync(join(SRC_DIR, "style.css"), "utf8");
   // 删掉**全部**同名规则（单条可能只是 overscroll 这类补充），少一块几何就要红。
-  const dropAll = (sel) => {
+  const dropAll = (sel: string): string => {
     const out = css0.replace(new RegExp(escapeRe(sel) + "\\s*\\{[^}]*\\}", "g"), "");
     assert.notEqual(out, css0, `锚点漂了：${sel}`);
     return out;

@@ -85,7 +85,7 @@ function rgb(hex: string): RGB {
   return hexToRgb(hex);
 }
 
-function audit(tokens: Record<string, string>, mode: ThemeMode): Fail[] {
+function audit(tokens: Record<string, string>, _mode: ThemeMode): Fail[] {
   const fails: Fail[] = [];
   const pair = (fg: string, bg: string, needLc: number, needRatio: number) => {
     const a = rgb(tokens[fg]);

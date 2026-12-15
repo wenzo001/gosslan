@@ -193,9 +193,9 @@ test("保留策略：最近 N 个 + 当前 tag 永不删", () => {
     { id: 5, tag_name: "v5.18.76", created_at: "e" },
   ];
   const plan = prunePlan(releases, "v5.18.78", 3);
-  assert.deepEqual(plan.keep.map((r) => r.tag_name).sort(), ["v5.18.77", "v5.18.78", "v5.18.79"]);
-  assert.deepEqual(plan.remove.map((r) => r.tag_name).sort(), ["v5.18.70", "v5.18.76"]);
-  assert.ok(!plan.remove.some((r) => r.tag_name === "v5.18.78"), "当前 tag 不能被清理");
+  assert.deepEqual(plan.keep.map((r: { tag_name: string }) => r.tag_name).sort(), ["v5.18.77", "v5.18.78", "v5.18.79"]);
+  assert.deepEqual(plan.remove.map((r: { tag_name: string }) => r.tag_name).sort(), ["v5.18.70", "v5.18.76"]);
+  assert.ok(!plan.remove.some((r: { tag_name: string }) => r.tag_name === "v5.18.78"), "当前 tag 不能被清理");
 });
 
 test("保留策略：回填旧 tag 时当前 tag 也保留，不会被最新版本挤掉", () => {
@@ -205,8 +205,8 @@ test("保留策略：回填旧 tag 时当前 tag 也保留，不会被最新版�
     { id: 3, tag_name: "v5.18.78" },
   ];
   const plan = prunePlan(releases, "v5.18.76", 2);
-  assert.ok(plan.keep.some((r) => r.tag_name === "v5.18.76"));
-  assert.ok(!plan.remove.some((r) => r.tag_name === "v5.18.76"));
+  assert.ok(plan.keep.some((r: { tag_name: string }) => r.tag_name === "v5.18.76"));
+  assert.ok(!plan.remove.some((r: { tag_name: string }) => r.tag_name === "v5.18.76"));
 });
 
 test("工具函数：URL 文件名解码、Android 平台识别、版本比较", () => {

@@ -552,7 +552,7 @@ test("群机器人 action 失败要写 last_error：Rust 拒权 + 前端建任�
 // 7.x 之前这层「Node 没 DOM ⇒ 只能靠代码审阅」，拆掉白名单 CI 抓不到；这里补真判据。
 const { Window } = await import("happy-dom");
 const createDOMPurify = (await import("dompurify")).default;
-const realPurify = createDOMPurify(new Window());
+const realPurify = createDOMPurify(new Window() as unknown as Parameters<typeof createDOMPurify>[0]);
 
 test("第二层消毒配置完整：img/style 在禁用名单（防被改弱后远程图片自动加载）", () => {
   // 行为层：「不在 ALLOWED_TAGS」就够挡 img ⇒ 光喂 img 输入抓不到 FORBID_TAGS 被删。
@@ -560,11 +560,11 @@ test("第二层消毒配置完整：img/style 在禁用名单（防被改弱后�
   assert.ok(BOT_SANITIZE_CONFIG.FORBID_TAGS.includes("img"), "img 不在 FORBID_TAGS ⇒ 白名单一放宽就会自动加载远程图片");
   assert.ok(BOT_SANITIZE_CONFIG.FORBID_TAGS.includes("style"), "style 不在 FORBID_TAGS");
   for (const tag of ["iframe", "object", "embed", "svg", "math"]) {
-    assert.ok(BOT_SANITIZE_CONFIG.FORBID_TAGS.includes(tag), `${tag} 不在 FORBID_TAGS`);
+    assert.ok((BOT_SANITIZE_CONFIG.FORBID_TAGS as readonly string[]).includes(tag), `${tag} 不在 FORBID_TAGS`);
   }
   assert.ok(!BOT_SANITIZE_CONFIG.ALLOWED_TAGS.includes("img"), "img 混进了 ALLOWED_TAGS");
   for (const attr of ["style", "srcset", "formaction", "ping"]) {
-    assert.ok(BOT_SANITIZE_CONFIG.FORBID_ATTR.includes(attr), `${attr} 不在 FORBID_ATTR`);
+    assert.ok((BOT_SANITIZE_CONFIG.FORBID_ATTR as readonly string[]).includes(attr), `${attr} 不在 FORBID_ATTR`);
   }
 });
 

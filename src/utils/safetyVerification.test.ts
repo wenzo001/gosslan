@@ -6,7 +6,6 @@ import {
   readSafetyVerified,
   writeSafetyVerified,
   SAFETY_VERIFIED_MAX,
-  SAFETY_VERIFIED_KEY,
 } from "./safetyVerification.ts";
 
 test("parseSafetyVerified：只收正整数时间戳，坏形状整体作废", () => {

@@ -77,6 +77,8 @@ export default {
    * 加新条目前请先想清楚：它真不属于任何领域吗？
    */
   unmapped: [
+    ["src/test/setup.ts", "T2：Vitest 环境桩（happy-dom 下的 Tauri IPC 最小桩），仅测试车道使用，不属业务领域"],
+    ["src/types/mjs-modules.d.ts", "T1：scripts/*.mjs 工具脚本的 ambient 模块声明（测试类型检查用），不属业务领域"],
     ["src-tauri/src/private_fs.rs", "跨领域文件权限原语（persistence 的 DB/侧车/备份 + observability 的日志/崩溃现场共用）；不归任一业务域，避免 platform↔persistence 反向依赖"],
     ["src-tauri/src/main.rs", "6 行，只有 tauri::Builder 的入口调用"],
     ["src-tauri/src/lib.rs", "560 行：模块注册 + 窗口管理 + 命令注册表（跨领域组装点，Phase 7）。2026-09-28 起测试整段搬进同目录的 lib_tests.rs ⇒ 本文件只剩生产码"],

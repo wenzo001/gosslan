@@ -8,7 +8,7 @@ import {
   isInstallBusy,
   type AndroidUpdateAdapter,
 } from "./androidService.ts";
-import type { AndroidUpdateInfo, AndroidUpdateStatus } from "../types.ts";
+import type { AndroidDownloadEvent, AndroidUpdateInfo, AndroidUpdateStatus } from "../types.ts";
 
 const INFO: AndroidUpdateInfo = {
   currentVersion: "1.0.0",
@@ -82,7 +82,7 @@ function harness(handlers: Handlers = {}) {
     download: (onEvent) => {
       calls.download += 1;
       return handlers.download
-        ? (handlers.download as (e: (x: unknown) => void) => Promise<void>)(onEvent)
+        ? (handlers.download as (e: (ev: AndroidDownloadEvent) => void) => Promise<void>)(onEvent)
         : Promise.resolve();
     },
     verify: async () => {

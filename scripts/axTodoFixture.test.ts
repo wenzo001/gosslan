@@ -88,7 +88,7 @@ test("seedTodoFixture 落库后读回来：kind/conv/receiver 与载荷里的 nu
       assert.equal(r.receiver_id, TODO_FIXTURE.groupId);
     }
     assert.deepEqual(
-      rows.map((r) => JSON.parse(r.content).number).sort((a, b) => a - b), [0, 12345],
+      rows.map((r) => JSON.parse(String(r.content)).number).sort((a, b) => a - b), [0, 12345],
       "两档的号必须一个有一个没 —— 否则「那一格跟着号走」这件事没有任何一档在证");
     assert.equal(new Set(rows.map((r) => r.msg_id)).size, 2, "两档必须各占一行（同 id 会互相顶掉）");
   } finally { db.close(); }

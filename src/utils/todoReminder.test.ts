@@ -17,9 +17,8 @@ import {
   type TodoDueReminder,
 } from "./todoReminder.ts";
 import { localToday, type PersonalTodoItem } from "./todoStage.ts";
-import type { TodoItem } from "./todos.ts";
 
-function item(over: Partial<TodoItem> = {}): PersonalTodoItem {
+function item(over: Partial<PersonalTodoItem> = {}): PersonalTodoItem {
   return {
     todoId: "t1",
     title: "写周报",

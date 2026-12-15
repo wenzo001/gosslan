@@ -107,7 +107,7 @@ test("classifyRefreshFailure：链接失效 / 网络不可达 / 格式变化分�
   // 未识别的失败也要有可行动作，不能回落成「操作失败」。
   const unknown = classifyRefreshFailure(new Error("ipc boom"));
   assert.equal(unknown.key, "links.refreshFail.unknown");
-  assert.ok(unknown.key !== "errors.rule.system");
+  assert.ok((unknown.key as string) !== "errors.rule.system");
 });
 
 test("describeLinkSource：用户 / 远程 / 文件 / 旧来源四档，未知来源按 user 保护", () => {

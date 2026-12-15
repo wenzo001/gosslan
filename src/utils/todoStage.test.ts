@@ -21,42 +21,11 @@ import {
 } from "./todoStage.ts";
 import type { TodoEventCtx, TodoItem } from "./todos.ts";
 
-function item(partial: Partial<TodoItem> = {}): TodoItem {
-  return {
-    todoId: "t1",
-    title: "任务",
-    assignees: [],
-    status: "doing",
-    creator: "alice",
-    priority: "normal",
-    category: "task",
-    customCategory: "",
-    customIcon: "tag",
-    description: "",
-    images: [],
-    archived: false,
-    number: 1,
-    relatedOn: null,
-    tags: [],
-    doneAt: null,
-    createdAt: 1,
-    linkedFrom: null,
-    ownerId: "alice",
-    reviewerIds: [],
-    dueAt: null,
-    model: "v2",
-    event: null,
-    ...partial,
-  };
-}
+import { makeTodo, makeTodoEvent } from "./testFixtures/todo.ts";
 
-function event(type: TodoEventCtx["type"], note = ""): TodoEventCtx {
-  return { type, note, prevOwnerId: null, prevAssignees: [], prevReviewerIds: [] };
-}
-
-function personal(partial: Partial<TodoItem> = {}, convId = "group:g1"): PersonalTodoItem {
-  return { ...item(partial), convId, groupId: convId.slice("group:".length) };
-}
+const item = (partial: Partial<TodoItem> = {}): TodoItem => makeTodo(partial);
+const event = (type: TodoEventCtx["type"], note = ""): TodoEventCtx => makeTodoEvent(type, { note });
+const personal = (partial: Partial<TodoItem> = {}, convId = "group:g1"): PersonalTodoItem => ({ ...makeTodo(partial), convId, groupId: convId.slice("group:".length) });
 
 test("阶段派生：五态 + 责任字段 + 事件只产出一个阶段", () => {
   assert.equal(todoStage(item({ status: "done" })), "done");

@@ -16,7 +16,7 @@ function node(tag: string, attrs: Record<string, string> = {}, childTag?: string
   const el = win.document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
   if (childTag) el.appendChild(win.document.createElement(childTag));
-  return el;
+  return el as unknown as HTMLElement;
 }
 
 test("空输入框、文本域与可编辑内容放行系统右键菜单", () => {

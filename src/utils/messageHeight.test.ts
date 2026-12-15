@@ -82,7 +82,7 @@ test("缓存命中不重量；像素宽/量具/世代变化后重新估算", () 
 test("50k 上限保持 FIFO 淘汰，不随消息数量无限增长", () => {
   assert.equal(BUBBLE_CACHE_MAX, 50_000);
   for (let i = 0; i <= BUBBLE_CACHE_MAX; i += 1) {
-    estimateMessageHeight(message({ msg_id: `cap-${i}`, kind: "future-kind" }), undefined, {
+    estimateMessageHeight(message({ msg_id: `cap-${i}`, kind: "future-kind" as never }), undefined, {
       messages: [], isGroup: false, fontSize: "md",
     });
   }

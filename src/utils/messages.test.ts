@@ -38,8 +38,9 @@ import {
 import { applyPreference } from "../i18n/index.ts";
 import type { Conversation, MessageRecord } from "../types";
 
-function msg(partial: Partial<MessageRecord> & { msg_id: string }): MessageRecord {
+function msg(partial: Partial<MessageRecord>): MessageRecord {
   return {
+    msg_id: "m-default",
     id: 0,
     conv_id: "c1",
     sender_id: "a",
@@ -842,6 +843,7 @@ test("6: duplicate Ack 幂等 — 不降级 delivered", () => {
 // 7. send 失败 → failed，pendingAck 不提升
 test("7: send 失败 → failed，残留 pendingAck 不提升", () => {
   const s: Msg[] = [], a = new Set<string>(), r = new Map<string, Msg>();
+  void r;
   onAck(s, a, "md"); // store 空 → pendingAcks
   assert.equal(a.has("md"), true);
   // 模拟 send 失败：catch 块设置 failed，不消费 pendingAcks

@@ -501,6 +501,22 @@ const steps = [
   },
   {
     group: "frontend",
+    name: "前端测试类型检查（vue-tsc -p tsconfig.test.json，T1）",
+    why: "测试文件默认被 tsconfig.json exclude；类型漂移（夹具字段改名/函数签名变化）只在运行期炸或静默 any，这里让测试也进类型检查",
+    cwd: ROOT,
+    cmd: NPM,
+    args: ["run", "typecheck:test"],
+  },
+  {
+    group: "frontend",
+    name: "Vue 行为测试（Vitest 车道，T2）",
+    why: "组件/组合式行为测试（*.spec.ts，happy-dom）与现有 node:test 车道并行：A1 竞态、A3 帮助卡片等行为断言；只收 spec.ts，不抢 npm test 命名",
+    cwd: ROOT,
+    cmd: NPM,
+    args: ["run", "test:unit:vue"],
+  },
+  {
+    group: "frontend",
     name: "前端静态检查 + 构建（npm run build）",
     why:
       "vue-tsc 类型检查 + vite 产物。留在快速层：它**不碰 cargo**，而且是前端唯一的类型门禁" +

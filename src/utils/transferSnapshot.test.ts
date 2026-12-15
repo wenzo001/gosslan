@@ -24,9 +24,9 @@ test("比较函数：内容相同（新引用）判等，任一字段变化判�
   assert.equal(transferListEqual([t], [{ ...t, status: "done" }]), false);
   assert.equal(transferListEqual([], []), true);
   assert.equal(transferListEqual([t], []), false, "行数不同直接不等");
-  const op = { msg_id: "m1", kind: "text", peer_id: "p", group_id: null, waiting_for: 1, created_at: 2, preview: "x", peer_offline: false };
+  const op = { msg_id: "m1", kind: "text", peer_id: "p", group_id: null, waiting_for: 1, created_at: 2, preview: "x", peer_offline: false, failed: false, nudge: false, fail_code: null, can_cancel: true, some_delivered: false };
   assert.equal(opsListEqual([op], [{ ...op, peer_offline: true }]), false, "peer_offline 翻转必须不等");
-  const c = { cid: "c1", peerId: "p", groupId: null, name: "n", size: 1, direction: "receive", status: "incomplete", received: 5, attempts: 1, nextAttemptAt: 9, lastError: null, path: null };
+  const c = { cid: "c1", peerId: "p", groupId: null, name: "n", size: 1, direction: "receive", status: "incomplete", received: 5, attempts: 1, nextAttemptAt: 9, lastError: null, path: null, createdAt: 1, updatedAt: 2 };
   assert.equal(contentListEqual([c], [{ ...c, received: 6 }]), false);
 });
 
