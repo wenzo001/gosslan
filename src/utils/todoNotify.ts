@@ -90,6 +90,15 @@ export function todoEventConcernsMe(
  * 通知去重键：优先用后端生成的 `actionId`；旧事件载荷没有 id 时用
  * 「类型 + 前值快照 + 原因」拼一个稳定键（普通编辑沿用时键不变，不会重放通知）。
  */
+/**
+ * 这条载荷是不是一次**新动作**（只有新动作才允许触发任务事件通知）。
+ * 后端普通编辑/空改动 assign 会清空 action_id；历史载荷没有 action_id 也按“不是新动作”处理，
+ * 通知入口只认 actionId 非空（避免把旧事件/重复保存重放成通知）。
+ */
+export function isNewTodoActionEvent(item: Pick<TodoItem, "event">): boolean {
+  return !!item.event?.actionId;
+}
+
 export function todoEventActionKey(item: Pick<TodoItem, "event">): string {
   const e = item.event;
   if (!e) return "";

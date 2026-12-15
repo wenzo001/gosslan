@@ -1814,6 +1814,64 @@ fn normalize_action_outcome(mut out: TodoActionOutcome) -> TodoActionOutcome {
     out
 }
 
+/// B4：把一次保存/动作结果解析成要落进 `todo_update` 载荷的事件上下文。
+///
+/// 抽出来是为了让「重复 assign 不产生新动作事件」的回归能走真实保存链
+/// （DB 折叠出最新定义 → 动作结果 → 解析事件 → 序列化落库 → 再折叠），
+/// 而不是只测 `assign_outcome_is_noop` 一个布尔判定。
+/// 规则：
+/// - 新动作：生成新 action_id；
+/// - `preserve_event`（活跃阶段只改责任字段）或 `noop_assign`：沿用旧事件，但清空 action_id
+///   （接收端据此不发新通知；空改动保存不重放旧通知）；
+/// - 普通编辑（无 action）：沿用旧事件且清空 action_id；
+/// - `implicit_reopen`（v2 终态被裸 status 改回非终态）：生成新的 reopened 事件。
+fn resolve_todo_update_event(
+    def: &crate::protocol::TodoPayload,
+    action_present: bool,
+    outcome: Option<&TodoActionOutcome>,
+    noop_assign: bool,
+    implicit_reopen: bool,
+) -> Option<crate::protocol::TodoEventCtx> {
+    if implicit_reopen {
+        return Some(crate::protocol::TodoEventCtx {
+            action_id: Uuid::new_v4().to_string(),
+            event_type: "reopened".into(),
+            note: String::new(),
+            prev_owner_id: def.owner_id.clone(),
+            prev_assignees: def.assignees.clone(),
+            prev_reviewer_ids: def.reviewer_ids.clone(),
+        });
+    }
+    let event = match outcome {
+        Some(out) => {
+            if out.preserve_event || noop_assign {
+                def.event.clone().map(|mut e| {
+                    e.action_id.clear();
+                    e
+                })
+            } else {
+                Some(crate::protocol::TodoEventCtx {
+                    action_id: Uuid::new_v4().to_string(),
+                    event_type: out.event_type.to_string(),
+                    note: out.note.clone(),
+                    prev_owner_id: def.owner_id.clone(),
+                    prev_assignees: def.assignees.clone(),
+                    prev_reviewer_ids: def.reviewer_ids.clone(),
+                })
+            }
+        }
+        None => def.event.clone(),
+    };
+    if !action_present {
+        event.map(|mut e| {
+            e.action_id.clear();
+            e
+        })
+    } else {
+        event
+    }
+}
+
 /// 更新一条群任务：改状态 / 改标题与指派人 / 改描述与图片 / 归档 / 删除。
 ///
 /// 为什么多件事合成一个命令：它们都是"重新发一份定义"（LWW per `todo_id`），
@@ -2049,55 +2107,25 @@ pub async fn update_group_todo(
             )?;
             let noop_assign =
                 act == "assign" && assign_outcome_is_noop(&def, &outcome, assignees_changed_for_action);
+            let resolved = resolve_todo_update_event(
+                &def,
+                true,
+                Some(&outcome),
+                noop_assign,
+                implicit_reopen,
+            );
             status = outcome.status;
             owner_eff = outcome.owner_id;
             reviewers_eff = outcome.reviewer_ids;
             due_eff = outcome.due_at;
             archived_override = outcome.archived;
-            if outcome.preserve_event || noop_assign {
-                // 活跃阶段（待验收/待决策）里只改责任字段：事件类型/原因原样保留，
-                // 阶段不动；清掉 action_id 以免把旧事件重放成一条新通知。
-                def.event.clone().map(|mut e| {
-                    e.action_id.clear();
-                    e
-                })
-            } else {
-                Some(crate::protocol::TodoEventCtx {
-                    action_id: Uuid::new_v4().to_string(),
-                    event_type: outcome.event_type.to_string(),
-                    note: outcome.note,
-                    // 快照只服务“新旧责任人”通知收件人计算，不参与折叠/展示/判权。
-                    prev_owner_id: def.owner_id.clone(),
-                    prev_assignees: def.assignees.clone(),
-                    prev_reviewer_ids: def.reviewer_ids.clone(),
-                })
-            }
+            resolved
         }
-        None => def.event.clone(),
+        None => resolve_todo_update_event(&def, false, None, false, implicit_reopen),
     };
-    // 普通编辑沿用事件类型/原因（阶段不丢），但**清掉动作 id**：接收端据此知道“这条消息
-    // 不是一次新动作”，不会把改标题/标签重放成一条“任务等你验收”的通知。
-    let event = if action.is_none() {
-        event.map(|mut e| {
-            e.action_id.clear();
-            e
-        })
-    } else {
-        event
-    };
-    let event = if implicit_reopen {
+    if implicit_reopen {
         archived_override = Some(false);
-        Some(crate::protocol::TodoEventCtx {
-            action_id: Uuid::new_v4().to_string(),
-            event_type: "reopened".into(),
-            note: String::new(),
-            prev_owner_id: def.owner_id.clone(),
-            prev_assignees: def.assignees.clone(),
-            prev_reviewer_ids: def.reviewer_ids.clone(),
-        })
-    } else {
-        event
-    };
+    }
     // 状态与动作同时出现且结果不一致：**明确拒绝**而不是静默丢掉 status（界面会弹“已更新”
     // 但库里没变）。新 UI 在 v2 任务上不再把 status 与 action 放同一条请求。
     if let Some(req) = status_explicit.as_deref() {

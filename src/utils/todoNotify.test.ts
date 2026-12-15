@@ -8,11 +8,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   todoEventActionKey,
+  isNewTodoActionEvent,
   todoEventConcernsMe,
   todoEventRecipients,
   todoEventText,
 } from "./todoNotify.ts";
-import type { TodoEventType, TodoItem } from "./todos.ts";
+import { parseTodo, type TodoEventType, type TodoItem } from "./todos.ts";
 import type { MessageRecord } from "@/types";
 
 function item(event: TodoEventType | null, over: Partial<TodoItem> = {}): TodoItem {
@@ -141,4 +142,43 @@ test("去重键：普通编辑沿用同一 actionId 时键不变；旧载荷无 
   const legacyEvent = item("review_requested");
   legacyEvent.event = { ...legacyEvent.event!, actionId: "" };
   assert.equal(todoEventActionKey(legacyEvent), "review_requested|alice|alice|");
+});
+
+
+test("B4 通知门：重复 assign 的载荷 action_id 为空 ⇒ 不是新动作（不通知），首次改派才通知", () => {
+  const mk = (actionId: string): MessageRecord => ({
+    id: 0,
+    status: "sent",
+    msg_id: "m-b4-" + actionId,
+    conv_id: "group:g1",
+    sender_id: "alice",
+    receiver_id: "g1",
+    kind: "todo_update",
+    content: JSON.stringify({
+      todo_id: "t1",
+      title: "任务",
+      assignees: ["bob"],
+      status: "doing",
+      creator: "alice",
+      owner_id: "dave",
+      reviewer_ids: ["carol"],
+      model: "v2",
+      event: {
+        action_id: actionId,
+        event_type: "reassigned",
+        note: "",
+        prev_owner_id: "bob",
+        prev_assignees: ["bob"],
+        prev_reviewer_ids: [],
+      },
+    }),
+    ts: 1,
+    seq: 1,
+  });
+  const first = parseTodo(mk("act-new-1"));
+  assert.ok(first);
+  assert.equal(isNewTodoActionEvent(first!), true, "首次改派生成新 action_id ⇒ 允许通知");
+  const repeated = parseTodo(mk(""));
+  assert.ok(repeated);
+  assert.equal(isNewTodoActionEvent(repeated!), false, "重复 assign action_id 为空 ⇒ 不通知");
 });

@@ -2591,3 +2591,140 @@ mod todo_action_matrix_tests {
         );
     }
 }
+
+/// B4 保存/事件链路级回归：走真实 DB 折叠 + 事件解析 + 载荷序列化落库，
+/// 证明第一次改派生成新 action_id，重复同样 assign 生成的载荷 event.action_id 为空
+/// （前端通知门只在 actionId 非空时通知），不会产生新动作事件或任务通知。
+#[cfg(test)]
+mod b4_save_chain_tests {
+    use super::{
+        apply_todo_action, assign_outcome_is_noop, latest_todo_def, resolve_todo_update_event,
+    };
+    use crate::db::SCHEMA;
+    use crate::protocol::{TodoEventCtx, TodoPayload, TODO_MODEL_V2};
+    use rusqlite::{params, Connection};
+
+    fn mem() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn
+    }
+
+    fn put_todo(conn: &Connection, msg_id: &str, seq: i64, kind: &str, p: &TodoPayload) {
+        conn.execute(
+            "INSERT INTO messages(msg_id, conv_id, sender_id, receiver_id, kind, content, ts, seq)
+             VALUES (?1, 'group:g1', 'alice', 'g1', ?2, ?3, ?4, ?4)",
+            params![msg_id, kind, serde_json::to_string(p).unwrap(), seq],
+        )
+        .unwrap();
+    }
+
+    fn base() -> TodoPayload {
+        TodoPayload {
+            todo_id: "t".into(),
+            title: "保存链路任务".into(),
+            assignees: vec!["bob".into()],
+            status: "doing".into(),
+            creator: "alice".into(),
+            model: TODO_MODEL_V2.into(),
+            owner_id: Some("bob".into()),
+            reviewer_ids: vec!["carol".into()],
+            event: Some(TodoEventCtx {
+                action_id: "old-action".into(),
+                event_type: "taken".into(),
+                note: "".into(),
+                prev_owner_id: None,
+                prev_assignees: vec!["bob".into()],
+                prev_reviewer_ids: vec![],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn repeated_assign_save_chain_keeps_old_event_and_clears_action_id() {
+        let conn = mem();
+        let initial = base();
+        put_todo(&conn, "m-create", 1, "todo", &initial);
+        let def1 = latest_todo_def(&conn, "group:g1", "t").expect("折叠出创建定义");
+
+        // 第一次：负责人 bob → dave（真实改派）⇒ 新事件、新 action_id、落库后折叠可读
+        let out1 = apply_todo_action(
+            &def1,
+            "assign",
+            "alice",
+            true,
+            true,
+            false,
+            "",
+            Some("dave".into()),
+            vec!["carol".into()],
+            def1.due_at.clone(),
+        )
+        .expect("改派应通过");
+        assert!(!assign_outcome_is_noop(&def1, &out1, false), "改派不是空改动");
+        let ev1 = resolve_todo_update_event(&def1, true, Some(&out1), false, false)
+            .expect("新改派应生成事件");
+        assert!(!ev1.action_id.is_empty(), "首次改派必须生成新 action_id");
+        assert_eq!(ev1.event_type, "reassigned");
+        let mut p1 = def1.clone();
+        p1.owner_id = out1.owner_id.clone();
+        p1.reviewer_ids = out1.reviewer_ids.clone();
+        p1.due_at = out1.due_at.clone();
+        p1.status = out1.status.clone();
+        p1.event = Some(ev1.clone());
+        put_todo(&conn, "m-assign-1", 2, "todo_update", &p1);
+        let def2 = latest_todo_def(&conn, "group:g1", "t").expect("折叠出第一次改派");
+        assert_eq!(def2.owner_id.as_deref(), Some("dave"));
+        assert_eq!(
+            def2.event.as_ref().map(|e| e.action_id.as_str()),
+            Some(ev1.action_id.as_str()),
+            "第一次改派事件已随消息落库并折叠回来"
+        );
+
+        // 第二次：完全相同 assign（重复保存）⇒ 空改动；事件沿用第一次，但 action_id 清空
+        let out2 = apply_todo_action(
+            &def2,
+            "assign",
+            "alice",
+            true,
+            true,
+            false,
+            "",
+            Some("dave".into()),
+            vec!["carol".into()],
+            def2.due_at.clone(),
+        )
+        .expect("重复保存仍应成功（幂等）");
+        assert!(assign_outcome_is_noop(&def2, &out2, false), "重复 assign 判定为空改动");
+        let ev2 = resolve_todo_update_event(&def2, true, Some(&out2), true, false)
+            .expect("空改动沿用旧事件");
+        assert!(
+            ev2.action_id.is_empty(),
+            "重复 assign 必须清空 action_id（前端据此不生成新通知）"
+        );
+        assert_eq!(ev2.event_type, "reassigned", "事件类型保留第一次的阶段语义");
+        assert_eq!(ev2.prev_owner_id, ev1.prev_owner_id);
+        assert_eq!(ev2.note, ev1.note);
+        let mut p2 = def2.clone();
+        p2.owner_id = out2.owner_id;
+        p2.reviewer_ids = out2.reviewer_ids;
+        p2.due_at = out2.due_at;
+        p2.status = out2.status;
+        p2.event = Some(ev2);
+        let json2 = serde_json::to_value(&p2).unwrap();
+        assert_eq!(
+            json2.get("event").and_then(|e| e.get("action_id")).and_then(|v| v.as_str()),
+            Some(""),
+            "序列化后的载荷 event.action_id 必须为空字符串"
+        );
+        put_todo(&conn, "m-assign-2", 3, "todo_update", &p2);
+        let def3 = latest_todo_def(&conn, "group:g1", "t").expect("折叠出重复保存");
+        assert_eq!(
+            def3.event.as_ref().map(|e| e.action_id.as_str()),
+            Some(""),
+            "重复保存落库后的最新定义也没有新 action_id"
+        );
+        assert_eq!(def3.event.as_ref().map(|e| e.event_type.as_str()), Some("reassigned"));
+    }
+}
