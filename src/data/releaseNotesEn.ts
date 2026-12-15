@@ -6,6 +6,30 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.20.0] - 2026-12-15
+
+### New: in-app release notes dialog, read-receipt color and group task help
+- **Release notes**: added an in-app Release Notes dialog (Settings → About → Release Notes) showing Chinese/English notes per the UI language (English sections fall back to Chinese section by section). The notes body is lazily loaded only when an upgrade is a candidate, so it stays out of the initial bundle. It auto-opens once after an upgrade; while loading, if a permission dialog, share dialog, crash notice or unfocused/hidden window blocks it, it does not open and does not mark as seen, retrying once in the same cycle when the blocker clears. Seen is written only when the user actively closes it.
+- **Read receipts**: the single-chat read double-check uses a dedicated read color (follows the theme hue for colorful themes, falls back to system blue for gray/near-gray themes) with a thicker stroke and a small top-right dot, so delivered vs read is distinguishable without relying on color alone.
+- **Group task help**: the group task board gains a "?" help card explaining owner, reviewer and creator roles and the flow; it auto-expands on first open and remembers that, and Esc / close only dismisses the card.
+
+### Improvements: touch targets, task list density and My Tasks accessibility
+- Small buttons under coarse pointers (board create / "?" / tabs, dialog back and close, detail tool keys, receipt cancel and resend, status pill) now have 44×44 hit targets without adjacent controls misfiring.
+- Narrow windows / single column condense board rows to owner + due date; reviewers, created/terminal times, related date and auto-archive hints move into details; legacy rows stay unchanged.
+- My Tasks row accessible names include group, stage, role and due date; action reason dialogs mark required fields and disable cancel/close while busy to avoid losing input.
+- Group task copy unified to "owner" (no mixed "main owner").
+
+### Improvements: board views, stage actions and personal Pending QA mark
+- **Board views**: "For me" is the default view (tasks related to me, including v2 unclaimed tasks a member may take), switchable to "All tasks" (all active tasks, not hidden by role); "Archived" stays a separate entry; "Created", stage and local "Pending QA" are secondary filters and all previous filter semantics remain reachable.
+- **Collapsible groups**: stage/status group headers are accessible toggle buttons (keyboard operable, \`aria-expanded\` and count kept); collapse state lasts only for the current board session and groups start expanded.
+- **Row stage actions**: the row-end does not use a single complete check that could bypass review — it shows Take / Submit for review / Approve / Decide / Complete according to stage and permissions; legacy tasks keep direct completion labeled "Complete task"; no action button is shown without permission or for terminal tasks.
+- **Personal Pending QA mark**: a local TodoList-style check meaning "my own development is done, not yet submitted for QA/release". Visible only to the current user on this device, one-click reversible; does not change shared task status, send group events, trigger notifications or change pending counts; cleared on permanent task deletion or settings reset. Adds an independent filter with an explicit empty state.
+
+### Improvements: mobile UI scale and dark selected-row contrast
+- **Mobile UI scale**: mobile (Android / iOS) hides the "Interface size" setting and runs at 100% (ignores a previously stored scale preference without deleting the key, so desktop windows keep using it); font size settings remain available; desktop UI scale behavior is unchanged.
+- **Dark selected-row contrast**: the dark secondary text token (\`--gosslan-text-2\`) is now solved against the lightest surface it actually sits on (selected row), so the conversation list selected-row preview meets the internal APCA threshold; first-paint script and receipt-read color stay in sync and the palette probe passes all checks.
+- **Protocol (optional extension)**: messages gain an optional delivery-origin tag (\`delivery_origin\`: \`live\` / \`replay\`, with an independent signature on gossip envelopes) to distinguish live sends from outbox replays; old clients ignore the new fields, missing values keep the old behavior, no database migration and no change to notification toggles / DND / currently-viewing policies.
+
 ## [7.19.0] - 2026-12-15
 
 ### New: group task responsibility model, My Tasks, review loop, targeted notifications and due reminders
