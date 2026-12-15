@@ -2207,7 +2207,7 @@ mod todo_image_size_tests {
 /// 它一旦放宽，症状是“谁都能替别人通过验收”这种**界面看不出来**的越权。
 #[cfg(test)]
 mod todo_action_matrix_tests {
-    use super::{apply_todo_action, TodoActionOutcome};
+    use super::{apply_todo_action, assign_outcome_is_noop, TodoActionOutcome};
     use crate::protocol::{TodoEventCtx, TodoPayload, TODO_MODEL_V2};
 
     fn base(owner: Option<&str>, reviewers: &[&str], event: Option<&str>) -> TodoPayload {
@@ -2240,6 +2240,40 @@ mod todo_action_matrix_tests {
         apply_todo_action(
             def, action, actor, member, creator, admin, note, None, vec![], None,
         )
+    }
+
+    #[test]
+    fn assign_noop_is_detected_for_idempotent_save() {
+        let def = base(Some("bob"), &["carol"], None);
+        let same = apply_todo_action(
+            &def,
+            "assign",
+            "alice",
+            true,
+            true,
+            false,
+            "",
+            Some("bob".into()),
+            vec!["carol".into()],
+            def.due_at.clone(),
+        )
+        .unwrap();
+        assert!(assign_outcome_is_noop(&def, &same, false), "完全相同字段的 assign 必须视为空改动");
+        assert!(!assign_outcome_is_noop(&def, &same, true), "仅协作人变化仍应产生 assigned 事件");
+        let changed = apply_todo_action(
+            &def,
+            "assign",
+            "alice",
+            true,
+            true,
+            false,
+            "",
+            Some("dave".into()),
+            vec!["carol".into()],
+            def.due_at.clone(),
+        )
+        .unwrap();
+        assert!(!assign_outcome_is_noop(&def, &changed, false), "负责人变化不是空改动");
     }
 
     #[test]

@@ -1524,6 +1524,19 @@ struct TodoActionOutcome {
     preserve_event: bool,
 }
 
+/// B4：`assign` 当负责人/验收人/截止日/协作人全都没变时视为空改动（幂等保存），
+/// 不生成新 action_id、不产生新通知；判断放在此处纯函数以便单测。
+fn assign_outcome_is_noop(
+    def: &crate::protocol::TodoPayload,
+    outcome: &TodoActionOutcome,
+    assignees_changed: bool,
+) -> bool {
+    outcome.owner_id == def.owner_id
+        && outcome.reviewer_ids == def.reviewer_ids
+        && outcome.due_at == def.due_at
+        && !assignees_changed
+}
+
 /// 校验并应用一次责任模型动作（**纯函数**，便于单测；ADR-0026 §5）。
 ///
 /// 输入是“库里最新定义 + 这次请求要写入的字段值”，输出是“动作完成后的字段值”。
@@ -2018,6 +2031,7 @@ pub async fn update_group_todo(
         && def.model == crate::protocol::TODO_MODEL_V2
         && crate::protocol::todo_status_is_terminal(&def.status)
         && !crate::protocol::todo_status_is_terminal(&status);
+    let assignees_changed_for_action = assignees != def.assignees;
     let event = match action.as_deref() {
         Some(act) => {
             let outcome = apply_todo_action(
@@ -2033,12 +2047,14 @@ pub async fn update_group_todo(
                 reviewers_eff.clone(),
                 due_eff.clone(),
             )?;
+            let noop_assign =
+                act == "assign" && assign_outcome_is_noop(&def, &outcome, assignees_changed_for_action);
             status = outcome.status;
             owner_eff = outcome.owner_id;
             reviewers_eff = outcome.reviewer_ids;
             due_eff = outcome.due_at;
             archived_override = outcome.archived;
-            if outcome.preserve_event {
+            if outcome.preserve_event || noop_assign {
                 // 活跃阶段（待验收/待决策）里只改责任字段：事件类型/原因原样保留，
                 // 阶段不动；清掉 action_id 以免把旧事件重放成一条新通知。
                 def.event.clone().map(|mut e| {
