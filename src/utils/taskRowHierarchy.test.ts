@@ -14,7 +14,7 @@ import { zhCN, enUS } from "../i18n/locales.ts";
 const SRC = readFileSync(join(import.meta.dirname, "..", "components", "GroupTasksBoard.vue"), "utf8");
 
 test("默认 Tab 是「给我的」，而四档本身没被动过", () => {
-  assert.match(SRC, /const filter = ref<TodoFilter>\("mine"\);/, "默认档位不是 mine ⇒ 用户点名的『一进来就选中全部』还在");
+  assert.match(SRC, /const filter = ref<BoardMainView>\("mine"\);/, "默认档位不是 mine ⇒ 用户点名的『一进来就选中全部』还在");
   // 正面：证明 `mine` 这一档在这个文件里**真的存在且被消费**，否则上面那条会因为改名而空转
   assert.match(SRC, /\{ key: "mine", labelKey: "todo\.filter\.mine" \}/);
   assert.match(SRC, /filter\.value = "mine";/, "关面板时的复位没跟着改 ⇒ 关一次再开就回到 all，默认那一句只在第一次成立");

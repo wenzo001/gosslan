@@ -3,7 +3,8 @@ import { computed, h, reactive, ref, type Component } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 import GroupTasksBoard from "./GroupTasksBoard.vue";
 import { t } from "@/i18n";
-import { storageRemove } from "@/utils/safeStorage";
+import { storageGet, storageRemove } from "@/utils/safeStorage";
+import { TODO_PENDING_SHIP_KEY } from "@/utils/todoPendingShip";
 
 const apiMock = vi.hoisted(() => ({
   onBotChanged: vi.fn(async () => () => {}),
@@ -161,6 +162,29 @@ const DateFieldStub = {
       });
   },
 };
+const SettingsSelectStub = {
+  props: { modelValue: String, options: Array, selectLabel: String, triggerClass: String },
+  emits: ["update:modelValue"],
+  setup(props: { modelValue?: string; options?: { value: string; label: string }[]; selectLabel?: string }, { emit }: { emit: (e: string, v: string) => void }) {
+    return () =>
+      h(
+        "select",
+        {
+          "data-stage-filter": "",
+          "aria-label": props.selectLabel,
+          value: props.modelValue,
+          onChange: (e: Event) => emit("update:modelValue", (e.target as HTMLSelectElement).value),
+        },
+        (props.options ?? []).map((o) => h("option", { value: o.value }, o.label)),
+      );
+  },
+};
+const StateBlockStub = {
+  props: { kind: String, title: String, detail: String, retryLabel: String },
+  setup(props: { kind?: string; title?: string }) {
+    return () => h("div", { "data-state-block": props.kind ?? "", "data-title": props.title ?? "" });
+  },
+};
 const passthroughStub = {
   setup(_: unknown, { slots }: { slots: { default?: () => unknown } }) {
     return () => h("div", {}, slots.default?.() as never);
@@ -180,7 +204,8 @@ const stubs: Record<string, Component> = {
   TodoImageThumb: passthroughStub as unknown as Component,
   CharCounter: passthroughStub as unknown as Component,
   OverlayScroll: passthroughStub as unknown as Component,
-  StateBlock: passthroughStub as unknown as Component,
+  StateBlock: StateBlockStub as unknown as Component,
+  SettingsSelect: SettingsSelectStub as unknown as Component,
   GroupTasksHelp: passthroughStub as unknown as Component,
   Icon: passthroughStub as unknown as Component,
   PrimaryBtn: buttonStub("primary") as unknown as Component,
@@ -375,6 +400,179 @@ describe("GroupTasksBoard.saveDraft 原子保存（T4/B3）", () => {
     expect(patch.title).toBe("任务一改");
     expect(patch.action).toBeUndefined();
     expect(w.findAll("textarea").some((x) => x.attributes("aria-label") === t("todo.actionReasonLabel"))).toBe(false);
+    w.unmount();
+  });
+});
+
+describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折叠/行内阶段动作/本机待提测）", () => {
+  beforeEach(() => {
+    appState.taskRedesignEnabled = true;
+    appState.isMobile = false;
+    appState.toast.mockReset();
+    appState.toastError.mockReset();
+    chatState.groups = [{ id: "g1", name: "项目群", creator: "alice", admins: [], members: ["me", "bob", "alice"] }];
+    chatState.groupTodoRows = { "group:g1": [todoMessage()] };
+    chatState.groupTodoRowsErrors = {};
+    chatState.refreshGroups.mockReset();
+    chatState.refreshGroups.mockResolvedValue(undefined);
+    chatState.updateTodo.mockReset();
+    chatState.updateTodo.mockResolvedValue(undefined);
+    chatState.createTodo.mockReset();
+    chatState.createTodo.mockResolvedValue(null);
+    apiMock.listGroupTodoTags.mockReset();
+    apiMock.listGroupTodoTags.mockResolvedValue([]);
+    apiMock.sendTodoImage.mockReset();
+    apiMock.sendTodoImage.mockResolvedValue(undefined);
+    storageRemove("gosslan.todoHelp.seen.v1");
+    storageRemove(TODO_PENDING_SHIP_KEY);
+  });
+
+  it("主视图：默认「待我处理」只列与我相关的任务；切「全部任务」列出全部活动任务；已归档单独入口", async () => {
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage(), // t1 owner=me → 待我处理
+        todoMessage({ todo_id: "t2", owner_id: "bob", assignees: ["bob"], creator: "alice" }),
+        todoMessage({ todo_id: "t3", status: "done", archived: true }),
+      ],
+    };
+    const w = mountBoard();
+    await flushPromises();
+    expect(w.find('[data-filter="mine"]').attributes("aria-selected")).toBe("true");
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
+    expect(w.find('[data-todo-row="t2"]').exists()).toBe(false);
+
+    await w.find('[data-filter="all"]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
+    expect(w.find('[data-todo-row="t2"]').exists()).toBe(true);
+    expect(w.find('[data-todo-row="t3"]').exists()).toBe(false); // 活动视图不含已归档
+
+    await w.find('[data-filter="archived"]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-todo-row="t3"]').exists()).toBe(true);
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(false);
+    w.unmount();
+  });
+
+  it("次级筛选：我创建的 / 阶段 可叠加；不改变任务本身或共享状态", async () => {
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage(), // t1 creator=alice owner=me doing
+        todoMessage({ todo_id: "t2", creator: "me", owner_id: "me", status: "done" }),
+      ],
+    };
+    const w = mountBoard();
+    await flushPromises();
+    await w.find('[data-filter="all"]').trigger("click");
+    await flushPromises();
+    expect(w.findAll("[data-todo-row]").length).toBe(2);
+
+    await w.find("[data-filter-created]").trigger("click");
+    await flushPromises();
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(false);
+    expect(w.find('[data-todo-row="t2"]').exists()).toBe(true);
+    expect(w.find("[data-filter-created]").attributes("aria-pressed")).toBe("true");
+
+    await w.find("[data-filter-created]").trigger("click");
+    const stage = w.find("select[data-stage-filter]");
+    await stage.setValue("done");
+    await flushPromises();
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(false);
+    expect(w.find('[data-todo-row="t2"]').exists()).toBe(true);
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+    w.unmount();
+  });
+
+  it("分组标题可折叠：aria-expanded 随点击切换，折叠后行不渲染但计数仍在；再次点击恢复", async () => {
+    const w = mountBoard();
+    await flushPromises();
+    const toggle = w.find('[data-group-toggle="stage:doing"]');
+    expect(toggle.exists()).toBe(true);
+    expect(toggle.attributes("aria-expanded")).toBe("true");
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
+
+    await toggle.trigger("click");
+    await flushPromises();
+    expect(w.find('[data-group-toggle="stage:doing"]').attributes("aria-expanded")).toBe("false");
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(false);
+    expect(w.find('[data-group-toggle="stage:doing"]').text()).toContain(t("todo.groupCount", { n: 1 }));
+
+    await w.find('[data-group-toggle="stage:doing"]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-group-toggle="stage:doing"]').attributes("aria-expanded")).toBe("true");
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
+    w.unmount();
+  });
+
+  it("行内阶段动作：有验收人时显示「提交验收」并调用既有动作，不再出现会绕过验收的完成勾号", async () => {
+    chatState.groupTodoRows = { "group:g1": [todoMessage({ reviewer_ids: ["bob"] })] };
+    const w = mountBoard();
+    await flushPromises();
+    const action = w.find("[data-todo-row-action]");
+    expect(action.exists()).toBe(true);
+    expect(action.text()).toContain(t("todo.action.submitReview"));
+    expect(w.findAll("button").some((b) => b.attributes("title") === t("todo.complete"))).toBe(false);
+    await action.trigger("click");
+    await flushPromises();
+    expect(chatState.updateTodo).toHaveBeenCalledTimes(1);
+    expect(chatState.updateTodo.mock.calls[0][2]).toMatchObject({ action: "submit_review" });
+    w.unmount();
+  });
+
+  it("行内阶段动作：无权限/无关时隐藏；旧版任务保留直接完成但文案为「完成任务」", async () => {
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage({ todo_id: "t-other", owner_id: "bob", assignees: ["bob"], creator: "alice", reviewer_ids: ["carol"] }),
+        todoMessage({ todo_id: "t-legacy", model: "", status: "doing", owner_id: "me", assignees: ["me"] }),
+      ],
+    };
+    const w = mountBoard();
+    await flushPromises();
+    await w.find('[data-filter="all"]').trigger("click");
+    await flushPromises();
+    const other = w.find('[data-todo-row="t-other"]');
+    expect(other.find("[data-todo-row-action]").exists()).toBe(false);
+    const legacy = w.find('[data-todo-row="t-legacy"]');
+    const action = legacy.find("[data-todo-row-action]");
+    expect(action.exists()).toBe(true);
+    expect(action.text()).toContain(t("todo.completeTask"));
+    await action.trigger("click");
+    await flushPromises();
+    expect(chatState.updateTodo.mock.calls[0][2]).toMatchObject({ action: "complete" });
+    w.unmount();
+  });
+
+  it("本机「待提测」标记：勾选/撤销、仅本设备存储、待提测筛选与空态", async () => {
+    const w = mountBoard();
+    await flushPromises();
+    const mark = w.find("[data-todo-pending-ship]");
+    expect(mark.exists()).toBe(true);
+    expect(mark.attributes("aria-pressed")).toBe("false");
+    await mark.trigger("click");
+    await flushPromises();
+    expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("true");
+    expect(w.find("[data-todo-pending-ship]").text()).toContain(t("todo.pendingShip.on"));
+    expect(storageGet(TODO_PENDING_SHIP_KEY)).toContain("t1");
+    // 不改变共享任务状态：只做本机存储与提示，不调用 updateTodo。
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+
+    await w.find("[data-filter-pending]").trigger("click");
+    await flushPromises();
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
+
+    await w.find("[data-filter-pending]").trigger("click");
+    await flushPromises();
+    await w.find("[data-todo-pending-ship]").trigger("click");
+    await flushPromises();
+    expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("false");
+    expect(storageGet(TODO_PENDING_SHIP_KEY) ?? "").not.toContain("t1");
+
+    await w.find("[data-filter-pending]").trigger("click");
+    await flushPromises();
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(false);
+    const empty = w.find('[data-state-block="empty"]');
+    expect(empty.exists()).toBe(true);
+    expect(empty.attributes("data-title")).toBe(t("todo.pendingShip.empty"));
     w.unmount();
   });
 });

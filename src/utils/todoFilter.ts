@@ -35,7 +35,7 @@ export interface DefaultFilterInput {
  * ⚠️ `mineCount === 0` 才退回 `all`；「全部」也为空时不在这里判 —— 交给列表既有空态，
  * 否则会把"这次没数据"误当成"默认页签选错了"。
  */
-export function decideDefaultFilter(i: DefaultFilterInput): TodoFilter | null {
+export function decideDefaultFilter(i: DefaultFilterInput): "all" | "mine" | null {
   if (!i.open || !i.dataReady || i.settled) return null;
   // 「我的」一条都没有 ⇒ 落到「全部」。**身份未知时也照判**：
   // 这时「我的」本来就不可用（`isAssignedToMe` 对空 myId 恒 false），停在它上面只会是

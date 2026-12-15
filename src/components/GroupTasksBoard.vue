@@ -34,7 +34,7 @@ import {
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isAndroid, isMac } from "@/utils/platform";
-import { decideDefaultFilter, type TodoFilter } from "@/utils/todoFilter";
+import { decideDefaultFilter } from "@/utils/todoFilter";
 import {
   advanceSeen,
   countUnseen,
@@ -100,18 +100,31 @@ import {
   todoActionPermissions,
   todoIsOverdue,
   todoStage,
+  type TodoStage,
 } from "@/utils/todoStage";
 import type { TodoActionPermissions } from "@/utils/todoStage";
 import { MAX_TODO_NOTE_CHARS } from "@/utils/todos";
 import { storageGet, storageRemove, storageSet } from "@/utils/safeStorage";
 import { archivedBadge, groupActiveTodos } from "@/utils/todoBoard";
-import { isTodoBoardMine } from "@/utils/todoPredicates";
+import { isTodoBoardMine, isTodoRelatedToMe } from "@/utils/todoPredicates";
+import { filterActiveBoardTodos, rowQuickAction, type BoardMainView } from "@/utils/todoBoardView";
+import {
+  TODO_PENDING_SHIP_KEY,
+  loadPendingShip,
+  pendingShipIdsFor,
+  prunePendingShipForGroup,
+  prunePendingShipForTodo,
+  savePendingShip,
+  togglePendingShip,
+  type PendingShipMap,
+} from "@/utils/todoPendingShip";
 import { markTodoHelpSeen, readTodoHelpSeen, shouldAutoOpenTodoHelp } from "@/utils/todoHelp";
 import GroupTasksHelp from "@/components/GroupTasksHelp.vue";
 import DangerBtn from "@/components/ui/DangerBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import { createInitScope, type InitScope } from "@/utils/initScope";
+import SettingsSelect from "@/components/ui/SettingsSelect.vue";
 import { POPOVER_EDGE } from "@/utils/popoverBounds";
 
 const props = defineProps<{
@@ -330,20 +343,82 @@ function categoryText(x: Pick<TodoItem, "category" | "customCategory">): string 
   return n.text ?? t(n.key);
 }
 
-// ---------------- 筛选（全部 / 我的 / 我创建 / 已归档） ----------------
+// ---------------- 视图与筛选（主视图：待我处理 / 全部任务；次级：我创建 / 阶段 / 待提测；已归档单独入口） ----------------
 
-/** 标签顺序固定为「全部 → 我的 → 我创建 → 已归档」（用户 2026-11-08）。 */
-const FILTERS: { key: TodoFilter; labelKey: string }[] = [
-  { key: "all", labelKey: "todo.filter.all" },
+/** 主视图标签（`mine`=待我处理、`all`=全部任务；`archived` 为独立入口）。 */
+const MAIN_VIEWS: { key: BoardMainView; labelKey: string }[] = [
   { key: "mine", labelKey: "todo.filter.mine" },
-  { key: "created", labelKey: "todo.filter.created" },
+  { key: "all", labelKey: "todo.filter.all" },
   { key: "archived", labelKey: "todo.filter.archived" },
 ];
+const STAGE_FILTER_ORDER: TodoStage[] = ["unclaimed", "doing", "blocked", "review", "done", "closed", "legacy_overdue"];
+const STAGE_FILTER_OPTIONS = computed(() => [
+  { value: "any" as const, label: t("todo.stageFilter.all") },
+  ...STAGE_FILTER_ORDER.map((s) => ({ value: s, label: t(TODO_STAGE_LABEL_KEY[s]) })),
+]);
+function onStageFilter(v: string | number) {
+  stageFilter.value = v === "any" ? "any" : (String(v) as TodoStage);
+}
 
-// 默认落在「我的」（用户 2026-09-29 需求汇总七：「默认选中关于我的 Tab」）；
-// 「我的」里没有任务时退回「全部」（用户 2026-11-08）。刻意**不持久化**：这是一次进入的
+// 默认落在「我的/待我处理」（用户 2026-09-29 需求汇总七：「默认选中关于我的 Tab」）；
+// 「我的」里没有任务时退回「全部/全部任务」（用户 2026-11-08）。刻意**不持久化**：这是一次进入的
 // 默认视野，不是用户设置的偏好；上一次手动切到哪一档不该决定这一次进来看见什么。
-const filter = ref<TodoFilter>("mine");
+const filter = ref<BoardMainView>("mine");
+/** 次级筛选：我创建的（原「我创建」页签迁移；与主视图正交）。 */
+const createdOnly = ref(false);
+/** 次级筛选：阶段投影（旧版任务按 todoStage 旧版投影匹配）。 */
+const stageFilter = ref<TodoStage | "any">("any");
+/** 次级筛选：本机「待提测」个人标记。 */
+const pendingOnly = ref(false);
+
+// ---------------- 本机个人「待提测」标记（仅当前用户/设备；不改变共享任务状态/通知/事件） ----------------
+const pendingShipMap = ref<PendingShipMap>(loadPendingShip());
+const pendingShipSet = computed(() => pendingShipIdsFor(pendingShipMap.value, myId.value, props.groupId ?? ""));
+function pendingShipOf(x: TodoItem): boolean {
+  return pendingShipSet.value.has(x.todoId);
+}
+/** 仅与当前用户相关的任务可标记：创建人/负责人/协作者/验收人；待接手按群成员资格。 */
+function canMarkPendingShip(x: TodoItem): boolean {
+  return !!myId.value && !!props.groupId && isTodoRelatedToMe(x, myId.value, { memberCanTake: currentGroupMember.value });
+}
+function togglePendingShipOf(x: TodoItem) {
+  if (!canMarkPendingShip(x) || !props.groupId) return;
+  const was = pendingShipOf(x);
+  const next = togglePendingShip(pendingShipMap.value, myId.value, props.groupId, x.todoId, Date.now());
+  pendingShipMap.value = next;
+  savePendingShip(next);
+  app.toast(t(was ? "todo.pendingShip.cleared" : "todo.pendingShip.marked"), "success");
+}
+// 同设备多窗口：沿用 localStorage 的同源 storage 事件刷新（不新建通用同步框架）。
+useEventListener(window, "storage", (e: StorageEvent) => {
+  if (e.key === TODO_PENDING_SHIP_KEY) pendingShipMap.value = loadPendingShip();
+});
+// 任务永久删除（其他端删除也会让本机折叠结果里消失）：仅当本群任务行**确实就绪**（非加载中/非读失败）
+// 时才清理本群指向已不存在任务的标记；群离线/成员或任务数据未加载时保留标记。
+watch(
+  [() => rowsState.value.status, todos, () => myId.value, () => props.groupId],
+  ([status]) => {
+    if (status !== "ready" || !props.groupId) return;
+    const existing = new Set(todos.value.map((x) => x.todoId));
+    const next = prunePendingShipForGroup(pendingShipMap.value, props.groupId, existing);
+    if (next !== pendingShipMap.value) {
+      pendingShipMap.value = next;
+      savePendingShip(next);
+    }
+  },
+  { immediate: true },
+);
+
+/** 阶段分组折叠（只看当前看板会话；默认全部展开；用户主动折叠后保留本次会话）。 */
+const collapsedGroups = ref<string[]>([]);
+function isGroupCollapsed(key: string): boolean {
+  return collapsedGroups.value.includes(key);
+}
+function toggleGroupCollapsed(key: string) {
+  collapsedGroups.value = isGroupCollapsed(key)
+    ? collapsedGroups.value.filter((k) => k !== key)
+    : [...collapsedGroups.value, key];
+}
 /**
  * 本次打开是否已经判过默认页签 —— 保证「只在打开时判一次」。
  *
@@ -448,15 +523,23 @@ function isCreatedByMe(x: TodoItem): boolean {
   return !!myId.value && x.creator === myId.value;
 }
 
-/** 活动任务按当前筛选（"已归档"分支不走这里）。 */
-const filteredActive = computed(() => {
-  if (filter.value === "mine") return activeTodos.value.filter(isAssignedToMe);
-  if (filter.value === "created") return activeTodos.value.filter(isCreatedByMe);
-  return activeTodos.value;
-});
+/** 活动任务按当前主视图 + 次级筛选过滤（已归档走 archivedTodos，不经过这里）。 */
+const filteredActive = computed(() =>
+  filterActiveBoardTodos(activeTodos.value, {
+    view: filter.value === "archived" ? "all" : filter.value,
+    createdOnly: createdOnly.value,
+    stage: stageFilter.value,
+    pendingOnly: pendingOnly.value,
+    pendingIds: pendingShipSet.value,
+    myId: myId.value,
+    memberCanTake: currentGroupMember.value,
+  }),
+);
 
 /** 按状态/阶段分组（空组不占位）——只对**筛选后的活动任务**分组；口径统一在 todoBoard.ts。 */
 const grouped = computed(() => groupActiveTodos(filteredActive.value, { taskRedesignEnabled: app.taskRedesignEnabled }));
+/** 折叠后的可见分组（折叠组不参与列表渲染 / 键盘上下选中 / 右栏回落）。 */
+const visibleGroups = computed(() => grouped.value.filter((g) => !isGroupCollapsed(g.key)));
 function archivedPill(x: TodoItem): string {
   return archivedBadge(x, { taskRedesignEnabled: app.taskRedesignEnabled }).pill;
 }
@@ -464,12 +547,13 @@ function archivedLabel(x: TodoItem): string {
   return t(archivedBadge(x, { taskRedesignEnabled: app.taskRedesignEnabled }).labelKey);
 }
 
-/** 各筛选项的条数（分段控件上的计数）。 */
-const counts = computed<Record<TodoFilter, number>>(() => ({
+/** 各视图/筛选的条数（主视图标签、次级筛选、归档入口上的计数）。 */
+const counts = computed(() => ({
   all: activeTodos.value.length,
   mine: activeTodos.value.filter(isAssignedToMe).length,
   created: activeTodos.value.filter(isCreatedByMe).length,
   archived: archivedTodos.value.length,
+  pendingShip: activeTodos.value.filter((x) => pendingShipSet.value.has(x.todoId)).length,
 }));
 
 /**
@@ -659,17 +743,23 @@ function rowTimeText(x: TodoItem) {
 function canChangeStatus(x: TodoItem): boolean {
   return canUpdateTodo(x, myId.value, groupCreator.value, false, groupAdmins.value, myMembership.value);
 }
-/** 行内快捷「完成」：有验收人的新模型任务必须走验收流程，不给这个绕过入口。 */
-function canQuickComplete(x: TodoItem): boolean {
-  return (
-    canChangeStatus(x) &&
-    !isTodoTerminalStatus(x.status) &&
-    !(
-      x.model === "v2" &&
-      (x.reviewerIds.length > 0 ||
-        !["doing", "unclaimed"].includes(todoStage(x)))
-    )
-  );
+/** 行内阶段主动作：复用 `todoActionPermissions`（与详情/后端同一套判据）；不再给单一「完成勾号」。
+ *  旧版任务保留直接完成，但文案明确为「完成任务」（见 todoBoardView.rowQuickAction）。 */
+function rowActionOf(x: TodoItem) {
+  if (x.model === "v2") {
+    return rowQuickAction(x, { perms: actionPermsOf(x), legacyCanChangeStatus: false });
+  }
+  return rowQuickAction(x, { perms: null, legacyCanChangeStatus: canChangeStatus(x) });
+}
+/** 执行行内动作：需要原因/改派的动作（decide）走统一原因框；其余直接走 performAction。 */
+function runRowAction(x: TodoItem) {
+  const a = rowActionOf(x);
+  if (!a) return;
+  if (a.action === "decide") {
+    requestActionFor(x, "decide");
+    return;
+  }
+  void performAction(x, a.action, "");
 }
 /** 「我是不是本群成员」—— 删除已归档那一条窄档的判据（后端 `MemberLane.is_member` 的镜像）。 */
 const myMembership = computed(() => !!myId.value && groupMembers.value.includes(myId.value));
@@ -820,8 +910,10 @@ function closeActionPrompt() {
   if (!actionBusy.value) actionPrompt.value = null;
 }
 function requestDetailAction(action: string) {
-  const x = detailItem.value;
-  if (!x) return;
+  if (detailItem.value) requestActionFor(detailItem.value, action);
+}
+/** 行内与详情共用的动作入口：需要原因/改派说明的弹原因框，其余直接 performAction。 */
+function requestActionFor(x: TodoItem, action: string) {
   if (action === "block" || action === "reject" || action === "close") {
     actionPrompt.value = {
       todo: x,
@@ -1073,6 +1165,10 @@ function focusTodo(id: string, mode: "detail" | "highlight" = "detail") {
   }
   pendingFocus = null;
   filter.value = isEffectivelyArchived(x) ? "archived" : "all";
+  // 定向跳转必须先清掉次级筛选，否则目标任务可能被「我创建/阶段/待提测」隐藏。
+  createdOnly.value = false;
+  stageFilter.value = "any";
+  pendingOnly.value = false;
   // 定向跳转是"用户已经指明了要看哪一屏"，不是默认视野 ⇒ 锁住，别让随后落定的默认页签把它拽回去。
   filterSettled.value = true;
   if (mode === "highlight") {
@@ -1195,7 +1291,7 @@ const paneCode = computed(() =>
  * 迟早会出现"右栏跟的是筛选前那条、左列高亮的是筛选后那条"（用户 2026-11-08 报的就是这个）。
  */
 const visibleTodos = computed(() =>
-  filter.value === "archived" ? archivedTodos.value : grouped.value.flatMap((g) => g.items),
+  filter.value === "archived" ? archivedTodos.value : visibleGroups.value.flatMap((g) => g.items),
 );
 /** 右栏当前那条是否还在左列里 —— 不在就是"右边有内容、左边没有对应行"，必须当场纠正。 */
 const selectedInView = computed(
@@ -2212,9 +2308,6 @@ async function claim(item: TodoItem) {
   }
 }
 
-async function completeTodo(x: TodoItem) {
-  await setStatus(x, "done");
-}
 /** 完成之后**手动**归档（用户 2026-09-17）：显式 `archived=true`。
  *  `archived` 不是 status 字段，所以单独一条（成功后同样关掉详情）。 */
 async function archiveTodo(x: TodoItem) {
@@ -2256,6 +2349,12 @@ async function confirmDelete() {
   try {
     await chat.updateTodo(props.groupId, x, { deleted: true });
     app.toast(t("todo.removeDone"), "success");
+    // 任务永久删除：清掉本机「待提测」标记里这一条。
+    const nextShip = prunePendingShipForTodo(pendingShipMap.value, props.groupId, x.todoId);
+    if (nextShip !== pendingShipMap.value) {
+      pendingShipMap.value = nextShip;
+      savePendingShip(nextShip);
+    }
     if (detailId.value === x.todoId) closeDetail();
   } catch (e) {
     app.toastError(e, t("todo.removeFail"));
@@ -2279,6 +2378,9 @@ watch(
       closeRowMenu();
       for (const k of keys) if (k) preview.closeIfFrom(k);
       filter.value = "mine";
+      createdOnly.value = false;
+      stageFilter.value = "any";
+      pendingOnly.value = false;
       filterSettled.value = false;
     }
   },
@@ -2439,17 +2541,18 @@ onBeforeUnmount(() => {
     <!-- 群任务帮助：左列头部与页签之间（滚动区外），首次自动展开；不进入 onListKeydown 作用域。 -->
     <GroupTasksHelp v-if="helpOpen" :auto-focus="helpFocusOnOpen" @close="closeHelp()" />
 
-    <!-- 工具行：标签页（全部 / 我的 / 我创建 / 已归档）。
+    <!-- 工具行：主视图（待我处理 / 全部任务）+ 已归档入口；次级筛选在下一行。
+         旧「全部 / 我的 / 我创建 / 已归档」语义迁移：我的→待我处理；全部→全部任务；
+         我创建→全部任务+「我创建的」次级筛选；已归档→独立入口（见 todoBoardView.legacyFilterMapping）。
          画板形态是**底边下划线**，与行内的状态胶囊区分开：标签页表达"当前视图"，
-         胶囊表达"这条任务的状态"，两者不再共用同一种实底块。
-         选中 ≠ 行 hover：选中只有主色文字 + 下划线，行 hover 仍是中性 tint。 -->
+         胶囊表达"这条任务的状态"，两者不再共用同一种实底块。 -->
     <div
       v-if="todos.length"
       class="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--gosslan-divider)] px-[var(--gosslan-scroll-inset)]"
       role="tablist"
     >
       <button
-        v-for="f in FILTERS"
+        v-for="f in MAIN_VIEWS"
         :key="f.key"
         type="button"
         role="tab"
@@ -2462,10 +2565,9 @@ onBeforeUnmount(() => {
         @click="filter = f.key"
       >
         {{ t(f.labelKey) }}
-        <span
-          v-if="counts[f.key] !== undefined"
-          class="ml-1 text-caption tabular-nums font-normal"
-        >{{ counts[f.key] }}</span>
+        <span class="ml-1 text-caption tabular-nums font-normal">{{
+          f.key === "mine" ? counts.mine : f.key === "all" ? counts.all : counts.archived
+        }}</span>
         <!-- 下划线必须留在**内容盒内**（`bottom-0`，不再是 `-bottom-px`）：越出 1px 就会被
              `overflow-x-auto` 隐含的 `overflow-y: auto` 记成纵向溢出，页签上长出 8px 竖滚动条
              （用户 2026-11-08 截图，探针实测 barW=8 / vOver=1）。 -->
@@ -2474,6 +2576,59 @@ onBeforeUnmount(() => {
           class="absolute inset-x-1 bottom-0 h-0.5 rounded-full bg-current"
           aria-hidden="true"
         ></span>
+      </button>
+    </div>
+
+    <!-- 次级筛选行（仅活动视图：待我处理 / 全部任务）：我创建的 / 阶段 / 本机「待提测」。
+         不改变任务状态、共享流程分组或待处理计数；空态由列表区按筛选条件给出。 -->
+    <div
+      v-if="todos.length && filter !== 'archived'"
+      data-board-filters
+      class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--gosslan-divider)] px-[var(--gosslan-scroll-inset)] py-1.5"
+    >
+      <button
+        type="button"
+        data-filter-created
+        class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center rounded-full px-2 text-caption transition"
+        :class="createdOnly
+          ? 'bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
+          : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
+        :aria-pressed="createdOnly"
+        @click="createdOnly = !createdOnly"
+      >
+        {{ t("todo.filter.created") }}
+        <span class="ml-1 tabular-nums">{{ counts.created }}</span>
+      </button>
+      <div class="flex shrink-0 items-center gap-1 text-caption text-[var(--gosslan-text-2)]">
+        <span>{{ t("todo.stageFilter.label") }}</span>
+        <SettingsSelect
+          :model-value="stageFilter"
+          :options="STAGE_FILTER_OPTIONS"
+          :select-label="t('todo.stageFilter.label')"
+          trigger-class="h-8 px-2 text-caption"
+          @update:model-value="onStageFilter"
+        />
+      </div>
+      <button
+        type="button"
+        data-filter-pending
+        class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-2 text-caption transition"
+        :class="pendingOnly
+          ? 'bg-[var(--gosslan-warning-soft)] font-medium text-[var(--gosslan-warning-text-ink)]'
+          : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
+        :aria-pressed="pendingOnly"
+        :title="t('todo.pendingShip.filterTitle')"
+        @click="pendingOnly = !pendingOnly"
+      >
+        <span
+          aria-hidden="true"
+          class="inline-flex h-3.5 w-3.5 items-center justify-center rounded-[var(--gosslan-radius-sm)] border"
+          :class="pendingOnly ? 'border-current' : 'border-[var(--gosslan-text-2)]'"
+        >
+          <Icon v-if="pendingOnly" name="check" class="h-2.5 w-2.5" />
+        </span>
+        {{ t("todo.pendingShip.filter") }}
+        <span class="tabular-nums">{{ counts.pendingShip }}</span>
       </button>
     </div>
 
@@ -2498,7 +2653,13 @@ onBeforeUnmount(() => {
       <StateBlock
         v-else-if="shownCount === 0 && !draft"
         kind="empty"
-        :title="filter === 'archived' ? t('todo.archivedEmpty') : filter === 'all' ? t('todo.empty') : t('todo.filterEmpty')"
+        :title="filter === 'archived'
+          ? t('todo.archivedEmpty')
+          : pendingOnly
+            ? t('todo.pendingShip.empty')
+            : filter === 'all' && !createdOnly && stageFilter === 'any'
+              ? t('todo.empty')
+              : t('todo.filterEmpty')"
       />
 
       <!-- 列表卡片：给条目一个**独立的面** —— 此前行是透明的、直接坐在窗口底色上，看起来
@@ -2605,15 +2766,29 @@ onBeforeUnmount(() => {
 
       <!-- 活动任务：按状态分组（空组不占位） -->
       <template v-else>
-        <div v-for="g in grouped" :key="g.key">
+        <div v-for="g in grouped" :key="g.key" :data-group-key="g.key">
           <!-- 分组小标题：带底色的条（分组之间一眼分得开，也给白底卡片一个"分节"观感）。
-               左缘与下面每一行画同一道状态色条 ⇒ 整节从上到下是同一个颜色，扫一眼就分组。 -->
-          <div class="relative flex items-center gap-1.5 bg-[var(--gosslan-bg)] px-3 py-1.5">
+               2026-12-15：改为可访问的折叠按钮（aria-expanded；Enter/Space 原生可用）。
+               计数不随折叠隐藏；折叠状态只保留在当前看板会话（组件内存，默认全展开）。 -->
+          <button
+            type="button"
+            class="relative flex w-full items-center gap-1.5 bg-[var(--gosslan-bg)] px-3 py-1.5 text-left"
+            :data-group-toggle="g.key"
+            :aria-expanded="!isGroupCollapsed(g.key)"
+            :title="isGroupCollapsed(g.key) ? t('todo.groupExpand') : t('todo.groupCollapse')"
+            @click="toggleGroupCollapsed(g.key)"
+          >
             <span
               class="absolute inset-y-0 left-0 w-0.5"
               :class="TODO_STATUS_BAR[g.tone]"
               aria-hidden="true"
             ></span>
+            <Icon
+              :name="isGroupCollapsed(g.key) ? 'chevron-right' : 'chevron-down'"
+              class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]"
+              :stroke-width="2"
+              aria-hidden="true"
+            />
             <Icon
               :name="g.icon as any"
               class="h-4 w-4 shrink-0"
@@ -2621,13 +2796,11 @@ onBeforeUnmount(() => {
               :stroke-width="1.9"
             />
             <span class="text-meta font-medium text-[var(--gosslan-text)]">{{ t(g.labelKey) }}</span>
-            <!-- 只读计数（用户 2026-11-04 #3）：此前这一格只是一个裸数字，与上面筛选胶囊里的
-                 计数长得一模一样，被当成"点它就切分组"。现在写成「共 N 条」，且这一整条
-                 是纯文本（不是按钮、没有 hover / 焦点）—— 分组本身只随任务状态变化。 -->
             <span class="select-none text-caption tabular-nums text-[var(--gosslan-text-2)]">{{ t("todo.groupCount", { n: g.items.length }) }}</span>
-          </div>
+          </button>
 
-          <!-- 任务行：固定编号 + 标题/元信息（点开详情）+ 状态 + 快捷完成 -->
+          <!-- 任务行：固定编号 + 标题/元信息（点开详情）+ 状态 + 阶段动作；折叠组不渲染行 -->
+          <template v-if="!isGroupCollapsed(g.key)">
           <motion.div
             v-for="x in g.items"
             :key="x.todoId"
@@ -2800,17 +2973,48 @@ onBeforeUnmount(() => {
               <!-- 菜单不在这里：它 Teleport 到 body（被卡片 overflow-hidden 与滚动容器
                    两层裁过，见脚本里 `openRowMenu` 上方的注释）-->
             </div>
-            <!-- 快捷「完成」：待办清单最高频的动作，留在行内（飞书/钉钉同做法）。
-                 完成后任务仍留在列表（只换分组），不会"点错就丢"。 -->
+            <!-- 本机个人「待提测」标记（仅当前用户/设备可见；不改变共享状态/通知/待处理计数）。
+                 轻量勾选按钮：未勾显示「标记待提测」，已勾显示「待提测」可一键撤销。 -->
             <button
-              v-if="canQuickComplete(x)"
+              v-if="canMarkPendingShip(x)"
               type="button"
-              class="tap-safe tap-safe-x flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-success-soft)] hover:text-[var(--gosslan-success-ink)]"
-              :title="t('todo.complete')"
-              :aria-label="t('todo.complete')"
-              @click.stop="completeTodo(x)"
+              data-todo-pending-ship
+              class="tap-safe tap-safe-x inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-caption transition"
+              :class="pendingShipOf(x)
+                ? 'bg-[var(--gosslan-warning-soft)] font-medium text-[var(--gosslan-warning-text-ink)]'
+                : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
+              :aria-pressed="pendingShipOf(x)"
+              :aria-label="pendingShipOf(x)
+                ? t('todo.pendingShip.onAria', { title: x.title })
+                : t('todo.pendingShip.offAria', { title: x.title })"
+              :title="pendingShipOf(x) ? t('todo.pendingShip.onTitle') : t('todo.pendingShip.offTitle')"
+              @click.stop="togglePendingShipOf(x)"
             >
-              <Icon name="check" class="h-4 w-4" />
+              <span
+                aria-hidden="true"
+                class="inline-flex h-3.5 w-3.5 items-center justify-center rounded-[var(--gosslan-radius-sm)] border"
+                :class="pendingShipOf(x) ? 'border-current' : 'border-[var(--gosslan-text-2)]'"
+              >
+                <Icon v-if="pendingShipOf(x)" name="check" class="h-2.5 w-2.5" />
+              </span>
+              <span>{{ pendingShipOf(x) ? t("todo.pendingShip.on") : t("todo.pendingShip.off") }}</span>
+            </button>
+            <!-- 行内阶段主动作（取代单一「完成勾号」）：按阶段/权限显示 接手 / 提交验收 / 通过 / 处理决定 / 完成；
+                 旧版任务显示「完成任务」。无权/终态/归档不渲染（不出现点了必失败的按钮）。 -->
+            <button
+              v-if="rowActionOf(x)"
+              type="button"
+              data-todo-row-action
+              class="tap-safe tap-safe-x inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium transition"
+              :class="rowActionOf(x)!.tone === 'primary'
+                ? 'bg-[var(--gosslan-primary)] text-[var(--gosslan-on-primary)] hover:opacity-90'
+                : 'bg-[var(--gosslan-success-solid)] text-[var(--gosslan-on-primary)] hover:opacity-90'"
+              :title="t(rowActionOf(x)!.labelKey)"
+              :aria-label="`${t(rowActionOf(x)!.labelKey)}: ${x.title}`"
+              @click.stop="runRowAction(x)"
+            >
+              <Icon :name="rowActionOf(x)!.icon as any" class="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{{ t(rowActionOf(x)!.labelKey) }}</span>
             </button>
             <!-- 「更多」次级菜单（用户 2026-11-05 #1/#2）：归档原先与 ✓完成 是行尾两枚
                  同尺寸同色的圆钮。完成后那一行落到「已完成」分组，同一坐标上换成归档 ——
@@ -2833,6 +3037,7 @@ onBeforeUnmount(() => {
               <Icon name="more-horizontal" class="h-4 w-4" />
             </button>
           </motion.div>
+          </template>
         </div>
       </template>
       </div>

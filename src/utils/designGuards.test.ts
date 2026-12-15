@@ -9595,10 +9595,9 @@ test("PG-02 反例自证：抽掉工具行的内距必须红", () => {
   const board = readFileSync(join(PG_SRC, "components", "GroupTasksBoard.vue"), "utf8");
   const panel = readFileSync(join(PG_SRC, "components", "GroupTasksPanel.vue"), "utf8");
   const modal = readFileSync(join(PG_SRC, "components", "BaseModal.vue"), "utf8");
-  const broken = board.replace(
-    "flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--gosslan-divider)] px-[var(--gosslan-scroll-inset)]",
-    "flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--gosslan-divider)]",
-  );
+  // 2026-12-15 工具区拆成两行（主视图标签 + 次级筛选），两行都必须常驻 inset ⇒
+  // 反例把看板里的 inset 全部抽掉（否则另一行仍带着 inset，判据读不到缺口）。
+  const broken = board.replaceAll("px-[var(--gosslan-scroll-inset)]", "");
   assert.notEqual(broken, board, "fixture 没替换成功 ⇒ 这条在测空气");
   assert.match(pageInsetProblems(broken, panel, modal).join("\n"), /工具行/, "必须指出错位");
 });
