@@ -44,7 +44,7 @@ function rec(payload: Record<string, unknown>, sender = "bob"): MessageRecord {
     receiver_id: "g1",
     kind: "todo_update",
     content: JSON.stringify({ todo_id: "t1", title: "写周报", assignees: ["bob"], creator: "alice", status: "doing", ...payload }),
-    ts: Date.now(),
+    ts: 1_760_000_000_000,
     seq: 1,
     status: "delivered",
   };

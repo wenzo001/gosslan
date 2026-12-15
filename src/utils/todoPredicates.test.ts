@@ -5,6 +5,7 @@ import { openTodosForMe } from "./todos.ts";
 import { makeTodo } from "./testFixtures/todo.ts";
 
 const t = (over: Parameters<typeof makeTodo>[0] = {}) => makeTodo({ creator: "creator", ownerId: "owner", ...over });
+const NOW = new Date(2026, 0, 15, 12, 0, 0).getTime();
 
 test("B2 isTodoRelatedToMe：creator/owner/assignee/reviewer 命中；待接手需显式 memberCanTake", () => {
   const plain = t();
@@ -26,9 +27,9 @@ test("B2 openTodosForMe：默认口径不变；memberCanTake=true 且成员群�
   const unclaimed = makeTodo({ todoId: "u", status: "todo", ownerId: null, creator: "someone" });
   const initial = [unclaimed];
   assert.equal(openTodosForMe(initial, "member").length, 0);
-  assert.equal(openTodosForMe(initial, "member", Date.now(), { memberCanTake: true }).length, 1);
-  assert.equal(openTodosForMe(initial, "someone", Date.now(), { memberCanTake: true }).length, 1);
-  assert.equal(openTodosForMe(initial, "", Date.now(), { memberCanTake: true }).length, 0);
+  assert.equal(openTodosForMe(initial, "member", NOW, { memberCanTake: true }).length, 1);
+  assert.equal(openTodosForMe(initial, "someone", NOW, { memberCanTake: true }).length, 1);
+  assert.equal(openTodosForMe(initial, "", NOW, { memberCanTake: true }).length, 0);
 });
 
 test("B2 isTodoCanTakeInGroup / isTodoBoardMine", () => {
@@ -47,7 +48,7 @@ test("B2 看板谓词与 openTodosForMe 成员口径数量一致（同群同任�
     makeTodo({ todoId: "d", model: "", status: "todo", ownerId: null, creator: "x" }),
   ];
   const board = items.filter((x) => isTodoBoardMine(x, "m1", { memberCanTake: true })).length;
-  const store = openTodosForMe(items, "m1", Date.now(), { memberCanTake: true }).length;
+  const store = openTodosForMe(items, "m1", NOW, { memberCanTake: true }).length;
   assert.equal(board, store);
   assert.equal(board, 3);
 });

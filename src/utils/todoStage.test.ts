@@ -94,7 +94,7 @@ test("我的责任：创建者/主负责人/协作人/验收人的优先级", ()
 });
 
 test("逾期只看本机日历日 + 非终态", () => {
-  const now = Date.now();
+  const now = new Date(2026, 0, 15, 12, 0, 0).getTime();
   const today = localToday(now);
   assert.equal(todoIsOverdue({ status: "doing", dueAt: "2000-01-01" }, now), true);
   assert.equal(todoIsOverdue({ status: "doing", dueAt: "2999-01-01" }, now), false);
