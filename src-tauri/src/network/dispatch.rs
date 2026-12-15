@@ -198,6 +198,7 @@ mod tests {
             ts: 0,
             seq: 0,
             lang: None,
+            delivery_origin: None,
         };
         assert_eq!(message_priority(&msg), MessagePriority::Normal);
     }
@@ -240,6 +241,8 @@ mod tests {
             ts: 0,
             encrypted: false,
             seq: 0,
+            delivery_origin: None,
+            origin_sig: None,
         };
         let msg = Message::Gossip { envelope: env };
         assert_eq!(message_priority(&msg), MessagePriority::Low);
@@ -276,6 +279,7 @@ mod tests {
             ts: 0,
             seq: 0,
             lang: None,
+            delivery_origin: None,
         }
     }
     fn make_file_accept() -> Message {

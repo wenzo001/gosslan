@@ -198,6 +198,8 @@ mod tests {
             seq: 1,
             encrypted: true,
             target: None,
+            delivery_origin: None,
+            origin_sig: None,
         }
     }
 

@@ -54,6 +54,7 @@ fn reseal_for_send(state: &AppState, msg: Message) -> Message {
         ts,
         seq,
         lang,
+        delivery_origin,
     } = msg
     else {
         return msg;
@@ -68,6 +69,7 @@ fn reseal_for_send(state: &AppState, msg: Message) -> Message {
             ts,
             seq,
             lang,
+            delivery_origin,
         };
     }
     let (plaintext, from_db) = {
@@ -103,7 +105,8 @@ fn reseal_for_send(state: &AppState, msg: Message) -> Message {
         kind,
         ts,
         seq,
-        // 重封只换密文，消息的元数据（含显式语言）必须原样保留。
+        // 重封只换密文，消息的元数据（含显式语言与 B5 来源位）必须原样保留。
         lang,
+        delivery_origin,
     }
 }

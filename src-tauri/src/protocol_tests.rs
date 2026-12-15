@@ -500,6 +500,8 @@ mod tests {
             seq: 1,
             encrypted: true,
             target: None,
+          delivery_origin: None,
+          origin_sig: None,
         }
     }
 
@@ -2209,6 +2211,7 @@ mod tests {
             ts: 1,
             seq: 1,
             lang: None,
+            delivery_origin: None,
         };
         assert!(!serde_json::to_string(&msg).unwrap().contains("\"lang\""));
     }
@@ -2410,5 +2413,79 @@ mod tests {
         let v = serde_json::json!({ "not_id": 1 });
         assert!(bot_mark_from_value(Some(&v)).is_none(), "缺 id 不许当成机器人");
         assert!(bot_mark_from_value(None).is_none());
+    }
+
+    /// B5：来源位（live/replay）经独立 origin_sig 认证；缺省不当 live、篡改/伪造不认；
+    /// 改写来源位（outbox 补发）不改 message_id / 旧 sender_sig。
+    #[test]
+    fn b5_envelope_delivery_origin_is_authenticated() {
+        let id = Identity::generate();
+        let mut e = env();
+        e.sender_id = "dev-a".into();
+        e.sender_ed25519 = id.ed25519_public_b64();
+        assert_eq!(e.verified_delivery_origin(), None, "缺省不许推断为 live");
+        assert_eq!(e.trusted_delivery_label(), None);
+
+        e.set_delivery_origin(&id, DeliveryOrigin::Live);
+        assert_eq!(e.verified_delivery_origin(), Some(DeliveryOrigin::Live));
+        assert_eq!(e.trusted_delivery_label(), Some("live"));
+
+        // outbox 补发：改写为 replay，message_id 与旧 sender_sig 不变，新 origin_sig 可验。
+        let (mid, sig) = (e.message_id.clone(), e.sender_sig.clone());
+        e.set_delivery_origin(&id, DeliveryOrigin::Replay);
+        assert_eq!(e.message_id, mid, "改写来源位不得改变 message_id");
+        assert_eq!(e.sender_sig, sig, "旧签名材料不含来源位，sender_sig 必须不变");
+        assert_eq!(e.trusted_delivery_label(), Some("backfill"));
+
+        // 篡改来源位：origin_sig 验不过 ⇒ 不信任（回退 None，不当 live）
+        let mut tampered = e.clone();
+        tampered.delivery_origin = Some(DeliveryOrigin::Live);
+        assert_eq!(tampered.verified_delivery_origin(), None);
+        // 他人私钥签的 origin_sig 不认
+        let other = Identity::generate();
+        let mut forged = env();
+        forged.sender_id = "dev-a".into();
+        forged.sender_ed25519 = id.ed25519_public_b64();
+        forged.set_delivery_origin(&other, DeliveryOrigin::Live);
+        assert_eq!(forged.verified_delivery_origin(), None);
+    }
+
+    /// B5：线上兼容证据 —— 旧 ChatMessage/信封 JSON 可解析（缺省 None）；新字段不破坏旧端
+    /// 反序列化（旧端镜像结构忽略未知键）；None 不写键（旧端帧同形）。
+    #[test]
+    fn b5_delivery_origin_wire_serde_and_legacy_compat() {
+        let old_json = r#"{"type":"chat_message","msg_id":"m","from":"a","to":"b","kind":"text","content":"hi","ts":1,"seq":1}"#;
+        match serde_json::from_str::<Message>(old_json).unwrap() {
+            Message::ChatMessage { delivery_origin, .. } => {
+                assert_eq!(delivery_origin, None, "旧帧缺省不得推断为 live")
+            }
+            other => panic!("旧帧解析类型变了：{other:?}"),
+        }
+        let new_json = r#"{"type":"chat_message","msg_id":"m","from":"a","to":"b","kind":"text","content":"hi","ts":1,"seq":1,"delivery_origin":"replay"}"#;
+        match serde_json::from_str::<Message>(new_json).unwrap() {
+            Message::ChatMessage { delivery_origin, .. } => {
+                assert_eq!(delivery_origin, Some(DeliveryOrigin::Replay))
+            }
+            other => panic!("新帧解析类型变了：{other:?}"),
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyMessage {
+            ChatMessage { msg_id: String },
+        }
+        match serde_json::from_str::<LegacyMessage>(new_json).expect("旧端须忽略未知字段") {
+            LegacyMessage::ChatMessage { msg_id } => assert_eq!(msg_id, "m"),
+        }
+        // 信封：旧 JSON（无来源键）可解析为 None；None 时序列化不出现新键。
+        let old_env = env();
+        let mut v = serde_json::to_value(&old_env).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("delivery_origin");
+        obj.remove("origin_sig");
+        let back: GossipEnvelope = serde_json::from_value(v).expect("旧信封 JSON 必须可解析");
+        assert_eq!(back.delivery_origin, None);
+        assert_eq!(back.verified_delivery_origin(), None);
+        let out = serde_json::to_string(&back).unwrap();
+        assert!(!out.contains("delivery_origin") && !out.contains("origin_sig"), "缺省不得写新键");
     }
 }

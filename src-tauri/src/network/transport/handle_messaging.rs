@@ -110,6 +110,7 @@ async fn handle_messaging_arm(state: &Arc<AppState>, peer_id: &str, msg: Message
             ts: _ts,
             seq,
             lang,
+            delivery_origin,
         } => {
             if from != peer_id {
                 return;
@@ -312,7 +313,15 @@ async fn handle_messaging_arm(state: &Arc<AppState>, peer_id: &str, msg: Message
                 return;
             }
             if announced_on(&inserted) {
-                let _ = state.app.emit("message-received", &out_rec);
+                // B5：直连帧的 delivery_origin（缺省/重放 ⇒ backfill，live ⇒ live）。
+                let delivery_label = match delivery_origin {
+                    Some(crate::protocol::DeliveryOrigin::Live) => crate::state::MESSAGE_DELIVERY_LIVE,
+                    _ => crate::state::MESSAGE_DELIVERY_BACKFILL,
+                };
+                let _ = state.app.emit(
+                    "message-received",
+                    &crate::state::DeliveredMessageEvent { record: &out_rec, delivery: delivery_label },
+                );
                 // 代码消息的显式语言：先推进本机 LWW 表，再通知前端（顺序保证先消息后渲染）。
                 // 老发送方不带 lang ⇒ 归一化为 None ⇒ 什么都不做（接收端按内容自动识别）。
                 let render_lang = crate::protocol::normalize_render_lang(lang.as_deref());

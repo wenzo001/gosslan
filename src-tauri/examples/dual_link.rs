@@ -156,6 +156,7 @@ async fn send_chat<W: AsyncWrite + Unpin>(
         ts: now_ms(),
         seq,
         lang: None,
+        delivery_origin: None,
     };
     write_msg(w, &msg)
         .await

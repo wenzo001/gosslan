@@ -440,6 +440,8 @@ pub(crate) async fn send_group_payload(
         // 与既有协议语义保持一致。
         env.compute_message_id();
         env.sender_sig = s.identity.sign_b64(&env.signing_bytes());
+        // B5：群消息首次发送标 live（写入 group_outbox 的行在补发时会改写成 replay）。
+        env.set_delivery_origin(&s.identity, crate::protocol::DeliveryOrigin::Live);
         env
     };
     // 信封 encrypted 默认 true（build_envelope 内置），无需改写

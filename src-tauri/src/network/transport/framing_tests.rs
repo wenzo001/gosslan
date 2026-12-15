@@ -106,6 +106,7 @@
             ts: 1,
             seq: 1,
             lang: None,
+          delivery_origin: None,
         };
         let err = write_frame(&mut aw, &msg)
             .await

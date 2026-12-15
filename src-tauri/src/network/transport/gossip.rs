@@ -1763,6 +1763,8 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                 );
             }
             if let Some(pt) = plaintext {
+                // B5：来源位（经 origin_sig 验签；缺省/篡改 ⇒ None，按旧口径）。
+                let delivery_label = env.trusted_delivery_label();
                 let crate::protocol::GossipPlaintext {
                     kind,
                     content,
@@ -2342,6 +2344,7 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                             record: &out_rec,
                             mention_ids: mentions.as_deref(),
                             mention_targets: mention_targets.as_deref(),
+                            delivery: delivery_label,
                         },
                     );
                     // 代码消息的显式语言：先推进本机 LWW 表，再通知前端（顺序保证前端

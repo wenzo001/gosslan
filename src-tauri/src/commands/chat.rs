@@ -956,6 +956,8 @@ pub async fn send_message(
     // 兜底），直连场景不再全网广播（消除广播放大）。target 参与 signing_bytes，必须重签。
     env.target = Some(friend_id.clone());
     env.sender_sig = s.identity.sign_b64(&env.signing_bytes());
+    // B5：单聊首次发送标 live（outbox 直连/跨跳补发会改写为 replay）。
+    env.set_delivery_origin(&s.identity, crate::protocol::DeliveryOrigin::Live);
 
     // 本地落库（明文）
     // 初始状态 = "sending"：消息刚写库、正在入发送队列。
@@ -991,6 +993,8 @@ pub async fn send_message(
         ts,
         seq,
         lang: lang.clone(),
+        // 直连队列帧只会在 outbox 补发时发出（届时 flush 显式改写为 Replay）；此处不给 live。
+        delivery_origin: None,
     };
     // Block 2：队列行同时存**直连帧**与**跨跳信封**。
     // 只用直连帧的话，没有直连链路时（现场：手机—Windows—Mac）这一行永远补发不出去；
@@ -1315,6 +1319,8 @@ pub async fn resend_message(
     env.message_id = msg_id.clone();
     env.target = Some(peer.clone());
     env.sender_sig = s.identity.sign_b64(&env.signing_bytes());
+    // B5：手动重发属于 replay。
+    env.set_delivery_origin(&s.identity, crate::protocol::DeliveryOrigin::Replay);
 
     let queued = Message::ChatMessage {
         msg_id: msg_id.clone(),
@@ -1326,6 +1332,7 @@ pub async fn resend_message(
         seq,
         // 重发沿用库里的渲染状态：语言已经活在 `message_render`，这里不重新发明。
         lang: stored_lang,
+        delivery_origin: None,
     };
     let payload = serde_json::to_string(&queued).map_err(|e| e.to_string())?;
 

@@ -421,6 +421,9 @@ pub struct IncomingMessage<'a> {
     /// @ 的落点（#122：群里同名两个人要分得开）。与 `mention_ids` 同样三态：
     /// `None` = 对端版本不认识这个字段 ⇒ 呈现层退回按昵称判（只能更准，不许变暗）。
     pub mention_targets: Option<&'a [crate::protocol::MentionTarget]>,
+    /// B5：传输来源标签（\`live\` / \`backfill\`）；缺省（旧发送方/无来源位）时不写这个键。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<&'static str>,
 }
 
 /// B5：`message-received` 的投递来源标记（**只随本机事件传递**，不落库、不进协议/加密载荷）。
@@ -3936,6 +3939,7 @@ mod tests {
         };
         let ids = vec!["dev-b".to_string()];
         let with: serde_json::Value = serde_json::to_value(IncomingMessage {
+            delivery: None,
             record: &rec,
             mention_ids: Some(&ids),
             mention_targets: None,
@@ -3951,6 +3955,7 @@ mod tests {
         // None ⇒ `null` 而不是把键省掉：前端两种都当"不知道"，但这条要写在类型上，
         // 键在不在不该靠序列化器的默认行为猜。
         let none: serde_json::Value = serde_json::to_value(IncomingMessage {
+            delivery: None,
             record: &rec,
             mention_ids: None,
             mention_targets: None,

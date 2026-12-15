@@ -118,6 +118,9 @@ pub async fn flush_outbox_via_relay(state: &AppState, peer_id: &str) {
             crate::protocol::DeferredSend::Unsupported => continue,
             crate::protocol::DeferredSend::Send => {}
         }
+        let mut envelope = envelope;
+        // B5：跨跳补发是重放路径 ⇒ 改写来源位并重签 origin_sig（message_id/sender_sig 不变）。
+        envelope.set_delivery_origin(&state.identity, crate::protocol::DeliveryOrigin::Replay);
         broadcast_gossip(state, envelope).await;
         // 一行读数：跨跳到底试过几次、试的哪条（今天缺的就是这个）
         state.logger.info(
@@ -169,7 +172,7 @@ pub async fn flush_outbox(state: &AppState, peer_id: &str) {
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
             db::message_gating(&dbc, &msg_id).unwrap_or_default()
         };
-        let msg = match parse_outbox_payload(&payload) {
+        let mut msg = match parse_outbox_payload(&payload) {
             Some(p) => p.direct,
             None => {
                 // 坏载荷永远发不出去；不删行，交给清扫器按超时落 failed（行还在 = 可见）。
@@ -246,6 +249,10 @@ pub async fn flush_outbox(state: &AppState, peer_id: &str) {
             }
             crate::protocol::DeferredSend::Send => {}
         }
+        // B5：从 outbox 队列发出的直连帧显式标 replay（不改 payload/msg_id）。
+        if let Message::ChatMessage { delivery_origin, .. } = &mut msg {
+            *delivery_origin = Some(crate::protocol::DeliveryOrigin::Replay);
+        }
         let msg = reseal_for_send(state, msg);
         if let Err(e) = try_send(state, peer_id, &msg).await {
             if log_throttled("outbox_resend_fail", 30_000) {
@@ -281,7 +288,7 @@ pub async fn flush_group_outbox(state: &AppState, peer_id: &str) {
         }
     };
     for (id, payload) in pending {
-        let envelope = match serde_json::from_str::<Message>(&payload) {
+        let mut envelope = match serde_json::from_str::<Message>(&payload) {
             Ok(Message::Gossip { envelope }) => envelope,
             Ok(_) => {
                 state.logger.error(
@@ -301,6 +308,8 @@ pub async fn flush_group_outbox(state: &AppState, peer_id: &str) {
                 continue;
             }
         };
+        // B5：群补发是重放路径 ⇒ 改写来源位并重签 origin_sig。
+        envelope.set_delivery_origin(&state.identity, crate::protocol::DeliveryOrigin::Replay);
         if let Err(e) = try_send(state, peer_id, &Message::Gossip { envelope }).await {
             if log_throttled("group_outbox_resend_fail", 30_000) {
                 state.logger.warn(

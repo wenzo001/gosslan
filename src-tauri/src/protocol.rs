@@ -2427,6 +2427,30 @@ fn receipt_success_by_default() -> bool {
     true
 }
 
+/// B5（2026-12-15）：消息传输来源（显式、可认证）。
+///
+/// - `live`：本次实时发送（发送方动作即时发出、立即尝试投递）
+/// - `replay`：从 outbox / 重试 / 补发 / 历史重放路径发出
+///
+/// 只随帧传递、不落库。GossipEnvelope 上用独立 `origin_sig` 认证（不改变旧 `signing_bytes` /
+/// `message_id`，老端完全不受影响；中继篡改来源位会被新端验签拒绝）；直连 ChatMessage 上为
+/// 可选字段（老端 serde 忽略未知键）。缺省（旧发送方）一律按旧口径处理，**不推断为 live**。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOrigin {
+    Live,
+    Replay,
+}
+
+impl DeliveryOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeliveryOrigin::Live => "live",
+            DeliveryOrigin::Replay => "replay",
+        }
+    }
+}
+
 /// Gossip 广播信封（Epidemic 协议消息体）。
 /// - `message_id`：SHA-256 十六进制（去重键）
 /// - `sender_pubkey` / `sender_ed25519`：发送方 X25519 / Ed25519 公钥
@@ -2469,6 +2493,13 @@ pub struct GossipEnvelope {
     /// 参与签名，中间节点不可篡改目标；不参与 message_id（nonce 已保证唯一）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// B5：传输来源（可选；老端忽略）。**不参与旧 signing_bytes/message_id**，
+    /// 认证由 `origin_sig` 单独完成（见 `set_delivery_origin` / `verified_delivery_origin`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_origin: Option<DeliveryOrigin>,
+    /// B5：对 `(message_id, sender_id, delivery_origin)` 的 Ed25519 签名（用 sender_ed25519 验签）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_sig: Option<String>,
 }
 
 impl GossipEnvelope {
@@ -2505,6 +2536,51 @@ impl GossipEnvelope {
             &self.target,
         ))
         .unwrap_or_default()
+    }
+
+    /// B5：来源位签名材料（独立于旧 signing_bytes，旧端验签不受影响）。
+    pub fn origin_signing_bytes(&self, origin: DeliveryOrigin) -> Vec<u8> {
+        format!(
+            "gosslan-delivery-origin-v1\0{}\0{}\0{}",
+            self.message_id,
+            self.sender_id,
+            origin.as_str()
+        )
+        .into_bytes()
+    }
+
+    /// B5：设置并签名来源位。可对同一信封重复调用（例如 outbox 补发时改写为 `Replay`），
+    /// 不改变 message_id / payload / 旧 sender_sig。
+    pub fn set_delivery_origin(
+        &mut self,
+        identity: &crate::crypto::Identity,
+        origin: DeliveryOrigin,
+    ) {
+        self.delivery_origin = Some(origin);
+        self.origin_sig = Some(identity.sign_b64(&self.origin_signing_bytes(origin)));
+    }
+
+    /// B5：校验来源位（缺失/验签失败 ⇒ None，按旧口径处理；不把缺省或篡改当 live）。
+    pub fn verified_delivery_origin(&self) -> Option<DeliveryOrigin> {
+        let origin = self.delivery_origin?;
+        let sig = self.origin_sig.as_deref()?;
+        if crate::crypto::verify_signature(
+            &self.sender_ed25519,
+            &self.origin_signing_bytes(origin),
+            sig,
+        ) {
+            Some(origin)
+        } else {
+            None
+        }
+    }
+
+    /// B5：给本机事件用的 delivery 标签（live / backfill）；来源位不可信或缺省 ⇒ None。
+    pub fn trusted_delivery_label(&self) -> Option<&'static str> {
+        match self.verified_delivery_origin()? {
+            DeliveryOrigin::Live => Some("live"),
+            DeliveryOrigin::Replay => Some("backfill"),
+        }
     }
 }
 
@@ -2756,6 +2832,9 @@ pub enum Message {
         /// 老客户端不认识这个字段会忽略它，新客户端读旧载荷得到 None。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<String>,
+        /// B5：本条帧的发送来源（可选；老端忽略未知键；缺省不推断 live）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_origin: Option<DeliveryOrigin>,
     },
     /// 送达确认（用于离线补发去重）
     Ack {

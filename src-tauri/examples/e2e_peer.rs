@@ -542,6 +542,7 @@ async fn main() {
         ts: now_ms(),
         seq: 1,
         lang: None,
+        delivery_origin: None,
     };
     let _ = send_frame(&mut w, &direct).await;
     match waiter
@@ -603,6 +604,8 @@ async fn main() {
                         seq: 1,
                         encrypted: true,
                         target: None,
+                        delivery_origin: None,
+                        origin_sig: None,
                     };
                     env.compute_message_id();
                     env.sender_sig = identity.sign_b64(&env.signing_bytes());
@@ -760,6 +763,7 @@ async fn main() {
                     ts: now_ms(),
                     seq: 1,
                     lang: None,
+                    delivery_origin: None,
                 },
             )
             .await;
@@ -959,6 +963,7 @@ async fn main() {
                     ts,
                     seq: if msg_id == OOO_A_ID { 2 } else { 1 },
                     lang: None,
+                    delivery_origin: None,
                 },
             )
             .await;
@@ -989,6 +994,7 @@ async fn main() {
                 ts: now_ms(),
                 seq: 1,
                 lang: None,
+                delivery_origin: None,
             },
         )
         .await;

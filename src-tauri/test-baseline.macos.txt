@@ -1550,6 +1550,8 @@ protocol::tests::announce_signing_bytes_sensitive_to_every_field
 protocol::tests::announce_verified_when_self_signed
 protocol::tests::announce_without_signature_is_legacy_not_rejected
 protocol::tests::audience_hint_collapses_long_name_lists
+protocol::tests::b5_delivery_origin_wire_serde_and_legacy_compat
+protocol::tests::b5_envelope_delivery_origin_is_authenticated
 protocol::tests::blocked_hint_distinguishes_unknown_from_declared_unsupported
 protocol::tests::bot_mark_from_value_rejects_broken_shapes
 protocol::tests::bot_marker_carries_names_with_hashes_and_cjk

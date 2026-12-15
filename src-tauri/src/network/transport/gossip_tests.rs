@@ -406,6 +406,8 @@ fn test_envelope(payload_len: usize, kind: GossipKind) -> GossipEnvelope {
         seq: 0,
         encrypted: false,
         target: None,
+      delivery_origin: None,
+      origin_sig: None,
     }
 }
 
@@ -480,6 +482,7 @@ fn bulk_messages_are_only_large_chunks() {
         ts: 1,
         seq: 1,
         lang: None,
+        delivery_origin: None,
     };
     assert!(!is_bulk(&chat));
     let file_chunk = Message::FileChunk {
