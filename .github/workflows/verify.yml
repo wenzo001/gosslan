@@ -159,7 +159,7 @@ jobs:
   # ---------------------------------------------------------------------------
   frontend:
     name: 前端测试 / 清单（分片 ${{ matrix.shard }}/3）
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -229,7 +229,7 @@ jobs:
         # **都在加载期就死**（0xc0000139，零测试输出），fmt/clippy/打包全绿。
         # 已试过 `windows-2019` 想判别"是不是镜像侧更新"——该镜像**已退役**，作业根本不会调度
         # （页面里连作业都没有）⇒ 这条路无效，回到 `windows-latest`。
-        os: [macos-latest, windows-latest]
+        os: [macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -499,7 +499,7 @@ jobs:
   #  仓库是 public ⇒ macOS 分钟不额外计费，代价只是排队（10-19 那次排了 34 min）。
   guards-cargo:
     name: 护栏非空转 · cargo 通道（分片 ${{ matrix.shard }}/3）
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     needs: dist
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     strategy:
@@ -564,7 +564,7 @@ jobs:
   #  少了工具链它会以另一种形状红（看着像清单坏，其实是环境缺件）。
   guards-web:
     name: 护栏非空转 · node + script 通道
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     needs: dist
     # 2026-10-29（审计 TST-03）：这一腿**每次 push/PR 都跑**。原先两条腿都只在
     # schedule/dispatch 上跑 ⇒ 新增或改坏的守卫最长 24 小时无人验证。
