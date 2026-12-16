@@ -790,6 +790,12 @@ async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
     report.shortWindow = await a.eval("({width:innerWidth,height:innerHeight,mobile:document.documentElement.classList.contains('is-mobile')})");
     await clickButtonByTitle(a, ["Group Tasks", "群任务"]);
     await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[data-todo-row]').length>0`), "embedded task board", 45_000);
+    // 首次打开看板会自动展开「?」帮助卡片（first-run）：它把列表挤到几乎没高度
+    // （16e4f3ac 实测 clientH=34 / scrollH=5429，head/tail 两条判据当时就红；第六轮多加一行
+    // 次级筛选后列表高度归零 ⇒ 滚动容器被 VISIBLE_MATCHES 过滤掉，表现为 scroller 超时）。
+    // 冒烟要验的是**列表滚动**，所以按用户的方式先把卡片关掉再量；判据本身一条不减。
+    await a.eval(`(() => { const card=document.querySelector('#group-tasks-help-card'); if(!card) return; const btn=card.querySelector('button'); if(btn) btn.click(); })()`);
+    await waitFor(() => a.eval("!document.querySelector('#group-tasks-help-card')"), "task board help card dismissed", 10_000);
     await checkScroller(a, ledger, artifactDir, "task-board-short-window", ".gosslan-dialog-page .gosslan-os", { overflow: true, startText: `SCROLL-TODO-${String(todoCount - 1).padStart(4, "0")}`, endText: "SCROLL-TODO-0000" });
     await a.eval(`(() => { const b=${VISIBLE_MATCHES}('[data-todo-row]')[0]?.querySelector('button'); if(!b)throw new Error('todo row button missing'); b.click(); })()`);
     await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[role=dialog]').length>=2`), "nested task detail", 15_000);
