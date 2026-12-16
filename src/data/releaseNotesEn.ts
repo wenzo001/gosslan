@@ -6,6 +6,26 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.21.3] - 2026-12-16
+
+### Improvement: unified macOS window chrome and concentric corners
+- **Window corners**: the main window and the settings / logs / group tasks / preview windows now share a 20px corner radius that is truly concentric with the 28px avatar cluster at the top-right (d + r = R). Corners now use Apple's continuous corner curve (squircle) for a smoother transition; the 1-2px outside the corner is transparent so the system shadow remains intact, and only public AppKit APIs are used (no \`macos-private-api\`).
+- **Traffic lights**: the native traffic lights are re-centered vertically for the 40px title bar (20px from the top), fixing auxiliary windows snapping back to the default position on first show (about a 9px height difference from the main window). The green button is explicitly disabled on non-maximizable windows such as settings and logs.
+- **Window background**: initial/fallback colors now come from \`--gosslan-app-bg\` (light \`#f1f2f6\` / dark \`#141517\`), and the logs window now gets the same rounded corner and background handling.
+
+### Improvement: unified shadow standard
+- **Elevation tiers**: shadows now follow Apple-style "elevation only" semantics via tokens — in-flow chrome (title bar / sidebar / settings nav / bottom tab bar) casts no outer shadow and relies on its 1px inner ring and tonal separation (removing the stray shadow below the chat title and at the bottom); floating layers (menus / popovers / emoji picker / toasts / alert banners) and modals (dialogs / image preview) use lighter, softer shadows; small controls (switch knob / slider thumb / selected segment) use a dedicated minimal control shadow.
+- **Cleanup**: menus no longer stack a second shadow, and the add-reaction button beside messages, new-item buttons, settings cards, log floating buttons and others drop colored glows or oversized shadows, with duplicate shadow utilities consolidated into the surface / control tokens.
+
+### Improvement: group task window hierarchy and collapse feel
+- **Top hierarchy**: the primary view tabs use a macOS segmented-control look, secondary filters are compact outlined chips (with the stage selector on the right), and the two stacked hairline dividers were removed; the task list now leaves 12px of breathing room below the controls.
+- **Group headers**: the status bar that no longer aligned after insetting was removed, and the disclosure chevron moved to the trailing edge; collapsing now rotates a single chevron, uses a background-only press state, and animates height on expand/collapse (reduced-motion switches immediately).
+- **Detail action bar**: removed the negative right margin so both sides of the action buttons share the same content baseline as the detail fields.
+
+### Fixes
+- **Window recreation**: the fallback background color when recreating the main window now reads the shared token (old \`#edf1f6\` -> \`#f1f2f6\`); tray / notification / menu intents queued while the window is gone are consumed only by the main window, so auxiliary windows (e.g. "Rebind events" in settings) can no longer swallow them.
+- **Build warnings**: desktop builds without Bluetooth gate the \`dead_code\` warnings by feature, and Android now passes with 0 warnings after adding the two missing \`dead_code\` annotations in \`pending_ui\`.
+
 ## [7.21.2] - 2026-12-16
 
 ### Improvement: reclaim WebView processes when closing to tray, rebuild the main window on return
