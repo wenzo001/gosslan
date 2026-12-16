@@ -6,6 +6,21 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.22.0] - 2026-12-16
+
+This release also includes the shared-directory archive download fixes and the Apple-standard redesign of the shared files dialog added after v7.21.4.
+
+### Improvement: settings redesigned to Apple HIG standards
+- **Information architecture**: the mobile settings root now has a standalone account row (Profile) plus three groups: Preferences, Network & Data, and Extensions & About. Duplicate headers such as "Network → Network" and "About → About" are gone, and every row has a leading icon shared with the desktop sidebar.
+- **Desktop settings window**: the title follows the current pane (e.g. "Settings — Appearance"); reopening restores the last viewed pane unless an explicit deep link takes priority; the misleading "Saved automatically" footer and redundant sidebar copy were removed.
+- **Touch and controls**: tappable mobile rows now have a 44pt minimum height; row divider indentation aligns with the content leading edge; hand-written outline buttons in Notifications, Files, Storage, Network and Updates now use the shared button components.
+- **States and confirmation**: selected states for chat bubble presets, backup scope and update sources now add a check mark or radio dot instead of relying on color alone; revoking/removing authorized apps and removing cross-subnet addresses use confirmation dialogs; storage stats show a placeholder while loading; export and import backup passphrases are stored separately.
+- **Integrations**: authorized apps, external sharing and integration guides now use consistent grouped settings cards and rows.
+
+### Also included since v7.21.4
+- **Shared directory archive downloads**: archive error-code recognition, a wait watchdog and cross-session guards; fixed the macOS 27 system save-panel crash by saving archives directly to the app's receive folder with preparation, real progress, saved path and retry states.
+- **Shared files dialog**: redesigned to Apple standards with top-level segmented tabs ("Shared files / Downloads"), a recursive directory tree with GitHub/VSCode-style expansion and keyboard navigation.
+
 ## [7.21.4] - 2026-12-16
 
 ### Fix: macOS traffic lights no longer jump vertically while resizing the window
