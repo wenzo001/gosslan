@@ -2009,7 +2009,7 @@ async function copyFileToClipboard() {
           <PopoverTrigger as-child>
             <button
               data-reaction-entry
-              class="tap-safe kb-reveal surface-float absolute -right-11 bottom-0 z-20 flex h-7 w-7 items-center justify-center rounded-full transition"
+              class="tap-safe kb-reveal absolute -right-11 bottom-0 z-20 flex h-7 w-7 items-center justify-center rounded-full bg-[var(--gosslan-surface-float)] shadow-[inset_0_0_0_1px_var(--gosslan-border)] transition"
               :class="[mine ? '-left-11' : '-right-11', reactionPickerOpen ? 'kb-reveal-on' : '']"
               :style="{ bottom: `${entryBottom + imageContentInset}px` }"
               :title="t('msg.reactionAddEntry')"

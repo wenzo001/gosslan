@@ -2609,7 +2609,7 @@ onBeforeUnmount(() => {
         :data-filter="f.key"
         class="tap-safe tap-safe-own coarse:h-11 flex h-8 shrink-0 grow basis-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--gosslan-radius-md)] px-2 text-meta transition-colors"
         :class="filter === f.key
-          ? 'bg-[var(--gosslan-panel)] font-semibold text-[var(--gosslan-text)] shadow-sm'
+          ? 'bg-[var(--gosslan-panel)] font-semibold text-[var(--gosslan-text)] shadow-[var(--gosslan-shadow-control)]'
           : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
         :aria-selected="filter === f.key"
         @click="filter = f.key"
@@ -3010,7 +3010,7 @@ onBeforeUnmount(() => {
                 <button
                   v-if="canChangeStatus(x)"
                   type="button"
-                  class="tap-safe tap-safe-tall inline-flex h-5 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full px-2 text-caption font-medium leading-none transition hover:-translate-y-0.5 hover:opacity-90 hover:shadow-sm active:translate-y-0"
+                  class="tap-safe tap-safe-tall inline-flex h-5 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full px-2 text-caption font-medium leading-none transition hover:opacity-90"
                   :class="TODO_STATUS_PILL[x.status]"
                   :title="t('todo.statusLabel')"
                   :aria-label="t('todo.statusLabel')"
@@ -3375,7 +3375,7 @@ onBeforeUnmount(() => {
             class="tap-safe flex-1 whitespace-nowrap rounded-[var(--gosslan-radius-sm)] py-1.5 text-meta transition"
             :class="
               draft.status === s
-                ? 'bg-[var(--gosslan-panel)] font-medium text-[var(--gosslan-text)] shadow-sm'
+                ? 'bg-[var(--gosslan-panel)] font-medium text-[var(--gosslan-text)] shadow-[var(--gosslan-shadow-control)]'
                 : 'text-[var(--gosslan-text-2)] hover:text-[var(--gosslan-text)]'
             "
             :aria-pressed="draft.status === s"

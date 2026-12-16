@@ -9,7 +9,7 @@ defineProps<{ title: string; footer?: string }>();
     </h3>
     <div
       data-settings-rows
-      class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] shadow-sm"
+      class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)]"
     >
       <slot />
     </div>

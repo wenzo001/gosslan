@@ -248,7 +248,7 @@ const previewOtherStyle = computed(() => {
   height: 16px;
   border-radius: 50%;
   background: var(--gosslan-primary);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
+  box-shadow: var(--gosslan-shadow-control);
   transition: box-shadow 120ms;
   z-index: 1;
 }

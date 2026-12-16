@@ -569,9 +569,16 @@
   --gosslan-surface-chrome: #eceef2;
   --gosslan-surface-float: #ffffff;
   --gosslan-surface-modal: #ffffff;
-  --gosslan-surface-chrome-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.08);
-  --gosslan-surface-float-shadow: 0 4px 12px rgba(15, 23, 42, 0.1), 0 16px 40px rgba(15, 23, 42, 0.12);
-  --gosslan-surface-modal-shadow: 0 24px 64px rgba(15, 23, 42, 0.18);
+  /* 阴影标准（2026-12-16 按 Apple 标准统一；阴影只表达“浮在内容之上”，不做装饰）：
+       · chrome（in-flow 标题栏 / 侧栏 / 底栏）不投外阴影，只用明度 + 1px 内描边分层；
+         token 保留为 0 层透明（OS-02 守卫要求三档都有 box-shadow token，且真正透明、不改变观感）。
+       · float（菜单 / Popover / Emoji / Toast / 悬浮提示）轻浮起一档。
+       · modal（Dialog / ActionSheet）更大范围、更柔和的投影。
+       · control（开关滑块 / 滑杆拇指 / 分段选中块）只给极小投影，不复用 float 大投影。 */
+  --gosslan-surface-chrome-shadow: 0 0 0 0 transparent;
+  --gosslan-surface-float-shadow: 0 2px 6px rgba(15, 23, 42, 0.06), 0 10px 28px rgba(15, 23, 42, 0.10);
+  --gosslan-surface-modal-shadow: 0 6px 18px rgba(15, 23, 42, 0.08), 0 20px 56px rgba(15, 23, 42, 0.16);
+  --gosslan-shadow-control: 0 1px 2px rgba(15, 23, 42, 0.10);
   /* 窗口底层底色（不透明）。 */
   --gosslan-app-bg: #f1f2f6;
 }
@@ -715,9 +722,11 @@ html.is-mobile {
   --gosslan-surface-chrome: #17181b;
   --gosslan-surface-float: #2e2f31;
   --gosslan-surface-modal: #2e2f31;
-  --gosslan-surface-chrome-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.36);
-  --gosslan-surface-float-shadow: 0 4px 12px rgba(0, 0, 0, 0.36), 0 16px 40px rgba(0, 0, 0, 0.44);
-  --gosslan-surface-modal-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  /* 与亮色同一条阴影标准（chrome 无外阴影；float/modal 比旧值更轻、不用 0.4+ 重黑投影）。 */
+  --gosslan-surface-chrome-shadow: 0 0 0 0 transparent;
+  --gosslan-surface-float-shadow: 0 2px 8px rgba(0, 0, 0, 0.26), 0 10px 28px rgba(0, 0, 0, 0.30);
+  --gosslan-surface-modal-shadow: 0 6px 18px rgba(0, 0, 0, 0.30), 0 20px 56px rgba(0, 0, 0, 0.42);
+  --gosslan-shadow-control: 0 1px 2px rgba(0, 0, 0, 0.35);
   /* toast：抬到中性灰 4 档，与画布和面板都分得开，白字仍有 9.1:1。 */
   --gosslan-hud: #48484a;
 }
@@ -1682,7 +1691,9 @@ progress {
 }
 
 /* ---------------- 不透明表面三档 ----------------
-   1px 描边用 inset box-shadow，不占布局尺寸；阴影保留原有层级语义。 */
+   1px 描边用 inset box-shadow，不占布局尺寸。
+   2026-12-16：chrome 只留内描边（不投外阴影 —— 标题栏/侧栏/底栏紧贴内容，
+   外阴影会漏成"标题下方一块阴影"）；外阴影只给 float / modal 两档浮层。 */
 .surface-chrome {
   background: var(--gosslan-surface-chrome);
   box-shadow: inset 0 0 0 1px var(--gosslan-border), var(--gosslan-surface-chrome-shadow);
@@ -2411,7 +2422,8 @@ img {
   padding: 6px;
   border: 1px solid var(--gosslan-border);
   border-radius: var(--gosslan-radius-md);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+  /* 阴影统一由 `.surface-float` 提供（菜单必须成对挂 surface-float，守卫 ㉘）；
+     这里再写一条会按源码顺序覆盖掉 float 档 token，等于第二套阴影。 */
 }
 
 /* 代码块语言下拉（2026-11-05）：限高 + 内部滚动。

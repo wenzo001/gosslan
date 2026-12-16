@@ -147,7 +147,7 @@ const extra = computed(() => {
   border-radius: var(--gosslan-item-radius, 12px);
   background: var(--gosslan-card);
   color: var(--gosslan-text);
-  box-shadow: 0 12px 32px rgb(0 0 0 / 18%);
+  box-shadow: var(--gosslan-surface-float-shadow);
   padding: 12px 14px;
 }
 .crash-notice--mobile .crash-card {

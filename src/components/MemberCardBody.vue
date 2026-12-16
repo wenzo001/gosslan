@@ -38,7 +38,7 @@ const emit = defineEmits<{
   <div
     data-member-popover
     :data-member-id="deviceId"
-    class="surface-float gosslan-pop-clamp rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] p-3 shadow-[var(--gosslan-surface-float-shadow)]"
+    class="surface-float gosslan-pop-clamp rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] p-3"
   >
     <div class="flex items-center gap-2.5">
       <AvatarBox class="h-10 w-10 shrink-0" :id="deviceId" :src="avatar" />

@@ -357,7 +357,7 @@ onBeforeUnmount(() => {
     v-if="open"
     ref="panelRef"
     data-emoji-panel
-    class="gosslan-pop-clamp gosslan-emoji-panel surface-float w-[min(360px,calc(100vw-2rem))] select-none rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] shadow-[var(--gosslan-surface-float-shadow)]"
+    class="gosslan-pop-clamp gosslan-emoji-panel surface-float w-[min(360px,calc(100vw-2rem))] select-none rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)]"
     role="dialog"
     :aria-label="t('chat.composer.emoji')"
     tabindex="-1"
@@ -367,7 +367,7 @@ onBeforeUnmount(() => {
     <!-- 页签用「轨道 + 滑块」的分段控件形态（与设置页 SegmentedControl 同一视觉语言），
          不再用横贯面板的 border-b：那条线会从圆角边一路切到另一侧，和浮层外壳的圆角、
          主体网格的留白都不在同一个节奏里（用户 2026-11-30：「那条线……不和谐」）。
-         轨道底色用 bg（比浮层表面低一档），激活块回到 surface-float + shadow-sm ⇒
+         轨道底色用 bg（比浮层表面低一档），激活块回到 surface-float + 轻投影（control 档）⇒
          亮暗两档都只靠"表面高一档"表达选中，不额外引入第二种强调色。 -->
     <div v-if="mode === 'compose'" class="px-2 pt-2" role="tablist">
       <div class="flex items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] p-0.5">
@@ -375,7 +375,7 @@ onBeforeUnmount(() => {
           data-emoji-tab
           class="tap-safe flex flex-1 items-center justify-center rounded-[var(--gosslan-radius-sm)] px-3 py-1.5 text-caption transition-colors"
           :class="activeTab === 'all'
-            ? 'bg-[var(--gosslan-surface-float)] font-medium text-[var(--gosslan-text)] shadow-sm'
+            ? 'bg-[var(--gosslan-surface-float)] font-medium text-[var(--gosslan-text)] shadow-[var(--gosslan-shadow-control)]'
             : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
           role="tab"
           :aria-selected="activeTab === 'all'"
@@ -387,7 +387,7 @@ onBeforeUnmount(() => {
           data-emoji-tab
           class="tap-safe flex flex-1 items-center justify-center rounded-[var(--gosslan-radius-sm)] px-3 py-1.5 text-caption transition-colors"
           :class="activeTab === 'custom'
-            ? 'bg-[var(--gosslan-surface-float)] font-medium text-[var(--gosslan-text)] shadow-sm'
+            ? 'bg-[var(--gosslan-surface-float)] font-medium text-[var(--gosslan-text)] shadow-[var(--gosslan-shadow-control)]'
             : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
           role="tab"
           :aria-selected="activeTab === 'custom'"
@@ -478,7 +478,7 @@ onBeforeUnmount(() => {
                 </button>
               </ContextMenuTrigger>
               <ContextMenuPortal>
-                <ContextMenuContent class="gosslan-pop-clamp surface-float z-[80] min-w-40 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] p-1 shadow-[var(--gosslan-surface-float-shadow)]">
+                <ContextMenuContent class="gosslan-pop-clamp surface-float z-[80] min-w-40 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] p-1">
                   <ContextMenuItem class="rounded-[var(--gosslan-radius-sm)] px-3 py-2 text-caption text-[var(--gosslan-text)] data-[highlighted]:bg-[var(--gosslan-hover)]" @select="moveStickerToFront(sticker.id)">
                     {{ t("sticker.moveFront") }}
                   </ContextMenuItem>
@@ -505,7 +505,7 @@ onBeforeUnmount(() => {
       v-if="previewSticker && stickerUrls[previewSticker.id]"
       data-sticker-preview
       :data-sticker-preview-id="previewSticker.id"
-      class="surface-float pointer-events-none fixed z-[80] flex h-36 w-36 items-center justify-center rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2 shadow-[var(--gosslan-surface-float-shadow)]"
+      class="surface-float pointer-events-none fixed z-[80] flex h-36 w-36 items-center justify-center rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2"
       :style="{ left: `${previewPos.left}px`, top: `${previewPos.top}px` }"
       aria-hidden="true"
     >

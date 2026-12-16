@@ -2616,7 +2616,7 @@ function retryHistory() {
         type="button"
         data-new-messages
         :data-count="newMessageNotice.count"
-        class="surface-float absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-meta text-[var(--gosslan-accent-ink)] shadow-[var(--gosslan-surface-float-shadow)] transition hover:bg-[var(--gosslan-hover)] active:scale-[0.97]"
+        class="surface-float absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-meta text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)] active:scale-[0.97]"
         :style="{ bottom: `calc(${composerH}px + 3.5rem)` }"
         :aria-label="t('chat.newMessages', { n: newMessageNotice.count })"
         @click="locateFirstNewMessage"

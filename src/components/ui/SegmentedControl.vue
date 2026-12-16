@@ -6,7 +6,7 @@
  *   <SegmentedControl v-model="value" :options="[{value:'a',label:'A'},{value:'b',label:'B'}]" />
  *
  * 激活态配方（与下面 `data-[state=checked]` 的实际实现一致）：
- *   primary-active 实底 + on-primary 字 + font-medium + shadow-sm（无描边）
+ *   primary-active 实底 + on-primary 字 + font-medium + 轻投影（control 档，无描边）
  * 非激活：透明底 + text-2 + hover-bg
  *
  * 行为交给 Reka `RadioGroupRoot/RadioGroupItem`：方向键在选项间移动并选中、
@@ -14,7 +14,7 @@
  * 本组件只保留 Gosslan 的尺寸、配色与徽标槽。
  *
  * 为什么抽：此前多处手搓、激活态各写各的（有的 border + 主题色，有的
- * bg-panel shadow-sm，有的干脆没样式）。现在 AppearanceSection / GeneralSection
+ * bg-panel + 轻投影，有的干脆没样式）。现在 AppearanceSection / GeneralSection
  * 共用这一份。GroupTasksBoard 的筛选胶囊（带计数）与草稿状态（带语义色）
  * **刻意不并入**：前者是 chips 而非分段，后者合并会丢掉状态色信息。
  */
@@ -66,7 +66,7 @@ const sizeClasses: Record<string, string> = {
       :key="opt.value"
       :value="opt.value"
       :disabled="disabled"
-      class="tap-safe flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--gosslan-radius-sm)] border transition disabled:opacity-50 data-[state=checked]:border-transparent data-[state=checked]:bg-[var(--gosslan-primary-active)] data-[state=checked]:font-medium data-[state=checked]:text-[var(--gosslan-on-primary)] data-[state=checked]:shadow-sm data-[state=unchecked]:border-transparent data-[state=unchecked]:text-[var(--gosslan-text-2)] hover:data-[state=unchecked]:bg-[var(--gosslan-hover)]"
+      class="tap-safe flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--gosslan-radius-sm)] border transition disabled:opacity-50 data-[state=checked]:border-transparent data-[state=checked]:bg-[var(--gosslan-primary-active)] data-[state=checked]:font-medium data-[state=checked]:text-[var(--gosslan-on-primary)] data-[state=checked]:shadow-[var(--gosslan-shadow-control)] data-[state=unchecked]:border-transparent data-[state=unchecked]:text-[var(--gosslan-text-2)] hover:data-[state=unchecked]:bg-[var(--gosslan-hover)]"
       :class="sizeClasses[size]"
     >
       {{ opt.label }}

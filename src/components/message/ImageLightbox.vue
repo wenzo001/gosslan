@@ -1018,8 +1018,7 @@ useEventListener(window, "keydown", onKey);
         <div v-if="images.length" class="absolute left-4 top-1/2 z-10 -translate-y-1/2">
           <button
             type="button"
-            class="flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white shadow-lg ring-1 ring-white/30 transition hover:bg-black/70"
-            style="filter: drop-shadow(0 2px 6px rgba(0,0,0,0.55));"
+            class="flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white shadow-[var(--gosslan-surface-float-shadow)] ring-1 ring-white/30 transition hover:bg-black/70"
             :title="t('common.prev')" :aria-label="t('common.prev')"
             @click.stop="go(-1)"
           >
@@ -1031,8 +1030,7 @@ useEventListener(window, "keydown", onKey);
         <div v-if="images.length" class="absolute right-4 top-1/2 z-10 -translate-y-1/2">
           <button
             type="button"
-            class="flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white shadow-lg ring-1 ring-white/30 transition hover:bg-black/70"
-            style="filter: drop-shadow(0 2px 6px rgba(0,0,0,0.55));"
+            class="flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white shadow-[var(--gosslan-surface-float-shadow)] ring-1 ring-white/30 transition hover:bg-black/70"
             :title="t('common.next')" :aria-label="t('common.next')"
             @click.stop="go(1)"
           >
@@ -1063,7 +1061,7 @@ useEventListener(window, "keydown", onKey);
             <motion.img :alt="current?.name || t('msg.imagePreview')"
               data-lightbox-img
               :src="src"
-              class="rounded-none object-contain max-w-[88vw] touch-none select-none shadow-2xl"
+              class="rounded-none object-contain max-w-[88vw] touch-none select-none shadow-[var(--gosslan-surface-modal-shadow)]"
               :style="{
                 x: txMV,
                 y: tyMV,

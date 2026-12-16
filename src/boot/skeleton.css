@@ -779,7 +779,7 @@
   border-radius: 14px;
   background: var(--gosslan-card, #fff);
   color: var(--gosslan-text, #1b1b1f);
-  box-shadow: 0 12px 32px rgb(0 0 0 / 18%);
+  box-shadow: var(--gosslan-surface-float-shadow, 0 12px 32px rgb(0 0 0 / 18%));
   font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 .boot-failure-title {

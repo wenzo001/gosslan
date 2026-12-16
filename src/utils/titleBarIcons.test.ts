@@ -393,6 +393,11 @@ test("macOS 窗口圆角 R=20：与 --gosslan-radius-xl、头像 r+d 同源，�
   assert.equal(rustR, avatar / 2 + (titleH - avatar) / 2, "窗角 R 必须 = 头像半径 + 标题栏内距（同心公式）");
   assert.ok(rust.includes("setOpaque(false)"), "未把窗口设为非不透明 ⇒ 系统 16pt 遮罩会盖住 20px 裁切");
   assert.ok(rust.includes("clearColor"), "窗口底色未清空 ⇒ 圆角外仍被 16pt 窗口底色填满");
+  assert.ok(
+    rust.includes("kCACornerCurveContinuous"),
+    "窗口圆角必须用 Apple continuous corner 曲线（默认 circular 在 20px 角上不够流畅）",
+  );
+  assert.ok(rust.includes("invalidateShadow()"), "改完圆角曲线后要重算系统窗口阴影");
   const conf = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
   assert.notEqual(conf.app?.macOSPrivateApi, true, "不得引入 macos-private-api（影响上架资格）");
 });

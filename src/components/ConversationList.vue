@@ -786,7 +786,7 @@ useEventListener(document, "click", closeFriendMenu);
         <DropdownMenuRoot :open="plusOpen" :modal="false" @update:open="onPlusOpen">
           <DropdownMenuTrigger as-child>
             <button
-              class="tap-safe flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)] shadow-[0_4px_12px_color-mix(in_srgb,var(--gosslan-primary)_28%,transparent)] transition hover:bg-[var(--gosslan-primary-hover)]"
+              class="tap-safe flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
               :title="t('conv.addTitle')" :aria-label="t('conv.addTitle')"
               @click.stop
             >
@@ -830,7 +830,7 @@ useEventListener(document, "click", closeFriendMenu);
           <DropdownMenuTrigger as-child>
             <!-- 画板：新建入口是主题色实底方块（32×32），不再是灰色图标。 -->
             <button
-              class="tap-safe flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)] shadow-[0_4px_12px_color-mix(in_srgb,var(--gosslan-primary)_28%,transparent)] transition hover:bg-[var(--gosslan-primary-hover)]"
+              class="tap-safe flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
               :title="t('conv.addTitle')" :aria-label="t('conv.addTitle')"
               @click.stop
             >

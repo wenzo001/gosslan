@@ -63,7 +63,7 @@ const body = computed(() =>
   background: var(--gosslan-card);
   color: var(--gosslan-text);
   padding: 10px 12px;
-  box-shadow: 0 10px 28px rgb(0 0 0 / 18%);
+  box-shadow: var(--gosslan-surface-float-shadow);
 }
 .version-text {
   display: flex;

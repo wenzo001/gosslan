@@ -842,7 +842,7 @@ function close() {
         <button
           v-if="backToTopVisible"
           type="button"
-          class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-[var(--gosslan-shadow-control)] transition hover:bg-[var(--gosslan-hover)]"
           data-log-back-to-top
           @click="backToTop"
         >
@@ -1061,7 +1061,7 @@ function close() {
         <button
           v-if="backToTopVisible"
           type="button"
-          class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-sm transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe absolute right-3 top-3 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--gosslan-divider)] bg-[var(--gosslan-app-bg)] px-3 text-caption text-[var(--gosslan-accent-ink)] shadow-[var(--gosslan-shadow-control)] transition hover:bg-[var(--gosslan-hover)]"
           data-log-back-to-top
           @click="backToTop"
         >

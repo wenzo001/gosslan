@@ -323,6 +323,23 @@ Apple 的计数徽标同样如此，属短数字+高强调的既有取舍」。*
 需要"跟随主题色"的派生色用 `color-mix(in srgb, var(--gosslan-primary) …)`（见 `--gosslan-accent-ink`）
 或 `utils/chatStyle.ts` 里已有的派生函数（它们自带对比度校验）。
 
+### 3.5 阴影标准（2026-12-16 按 Apple 标准统一）
+
+**阴影只表达“浮在内容之上”的高度，不做装饰；in-flow 表面用明度 + 1px 内描边分层，不投外阴影。**
+唯一出口是 `style.css` 的四枚 token（亮/暗成对）：
+
+- `--gosslan-surface-chrome-shadow`: `0 0 0 0 transparent` —— `.surface-chrome`（标题栏 / 侧栏 / 设置侧栏 /
+  底部 TabBar）只留 1px 内描边，不再投外阴影（此前标题栏下方漏出一块 24px 阴影）。
+- `--gosslan-shadow-control`: 小控件（开关滑块 / 滑杆拇指 / 分段选中块）的极小投影。
+- `--gosslan-surface-float-shadow`: `.surface-float`（菜单 / Popover / Emoji / Toast / 悬浮提示）轻浮起一档。
+- `--gosslan-surface-modal-shadow`: `.surface-modal`（Dialog / ActionSheet / 图片预览）更大范围、更柔和的投影。
+
+**其它约定**：
+- 卡片（如 `SettingsGroup`）、头部按钮、行内状态胶囊不投外阴影（hover 也不做抬升/加阴影）；
+- 浮层的阴影只由 `.surface-*` 提供，组件里不要重复写 `shadow-[var(--gosslan-surface-*-shadow)]`（会覆盖/冲突）；
+- 圆环 / 裁切描边（在线点 `0 0 0 2px`、选中态 3px 引导条、聚焦环）属于“描边”不是“浮起阴影”，可继续走 `box-shadow`；
+- 覆盖在图片/灯箱暗色蒙层上的控件属于媒体蒙层语境，阴影只用于保证白图上的可读性。
+
 ---
 
 ## 4. 骨架屏（首屏）同步规则
@@ -342,10 +359,11 @@ Apple 的计数徽标同样如此，属短数字+高强调的既有取舍」。*
 - Windows：DWM 提供圆角（`tauri.conf.json` 的 `shadow: true`…）；**最大化时系统不再圆角**。
 - macOS：所有窗 `decorations:false` 后由 `macos_window.rs::apply_rounded_corners` 在 contentView
   layer 上裁 **R=20px**（与 `--gosslan-radius-xl`、`--gosslan-caption-inset` 同源；标题栏 40 /
-  头像 28 ⇒ d=6、20−14=6 严格同心）。本机 macOS 27.3 AppKit 默认窗角 16pt 小于 20，若不把窗口
-  设为非不透明 + 透明底，系统那圈底色会盖住 20pt 裁切（可见仍是 16）——故此命令用公开
-  `setOpaque(false)` + `clearColor`（**不是** `macos-private-api`），主窗 / 设置 / 日志 / 群任务 /
-  预览五扇窗统一调用。
+  头像 28 ⇒ d=6、20−14=6 严格同心）。圆角曲线取 Apple **continuous corners**（`kCACornerCurveContinuous`，
+  squircle 而非 circular 圆弧）并 `invalidateShadow()` 让系统窗口阴影重算。本机 macOS 27.3 AppKit 默认窗角
+  16pt 小于 20，若不把窗口设为非不透明 + 透明底，系统那圈底色会盖住 20pt 裁切（可见仍是 16）——故此命令
+  用公开 `setOpaque(false)` + `clearColor`（**不是** `macos-private-api`），主窗 / 设置 / 日志 / 群任务 /
+  预览五扇窗统一调用。窗口底部的系统阴影是 macOS 标准窗口阴影（与原生 NSWindow 同形同强度），保留。
 
 因此**不要给页面根容器加 `rounded-xl`**：应用再画一层，就会与窗口外壳边界错位——容器圆角之外那圈  
 露出 `body` 底色（亮色 `#f1f2f6` ≈ 白），表现为"窗口角上有一道白缝"，hover 成红色后尤其刺眼。  

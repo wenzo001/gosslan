@@ -238,9 +238,15 @@ pub fn apply_rounded_corners(window: &tauri::WebviewWindow, dark: bool) -> Resul
         view.setWantsLayer(true);
         if let Some(layer) = view.layer() {
             layer.setCornerRadius(20.0);
+            // Apple continuous corners（squircle）：默认 circular 圆弧在 20px 窗口角上
+            // 过渡生硬（用户 2026-12-16：「四个角的弧度怪怪的、不够流畅」）。
+            // SAFETY: Core Animation 常量 NSString，由系统框架持有、永久有效。
+            layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
             layer.setMasksToBounds(true);
         }
     }
+    // 圆角曲线变了 ⇒ 让 WindowServer 重算系统窗口阴影（否则仍缓存在旧圆角形状上）。
+    ns_window.invalidateShadow();
 
     // 首次 layout 会把系统红绿灯复位到 16pt（辅助窗曾因此比主窗高 9px），这里补一次居中。
     center_traffic_lights(ns_window);
