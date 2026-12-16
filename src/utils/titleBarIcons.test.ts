@@ -232,26 +232,23 @@ test("macOS 窄窗口：系统红绿灯由 isMobile 驱动收起/恢复", () => 
     join(import.meta.dirname, "..", "..", "src-tauri", "src", "macos_window.rs"),
     "utf8",
   );
-  assert.ok(rust.includes("pub fn set_traffic_lights_hidden"), "Rust 没有实现收起系统三键");
-  // 2026-11-07 #29：红绿灯要在自绘标题栏里竖向居中，Rust 的标题栏高度必须等于 CSS token。
-  // 反例：把 APP_TITLEBAR_H 改成 52（旧画板值）这条立刻红 —— 两侧差 1px 就会"低半格"。
-  const style = readFileSync(
-    join(import.meta.dirname, "..", "..", "src", "style.css"),
-    "utf8",
-  );
-  const cssTitleH = Number(style.match(/--gosslan-title-h:\s*(\d+)px/)?.[1]);
-  const rustTitleH = Number(rust.match(/APP_TITLEBAR_H: f64 = ([0-9.]+)/)?.[1]);
-  assert.ok(cssTitleH > 0, "style.css 里找不到 --gosslan-title-h");
-  assert.equal(
-    rustTitleH,
-    cssTitleH,
-    `macos_window.rs 的 APP_TITLEBAR_H=${rustTitleH} 与 --gosslan-title-h=${cssTitleH} 不一致`,
-  );
-  // 锚点跟着真实签名走：2026-11-07 的 clippy 修复去掉了多余的 `&`（needless_borrow），
-  // 调用变成 `center_traffic_lights(ns_window)`。断言强度不变：调用必须存在。
+  // 只看生产码（测试模块里会写着被禁止的锚点字符串，必须剔掉否则自证恒红）。
+  const rustProd = rust.split("#[cfg(all(test")[0] ?? rust;
+  assert.ok(rustProd.includes("pub fn set_traffic_lights_hidden"), "Rust 没有实现收起系统三键");
+  // 2026-12-16：红绿灯位置交回 AppKit 原生固定（中心距顶 16pt = Apple 标准），
+  // 不再手动把它"居中到 40px 标题栏"——AppKit 每次 live resize 会复位 frame，
+  // 逐次 setFrameOrigin 覆盖会让三颗键上下跳动。反例：重新引入 setFrameOrigin 必须红。
   assert.ok(
-    /center_traffic_lights\(ns_window\)/.test(rust),
-    "system traffic lights 没有居中调用（#29 的要求）",
+    !rustProd.includes("setFrameOrigin("),
+    "macos_window.rs 又手动改红绿灯 frame 了 ⇒ live resize 时三颗键会上下跳动",
+  );
+  assert.ok(
+    !rustProd.includes("center_traffic_lights"),
+    "禁止在 resize/move/focus 回调里重排红绿灯：位置应固定为 AppKit 原生标准位",
+  );
+  assert.ok(
+    !rustProd.includes("APP_TITLEBAR_H"),
+    "不再按自绘标题栏高度偏移系统红绿灯（与 AppKit 原生标准位置解耦）",
   );
   const cmds = readFileSync(
     join(import.meta.dirname, "..", "..", "src-tauri", "src", "commands", "window.rs"),
@@ -444,13 +441,14 @@ test("所有独立窗口都调用 applyMacosWindowShape（日志窗口也补齐�
     "LogViewer 的 shape 调用必须 gate 在 standalone：否则主窗口路由形态会把主窗 shape 改掉",
   );
   const rust = read("src-tauri/src/macos_window.rs");
+  const rustProd = rust.split("#[cfg(all(test")[0] ?? rust;
   assert.ok(
-    rust.includes("WindowEvent::Focused(true)"),
-    "红绿灯居中必须覆盖 Focused(true)：隐藏创建的辅助窗首次显示会复位到 16pt",
+    !rustProd.includes("install_traffic_light_observers"),
+    "红绿灯不再挂 resize/move/focus 观察者重排：AppKit 原生位置本身在 live resize 下稳定",
   );
   assert.ok(
-    (rust.match(/center_traffic_lights\(ns_window\)/g) ?? []).length >= 4,
-    "apply_rounded_corners / use_native_titlebar / 事件观察 / 重新显示四处都要补居中调用",
+    !rustProd.includes("WindowEvent::Focused(true)"),
+    "红绿灯已交回 AppKit 原生固定标准位，不应再有 Focused 重排回调",
   );
 });
 

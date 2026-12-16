@@ -416,7 +416,7 @@ Windows self-proof 与四平台编译各自只证明注明的层次，任何一�
 | macOS 通知权限 | `cargo test --features bluetooth --lib` 中 notifications 用例 | 机器覆盖未询问 / 拒绝 / 授权映射、异步回调、冷缓存等待、世代防旧回填与回前台失效接线；真实系统授权弹窗、通知点击跳转为 **NOT RUN** |
 | Finder 文件粘贴与书签 | Rust 单测 + macOS 本机手工 Smoke | 机器覆盖纯函数与接线；Finder 复制文件后粘贴、移动目录、重启后仍可写、替换目录后旧访问释放均为 **NOT RUN** |
 | HEIC/HEIF 转 JPEG | `cargo test --features bluetooth --lib` 中 `macos_heic` 用例 | ImageIO 用例覆盖真实 HEIC、EXIF 方向、最长边 2048px、ISO BMFF 品牌校验、损坏/伪装输入、缓存复用与原文件保留；缓存命中不重编码有反例自证；真实 Finder HEIC 粘贴 / 拖拽与 WKWebView 内存峰值为 **NOT RUN** |
-| macOS 红绿灯布局 | Rust 单测 + macOS 本机手工 Smoke | 机器覆盖 resize / 全屏事件接线；真实多显示器、1× 外接屏与全屏切换观感为 **NOT RUN** |
+| macOS 红绿灯布局 | Rust 单测 + macOS 本机手工 Smoke | 机器覆盖「禁止手动改三颗键 frame / 不挂 resize 重排观察者」（位置交回 AppKit 原生固定标准位，所有窗一致）；真实多显示器、1× 外接屏与全屏切换观感为 **NOT RUN** |
 | 四平台发布构建 | GitHub Actions `build.yml` | 以本版 tag 对应的工作流运行和资产清单为最终事实；未全绿前不得写 PASS |
 
 复跑完整工程门禁：`npm run verify:full`。发布前还必须现跑 `npm run verify:release`，

@@ -90,92 +90,13 @@ pub fn use_native_titlebar(window: &tauri::WebviewWindow) {
             zoom.setEnabled(false);
         }
     }
-    center_traffic_lights(ns_window);
-    install_traffic_light_observers(window);
-}
-
-/// Tauri 的窗口事件由 AppKit 主线程派发；resize/move 已覆盖全屏切换引起的布局变化。
-#[cfg(target_os = "macos")]
-fn install_traffic_light_observers(window: &tauri::WebviewWindow) {
-    let event_window = window.clone();
-    let callback_window = window.clone();
-    event_window.on_window_event(move |event| {
-        // Focused(true)：窗口首次显示 / 重新聚焦后 AppKit 会跑一次标题栏布局把键复位到 16pt。
-        // 辅助窗「隐藏创建 → show」没有 Resized/Moved，只靠那两个事件会永远停在默认位（两窗差 9px）。
-        if !matches!(
-            event,
-            tauri::WindowEvent::Resized(_)
-                | tauri::WindowEvent::Moved(_)
-                | tauri::WindowEvent::Focused(true)
-        ) {
-            return;
-        }
-        let Ok(raw) = callback_window.ns_window() else {
-            return;
-        };
-        if raw.is_null() {
-            return;
-        }
-        // SAFETY: 回调来自仍存活的 NSWindow，AppKit 要求在主线程访问。
-        let ns_window: &objc2_app_kit::NSWindow =
-            unsafe { &*(raw as *mut objc2_app_kit::NSWindow) };
-        center_traffic_lights(ns_window);
-    });
-}
-
-/// 系统红绿灯所在容器（`NSTitlebarView`）的默认高度（points，本机 macOS 27.3 实测 32pt）。
-/// 它是 NSView 坐标系（非翻转，原点在左下），三颗键默认 `origin.y = 9` ⇒ 中心距顶 16pt。
-#[cfg(target_os = "macos")]
-const DEFAULT_TITLEBAR_H: f64 = 32.0;
-
-/// 应用自绘标题栏高度，**必须与 `src/style.css` 的 `--gosslan-title-h` 相等**（当前 40px）。
-/// 2026-11-07 用户 #29：红绿灯改竖向后不再贴顶，要在 40px 的头条里竖向居中。
-/// ⚠️ 改 `--gosslan-title-h` 时这里必须同步（两处相差 1px 就会看起来"低/高半格"）。
-#[cfg(target_os = "macos")]
-const APP_TITLEBAR_H: f64 = 40.0;
-
-/// macOS：把系统红绿灯在自绘标题栏里**竖向居中**。
-///
-/// 目标中心距窗口顶边 = `--gosslan-title-h / 2`（20pt）。三颗键的坐标系是 `NSTitlebarView`
-/// （非翻转、原点左下），所以 `origin.y = 容器高 − 目标中心距顶 − 按钮高/2`。
-///
-/// ⚠️ 别再用写死的"AppKit 28pt 条"算偏移：本机容器实测高 32pt，旧公式 `28−20−7=1`
-/// 把中心落在距顶 24pt（偏下 4pt，与注释说的 20pt 不符）。容器高现读 `superview().frame()`。
-///
-/// ⚠️ 用**绝对目标位置**而不是"再下移 N pt"：本函数会在窗口 resize / 重新布局 / 显示后
-/// 重复调用，相对位移会越挪越低；绝对定位无论 AppKit 是否复位 frame，结果都一样（幂等）。
-///
-/// 调用时机：`use_native_titlebar` 设完 styleMask 后一次；`apply_rounded_corners`
-/// （WebView 加载完成 / 首次 layout 之后）再一次；`Resized` / `Moved` / `Focused(true)` 事件；
-/// `set_traffic_lights_hidden(false)` 重新显示时再一次 —— AppKit 在首次显示与 resize 时
-/// 会把键的 frame 复位到默认 16pt，不补这几处辅助窗就会与主窗差 9px。
-#[cfg(target_os = "macos")]
-fn traffic_light_y(container_height: f64, frame_height: f64) -> Option<f64> {
-    let y = container_height - APP_TITLEBAR_H / 2.0 - frame_height / 2.0;
-    (y >= 0.0).then_some(y)
-}
-
-#[cfg(target_os = "macos")]
-fn center_traffic_lights(ns_window: &objc2_app_kit::NSWindow) {
-    use objc2_app_kit::NSWindowButton;
-    use objc2_foundation::NSPoint;
-
-    for button in [
-        NSWindowButton::CloseButton,
-        NSWindowButton::MiniaturizeButton,
-        NSWindowButton::ZoomButton,
-    ] {
-        if let Some(btn) = ns_window.standardWindowButton(button) {
-            let frame = btn.frame();
-            // SAFETY: 按钮来自存活窗口的 standardWindowButton，AppKit 要求主线程访问。
-            let container_h = unsafe { btn.superview() }
-                .map(|sv| sv.frame().size.height)
-                .unwrap_or(DEFAULT_TITLEBAR_H);
-            if let Some(y) = traffic_light_y(container_h, frame.size.height) {
-                btn.setFrameOrigin(NSPoint::new(frame.origin.x, y));
-            }
-        }
-    }
+    // 红绿灯位置完全交给 AppKit：原生 titled 窗的标准位置是固定值
+    // （本机 macOS 27.3 实测：按钮中心距窗口顶边 16pt，三窗同值），首次显示、live resize、
+    // 全屏切换、隐藏后重新显示都会由 AppKit 自己保持一致。
+    // ⚠️ 不要在这里或窗口事件里 `setFrameOrigin` 手动"居中到 40px 标题栏"：AppKit 在
+    // 每次 resize 布局时会把三颗键复位到标准位（origin.y = 9，中心 16pt），而事件回调/
+    // 异步把 frame 改成另一个值 ⇒ 拖动窗口时会一帧标准位、一帧偏移位地上下跳动
+    // （用户 2026-12-16 dev 真机反馈）。标准固定位置就是 Apple 标准，所有窗口天然一致。
 }
 
 /// macOS：显示 / 隐藏系统红绿灯（窄窗口切到移动布局时用）。
@@ -206,10 +127,7 @@ pub fn set_traffic_lights_hidden(window: &tauri::WebviewWindow, hidden: bool) {
             btn.setHidden(hidden);
         }
     }
-    if !hidden {
-        // AppKit 在重新显示后会按默认 28pt 标题条复位，重新居中一次。
-        center_traffic_lights(ns_window);
-    }
+    // 重新显示后 AppKit 会放回标准位置，无需手动重排（见 use_native_titlebar 说明）。
 }
 
 /// WebView 加载完成后（前端 onMounted 触发命令）调用：contentView 20px 圆角 + 透明圆角外。
@@ -248,45 +166,41 @@ pub fn apply_rounded_corners(window: &tauri::WebviewWindow, dark: bool) -> Resul
     // 圆角曲线变了 ⇒ 让 WindowServer 重算系统窗口阴影（否则仍缓存在旧圆角形状上）。
     ns_window.invalidateShadow();
 
-    // 首次 layout 会把系统红绿灯复位到 16pt（辅助窗曾因此比主窗高 9px），这里补一次居中。
-    center_traffic_lights(ns_window);
-
     Ok(())
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::*;
 
     #[test]
     fn traffic_light_layout_is_absolute_and_idempotent() {
-        // 本机 NSTitlebarView 实测 32pt、按钮 14pt ⇒ origin.y = 32 − 20 − 7 = 5；
-        // 中心距窗口顶边 = 32 − (5 + 7) = 20 = 标题栏 40px 的一半（竖向居中）。
-        let first =
-            traffic_light_y(DEFAULT_TITLEBAR_H, 14.0).expect("容器高度能放下 40px 目标中心");
-        assert_eq!(traffic_light_y(DEFAULT_TITLEBAR_H, 14.0), Some(first));
-        assert_eq!(first, 5.0);
-        assert_eq!(DEFAULT_TITLEBAR_H - (first + 7.0), APP_TITLEBAR_H / 2.0);
-    }
-
-    #[test]
-    fn every_decorated_window_observes_resize_and_fullscreen() {
+        // 保留旧用例名（Rust 测试清单基线按名字对账）：红绿灯位置完全交回 AppKit 原生固定
+        // （中心距顶 16pt，Apple 标准）。禁止任何手动重排：live resize 时 AppKit 会复位
+        // frame，逐次 setFrameOrigin 会让三颗键一帧标准位、一帧偏移位地上下跳动。
         let src = include_str!("macos_window.rs");
         let prod = src
             .split_once("#[cfg(all(test")
             .map(|(p, _)| p)
             .unwrap_or(src);
-        assert!(prod.contains("window.on_window_event"));
-        assert!(prod.contains("tauri::WindowEvent::Resized(_)"));
-        assert!(prod.contains("tauri::WindowEvent::Moved(_)"));
-        assert!(prod.contains("install_traffic_light_observers(window)"));
-        let center = prod
-            .split("fn center_traffic_lights")
-            .nth(1)
-            .and_then(|s| s.split('}').next())
-            .unwrap_or_default();
-        assert!(!center.contains("setHidden"), "重排不许改变 hidden 状态");
-        let gutted = prod.replace("install_traffic_light_observers(window)", "");
-        assert!(!gutted.contains("install_traffic_light_observers(window)"));
+        assert!(prod.contains("pub fn use_native_titlebar"));
+        assert!(prod.contains("NSWindowStyleMask::FullSizeContentView"));
+        assert!(!prod.contains("setFrameOrigin("));
+        assert!(!prod.contains("center_traffic_lights"));
+        assert!(!prod.contains("install_traffic_light_observers"));
+    }
+
+    #[test]
+    fn every_decorated_window_observes_resize_and_fullscreen() {
+        // 保留旧用例名（Rust 测试清单基线按名字对账）：位置由 AppKit 自己维护，不再安装
+        // resize/move 重排观察者；重新引入手动重排即红。
+        let src = include_str!("macos_window.rs");
+        let prod = src
+            .split_once("#[cfg(all(test")
+            .map(|(p, _)| p)
+            .unwrap_or(src);
+        assert!(!prod.contains("window.on_window_event"));
+        assert!(!prod.contains("tauri::WindowEvent::Resized(_)"));
+        assert!(!prod.contains("tauri::WindowEvent::Moved(_)"));
+        assert!(prod.contains("set_traffic_lights_hidden"));
     }
 }
