@@ -968,6 +968,15 @@ function onResizeEnd() {
   document.body.style.userSelect = "";
   storageSet(LIST_W_KEY, String(listW.value));
 }
+
+/**
+ * 移动布局下整页覆盖层（MobilePageFrame overlay）的顶部让位：
+ * Windows/Linux 窄窗仍保留自绘标题栏（z-[85]），而覆盖层是 z-[60] 的 fixed inset-0，
+ * 不让开的话标题栏会压住覆盖层头部与返回键。Android/iOS/macOS 移动布局没有标题栏，让位为 0。
+ */
+const mobileOverlayTop = computed(() =>
+  app.isMobile && !(isAndroid || isIOS || isMac) ? "var(--gosslan-title-h)" : "0px",
+);
 </script>
 
 <template>
@@ -982,6 +991,7 @@ function onResizeEnd() {
     :class="app.isMobile
       ? 'h-dvh'
       : 'h-screen ring-1 ring-inset ring-[var(--gosslan-window-ring)]'"
+    :style="{ '--gosslan-mobile-overlay-top': mobileOverlayTop }"
   >
     <!-- 移动端顶部安全区：大圆角/刘海屏下为状态栏留出空间，避免搜索框顶到屏幕外框 -->
     <div v-if="app.isMobile" class="safe-top shrink-0"></div>

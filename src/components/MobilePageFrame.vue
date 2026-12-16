@@ -54,6 +54,7 @@ const backAria = () => props.backLabel ?? t("common.back");
     :class="mode === 'overlay'
       ? 'fixed inset-0 z-[60] flex flex-col bg-[var(--gosslan-bg)] pt-[var(--gosslan-inset-top)]'
       : 'flex h-full min-h-0 flex-col'"
+    :style="mode === 'overlay' ? { top: 'var(--gosslan-mobile-overlay-top, 0px)' } : undefined"
   >
     <!-- 统一头部：返回键（BackArrow，按平台适配）+ 标题 + 右侧操作区。
          返回键是原生 button + tap-safe，保证触控可达（designGuards）。 -->

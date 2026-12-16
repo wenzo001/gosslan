@@ -4990,11 +4990,17 @@ async function main() {
       }
       const snapLen = results.length;
       const snapCounts = { ...STATE_COUNTS };
-      // 段前统一清一次视口覆盖：上一段若把窗口改成 390、又在中途抛错没走到自己的
+      // 段前统一把视口钉成桌面档：上一段若把窗口改成 390、又在中途抛错没走到自己的
       // clearDeviceMetricsOverride，下一段就会在窄屏里量桌面尺寸的落点。
       // 2026-11-04 的 zh-CN 全量里 `inputpanel` 正是这样整段红的（单跑 25/25 绿）。
-      // 段自己需要窄屏会在段内重新设，这条只负责把上一段的残留抹掉。
-      try { await cdp.send("Emulation.clearDeviceMetricsOverride"); } catch { /* 清不掉不影响本段判据 */ }
+      // 之前只 clear 覆盖，但 Chrome 153 headless 默认窗口是 762×428（≤767 命中移动断点），
+      // 于是所有按桌面写的段都跑在移动布局里（slider 的 min 变成 2、任务/Toast 等整片红）。
+      // 显式设成与 headed 默认相同的 1200×900 桌面视口，段自己需要窄屏会在段内重新设。
+      try {
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: 1200, height: 900, deviceScaleFactor: 1, mobile: false,
+        });
+      } catch { /* 设不上不影响本段判据 */ }
       try {
         await fn();
         return;
@@ -16665,7 +16671,9 @@ async function runAudit3(cdp, url) {
       while (node && node !== document.documentElement) {
         if (node !== el && node.contains(el)) break;
         const r = node.getBoundingClientRect();
-        if (!(cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom)) break;
+        // 命中元素可能是 0 高/亚像素的 path（如返回箭头的 svg 路径），整数 center 会
+        // 恰好落在它 round 后的边界之外 ⇒ 不能用严格包含直接 break，留 1px 容差。
+        if (!(cx >= r.left - 1 && cx <= r.right + 1 && cy >= r.top - 1 && cy <= r.bottom + 1)) break;
         best = Math.max(best, r.width * r.height);
         node = node.parentElement;
       }

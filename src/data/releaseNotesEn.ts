@@ -16,6 +16,7 @@ This release also includes the shared-directory archive download fixes and the A
 - **Touch and controls**: tappable mobile rows now have a 44pt minimum height; row divider indentation aligns with the content leading edge; hand-written outline buttons in Notifications, Files, Storage, Network and Updates now use the shared button components.
 - **States and confirmation**: selected states for chat bubble presets, backup scope and update sources now add a check mark or radio dot instead of relying on color alone; revoking/removing authorized apps and removing cross-subnet addresses use confirmation dialogs; storage stats show a placeholder while loading; export and import backup passphrases are stored separately.
 - **Integrations**: authorized apps, external sharing and integration guides now use consistent grouped settings cards and rows.
+- **Narrow Windows/Linux windows**: full-screen overlays (settings / logs / links / profile) in the mobile layout now start below the custom title bar, so the Back button is no longer covered.
 
 ### Also included since v7.21.4
 - **Shared directory archive downloads**: archive error-code recognition, a wait watchdog and cross-session guards; fixed the macOS 27 system save-panel crash by saving archives directly to the app's receive folder with preparation, real progress, saved path and retry states.
