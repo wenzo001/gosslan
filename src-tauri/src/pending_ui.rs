@@ -38,6 +38,7 @@ static PENDING: Mutex<Pending> = Mutex::new(Pending {
 
 /// 暂存一条「点了系统通知」。多次点击只留最后一条（与实时事件"先到先切"最终只落最新一条一致，
 /// 且避免重建期间连点把队列撑大）。
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn queue_notification_click(click: crate::notifications::NotificationClick) {
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     p.notification_clicks.clear();
@@ -45,6 +46,7 @@ pub fn queue_notification_click(click: crate::notifications::NotificationClick) 
 }
 
 /// 暂存「点了托盘图标 ⇒ 跳第一条未读」。布尔幂等。
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn queue_tray_open_unread() {
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     p.tray_open_unread = true;
