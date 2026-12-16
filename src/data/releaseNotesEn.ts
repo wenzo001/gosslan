@@ -6,6 +6,11 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.21.4] - 2026-12-16
+
+### Fix: macOS traffic lights no longer jump vertically while resizing the window
+- **Fixed native position**: the close / minimize / full-screen buttons now stay at the standard AppKit position (button center 16pt from the top of the window) instead of being repositioned to the center of the 40px custom title bar. Dragging a window edge no longer makes them flicker between the standard position and an offset one. The main window and the settings / logs / group tasks / preview windows are identical after first show, resize, fullscreen and hide/restore.
+
 ## [7.21.3] - 2026-12-16
 
 ### Improvement: unified macOS window chrome and concentric corners
