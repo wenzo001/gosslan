@@ -498,10 +498,32 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
             note_end("main_thread", now - start);
         }
 
+        // 主窗口被关窗进托盘回收（整棵 WebView 进程树退出）时，没有渲染层心跳是**预期**的：
+        // 不做 HANG 判定/通知/自愈/reload，丢弃进行中的 episode（没有界面可恢复）。
+        // 窗口重建后主窗重新出现，心跳阈值从重建时刻起算，回收期间不算停摆。
+        #[cfg(desktop)]
+        let ui_reclaimed = app.get_webview_window(MAIN_WINDOW_LABEL).is_none();
+        #[cfg(not(desktop))]
+        let ui_reclaimed = false;
+        if ui_reclaimed {
+            if let Some((start, _, _)) = renderer_episode.take() {
+                note_end("ui_renderer", now - start);
+                #[cfg(desktop)]
+                crate::tray::set_watchdog_tooltip(&app, None);
+            }
+            episode_tree = None;
+            verify = None;
+            recover_episode = None;
+            hb_floor = now;
+        }
+
         // ---- 启动 60 s 仍无任何心跳 ⇒ 渲染层从开机起就是死的（只提示，不动作）----
         if !boot_checked && now - boot_at >= BOOT_HEARTBEAT_GRACE_MS {
             boot_checked = true;
-            if autorecover_enabled && state.ui_heartbeat_ms.load(Ordering::SeqCst) == 0 {
+            if autorecover_enabled
+                && !ui_reclaimed
+                && state.ui_heartbeat_ms.load(Ordering::SeqCst) == 0
+            {
                 crate::logging::crash_note(&format!(
                     ">>> code=UI_AUTO_RECOVER_FAILED reason=no_heartbeat_after_boot \
                      waited_ms={BOOT_HEARTBEAT_GRACE_MS}"
@@ -571,7 +593,7 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
                 );
             }
         }
-        if hb > 0 {
+        if hb > 0 && !ui_reclaimed {
             // 唤醒后心跳时间戳还停在睡前 ⇒ 用 `hb_floor`（唤醒时刻）兜住：
             // 只豁免睡眠那一段，唤醒之后渲染层若仍不恢复，停滞照常从 0 长起来。
             let hb_effective = if hb_floor > 0 { hb.max(hb_floor) } else { hb };
@@ -624,7 +646,7 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
         // 反重启风暴由 `mem_shed` 的带时间戳标记把关，被拒时保持三档降载。
         if !restart_requested && crate::mem_shed::level() == crate::mem_shed::LoadShedLevel::Tier3 {
             let hb_effective = if hb_floor > 0 { hb.max(hb_floor) } else { hb };
-            let renderer_stall = if hb > 0 && active {
+            let renderer_stall = if hb > 0 && active && !ui_reclaimed {
                 now - hb_effective
             } else {
                 0
@@ -643,7 +665,7 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
         // 判据只看心跳 / 主线程探针 / 聚焦读数，不看版本号（见 [`RecoverInput`]）：
         // 5.16.74 与之后的版本走同一套逻辑。verify 窗口未结束或已请求重启时不再判，
         // 免得同一轮停摆重复 reload。
-        if hb > 0 && verify.is_none() && !restart_requested {
+        if hb > 0 && verify.is_none() && !restart_requested && !ui_reclaimed {
             let hb_effective = if hb_floor > 0 { hb.max(hb_floor) } else { hb };
             let stale = now - hb_effective;
             let focused = state.ui_last_focus_focused.load(Ordering::SeqCst);
@@ -808,6 +830,16 @@ fn install_window_event_probe<R: tauri::Runtime>(
         }
         _ => {}
     });
+}
+
+/// 主窗口被关窗回收后重建时，重新挂上轻量探针（focus/resize 时间戳）。
+/// 启动时那一次挂在旧窗口上，随旧窗口销毁而失效。
+#[cfg(desktop)]
+pub(crate) fn attach_window_event_probe(
+    app: &tauri::AppHandle,
+    state: &Arc<crate::state::AppState>,
+) {
+    install_window_event_probe(app, state);
 }
 
 #[cfg(not(desktop))]

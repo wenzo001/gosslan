@@ -246,16 +246,50 @@ pub fn setup(app: &AppHandle, lang: UiLang) -> tauri::Result<()> {
             }
         }
         "settings" => {
-            let _ = handle.emit(MENU_SETTINGS, ());
+            // 主窗口已因关窗回收 WebView 而不存在：先重建窗口，动作暂存到前端就绪后补执行
+            // （新建的 WebView 来不及注册监听，立刻 emit 会丢）。窗口还在时行为不变（只 emit）。
+            if app
+                .get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
+                .is_none()
+            {
+                crate::tray::show_main_window(app);
+                crate::pending_ui::queue_app_action("gosslan:open-settings");
+            } else {
+                let _ = handle.emit(MENU_SETTINGS, ());
+            }
         }
         "add-friend" => {
-            let _ = handle.emit(MENU_ADD_FRIEND, ());
+            if app
+                .get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
+                .is_none()
+            {
+                crate::tray::show_main_window(app);
+                crate::pending_ui::queue_app_action("gosslan:add-friend");
+            } else {
+                let _ = handle.emit(MENU_ADD_FRIEND, ());
+            }
         }
         "search" => {
-            let _ = handle.emit(MENU_SEARCH, ());
+            if app
+                .get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
+                .is_none()
+            {
+                crate::tray::show_main_window(app);
+                crate::pending_ui::queue_app_action("gosslan:focus-search");
+            } else {
+                let _ = handle.emit(MENU_SEARCH, ());
+            }
         }
         "logs" => {
-            let _ = handle.emit(MENU_LOGS, ());
+            if app
+                .get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
+                .is_none()
+            {
+                crate::tray::show_main_window(app);
+                crate::pending_ui::queue_app_action("gosslan:open-logs");
+            } else {
+                let _ = handle.emit(MENU_LOGS, ());
+            }
         }
         _ => crate::external_link_window::handle_menu_action(app, event.id().as_ref()),
     });

@@ -228,6 +228,11 @@ export const api = {
   getPeers: () => invoke<Peer[]>("get_peers"),
   searchNearbyPeers: () => invoke<Peer[]>("search_nearby_peers"),
   focusWindow: () => invoke<void>("focus_window"),
+  /**
+   * 关窗进托盘会销毁主窗口 WebView，再次唤起时窗口/前端都是新建的；
+   * 重建期间到达的托盘/通知/原生菜单意图由后端暂存，前端就绪后在这里取走补执行。
+   */
+  takePendingUiIntents: () => invoke<PendingUiIntents>("take_pending_ui_intents"),
   shakeWindow: () => invoke<void>("shake_window"),
   /**
    * 提请用户注意：Windows 闪任务栏按钮、macOS 弹跳 Dock 图标，直到窗口回到前台。
@@ -1076,6 +1081,8 @@ export const api = {
   /** 处理授权深链：拉 metadata/请求 → 校验 → 存待确认 → 唤起主窗并 emit 确认页。 */
   deviceAuthHandleLink: (url: string) => invoke<DeviceAuthPrompt>("device_auth_handle_link", { url }),
   // 复合键定位（#8）：rp_origin + client_id + request_id，防跨 RP 的 request_id 撞键。
+  /** 冷启动/关窗重建后补拉当前仍有效的待确认设备认证事务（没有则 null）。 */
+  deviceAuthGetAnyPending: () => invoke<DeviceAuthPrompt | null>("device_auth_get_any_pending"),
   deviceAuthGetPending: (rpOrigin: string, clientId: string, requestId: string) =>
     invoke<DeviceAuthPrompt>("device_auth_get_pending", { rpOrigin, clientId, requestId }),
   /**
@@ -1284,6 +1291,14 @@ export interface NotificationClick {
   msg_id?: string;
   /** 群任务责任事件才有：点击后落到这条任务（`todo_update` 是静默消息，按 msg_id 定位找不到）。 */
   todo_id?: string;
+}
+
+/** 后端 `take_pending_ui_intents` 的返回（字段名与 Rust 侧 camelCase 对齐）。 */
+export interface PendingUiIntents {
+  notificationClicks: NotificationClick[];
+  trayOpenUnread: boolean;
+  /** 值同 `APP_ACTION`（`src/utils/appActions.ts`）。 */
+  appActions: string[];
 }
 
 export type EventHandlers = {

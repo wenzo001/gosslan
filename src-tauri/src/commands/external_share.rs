@@ -172,11 +172,11 @@ pub async fn begin_share(app: &tauri::AppHandle, raw: &str) -> Result<sh::ShareP
     // `unminimize` / `set_minimized` 在 tauri v2 的 `WebviewWindow` 上**没有**这两个方法
     // （E0599，macOS clippy 与 Android 门禁各实测一次）。窗口被最小化时靠 `show()` 唤回，
     // 这与既有授权深链的行为一致 —— 不为分享单独发明一套抬窗语义。
+    // 关窗进托盘后主窗口可能已被回收（整棵 WebView 退出）：show_main_window 会把它重建，
+    // 前端 SharePanel 挂载时用 `share_get_pending` 补拉这条已入队的分享（事件本身会丢，
+    // 上面 admit 已发生在唤醒之前）。
     #[cfg(desktop)]
-    if let Some(w) = app.get_webview_window(crate::WINDOW_MAIN) {
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
+    crate::tray::show_main_window(app);
     let _ = app.emit("share-request", &admitted);
     Ok(admitted)
 }

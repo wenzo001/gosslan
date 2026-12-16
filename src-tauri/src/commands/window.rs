@@ -234,7 +234,8 @@ pub fn window_toggle_fullscreen(_app: tauri::AppHandle) -> bool {
 
 /// 关闭**当前窗口**。
 ///
-/// **主窗口 = 隐藏**（托盘语义：关掉窗口 ≠ 退出应用，与 `tray.rs` 的 CloseRequested 一致）；
+/// **主窗口 = `close()`**：走 `tray::install_close_to_tray` 的 CloseRequested 处理器
+/// （隐藏 → 后台销毁主窗口 WebView 进程树，进程继续驻留托盘；与系统「×」完全同一条路）；
 /// **辅助窗口 = `close()`**，但"关了就藏"这件事由各自的 `AUX_*_RESIDENT` 决定 ——
 /// 凡是常驻那几扇（现读 `commands/logs.rs` 里那几个常量），`install_hide_on_close` 已把
 /// `close()` 变成"prevent + hide"，所以这里对它们调 `close()` 实际是藏起来。
@@ -245,11 +246,17 @@ pub fn window_toggle_fullscreen(_app: tauri::AppHandle) -> bool {
 #[cfg(desktop)]
 #[tauri::command]
 pub fn window_close(window: tauri::WebviewWindow) {
-    if window.label() == crate::WINDOW_MAIN {
-        let _ = window.hide();
-    } else {
-        let _ = window.close();
-    }
+    // 不能再对主窗口只 `hide()`：关掉后要回收整棵 WebView2 进程树，统一走 `close()` →
+    // CloseRequested（主窗口由托盘模块的 `install_close_to_tray_for` 拦关闭、隐藏并回收；
+    // 辅助窗口由各自的 `AUX_*_RESIDENT` / `install_hide_on_close` 决定隐藏或真销毁）。
+    let _ = window.close();
+}
+
+/// 取走关窗回收主窗口、重建期间后端暂存的 UI 意图（托盘/通知/原生菜单）。
+/// 前端主窗口就绪后调用一次，见 `pending_ui.rs` 的说明。
+#[tauri::command]
+pub fn take_pending_ui_intents() -> crate::pending_ui::PendingUiIntents {
+    crate::pending_ui::take()
 }
 
 /// 移动端：保持既有行为（隐藏主窗口）。

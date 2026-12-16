@@ -753,19 +753,24 @@ pub fn on_notification_clicked(
     msg_id: Option<String>,
     todo_id: Option<String>,
 ) {
+    let click = NotificationClick {
+        kind,
+        conv_id,
+        msg_id,
+        todo_id,
+    };
     // 托盘是桌面概念（`mod tray` 本身是 `#[cfg(desktop)]`）；移动端的系统通知自带
     // "点开就回到前台"的行为，不需要也无法从后端唤起窗口。
     #[cfg(desktop)]
-    crate::tray::show_main_window(app);
-    let _ = app.emit(
-        EVENT_NOTIFICATION_CLICKED,
-        NotificationClick {
-            kind,
-            conv_id,
-            msg_id,
-            todo_id,
-        },
-    );
+    {
+        // 关窗回收主窗口后，这里会重建窗口；新建的 WebView 还没注册监听 ⇒ 若立刻 emit
+        // 会丢（窗口出来了却没跳到那条会话）。暂存给前端就绪后补执行。
+        if crate::tray::show_main_window(app) {
+            crate::pending_ui::queue_notification_click(click);
+            return;
+        }
+    }
+    let _ = app.emit(EVENT_NOTIFICATION_CLICKED, click);
 }
 
 #[cfg(test)]

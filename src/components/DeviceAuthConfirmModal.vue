@@ -23,6 +23,7 @@ import {
 import { createInitScope } from "@/utils/initScope";
 import { errorCode } from "@/utils/errors";
 import { t } from "@/i18n";
+import type { DeviceAuthPrompt } from "@/types";
 
 const store = useDeviceAuthStore();
 const app = useAppStore();
@@ -37,23 +38,35 @@ const scopeChecks = ref<string[]>([]);
 /** 本次预勾了哪些（用来在页面上说明「沿用上次」）。 */
 const preCheckedScopes = ref<string[]>([]);
 
+// 同一 request_id 的重复事件（系统/浏览器重试、手动重复粘贴）：**不重置**用户正在
+// 修改的勾选与昵称开关。后端 emit 前已按 request_id 去重，这里再挡一层。
+function applyPrompt(p: DeviceAuthPrompt) {
+  if (shouldResetChecksForPrompt(store.pending, p)) {
+    // 新事务 ⇒ 上一笔的勾选**不带过来**（scope 是本次事务的授权）。
+    // 后端 prompt.nickname_default 是「同一 RP 上次的选择」记忆值；首次为 false。
+    // 用户 2026-11-17：「一键允许」⇒ 请求的 scope 默认全勾，点一次「允许」即完成，
+    // 清单在页面上明列、仍可逐项取消（一键是默认值不是强制）。
+    allowNickname.value = p.nickname_default;
+    preCheckedScopes.value = [...p.requested_scopes];
+    scopeChecks.value = [...p.requested_scopes];
+  }
+  store.setPending(p);
+}
+
 // 订阅与定时器都交给 initScope 成对拆除（判据 ㊷：不许手工卸载句柄）。
 const scope = createInitScope();
 onMounted(() => {
-  void api.onDeviceAuthRequest((p) => {
-    // 同一 request_id 的重复事件（系统/浏览器重试、手动重复粘贴）：**不重置**用户正在
-    // 修改的勾选与昵称开关。后端 emit 前已按 request_id 去重，这里再挡一层。
-    if (shouldResetChecksForPrompt(store.pending, p)) {
-      // 新事务 ⇒ 上一笔的勾选**不带过来**（scope 是本次事务的授权）。
-      // 后端 prompt.nickname_default 是「同一 RP 上次的选择」记忆值；首次为 false。
-      // 用户 2026-11-17：「一键允许」⇒ 请求的 scope 默认全勾，点一次「允许」即完成，
-      // 清单在页面上明列、仍可逐项取消（一键是默认值不是强制）。
-      allowNickname.value = p.nickname_default;
-      preCheckedScopes.value = [...p.requested_scopes];
-      scopeChecks.value = [...p.requested_scopes];
-    }
-    store.setPending(p);
-  }).then((un) => scope.onDispose(un));
+  void api.onDeviceAuthRequest((p) => applyPrompt(p)).then((un) => scope.onDispose(un));
+  // 冷启动 / 关窗回收主窗口后由深链重建：`device-auth-request` 事件可能发在页面注册监听
+  // 之前而丢失（后端已入队）⇒ 挂载后补拉当前仍有效的待确认事务。
+  void api
+    .deviceAuthGetAnyPending()
+    .then((p) => {
+      if (p) applyPrompt(p);
+    })
+    .catch(() => {
+      /* 补拉失败不影响实时事件；没有待确认事务是常态 */
+    });
   // 清数据（clearAllData / resetAfterDataCleared 经后端广播 data-cleared）一并清掉确认页（#8）：
   // 后端已清待确认事务与绑定，前端若留着旧确认页，用户会以为还能批准一个已不存在的事务。
   void api.onDataCleared(() => store.clear()).then((un) => scope.onDispose(un));

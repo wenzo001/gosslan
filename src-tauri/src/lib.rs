@@ -90,6 +90,8 @@ mod open_path;
 /// panic 现场的最小栈快照（32 帧地址 + exe 基址 + pid/tid/线程名）。
 /// 正式包继续 strip，符号由 CI 归档的 PDB 离线解析。
 mod panic_stack;
+/// 关窗回收主窗口（WebView2 进程树）期间暂存的 UI 意图，前端就绪后补执行。
+mod pending_ui;
 /// 电源 / 锁屏探针（桌面）：给运行档位提供判据，见该模块头与 [`runtime_profile`]。
 #[cfg(desktop)]
 mod power;
@@ -532,7 +534,7 @@ fn finish_boot(app: &tauri::AppHandle, state: std::sync::Arc<state::AppState>) {
     // 低内存分级减负 + 救命内存预留 + 三档崩前自重启。与看门狗同一处接线；
     // 反复进 `finish_boot`（错误页重试）不会起第二份。
     mem_shed::start(app.clone(), state.clone());
-    // 系统托盘：关闭主窗口仅隐藏到托盘，退出需走托盘菜单
+    // 系统托盘：关闭主窗口 = 驻留托盘并回收主窗口 WebView，退出需走托盘菜单
     // ⚠️ 三条语句必须一起包进 `#[cfg(desktop)]` 块：属性只作用于**紧跟其后的那一条**，
     //    拆开写会让 `tray::setup(...)` 掉出 cfg ⇒ 移动端编不过（E0433，真踩过）。
     #[cfg(desktop)]
@@ -1023,6 +1025,7 @@ pub fn run() {
             commands::get_peers,
             commands::search_nearby_peers,
             commands::focus_window,
+            commands::take_pending_ui_intents,
             commands::shake_window,
             commands::request_attention,
             commands::set_unread_badge,
@@ -1222,6 +1225,7 @@ pub fn run() {
             commands::import_external_links_from_url,
             commands::device_auth_handle_link,
             commands::device_auth_get_pending,
+            commands::device_auth_get_any_pending,
             commands::device_auth_approve,
             commands::device_auth_deny,
             commands::device_auth_list_bindings,
@@ -1292,6 +1296,20 @@ pub fn run() {
                 if let Some(st) = app_handle.try_state::<std::sync::Arc<crate::state::AppState>>() {
                     st.logger.write_exit_marker();
                 }
+            }
+        }
+        // 关窗进托盘回收主窗口（整棵 WebView2 进程树）后，最后一个窗口销毁会触发
+        // ExitRequested { code: None }；此时托盘还在，必须拦下退出（否则回收完 WebView
+        // 连托盘宿主一起没了）。程序化退出（托盘「退出」/ 重启）是 code: Some，不拦。
+        #[cfg(desktop)]
+        if let tauri::RunEvent::ExitRequested {
+            code: None,
+            ref api,
+            ..
+        } = event
+        {
+            if tray::should_stay_in_tray(app_handle) {
+                api.prevent_exit();
             }
         }
         // macOS：点击 Dock 图标且无可见窗口时恢复主窗口（避免「程序没反应」的错觉）

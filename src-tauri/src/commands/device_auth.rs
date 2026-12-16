@@ -675,6 +675,11 @@ pub async fn handle_device_auth_link(app: &tauri::AppHandle, url: String) -> Res
             }
         }
     }
+    // 关窗进托盘后主窗口可能已被回收（整棵 WebView 退出）：show_main_window 会把主窗重建，
+    // 重建期间事件会丢 ⇒ 确认页挂载时用 `device_auth_get_any_pending` 补拉这条已入队事务。
+    #[cfg(desktop)]
+    crate::tray::show_main_window(&s.app);
+    #[cfg(not(desktop))]
     if let Some(w) = s.app.get_webview_window(crate::WINDOW_MAIN) {
         let _ = w.show();
         let _ = w.set_focus();
@@ -888,6 +893,32 @@ pub async fn device_auth_get_pending(
     })
     .await
     .map_err(|e| error_codes::coded(error_codes::DEVICE_AUTH_NETWORK, format!("读取任务被中断：{e}")))?
+}
+
+/// 冷启动/关窗重建后补拉：返回当前仍有效、代际最新的待确认事务（没有则 `None`）。
+/// 确认页挂载时调用 —— 主窗口被关窗回收后由深链唤醒的场景里，`device-auth-request` 事件
+/// 可能发在页面注册监听之前而丢失，必须靠这一条补上。
+#[tauri::command(async)]
+pub async fn device_auth_get_any_pending(
+    state: State<'_, Arc<crate::state::AppState>>,
+) -> Result<Option<da::DeviceAuthPrompt>, String> {
+    let s = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let now = crate::db::now_ms();
+        let mut map = s
+            .device_auth_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, p| p.expires_at_ms > now);
+        Ok(map.values().max_by_key(|p| p.generation).map(|p| p.prompt()))
+    })
+    .await
+    .map_err(|e| {
+        error_codes::coded(
+            error_codes::DEVICE_AUTH_NETWORK,
+            format!("读取待确认事务被中断：{e}"),
+        )
+    })?
 }
 
 /// 用户批准（可重试，#1）：排队 → 复核 → 读/建绑定并签名 → 回写 RP → **2xx 后才消费**事务。

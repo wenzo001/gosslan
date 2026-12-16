@@ -1,6 +1,6 @@
 import { acceptHMRUpdate, defineStore } from "pinia";
 import { computed, ref, shallowRef, watch } from "vue";
-import { api, bindEvents } from "@/api";
+import { api, bindEvents, APP_ACTION, emitAction } from "@/api";
 import { furthestStatus, markFailureInCache, markStatusInCache, patchMessageInConvLocal, transferFailureMsgIds, promoteOnPeerRead, syncProfileFromPeers } from "@/utils/messages";
 import { restoreLastConversationId } from "@/utils/startupConversation";
 import { safeStorageBackend, storageGet, storageSet } from "../utils/safeStorage.ts";
@@ -497,7 +497,7 @@ export const useChatStore = defineStore("chat", () => {
   Object.assign(apiRegistry, groupsModule);
   const mediaModule = createMediaModule(ctx);
   Object.assign(apiRegistry, mediaModule);
-  const { maybeNotify, ensureRemindChannel, handleIncomingNudge, handleIncomingRemind, routeNotificationClick, startTodoReminders, taskDiag, shakeSignal, nudgeNotice, notifMap, cancelNotificationTimers, subscribeTrayEvents, subscribeBotEvents } = notificationsModule;
+  const { maybeNotify, ensureRemindChannel, handleIncomingNudge, handleIncomingRemind, routeNotificationClick, startTodoReminders, taskDiag, shakeSignal, nudgeNotice, notifMap, cancelNotificationTimers, subscribeTrayEvents, subscribeBotEvents, openFirstUnreadConversation } = notificationsModule;
   // 托盘图标被点 ⇒ 跳第一条未读（用户 2026-11-16）。订阅在 store 初始化时做一次。
   void subscribeTrayEvents();
   // 后台轮询取到机器人消息 ⇒ 系统通知（只给摘要，不放正文）。
@@ -903,6 +903,22 @@ export const useChatStore = defineStore("chat", () => {
       console.error("[chat] 启动提及恢复失败：保留实时事件降级状态", e);
     }
     initialized.value = true;
+
+    // 关窗进托盘会销毁主窗口 WebView；重建期间的托盘/通知/原生菜单意图由后端暂存，
+    // 这里一次性取走并补执行（否则新建 WebView 收不到当时 emit 的事件）。
+    try {
+      const pending = await api.takePendingUiIntents();
+      if (pending.trayOpenUnread) openFirstUnreadConversation();
+      for (const p of pending.notificationClicks ?? []) {
+        routeNotificationClick(p.type, p.conv_id, p.msg_id, p.todo_id);
+      }
+      const actions = new Set(pending.appActions ?? []);
+      for (const action of Object.values(APP_ACTION)) {
+        if (actions.has(action)) emitAction(action);
+      }
+    } catch (e) {
+      console.error("[chat] 恢复关窗期间待处理意图失败", e);
+    }
 
     // 群任务截止提醒（ADR-0026 S5）：进程存活期定时 + 启动补偿；去重状态住本机。
     // 边界已与产品确认：不写 Android 原生调度（进程被杀后靠下次启动补偿）。

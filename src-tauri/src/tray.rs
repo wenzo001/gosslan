@@ -1,8 +1,10 @@
 //! 系统托盘：关闭主窗口时隐藏到托盘，只有托盘菜单「退出」才真正退出。
 //!
 //! 设计：所有桌面端（Windows / macOS / Linux）统一行为——
-//! - 点击窗口「×」：`prevent_close()` + 隐藏窗口，进程继续在后台运行（消息、发现、通知照常）
-//! - 点击托盘图标 / 菜单「显示主窗口」：恢复窗口
+//! - 点击窗口「×」：`prevent_close()` + 隐藏窗口，随后**销毁整棵 WebView2 进程树**，
+//!   进程继续在后台运行（消息、发现、通知照常）；关窗静置只剩 Rust 宿主进程
+//! - 点击托盘图标 / 菜单「显示主窗口」：窗口还在就恢复；已销毁就**重建主窗口**，
+//!   前端重新加载后由 localStorage/后端恢复会话、草稿、未读与窗口几何
 //! - 菜单「退出」：`app.exit(0)` 真正结束进程
 
 use std::sync::Arc;
@@ -590,15 +592,150 @@ pub fn flash_unread<R: tauri::Runtime + 'static>(_app: &tauri::AppHandle<R>) {}
 #[cfg(target_os = "macos")]
 pub fn stop_flash<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {}
 
-/// 恢复主窗口（取消最小化 → 显示 → 聚焦）。
-pub fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+/// 重建主窗口时互斥：托盘/通知/单实例可能同时叫起，只允许建一扇。
+static MAIN_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 主窗口已被本进程主动回收（关窗进托盘、WebView 树已销毁）⇒ 进程要驻留托盘。
+/// Tauri 在最后一个窗口关闭时会发 `ExitRequested { code: None }`；此时必须拦下退出。
+static MAIN_RECLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `ExitRequested { code: None }` 是否应当拦下：托盘还在，且主窗口是**我们主动回收的**
+/// （不是启动失败、不是用户从系统会话里结束应用）。`code: Some(_)`（托盘「退出」/ 重启）
+/// 一律不拦 —— 那两条路自己负责退出。
+pub fn should_stay_in_tray(app: &tauri::AppHandle) -> bool {
+    // ⚠️ 不要再检查 `get_webview_window(MAIN) .is_none()`：ExitRequested 由
+    // `TaoWindowEvent::Destroyed` 触发时，窗口可能还没从 Tauri 的 webview_windows 表里摘掉
+    // （2026-12-16 实测：带上这条判断会在重建重负载窗口时漏拦 → 事件循环退出、进程悬空挂死）。
+    // MAIN_RECLAIMED 只在「用户关窗进托盘」期间为真，重建/销毁失败都会清掉。
+    MAIN_RECLAIMED.load(std::sync::atomic::Ordering::SeqCst) && app.tray_by_id(TRAY_ID).is_some()
+}
+
+/// 重建主窗口（与 `tauri.conf.json` 里的 main 窗口同一份参数）。
+///
+/// ⚠️ 必须在**工作线程**上调用 builder：Windows 上 WebView2 创建会在调用线程泵消息，
+/// 主线程（托盘/菜单/IPC 回调）上同步创建会重入事件循环（同 `commands/logs.rs::ensure_aux_window`
+/// 的教训）。本文件的调用点都经 [`recreate_main_window`] 里的 `spawn` 落到工作线程。
+fn build_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    tauri::WebviewWindowBuilder::new(
+        app,
+        MAIN_WINDOW_LABEL,
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Gosslan")
+    .inner_size(1000.0, 680.0)
+    .min_inner_size(360.0, 640.0)
+    .center()
+    .resizable(true)
+    .fullscreen(false)
+    .decorations(false)
+    .transparent(false)
+    .shadow(true)
+    .background_color(tauri::window::Color(237, 241, 246, 255))
+    .visible(false)
+    .accept_first_mouse(true)
+    .build()
+}
+
+/// 重建后补上初始启动时对主窗口做过的系统外观设置（DWM 圆角 / macOS 原生标题栏）。
+fn decorate_main_window(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
+    let w = win.clone();
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(e) = crate::window_chrome::apply(&w) {
+            if let Some(state) = a.try_state::<Arc<crate::state::AppState>>() {
+                state
+                    .logger
+                    .warn("window", format!("系统圆角不可用（按直角降级）: {e}"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Err(e) = w.set_closable(true) {
+                if let Some(state) = a.try_state::<Arc<crate::state::AppState>>() {
+                    state
+                        .logger
+                        .warn("window", format!("恢复 macOS Cmd+W 关闭能力失败: {e}"));
+                }
+            }
+            crate::macos_window::use_native_titlebar(&w);
+        }
+    });
+}
+
+/// 主窗口不存在时在后台工作线程重建。
+fn recreate_main_window(app: &tauri::AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _guard = MAIN_CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if app.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
+            return;
+        }
+        match build_main_window(&app) {
+            Ok(win) => {
+                MAIN_RECLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
+                install_close_to_tray_for(&app, &win);
+                if let Some(state) = app.try_state::<Arc<crate::state::AppState>>() {
+                    // 新页面重新加载前没有渲染层心跳：把上一扇窗的旧心跳清掉，
+                    // 看门狗在首拍到达前不会把加载耗时误判成「界面卡死」（同冷启动口径）。
+                    state
+                        .ui_heartbeat_ms
+                        .store(0, std::sync::atomic::Ordering::SeqCst);
+                    crate::watchdog::attach_window_event_probe(&app, state.inner());
+                }
+                decorate_main_window(&app, &win);
+                if let Some(state) = app.try_state::<Arc<crate::state::AppState>>() {
+                    state.logger.info(
+                        "window",
+                        "code=MAIN_WINDOW_RECREATED 主窗口已按托盘/通知重新创建",
+                    );
+                }
+                // 首屏仍由前端挂载后 `focus_window` 显示（与冷启动同一条防白闪路径）；
+                // 前端若 4s 内没显示（初始化异常等）兜底显示，不与冷启动的兜底抢焦点。
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    if let Some(w) = handle.get_webview_window(MAIN_WINDOW_LABEL) {
+                        if matches!(w.is_visible(), Ok(false)) {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                if let Some(state) = app.try_state::<Arc<crate::state::AppState>>() {
+                    state.logger.warn(
+                        "window",
+                        format!("code=MAIN_WINDOW_RECREATE_FAILED error={e} —— 主窗口重建失败"),
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// 唤起主窗口（取消最小化 → 显示 → 聚焦）；主窗口已被销毁（关窗回收 WebView）时会重建。
+///
+/// 返回值：`true` = 本次触发了重建（窗口尚在重建中）。调用方据此把要发给前端的 UI 意图
+/// 暂存到 `pending_ui`，等前端就绪后补执行 —— 新建的 WebView 还来不及注册监听，
+/// 立刻 emit 会永久丢失（点通知/托盘却没跳转的真机形状）。
+pub fn show_main_window(app: &tauri::AppHandle) -> bool {
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        // 窗口还在（被显示回来时回收任务看到可见会自行放弃）：驻留标记回落为 false。
+        MAIN_RECLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        // 用户回来了 ⇒ 闪烁立刻收手（并落回真实未读状态）。
+        stop_flash(app);
+        return false;
     }
-    // 用户回来了 ⇒ 闪烁立刻收手（并落回真实未读状态）。
+    if app.try_state::<Arc<crate::state::AppState>>().is_none() {
+        return false;
+    }
+    recreate_main_window(app);
     stop_flash(app);
+    true
 }
 
 /// 安装托盘图标与「关闭到托盘」行为。
@@ -609,7 +746,7 @@ pub fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 /// 也**绝不把 Err 交回 setup** —— setup 返回 Err 在 Tauri 里会变成框架 panic，
 /// release 的 `panic = "abort"` 直接把进程带走（"打开就闪退"）。
 /// 这里恒返回 `()`，失败只留一行 stderr。
-pub fn setup<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+pub fn setup(app: &tauri::AppHandle) {
     let state = app.state::<Arc<crate::state::AppState>>();
     match build_tray(app, &state) {
         Ok(()) => {
@@ -767,10 +904,7 @@ pub fn refresh_tooltip<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 /// 构建托盘图标与菜单。
-fn build_tray<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    state: &Arc<crate::state::AppState>,
-) -> tauri::Result<()> {
+fn build_tray(app: &tauri::AppHandle, state: &Arc<crate::state::AppState>) -> tauri::Result<()> {
     let labels = tray_labels(state.is_zh());
     // 勿扰模式：**复用「通知总开关」**（`notify_enabled`，用户 2026-10-12 拍板）。
     // 勾选态 = 勿扰开 = 通知关。勾/取消由 CheckMenuItem 自身翻转，事件里只落库 + 广播。
@@ -784,7 +918,9 @@ fn build_tray<R: tauri::Runtime>(
         .menu(&menu)
         .tooltip(tray_tooltip(state.is_zh(), 0, &tray_who(state.as_ref())))
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => show_main_window(app),
+            "show" => {
+                show_main_window(app);
+            }
             "dnd" => {
                 // 勿扰模式 = 通知总开关取反（复用同一开关）。CheckMenuItem 点击时已自行翻转
                 // 勾选态，这里只把新值落库 + 同步缓存 + 广播给所有窗口（前端据此停止/恢复通知）。
@@ -903,11 +1039,16 @@ fn build_tray<R: tauri::Runtime>(
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                let recreated = show_main_window(tray.app_handle());
                 // 任务栏里闪的那个图标被点 ⇒ 前端**直接跳到第一条未读会话**
                 // （用户 2026-11-16：「点击那个闪烁的图标，就是直接进入第一个未读的新消息」）。
                 // 事件不带数据：前端自己知道哪条没读。
-                let _ = tray.app_handle().emit("tray-open-unread", ());
+                // 若窗口是本次重建的，前端还没注册监听 ⇒ 暂存，等前端就绪后补执行。
+                if recreated {
+                    crate::pending_ui::queue_tray_open_unread();
+                } else {
+                    let _ = tray.app_handle().emit("tray-open-unread", ());
+                }
             }
         });
 
@@ -918,16 +1059,100 @@ fn build_tray<R: tauri::Runtime>(
     Ok(())
 }
 
-/// 点击窗口「×」：阻止关闭并隐藏窗口，进程继续驻留托盘。
-fn install_close_to_tray<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+/// 点击窗口「×」：阻止关闭 → 隐藏 → 稍后在后台任务里销毁整棵 WebView2 进程树。
+///
+/// 为什么不是立即 `destroy()`：
+/// - 先在窗口事件回调里 `hide()`：窗口可见性变 hidden 会触发前端 `visibilitychange`，
+///   让去抖中的设置写入落库（与旧行为一致）；
+/// - `destroy()` 不能在窗口事件回调里同步做（那是 wry 的主线程事件循环，本仓为此死锁过，
+///   同 `commands/logs.rs::install_hidden_reclaim` 的纪律）；放到 `spawn` 后短延迟再销毁；
+/// - 延迟期间用户可能又把它叫回来了 ⇒ 销毁前复核仍不可见，可见就放弃这次销毁。
+///
+/// 窗口销毁后 WebView2 的 browser/renderer/GPU/network/storage 进程随之退出，
+/// 托盘静置只剩 gosslan.exe 宿主进程；再次唤起走 [`show_main_window`] 重建。
+fn install_close_to_tray_for(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
+    let app = app.clone();
+    let win2 = win.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win2.hide();
+            // **立刻**置位（不能等 150ms 后的任务）：窗口销毁/ExitRequested 可能比它早到，
+            // 迟置位会让 `should_stay_in_tray` 漏拦 → 事件循环退出、进程悬空。
+            MAIN_RECLAIMED.store(true, std::sync::atomic::Ordering::SeqCst);
+            let app_task = app.clone();
+            let w = win2.clone();
+            tauri::async_runtime::spawn(async move {
+                // 给前端 flush（visibilitychange）与隐藏合成一点时间，同时避免在回调里销毁。
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                if w.is_visible().unwrap_or(false) {
+                    // 延迟期间用户又把它显示出来了 ⇒ 放弃本次回收。
+                    MAIN_RECLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                // 销毁消息在极端负载（大量 IPC / 消息队列满）下可能瞬时发不出去：重试几次。
+                let mut last_err = None;
+                for attempt in 0..5u32 {
+                    if w.is_visible().unwrap_or(false) {
+                        MAIN_RECLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    match w.destroy() {
+                        Ok(()) => {
+                            #[cfg(target_os = "windows")]
+                            trim_process_working_set();
+                            if let Some(state) = app_task.try_state::<Arc<crate::state::AppState>>()
+                            {
+                                state.logger.info(
+                                    "window",
+                                    "code=MAIN_WINDOW_RECLAIMED 关窗进托盘：主窗口 WebView 已回收",
+                                );
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                150 * (attempt as u64 + 1),
+                            ))
+                            .await;
+                        }
+                    }
+                }
+                MAIN_RECLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(state) = app_task.try_state::<Arc<crate::state::AppState>>() {
+                    state.logger.warn(
+                        "window",
+                        format!(
+                            "code=MAIN_WINDOW_RECLAIM_FAILED error={}",
+                            last_err.map(|e| e.to_string()).unwrap_or_default()
+                        ),
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// 启动时给已存在的主窗口挂上「关闭即回收」处理器。
+fn install_close_to_tray(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let win2 = win.clone();
-        win.on_window_event(move |event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = win2.hide();
-            }
-        });
+        install_close_to_tray_for(app, &win);
+    }
+}
+
+/// 把本进程工作集里闲置的物理页还给系统（Windows）。
+///
+/// 关窗回收 WebView2 进程树后，宿主进程的工作集里还留着刚为 WebView 创建/通信用过的页；
+/// `SetProcessWorkingSetSize(-1, -1)` 是系统在最小化时自己也会做的回收（被访问时按需换入，
+/// 不影响任何状态/功能）。只降 RSS（工作集）读数，不改变提交量 —— 报告里如实分开写。
+#[cfg(target_os = "windows")]
+fn trim_process_working_set() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    const SZW_SIZE_MAX: usize = usize::MAX;
+    // SAFETY: 只对当前进程句柄调用系统 API，不持有任何引用/锁。
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), SZW_SIZE_MAX, SZW_SIZE_MAX);
     }
 }
 
