@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import Icon from "@/components/ui/Icon.vue";
 import { SliderRange, SliderRoot, SliderThumb, SliderTrack } from "reka-ui";
 import { useAppStore } from "@/stores/useAppStore";
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
@@ -155,12 +156,20 @@ const previewOtherStyle = computed(() => {
         <button
           v-for="p in CHAT_PRESETS"
           :key="p.key"
-          class="rounded-[var(--gosslan-radius-md)] border p-2 transition hover:bg-[var(--gosslan-hover)]"
+          class="relative rounded-[var(--gosslan-radius-md)] border p-2 transition hover:bg-[var(--gosslan-hover)]"
           :class="app.chatStyle.preset === p.key ? 'border-[var(--gosslan-primary)] ring-1 ring-[var(--gosslan-primary-ring)]' : 'border-[var(--gosslan-border)]'"
           :title="t(p.label)"
           :aria-pressed="app.chatStyle.preset === p.key"
           @click="app.setChatStyle({ preset: p.key })"
         >
+          <!-- 选中不仅靠描边颜色（HIG：不要只用颜色传达状态）：给一个对勾形提示。 -->
+          <span
+            v-if="app.chatStyle.preset === p.key"
+            aria-hidden="true"
+            class="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)]"
+          >
+            <Icon name="check" class="h-2.5 w-2.5" :stroke-width="3" />
+          </span>
           <div class="mb-1 text-center text-caption text-[var(--gosslan-text-2)]">{{ t(p.label) }}</div>
           <div class="flex items-center gap-1">
             <span class="h-4 flex-1 rounded-[var(--gosslan-radius-xs)]" :style="{ background: swatchOf(p).mineBubble }"></span>

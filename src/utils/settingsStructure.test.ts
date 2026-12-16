@@ -126,17 +126,27 @@ test("每个设置分区组件都被两个外壳引用（没有孤儿分区）",
   }
 });
 
-test("移动端一级列表与桌面同一套 5 类，且「文件与存储」装着存储/文件/重置", () => {
+test("移动端一级列表按 Apple 式三组（偏好设置 / 网络与数据 / 扩展与关于），且「文件与存储」装着存储/文件/重置", () => {
   assert.deepEqual(
     MOBILE_GROUPS.map((g) => g.key),
-    ["general", "network", "storageFiles", "integrations", "about"],
-    "移动端分组必须与桌面同序：通用 / 网络 / 文件与存储 / 第三方接入 / 关于",
+    ["preferences", "networkData", "extensionsAbout"],
+    "移动端分组必须为：偏好设置 / 网络与数据 / 扩展与关于（2026-12-16 Apple HIG 重排）",
   );
-  // 「文件与存储」组里必须有两条：文件与存储、重置与恢复（用户 2026-10-25）。
-  const group = MOBILE_GROUPS.find((g) => g.key === "storageFiles");
-  assert.ok(group, "缺「文件与存储」组");
+  // 「网络与数据」组里必须有两条：文件与存储、重置与恢复（用户 2026-10-25）。
+  const group = MOBILE_GROUPS.find((g) => g.key === "networkData");
+  assert.ok(group, "缺「网络与数据」组");
   assert.ok(group.items.includes("storageFiles"), "缺「文件与存储」条目");
   assert.ok(group.items.includes("reset"), "「重置与恢复」必须留在文件与存储组里，不许回通用");
+  // 单条分组与条目同名（网络→网络、关于→关于）的重复标签不再存在。
+  for (const g of MOBILE_GROUPS) {
+    for (const key of g.items) {
+      assert.notEqual(
+        g.titleKey,
+        MOBILE_SECTIONS.find((s) => s.key === key)?.titleKey,
+        `分组标题与条目 ${key} 同名，形成重复标签`,
+      );
+    }
+  }
 });
 
 test("设置卡片最后一行不画分隔线（判点在唯一外壳上，不靠调用方记得传 last）", () => {
@@ -227,16 +237,16 @@ test("资料分区：头像上传自己落库、失败回滚、不受昵称空�
 // 所以先逐项固化，再允许任何“合并清单”的改动。
 
 const MOBILE_SECTIONS_GOLDEN = [
-  { key: "profile", titleKey: "settings.item.profile", group: "general" },
-  { key: "general", titleKey: "settings.item.general", group: "general" },
-  { key: "appearance", titleKey: "settings.item.appearance", group: "general" },
-  { key: "chatStyle", titleKey: "settings.item.chatStyle", group: "general" },
-  { key: "notification", titleKey: "settings.item.notification", group: "general" },
-  { key: "network", titleKey: "settings.item.network", group: "network" },
-  { key: "storageFiles", titleKey: "settings.item.storageFiles", group: "storageFiles" },
-  { key: "integrations", titleKey: "settings.item.integrations", group: "integrations" },
-  { key: "about", titleKey: "settings.item.about", group: "about" },
-  { key: "reset", titleKey: "settings.item.reset", group: "storageFiles" },
+  { key: "profile", titleKey: "settings.item.profile", group: "account", iconKey: "user" },
+  { key: "general", titleKey: "settings.item.general", group: "preferences", iconKey: "sliders" },
+  { key: "appearance", titleKey: "settings.item.appearance", group: "preferences", iconKey: "palette" },
+  { key: "chatStyle", titleKey: "settings.item.chatStyle", group: "preferences", iconKey: "bubble" },
+  { key: "notification", titleKey: "settings.item.notification", group: "preferences", iconKey: "bell" },
+  { key: "network", titleKey: "settings.item.network", group: "networkData", iconKey: "wifi" },
+  { key: "storageFiles", titleKey: "settings.item.storageFiles", group: "networkData", iconKey: "storage" },
+  { key: "integrations", titleKey: "settings.item.integrations", group: "extensionsAbout", iconKey: "link" },
+  { key: "about", titleKey: "settings.item.about", group: "extensionsAbout", iconKey: "info" },
+  { key: "reset", titleKey: "settings.item.reset", group: "networkData", iconKey: "rotate" },
 ] as const;
 
 const MOBILE_ALIASES_GOLDEN = {
@@ -247,14 +257,20 @@ const MOBILE_ALIASES_GOLDEN = {
 
 const MOBILE_GROUPS_GOLDEN = [
   {
-    key: "general",
-    titleKey: "settings.group.general",
-    items: ["profile", "general", "appearance", "chatStyle", "notification"],
+    key: "preferences",
+    titleKey: "settings.group.preferences",
+    items: ["general", "appearance", "chatStyle", "notification"],
   },
-  { key: "network", titleKey: "settings.item.network", items: ["network"] },
-  { key: "storageFiles", titleKey: "settings.item.storageFiles", items: ["storageFiles", "reset"] },
-  { key: "integrations", titleKey: "settings.item.integrations", items: ["integrations"] },
-  { key: "about", titleKey: "settings.item.about", items: ["about"] },
+  {
+    key: "networkData",
+    titleKey: "settings.group.networkData",
+    items: ["network", "storageFiles", "reset"],
+  },
+  {
+    key: "extensionsAbout",
+    titleKey: "settings.group.extensionsAbout",
+    items: ["integrations", "about"],
+  },
 ] as const;
 
 const MOBILE_COMPONENTS_GOLDEN = {
@@ -349,7 +365,7 @@ test("设置清单 golden：移动/桌面/路由三份键集、顺序、别名�
   const router = read("router/settings.ts");
 
   assert.deepEqual(
-    MOBILE_SECTIONS.map(({ key, titleKey, group }) => ({ key, titleKey, group })),
+    MOBILE_SECTIONS.map(({ key, titleKey, group, iconKey }) => ({ key, titleKey, group, iconKey })),
     MOBILE_SECTIONS_GOLDEN.map((s) => ({ ...s })),
   );
   assert.deepEqual({ ...MOBILE_ALIASES }, { ...MOBILE_ALIASES_GOLDEN });

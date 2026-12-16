@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
+import type { IconName } from "@/components/ui/iconRegistry";
+import { SETTINGS_ICONS } from "@/utils/settingsIcons";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { routeLocationKey, routerKey } from "vue-router";
 import { pushRoute, replaceRoute } from "@/router/navigation";
-import { computed, inject, nextTick, ref, watch } from "vue";
+import { computed, inject, nextTick, ref, watch, type Component } from "vue";
 import { useAppStore } from "@/stores/useAppStore";
 import BaseModal from "@/components/BaseModal.vue";
 import MobilePageFrame from "@/components/MobilePageFrame.vue";
@@ -61,7 +63,7 @@ watch(
  * 三条），用它当二级页标题就会名不副实 —— 用户点进「外观」看到的标题却是「外观与通知」
  * （用户 2026-09-21 报的正是这一类：桌面「外观与通知」里只有外观）。
  */
-const SECTION_COMPONENTS: Record<MobileSectionKey, any> = {
+const SECTION_COMPONENTS: Record<MobileSectionKey, Component> = {
   profile: ProfileSection,
   general: GeneralSection,
   appearance: AppearanceSection,
@@ -76,7 +78,7 @@ const SECTION_COMPONENTS: Record<MobileSectionKey, any> = {
 
 // 2026-10-25（第 4 版）：存储与文件合成「文件与存储」二级页（旧的 storage / files 键走别名归一）；
 // 重置与恢复是同一分类下的另一页。
-const SECTIONS: Record<string, { titleKey: string; render: () => any }> = Object.fromEntries(
+const SECTIONS: Record<string, { titleKey: string; render: () => Component }> = Object.fromEntries(
   MOBILE_SECTIONS.map(({ key, titleKey }) => [
     key,
     { titleKey, render: () => SECTION_COMPONENTS[key] },
@@ -142,18 +144,28 @@ function selectSection(key: string) {
 /**
  * 一级列表的分组结构：每组包含多个条目，每条对应一个二级页。
  *
- * 2026-10-25 用户最终口径（第 4 版）：
- *  - 五组：**通用 / 网络 / 文件与存储 / 第三方接入 / 关于**（2026-11-17 拆出第三方）；
- *  - 「文件与存储」自己一组，装着存储、文件、重置与恢复（用户原话：
- *    「所有的文件与存储、重置清除列表、重置与恢复都在那个分类里」）；
- *  - 「安全」并入「关于」；桌面端与移动端共用这一套（`SettingsWindow` 同序）。
+ * 2026-12-16 按 Apple HIG 重排（用户同意调整信息架构）：
+ *  - 个人资料是顶部独立账号行（不在分组列表里）；
+ *  - 三组：**偏好设置 / 网络与数据 / 扩展与关于**（消掉「网络→网络」「关于→关于」的重复标签）；
+ *  - 「文件与存储」「重置与恢复」同属「网络与数据」；「第三方接入」「关于」同属「扩展与关于」；
+ *  - 每个条目带行首图标，与桌面侧栏共用 `SETTINGS_ICONS` 映射。
  */
-const GROUPS: { key: string; titleKey: string; items: { key: string; titleKey: string }[] }[] =
-  MOBILE_GROUPS.map((group) => ({
-    key: group.key,
-    titleKey: group.titleKey,
-    items: group.items.map((key) => ({ key, titleKey: MOBILE_TITLE_BY_KEY[key] })),
-  }));
+const MOBILE_ICON_BY_KEY = Object.fromEntries(
+  MOBILE_SECTIONS.map((s) => [s.key, SETTINGS_ICONS[s.iconKey]]),
+) as Record<MobileSectionKey, IconName>;
+const GROUPS: {
+  key: string;
+  titleKey: string;
+  items: { key: string; titleKey: string; icon: IconName }[];
+}[] = MOBILE_GROUPS.map((group) => ({
+  key: group.key,
+  titleKey: group.titleKey,
+  items: group.items.map((key) => ({
+    key,
+    titleKey: MOBILE_TITLE_BY_KEY[key],
+    icon: MOBILE_ICON_BY_KEY[key],
+  })),
+}));
 
 /** 移动端头部标题：一级=设置总标题；二级=该分区标题。 */
 const settingsTitle = computed(() =>
@@ -221,8 +233,26 @@ watch(
         class="gosslan-scroll min-h-0 flex-1 overflow-x-hidden overscroll-contain"
       >
         <div class="py-[var(--gosslan-card-pad)]">
-          <!-- 一级页：分组列表 -->
+          <!-- 一级页：顶部账号行 + 分组列表（Apple iOS「设置」式信息层级） -->
           <div v-if="mobileNav === null">
+            <!-- 个人资料独立成顶部账号行：不再与「通用设置」等偏好项挤在同一个分组里。 -->
+            <div class="mb-5">
+              <div class="overflow-hidden rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)]">
+                <button
+                  type="button"
+                  data-no-press
+                  data-settings-account
+                  class="settings-card-row flex w-full items-center gap-3 text-left text-emphasis transition-colors active:bg-[var(--gosslan-pressed)]"
+                  @click="selectSection('profile')"
+                >
+                  <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] text-[var(--gosslan-text-2)]">
+                    <Icon :name="MOBILE_ICON_BY_KEY.profile" class="h-4 w-4" />
+                  </span>
+                  <span class="min-w-0 flex-1 truncate text-[var(--gosslan-text)]" :title="t('settings.item.profile')">{{ t("settings.item.profile") }}</span>
+                  <Icon name="chevron-right" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
+                </button>
+              </div>
+            </div>
             <div v-for="g in GROUPS" :key="g.key" class="mb-5 last:mb-0">
               <div data-settings-group class="pb-1 text-caption font-medium tracking-wide text-[var(--gosslan-text-2)]">
                 {{ t(g.titleKey) }}
@@ -236,11 +266,16 @@ watch(
                 <button
                   v-for="(item, idx) in g.items"
                   :key="item.key"
+                  type="button"
                   data-no-press
                   class="settings-card-row flex w-full items-center gap-3 text-left text-emphasis transition-colors active:bg-[var(--gosslan-pressed)]"
                   :class="idx > 0 ? 'border-t border-[var(--gosslan-divider)]' : ''"
                   @click="selectSection(item.key)"
                 >
+                  <!-- 行首图标（iOS 设置列表的识别线索）：与桌面侧栏共用同一套图标映射。 -->
+                  <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] text-[var(--gosslan-text-2)]">
+                    <Icon :name="item.icon" class="h-4 w-4" />
+                  </span>
                   <span class="min-w-0 flex-1 truncate text-[var(--gosslan-text)]" :title="t(item.titleKey)">{{ t(item.titleKey) }}</span>
                   <Icon name="chevron-right" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
                 </button>
@@ -279,19 +314,20 @@ watch(
   <!-- 桌面端：卡片式弹窗（独立窗口见 `SettingsWindow.vue`；这里保留给「窗口不可用」的场景） -->
   <BaseModal v-else :open="open" :title="t('settings.title')" width="max-w-xl" @close="emit('close')">
     <OverlayScroll class="gosslan-scroll -mb-5 max-h-[75vh] space-y-[var(--gosslan-section-gap)] rounded-b-[var(--gosslan-radius-xl)] bg-[var(--gosslan-bg)] py-[var(--gosslan-section-gap)]">
+      <!-- 顺序与桌面左栏（DESKTOP_NAV）一致，避免桌面回退形态里分区顺序和独立窗口两套。 -->
       <ProfileSection :active="open" :reload-token="reloadToken" />
       <GeneralSection />
-      <NotificationSection />
       <AppearanceSection />
       <ChatStyleSection />
+      <NotificationSection />
       <NetworkSection :active="open" :reload-token="reloadToken" />
       <!-- 与桌面独立窗口同一套分类：存储、文件、重置与恢复同属「文件与存储」；安全并入关于。 -->
       <StorageSection :active="open" :reload-token="reloadToken" />
       <FilesSection :active="open" :reload-token="reloadToken" />
-      <ResetSection @restored="reloadToken++" />
-      <SecuritySection />
       <IntegrationsSection />
+      <SecuritySection />
       <AboutSection @dev-open="devDiagOpen = true" />
+      <ResetSection @restored="reloadToken++" />
     </OverlayScroll>
   </BaseModal>
 

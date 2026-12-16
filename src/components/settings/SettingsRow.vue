@@ -37,5 +37,6 @@ withDefaults(
          否则网络页的输入框看起来和别的设置行「不是一套」（用户 2026-10-24 报的样式不一致）。 -->
     <div class="ml-auto max-w-full shrink-0"><slot /></div>
   </div>
-  <div v-if="!last" class="ml-4 h-px bg-[var(--gosslan-divider)]" />
+  <!-- 分隔线左缩进与内容起始线对齐（卡片行左内距 token），而不是写死 16px。 -->
+  <div v-if="!last" class="ml-[var(--gosslan-card-pad)] h-px bg-[var(--gosslan-divider)]" />
 </template>

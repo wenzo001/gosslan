@@ -9,6 +9,8 @@ import SettingsRow from "@/components/settings/SettingsRow.vue";
 import SettingsToggle from "@/components/settings/SettingsToggle.vue";
 import SettingsSelect from "@/components/ui/SettingsSelect.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
+import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
+import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
 import { isAndroid } from "@/utils/platform";
@@ -422,7 +424,17 @@ async function addEndpoint() {
   }
 }
 
-async function removeEndpoint(address: string) {
+/** 移除跨网段地址需要确认（破坏性操作：HIG feedback/alerts 要求警告 + 取消）。 */
+const confirmRemoveEndpoint = ref<string | null>(null);
+
+function askRemoveEndpoint(address: string) {
+  confirmRemoveEndpoint.value = address;
+}
+
+async function confirmRemoveEndpointNow() {
+  const address = confirmRemoveEndpoint.value;
+  confirmRemoveEndpoint.value = null;
+  if (!address) return;
   try {
     endpoints.value = await api.removeRoutedEndpoint(address);
     app.toast(t("settings.network.routed.toast.removed"), "info");
@@ -469,15 +481,14 @@ async function removeEndpoint(address: string) {
       :label="t('settings.network.reconnect')"
       :description="t('settings.network.reconnect.desc')"
     >
-      <button
-        type="button"
-        class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-1.5 text-caption text-[var(--gosslan-text)] transition"
+      <SecondaryBtn
+        shrink
         :aria-busy="netBusy ? 'true' : 'false'"
         :disabled="netBusy"
         @click="reconnectNetwork"
       >
         {{ t("settings.network.reconnect.action") }}
-      </button>
+      </SecondaryBtn>
     </SettingsRow>
 
     <!-- 实时事件链路（10-22 审计 R-33 / D-29）。这类故障过去**只在坏的那一瞬间可见**：
@@ -489,15 +500,14 @@ async function removeEndpoint(address: string) {
       :description="chat.eventBridgeOk ? t('chat.eventBridgeOk') : t('chat.eventBridgeDown')"
       :description-min-lines="2"
     >
-      <button
-        type="button"
-        class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-1.5 text-caption text-[var(--gosslan-text)] transition"
+      <SecondaryBtn
+        shrink
         :aria-busy="rebinding ? 'true' : 'false'"
         :disabled="rebinding"
         @click="rebindEvents"
       >
         {{ t("chat.eventBridgeRetry") }}
-      </button>
+      </SecondaryBtn>
     </SettingsRow>
 
     <SettingsRow
@@ -535,13 +545,9 @@ async function removeEndpoint(address: string) {
       :description="app.bleAutostartHeld"
       last
     >
-      <button
-        type="button"
-        class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-1.5 text-caption text-[var(--gosslan-text)] transition"
-        @click="reEnableBluetooth"
-      >
+      <SecondaryBtn shrink @click="reEnableBluetooth">
         {{ t("settings.network.bluetooth.reEnable") }}
-      </button>
+      </SecondaryBtn>
     </SettingsRow>
   </SettingsGroup>
 
@@ -559,10 +565,11 @@ async function removeEndpoint(address: string) {
         {{ ep.address }}
       </span>
       <button
+        type="button"
         class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-danger-soft)] hover:text-[var(--gosslan-danger-ink)]"
         :aria-label="t('settings.network.routed.remove')"
         :title="t('settings.network.routed.remove')"
-        @click="removeEndpoint(ep.address)"
+        @click="askRemoveEndpoint(ep.address)"
       >
         <Icon name="trash2" class="h-3.5 w-3.5" />
       </button>
@@ -583,6 +590,7 @@ async function removeEndpoint(address: string) {
       <input
         v-model="newAddress"
         type="text"
+        :aria-label="t('settings.network.routed.placeholder')"
         :placeholder="t('settings.network.routed.placeholder')"
         class="h-9 min-w-0 flex-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1 text-body outline-none placeholder:text-[var(--gosslan-placeholder)] focus:border-[var(--gosslan-primary)]"
         @keyup.enter="ime.enter(addEndpoint, $event)"
@@ -618,12 +626,9 @@ async function removeEndpoint(address: string) {
       <span class="text-meta text-[var(--gosslan-danger-ink)]">
         {{ t("settings.network.relayServer.loadFailed") }}
       </span>
-      <button
-        class="tap-safe rounded-[var(--gosslan-radius-sm)] border border-[var(--gosslan-border)] px-2 py-1 text-meta transition hover:bg-[var(--gosslan-hover)]"
-        @click="loadRelayConfig()"
-      >
+      <SecondaryBtn size="xs" shrink @click="loadRelayConfig()">
         {{ t("common.retry") }}
-      </button>
+      </SecondaryBtn>
     </div>
 
     <SettingsRow :label="t('settings.network.relayServer.server')">
@@ -633,6 +638,7 @@ async function removeEndpoint(address: string) {
         inputmode="url"
         autocomplete="off"
         spellcheck="false"
+        :aria-label="t('settings.network.relayServer.server')"
         :placeholder="t('settings.network.relayServer.serverPlaceholder')"
         class="h-9 w-44 min-w-0 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1 text-right font-mono text-body outline-none placeholder:text-[var(--gosslan-placeholder)] focus:border-[var(--gosslan-primary)]"
         @keyup.enter="ime.enter(saveRelayConfig, $event)"
@@ -687,8 +693,8 @@ async function removeEndpoint(address: string) {
              ⚠️ 2026-10-24：配置是异步读回来的 ⇒ 这一格不能 `v-if`（读回 `enabled` 时
              按钮突然长出来，整张卡与下面的行都会跳一下，正是用户说的「点进去样式会变」）。
              改成**始终占位**、未启用时 `invisible` + disabled：高度与宽度在首帧就定死。 -->
-        <button
-          class="shrink-0 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3.5 py-1.5 text-body font-medium text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-40"
+        <SecondaryBtn
+          shrink
           :class="relayCfg.enabled ? '' : 'invisible'"
           :disabled="!relayCfg.enabled || relayProbing || !relayCfg.server.trim() || !relayCfg.token.trim()"
           :aria-hidden="relayCfg.enabled ? undefined : 'true'"
@@ -696,14 +702,14 @@ async function removeEndpoint(address: string) {
           @click="runRelayProbe(true)"
         >
           {{ t("settings.network.relayServer.check") }}
-        </button>
-        <button
-          class="shrink-0 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3.5 py-1.5 text-body font-medium text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)] disabled:opacity-40"
+        </SecondaryBtn>
+        <PrimaryBtn
+          shrink
           :disabled="relayBusy || !relayDirty"
           @click="saveRelayConfig"
         >
           {{ t("settings.network.relayServer.save") }}
-        </button>
+        </PrimaryBtn>
       </div>
     </SettingsRow>
   </SettingsGroup>
@@ -741,4 +747,13 @@ async function removeEndpoint(address: string) {
         </div>
       </template>
     </SettingsGroup>
+
+    <ConfirmDialog
+      :open="!!confirmRemoveEndpoint"
+      :title="t('settings.network.routed.removeTitle')"
+      :body="t('settings.network.routed.removeConfirm')"
+      :confirm-label="t('settings.network.routed.remove')"
+      @cancel="confirmRemoveEndpoint = null"
+      @confirm="confirmRemoveEndpointNow"
+    />
 </template>

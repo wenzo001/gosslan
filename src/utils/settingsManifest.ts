@@ -50,22 +50,23 @@ export type DesktopIconKey =
   | "info"
   | "rotate";
 
-/** 移动端二级页：key、标题键、所属分组（按界面顺序）。 */
+/** 移动端二级页：key、标题键、所属分组、图标（按界面顺序）。 */
 export const MOBILE_SECTIONS = [
-  { key: "profile", titleKey: "settings.item.profile", group: "general" },
-  { key: "general", titleKey: "settings.item.general", group: "general" },
-  { key: "appearance", titleKey: "settings.item.appearance", group: "general" },
-  { key: "chatStyle", titleKey: "settings.item.chatStyle", group: "general" },
-  { key: "notification", titleKey: "settings.item.notification", group: "general" },
-  { key: "network", titleKey: "settings.item.network", group: "network" },
-  { key: "storageFiles", titleKey: "settings.item.storageFiles", group: "storageFiles" },
-  { key: "integrations", titleKey: "settings.item.integrations", group: "integrations" },
-  { key: "about", titleKey: "settings.item.about", group: "about" },
-  { key: "reset", titleKey: "settings.item.reset", group: "storageFiles" },
+  { key: "profile", titleKey: "settings.item.profile", group: "account", iconKey: "user" },
+  { key: "general", titleKey: "settings.item.general", group: "preferences", iconKey: "sliders" },
+  { key: "appearance", titleKey: "settings.item.appearance", group: "preferences", iconKey: "palette" },
+  { key: "chatStyle", titleKey: "settings.item.chatStyle", group: "preferences", iconKey: "bubble" },
+  { key: "notification", titleKey: "settings.item.notification", group: "preferences", iconKey: "bell" },
+  { key: "network", titleKey: "settings.item.network", group: "networkData", iconKey: "wifi" },
+  { key: "storageFiles", titleKey: "settings.item.storageFiles", group: "networkData", iconKey: "storage" },
+  { key: "integrations", titleKey: "settings.item.integrations", group: "extensionsAbout", iconKey: "link" },
+  { key: "about", titleKey: "settings.item.about", group: "extensionsAbout", iconKey: "info" },
+  { key: "reset", titleKey: "settings.item.reset", group: "networkData", iconKey: "rotate" },
 ] as const satisfies readonly {
   key: MobileSectionKey;
   titleKey: string;
   group: string;
+  iconKey: DesktopIconKey;
 }[];
 
 /** key → 条目文案键；由 MOBILE_SECTIONS 现推，不手抄第二份。 */
@@ -73,17 +74,30 @@ export const MOBILE_TITLE_BY_KEY: Record<MobileSectionKey, string> = Object.from
   MOBILE_SECTIONS.map((s) => [s.key, s.titleKey]),
 ) as Record<MobileSectionKey, string>;
 
-/** 移动端一级列表：组顺序与组内条目顺序就是界面顺序。 */
+/**
+ * 移动端一级列表：组顺序与组内条目顺序就是界面顺序。
+ *
+ * 2026-12-16 按 Apple HIG 重排（用户同意调整信息架构）：
+ *  - 个人资料拆成顶部独立账号行（对应 iOS「设置」顶部的 Apple 账户行），不再埋在分组里；
+ *  - 原「网络 / 文件与存储 / 第三方接入 / 关于」单条分组标题与条目同名（网络→网络），
+ *    属于重复标签；合并成三个有实质内容的组：偏好设置 / 网络与数据 / 扩展与关于。
+ */
 export const MOBILE_GROUPS = [
   {
-    key: "general",
-    titleKey: "settings.group.general",
-    items: ["profile", "general", "appearance", "chatStyle", "notification"],
+    key: "preferences",
+    titleKey: "settings.group.preferences",
+    items: ["general", "appearance", "chatStyle", "notification"],
   },
-  { key: "network", titleKey: "settings.item.network", items: ["network"] },
-  { key: "storageFiles", titleKey: "settings.item.storageFiles", items: ["storageFiles", "reset"] },
-  { key: "integrations", titleKey: "settings.item.integrations", items: ["integrations"] },
-  { key: "about", titleKey: "settings.item.about", items: ["about"] },
+  {
+    key: "networkData",
+    titleKey: "settings.group.networkData",
+    items: ["network", "storageFiles", "reset"],
+  },
+  {
+    key: "extensionsAbout",
+    titleKey: "settings.group.extensionsAbout",
+    items: ["integrations", "about"],
+  },
 ] as const satisfies readonly {
   key: string;
   titleKey: string;

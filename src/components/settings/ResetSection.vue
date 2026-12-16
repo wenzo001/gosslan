@@ -49,6 +49,8 @@ const backupBusy = ref(false);
 const backupScope = ref<BackupScope>("full");
 const backupPass1 = ref("");
 const backupPass2 = ref("");
+/** 恢复用口令与导出用口令分开：不再共用同一个 ref（此前改一处另一处会被悄悄改写）。 */
+const backupImportPass = ref("");
 /** 恢复时选中的文件（预览与确认共用同一条路径）。 */
 const backupSourcePath = ref("");
 type BackupPreview = {
@@ -71,13 +73,14 @@ const backupPassMismatch = computed(() => backupPass1.value !== backupPass2.valu
 const canExportBackup = computed(
   () => !backupBusy.value && !backupPassTooShort.value && !backupPassMismatch.value,
 );
-const canPreviewBackup = computed(() => !backupBusy.value && backupPass1.value.length >= BACKUP_MIN_PASS);
+const canPreviewBackup = computed(() => !backupBusy.value && backupImportPass.value.length >= BACKUP_MIN_PASS);
 const canConfirmBackup = computed(() => canConfirmBackupRestore(backupPreview.value));
 const restoreGroupKeyConflicts = computed(() => groupKeyConflicts(backupPreview.value?.preview));
 
 function resetBackup() {
   backupPass1.value = "";
   backupPass2.value = "";
+  backupImportPass.value = "";
   backupSourcePath.value = "";
   backupPreview.value = null;
   backupConfirmOpen.value = false;
@@ -133,7 +136,7 @@ async function onPreviewBackup() {
   if (!canPreviewBackup.value || !backupSourcePath.value) return;
   backupBusy.value = true;
   try {
-    backupPreview.value = await api.importUserBackup(backupSourcePath.value, backupPass1.value);
+    backupPreview.value = await api.importUserBackup(backupSourcePath.value, backupImportPass.value);
     backupConfirmOpen.value = true;
   } catch (e) {
     // 口令错/文件坏都回同一个码（后端刻意不区分），照实显示。
@@ -229,6 +232,7 @@ async function confirmCleanup() {
   <div class="space-y-5">
     <SettingsGroup :title="t('settings.group.reset')">
       <button
+        type="button"
         class="settings-card-row flex w-full items-center justify-center gap-2 text-body text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
         @click="confirmRestore = true"
       >
@@ -259,6 +263,19 @@ async function confirmCleanup() {
               : 'border-[var(--gosslan-border)] bg-[var(--gosslan-surface-chrome)] hover:bg-[var(--gosslan-hover)]'"
           >
             <input v-model="backupScope" type="radio" :value="scope" class="sr-only" />
+            <!-- 可见的单选指示点：选中态不只靠底色/描边颜色（HIG accessibility：不要只用颜色传达状态）。 -->
+            <span
+              aria-hidden="true"
+              class="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border"
+              :class="backupScope === scope
+                ? 'border-[var(--gosslan-primary)]'
+                : 'border-[var(--gosslan-field-border)]'"
+            >
+              <span
+                v-if="backupScope === scope"
+                class="h-2 w-2 rounded-full bg-[var(--gosslan-primary)]"
+              ></span>
+            </span>
             <span class="min-w-0 flex-1">
               <span class="block text-body font-medium text-[var(--gosslan-text)]">
                 {{ t(`backup.scope.${scope}.title`) }}
@@ -325,12 +342,12 @@ async function confirmCleanup() {
             </SecondaryBtn>
           </div>
           <label class="block">
-            <span class="mb-1 block text-caption text-[var(--gosslan-text-2)]">{{ t("backup.export.passHint") }}</span>
+            <span class="mb-1 block text-caption text-[var(--gosslan-text-2)]">{{ t("backup.import.passLabel") }}</span>
             <input
-              v-model="backupPass1"
+              v-model="backupImportPass"
               type="password"
               class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none focus:border-[var(--gosslan-primary)]"
-              :aria-label="t('backup.export.passHint')"
+              :aria-label="t('backup.import.passLabel')"
               autocomplete="off"
             />
           </label>
@@ -361,6 +378,7 @@ async function confirmCleanup() {
         <button
           v-for="kind in visibleCleanupKinds"
           :key="kind"
+          type="button"
           class="settings-card-row flex w-full items-center gap-3 text-left transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
           :disabled="cleanupBusy"
           @click="askCleanup(kind)"

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
+import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 /**
  * 「通知」分区（iOS 概念：设置 → 通知）。
  *
@@ -92,15 +93,16 @@ async function sendTestNotification() {
       />
     </SettingsRow>
     <SettingsRow :label="t('settings.notify.test')" :description="t('settings.notify.test.desc')" last>
-      <button
-        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+      <SecondaryBtn
+        shrink
         :disabled="testing"
+        :aria-busy="testing"
         :title="t('settings.notify.test.desc')"
         @click="sendTestNotification"
       >
         <Icon name="bell-ring" class="h-3.5 w-3.5" />
         {{ testing ? t("settings.notify.test.sending") : t("settings.notify.test.btn") }}
-      </button>
+      </SecondaryBtn>
     </SettingsRow>
   </SettingsGroup>
 </template>

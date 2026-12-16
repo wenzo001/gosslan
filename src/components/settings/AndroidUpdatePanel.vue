@@ -20,6 +20,8 @@ import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import Spinner from "@/components/ui/Spinner.vue";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import MarkdownText from "@/components/ui/MarkdownText.vue";
+import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
+import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import { t } from "@/i18n";
 import {
   isInstallBusy,
@@ -166,16 +168,16 @@ const downloadLabel = computed(() =>
           {{ statusText }}
         </p>
       </div>
-      <button
+      <SecondaryBtn
         v-if="canCheck"
-        type="button"
-        class="tap-safe inline-flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        shrink
         :disabled="state.phase === 'checking'"
+        :aria-busy="state.phase === 'checking'"
         @click="emit('check')"
       >
         <Spinner v-if="state.phase === 'checking'" size-class="h-3.5 w-3.5" decorative />
         {{ t("settings.updates.check") }}
-      </button>
+      </SecondaryBtn>
     </div>
 
     <div
@@ -241,13 +243,9 @@ const downloadLabel = computed(() =>
         <p class="text-caption leading-relaxed text-[var(--gosslan-text-2)]">
           {{ t("settings.androidUpdate.permissionHint") }}
         </p>
-        <button
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
-          @click="emit('permission')"
-        >
+        <SecondaryBtn shrink @click="emit('permission')">
           {{ t("settings.androidUpdate.permissionAction") }}
-        </button>
+        </SecondaryBtn>
       </div>
 
       <!-- 安装进行中（含弹窗已关掉的 waiting-user）：面板必须继续给出步骤，不能回到空白。 -->
@@ -260,47 +258,26 @@ const downloadLabel = computed(() =>
       </p>
 
       <div v-if="state.phase !== 'installing'" class="mt-3 flex flex-wrap items-center gap-2">
-        <button
-          v-if="state.phase === 'available'"
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
-          @click="emit('download')"
-        >
+        <PrimaryBtn v-if="state.phase === 'available'" shrink @click="emit('download')">
           {{ downloadLabel }}
-        </button>
-        <button
-          v-if="state.phase === 'downloading'"
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
-          @click="emit('cancel')"
-        >
+        </PrimaryBtn>
+        <SecondaryBtn v-if="state.phase === 'downloading'" shrink @click="emit('cancel')">
           {{ t("settings.updates.cancel") }}
-        </button>
-        <button
-          v-if="state.phase === 'ready'"
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
-          @click="confirming = true"
-        >
+        </SecondaryBtn>
+        <PrimaryBtn v-if="state.phase === 'ready'" shrink @click="confirming = true">
           {{ t("settings.androidUpdate.install") }}
-        </button>
+        </PrimaryBtn>
         <!-- 失败后按失败位置重试：下载失败就重下（不残留半包），安装失败就重装。 -->
-        <button
-          v-if="state.phase === 'failed' && state.retry"
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
-          @click="emit('retry')"
-        >
+        <PrimaryBtn v-if="state.phase === 'failed' && state.retry" shrink @click="emit('retry')">
           {{ t("settings.updates.retry") }}
-        </button>
-        <button
+        </PrimaryBtn>
+        <SecondaryBtn
           v-if="state.phase !== 'downloading' && state.phase !== 'verifying'"
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
+          shrink
           @click="emit('dismiss')"
         >
           {{ t("settings.updates.later") }}
-        </button>
+        </SecondaryBtn>
       </div>
     </div>
 

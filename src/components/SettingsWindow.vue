@@ -19,11 +19,11 @@ import {
   DESKTOP_NAV,
   DESKTOP_ROUTE_TITLE_BY_KEY,
   resolveDesktopRouteKey,
-  type DesktopIconKey,
   type RouteSectionKey,
 } from "@/utils/settingsManifest";
 import AuxWindowShell from "@/components/window/AuxWindowShell.vue";
 import DevDiagPanel from "@/components/DevDiagPanel.vue";
+import { SETTINGS_ICONS } from "@/utils/settingsIcons";
 import ProfileSection from "@/components/settings/ProfileSection.vue";
 import AppearanceSection from "@/components/settings/AppearanceSection.vue";
 import ChatStyleSection from "@/components/settings/ChatStyleSection.vue";
@@ -43,23 +43,10 @@ import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { api } from "@/api";
 import { updater } from "@/updater/instance";
-import { storageGet, storageRemove } from "@/utils/safeStorage";
+import { storageGet, storageRemove, storageSet } from "@/utils/safeStorage";
 import { version } from "../../package.json";
 
 type SectionKey = RouteSectionKey;
-
-const DESKTOP_ICONS: Record<DesktopIconKey, IconName> = {
-  user: "user-round",
-  sliders: "sliders-horizontal",
-  palette: "palette",
-  bubble: "message-square",
-  bell: "bell-ring",
-  wifi: "wifi",
-  storage: "hard-drive",
-  link: "link2",
-  info: "info",
-  rotate: "rotate-ccw",
-};
 
 const route = useRoute();
 const router = useRouter();
@@ -172,22 +159,27 @@ const navItems = computed<{ key: SectionKey; label: string; icon: IconName }[]>(
   DESKTOP_NAV.map((item) => ({
     key: item.key,
     label: t(item.labelKey),
-    icon: DESKTOP_ICONS[item.iconKey],
+    icon: SETTINGS_ICONS[item.iconKey],
   })),
 );
 
 /**
- * 侧栏分组：10 项归到 3 个组标题下（画板左栏的视觉分段）。
- * 分组只影响视觉，不改变任何一页的归属。
+ * 侧栏分组：10 项归到 3 个组标题下（左栏的视觉分段）。
+ * 分组只影响视觉，不改变任何一页的归属；标题与移动端分组共用同一批文案键。
  */
 const NAV_GROUPS: { labelKey: string; keys: RouteSectionKey[] }[] = [
   {
-    labelKey: "settings.window.group.app",
+    labelKey: "settings.group.preferences",
     keys: ["profile", "general", "appearance", "chatStyle", "notifications"],
   },
-  { labelKey: "settings.window.group.data", keys: ["network", "storageFiles", "reset"] },
-  { labelKey: "settings.window.group.other", keys: ["integrations", "about"] },
+  { labelKey: "settings.group.networkData", keys: ["network", "storageFiles", "reset"] },
+  { labelKey: "settings.group.extensionsAbout", keys: ["integrations", "about"] },
 ];
+
+/** 窗口标题跟随当前分区（Apple HIG settings › Desktop：窗口标题反映当前可见 pane）。 */
+const windowTitle = computed(
+  () => `${t("settings.title")} — ${t(DESKTOP_ROUTE_TITLE_BY_KEY[section.value])}`,
+);
 const navByKey = computed(() => new Map(navItems.value.map((item) => [item.key, item])));
 const navGroups = computed(() =>
   NAV_GROUPS.map((group) => ({
@@ -220,9 +212,12 @@ const SECTION_DESC: Record<RouteSectionKey, string> = {
  * 两个窗口看到的是同一份事实。
  */
 const SETTINGS_SECTION_KEY = "gosslan:settings-section";
-function consumePendingSection() {
+/** 上一次停留的分区（重开设置窗口时恢复，Apple HIG settings › Desktop）。 */
+const LAST_SECTION_KEY = "gosslan:settings-last-section";
+
+function consumePendingSection(): boolean {
   const key = storageGet(SETTINGS_SECTION_KEY);
-  if (!key) return;
+  if (!key) return false;
   storageRemove(SETTINGS_SECTION_KEY);
   // 跨端/遗留键也要接住：解析器给出真实落点，未知键回落默认分区并提示，绝不静默丢弃。
   const res = resolveDesktopRouteKey(key);
@@ -235,10 +230,35 @@ function consumePendingSection() {
     );
   }
   void pushRoute(router, { name: "settings-section", params: { key: res.key } });
+  // 显式跳转意图也是「最近停留的分区」；目标与当前相同时 watch 不会触发，这里直接落盘。
+  storageSet(LAST_SECTION_KEY, DESKTOP_LEGACY_LANDING[res.key] ?? res.key);
   if (res.key === "about" && updater.state.phase === "idle") void updater.check(true);
+  return true;
 }
+
+/** 记得当前分区，供下次打开恢复。 */
+watch(section, (key) => storageSet(LAST_SECTION_KEY, key));
+
+/**
+ * 恢复上次停留的分区（Apple HIG settings › Desktop）。
+ *
+ * 只在当前仍是默认入口（profile）时恢复：显式深链到其它分区（如侧栏更新入口直达
+ * 「关于」且没有走 pending storage）优先，不能被旧记录覆盖。返回是否真的发起了跳转。
+ */
+function restoreLastSection(): boolean {
+  if (section.value !== "profile") return false;
+  const saved = storageGet(LAST_SECTION_KEY);
+  if (!saved) return false;
+  const res = resolveDesktopRouteKey(saved);
+  if (res.fallback) return false;
+  const target = DESKTOP_LEGACY_LANDING[res.key] ?? res.key;
+  if (target === section.value) return false;
+  void replaceRoute(router, { name: "settings-section", params: { key: target } });
+  return true;
+}
+
 onMounted(() => {
-  // B5：本窗口的 UI 服务与新开窗口是两份，而下载任务在后端是**全局单例** ⇒
+  // B5：本窗口的 UI 服务与新开窗口是两份，而下载任务是**全局单例** ⇒
   // 先按后端那份补一次（相位/已下字节/总字节/目标版本），否则重开设置会看到"检查更新"，
   // 而后台其实还在下。`restore` 只在本窗口仍是 idle 时生效，不会盖掉本窗口更细的进度。
   void api
@@ -247,7 +267,12 @@ onMounted(() => {
     .catch(() => {
       /* 移动端/命令不可用：保持 idle，界面照旧只有"检查更新" */
     });
-  consumePendingSection();
+  // 显式跳转意图（如侧栏更新入口直达「关于」）优先于「恢复上次分区」。
+  const hadPending = consumePendingSection();
+  const restoring = !hadPending && restoreLastSection();
+  // 首次打开也把当前分区落盘（不为退出时没触发过 watch 而保留旧值）；
+  // 正在跳转时让 watch(section) 在路由落地后写真实落点。
+  if (!hadPending && !restoring) storageSet(LAST_SECTION_KEY, section.value);
   window.addEventListener("focus", consumePendingSection);
 });
 onUnmounted(() => window.removeEventListener("focus", consumePendingSection));
@@ -276,7 +301,7 @@ useEventListener(window, "keydown", onKeydown);
 <template>
   <!-- 自绘标题栏 + 内容（`AuxWindowShell` 与群任务窗口共用，标题栏与主窗口同一套：
        `decorations:false` 之后顶部 caption 与内容同底色，不再有系统标题栏那条接缝）。 -->
-  <AuxWindowShell :title="t('settings.title')">
+  <AuxWindowShell :title="windowTitle">
   <div class="flex min-h-0 flex-1 overflow-hidden bg-[var(--gosslan-bg)]">
     <!-- 左：窄导航。
          间距刻意**左右对称**（`px-2` + 项内 `px-2.5`）：用户 2026-09-12 反馈
@@ -290,6 +315,7 @@ useEventListener(window, "keydown", onKeydown);
         <button
           v-for="item in group.items"
           :key="item.key"
+          type="button"
           class="tap-safe flex h-8 w-full items-center gap-2 rounded-[var(--gosslan-radius-md)] px-2.5 text-left text-body transition"
           :aria-current="section === item.key ? 'true' : undefined"
           :class="section === item.key
@@ -301,10 +327,10 @@ useEventListener(window, "keydown", onKeydown);
           <span class="min-w-0 flex-1 truncate" :title="item.label">{{ item.label }}</span>
         </button>
       </div>
-      <!-- 侧栏底部：版本 + 自动保存说明（画板左栏页脚）。 -->
+      <!-- 侧栏底部：仅版本号。Apple HIG 建议不在侧栏底部放关键操作/信息；
+           原「已自动保存」对中继配置、备份导出等需显式保存/确认的页并不成立，已移除。 -->
       <div class="mt-auto border-t border-[var(--gosslan-divider)] px-2.5 pt-2.5 text-micro leading-relaxed text-[var(--gosslan-text-2)]">
         <div>Gosslan v{{ version }}</div>
-        <div>{{ t("settings.window.footer.saved") }}</div>
       </div>
     </nav>
 
@@ -366,14 +392,6 @@ useEventListener(window, "keydown", onKeydown);
         </Transition>
       </div>
       </OverlayScroll>
-      <!-- 内容页脚：左侧"即时生效"，右侧"已自动保存"（画板 36px 页脚）。 -->
-      <footer class="flex h-9 shrink-0 items-center border-t border-[var(--gosslan-divider)] px-[var(--gosslan-scroll-inset)] text-caption text-[var(--gosslan-text-2)]">
-        <span>{{ t("settings.window.footer.immediate") }}</span>
-        <span class="ml-auto inline-flex items-center gap-1 text-[var(--gosslan-success-ink)]">
-          <Icon name="check-circle2" class="h-3 w-3" />
-          {{ t("settings.window.footer.saved") }}
-        </span>
-      </footer>
     </div>
   </div>
 

@@ -10,6 +10,7 @@
  * 只做**组合**，不含业务逻辑：三块组件各自管自己的状态与 i18n。
  */
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
+import SettingsRow from "@/components/settings/SettingsRow.vue";
 import Icon from "@/components/ui/Icon.vue";
 import AuthorizedAppsSection from "@/components/settings/AuthorizedAppsSection.vue";
 import ExternalShareSection from "@/components/settings/ExternalShareSection.vue";
@@ -30,37 +31,39 @@ const BOT_DOC_URL =
         {{ t("settings.integrations.intro") }}
       </div>
     </div>
-    <!-- 两篇接入文档都放这里（用户 2026-11-17）：开发者找文档先来「第三方接入」，不用去「关于」翻。 -->
-    <div class="settings-card-row mt-3">
-      <div class="text-body text-[var(--gosslan-text)]">{{ t("settings.integrations.integrationDoc") }}</div>
-      <div class="mt-0.5 text-meta leading-relaxed text-[var(--gosslan-text-2)]">
-        {{ t("settings.integrations.integrationDocHint") }}
-      </div>
+    <!-- 两篇接入文档都放这里（用户 2026-11-17）：开发者找文档先来「第三方接入」，不用去「关于」翻。
+         以设置行呈现（标题 + 说明 + 「打开文档」动作），不再把裸 URL 铺在正文里。 -->
+    <SettingsRow
+      :label="t('settings.integrations.integrationDoc')"
+      :description="t('settings.integrations.integrationDocHint')"
+    >
       <a
-        class="mt-1 inline-flex items-center gap-1 break-all text-meta text-[var(--gosslan-accent-ink)] hover:underline"
+        class="tap-safe inline-flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] px-2.5 py-1.5 text-meta text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
         :href="INTEGRATION_DOC_URL"
         target="_blank"
         rel="noopener noreferrer"
+        :title="INTEGRATION_DOC_URL"
       >
-        <span class="font-mono">{{ INTEGRATION_DOC_URL }}</span>
-        <Icon name="external-link" class="h-3 w-3 shrink-0" />
+        {{ t("settings.integrations.openDoc") }}
+        <Icon name="external-link" class="h-3.5 w-3.5 shrink-0" />
       </a>
-    </div>
-    <div class="settings-card-row mt-3">
-      <div class="text-body text-[var(--gosslan-text)]">{{ t("settings.integrations.botDoc") }}</div>
-      <div class="mt-0.5 text-meta leading-relaxed text-[var(--gosslan-text-2)]">
-        {{ t("settings.integrations.botDocHint") }}
-      </div>
+    </SettingsRow>
+    <SettingsRow
+      :label="t('settings.integrations.botDoc')"
+      :description="t('settings.integrations.botDocHint')"
+      last
+    >
       <a
-        class="mt-1 inline-flex items-center gap-1 break-all text-meta text-[var(--gosslan-accent-ink)] hover:underline"
+        class="tap-safe inline-flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] px-2.5 py-1.5 text-meta text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
         :href="BOT_DOC_URL"
         target="_blank"
         rel="noopener noreferrer"
+        :title="BOT_DOC_URL"
       >
-        <span class="font-mono">{{ BOT_DOC_URL }}</span>
-        <Icon name="external-link" class="h-3 w-3 shrink-0" />
+        {{ t("settings.integrations.openDoc") }}
+        <Icon name="external-link" class="h-3.5 w-3.5 shrink-0" />
       </a>
-    </div>
+    </SettingsRow>
   </SettingsGroup>
 
   <div class="mt-[var(--gosslan-section-gap)] space-y-[var(--gosslan-section-gap)]">

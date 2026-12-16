@@ -3,10 +3,12 @@
  * 设置 → 第三方接入：已授权的外部应用清单 + 逐项撤销（Phase 2）。
  * 后端只回公钥面（无密钥）；撤销置本地撤销态，服务端解绑仍由 RP 账号页负责。
  */
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import DangerBtn from "@/components/ui/DangerBtn.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
+import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
+import SettingsGroup from "@/components/settings/SettingsGroup.vue";
 import { useDeviceAuthStore } from "@/stores/useDeviceAuthStore";
 import { useAppStore } from "@/stores/useAppStore";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
@@ -18,8 +20,28 @@ const app = useAppStore();
 const ime = useImeEnterGuard();
 const linkDraft = ref("");
 const linking = ref(false);
-/** 就地二次确认：记住当前等待确认移除的行（rp_origin + client_id），避免误触。 */
-const pendingRemove = ref<string | null>(null);
+
+/** 破坏性操作（撤销/移除）统一走确认弹窗，替代原来的「再点一次文字变问号」内联确认。 */
+const confirmAction = ref<{
+  kind: "revoke" | "remove";
+  rpOrigin: string;
+  clientId: string;
+  name: string;
+} | null>(null);
+const confirmBusy = ref(false);
+const confirmTitle = computed(() =>
+  confirmAction.value?.kind === "revoke"
+    ? t("deviceAuth.revokeConfirmTitle", { name: confirmAction.value.name })
+    : t("deviceAuth.removeConfirmTitle", { name: confirmAction.value?.name ?? "" }),
+);
+const confirmBody = computed(() =>
+  confirmAction.value?.kind === "revoke"
+    ? t("deviceAuth.revokeConfirmBody")
+    : t("deviceAuth.removeConfirm"),
+);
+const confirmLabel = computed(() =>
+  confirmAction.value?.kind === "revoke" ? t("deviceAuth.revoke") : t("deviceAuth.remove"),
+);
 
 onMounted(() => {
   void store.loadBindings().catch((e) => app.toastError(e, t("deviceAuth.appsLoadFail")));
@@ -65,24 +87,32 @@ async function onRevoke(rpOrigin: string, clientId: string, wasRevoked = false) 
   }
 }
 
-function removeKey(rpOrigin: string, clientId: string): string {
-  return rpOrigin + "\u0000" + clientId;
-}
-
-/** 移除：第一次点击进入确认态，第二次点击才真正删除；切换行即取消。 */
-async function onRemove(rpOrigin: string, clientId: string) {
-  const key = removeKey(rpOrigin, clientId);
-  if (pendingRemove.value !== key) {
-    pendingRemove.value = key;
-    app.toast(t("deviceAuth.removeConfirm"), "info");
-    return;
-  }
-  pendingRemove.value = null;
+/** 移除：确认后从本机删除绑定记录（幂等结果区分「已删除」与「本机没有该记录」）。 */
+async function performRemove(rpOrigin: string, clientId: string) {
   try {
     const removed = await store.remove(rpOrigin, clientId);
     app.toast(t(removed ? "deviceAuth.removed" : "deviceAuth.revokeNotFound"), removed ? "success" : "info");
   } catch (e) {
     app.toastError(e, t("deviceAuth.removeFail"));
+  }
+}
+
+function askRevoke(name: string, rpOrigin: string, clientId: string) {
+  confirmAction.value = { kind: "revoke", rpOrigin, clientId, name };
+}
+function askRemove(name: string, rpOrigin: string, clientId: string) {
+  confirmAction.value = { kind: "remove", rpOrigin, clientId, name };
+}
+async function runConfirmAction() {
+  const action = confirmAction.value;
+  if (!action || confirmBusy.value) return;
+  confirmBusy.value = true;
+  try {
+    if (action.kind === "revoke") await onRevoke(action.rpOrigin, action.clientId);
+    else await performRemove(action.rpOrigin, action.clientId);
+  } finally {
+    confirmBusy.value = false;
+    confirmAction.value = null;
   }
 }
 
@@ -92,49 +122,56 @@ function fmtTime(ms: number | null): string {
 </script>
 
 <template>
-  <section class="space-y-2">
-    <div>
-      <h3 class="text-body font-medium text-[var(--gosslan-text)]">{{ t("deviceAuth.appsTitle") }}</h3>
-      <p class="mt-0.5 text-meta leading-relaxed text-[var(--gosslan-text-2)]">{{ t("deviceAuth.appsHint") }}</p>
-    </div>
-
+  <SettingsGroup :title="t('deviceAuth.appsTitle')" :footer="t('deviceAuth.appsHint')">
     <!-- 手动粘贴授权链接：浏览器没有把深链交接给 Gosslan 时的兜底入口。 -->
-    <div class="flex items-end gap-2">
-      <label class="min-w-0 flex-1">
+    <div class="settings-card-row">
+      <label class="block">
         <span class="mb-1 block text-caption text-[var(--gosslan-text-2)]">{{ t("deviceAuth.linkLabel") }}</span>
-        <input
-          v-model="linkDraft"
-          type="text"
-          class="gosslan-selectable h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
-          :placeholder="t('deviceAuth.linkPlaceholder')"
-          @keydown.enter.prevent="ime.enter(onHandleLink, $event)"
-          @compositionstart="ime.onStart"
-          @compositionend="ime.onEnd"
-        />
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            v-model="linkDraft"
+            type="text"
+            class="gosslan-selectable h-9 min-w-0 flex-1 basis-56 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+            :placeholder="t('deviceAuth.linkPlaceholder')"
+            @keydown.enter.prevent="ime.enter(onHandleLink, $event)"
+            @compositionstart="ime.onStart"
+            @compositionend="ime.onEnd"
+          />
+          <PrimaryBtn shrink :disabled="linking || !linkDraft.trim()" @click="onHandleLink">
+            {{ t("deviceAuth.linkSubmit") }}
+          </PrimaryBtn>
+        </div>
       </label>
-      <PrimaryBtn size="dense" shrink :disabled="linking || !linkDraft.trim()" @click="onHandleLink">
-        {{ t("deviceAuth.linkSubmit") }}
-      </PrimaryBtn>
     </div>
 
-    <p v-if="!store.bindings.length" class="text-meta text-[var(--gosslan-text-2)]">{{ t("deviceAuth.appsEmpty") }}</p>
-    <ul v-else class="space-y-2">
-      <li
-        v-for="b in store.bindings"
-        :key="b.rp_origin + b.client_id"
-        class="flex items-center gap-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-2"
-      >
-        <div class="min-w-0 flex-1">
-          <div class="truncate text-meta font-medium text-[var(--gosslan-text)]" :title="b.display_name">{{ b.display_name }}</div>
-          <div class="truncate font-mono text-caption text-[var(--gosslan-text-2)]" :title="b.rp_origin">{{ b.rp_origin }}</div>
-          <div class="mt-0.5 flex flex-wrap items-center gap-x-2 text-caption text-[var(--gosslan-text-2)]">
-            <span :class="b.status === 'active' ? 'text-[var(--gosslan-success-ink)]' : ''">
-              {{ t(deviceAuthStatusKey(b.status)) }}
-            </span>
-            <span v-if="b.last_used_at">{{ t("deviceAuth.lastUsed", { time: fmtTime(b.last_used_at) }) }}</span>
-          </div>
+    <p
+      v-if="!store.bindings.length"
+      class="settings-card-row border-t border-[var(--gosslan-divider)] text-meta text-[var(--gosslan-text-2)]"
+    >
+      {{ t("deviceAuth.appsEmpty") }}
+    </p>
+    <div
+      v-for="b in store.bindings"
+      :key="b.rp_origin + b.client_id"
+      class="settings-card-row flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-[var(--gosslan-divider)]"
+    >
+      <div class="min-w-0 flex-1 basis-48">
+        <div class="truncate text-body font-medium text-[var(--gosslan-text)]" :title="b.display_name">{{ b.display_name }}</div>
+        <div class="truncate font-mono text-caption text-[var(--gosslan-text-2)]" :title="b.rp_origin">{{ b.rp_origin }}</div>
+        <div class="mt-0.5 flex flex-wrap items-center gap-x-2 text-caption text-[var(--gosslan-text-2)]">
+          <span :class="b.status === 'active' ? 'text-[var(--gosslan-success-ink)]' : ''">
+            {{ t(deviceAuthStatusKey(b.status)) }}
+          </span>
+          <span v-if="b.last_used_at">{{ t("deviceAuth.lastUsed", { time: fmtTime(b.last_used_at) }) }}</span>
         </div>
-        <DangerBtn v-if="b.status === 'active'" size="xs" shrink @click="onRevoke(b.rp_origin, b.client_id)">
+      </div>
+      <div class="ml-auto flex shrink-0 items-center gap-1.5">
+        <DangerBtn
+          v-if="b.status === 'active'"
+          size="xs"
+          shrink
+          @click="askRevoke(b.display_name, b.rp_origin, b.client_id)"
+        >
           {{ t("deviceAuth.revoke") }}
         </DangerBtn>
         <!-- 撤销态也给「重发通知」：第一次通知可能因网络失败没送到，用户需要能补发一次。 -->
@@ -146,16 +183,27 @@ function fmtTime(ms: number | null): string {
         >
           {{ t("deviceAuth.revokeRenotify") }}
         </SecondaryBtn>
-        <!-- 「移除」对**所有状态**可见：中间态/失败态/脏值/撤销态都能彻底结束，
-             让每个状态都有出口（active 行也允许直接移除，不经撤销通知）。二次确认防误触。 -->
+        <!-- 「移除」对**所有状态**可见：中间态/失败态/脏值/撤销态都能彻底结束。 -->
         <SecondaryBtn
           size="xs"
           shrink
-          @click="onRemove(b.rp_origin, b.client_id)"
+          @click="askRemove(b.display_name, b.rp_origin, b.client_id)"
         >
-          {{ pendingRemove === removeKey(b.rp_origin, b.client_id) ? t("deviceAuth.remove") + "?" : t("deviceAuth.remove") }}
+          {{ t("deviceAuth.remove") }}
         </SecondaryBtn>
-      </li>
-    </ul>
-  </section>
+      </div>
+    </div>
+  </SettingsGroup>
+
+  <!-- 撤销 / 移除的确认弹窗：破坏性操作给出明确后果与「取消」出口，不再靠再点一次按钮。 -->
+  <ConfirmDialog
+    :open="!!confirmAction"
+    :title="confirmTitle"
+    :body="confirmBody"
+    :confirm-label="confirmLabel"
+    :busy="confirmBusy"
+    danger
+    @cancel="confirmAction = null"
+    @confirm="runConfirmAction"
+  />
 </template>

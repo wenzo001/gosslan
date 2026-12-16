@@ -158,7 +158,10 @@ test("全状态走通判据：新 command 已注册（lib.rs / 架构图 / api /
   const store = read("src/stores/useDeviceAuthStore.ts");
   assert.match(store, /async function remove\(/, "store 缺移除动作");
   const sec = read("src/components/settings/AuthorizedAppsSection.vue");
-  assert.match(sec, /onRemove/, "设置页缺移除入口 ⇒ 中间态/撤销态仍无出口");
+  // 2026-12-16：移除改为「确认弹窗」后，入口从 onRemove 直连改成 askRemove → ConfirmDialog → performRemove；
+  // 判据搬到新锚点并同时校验 UI 接线与 store 调用，避免只 grep 一个函数名而空转。
+  assert.match(sec, /@click="askRemove\(/, "设置页缺移除入口（所有状态可见的移除按钮未接线）⇒ 中间态/撤销态仍无出口");
+  assert.match(sec, /store\.remove\(/, "设置页移除入口未真正调用 store.remove");
 });
 
 test("重复展示判据：后端 emit 去重 + 前端同 request_id 不重置勾选", () => {

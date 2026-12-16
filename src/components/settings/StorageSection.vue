@@ -7,6 +7,7 @@ import { useAppStore } from "@/stores/useAppStore";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
 import SettingsRow from "@/components/settings/SettingsRow.vue";
+import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import SettingsSelect from "@/components/ui/SettingsSelect.vue";
 import { formatBytes } from "@/utils/format";
 import { fmtDateStamp } from "@/utils/time";
@@ -32,6 +33,8 @@ const exporting = ref(false);
 
 /** 回显赋值不应触发「改动即保存」。 */
 let suppressAutoSave = false;
+/** 异步读数未到位时的占位符（放在脚本里，避免模板中单字符引号字面量打乱 i18n 引用面扫描）。 */
+const MISSING_STAT = "—";
 
 const quotas = [
   { value: 0, label: "settings.storage.quota.unlimited" },
@@ -264,32 +267,35 @@ watch(
       :label="t('settings.storage.export')"
       :description="t('settings.storage.export.desc')"
     >
-      <button
-        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+      <SecondaryBtn
+        shrink
         :disabled="exporting"
+        :aria-busy="exporting"
         :title="t('settings.storage.export.title')"
         @click="exportChat"
       >
         <Icon name="download" class="h-3.5 w-3.5" />
         {{ exporting ? t("settings.storage.export.exporting") : t("settings.storage.export.btn") }}
-      </button>
+      </SecondaryBtn>
     </SettingsRow>
 
     <div class="settings-card-row flex items-center justify-between gap-3">
+      <!-- 异步读数未到位时显示占位符，避免把「还没加载」误显示成「0 个 · 0 B」。 -->
       <span class="min-w-0 text-meta leading-5 text-[var(--gosslan-text-2)]">
-        {{ t("settings.storage.stats.media") }} <b>{{ cacheInfo?.media_count ?? 0 }}</b> {{ t("settings.storage.stats.unit") }} ·
-        <b>{{ formatBytes(cacheInfo?.media_bytes ?? 0) }}</b><br />
-        {{ t("settings.storage.stats.db") }} <b>{{ formatBytes(cacheInfo?.db_bytes ?? 0) }}</b>
+        {{ t("settings.storage.stats.media") }} <b>{{ cacheInfo ? cacheInfo.media_count : MISSING_STAT }}</b> {{ t("settings.storage.stats.unit") }} ·
+        <b>{{ cacheInfo ? formatBytes(cacheInfo.media_bytes) : MISSING_STAT }}</b><br />
+        {{ t("settings.storage.stats.db") }} <b>{{ cacheInfo ? formatBytes(cacheInfo.db_bytes) : MISSING_STAT }}</b>
       </span>
-      <button
-        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+      <SecondaryBtn
+        shrink
         :disabled="cleaning"
+        :aria-busy="cleaning"
         :title="t('settings.storage.clean.title')"
         @click="askCleanNow"
       >
         <Icon name="trash2" class="h-3.5 w-3.5" />
         {{ t("settings.storage.clean.btn") }}
-      </button>
+      </SecondaryBtn>
     </div>
 
     <SettingsRow
@@ -307,18 +313,19 @@ watch(
     <div class="settings-card-row flex items-center justify-between gap-3">
       <span class="min-w-0 text-meta leading-5 text-[var(--gosslan-text-2)]">
         {{ t("settings.storage.sent.stats") }}
-        <b>{{ sentUsage?.files ?? 0 }}</b> {{ t("settings.storage.stats.unit") }} ·
-        <b>{{ formatBytes(sentUsage?.bytes ?? 0) }}</b>
+        <b>{{ sentUsage ? sentUsage.files : MISSING_STAT }}</b> {{ t("settings.storage.stats.unit") }} ·
+        <b>{{ sentUsage ? formatBytes(sentUsage.bytes) : MISSING_STAT }}</b>
       </span>
-      <button
-        class="flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+      <SecondaryBtn
+        shrink
         :disabled="sentCleaning"
+        :aria-busy="sentCleaning"
         :title="t('settings.storage.sent.clean.title')"
         @click="askSentClean"
       >
         <Icon name="trash2" class="h-3.5 w-3.5" />
         {{ t("settings.storage.sent.clean.btn") }}
-      </button>
+      </SecondaryBtn>
     </div>
   </SettingsGroup>
 

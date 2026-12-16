@@ -590,6 +590,8 @@ html.is-mobile {
   /* 移动端所有页头统一到 56px 档：二级页（聊天头、面板/弹层、详情页）复用 `--gosslan-header-h`
      的地方不再比一级列表页矮 4px。桌面端不命中本选择器，仍是 :root 的 52px。 */
   --gosslan-header-h: var(--gosslan-mobile-header-h);
+  /* 移动端可点行高按 Apple HIG 触控下限（44pt）兜底；桌面端仍用 40px 紧凑行高。 */
+  --gosslan-row-min-h: 44px;
 }
 
 .dark {

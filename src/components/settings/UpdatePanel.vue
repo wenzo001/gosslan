@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import Icon from "@/components/ui/Icon.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import Spinner from "@/components/ui/Spinner.vue";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import MarkdownText from "@/components/ui/MarkdownText.vue";
+import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
+import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import { t } from "@/i18n";
 import type { UpdaterErrorCode, UpdaterState } from "@/updater/service";
 // 字节格式化的唯一家（审计 P2 #35）：这里曾有一份口径不同的私有实现（KB 取整、没有 GB 档）。
@@ -169,16 +172,16 @@ function formatDate(seconds: number | null | undefined): string {
           {{ statusText }}
         </p>
       </div>
-      <button
+      <SecondaryBtn
         v-if="canCheck"
-        type="button"
-        class="tap-safe inline-flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        shrink
         :disabled="state.phase === 'checking'"
+        :aria-busy="state.phase === 'checking'"
         @click="emit('check')"
       >
         <Spinner v-if="state.phase === 'checking'" size-class="h-3.5 w-3.5" decorative />
         {{ t("settings.updates.check") }}
-      </button>
+      </SecondaryBtn>
     </div>
 
     <p v-if="!supported" class="mt-2 text-caption leading-relaxed text-[var(--gosslan-text-2)]">
@@ -201,8 +204,11 @@ function formatDate(seconds: number | null | undefined): string {
           : 'border-[var(--gosslan-border)] text-[var(--gosslan-text-2)]'"
         :disabled="state.phase === 'installing'"
         :aria-label="t('settings.updates.switchTo', { source: t(SOURCE_LABELS[src]) })"
+        :aria-pressed="state.source === src"
         @click="emit('switch-source', src)"
       >
+        <!-- 选中态不只靠描边颜色：加一个对勾形状提示（HIG accessibility）。 -->
+        <Icon v-if="state.source === src" name="check" class="mr-1 inline h-3 w-3" aria-hidden="true" />
         {{ t(SOURCE_LABELS[src]) }}
       </button>
       <!-- 选了就记住：用户 2026-11-15「这个就是缓存下来，下次默认用那个对应的渠道去更新」。 -->
@@ -221,14 +227,15 @@ function formatDate(seconds: number | null | undefined): string {
     >
       {{ switchHintText }}
     </p>
-    <button
+    <SecondaryBtn
       v-if="canOfferSwitch"
-      type="button"
-      class="tap-safe mt-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-meta text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+      size="xs"
+      shrink
+      class="mt-2"
       @click="emit('switch-source', switchTarget)"
     >
       {{ switchButtonLabel }}
-    </button>
+    </SecondaryBtn>
 
     <div
       v-if="showUpdateCard"
@@ -280,38 +287,34 @@ function formatDate(seconds: number | null | undefined): string {
 
       <!-- 装之前先说清"会退出并重启"；点确认才真的安装（负责人 2026-10-29：改成弹窗提醒）。 -->
       <div v-if="state.phase !== 'installing'" class="mt-3 flex flex-wrap items-center gap-2">
-        <button
+        <PrimaryBtn
           v-if="state.phase === 'available' || (state.phase === 'error' && state.info)"
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+          shrink
           @click="emit('download')"
         >
           {{ state.phase === "error" ? t("settings.updates.retry") : t("settings.updates.download") }}
-        </button>
-        <button
+        </PrimaryBtn>
+        <SecondaryBtn
           v-if="state.phase === 'downloading'"
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
+          shrink
           @click="emit('cancel')"
         >
           {{ t("settings.updates.cancel") }}
-        </button>
-        <button
+        </SecondaryBtn>
+        <PrimaryBtn
           v-if="state.phase === 'ready'"
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta text-[var(--gosslan-on-primary)] transition hover:opacity-90"
+          shrink
           @click="confirming = true"
         >
           {{ t("settings.updates.install") }}
-        </button>
-        <button
+        </PrimaryBtn>
+        <SecondaryBtn
           v-if="state.phase !== 'downloading' && state.phase !== 'ready'"
-          type="button"
-          class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta transition hover:bg-[var(--gosslan-hover)]"
+          shrink
           @click="emit('dismiss')"
         >
           {{ t("settings.updates.later") }}
-        </button>
+        </SecondaryBtn>
       </div>
 
       <!-- 更新说明放在操作按钮**之后**（2026-11-27 用户口径）：说明可以不看，

@@ -15,6 +15,7 @@
  */
 import { ref } from "vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
+import SettingsGroup from "@/components/settings/SettingsGroup.vue";
 import { useShareStore } from "@/stores/useShareStore";
 import { useAppStore } from "@/stores/useAppStore";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
@@ -43,28 +44,25 @@ async function onOpen() {
 </script>
 
 <template>
-  <section class="space-y-2">
-    <div>
-      <h3 class="text-body font-medium text-[var(--gosslan-text)]">{{ t("shareToChat.linkSectionTitle") }}</h3>
-      <p class="mt-0.5 text-meta leading-relaxed text-[var(--gosslan-text-2)]">{{ t("shareToChat.linkSectionHint") }}</p>
-    </div>
-
-    <div class="flex items-end gap-2">
-      <label class="min-w-0 flex-1">
+  <SettingsGroup :title="t('shareToChat.linkSectionTitle')" :footer="t('shareToChat.linkSectionHint')">
+    <div class="settings-card-row">
+      <label class="block">
         <span class="mb-1 block text-caption text-[var(--gosslan-text-2)]">{{ t("shareToChat.linkLabel") }}</span>
-        <input
-          v-model="draft"
-          type="text"
-          class="gosslan-selectable h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
-          :placeholder="t('shareToChat.linkPlaceholder')"
-          @keydown.enter.prevent="ime.enter(onOpen, $event)"
-          @compositionstart="ime.onStart"
-          @compositionend="ime.onEnd"
-        />
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            v-model="draft"
+            type="text"
+            class="gosslan-selectable h-9 min-w-0 flex-1 basis-56 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+            :placeholder="t('shareToChat.linkPlaceholder')"
+            @keydown.enter.prevent="ime.enter(onOpen, $event)"
+            @compositionstart="ime.onStart"
+            @compositionend="ime.onEnd"
+          />
+          <PrimaryBtn shrink :disabled="busy || !draft.trim()" @click="onOpen">
+            {{ t("shareToChat.linkSubmit") }}
+          </PrimaryBtn>
+        </div>
       </label>
-      <PrimaryBtn size="dense" shrink :disabled="busy || !draft.trim()" @click="onOpen">
-        {{ t("shareToChat.linkSubmit") }}
-      </PrimaryBtn>
     </div>
-  </section>
+  </SettingsGroup>
 </template>
