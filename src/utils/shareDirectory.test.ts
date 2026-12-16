@@ -147,7 +147,9 @@ test("共享归档：超限/超深展示分批目录，I/O 失败不伪装成可
 
 test("共享归档：旧对端 UNSUPPORTED 降级为逐文件静默批量下载", () => {
   const src = read("src/components/ShareDirectory.vue");
-  assert.ok(src.includes('text.includes("SHARE_ARCHIVE_UNSUPPORTED")'), "没有识别旧对端不支持归档");
+  // ⚠️ 必须用 rawErrorMessage 判码：detailText() 会把 `code=...` 前缀剥掉，剥完永远认不出 UNSUPPORTED。
+  assert.ok(src.includes("rawErrorMessage(err)"), "没有从原始错误串取归档错误码（detailText 会剥掉 code=）");
+  assert.ok(src.includes('raw.includes("SHARE_ARCHIVE_UNSUPPORTED")'), "没有识别旧对端不支持归档");
   assert.ok(src.includes("await legacyDownloadDir({ name: path || friendName(), path, is_dir: true, size: 0 })"));
   assert.ok(src.includes("downloadSharedFile(owner, f.path, true)"), "降级路径没有保持静默逐文件下载");
 });
