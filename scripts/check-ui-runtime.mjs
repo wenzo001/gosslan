@@ -31688,7 +31688,7 @@ async function runConcentric(cdp, url) {
     const hostRight = hr.right - (parseFloat(bh.borderRightWidth) || 0);
     const hostTop = hr.top + (parseFloat(bh.borderTopWidth) || 0);
     const radius = Math.min(br.width, br.height) / 2;
-    const WINDOW_CORNER = 20; // macOS 26 系统窗口圆角（Windows 11 为 8，见任务台账 #23）
+    const WINDOW_CORNER = 20; // 本应用 macOS contentView 圆角 R=20（= --gosslan-radius-xl；系统默认 16）
     return {
       gapTop: +(br.top - hostTop).toFixed(2),
       gapRight: +(hostRight - br.right).toFixed(2),

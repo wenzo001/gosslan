@@ -420,6 +420,57 @@ function toggleGroupCollapsed(key: string) {
     : [...collapsedGroups.value, key];
 }
 /**
+ * 分组展开/收起的高度过渡（2026-12-16：用户「点击折叠 触感界面反馈不和谐」）。
+ *
+ * 用 Vue `<Transition :css="false">` + Web Animations：CSS 过渡不了 `height: auto`，
+ * 而「行瞬间卸载、组头以下整块跳一下」正是不和谐的来源。时长/曲线读令牌
+ * （`motionMs` / `motionEase`），减弱动态效果或无布局（测试环境）直接 done()。
+ * 收起期间行保留到高度收完再卸载（现有单测 mock 了 reducedMotion=true，仍同步卸载）。
+ */
+const groupAnims = new WeakMap<Element, Animation>();
+function animateGroup(el: Element, from: number, to: number, fadeIn: boolean, done: () => void) {
+  const ms = reducedMotion.value ? 0 : motionMs("--gosslan-duration-fast");
+  const target = el as HTMLElement;
+  const prev = groupAnims.get(target);
+  if (prev) {
+    prev.onfinish = null;
+    prev.oncancel = null;
+    prev.cancel();
+    groupAnims.delete(target);
+  }
+  if (!ms || (from <= 0 && to <= 0)) {
+    target.style.overflow = "";
+    target.style.height = "";
+    done();
+    return;
+  }
+  target.style.overflow = "hidden";
+  const ease = motionEase();
+  const anim = target.animate(
+    [
+      { height: `${from}px`, opacity: fadeIn && from <= 0 ? 0 : 1 },
+      { height: `${to}px`, opacity: to <= 0 ? 0 : 1 },
+    ],
+    { duration: ms, easing: `cubic-bezier(${ease.join(", ")})` },
+  );
+  groupAnims.set(target, anim);
+  const finish = () => {
+    groupAnims.delete(target);
+    target.style.overflow = "";
+    target.style.height = "";
+    done();
+  };
+  // 用具名事件属性而不是 addEventListener：在同一个块里接手与清理（且不需要额外解绑配对）。
+  anim.onfinish = finish;
+  anim.oncancel = finish;
+}
+function enterGroup(el: Element, done: () => void) {
+  animateGroup(el, 0, (el as HTMLElement).scrollHeight, true, done);
+}
+function leaveGroup(el: Element, done: () => void) {
+  animateGroup(el, (el as HTMLElement).getBoundingClientRect().height, 0, false, done);
+}
+/**
  * 本次打开是否已经判过默认页签 —— 保证「只在打开时判一次」。
  *
  * 判的时机必须是**数据到齐之后**（`firstScreenLoading` 落下来）：提前判会拿空的「我的」
@@ -2539,14 +2590,15 @@ onBeforeUnmount(() => {
     <!-- 群任务帮助：左列头部与页签之间（滚动区外），首次自动展开；不进入 onListKeydown 作用域。 -->
     <GroupTasksHelp v-if="helpOpen" :auto-focus="helpFocusOnOpen" @close="closeHelp()" />
 
-    <!-- 工具行：主视图（待我处理 / 全部任务）+ 已归档入口；次级筛选在下一行。
-         旧「全部 / 我的 / 我创建 / 已归档」语义迁移：我的→待我处理；全部→全部任务；
-         我创建→全部任务+「我创建的」次级筛选；已归档→独立入口（见 todoBoardView.legacyFilterMapping）。
-         画板形态是**底边下划线**，与行内的状态胶囊区分开：标签页表达"当前视图"，
-         胶囊表达"这条任务的状态"，两者不再共用同一种实底块。 -->
+    <!-- 工具行：主视图（待我处理 / 全部任务 / 已归档）macOS 分段控件观感（2026-12-16 按 Apple 标准重做层级）。
+         旧形态是"底边下划线 + 满宽 hairline"，紧贴下一条筛选线 ⇒ 两行层级读不出来、右侧大片空荡。
+         现在：外层轨道 14px（--gosslan-radius-lg）+ 4px 内距 ⇒ 内段圆角 10px（--gosslan-radius-md，同心），
+         激活段用 panel 抬升 + 轻阴影；中性色与行内彩色状态胶囊区分开（分段表达"当前视图"）。
+         保留 role=tablist/tab 与 aria-selected（无障碍/探针口径不变）；overflow-x-auto 供 ≤340 窄列横向滚动，
+         不产生纵向溢出（SC-04）。 -->
     <div
       v-if="todos.length"
-      class="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--gosslan-divider)] px-[var(--gosslan-scroll-inset)]"
+      class="mx-[var(--gosslan-scroll-inset)] flex shrink-0 items-center gap-1 overflow-x-auto rounded-[var(--gosslan-radius-lg)] bg-[var(--gosslan-card)] p-1"
       role="tablist"
     >
       <button
@@ -2555,65 +2607,52 @@ onBeforeUnmount(() => {
         type="button"
         role="tab"
         :data-filter="f.key"
-        class="tap-safe tap-safe-own coarse:h-11 relative h-9 shrink-0 px-2.5 text-meta transition-colors"
+        class="tap-safe tap-safe-own coarse:h-11 flex h-8 shrink-0 grow basis-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--gosslan-radius-md)] px-2 text-meta transition-colors"
         :class="filter === f.key
-          ? 'font-medium text-[var(--gosslan-accent-ink)]'
-          : 'text-[var(--gosslan-text-2)] hover:text-[var(--gosslan-text)]'"
+          ? 'bg-[var(--gosslan-panel)] font-semibold text-[var(--gosslan-text)] shadow-sm'
+          : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
         :aria-selected="filter === f.key"
         @click="filter = f.key"
       >
         {{ t(f.labelKey) }}
-        <span class="ml-1 text-caption tabular-nums font-normal">{{
+        <span
+          class="text-caption font-normal tabular-nums"
+          :class="filter === f.key ? 'text-[var(--gosslan-text-2)]' : ''"
+        >{{
           f.key === "mine" ? counts.mine : f.key === "all" ? counts.all : counts.archived
         }}</span>
-        <!-- 下划线必须留在**内容盒内**（`bottom-0`，不再是 `-bottom-px`）：越出 1px 就会被
-             `overflow-x-auto` 隐含的 `overflow-y: auto` 记成纵向溢出，页签上长出 8px 竖滚动条
-             （用户 2026-11-08 截图，探针实测 barW=8 / vOver=1）。 -->
-        <span
-          v-if="filter === f.key"
-          class="absolute inset-x-1 bottom-0 h-0.5 rounded-full bg-current"
-          aria-hidden="true"
-        ></span>
       </button>
     </div>
 
-    <!-- 次级筛选行（仅活动视图：待我处理 / 全部任务）：我创建的 / 阶段 / 本机「待提测」。
-         不改变任务状态、共享流程分组或待处理计数；空态由列表区按筛选条件给出。 -->
+    <!-- 次级筛选行（仅活动视图）：与主视图分段控件拉开一层——更小一档（caption + h-8 描边胶囊），
+         两个开关在左、阶段下拉靠右（ml-auto），让这一行不再只挤在左侧显得空荡。
+         不改变任务状态、共享流程分组或待处理计数；空态由列表区按筛选条件给出。
+         2026-12-16：撤掉第二条满宽 hairline —— 用间距 + 下方独立面板卡区分层级（苹果少用硬分割线）。 -->
     <div
       v-if="todos.length && filter !== 'archived'"
       data-board-filters
-      class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--gosslan-divider)] px-[var(--gosslan-scroll-inset)] py-1.5"
+      class="flex shrink-0 flex-wrap items-center gap-1.5 px-[var(--gosslan-scroll-inset)] pt-2"
     >
       <button
         type="button"
         data-filter-created
-        class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center rounded-full px-2 text-caption transition"
+        class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-caption transition"
         :class="createdOnly
-          ? 'bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
-          : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
+          ? 'border-transparent bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
+          : 'border-[var(--gosslan-border)] bg-[var(--gosslan-card)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
         :aria-pressed="createdOnly"
         @click="createdOnly = !createdOnly"
       >
         {{ t("todo.filter.created") }}
-        <span class="ml-1 tabular-nums">{{ counts.created }}</span>
+        <span class="tabular-nums">{{ counts.created }}</span>
       </button>
-      <div class="flex shrink-0 items-center gap-1 text-caption text-[var(--gosslan-text-2)]">
-        <span>{{ t("todo.stageFilter.label") }}</span>
-        <SettingsSelect
-          :model-value="stageFilter"
-          :options="STAGE_FILTER_OPTIONS"
-          :select-label="t('todo.stageFilter.label')"
-          trigger-class="h-8 px-2 text-caption"
-          @update:model-value="onStageFilter"
-        />
-      </div>
       <button
         type="button"
         data-filter-pending
-        class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-2 text-caption transition"
+        class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-caption transition"
         :class="pendingOnly
-          ? 'bg-[var(--gosslan-warning-soft)] font-medium text-[var(--gosslan-warning-text-ink)]'
-          : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
+          ? 'border-transparent bg-[var(--gosslan-warning-soft)] font-medium text-[var(--gosslan-warning-text-ink)]'
+          : 'border-[var(--gosslan-border)] bg-[var(--gosslan-card)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
         :aria-pressed="pendingOnly"
         :title="t('todo.pendingShip.filterTitle')"
         @click="pendingOnly = !pendingOnly"
@@ -2628,15 +2667,26 @@ onBeforeUnmount(() => {
         {{ t("todo.pendingShip.filter") }}
         <span class="tabular-nums">{{ counts.pendingShip }}</span>
       </button>
+      <div class="ml-auto flex shrink-0 items-center gap-1.5 text-caption text-[var(--gosslan-text-2)]">
+        <span>{{ t("todo.stageFilter.label") }}</span>
+        <SettingsSelect
+          :model-value="stageFilter"
+          :options="STAGE_FILTER_OPTIONS"
+          :select-label="t('todo.stageFilter.label')"
+          trigger-class="h-8 px-2.5 text-caption"
+          @update:model-value="onStageFilter"
+        />
+      </div>
     </div>
 
     <!-- 内容区：弹窗形态由 BaseModal 自己滚；窗口形态撑满剩余空间。
-         标签页自带下边框，内容区直接接上，不再额外叠 `pt`。
-         2026-12-16：窄屏/短窗下帮助卡片会把列表挤到几乎 0 高（Windows 生产烟测实测
-         clientH=34 → 归零）。修法是让**帮助卡片按看板高度占比封顶并可收缩**（见 GroupTasksHelp），
+         2026-12-16：用户指出列表顶部与上面模块零间隙 ⇒ 内容区补 pt-3（12px）与底部 pb-4 呼吸；
+         层级由间距 + 独立面板卡承担，不再靠紧贴的 hairline。
+         同轮：窄屏/短窗下帮助卡片会把列表挤到几乎 0 高（Windows 生产烟测实测 clientH=34 → 归零）。
+         修法是让**帮助卡片按看板高度占比封顶并可收缩**（见 GroupTasksHelp），
          列表本身仍用 `min-h-0 flex-1` 弹性占满剩余空间 —— 不给列表加硬保底高度，
          否则短窗里会把内容顶出容器、行内控件读不到。 -->
-    <OverlayScroll class="gosslan-scroll" :class="standalone || fill ? 'min-h-0 flex-1' : ''" @keydown="onListKeydown">
+    <OverlayScroll class="gosslan-scroll pt-3 pb-4" :class="standalone || fill ? 'min-h-0 flex-1' : ''" @keydown="onListKeydown">
       <!-- 首屏还在路上：**必须**是"正在加载"而不是空态。窗口现在先挂载、数据后台取
            （用户 2026-09-24 报"弹窗弹出很慢"），没有这一档的话首帧会理直气壮地显示
            「暂无任务」—— 那是假空态，比慢更糟。两种形态都判：应用内弹窗同样要先读
@@ -2769,40 +2819,47 @@ onBeforeUnmount(() => {
       <!-- 活动任务：按状态分组（空组不占位） -->
       <template v-else>
         <div v-for="g in grouped" :key="g.key" :data-group-key="g.key">
-          <!-- 分组小标题：带底色的条（分组之间一眼分得开，也给白底卡片一个"分节"观感）。
-               2026-12-15：改为可访问的折叠按钮（aria-expanded；Enter/Space 原生可用）。
-               计数不随折叠隐藏；折叠状态只保留在当前看板会话（组件内存，默认全展开）。 -->
-          <button
-            type="button"
-            class="relative flex w-full items-center gap-1.5 bg-[var(--gosslan-bg)] px-3 py-1.5 text-left"
-            :data-group-toggle="g.key"
-            :aria-expanded="!isGroupCollapsed(g.key)"
-            :title="isGroupCollapsed(g.key) ? t('todo.groupExpand') : t('todo.groupCollapse')"
-            @click="toggleGroupCollapsed(g.key)"
-          >
-            <span
-              class="absolute inset-y-0 left-0 w-0.5"
-              :class="TODO_STATUS_BAR[g.tone]"
-              aria-hidden="true"
-            ></span>
-            <Icon
-              :name="isGroupCollapsed(g.key) ? 'chevron-right' : 'chevron-down'"
-              class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]"
-              :stroke-width="2"
-              aria-hidden="true"
-            />
-            <Icon
-              :name="g.icon as any"
-              class="h-4 w-4 shrink-0"
-              :class="TODO_STATUS_CLASS[g.tone]"
-              :stroke-width="1.9"
-            />
-            <span class="text-meta font-medium text-[var(--gosslan-text)]">{{ t(g.labelKey) }}</span>
-            <span class="select-none text-caption tabular-nums text-[var(--gosslan-text-2)]">{{ t("todo.groupCount", { n: g.items.length }) }}</span>
-          </button>
+          <!-- 分组小标题：内缩的圆角条（外层卡片 14px，内缩 6px ⇒ 内圆角 14−6=8 = radius-sm，同心）。
+               2026-12-16：此前是满宽色带，上角被卡片圆角斜切、与第一行零间距 ⇒ 改为内缩自绘圆角条，
+               并与下方列表留出真实间距（`pb-1`）。计数不随折叠隐藏；折叠状态只保留当前会话。
+               按压只换底色（`data-no-press` 挡住全站 button:active scale(0.97)，整条缩放很晃）；
+               折叠图标用单枚 chevron 旋转（不再两个字形硬切）。
+               ⚠️ 不再画左缘状态色条（2026-12-16 用户：分组头内缩后与任务行色条不再对齐，
+               小色块变成纯噪声）：状态由左侧同色状态图标 + 分组标题表达，Apple 式图标/文字层级已足够。
+               折叠指示按 Apple DisclosureGroup 惯例放行尾（左：状态图标 + 标题 + 计数，右：chevron），
+               整条左右都有信息重心，不再一条空荡的胶囊。 -->
+          <div class="px-1.5 pt-1.5 pb-1">
+            <button
+              type="button"
+              data-no-press
+              class="flex w-full items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-bg)] px-2.5 py-1.5 text-left transition-colors duration-[var(--gosslan-duration-fast)] hover:bg-[var(--gosslan-hover)] active:bg-[var(--gosslan-pressed)]"
+              :data-group-toggle="g.key"
+              :aria-expanded="!isGroupCollapsed(g.key)"
+              :title="isGroupCollapsed(g.key) ? t('todo.groupExpand') : t('todo.groupCollapse')"
+              @click="toggleGroupCollapsed(g.key)"
+            >
+              <Icon
+                :name="g.icon as any"
+                class="h-4 w-4 shrink-0"
+                :class="TODO_STATUS_CLASS[g.tone]"
+                :stroke-width="1.9"
+                aria-hidden="true"
+              />
+              <span class="text-meta font-medium text-[var(--gosslan-text)]">{{ t(g.labelKey) }}</span>
+              <span class="select-none text-caption tabular-nums text-[var(--gosslan-text-2)]">{{ t("todo.groupCount", { n: g.items.length }) }}</span>
+              <Icon
+                name="chevron-down"
+                class="ml-auto h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)] transition-transform duration-[var(--gosslan-duration-fast)] motion-reduce:transition-none"
+                :class="isGroupCollapsed(g.key) ? '-rotate-90' : ''"
+                :stroke-width="2"
+                aria-hidden="true"
+              />
+            </button>
+          </div>
 
-          <!-- 任务行：固定编号 + 标题/元信息（点开详情）+ 状态 + 阶段动作；折叠组不渲染行 -->
-          <template v-if="!isGroupCollapsed(g.key)">
+          <!-- 任务行：固定编号 + 标题/元信息（点开详情）+ 状态 + 阶段动作；折叠组不渲染行（收起动画完毕后卸载） -->
+          <Transition :css="false" @enter="enterGroup" @leave="leaveGroup">
+          <div v-if="!isGroupCollapsed(g.key)">
           <motion.div
             v-for="x in g.items"
             :key="x.todoId"
@@ -3039,7 +3096,8 @@ onBeforeUnmount(() => {
               <Icon name="more-horizontal" class="h-4 w-4" />
             </button>
           </motion.div>
-          </template>
+          </div>
+          </Transition>
         </div>
       </template>
       </div>

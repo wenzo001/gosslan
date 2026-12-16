@@ -26,7 +26,7 @@ import { onAction, registerActionTypes } from "@tauri-apps/plugin-notification";
 import type { Conversation, Friend, FriendKeyRotation, Group, GroupDeliverySummary, GroupHistoryProgress, MessageRecord, Peer, PendingMessageOp, PendingRequest, OutgoingFriendRequest, UpdaterStatus, ContentTransfer, TransferInfo } from "@/types";
 import { countOperations, deriveOperations, sortOperations, type OperationRow } from "@/utils/taskCenter";
 import { GROUP_HISTORY_GAPS_KEY, LAST_CONV_KEY, createChatApi, type ChatContext, type ChatState } from "./chat/runtime";
-import { createNotificationsModule } from "./chat/notifications";
+import { createNotificationsModule, isMainWindow } from "./chat/notifications";
 import { createTaskCenterModule } from "./chat/taskCenter";
 import { createMessagingModule } from "./chat/messaging";
 import { createConversationsModule } from "./chat/conversations";
@@ -906,18 +906,22 @@ export const useChatStore = defineStore("chat", () => {
 
     // 关窗进托盘会销毁主窗口 WebView；重建期间的托盘/通知/原生菜单意图由后端暂存，
     // 这里一次性取走并补执行（否则新建 WebView 收不到当时 emit 的事件）。
-    try {
-      const pending = await api.takePendingUiIntents();
-      if (pending.trayOpenUnread) openFirstUnreadConversation();
-      for (const p of pending.notificationClicks ?? []) {
-        routeNotificationClick(p.type, p.conv_id, p.msg_id, p.todo_id);
+    // ⚠️ 只有主窗口能取：辅助窗（设置窗的 NetworkSection「重绑事件」也会调 chat.init）
+    // 若先取走会清空队列，且在辅助窗的 JS 上下文 emitAction 没有监听器 ⇒ 意图永久丢失。
+    if (isMainWindow()) {
+      try {
+        const pending = await api.takePendingUiIntents();
+        if (pending.trayOpenUnread) openFirstUnreadConversation();
+        for (const p of pending.notificationClicks ?? []) {
+          routeNotificationClick(p.type, p.conv_id, p.msg_id, p.todo_id);
+        }
+        const actions = new Set(pending.appActions ?? []);
+        for (const action of Object.values(APP_ACTION)) {
+          if (actions.has(action)) emitAction(action);
+        }
+      } catch (e) {
+        console.error("[chat] 恢复关窗期间待处理意图失败", e);
       }
-      const actions = new Set(pending.appActions ?? []);
-      for (const action of Object.values(APP_ACTION)) {
-        if (actions.has(action)) emitAction(action);
-      }
-    } catch (e) {
-      console.error("[chat] 恢复关窗期间待处理意图失败", e);
     }
 
     // 群任务截止提醒（ADR-0026 S5）：进程存活期定时 + 启动补偿；去重状态住本机。

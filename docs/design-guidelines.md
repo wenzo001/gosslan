@@ -337,13 +337,18 @@ Apple 的计数徽标同样如此，属短数字+高强调的既有取舍」。*
 
 ## 5. 窗口与系统边界（本次修复的根因）
 
-**窗口形状由系统负责，应用不自绘。**
+**窗口形状由系统 / 窗口外壳负责，页面内容不自绘。**
 
 - Windows：DWM 提供圆角（`tauri.conf.json` 的 `shadow: true`…）；**最大化时系统不再圆角**。
-- macOS：系统窗口圆角。
+- macOS：所有窗 `decorations:false` 后由 `macos_window.rs::apply_rounded_corners` 在 contentView
+  layer 上裁 **R=20px**（与 `--gosslan-radius-xl`、`--gosslan-caption-inset` 同源；标题栏 40 /
+  头像 28 ⇒ d=6、20−14=6 严格同心）。本机 macOS 27.3 AppKit 默认窗角 16pt 小于 20，若不把窗口
+  设为非不透明 + 透明底，系统那圈底色会盖住 20pt 裁切（可见仍是 16）——故此命令用公开
+  `setOpaque(false)` + `clearColor`（**不是** `macos-private-api`），主窗 / 设置 / 日志 / 群任务 /
+  预览五扇窗统一调用。
 
-因此**不要给根容器加 `rounded-xl`**：应用再画一层，就会与系统边界错位——容器圆角之外那圈  
-露出 `body` 底色（亮色 `#edf1f6` ≈ 白），表现为"窗口角上有一道白缝"，hover 成红色后尤其刺眼。  
+因此**不要给页面根容器加 `rounded-xl`**：应用再画一层，就会与窗口外壳边界错位——容器圆角之外那圈  
+露出 `body` 底色（亮色 `#f1f2f6` ≈ 白），表现为"窗口角上有一道白缝"，hover 成红色后尤其刺眼。  
 同理，窗口内的**标题栏按钮不要自己画圆角**：让它被窗口边界裁切，曲线才唯一。
 
 > 这条同时满足 iOS 的"窗口/面板边缘由系统或容器统一负责"取向，也避免了 §1.3 的同心外翻问题。
@@ -355,8 +360,10 @@ Apple 的计数徽标同样如此，属短数字+高强调的既有取舍」。*
   ⇒ 与内容同属一套配色，不会出现系统标题栏那种改不了的撞色接缝。
 - 辅助窗口用 `src/components/window/AuxWindowShell.vue` 套壳（它同时负责 1px inset ring）；
   **不要把系统标题栏与自绘标题栏叠成两层**。日志窗口因为兼移动端整页形态，直接用 `TitleBar`。
-- 小窗口（设置 / 日志 / 群任务）**不给最大化**：builder 上 `.maximizable(false)`，
-  caption 传 `:show-maximize="false"`（macOS 绿灯也不画）；可调整大小 / 最小化 / 关闭。
+- 小窗口（设置 / 日志）**不给最大化**：builder 上 `.maximizable(false)`，caption 传
+  `:show-maximize="false"`；macOS 原生绿灯由 `use_native_titlebar` 按 `MAXIMIZABLE_WINDOWS`
+  显式 `setEnabled(false)`（borderless 阶段 tao 的 `.maximizable(false)` 打不到 zoom button）。
+  群任务 / 预览窗允许最大化。所有窗都可调整大小 / 最小化 / 关闭。
 - **任何内容浮层都不许盖住 caption（用户 2026-09-30：「图片预览独立窗口会遮住头部标题栏
   关闭最小化那块，应该只在下面内容区，标题栏优先度最高」）**：`TitleBar` 自带 `z-[85]` ——
   高于弹窗 `65` / 右键菜单 `70` / 操作面板与图片预览 `80`，只有 Toast（`90`，`pointer-events-none`）

@@ -15,6 +15,8 @@ import LogRows from "@/components/LogRows.vue";
 import LogDetailPanel from "@/components/LogDetailPanel.vue";
 import { detailText } from "@/composables/useErrorText";
 import { useAppStore } from "@/stores/useAppStore";
+import { useDocumentDark } from "@/composables/useDocumentDark";
+import { isMac } from "@/utils/platform";
 import { isDialogCancelled, saveDestinationOf } from "@/utils/saveDestination";
 import { formatBytes } from "@/utils/format";
 import { highlightText } from "@/utils/highlight";
@@ -62,6 +64,18 @@ const emit = defineEmits<{ (e: "back"): void }>();
  * 日志窗口的文档里 ToastHud 是**显式挂上**的（见 `src/entries/logs.ts`），否则这里点了没反馈。
  */
 const app = useAppStore();
+/**
+ * macOS 桌面独立窗口：补 contentView 20px 圆角（与主窗 / AuxWindowShell 同一命令）。
+ * 本组件兼移动端整页与主窗路由形态，只有 `standalone` 才是独立窗口 ⇒ 必须 gate，
+ * 否则会把主窗口的 shape 改掉。`dark` 仍订阅：圆角外已透明，但命令保留主题参数。
+ */
+const dark = useDocumentDark();
+function applyShape() {
+  if (!props.standalone || !isMac) return;
+  void api.applyMacosWindowShape(dark.value).catch(() => {
+    /* 非 macOS / 命令不可用：忽略，不影响功能 */
+  });
+}
 
 /**
  * 移动端全屏日志页参与分层返回：系统返回键回上一步，而不是退出应用。
@@ -513,7 +527,9 @@ onMounted(() => {
   syncTimer();
   observeLogWidth();
   scrollTopProbe.value = logScroll.value?.scrollTop ?? 0;
+  applyShape();
 });
+watch(dark, applyShape);
 // 窗口重新可见时立刻补一次（否则要等下一个 2s 周期，看到的是过期日志）。挂载即终身 ⇒ 交给库。
 useEventListener(document, "visibilitychange", onVisibility);
 function onVisibility() {

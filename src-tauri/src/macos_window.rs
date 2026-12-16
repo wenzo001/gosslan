@@ -17,20 +17,23 @@
 //!
 //! ```objc
 //! view.wantsLayer = YES;
-//! view.layer.cornerRadius = 10.0;
+//! view.layer.cornerRadius = 20.0;
 //! view.layer.masksToBounds = YES;
 //! ```
 //!
-//! ## 背景色跟随主题
+//! ## 圆角 20 的来源（同心口径）
 //!
-//! contentView 圆角只裁内容层，圆角外露出 NSWindow 的 backgroundColor（tauri.conf.json
-//! 写死浅色 `#edf1f6`）——暗色主题下就成了"白角"。故运行时按主题把窗口背景色设成
-//! 与 body 实际底色 `--gosslan-app-bg` 一致的浅/深色（浅 `#edf1f6` / 深 `#0b1220`），
-//! 圆角外与内容同色、零色差（早期误用 `--gosslan-bg` `#f1f5f9`/`#0f172a`，比 body 亮
-//! 一档，圆角外透出"淡淡一层"）。
+//! 标题栏 40px、右上角头像 28px（r=14）、上下/右内距 6px ⇒ 严格同心要求窗角
+//! `R = r + d = 20`（`--gosslan-caption-inset` 与 `--gosslan-radius-xl` 同源）。
+//! 本机 macOS 27.3 的 AppKit 默认窗角实测为 16pt（`_cornerRadius`），小于 20 ⇒ 若窗口底色
+//! 不透明，16pt 那圈背景会把 20pt 裁切盖掉（可见圆角仍是 16）。用户 2026-12-16 选定口径 A：
+//! 用**公开** AppKit API 把窗口设为非不透明 + 透明底，只由 contentView layer 在 20pt 处裁，
+//! 圆角外 1–2px 透出桌面（与系统原生窗一致）；**不涉及 `macos-private-api`**，不影响上架资格。
+//! 所有窗口（主窗 / 设置 / 日志 / 群任务 / 预览）都走同一个 `apply_rounded_corners`。
 //!
-//! 真透明窗口（圆角外透出桌面）需 `macos-private-api`，会失去 App Store 上架资格，
-//! 故不采用（用户已确认优先保持上架资格）。
+//! 启动首帧（前端调本命令之前）仍由 builder / `focus_window` 写 `--gosslan-app-bg`
+//! （浅 `#f1f2f6` / 深 `#141517`，见 `crate::WINDOW_BG_*`），避免白闪；本命令接管后圆角外
+//! 就是透明的，主题切换不再需要改窗口底色。
 
 /**
  * macOS：把窗口改成「透明标题栏 + 全尺寸内容」，露出**系统原生**的红绿灯。
@@ -58,6 +61,7 @@ pub fn use_native_titlebar(window: &tauri::WebviewWindow) {
     }
     let ns_window: &NSWindow = unsafe { &*(raw as *mut NSWindow) };
 
+    let can_maximize = crate::MAXIMIZABLE_WINDOWS.contains(&window.label());
     let mask = ns_window.styleMask()
         | NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -78,6 +82,14 @@ pub fn use_native_titlebar(window: &tauri::WebviewWindow) {
             btn.setHidden(false);
         }
     }
+    // 不可最大化的窗（设置 / 日志）：builder 的 `.maximizable(false)` 在 borderless 阶段是
+    // no-op（tao 找不到 zoom button），补 Titled 后系统会给出默认 enabled 的绿灯 ⇒ 显式禁用。
+    // 与 `MAXIMIZABLE_WINDOWS` 同一份白名单（`window_maximizable_matches_builder` 交叉核对）。
+    if !can_maximize {
+        if let Some(zoom) = ns_window.standardWindowButton(NSWindowButton::ZoomButton) {
+            zoom.setEnabled(false);
+        }
+    }
     center_traffic_lights(ns_window);
     install_traffic_light_observers(window);
 }
@@ -88,9 +100,13 @@ fn install_traffic_light_observers(window: &tauri::WebviewWindow) {
     let event_window = window.clone();
     let callback_window = window.clone();
     event_window.on_window_event(move |event| {
+        // Focused(true)：窗口首次显示 / 重新聚焦后 AppKit 会跑一次标题栏布局把键复位到 16pt。
+        // 辅助窗「隐藏创建 → show」没有 Resized/Moved，只靠那两个事件会永远停在默认位（两窗差 9px）。
         if !matches!(
             event,
-            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_)
+            tauri::WindowEvent::Resized(_)
+                | tauri::WindowEvent::Moved(_)
+                | tauri::WindowEvent::Focused(true)
         ) {
             return;
         }
@@ -107,9 +123,10 @@ fn install_traffic_light_observers(window: &tauri::WebviewWindow) {
     });
 }
 
-/// AppKit 标准标题栏高度（points）。macOS 11+ 三颗键默认在这个 28pt 条里居中 ⇒ 中心距顶 14pt。
+/// 系统红绿灯所在容器（`NSTitlebarView`）的默认高度（points，本机 macOS 27.3 实测 32pt）。
+/// 它是 NSView 坐标系（非翻转，原点在左下），三颗键默认 `origin.y = 9` ⇒ 中心距顶 16pt。
 #[cfg(target_os = "macos")]
-const APPKIT_TITLEBAR_H: f64 = 28.0;
+const DEFAULT_TITLEBAR_H: f64 = 32.0;
 
 /// 应用自绘标题栏高度，**必须与 `src/style.css` 的 `--gosslan-title-h` 相等**（当前 40px）。
 /// 2026-11-07 用户 #29：红绿灯改竖向后不再贴顶，要在 40px 的头条里竖向居中。
@@ -119,19 +136,23 @@ const APP_TITLEBAR_H: f64 = 40.0;
 
 /// macOS：把系统红绿灯在自绘标题栏里**竖向居中**。
 ///
-/// AppKit 把三颗键放在它自己的 28pt 标题条里（中心距顶 14pt）；我们的标题条是
-/// `--gosslan-title-h`（40px）⇒ 目标中心距顶 20px。坐标系是 NSView 非翻转（原点在左下），
-/// 所以目标 `origin.y = 28 − 20 − 按钮高/2`。
+/// 目标中心距窗口顶边 = `--gosslan-title-h / 2`（20pt）。三颗键的坐标系是 `NSTitlebarView`
+/// （非翻转、原点左下），所以 `origin.y = 容器高 − 目标中心距顶 − 按钮高/2`。
 ///
-/// ⚠️ 用**绝对目标位置**而不是"再下移 6pt"：本函数会在窗口 resize / 重新显示时重复调用，
-/// 相对位移会越挪越低；绝对定位无论 AppKit 是否复位 frame，结果都一样（幂等）。
+/// ⚠️ 别再用写死的"AppKit 28pt 条"算偏移：本机容器实测高 32pt，旧公式 `28−20−7=1`
+/// 把中心落在距顶 24pt（偏下 4pt，与注释说的 20pt 不符）。容器高现读 `superview().frame()`。
 ///
-/// 调用时机：`use_native_titlebar` 设完 styleMask 后一次；`set_traffic_lights_hidden(false)`
-/// 重新显示时再一次 —— AppKit 在 resize / 重新布局后会把键的 frame 复位到默认位置。
+/// ⚠️ 用**绝对目标位置**而不是"再下移 N pt"：本函数会在窗口 resize / 重新布局 / 显示后
+/// 重复调用，相对位移会越挪越低；绝对定位无论 AppKit 是否复位 frame，结果都一样（幂等）。
+///
+/// 调用时机：`use_native_titlebar` 设完 styleMask 后一次；`apply_rounded_corners`
+/// （WebView 加载完成 / 首次 layout 之后）再一次；`Resized` / `Moved` / `Focused(true)` 事件；
+/// `set_traffic_lights_hidden(false)` 重新显示时再一次 —— AppKit 在首次显示与 resize 时
+/// 会把键的 frame 复位到默认 16pt，不补这几处辅助窗就会与主窗差 9px。
 #[cfg(target_os = "macos")]
-fn traffic_light_y(frame_height: f64) -> Option<f64> {
-    (APP_TITLEBAR_H > APPKIT_TITLEBAR_H)
-        .then(|| APPKIT_TITLEBAR_H - APP_TITLEBAR_H / 2.0 - frame_height / 2.0)
+fn traffic_light_y(container_height: f64, frame_height: f64) -> Option<f64> {
+    let y = container_height - APP_TITLEBAR_H / 2.0 - frame_height / 2.0;
+    (y >= 0.0).then_some(y)
 }
 
 #[cfg(target_os = "macos")]
@@ -146,7 +167,11 @@ fn center_traffic_lights(ns_window: &objc2_app_kit::NSWindow) {
     ] {
         if let Some(btn) = ns_window.standardWindowButton(button) {
             let frame = btn.frame();
-            if let Some(y) = traffic_light_y(frame.size.height) {
+            // SAFETY: 按钮来自存活窗口的 standardWindowButton，AppKit 要求主线程访问。
+            let container_h = unsafe { btn.superview() }
+                .map(|sv| sv.frame().size.height)
+                .unwrap_or(DEFAULT_TITLEBAR_H);
+            if let Some(y) = traffic_light_y(container_h, frame.size.height) {
                 btn.setFrameOrigin(NSPoint::new(frame.origin.x, y));
             }
         }
@@ -187,36 +212,38 @@ pub fn set_traffic_lights_hidden(window: &tauri::WebviewWindow, hidden: bool) {
     }
 }
 
-/// WebView 加载完成后（前端 onMounted 触发命令）调用：设背景色 + contentView 圆角。
+/// WebView 加载完成后（前端 onMounted 触发命令）调用：contentView 20px 圆角 + 透明圆角外。
+///
+/// 口径见模块头：R=20 才能与 40px 标题栏 / 28px 头像严格同心；AppKit 默认 16pt 的系统遮罩
+/// 小于 20 ⇒ 窗口必须非不透明 + 透明底，否则 16pt 那圈背景会盖住 20pt 裁切。用公开 API
+/// （`setOpaque(false)` + `clearColor`），不涉及 macos-private-api。
+/// 后台色不再跟随主题：圆角外是透明的，body 自己画 `--gosslan-app-bg`。
 #[cfg(target_os = "macos")]
 pub fn apply_rounded_corners(window: &tauri::WebviewWindow, dark: bool) -> Result<(), String> {
     use objc2_app_kit::{NSColor, NSWindow};
 
+    let _ = dark;
     let raw = window.ns_window().map_err(|e| e.to_string())?;
     if raw.is_null() {
         return Err("NSWindow 指针为空".into());
     }
     let ns_window: &NSWindow = unsafe { &*(raw as *mut NSWindow) };
 
-    // 背景色跟随主题（与 body 实际底色 --gosslan-app-bg 一致：浅 #edf1f6 / 深 #0b1220），
-    // 圆角外与内容同色、零色差（早期误用 --gosslan-bg #f1f5f9/#0f172a，比 body 亮一档，
-    // 圆角外透出"淡淡一层"）。透明需 macos-private-api（会失去 App Store 上架资格），不采用。
-    let (r, g, b) = if dark {
-        (11.0 / 255.0, 18.0 / 255.0, 32.0 / 255.0)
-    } else {
-        (237.0 / 255.0, 241.0 / 255.0, 246.0 / 255.0)
-    };
-    let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
-    ns_window.setBackgroundColor(Some(&color));
+    ns_window.setOpaque(false);
+    let clear = NSColor::clearColor();
+    ns_window.setBackgroundColor(Some(&clear));
 
-    // contentView（此时已是 wry 的 WryWebViewParent）圆角。
+    // contentView（此时已是 wry 的 WryWebViewParent）圆角 R=20（`--gosslan-radius-xl`）。
     if let Some(view) = ns_window.contentView() {
         view.setWantsLayer(true);
         if let Some(layer) = view.layer() {
-            layer.setCornerRadius(10.0);
+            layer.setCornerRadius(20.0);
             layer.setMasksToBounds(true);
         }
     }
+
+    // 首次 layout 会把系统红绿灯复位到 16pt（辅助窗曾因此比主窗高 9px），这里补一次居中。
+    center_traffic_lights(ns_window);
 
     Ok(())
 }
@@ -227,9 +254,13 @@ mod tests {
 
     #[test]
     fn traffic_light_layout_is_absolute_and_idempotent() {
-        let first = traffic_light_y(14.0).expect("当前标题栏高于 AppKit 默认条");
-        assert_eq!(traffic_light_y(14.0), Some(first));
-        assert_eq!(first, APPKIT_TITLEBAR_H - APP_TITLEBAR_H / 2.0 - 7.0);
+        // 本机 NSTitlebarView 实测 32pt、按钮 14pt ⇒ origin.y = 32 − 20 − 7 = 5；
+        // 中心距窗口顶边 = 32 − (5 + 7) = 20 = 标题栏 40px 的一半（竖向居中）。
+        let first =
+            traffic_light_y(DEFAULT_TITLEBAR_H, 14.0).expect("容器高度能放下 40px 目标中心");
+        assert_eq!(traffic_light_y(DEFAULT_TITLEBAR_H, 14.0), Some(first));
+        assert_eq!(first, 5.0);
+        assert_eq!(DEFAULT_TITLEBAR_H - (first + 7.0), APP_TITLEBAR_H / 2.0);
     }
 
     #[test]

@@ -211,6 +211,14 @@ pub const WINDOW_LABELS: &[&str] = &[
     WINDOW_TASKS,
 ];
 
+/// 窗口静态底色（= `src/style.css` 的 `--gosslan-app-bg`：浅 `#f1f2f6` / 深 `#141517`）。
+///
+/// 主窗冷启动（`focus_window`）与四扇辅助窗的 builder（`aux_window_background`）共用这一份，
+/// 窗口露出第一帧 / 圆角外才不会与 body 差一档。此前三处各写一份旧值（`#edf1f6` / `#0b1220`），
+/// 改 token 后两边对不上。守卫：`src/utils/titleBarIcons.test.ts` 与 `--gosslan-app-bg` 对账。
+pub const WINDOW_BG_LIGHT: tauri::window::Color = tauri::window::Color(241, 242, 246, 255);
+pub const WINDOW_BG_DARK: tauri::window::Color = tauri::window::Color(20, 21, 23, 255);
+
 /// **允许被最大化**的窗口标签白名单。
 ///
 /// ## 为什么需要它（用户 2026-10-12 实测：macOS 绿灯与标题栏双击"点了没反应"）

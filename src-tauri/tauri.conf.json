@@ -38,7 +38,7 @@
         "decorations": false,
         "transparent": false,
         "shadow": true,
-        "backgroundColor": "#edf1f6",
+        "backgroundColor": "#f1f2f6",
         "visible": false,
         "dragDropEnabled": true,
         "acceptFirstMouse": true

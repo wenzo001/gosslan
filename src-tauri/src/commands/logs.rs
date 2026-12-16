@@ -1924,14 +1924,14 @@ pub fn open_link_window(_app: tauri::AppHandle, _url: String, _name: String) -> 
 fn aux_window_background(state: &AppState) -> tauri::window::Color {
     let dark = {
         let Ok(dbc) = state.db.try_lock() else {
-            return tauri::window::Color(237, 241, 246, 255); // 默认浅色兜底
+            return crate::WINDOW_BG_LIGHT; // 默认浅色兜底
         };
         db::get_config_bool(&dbc, "dark_mode", false)
     };
     if dark {
-        tauri::window::Color(11, 18, 32, 255) // #0b1220
+        crate::WINDOW_BG_DARK // #141517
     } else {
-        tauri::window::Color(237, 241, 246, 255) // #edf1f6
+        crate::WINDOW_BG_LIGHT // #f1f2f6
     }
 }
 

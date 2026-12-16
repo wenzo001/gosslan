@@ -373,6 +373,99 @@ test("预览窗标题栏双击：与主窗口同一条路（前端接线 + 后�
 });
 
 /**
+ * 2026-12-16：macOS 窗口圆角与右上角头像严格同心（用户：「对右上角应该是同心圆」「所有窗口保持一致」）。
+ *
+ * 标题栏 40 / 头像 28（r=14）/ 内距 (40−28)/2=6 ⇒ 同心公式 R = r + d = 20。
+ * Rust 的 contentView layer 必须真的裁 20（`--gosslan-radius-xl` 同源），且必须把窗口设为
+ * 非不透明 + 透明底 —— 本机 macOS 27.3 AppKit 默认窗角 16pt 小于 20，否则系统那圈底色会盖住裁切。
+ * 反例：Rust 写回 10.0 / style.css 改 --gosslan-radius-xl / 删掉 setOpaque(false) ⇒ 必红。
+ */
+test("macOS 窗口圆角 R=20：与 --gosslan-radius-xl、头像 r+d 同源，且透明角生效", () => {
+  const root = join(import.meta.dirname, "..", "..");
+  const rust = readFileSync(join(root, "src-tauri", "src", "macos_window.rs"), "utf8");
+  const style = readFileSync(join(root, "src", "style.css"), "utf8");
+  const rustR = Number(rust.match(/setCornerRadius\(([0-9.]+)\)/)?.[1]);
+  const tokenR = Number(style.match(/--gosslan-radius-xl:\s*(\d+)px/)?.[1]);
+  const titleH = Number(style.match(/--gosslan-title-h:\s*(\d+)px/)?.[1]);
+  const avatar = Number(style.match(/--gosslan-caption-avatar:\s*(\d+)px/)?.[1]);
+  assert.ok(rustR > 0 && tokenR > 0 && titleH > 0 && avatar > 0, "圆角 / 标题栏 / 头像基准读不到");
+  assert.equal(rustR, tokenR, "macos_window.rs 的 setCornerRadius 与 --gosslan-radius-xl 不一致");
+  assert.equal(rustR, avatar / 2 + (titleH - avatar) / 2, "窗角 R 必须 = 头像半径 + 标题栏内距（同心公式）");
+  assert.ok(rust.includes("setOpaque(false)"), "未把窗口设为非不透明 ⇒ 系统 16pt 遮罩会盖住 20px 裁切");
+  assert.ok(rust.includes("clearColor"), "窗口底色未清空 ⇒ 圆角外仍被 16pt 窗口底色填满");
+  const conf = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+  assert.notEqual(conf.app?.macOSPrivateApi, true, "不得引入 macos-private-api（影响上架资格）");
+});
+
+/** 窗口静态底色必须与 body 的 `--gosslan-app-bg` 同源（否则首帧 / 圆角外差一档）。 */
+test("窗口静态底色：Rust 常量 / tauri.conf 与 --gosslan-app-bg 同值", () => {
+  const root = join(import.meta.dirname, "..", "..");
+  const lib = readFileSync(join(root, "src-tauri", "src", "lib.rs"), "utf8");
+  const style = readFileSync(join(root, "src", "style.css"), "utf8");
+  const styleHex = [...style.matchAll(/--gosslan-app-bg:\s*(#[0-9a-fA-F]{6})/g)].map((m) => m[1].toLowerCase());
+  assert.equal(styleHex.length, 2, "--gosslan-app-bg 应有亮/暗两处");
+  const hexOf = (name: string) => {
+    const m = lib.match(new RegExp(`WINDOW_BG_${name}[^=]*=\\s*tauri::window::Color\\((\\d+),\\s*(\\d+),\\s*(\\d+)`));
+    assert.ok(m, `lib.rs 找不到 WINDOW_BG_${name}`);
+    return "#" + [m[1], m[2], m[3]].map((n) => Number(n).toString(16).padStart(2, "0")).join("");
+  };
+  assert.equal(hexOf("LIGHT"), styleHex[0], "WINDOW_BG_LIGHT 与亮色 --gosslan-app-bg 不一致");
+  assert.equal(hexOf("DARK"), styleHex[1], "WINDOW_BG_DARK 与暗色 --gosslan-app-bg 不一致");
+  const conf = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+  assert.equal(
+    String(conf.app?.windows?.[0]?.backgroundColor ?? "").toLowerCase(),
+    styleHex[0],
+    "tauri.conf.json 的窗口 backgroundColor 与亮色 --gosslan-app-bg 不一致",
+  );
+});
+
+/** 所有独立窗口统一走 macOS 圆角命令：主窗 / 设置 / 群任务 / 预览 / 日志一扇都不能漏。 */
+test("所有独立窗口都调用 applyMacosWindowShape（日志窗口也补齐）", () => {
+  const root = join(import.meta.dirname, "..", "..");
+  const read = (rel: string) => readFileSync(join(root, rel), "utf8");
+  for (const rel of [
+    "src/App.vue",
+    "src/components/window/AuxWindowShell.vue",
+    "src/components/LogViewer.vue",
+  ]) {
+    assert.ok(
+      read(rel).includes("applyMacosWindowShape"),
+      `${rel} 没有调用 applyMacosWindowShape ⇒ 该窗口不参与统一圆角/透明角`,
+    );
+  }
+  const logs = read("src/components/LogViewer.vue");
+  assert.ok(
+    /if \(!props\.standalone \|\| !isMac\) return;/.test(logs),
+    "LogViewer 的 shape 调用必须 gate 在 standalone：否则主窗口路由形态会把主窗 shape 改掉",
+  );
+  const rust = read("src-tauri/src/macos_window.rs");
+  assert.ok(
+    rust.includes("WindowEvent::Focused(true)"),
+    "红绿灯居中必须覆盖 Focused(true)：隐藏创建的辅助窗首次显示会复位到 16pt",
+  );
+  assert.ok(
+    (rust.match(/center_traffic_lights\(ns_window\)/g) ?? []).length >= 4,
+    "apply_rounded_corners / use_native_titlebar / 事件观察 / 重新显示四处都要补居中调用",
+  );
+});
+
+/** 不可最大化的窗（设置 / 日志）不能长出可用的原生绿灯（borderless 阶段 tao 的 .maximizable(false) 打空）。 */
+test("macOS 不可最大化窗口禁用原生绿灯（与 MAXIMIZABLE_WINDOWS 同源）", () => {
+  const rust = readFileSync(
+    join(import.meta.dirname, "..", "..", "src-tauri", "src", "macos_window.rs"),
+    "utf8",
+  );
+  assert.ok(
+    rust.includes("MAXIMIZABLE_WINDOWS.contains(&window.label())"),
+    "绿灯能力判据必须复用 MAXIMIZABLE_WINDOWS 白名单（不得另写一份）",
+  );
+  assert.ok(
+    /zoom\.setEnabled\(false\)/.test(rust),
+    "未对不可最大化的窗显式 setEnabled(false)：补 Titled 后绿灯默认可用",
+  );
+});
+
+/**
  * 按花括号配对切出一个函数体（从签名之后的第一个 `{` 到与之配对的 `}`）。
  * 找不到签名或括号不闭合返回 null —— 让调用方把"判据失去落点"报成红，而不是静默跳过。
  */

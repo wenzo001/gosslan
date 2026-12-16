@@ -972,10 +972,11 @@ function onResizeEnd() {
 
 <template>
     <!-- ⚠️ 根容器**不要**加圆角（曾经是 rounded-[var(--gosslan-radius-lg)]）：
-        窗口形状由系统负责——Windows 由 DWM（`shadow:true`，Win11 自动圆角，**最大化时不再圆角**）、
-        macOS 由系统窗口圆角。应用再画一层圆角就会与系统边界错位：容器圆角之外那圈露出 body 底色
-        （亮色 #edf1f6 ≈ 白），表现为「窗口角上有一道白缝」，关闭键 hover 成红色后尤其刺眼，
-        最大化时四角全会出现。圆角交给系统 = 曲线唯一、严丝合缝。 -->
+        窗口形状由系统 / 窗口外壳负责——Windows 由 DWM（`shadow:true`，Win11 自动圆角，**最大化时不再圆角**）、
+        macOS 由 `macos_window.rs::apply_rounded_corners` 在 contentView layer 上裁 20px（与
+        `--gosslan-radius-xl` 同源）。应用再画一层圆角就会与外壳边界错位：容器圆角之外那圈露出
+        body 底色（亮色 #f1f2f6 ≈ 白），表现为「窗口角上有一道白缝」，关闭键 hover 成红色后尤其刺眼，
+        最大化时四角全会出现。圆角交给窗口外壳 = 曲线唯一、严丝合缝。 -->
     <div
     class="relative flex w-full flex-col overflow-hidden bg-[var(--gosslan-caption)] font-gosslan text-[var(--gosslan-text)]"
     :class="app.isMobile

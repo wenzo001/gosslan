@@ -630,7 +630,9 @@ fn build_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWind
     .decorations(false)
     .transparent(false)
     .shadow(true)
-    .background_color(tauri::window::Color(237, 241, 246, 255))
+    // 首帧兜底底色与 `tauri.conf.json` / `--gosslan-app-bg` 同源（WINDOW_BG_LIGHT）；
+    // 暗色由前端 `focus_window` 在 show 之前按主题覆盖（与冷启动同一条路径）。
+    .background_color(crate::WINDOW_BG_LIGHT)
     .visible(false)
     .accept_first_mouse(true)
     .build()

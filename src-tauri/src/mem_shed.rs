@@ -443,8 +443,16 @@ pub fn scale_diag_interval_secs(base: u64) -> u64 {
 }
 
 /// BLE 扫描周期缩放：一档 2×，三档 10×（等同停掉后台扫描；用户主动触发仍会立刻扫）。
-/// BLE 只在桌面端编译，移动端保留纯函数以便跨平台测试。
-#[cfg_attr(not(desktop), allow(dead_code))]
+///
+/// 唯一调用点在 `network/ble/central.rs` ⇒ **只有 `feature = "bluetooth"` 打开时才有调用点**。
+/// 默认构建（`cargo run` / `cargo check` 不带该 feature）里它们是死代码，编译器会报
+/// `never used` ⇒ allow 按 **feature** 门控。
+///
+/// ⚠️ 旧注释写的「BLE 只在桌面端编译，移动端保留纯函数以便跨平台测试」**已经不成立**：
+/// Android 同样编译 BLE（`network/ble.rs` 的 android peripheral + `transport/ble_android.rs`），
+/// 且全仓**没有任何测试引用这两个函数**（保留它们不是为了测试）。按平台门控会让
+/// 「桌面 + 未开蓝牙」这一档永远红 ⇒ 那才是 2026-12-16 用户本地 `cargo run` 看到的两条警告。
+#[cfg_attr(not(feature = "bluetooth"), allow(dead_code))]
 pub fn scale_ble_scan_interval(base: Duration) -> Duration {
     match level() {
         LoadShedLevel::Observe => base,
@@ -468,8 +476,10 @@ pub fn gossip_replay_interval_ms(base: i64) -> i64 {
 }
 
 /// 拨号重试退避缩放：二档起拉长 2×（三档 3×）。
-/// BLE 拨号只在桌面端编译，移动端保留纯函数以便跨平台测试。
-#[cfg_attr(not(desktop), allow(dead_code))]
+///
+/// 唯一调用点在 `network/ble/central.rs` ⇒ 与 [`scale_ble_scan_interval`] 同一条理由：
+/// 按 `feature = "bluetooth"` 门控 allow，不开该 feature 的本地构建不报死代码。
+#[cfg_attr(not(feature = "bluetooth"), allow(dead_code))]
 pub fn scale_dial_backoff_ms(base: i64) -> i64 {
     match level() {
         LoadShedLevel::Observe | LoadShedLevel::Tier1 => base,

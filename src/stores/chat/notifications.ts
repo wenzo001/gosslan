@@ -47,7 +47,7 @@ import {
  * 创建同一份 store，若不限制会重复订阅、重复弹机器人通知与提醒。
  * 非 Tauri 环境（纯 vite/测试）拿不到窗口 label ⇒ 视为 true（保持单窗口行为）。
  */
-function isMainWindow(): boolean {
+export function isMainWindow(): boolean {
   try {
     return getCurrentWindow().label === "main";
   } catch {

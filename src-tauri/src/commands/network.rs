@@ -216,10 +216,10 @@ pub async fn focus_window(app: tauri::AppHandle, state: State<'_, Arc<AppState>>
         ));
     };
     // 冷启动白闪修复：窗口 show 的第一帧会露出 WebView2 的默认背景色（tauri.conf.json
-    // 写死浅色 #edf1f6）。暗色主题用户在骨架合成前会看到"闪一下白"。show 之前把窗口
-    // 底色改成跟随主题（浅 #edf1f6 / 深 #0b1220，与 body 的 --gosslan-app-bg 一致），
-    // 第一帧即正确底色而非浅色。dark_mode 是"解析后的结果"（跟随系统时已按系统偏好算好），
-    // 冷启动直接可用。
+    // 写死浅色 #f1f2f6）。暗色主题用户在骨架合成前会看到"闪一下白"。show 之前把窗口
+    // 底色改成跟随主题（浅 #f1f2f6 / 深 #141517，与 body 的 --gosslan-app-bg 同值，
+    // 见 `crate::WINDOW_BG_*`），第一帧即正确底色而非浅色。dark_mode 是"解析后的结果"
+    // （跟随系统时已按系统偏好算好），冷启动直接可用。
     // 只有那次 db 读进阻塞池（审计 R-18）；窗口那四步是 Tauri 自己的线程模型负责，
     // 搬进阻塞线程反而会把它们推到错误的线程上。
     let s = state.inner().clone();
@@ -230,9 +230,9 @@ pub async fn focus_window(app: tauri::AppHandle, state: State<'_, Arc<AppState>>
     .await
     .map_err(|e| format!("主题底色读取被线程池中断: {e}"))??;
     let color = if dark {
-        tauri::window::Color(11, 18, 32, 255) // #0b1220
+        crate::WINDOW_BG_DARK // #141517
     } else {
-        tauri::window::Color(237, 241, 246, 255) // #edf1f6
+        crate::WINDOW_BG_LIGHT // #f1f2f6
     };
     let _ = win.set_background_color(Some(color));
     let _ = win.unminimize();
