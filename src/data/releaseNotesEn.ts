@@ -6,6 +6,14 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.21.0] - 2026-12-16
+
+### Fix: local Pending QA marks no longer overwrite each other across windows
+- **Pending QA marks**: each mark is now stored independently (one local key per user + group + task), so two windows marking different tasks no longer overwrite each other. Data written by older versions is migrated on first open; the old data is removed only after every mark is persisted and read back, and marks stay visible, revocable and isolated per user during the migration. Entries are cleaned up when a task is permanently deleted or settings are reset, and are never removed while the group is offline or task data is not ready. When local storage is unavailable the app reports the failure and leaves existing marks untouched.
+
+### Improvements: relayed cache replays are no longer treated as live messages
+- **Origin detection**: when a relay replays cached group messages to a member that joins later, it now attaches a verifiable relay-replay proof bound to the message, the original sender, the signer and the replay state. Receivers only trust a proof signed by the currently authenticated link peer and treat such deliveries as backfill even when the original sender marked them live. The proof is re-signed on every hop; an invalid or tampered proof is simply ignored and never drops a message or breaks the link. Older clients ignore the new field and keep the previous behavior; no database migration and no protocol version bump.
+
 ## [7.20.0] - 2026-12-15
 
 ### New: in-app release notes dialog, read-receipt color and group task help
