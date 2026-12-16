@@ -27,7 +27,7 @@ onMounted(async () => {
     ref="root"
     role="region"
     aria-labelledby="group-tasks-help-title"
-    class="mx-[var(--gosslan-scroll-inset)] mb-2 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-card)] p-3 text-meta text-[var(--gosslan-text)]"
+    class="mx-[var(--gosslan-scroll-inset)] mb-2 max-h-[45%] min-h-0 shrink overflow-y-auto rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-card)] p-3 text-meta text-[var(--gosslan-text)]"
     @keydown.esc.stop.prevent="emit('close')"
   >
     <div class="flex items-start justify-between gap-2">

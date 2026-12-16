@@ -517,6 +517,50 @@ export function railInsideHost(g) {
     && thumb.top >= rail.top - 1 && thumb.bottom <= rail.bottom + 1;
 }
 
+/**
+ * 滚动容器**找不到/不溢出**时的现场证据（页面内执行）。
+ *
+ * 2026-12-16：短窗任务看板那一格此前只抛 `timeout waiting for … scroller`，
+ * 报告里 27 条检查全绿却整体 FAIL —— 既读不出「任务行在不在、预期容器为什么不合格」，
+ * 也分不清是产品没有可滚动列表、面板开在别的 WebView、还是探针选择器失效。
+ * 这里一次性把这些判别事实都取回来：窗口尺寸 / is-mobile / 当前窗口 label（面板在主窗口还是
+ * 独立任务窗）、`.gosslan-dialog-page` 与 `.gosslan-os` 计数、每个候选滚动区的
+ * scrollHeight/clientHeight/可见尺寸、任务行数量与首尾种子任务是否在列表里。
+ */
+function scrollerDiagnosticsExpr(selector, options = {}) {
+  const startText = options.startText ?? null;
+  const endText = options.endText ?? null;
+  return `(() => {
+    const vis = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const rectOf = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; };
+    const describe = (e) => ({ rect: rectOf(e), scrollHeight: e.scrollHeight, clientHeight: e.clientHeight, scrollWidth: e.scrollWidth, clientWidth: e.clientWidth, overflowY: getComputedStyle(e).overflowY, visible: vis(e), className: String(e.className || '').slice(0, 200) });
+    const selectorMatches = [...document.querySelectorAll(${JSON.stringify(selector)})];
+    const hosts = [...document.querySelectorAll('.gosslan-os')];
+    const dialogPages = [...document.querySelectorAll('.gosslan-dialog-page')];
+    const dialogs = [...document.querySelectorAll('[role=dialog]')];
+    const rows = [...document.querySelectorAll('[data-todo-row]')];
+    const bodyText = document.body ? document.body.innerText : '';
+    const meta = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.metadata;
+    const windowLabel = (meta && meta.currentWindow && meta.currentWindow.label) || null;
+    return {
+      window: { innerWidth, innerHeight, isMobile: document.documentElement.classList.contains('is-mobile'), windowLabel, webviewLabel: (meta && meta.currentWebview && meta.currentWebview.label) || null },
+      panel: { inDialogPage: dialogPages.some(vis), dialogPageCount: dialogPages.length, dialogCount: dialogs.length, standaloneWindow: windowLabel !== null && windowLabel !== 'main' },
+      counts: { selectorMatches: selectorMatches.length, visibleSelectorMatches: selectorMatches.filter(vis).length, gosslanOs: hosts.length, visibleGosslanOs: hosts.filter(vis).length, todoRows: rows.length, visibleTodoRows: rows.filter(vis).length },
+      selectorCandidates: selectorMatches.map(describe),
+      scrollHosts: hosts.map(describe),
+      dialogPages: dialogPages.map(describe),
+      todoRowSample: rows.slice(0, 5).map((r) => (r.innerText || '').slice(0, 160)),
+      seeded: {
+        startText: ${JSON.stringify(startText)},
+        startPresent: ${JSON.stringify(startText)} ? bodyText.includes(${JSON.stringify(startText ?? "")}) : null,
+        endText: ${JSON.stringify(endText)},
+        endPresent: ${JSON.stringify(endText)} ? bodyText.includes(${JSON.stringify(endText ?? "")}) : null,
+      },
+      bodyTextHead: bodyText.slice(0, 1500),
+    };
+  })()`;
+}
+
 async function checkScroller(cdp, ledger, artifactDir, label, selector, options = {}) {
   const readExpr = `(() => {
     const matches = ${VISIBLE_MATCHES}(${JSON.stringify(selector)});
@@ -540,7 +584,17 @@ async function checkScroller(cdp, ledger, artifactDir, label, selector, options 
       thumb:tr?{left:tr.left,top:tr.top,right:tr.right,bottom:tr.bottom,width:tr.width,height:tr.height}:null,
       docW:document.documentElement.scrollWidth,viewW:innerWidth,viewH:innerHeight };
   })()`;
-  await waitFor(() => cdp.eval(readExpr).then((r) => r.present && (!options.overflow || r.scrollH > r.clientH + 4)), `${label} scroller`, 30_000);
+  try {
+    await waitFor(() => cdp.eval(readExpr).then((r) => r.present && (!options.overflow || r.scrollH > r.clientH + 4)), `${label} scroller`, 30_000);
+  } catch (error) {
+    // 运行时超时必须记成**一条明确的失败检查**（否则报告会出现「27/27 全绿但步骤 FAIL」的误读），
+    // 并把现场证据（DOM 快照 + 截图）落进 artifact，供下一轮判定根因。
+    const snapshot = await cdp.eval(scrollerDiagnosticsExpr(selector, options)).catch((e) => ({ diagnosticsFailed: String(e && e.message ? e.message : e) }));
+    ledger.add(`${label}: scroller present and overflowing`, false, snapshot);
+    try { await shot(cdp, path.join(artifactDir, `${label}-timeout.png`)); } catch { /* 截图失败不掩盖主因 */ }
+    try { fs.writeFileSync(path.join(artifactDir, `${label}-timeout.json`), JSON.stringify(snapshot, null, 2)); } catch { /* 同上 */ }
+    throw new Error(`${error.message}; diagnostics=${JSON.stringify(snapshot).slice(0, 6000)}`);
+  }
   const before = await cdp.eval(readExpr);
   ledger.add(`${label}: flex height chain is active`, before.hostDisplay === "flex" && before.containerDisplay === "flex" && before.hostIsolation === "isolate", before);
   ledger.add(`${label}: no unexpected horizontal scrollbar`, before.scrollW <= before.clientW + 1 && before.nativeW <= 1 && before.nativeH <= 1 && before.docW <= before.viewW + 1, before);
@@ -790,12 +844,6 @@ async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
     report.shortWindow = await a.eval("({width:innerWidth,height:innerHeight,mobile:document.documentElement.classList.contains('is-mobile')})");
     await clickButtonByTitle(a, ["Group Tasks", "群任务"]);
     await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[data-todo-row]').length>0`), "embedded task board", 45_000);
-    // 首次打开看板会自动展开「?」帮助卡片（first-run）：它把列表挤到几乎没高度
-    // （16e4f3ac 实测 clientH=34 / scrollH=5429，head/tail 两条判据当时就红；第六轮多加一行
-    // 次级筛选后列表高度归零 ⇒ 滚动容器被 VISIBLE_MATCHES 过滤掉，表现为 scroller 超时）。
-    // 冒烟要验的是**列表滚动**，所以按用户的方式先把卡片关掉再量；判据本身一条不减。
-    await a.eval(`(() => { const card=document.querySelector('#group-tasks-help-card'); if(!card) return; const btn=card.querySelector('button'); if(btn) btn.click(); })()`);
-    await waitFor(() => a.eval("!document.querySelector('#group-tasks-help-card')"), "task board help card dismissed", 10_000);
     await checkScroller(a, ledger, artifactDir, "task-board-short-window", ".gosslan-dialog-page .gosslan-os", { overflow: true, startText: `SCROLL-TODO-${String(todoCount - 1).padStart(4, "0")}`, endText: "SCROLL-TODO-0000" });
     await a.eval(`(() => { const b=${VISIBLE_MATCHES}('[data-todo-row]')[0]?.querySelector('button'); if(!b)throw new Error('todo row button missing'); b.click(); })()`);
     await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[role=dialog]').length>=2`), "nested task detail", 15_000);

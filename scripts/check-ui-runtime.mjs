@@ -32605,8 +32605,11 @@ async function runA1A3(cdp, url) {
   check("a1a3·A1 环境：390×360 短屏 + 页面可见有焦点",
     !!envA1 && envA1.vh === 360 && envA1.vw === 390 && envA1.vis === "visible" && envA1.focus === true,
     "390×360, visible, focused", JSON.stringify(envA1));
+  // 2026-12-16：期望版本原先写死 7.19.0，发版后必然红（实测 7.21.0 时判红）。改为读当前包版本，
+  // 判据形状不变（tabs>1 + 选中当前版本 + 正文含当前版本）。
+  const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   const rn = await install("/src/components/ReleaseNotesDialog.vue", {
-    open: true, currentVersion: "7.19.0", showHistory: true, autoMode: false,
+    open: true, currentVersion: PKG_VERSION, showHistory: true, autoMode: false,
   });
   check("a1a3·A1 ReleaseNotesDialog 挂得起来", !!rn && rn.ok === true, "install ok", JSON.stringify(rn));
   await sleep(500);
@@ -32623,7 +32626,7 @@ async function runA1A3(cdp, url) {
       firstVersion: tabs[0] ? tabs[0].textContent.trim() : '',
       selected: (tabs.find((x) => x.getAttribute('aria-selected') === 'true') || {}).textContent || '',
       textLen: (d.innerText || '').length,
-      hasCurrentVersion: (d.innerText || '').includes('7.19.0'),
+      hasCurrentVersion: (d.innerText || '').includes(${JSON.stringify(PKG_VERSION)}),
       overflowY: cs.overflowY,
       dialogTop: +r.top.toFixed(1), dialogBottom: +r.bottom.toFixed(1), dialogH: +r.height.toFixed(1),
       vh: innerHeight,
@@ -32632,8 +32635,8 @@ async function runA1A3(cdp, url) {
     };
   })()`);
   check("a1a3·A1 升级说明弹窗渲染当前版本 + 历史版本入口",
-    !!rnRead && rnRead.ok === true && rnRead.tabs > 1 && rnRead.selected.includes("7.19.0") && rnRead.hasCurrentVersion,
-    "tabs>1, 选中 v7.19.0, 含当前版本内容", JSON.stringify(rnRead));
+    !!rnRead && rnRead.ok === true && rnRead.tabs > 1 && rnRead.selected.includes(PKG_VERSION) && rnRead.hasCurrentVersion,
+    `tabs>1, 选中 v${PKG_VERSION}, 含当前版本内容`, JSON.stringify(rnRead));
   check("a1a3·A1 短屏(360px)下弹窗不溢出视口且内容区可滚动",
     !!rnRead && rnRead.ok === true && rnRead.dialogTop >= -1 && rnRead.dialogBottom <= rnRead.vh + 1
       && (rnRead.bodyScroll > rnRead.bodyClient || /auto|scroll/.test(rnRead.overflowY || "")),
