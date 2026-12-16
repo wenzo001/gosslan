@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSafeStorage, type SafeStorage, type StorageLike } from "./safeStorage.ts";
 import {
+  PENDING_SHIP_TOMBSTONE,
   TODO_PENDING_SHIP_ENTRY_PREFIX,
+  TODO_PENDING_SHIP_GEN_KEY,
   TODO_PENDING_SHIP_LEGACY_KEY,
   clearAllPendingShipStorage,
   isPendingShipMarked,
@@ -20,6 +22,7 @@ import {
   prunePendingShipForTodo,
   prunePendingShipStorageForGroup,
   prunePendingShipStorageForTodo,
+  readPendingShipGeneration,
   readPendingShipMark,
   togglePendingShip,
   togglePendingShipMark,
@@ -114,6 +117,8 @@ test("按组清理：只丢「已不存在任务」的标记，无变化返回�
 type Faults = {
   failSet?: (key: string) => boolean;
   failRemove?: (key: string) => boolean;
+  /** 在真正读**之前**触发（用来在「读旧键」与「写逐条键」之间插入另一窗口的动作）。 */
+  onGet?: (key: string) => void;
   onSet?: (key: string, value: string) => void;
   onRemove?: (key: string) => void;
 };
@@ -139,7 +144,10 @@ function memoryBackend(initial: Record<string, string> = {}) {
 
 function wrapStore(base: SafeStorage, faults: Faults = {}): SafeStorage {
   return {
-    get: (key) => base.get(key),
+    get: (key) => {
+      faults.onGet?.(key);
+      return base.get(key);
+    },
     set: (key, value) => {
       faults.onSet?.(key, value);
       if (faults.failSet?.(key)) return false;
@@ -325,9 +333,11 @@ test("坏数据与存储失败：不抛、不误改，失败返回 persisted=fal
   assert.deepEqual(r1, { marked: false, wasMarked: false, persisted: false });
   assert.equal(readPendingShipMark("me", "g1", "new", store), false);
 
-  // 删除失败：原标记保持，persisted=false（不会出现界面显示撤销但存储还在）
-  const failRemove = wrapStore(store, { failRemove: (k) => k.startsWith(TODO_PENDING_SHIP_ENTRY_PREFIX) });
-  const r2 = togglePendingShipMark("me", "g1", "good", 7, failRemove);
+  // 撤销失败（墓碑写不进去）：原标记保持，persisted=false（不会出现界面显示撤销但存储还在）
+  const failTombstone = wrapStore(store, {
+    failSet: (k) => k === pendingShipEntryKey("me", "g1", "good"),
+  });
+  const r2 = togglePendingShipMark("me", "g1", "good", 7, failTombstone);
   assert.deepEqual(r2, { marked: true, wasMarked: true, persisted: false });
   assert.equal(readPendingShipMark("me", "g1", "good", store), true);
 
@@ -338,4 +348,95 @@ test("坏数据与存储失败：不抛、不误改，失败返回 persisted=fal
   const r3 = togglePendingShipMark("me", "g1", "t1", 8, dead);
   assert.deepEqual(r3, { marked: false, wasMarked: false, persisted: false });
   assert.equal(clearAllPendingShipStorage(dead), true);
+});
+
+/* ---------------- 撤销保护：墓碑 + 变更代数（2026-12-16 复核） ---------------- */
+
+test("撤销写墓碑：键留着、读作未标记、再次标记覆盖墓碑；迁移不覆盖已存在的逐条键", () => {
+  const { store } = memoryBackend();
+  togglePendingShipMark("me", "g1", "t1", 100, store);
+  const entryKey = pendingShipEntryKey("me", "g1", "t1");
+  assert.equal(store.get(entryKey), "100");
+
+  const off = togglePendingShipMark("me", "g1", "t1", 200, store);
+  assert.deepEqual(off, { marked: false, wasMarked: true, persisted: true });
+  assert.equal(store.get(entryKey), PENDING_SHIP_TOMBSTONE, "撤销写墓碑而不是删键");
+  assert.equal(readPendingShipMark("me", "g1", "t1", store), false);
+  assert.deepEqual(loadPendingShip(store), {});
+
+  const on = togglePendingShipMark("me", "g1", "t1", 300, store);
+  assert.deepEqual(on, { marked: true, wasMarked: false, persisted: true });
+  assert.equal(store.get(entryKey), "300", "再次标记覆盖墓碑");
+
+  // 迁移不覆盖已存在的逐条键：墓碑不被旧聚合快照复活
+  const { store: s2 } = memoryBackend({
+    [TODO_PENDING_SHIP_LEGACY_KEY]: JSON.stringify({ [pendingShipKey("me", "g1", "t1")]: 999 }),
+    [pendingShipEntryKey("me", "g1", "t1")]: PENDING_SHIP_TOMBSTONE,
+  });
+  assert.equal(isPendingShipMarked(loadPendingShip(s2), "me", "g1", "t1"), false, "墓碑不被旧快照复活");
+  assert.equal(s2.get(pendingShipEntryKey("me", "g1", "t1")), PENDING_SHIP_TOMBSTONE);
+});
+
+test("并发时序：另一窗口迁移后撤销，本窗口的旧快照不得把标记写回（含反例自证）", () => {
+  const legacy = JSON.stringify({ [pendingShipKey("me", "g1", "t1")]: 100 });
+  const { store } = memoryBackend({ [TODO_PENDING_SHIP_LEGACY_KEY]: legacy });
+  const windowB = wrapStore(store);
+  let injected = false;
+  // A 在「最后一次复核」与「真正写入」之间被 B 插队：B 完成迁移，用户随即撤销该标记。
+  const windowA = wrapStore(store, {
+    onSet: (key) => {
+      if (injected || !key.startsWith(TODO_PENDING_SHIP_ENTRY_PREFIX)) return;
+      injected = true;
+      const off = togglePendingShipMark("me", "g1", "t1", 200, windowB);
+      assert.equal(off.marked, false, "前置：B 已把这条撤销");
+    },
+  });
+  assert.equal(migratePendingShipStorage(windowA), false, "检测到并发改动必须中止");
+  assert.equal(readPendingShipMark("me", "g1", "t1", store), false, "旧快照不得复活已撤销的标记");
+  assert.deepEqual(loadPendingShip(store), {});
+
+  // 反例自证：同样的时序，若撤销是「删键」且迁移不看墓碑/代数，旧快照会把标记写回来。
+  const { store: naive } = memoryBackend({ [TODO_PENDING_SHIP_LEGACY_KEY]: legacy });
+  const stale = parsePendingShip(legacy);
+  // 另一窗口：先按朴素迁移写逐条键并删旧键，再「删键」撤销
+  for (const [jsonKey, at] of Object.entries(stale)) {
+    naive.set(TODO_PENDING_SHIP_ENTRY_PREFIX + jsonKey, String(at));
+  }
+  naive.remove(TODO_PENDING_SHIP_LEGACY_KEY);
+  naive.remove(pendingShipEntryKey("me", "g1", "t1"));
+  // 持有旧快照的窗口继续写（朴素实现只判「值是否可解析」）
+  for (const [jsonKey, at] of Object.entries(stale)) {
+    if (parsePendingShipValue(naive.get(TODO_PENDING_SHIP_ENTRY_PREFIX + jsonKey)) == null) {
+      naive.set(TODO_PENDING_SHIP_ENTRY_PREFIX + jsonKey, String(at));
+    }
+  }
+  assert.equal(
+    parsePendingShipValue(naive.get(pendingShipEntryKey("me", "g1", "t1"))) != null,
+    true,
+    "反例：没有墓碑/代数保护时旧快照会复活标记",
+  );
+});
+
+test("变更代数：迁移途中别的窗口改过 ⇒ 还原本次刚写的键并保留旧键，别窗口的写入不受影响", () => {
+  const legacy = JSON.stringify({
+    [pendingShipKey("me", "g1", "t1")]: 100,
+    [pendingShipKey("me", "g1", "t2")]: 200,
+  });
+  const { store, map } = memoryBackend({ [TODO_PENDING_SHIP_LEGACY_KEY]: legacy });
+  let injected = false;
+  const windowA = wrapStore(store, {
+    onSet: (key) => {
+      if (injected || !key.startsWith(TODO_PENDING_SHIP_ENTRY_PREFIX)) return;
+      injected = true;
+      // 另一窗口的写：自增代数 + 写自己的那条键（不触发迁移，纯模拟并发写）
+      store.set(TODO_PENDING_SHIP_GEN_KEY, String(readPendingShipGeneration(store) + 1));
+      store.set(pendingShipEntryKey("me", "g1", "other"), "300");
+    },
+  });
+  assert.equal(migratePendingShipStorage(windowA), false, "代数变化必须中止迁移");
+  assert.equal(map.has(TODO_PENDING_SHIP_LEGACY_KEY), true, "中止时保留旧键");
+  assert.equal(store.get(pendingShipEntryKey("me", "g1", "t1")), null, "还原本次刚写的键");
+  assert.equal(readPendingShipMark("me", "g1", "other", store), true, "别窗口的写入不受影响");
+  // 旧键仍在 ⇒ 标记仍可见（迁移下次重试）
+  assert.equal(isPendingShipMarked(loadPendingShip(store), "me", "g1", "t1"), true);
 });

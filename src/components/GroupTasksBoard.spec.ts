@@ -572,7 +572,8 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     await w.find("[data-todo-pending-ship]").trigger("click");
     await flushPromises();
     expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("false");
-    expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).toBeNull();
+    // 撤销写墓碑（不删键）：读作未标记，且别的窗口的旧快照无法把它复活。
+    expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).toBe("0");
     expect(Object.prototype.hasOwnProperty.call(loadPendingShip(), JSON.stringify(["me", "g1", "t1"]))).toBe(false);
 
     await w.find("[data-filter-pending]").trigger("click");
