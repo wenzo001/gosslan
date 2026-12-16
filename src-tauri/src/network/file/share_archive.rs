@@ -53,6 +53,38 @@ impl Drop for TempArchive {
     }
 }
 
+/// 归档下载后的展示文件名：用被下载目录名（根目录用共享根目录名），不再把临时 UUID 名给用户。
+pub fn archive_zip_name(share_root: Option<&str>, root_rel: &str) -> String {
+    let from_rel = root_rel
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let from_root = share_root
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw = from_rel.or(from_root).unwrap_or("shared");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == ':' || c == '\0' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let base = cleaned.trim().trim_matches('.').trim();
+    let base = if base.is_empty() { "shared" } else { base };
+    if base.to_ascii_lowercase().ends_with(".zip") {
+        base.to_string()
+    } else {
+        format!("{base}.zip")
+    }
+}
+
 /// 只接受规范相对路径；空串是根，其余不得含绝对路径、..、反斜杠、NUL。
 pub fn safe_relative_path(path: &str) -> bool {
     if path.is_empty() {
@@ -111,10 +143,12 @@ fn batches(root: &Path) -> Vec<ShareArchiveBatch> {
         if crate::private_fs::is_hidden_by_name(&name) {
             continue;
         }
+        let is_dir = t.is_dir();
         out.push(ShareArchiveBatch {
             path: name.clone(),
             name,
             reason: "limit_or_depth".into(),
+            is_dir,
         });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -206,6 +240,7 @@ pub fn make_plan(state: &AppState, from: &str, peer_id: &str, rel: &str) -> Shar
                 path: rel.to_string(),
                 name,
                 reason: "limit_or_depth".into(),
+                is_dir: true,
             });
         }
     }
@@ -632,6 +667,12 @@ pub async fn commit_archive(state: Arc<AppState>, peer_id: String, req: ShareArc
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(built.path.clone());
+    let share_root = state
+        .share_dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let archive_name = archive_zip_name(share_root.as_deref(), &owner.plan.root_path);
     let job = crate::network::transport::FileServeJob {
         cid: format!("archive:{event_id}"),
         peer_id: req.from.clone(),
@@ -640,6 +681,7 @@ pub async fn commit_archive(state: Arc<AppState>, peer_id: String, req: ShareArc
         from_seq: 0,
         from_bytes: 0,
         group_id: None,
+        display_name: Some(archive_name),
     };
     // 与普通共享文件共用每对端串行 worker；先确认队列接单，再告诉下载者已受理。
     crate::network::transport::ensure_share_serve_worker(&state, &req.from);

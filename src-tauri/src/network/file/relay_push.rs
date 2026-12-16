@@ -28,7 +28,7 @@ pub async fn send_file_via_relay(
     transfer_id: &str,
     path: PathBuf,
 ) -> Result<(), String> {
-    let outcome = relay_push_file(state, peer_id, transfer_id, path, None).await;
+    let outcome = relay_push_file(state, peer_id, transfer_id, path, None, None).await;
     // ★ 「已在途」不是这一单的结局（判据⑩）：这一次一个字节都没发出去、也没人拒绝它，
     // 而同一单真正在途的那个任务会继续跑完并写它自己的终态。把它写成 `failed` 就是
     // "上一秒还在传、下一秒显示失败"——正是这条链上要修掉的那类自相矛盾。
@@ -55,9 +55,9 @@ pub async fn send_file_via_relay(
 
 /// 归档中继推文件：额外绑定 event_id，接收方据此创建签名完成回执。
 pub async fn send_archive_via_relay(
-    state: &Arc<AppState>, peer_id: &str, transfer_id: &str, path: PathBuf, event_id: String,
+    state: &Arc<AppState>, peer_id: &str, transfer_id: &str, path: PathBuf, archive_name: String, event_id: String,
 ) -> Result<(), String> {
-    relay_push_file(state, peer_id, transfer_id, path, Some(event_id)).await
+    relay_push_file(state, peer_id, transfer_id, path, Some(event_id), Some(archive_name)).await
 }
 
 /// 真正推分片出去：见 [`send_file_via_relay`] —— 终态落库在外层，保证所有 Err 路径同一条出口。
@@ -67,6 +67,7 @@ async fn relay_push_file(
     transfer_id: &str,
     path: PathBuf,
     share_event_id: Option<String>,
+    archive_name: Option<String>,
 ) -> Result<(), String> {
     // 这一族的返回值会被 `handle_share` **原样当 `file-failed` 的 reason 上屏**
     // ⇒ 只许发码；OS 原文只进日志（5.15.38）。
@@ -107,10 +108,12 @@ async fn relay_push_file(
         );
         return Err(crate::logging::FAIL_CODE_FILE_SEND_TOO_LARGE.to_string());
     }
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unnamed".to_string());
+    let name = archive_name.unwrap_or_else(|| {
+        path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unnamed".to_string())
+    });
     // ---- cancel 登记（哈希之前）----
     // 与直发同一条规矩：整份哈希是这条链上最长的一段静默，槽位必须在那之前登记，
     // 否则哈希期间的取消点击静默丢掉、跑完照样把整份文件推上链路。

@@ -46,6 +46,7 @@ fn prepare_send_source_blocking(
     state: &Arc<AppState>,
     transfer_id: &str,
     path: &Path,
+    immutable: bool,
 ) -> Result<(PathBuf, u64, bool), SendFileError> {
     let src_meta = std::fs::metadata(path)
         .map_err(|e| SendFileError::permanent(format!("文件不存在或不可读：{e}")))?;
@@ -53,6 +54,10 @@ fn prepare_send_source_blocking(
         return Err(SendFileError::permanent("只能发送普通文件"));
     }
     let now = db::now_ms();
+    // 归档临时包在发送期间不会被写入：刚建出来也不会变，跳过整份复制快照（大目录省一份全量拷贝）。
+    if immutable {
+        return Ok((path.to_path_buf(), src_meta.len(), false));
+    }
     // 1) 命中缓存且未过期 ⇒ 复用（快照文件的 meta 就是稳定 size）。
     {
         let mut snaps = state.send_snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -268,8 +273,9 @@ async fn send_file_from_path_at_inner(
     let prep_state = state.clone();
     let prep_path = path.clone();
     let prep_tid = transfer_id.to_string();
+    let prep_immutable = share_event_id.is_some();
     let (send_path, size, made_snapshot, file_sha256) = tokio::task::spawn_blocking(move || {
-        let (p, sz, snapped) = prepare_send_source_blocking(&prep_state, &prep_tid, &prep_path)?;
+        let (p, sz, snapped) = prepare_send_source_blocking(&prep_state, &prep_tid, &prep_path, prep_immutable)?;
         let sha = sha256_file_hex(&p).map_err(SendFileError::permanent)?;
         Ok::<_, SendFileError>((p, sz, snapped, sha))
     })

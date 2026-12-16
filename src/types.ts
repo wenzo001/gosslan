@@ -338,6 +338,8 @@ export interface ShareArchiveBatch {
   path: string;
   name: string;
   reason: string;
+  /** 批次是目录还是文件；旧对端可能缺省，前端按已加载树兜底判断。 */
+  isDir?: boolean;
 }
 export interface ShareArchivePlan {
   planId: string;

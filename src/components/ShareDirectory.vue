@@ -5,8 +5,7 @@ import type { IconName } from "@/components/ui/iconRegistry";
 import SegmentedControl from "@/components/ui/SegmentedControl.vue";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
-import { computed, ref, watch } from "vue";
-import { save } from "@tauri-apps/plugin-dialog";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useQuery } from "@tanstack/vue-query";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
@@ -21,7 +20,6 @@ import { formatBytes } from "@/utils/format";
 import { detailText } from "@/composables/useErrorText";
 import { shareTreeQueryOptions } from "@/utils/shareTreeQuery";
 import { storageGet, storageSet } from "@/utils/safeStorage";
-import { isDialogCancelled, saveDestinationOf } from "@/utils/saveDestination";
 import type { ShareArchiveBatch, ShareArchiveEntry, ShareArchivePlan, ShareDownloadEvent, ShareEntry } from "@/types";
 
 const props = defineProps<{ open: boolean }>();
@@ -316,6 +314,9 @@ watch(friendId, () => {
   archivePlan.value = null;
   pendingArchivePath.value = null;
   showPrivacy.value = false;
+  archiveError.value = "";
+  // 已结束的结果面板跟着旧会话收掉；准备中/下载中的归档属于全局传输，切人会话也要继续跑完。
+  if (archivePhase.value === "done" || archivePhase.value === "failed") resetArchiveResult();
 });
 watch(snapshot, (next) => {
   if (!next) return;
@@ -366,61 +367,149 @@ function load() {
 const archivePlan = ref<ShareArchivePlan | null>(null);
 const archiveBusy = ref(false);
 const archiveTransferId = ref("");
-const archiveDestination = ref("");
-const archiveSaving = ref(false);
-const archiveSaveFailed = ref(false);
+/**
+ * 2026-12-16：macOS 26.3+/27 的 AppKit 会让 `+[NSSavePanel savePanel]` 返回 NULL，
+ * `rfd` / tauri-plugin-dialog 因此会直接把主线程 panic 掉（用户 dev 真机实测）。
+ * 归档改为直接落到应用的「文件接收目录」（与单文件共享下载、聊天收文件同一处），
+ * 不再弹系统保存对话框；完成后面板给出真实保存路径与「打开所在文件夹」。
+ */
+type ArchivePhase = "preparing" | "downloading" | "done" | "failed";
+const archivePhase = ref<ArchivePhase | null>(null);
+const archiveRootPath = ref("");
+const archiveFileName = ref("");
+const archiveSavedPath = ref("");
+const archiveError = ref("");
+const archiveSlow = ref(false);
 const archiveTransfer = computed(() => chat.transfers.find((row) => row.id === archiveTransferId.value) ?? null);
-const archiveInFlight = computed(() =>
-  !!archiveDestination.value && !["failed", "cancelled", "rejected"].includes(archiveTransfer.value?.status ?? ""),
-);
+const archiveInFlight = computed(() => archivePhase.value === "preparing" || archivePhase.value === "downloading");
 const archiveProgress = computed(() => {
   const row = archiveTransfer.value;
   if (!row) return 0;
   return Math.max(0, Math.min(1, row.progress ?? 0));
 });
-async function saveArchiveTransfer() {
-  const row = archiveTransfer.value;
-  const destination = archiveDestination.value;
-  const transferId = archiveTransferId.value;
-  if (!row?.path || row.status !== "done" || !destination || archiveSaving.value) return;
-  archiveSaving.value = true;
-  archiveSaveFailed.value = false;
-  try {
-    await api.copyFile(row.path, destination);
-    app.toast(t("share.toast.archiveSaved", { path: destination }), "success");
-    if (archiveTransferId.value === transferId) {
-      archiveDestination.value = "";
-      archiveTransferId.value = "";
-    }
-  } catch (err) {
-    archiveSaveFailed.value = true;
-    app.toastError(err, t("share.toast.archiveSaveFail"));
-  } finally {
-    archiveSaving.value = false;
-  }
+let archiveListenScope: ReturnType<typeof createInitScope> | null = null;
+let archiveSlowTimer: ReturnType<typeof setTimeout> | undefined;
+let archiveHardTimer: ReturnType<typeof setTimeout> | undefined;
+const ARCHIVE_SLOW_HINT_MS = 15_000;
+const ARCHIVE_WAIT_LIMIT_MS = 11 * 60 * 1000;
+
+function clearArchiveTimers() {
+  if (archiveSlowTimer) clearTimeout(archiveSlowTimer);
+  if (archiveHardTimer) clearTimeout(archiveHardTimer);
+  archiveSlowTimer = undefined;
+  archiveHardTimer = undefined;
+  archiveSlow.value = false;
 }
-function abandonArchiveSave() {
-  archiveDestination.value = "";
+function disposeArchiveListener() {
+  archiveListenScope?.dispose();
+  archiveListenScope = null;
+}
+/** 后端错误码 → 用户能看懂的原因；没有对应项时保留原文（通常是中文短句）。 */
+function archiveErrorText(raw: string): string {
+  const text = raw || "";
+  if (text.includes("SHARE_ARCHIVE_CAPABILITY_UNKNOWN")) return t("share.archiveError.capabilityUnknown");
+  if (text.includes("plan_expired")) return t("share.archiveError.planExpired");
+  if (text.includes("plan_not_complete") || text.includes("plan_binding_mismatch")) return t("share.archiveError.planInvalid");
+  if (text.includes("archive_busy")) return t("share.archiveError.busy");
+  if (text.includes("source_changed")) return t("share.archiveError.sourceChanged");
+  if (text.includes("archive_timeout")) return t("share.archiveError.timeout");
+  if (text.includes("file_limit") || text.includes("archive_size_limit")) return t("share.archiveError.tooLarge");
+  if (text.includes("root_unavailable")) return t("share.archiveError.rootUnavailable");
+  if (text.includes("share_dir_not_set")) return t("share.archiveError.shareDirNotSet");
+  if (text.includes("invalid_relative_path")) return t("share.archiveError.invalidPath");
+  if (text.includes("ledger_write_failed") || text.includes("archive_task_failed")) return t("share.archiveError.writeFailed");
+  return text || t("share.archiveFail");
+}
+function resetArchiveResult() {
+  clearArchiveTimers();
+  disposeArchiveListener();
+  archivePhase.value = null;
+  archiveRootPath.value = "";
+  archiveFileName.value = "";
+  archiveSavedPath.value = "";
+  archiveError.value = "";
   archiveTransferId.value = "";
-  archiveSaveFailed.value = false;
+  archiveBusy.value = false;
 }
-watch(
-  () => archiveTransfer.value?.status,
-  async (status) => {
-    const row = archiveTransfer.value;
-    if (status === "failed" || status === "cancelled" || status === "rejected") {
-      abandonArchiveSave();
+function failArchive(message: string) {
+  clearArchiveTimers();
+  disposeArchiveListener();
+  archivePhase.value = "failed";
+  archiveError.value = message;
+}
+function finishArchive(savedPath: string) {
+  clearArchiveTimers();
+  disposeArchiveListener();
+  archivePhase.value = "done";
+  archiveSavedPath.value = savedPath;
+  archiveError.value = "";
+  app.toast(
+    t("share.toast.archiveSaved", { path: savedPath || archiveFileName.value || t("share.archiveTitle") }),
+    "success",
+  );
+  void loadHistory();
+}
+function startArchiveTimers() {
+  clearArchiveTimers();
+  archiveSlowTimer = setTimeout(() => {
+    if (archivePhase.value === "preparing") archiveSlow.value = true;
+  }, ARCHIVE_SLOW_HINT_MS);
+  archiveHardTimer = setTimeout(() => {
+    const waiting = archivePhase.value === "preparing"
+      || (archivePhase.value === "downloading" && !archiveTransfer.value);
+    if (waiting) {
+      archiveTransferId.value = "";
+      failArchive(t("share.archiveError.timeout"));
+    }
+  }, ARCHIVE_WAIT_LIMIT_MS);
+}
+async function listenCommit(planId: string, ownerId: string) {
+  disposeArchiveListener();
+  const scope = createInitScope();
+  archiveListenScope = scope;
+  const unlisten = await api.onShareArchiveCommit((event) => {
+    if (event.planId !== planId || event.from !== ownerId) return;
+    if (archivePhase.value === null || archivePhase.value === "done" || archivePhase.value === "failed") return;
+    if (event.accepted) {
+      if (archivePhase.value === "preparing") archivePhase.value = "downloading";
+      disposeArchiveListener();
       return;
     }
-    if (status === "done") {
-      if (!row?.path) {
-        archiveSaveFailed.value = true;
-        return;
-      }
-      await saveArchiveTransfer();
+    archiveTransferId.value = "";
+    failArchive(archiveErrorText(event.error ?? ""));
+  });
+  scope.onDispose(unlisten);
+}
+watch(
+  () => `${archiveTransfer.value?.id ?? ""}:${archiveTransfer.value?.status ?? ""}:${archivePhase.value ?? ""}`,
+  () => {
+    const row = archiveTransfer.value;
+    if (!row || archivePhase.value === null || archivePhase.value === "done" || archivePhase.value === "failed") return;
+    if (archivePhase.value === "preparing") archivePhase.value = "downloading";
+    if (row.status === "done") {
+      const savedPath = row.path ?? "";
+      archiveTransferId.value = "";
+      finishArchive(savedPath);
+      return;
+    }
+    if (row.status === "failed" || row.status === "rejected") {
+      archiveTransferId.value = "";
+      failArchive(t("share.archiveFail"));
+      return;
+    }
+    if (row.status === "cancelled") {
+      archiveTransferId.value = "";
+      failArchive(t("share.archiveCancelled"));
     }
   },
 );
+async function openArchiveFolder() {
+  try {
+    await api.openDownloadsDir();
+  } catch (err) {
+    app.toastError(err, t("share.archiveOpenFail"));
+  }
+}
 const archiveReason = computed(() => {
   const status = archivePlan.value?.status;
   return status ? t(`share.archiveReason.${status}`) : "";
@@ -514,8 +603,19 @@ watch(historyQuery, () => { void loadHistory(); });
 watch(() => props.open, (open) => {
   if (!open) return;
   view.value = "files";
+  // 只收掉已经结束的结果面板；准备中/下载中的归档要保留（关窗后仍在后台继续）。
+  if (archivePhase.value === "done" || archivePhase.value === "failed") resetArchiveResult();
+  // 上次没确认就关窗的旧计划/旧错误不跨次保留（2 分钟后计划本身也会过期）。
+  if (!archiveInFlight.value) {
+    archivePlan.value = null;
+    archiveError.value = "";
+  }
   void loadHistory();
 }, { immediate: true });
+onBeforeUnmount(() => {
+  clearArchiveTimers();
+  disposeArchiveListener();
+});
 function requestRemoveHistory(event: ShareDownloadEvent) {
   pendingHistoryDelete.value = event;
 }
@@ -540,10 +640,14 @@ async function requestArchivePlan(path: string) {
   if (!owner || archiveBusy.value || archiveInFlight.value) return;
   if (!privacyAcknowledged.value) {
     pendingArchivePath.value = path;
+    archiveRootPath.value = path;
     showPrivacy.value = true;
     return;
   }
   archiveBusy.value = true;
+  archiveError.value = "";
+  archivePlan.value = null;
+  archiveRootPath.value = path;
   try {
     // complete 也只落预览，必须由用户明确确认后才提交归档计划。
     const plan = await api.requestShareArchivePlan(owner, path);
@@ -556,14 +660,23 @@ async function requestArchivePlan(path: string) {
       archivePlan.value = null;
       app.toast(t("share.toast.legacyBatch"), "info");
       await legacyDownloadDir({ name: path || friendName(), path, is_dir: true, size: 0 });
-    } else app.toastError(err, t("share.toast.downloadFail"));
+    } else {
+      archiveError.value = archiveErrorText(text);
+    }
   } finally { archiveBusy.value = false; }
 }
 async function downloadBatch(batch: ShareArchiveBatch) {
   const plan = archivePlan.value;
   if (!plan || archiveBusy.value || archiveInFlight.value) return;
   const exact = entries.value.find((entry) => entry.path === batch.path);
-  if (batch.path === plan.rootPath || (exact && !exact.is_dir)) {
+  // 新端明确告诉批次是目录还是文件；旧端缺字段时按已加载树兜底判断。
+  const isFile = batch.isDir === false || (batch.isDir !== true && !!exact && !exact.is_dir);
+  if (isFile) {
+    archivePlan.value = null;
+    await download(exact ?? { name: batch.name, path: batch.path, is_dir: false, size: 0 });
+    return;
+  }
+  if (batch.path === plan.rootPath) {
     archivePlan.value = null;
     await legacyDownloadDir(exact ?? { name: batch.name, path: batch.path, is_dir: true, size: 0 });
     return;
@@ -572,55 +685,41 @@ async function downloadBatch(batch: ShareArchiveBatch) {
 }
 async function confirmArchive() {
   const plan = archivePlan.value;
-  if (!plan || plan.status !== "complete" || archiveBusy.value || archiveInFlight.value) return;
+  if (!plan || plan.status !== "complete" || plan.fileCount === 0 || archiveBusy.value || archiveInFlight.value) return;
   archiveBusy.value = true;
-  const commitScope = createInitScope();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let commitAttempted = false;
+  const baseName = plan.rootPath.split("/").filter(Boolean).pop() || friendName() || "shared";
   try {
-    const baseName = plan.rootPath.split("/").filter(Boolean).pop() || friendName() || "shared";
-    const picked: unknown = await save({
-      defaultPath: `${baseName}.zip`,
-      filters: [{ name: "ZIP", extensions: ["zip"] }],
-    });
-    const destination = saveDestinationOf(picked);
-    if (!destination) return;
-    archiveDestination.value = destination;
-    let settled = false;
-    let finish!: (value: { accepted: boolean; timedOut?: boolean; error?: string | null }) => void;
-    const response = new Promise<{ accepted: boolean; timedOut?: boolean; error?: string | null }>((resolve) => { finish = resolve; });
-    const unlisten = await api.onShareArchiveCommit((event) => {
-      if (settled || event.planId !== plan.planId || event.from !== plan.ownerId) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      finish({ accepted: event.accepted, error: event.error });
-    });
-    commitScope.onDispose(unlisten);
-    timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      finish({ accepted: false, timedOut: true });
-    }, 15_000);
-    commitAttempted = true;
+    await listenCommit(plan.planId, plan.ownerId);
+    archivePlan.value = null;
+    archiveError.value = "";
+    archiveSavedPath.value = "";
+    archiveRootPath.value = plan.rootPath;
+    archiveFileName.value = `${baseName}.zip`;
+    archiveTransferId.value = "";
+    archiveSlow.value = false;
+    archivePhase.value = "preparing";
+    startArchiveTimers();
     const committed = await api.commitShareArchive(plan.ownerId, plan);
+    // 早到的拒绝应答已经把状态落到 failed；此时不再把 transferId 挂上去。
+    if (!archiveInFlight.value) return;
     archiveTransferId.value = committed.transferId;
     chat.refreshTransfers();
-    const result = await response;
-    archivePlan.value = null;
-    void loadHistory();
-    if (result.timedOut) app.toast(t("share.toast.archiveQueued"), "info");
-    else if (!result.accepted) {
-      abandonArchiveSave();
-      throw new Error(result.error ?? "archive_rejected");
-    } else app.toast(t("share.toast.archiveQueued"), "success");
   } catch (err) {
-    if (!commitAttempted) abandonArchiveSave();
-    if (!isDialogCancelled(err)) app.toastError(err, t("share.toast.archiveFail"));
+    const text = detailText(err, { log: true });
+    archivePlan.value = null;
+    archiveTransferId.value = "";
+    failArchive(archiveErrorText(text));
+    app.toastError(err, t("share.toast.archiveFail"));
   } finally {
-    if (timer) clearTimeout(timer);
-    commitScope.dispose();
     archiveBusy.value = false;
   }
+}
+async function retryArchive() {
+  const path = archiveRootPath.value;
+  resetArchiveResult();
+  view.value = "files";
+  await requestArchivePlan(path);
+  if (archivePlan.value?.status === "complete" && archivePlan.value.fileCount > 0) await confirmArchive();
 }
 async function downloadDir(e: ShareEntry) {
   const owner = snapshot.value?.friendId;
@@ -810,23 +909,37 @@ async function download(e: ShareEntry) {
       <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.privacyBody") }}</p>
       <PrimaryBtn size="xs" @click="acknowledgePrivacy">{{ t("share.privacyAccept") }}</PrimaryBtn>
     </div>
+    <div v-if="view === 'files' && archiveError && archivePhase === null" class="flex items-start justify-between gap-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] px-3 py-2 text-caption text-[var(--gosslan-danger-ink)]" role="alert">
+      <span class="min-w-0 break-words">{{ archiveError }}</span>
+      <button type="button" class="tap-safe shrink-0 rounded-[var(--gosslan-radius-sm)] px-1.5 underline" @click="archiveError = ''">{{ t("common.close") }}</button>
+    </div>
     <div v-if="view === 'files' && archivePlan" class="rounded-[var(--gosslan-radius-lg)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="region" :aria-label="t('share.archiveTitle')">
       <template v-if="archivePlan.status === 'complete'">
-        <div class="mb-1 font-medium">{{ t("share.archiveConfirmTitle") }}</div>
-        <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.archiveSummary", { count: archivePlan.fileCount, size: formatBytes(archivePlan.totalBytes) }) }}</p>
-        <div class="mb-1 font-medium">{{ t("share.excludedTitle", { count: archivePlan.excluded.length }) }}</div>
-        <p v-if="archivePlan.excluded.length === 0" class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.excludedNone") }}</p>
-        <ul v-else class="mb-2 max-h-24 overflow-auto text-[var(--gosslan-text-2)]">
-          <li v-for="item in archivePlan.excluded" :key="item.path" class="truncate" :title="`${item.path} (${exclusionReason(item.reason)})`">
-            {{ t("share.excludedItem", { path: item.path, reason: exclusionReason(item.reason) }) }}
-          </li>
-        </ul>
-        <PrimaryBtn size="xs" class="mr-2" :disabled="archiveBusy" @click="confirmArchive">{{ t("share.archiveConfirm") }}</PrimaryBtn>
-        <SecondaryBtn size="xs" :disabled="archiveBusy" @click="archivePlan = null">{{ t("common.cancel") }}</SecondaryBtn>
+        <template v-if="archivePlan.fileCount === 0">
+          <div class="mb-1 font-medium">{{ t("share.archiveEmptyTitle") }}</div>
+          <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.archiveEmpty") }}</p>
+          <div class="flex justify-end">
+            <SecondaryBtn size="xs" @click="archivePlan = null">{{ t("common.close") }}</SecondaryBtn>
+          </div>
+        </template>
+        <template v-else>
+          <div class="mb-1 font-medium">{{ t("share.archiveConfirmTitle") }}</div>
+          <p class="mb-1 text-[var(--gosslan-text-2)]">{{ t("share.archiveSummary", { count: archivePlan.fileCount, size: formatBytes(archivePlan.totalBytes) }) }}</p>
+          <p class="mb-2 text-caption text-[var(--gosslan-text-2)]">{{ t("share.archiveSaveHint") }}</p>
+          <div class="mb-1 font-medium">{{ t("share.excludedTitle", { count: archivePlan.excluded.length }) }}</div>
+          <p v-if="archivePlan.excluded.length === 0" class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.excludedNone") }}</p>
+          <ul v-else class="mb-2 max-h-24 overflow-auto text-[var(--gosslan-text-2)]">
+            <li v-for="item in archivePlan.excluded" :key="item.path" class="truncate" :title="`${item.path} (${exclusionReason(item.reason)})`">
+              {{ t("share.excludedItem", { path: item.path, reason: exclusionReason(item.reason) }) }}
+            </li>
+          </ul>
+          <PrimaryBtn size="xs" class="mr-2" :disabled="archiveBusy" @click="confirmArchive">{{ t("share.archiveConfirm") }}</PrimaryBtn>
+          <SecondaryBtn size="xs" :disabled="archiveBusy" @click="archivePlan = null">{{ t("common.cancel") }}</SecondaryBtn>
+        </template>
       </template>
       <template v-else-if="archivePlan.status === 'io_error'">
         <div class="mb-1 font-medium">{{ t("share.archiveErrorTitle") }}</div>
-        <p class="mb-2 text-[var(--gosslan-text-2)]">{{ archivePlan.error || t("share.archiveError") }}</p>
+        <p class="mb-2 text-[var(--gosslan-text-2)]">{{ archivePlan.error ? archiveErrorText(archivePlan.error) : t("share.archiveError") }}</p>
         <div class="flex justify-end">
           <SecondaryBtn size="xs" @click="archivePlan = null">{{ t("common.close") }}</SecondaryBtn>
         </div>
@@ -845,25 +958,59 @@ async function download(e: ShareEntry) {
     </div>
 
     <div
-      v-if="archiveDestination"
+      v-if="archivePhase"
       data-share-archive-progress
-      class="rounded-[var(--gosslan-radius-lg)] bg-[var(--gosslan-hover)] p-3 text-meta"
-      role="status"
+      :data-phase="archivePhase"
+      class="rounded-[var(--gosslan-radius-lg)] p-3 text-meta"
+      :class="archivePhase === 'failed' ? 'bg-[var(--gosslan-danger-soft)]' : 'bg-[var(--gosslan-hover)]'"
+      :role="archivePhase === 'failed' ? 'alert' : 'status'"
     >
-      <div class="mb-1 flex items-center justify-between gap-2">
-        <span>{{ archiveSaving ? t("share.archiveSaving") : !archiveTransfer ? t("share.archivePending") : t("share.archiveProgress", { percent: Math.round(archiveProgress * 100), received: formatBytes(Math.round((archiveTransfer?.size ?? 0) * archiveProgress)), total: formatBytes(archiveTransfer?.size ?? 0) }) }}</span>
-        <span class="font-mono text-[var(--gosslan-text-2)]">{{ Math.round(archiveProgress * 100) }}%</span>
-      </div>
-      <div class="h-1.5 overflow-hidden rounded-full bg-[var(--gosslan-border)]" role="progressbar" :aria-valuemin="0" :aria-valuemax="100" :aria-valuenow="Math.round(archiveProgress * 100)">
-        <div class="h-full origin-left bg-[var(--gosslan-primary)] transition-transform" :style="{ transform: `scaleX(${archiveProgress})` }"></div>
-      </div>
-      <div v-if="!archiveTransfer || archiveSaveFailed" class="mt-2 flex items-center justify-between gap-2" role="alert">
-        <span :class="archiveSaveFailed ? 'text-[var(--gosslan-danger-ink)]' : 'text-[var(--gosslan-text-2)]'">{{ archiveSaveFailed ? t("share.toast.archiveSaveFail") : t("share.archivePending") }}</span>
-        <span class="flex shrink-0 gap-2">
-          <button v-if="archiveSaveFailed" type="button" data-share-archive-retry-save class="underline" :disabled="archiveSaving" @click="saveArchiveTransfer">{{ t("common.retry") }}</button>
-          <button type="button" data-share-archive-abandon-save class="underline" :disabled="archiveSaving" @click="abandonArchiveSave">{{ t("share.archiveAbandonSave") }}</button>
-        </span>
-      </div>
+      <template v-if="archivePhase === 'preparing'">
+        <div class="flex items-center justify-between gap-2">
+          <span class="flex min-w-0 flex-1 items-center gap-2">
+            <Spinner size-class="h-3.5 w-3.5" decorative />
+            <span class="min-w-0 break-words">{{ archiveSlow ? t("share.archivePreparingSlow") : t("share.archivePreparing") }}</span>
+          </span>
+          <span v-if="archiveFileName" class="max-w-[45%] shrink-0 truncate font-mono text-caption text-[var(--gosslan-text-2)]" :title="archiveFileName">{{ archiveFileName }}</span>
+        </div>
+        <p class="mt-1.5 text-caption text-[var(--gosslan-text-2)]">{{ t("share.archiveBackgroundHint") }}</p>
+      </template>
+      <template v-else-if="archivePhase === 'downloading'">
+        <div class="mb-1 flex items-center justify-between gap-2">
+          <span>{{ archiveTransfer ? t("share.archiveProgress", { percent: Math.round(archiveProgress * 100), received: formatBytes(Math.round((archiveTransfer?.size ?? 0) * archiveProgress)), total: formatBytes(archiveTransfer?.size ?? 0) }) : t("share.archivePreparing") }}</span>
+          <span class="font-mono text-[var(--gosslan-text-2)]">{{ Math.round(archiveProgress * 100) }}%</span>
+        </div>
+        <div class="h-1.5 overflow-hidden rounded-full bg-[var(--gosslan-border)]" role="progressbar" :aria-valuemin="0" :aria-valuemax="100" :aria-valuenow="Math.round(archiveProgress * 100)">
+          <div class="h-full origin-left bg-[var(--gosslan-primary)] transition-transform" :style="{ transform: `scaleX(${archiveProgress})` }"></div>
+        </div>
+        <p class="mt-1.5 text-caption text-[var(--gosslan-text-2)]">{{ t("share.archiveBackgroundHint") }}</p>
+      </template>
+      <template v-else-if="archivePhase === 'done'">
+        <div class="flex items-start gap-2">
+          <Icon name="check-circle2" class="mt-0.5 h-4 w-4 shrink-0 text-[var(--gosslan-accent-ink)]" />
+          <div class="min-w-0 flex-1">
+            <div class="font-medium">{{ t("share.archiveSavedTitle") }}</div>
+            <p class="mt-0.5 break-all text-caption text-[var(--gosslan-text-2)]">{{ archiveSavedPath || archiveFileName }}</p>
+          </div>
+        </div>
+        <div class="mt-2 flex justify-end gap-2">
+          <SecondaryBtn size="xs" @click="openArchiveFolder">{{ t("share.archiveOpenFolder") }}</SecondaryBtn>
+          <PrimaryBtn size="xs" @click="resetArchiveResult">{{ t("share.archiveDone") }}</PrimaryBtn>
+        </div>
+      </template>
+      <template v-else>
+        <div class="flex items-start gap-2">
+          <Icon name="alert-circle" class="mt-0.5 h-4 w-4 shrink-0 text-[var(--gosslan-danger-ink)]" />
+          <div class="min-w-0 flex-1">
+            <div class="font-medium">{{ t("share.archiveFailTitle") }}</div>
+            <p class="mt-0.5 break-words text-caption text-[var(--gosslan-text-2)]">{{ archiveError || t("share.archiveFail") }}</p>
+          </div>
+        </div>
+        <div class="mt-2 flex justify-end gap-2">
+          <SecondaryBtn size="xs" @click="resetArchiveResult">{{ t("common.close") }}</SecondaryBtn>
+          <PrimaryBtn size="xs" @click="retryArchive">{{ t("share.archiveRetry") }}</PrimaryBtn>
+        </div>
+      </template>
     </div>
 
     <div
@@ -986,7 +1133,7 @@ async function download(e: ShareEntry) {
               :aria-label="t('share.downloadDir')"
               @click.stop="downloadDir(e)"
             >
-              <Spinner v-if="dirTasks.has(e.path) || archiveBusy || archiveInFlight" size-class="h-3.5 w-3.5" decorative />
+              <Spinner v-if="dirTasks.has(e.path) || ((archiveBusy || archiveInFlight) && archiveRootPath === e.path)" size-class="h-3.5 w-3.5" decorative />
               <Icon v-else name="download" class="h-4 w-4" />
             </button>
           </template>

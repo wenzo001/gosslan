@@ -368,6 +368,8 @@ pub(crate) struct FileServeJob {
     /// （`GroupFileOffer(scope=todo)`）；`None` 才是普通 1:1 内容（单聊图片/文件）。
     /// 它只由 [`content_pull_route`] 决定，不允许任何调用点自行填写。
     pub group_id: Option<String>,
+    /// 归档发送时的展示文件名（如「照片.zip」）；None 时沿用 path 的文件名。
+    pub display_name: Option<String>,
 }
 
 /// `ContentRequest` 回程用哪条通道（纯决策，无 IO）。
@@ -606,6 +608,7 @@ mod file_service_tests {
             from_seq: 0,
             from_bytes: 0,
             group_id: None,
+            display_name: None,
         }
     }
 

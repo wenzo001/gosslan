@@ -39,30 +39,37 @@ test("共享目录：按目录懒加载，深层文件不再被全局截断", ()
   assert.ok(src.includes("nextOffsets.value = { ...nextOffsets.value, [path]: offset + tree.entries.length }"), "下一页 offset 没有按真实页长度前进");
 });
 
-test("共享目录：ZIP 下载先选保存位置，并显示真实字节进度", () => {
+test("共享目录：ZIP 直接落到接收目录（不经系统保存对话框），有准备/进度/完成/失败重试闭环", () => {
   const src = read("src/components/ShareDirectory.vue");
+  // macOS 26.3+/27 的 AppKit 会让 +[NSSavePanel savePanel] 返回 NULL，rfd/plugin-dialog 会直接
+  // 把主线程 panic 掉（用户 dev 真机实测）。归档流程不得再调系统保存对话框。
+  assert.doesNotMatch(src, /@tauri-apps\/plugin-dialog/, "归档流程又引入了系统保存对话框（macOS 27 会崩）");
+  assert.ok(!src.includes("const { save }"), "归档流程又调用了 dialog save");
   const start = src.indexOf("async function confirmArchive(");
   const body = src.slice(start, src.indexOf("async function downloadDir(", start));
-  assert.match(body, /defaultPath: `\$\{baseName\}\.zip`/, "没有默认 ZIP 文件名");
-  assert.ok(body.includes("saveDestinationOf(picked)"), "没有归一化系统保存对话框返回值");
-  assert.ok(body.includes("archiveDestination.value = destination"), "保存位置没有绑定到本次归档");
+  assert.ok(body.includes("archivePhase.value = \"preparing\""), "确认后没有进入「正在准备压缩包」态");
   assert.ok(body.includes("archiveTransferId.value = committed.transferId"), "提交后没有接上真实传输进度");
   assert.ok(src.includes("data-share-archive-progress"), "下载进度没有用户可见出口");
   assert.ok(src.includes('role="progressbar"'), "进度条缺少可访问语义");
-  assert.ok(src.includes("api.copyFile(row.path, destination)"), "下载完成后没有保存到用户所选位置");
+  assert.ok(src.includes("share.archivePreparing"), "准备压缩包阶段没有文案");
+  assert.ok(src.includes("share.archiveError.timeout"), "长时间未收到响应没有超时兜底");
+  assert.ok(src.includes("archiveSavedPath.value = savedPath"), "完成态没有展示真实保存路径");
+  assert.ok(src.includes("share.archiveSavedTitle"), "完成态没有「下载完成」反馈");
+  assert.ok(src.includes("api.openDownloadsDir()"), "完成态没有打开所在文件夹入口");
+  assert.ok(src.includes("share.archiveOpenFolder"), "完成态缺少打开文件夹文案");
+  assert.ok(src.includes("retryArchive"), "失败态没有重试入口");
+  assert.ok(src.includes("resetArchiveResult"), "失败/完成态没有关闭出口");
   const friendWatch = src.slice(src.indexOf("watch(friendId,"), src.indexOf("watch(snapshot,"));
-  assert.ok(!friendWatch.includes("archiveTransferId.value = \"\""), "切会话清掉了在途 ZIP，下载完成后不会保存");
-  assert.ok(!friendWatch.includes("archiveDestination.value = \"\""), "切会话清掉了用户选择的保存位置");
+  assert.ok(!friendWatch.includes("archiveTransferId.value = \"\""), "切会话清掉了在途 ZIP");
+  assert.ok(!friendWatch.includes("archivePhase.value = null"), "切会话清掉了在途 ZIP 状态");
   assert.ok(src.includes("const archiveInFlight = computed"), "在途 ZIP 没有独占门");
-  assert.ok(src.includes("data-share-archive-retry-save"), "保存失败后没有重试入口");
-  assert.ok(src.includes("data-share-archive-abandon-save"), "保存失败后没有放弃入口");
-  assert.ok(src.includes("if (!commitAttempted) abandonArchiveSave()"), "提交前的失败没有释放保存任务");
-  assert.ok(src.includes('v-if="archiveDestination"'), "提交结果未知时没有可见的待确认状态");
-  assert.ok(src.includes("data-share-archive-abandon-save"), "未知状态没有放弃出口");
   for (const locale of ["zh-cn", "en-us"]) {
     const dict = read(`src/i18n/locales/${locale}.ts`);
     assert.ok(dict.includes('"share.archiveProgress"'), `${locale} 缺下载进度文案`);
     assert.ok(dict.includes('"share.toast.archiveSaved"'), `${locale} 缺保存成功文案`);
+    assert.ok(dict.includes('"share.archivePreparing"'), `${locale} 缺准备中文案`);
+    assert.ok(dict.includes('"share.archiveFailTitle"'), `${locale} 缺失败态文案`);
+    assert.ok(dict.includes('"share.archiveRetry"'), `${locale} 缺重试文案`);
   }
 });
 

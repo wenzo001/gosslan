@@ -2218,6 +2218,9 @@ pub struct ShareArchiveBatch {
     pub path: String,
     pub name: String,
     pub reason: String,
+    /// 批次是目录还是单个文件：文件批次直接单文件下载，不再申请归档计划。
+    #[serde(default)]
+    pub is_dir: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

@@ -131,10 +131,14 @@ pub(crate) fn ensure_serve_worker(state: &Arc<AppState>, peer_id: &str) {
             };
             if job.cid.starts_with("archive:") {
                 let event_id = job.cid.trim_start_matches("archive:");
+                let archive_name = job
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| job.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "shared.zip".into()));
                 let result = if st.has_link(&job.peer_id).await {
                     crate::network::file::send_file_from_path_for_archive(
                         &st, &job.peer_id, &job.transfer_id, job.path.clone(),
-                        job.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "shared.tar".into()),
+                        archive_name.clone(),
                         event_id.to_string(),
                     ).await.map_err(|e| {
                         if e.cancelled {
@@ -151,7 +155,7 @@ pub(crate) fn ensure_serve_worker(state: &Arc<AppState>, peer_id: &str) {
                     })
                 } else {
                     crate::network::file::send_archive_via_relay(
-                        &st, &job.peer_id, &job.transfer_id, job.path.clone(), event_id.to_string(),
+                        &st, &job.peer_id, &job.transfer_id, job.path.clone(), archive_name.clone(), event_id.to_string(),
                     ).await
                 };
                 if let Err(reason) = result {
@@ -161,7 +165,6 @@ pub(crate) fn ensure_serve_worker(state: &Arc<AppState>, peer_id: &str) {
                     if !in_flight {
                         let status = if cancelled { "cancelled" } else { "failed" };
                         let archive_size = std::fs::metadata(&job.path).map(|m| m.len()).unwrap_or(0);
-                        let archive_name = job.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "shared.tar".into());
                         {
                             let dbc = st.db.lock().unwrap_or_else(|e| e.into_inner());
                             if let Err(e) = db::upsert_transfer(
@@ -434,6 +437,7 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
                     ContentPullRoute::GroupFile => group_id.clone(),
                     _ => None,
                 },
+                display_name: None,
             }) {
                 // Merged（同 cid 已在队里）也走这一支：不重复服务是设计，静默即可
                 ServeTicket::Accepted | ServeTicket::Merged => {}
@@ -621,6 +625,7 @@ async fn handle_share_and_relay_messages(state: &Arc<AppState>, peer_id: &str, m
                 from_bytes: 0,
                 // 共享目录文件不是群维度内容，走既有 1:1 路径。
                 group_id: None,
+                display_name: None,
             }) {
                 ServeTicket::Accepted | ServeTicket::Merged => {
                     crate::commands::insert_system_message(
