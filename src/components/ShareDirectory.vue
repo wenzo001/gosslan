@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { createInitScope } from "@/utils/initScope";
 import Icon from "@/components/ui/Icon.vue";
-import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import type { IconName } from "@/components/ui/iconRegistry";
+import SegmentedControl from "@/components/ui/SegmentedControl.vue";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
 import { computed, ref, watch } from "vue";
@@ -66,6 +67,20 @@ const peerOnline = computed(() => {
 function depth(p: string) {
   return p.split("/").length - 1;
 }
+
+/**
+ * 2026-12-16 界面重做：把「共享目录浏览」与「下载记录」拆成顶层分段控件两页，
+ * 主视图只留递归目录树（Apple inset grouped 观感 + GitHub/VSCode 文件树交互），
+ * 历史筛选不再挤在树列表上方造成两套内容混在一起。
+ */
+const view = ref("files");
+const viewOptions = computed(() => [
+  { value: "files", label: t("share.tabFiles") },
+  { value: "history", label: t("share.tabHistory") },
+]);
+/** 当前键盘/点击聚焦的行（roving tabindex，VSCode 文件树式上下键移动）。 */
+const activePath = ref<string | null>(null);
+const treeRef = ref<HTMLElement | null>(null);
 
 /**
  * 展开的目录路径集合（用户 2026-11-18）。
@@ -143,24 +158,101 @@ async function toggleDir(p: string) {
   expanded.value = next;
 }
 
-/** 可见行：保留「所有祖先目录都已展开」的条目。O(n·depth)，只在展开态变化时重算。 */
-const visibleEntries = computed<ShareEntry[]>(() => {
-  const open = expanded.value;
-  return entries.value.filter((e) => {
-    const parts = e.path.split("/");
-    // 顶层（无父目录）永远可见
-    for (let i = 1; i < parts.length; i++) {
-      if (!open.has(parts.slice(0, i).join("/"))) return false;
-    }
-    return true;
-  });
-});
-
 /** 未加载或还有下一页的目录默认可展开；加载完后按真实子项决定箭头。 */
 function hasChild(dirPath: string) {
   if (legacyFullTree.value) return legacyFullTree.value.some((e) => e.path.startsWith(`${dirPath}/`));
   if (hasMore(dirPath) || !(dirPath in loadedChildren.value)) return true;
   return loadedChildren.value[dirPath].length > 0;
+}
+
+/** 按扩展名选文件图标（Apple/Finder 式类型识别，避免全部文件长一个样）。 */
+function fileIcon(name: string): IconName {
+  const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
+  if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic", "avif", "ico"].includes(ext)) return "file-image";
+  if (["mp4", "mov", "mkv", "webm", "avi", "m4v"].includes(ext)) return "file-video";
+  if (["mp3", "wav", "flac", "aac", "ogg", "m4a"].includes(ext)) return "file-audio";
+  if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz"].includes(ext)) return "file-archive";
+  if (ext === "json") return "file-json";
+  if (["xls", "xlsx", "csv", "tsv"].includes(ext)) return "file-spreadsheet";
+  if (["js", "ts", "tsx", "jsx", "vue", "rs", "py", "java", "go", "c", "cpp", "h", "css", "html", "sh", "yaml", "yml", "toml", "xml"].includes(ext)) return "file-code";
+  return "file-text";
+}
+
+function rowTabIndex(e: ShareEntry) {
+  return (activePath.value ?? visibleEntries.value[0]?.path) === e.path ? 0 : -1;
+}
+function focusRow(path: string) {
+  activePath.value = path;
+  const rows = treeRef.value?.querySelectorAll<HTMLElement>('[role="treeitem"]');
+  rows?.forEach((row) => {
+    if (row.dataset.sharePath === path) row.focus();
+  });
+}
+/** 行点击：目录展开/收起，文件只做选中（下载必须点行尾按钮，防误触）。 */
+function onRowClick(e: ShareEntry) {
+  activePath.value = e.path;
+  if (e.is_dir && hasChild(e.path)) void toggleDir(e.path);
+}
+/**
+ * VSCode / GitHub 文件树式键盘交互：
+ * ↑↓ 移动、Home/End 首尾、→ 展开或进首个子项、← 收起或回父目录、
+ * Enter 目录切换 / 文件下载、Space 目录切换。内层按钮（下载/加载更多）事件不拦截。
+ */
+function onTreeKeydown(ev: KeyboardEvent) {
+  const target = ev.target as HTMLElement | null;
+  const row = target?.closest<HTMLElement>('[role="treeitem"]');
+  if (!target || !row || target !== row) return;
+  const path = row.dataset.sharePath ?? "";
+  const list = visibleEntries.value;
+  const idx = list.findIndex((e) => e.path === path);
+  const entry = list[idx];
+  if (!entry) return;
+  const move = (i: number) => {
+    const next = list[i];
+    if (!next) return;
+    ev.preventDefault();
+    focusRow(next.path);
+  };
+  if (ev.key === "ArrowDown") return move(idx + 1);
+  if (ev.key === "ArrowUp") return move(idx - 1);
+  if (ev.key === "Home") return move(0);
+  if (ev.key === "End") return move(list.length - 1);
+  if (ev.key === "ArrowRight") {
+    if (!entry.is_dir) return;
+    ev.preventDefault();
+    if (!isExpanded(path)) {
+      if (hasChild(path)) void toggleDir(path);
+    } else {
+      const child = list[idx + 1];
+      if (child && depth(child.path) > depth(path)) focusRow(child.path);
+    }
+    return;
+  }
+  if (ev.key === "ArrowLeft") {
+    ev.preventDefault();
+    if (entry.is_dir && isExpanded(path)) {
+      void toggleDir(path);
+      return;
+    }
+    if (depth(path) > 0) {
+      const parent = list
+        .filter((e) => e.is_dir && path.startsWith(`${e.path}/`))
+        .sort((a, b) => b.path.length - a.path.length)[0];
+      if (parent) focusRow(parent.path);
+    }
+    return;
+  }
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    if (entry.is_dir) {
+      if (hasChild(path)) void toggleDir(path);
+    } else void download(entry);
+    return;
+  }
+  if (ev.key === " ") {
+    ev.preventDefault();
+    if (entry.is_dir && hasChild(path)) void toggleDir(path);
+  }
 }
 /** 目录下所有文件（递归）；新协议仅在旧端整树降级路径使用。 */
 function filesUnder(dirPath: string) {
@@ -206,6 +298,7 @@ const treeQuery = useQuery(
 const snapshot = computed(() => treeQuery.data.value ?? null);
 function resetTreeState() {
   treeGeneration += 1;
+  activePath.value = null;
   expanded.value = new Set();
   loadedChildren.value = {};
   loadingDirs.value = new Set();
@@ -236,6 +329,21 @@ const entries = computed<ShareEntry[]>(() => legacyFullTree.value ?? [
   ...(loadedChildren.value[""] ?? snapshot.value?.entries ?? []),
   ...Object.entries(loadedChildren.value).filter(([path]) => path !== "").flatMap(([, rows]) => rows),
 ]);
+/** 可见行：保留「所有祖先目录都已展开」的条目。O(n·depth)，只在展开态变化时重算。 */
+const visibleEntries = computed<ShareEntry[]>(() => {
+  const open = expanded.value;
+  return entries.value.filter((e) => {
+    const parts = e.path.split("/");
+    // 顶层（无父目录）永远可见
+    for (let i = 1; i < parts.length; i++) {
+      if (!open.has(parts.slice(0, i).join("/"))) return false;
+    }
+    return true;
+  });
+});
+watch(visibleEntries, (list) => {
+  if (activePath.value && !list.some((e) => e.path === activePath.value)) activePath.value = null;
+});
 /** 只有旧端无法继续分页时才显示截断警告；新端的“还有下一页”用加载更多按钮。 */
 const truncated = computed(() => legacyTruncated.value);
 const loading = computed(
@@ -326,6 +434,10 @@ function exclusionReason(reason: string) {
 const historyRole = ref<"owner" | "downloader">("owner");
 const historyStatus = ref("all");
 const historyQuery = ref("");
+const historyRoleOptions = computed(() => [
+  { value: "owner", label: t("share.historyOwner") },
+  { value: "downloader", label: t("share.historyDownloader") },
+]);
 const historyStatusOptions = computed(() => [
   {
     value: "all",
@@ -399,7 +511,11 @@ async function loadHistory() {
 }
 watch([historyRole, historyStatus], () => { void loadHistory(); });
 watch(historyQuery, () => { void loadHistory(); });
-watch(() => props.open, (open) => { if (open) void loadHistory(); }, { immediate: true });
+watch(() => props.open, (open) => {
+  if (!open) return;
+  view.value = "files";
+  void loadHistory();
+}, { immediate: true });
 function requestRemoveHistory(event: ShareDownloadEvent) {
   pendingHistoryDelete.value = event;
 }
@@ -571,91 +687,130 @@ async function download(e: ShareEntry) {
 </script>
 
 <template>
-  <BaseModal :open="open" :title="t('share.title', { name: friendName() })" width="max-w-lg" @close="emit('close')">
-    <div class="mb-2 flex items-center justify-between">
-      <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("share.desc") }}</span>
-      <button
-        class="tap-safe flex h-7 w-7 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-40"
-        :disabled="!peerOnline"
-        :title="t('share.refresh')"
-        :aria-label="t('share.refreshAria')"
-        @click="load"
-      >
-        <Spinner v-if="loading" size-class="h-4 w-4" decorative />
-        <Icon name="refresh-cw" v-else class="h-4 w-4" />
-      </button>
-    </div>
-
-    <div v-if="truncated && entries.length > 0" class="mb-2 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-warning-soft)] px-2 py-1 text-caption text-[var(--gosslan-warning-text-ink)]" role="status">
-      {{ t("share.truncated", { count: entries.length }) }}
-    </div>
-
-    <!-- 离线：说明白"为什么没有列表"（点对点直连，没有中转可退），而不是让用户等一个必然失败的读取。
-         有旧清单时保留它（那是上次在线读到的），只在上方提示一行并禁用下载。 -->
-    <div
-      v-if="!peerOnline"
-      class="mb-2 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-warning-soft)] px-2 py-1 text-caption text-[var(--gosslan-warning-text-ink)]"
-      role="status"
-    >
-      {{ entries.length > 0 ? t("share.offlineBanner") : t("share.offlineHint") }}
-    </div>
-
-    <div class="mb-2 flex gap-2" role="tablist" :aria-label="t('share.history')">
-      <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-meta hover:bg-[var(--gosslan-hover)]" :class="historyRole === 'owner' ? 'bg-[var(--gosslan-hover)]' : ''" @click="historyRole = 'owner'">{{ t("share.historyOwner") }}</button>
-      <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-meta hover:bg-[var(--gosslan-hover)]" :class="historyRole === 'downloader' ? 'bg-[var(--gosslan-hover)]' : ''" @click="historyRole = 'downloader'">{{ t("share.historyDownloader") }}</button>
-    </div>
-    <div class="mb-2 flex gap-2">
-      <SettingsSelect
-        v-model="historyStatus"
-        :options="historyStatusOptions"
-        :select-label="t('share.filterStatus')"
-        trigger-class="min-w-0 flex-1"
-        class="min-w-0 flex-1"
-      />
-      <input v-model="historyQuery" class="h-9 min-w-0 flex-1 rounded-[var(--gosslan-radius-sm)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-meta" :placeholder="t('share.filterPath')" :aria-label="t('share.filterPath')" />
-    </div>
-    <div v-if="historyLoading" class="py-1 text-meta text-[var(--gosslan-text-2)]">{{ t("share.loading") }}</div>
-    <div v-if="historyError" class="py-2 text-meta text-[var(--gosslan-danger-ink)]" role="alert">
-      {{ t("errors.toastJoined", { prefix: t("share.historyLoadFail"), detail: historyError }) }}
-    </div>
-    <div v-if="pendingHistoryDelete" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="alert">
-      <div class="mb-1 font-medium">{{ t("share.historyDeleteTitle") }}</div>
-      <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.historyDeleteBody", { path: pendingHistoryDelete.rootPath || "/" }) }}</p>
-      <DangerBtn size="xs" class="mr-2" :disabled="historyDeleting" @click="confirmRemoveHistory">{{ t("share.historyDeleteConfirm") }}</DangerBtn>
-      <SecondaryBtn size="xs" :disabled="historyDeleting" @click="cancelRemoveHistory">{{ t("common.cancel") }}</SecondaryBtn>
-    </div>
-    <div v-if="!historyLoading && !historyError && history.length === 0" class="py-2 text-meta text-[var(--gosslan-text-2)]">{{ t("share.historyEmpty") }}</div>
-    <div v-for="event in history" :key="event.eventId" class="border-b border-[var(--gosslan-border)] py-2 text-meta">
-      <div class="flex items-center gap-2">
-        <div class="min-w-0 flex-1">
-          <div class="truncate" :title="event.rootPath">{{ event.rootPath || "/" }}</div>
-          <div class="text-[var(--gosslan-text-2)]">{{ t("share.historyPeer", { nickname: event.peerNickname, size: formatBytes(event.size), status: t(`share.status.${event.status}`) }) }}</div>
+  <BaseModal :open="open" :title="t('share.title', { name: friendName() })" width="max-w-2xl" @close="emit('close')">
+    <template #header>
+      <div class="space-y-3">
+        <div class="flex items-center justify-between gap-3">
+          <p class="min-w-0 text-meta leading-5 text-[var(--gosslan-text-2)]">{{ t("share.desc") }}</p>
+          <button
+            class="tap-safe flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)] disabled:opacity-40"
+            :disabled="!peerOnline"
+            :title="t('share.refresh')"
+            :aria-label="t('share.refreshAria')"
+            @click="load"
+          >
+            <Spinner v-if="loading" size-class="h-4 w-4" decorative />
+            <Icon v-else name="refresh-cw" class="h-4 w-4" />
+          </button>
         </div>
-        <button type="button" class="shrink-0 text-[var(--gosslan-accent-ink)]" @click="toggleHistoryEntries(event)">
-          {{ expandedEventId === event.eventId ? t("share.hideEntries") : t("share.showEntries") }}
-        </button>
-        <button v-if="event.status === 'completed_unconfirmed'" type="button" class="text-[var(--gosslan-accent-ink)]" @click="requestRemoveHistory(event)">{{ t("share.abandonReceipt") }}</button>
-        <button v-else type="button" class="text-[var(--gosslan-danger-ink)]" @click="requestRemoveHistory(event)">{{ t("common.delete") }}</button>
+        <!-- 2026-12-16 重做：共享目录与下载记录拆成顶层分段控件，互不叠加。 -->
+        <SegmentedControl v-model="view" :options="viewOptions" size="sm" :aria-label="t('share.tabsAria')" />
       </div>
-      <div v-if="expandedEventId === event.eventId" class="mt-2 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-hover)] p-2">
-        <div v-if="entriesLoadingId === event.eventId" class="text-[var(--gosslan-text-2)]">{{ t("share.loading") }}</div>
-        <div v-else-if="entriesError" class="text-[var(--gosslan-danger-ink)]" role="alert">{{ entriesError }}</div>
-        <ul v-else-if="historyEntries[event.eventId]?.length" class="max-h-40 space-y-1 overflow-auto">
-          <li v-for="item in historyEntries[event.eventId]" :key="item.path" class="flex justify-between gap-3">
-            <span class="min-w-0 truncate" :title="item.path">{{ item.path }}</span>
-            <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ item.isDir ? t("share.folder") : formatBytes(item.size) }}</span>
-          </li>
-        </ul>
-        <div v-else class="text-[var(--gosslan-text-2)]">{{ t("share.historyEntriesEmpty") }}</div>
+    </template>
+
+    <div class="space-y-3">
+      <div v-if="view === 'files' && truncated && entries.length > 0" class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] px-3 py-2 text-caption text-[var(--gosslan-warning-text-ink)]" role="status">
+        {{ t("share.truncated", { count: entries.length }) }}
+      </div>
+
+      <!-- 离线：说明白"为什么没有列表"（点对点直连，没有中转可退），而不是让用户等一个必然失败的读取。
+           有旧清单时保留它（那是上次在线读到的），只在上方提示一行并禁用下载。 -->
+      <div
+        v-if="view === 'files' && !peerOnline"
+        class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] px-3 py-2 text-caption text-[var(--gosslan-warning-text-ink)]"
+        role="status"
+      >
+        {{ entries.length > 0 ? t("share.offlineBanner") : t("share.offlineHint") }}
+      </div>
+
+    <!-- 下载记录页：与共享目录树分段互斥，进入弹窗默认看共享目录。 -->
+    <div v-if="view === 'history'" class="space-y-3">
+      <SegmentedControl v-model="historyRole" :options="historyRoleOptions" size="xs" :aria-label="t('share.history')" />
+      <div class="flex gap-2">
+        <SettingsSelect
+          v-model="historyStatus"
+          :options="historyStatusOptions"
+          :select-label="t('share.filterStatus')"
+          trigger-class="h-9 min-w-0 flex-1"
+          class="min-w-0 flex-1"
+        />
+        <div class="relative min-w-0 flex-1">
+          <Icon name="search" class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--gosslan-text-2)]" aria-hidden="true" />
+          <input
+            v-model="historyQuery"
+            class="h-9 w-full min-w-0 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] pl-9 pr-3 text-meta outline-none transition focus:border-[var(--gosslan-primary)]"
+            :placeholder="t('share.filterPath')"
+            :aria-label="t('share.filterPath')"
+          />
+        </div>
+      </div>
+      <div v-if="historyLoading" class="flex items-center gap-2 py-1 text-meta text-[var(--gosslan-text-2)]">
+        <Spinner size-class="h-3.5 w-3.5" decorative />
+        {{ t("share.loading") }}
+      </div>
+      <div v-if="historyError" class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] px-3 py-2 text-meta text-[var(--gosslan-danger-ink)]" role="alert">
+        {{ t("errors.toastJoined", { prefix: t("share.historyLoadFail"), detail: historyError }) }}
+      </div>
+      <div v-if="pendingHistoryDelete" class="rounded-[var(--gosslan-radius-lg)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="alert">
+        <div class="mb-1 font-medium">{{ t("share.historyDeleteTitle") }}</div>
+        <p class="mb-3 text-[var(--gosslan-text-2)]">{{ t("share.historyDeleteBody", { path: pendingHistoryDelete.rootPath || "/" }) }}</p>
+        <div class="flex justify-end gap-2">
+          <SecondaryBtn size="xs" :disabled="historyDeleting" @click="cancelRemoveHistory">{{ t("common.cancel") }}</SecondaryBtn>
+          <DangerBtn size="xs" :disabled="historyDeleting" @click="confirmRemoveHistory">{{ t("share.historyDeleteConfirm") }}</DangerBtn>
+        </div>
+      </div>
+      <StateBlock v-if="!historyLoading && !historyError && history.length === 0" compact kind="empty" :title="t('share.historyEmpty')" />
+      <div v-if="history.length > 0" class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)]">
+        <div v-for="event in history" :key="event.eventId" class="border-b border-[var(--gosslan-divider)] px-3 py-2.5 text-meta last:border-b-0">
+          <div class="flex items-start gap-2">
+            <span class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] text-[var(--gosslan-text-2)]" aria-hidden="true">
+              <Icon name="file-archive" class="h-4 w-4" />
+            </span>
+            <div class="min-w-0 flex-1">
+              <div class="truncate font-medium" :title="event.rootPath">{{ event.rootPath || "/" }}</div>
+              <div class="mt-0.5 truncate text-caption text-[var(--gosslan-text-2)]" :title="t('share.historyPeer', { nickname: event.peerNickname, size: formatBytes(event.size), status: t(`share.status.${event.status}`) })">{{ t("share.historyPeer", { nickname: event.peerNickname, size: formatBytes(event.size), status: t(`share.status.${event.status}`) }) }}</div>
+            </div>
+            <div class="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                class="tap-safe flex h-7 items-center gap-1 rounded-[var(--gosslan-radius-sm)] px-2 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+                :aria-expanded="expandedEventId === event.eventId"
+                @click="toggleHistoryEntries(event)"
+              >
+                <Icon name="chevron-right" class="h-3.5 w-3.5 transition-transform duration-[var(--gosslan-duration-fast)] motion-reduce:transition-none" :class="expandedEventId === event.eventId ? 'rotate-90' : ''" />
+                {{ expandedEventId === event.eventId ? t("share.hideEntries") : t("share.showEntries") }}
+              </button>
+              <button v-if="event.status === 'completed_unconfirmed'" type="button" class="tap-safe h-7 rounded-[var(--gosslan-radius-sm)] px-2 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]" @click="requestRemoveHistory(event)">{{ t("share.abandonReceipt") }}</button>
+              <button v-else type="button" class="tap-safe h-7 rounded-[var(--gosslan-radius-sm)] px-2 text-caption text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-hover)]" @click="requestRemoveHistory(event)">{{ t("common.delete") }}</button>
+            </div>
+          </div>
+          <div v-if="expandedEventId === event.eventId" class="ml-9 mt-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] p-2">
+            <div v-if="entriesLoadingId === event.eventId" class="flex items-center gap-2 text-caption text-[var(--gosslan-text-2)]">
+              <Spinner size-class="h-3 w-3" decorative />
+              {{ t("share.loading") }}
+            </div>
+            <div v-else-if="entriesError" class="text-caption text-[var(--gosslan-danger-ink)]" role="alert">{{ entriesError }}</div>
+            <ul v-else-if="historyEntries[event.eventId]?.length" class="max-h-44 space-y-0.5 overflow-auto">
+              <li v-for="item in historyEntries[event.eventId]" :key="item.path" class="flex items-center justify-between gap-3 rounded-[var(--gosslan-radius-sm)] px-1.5 py-0.5 text-caption">
+                <span class="flex min-w-0 items-center gap-1.5">
+                  <Icon :name="item.isDir ? 'folder' : fileIcon(item.path)" class="h-3.5 w-3.5 shrink-0" :class="item.isDir ? 'text-[var(--gosslan-warning-ink)]' : 'text-[var(--gosslan-text-2)]'" />
+                  <span class="min-w-0 truncate" :title="item.path">{{ item.path }}</span>
+                </span>
+                <span class="shrink-0 tabular-nums text-[var(--gosslan-text-2)]">{{ item.isDir ? t("share.folder") : formatBytes(item.size) }}</span>
+              </li>
+            </ul>
+            <div v-else class="text-caption text-[var(--gosslan-text-2)]">{{ t("share.historyEntriesEmpty") }}</div>
+          </div>
+        </div>
       </div>
     </div>
 
-    <div v-if="showPrivacy" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="dialog" :aria-label="t('share.privacyTitle')">
+    <div v-if="view === 'files' && showPrivacy" class="rounded-[var(--gosslan-radius-lg)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="dialog" :aria-label="t('share.privacyTitle')">
       <div class="mb-1 font-medium">{{ t("share.privacyTitle") }}</div>
       <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.privacyBody") }}</p>
       <PrimaryBtn size="xs" @click="acknowledgePrivacy">{{ t("share.privacyAccept") }}</PrimaryBtn>
     </div>
-    <div v-if="archivePlan" class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="region" :aria-label="t('share.archiveTitle')">
+    <div v-if="view === 'files' && archivePlan" class="rounded-[var(--gosslan-radius-lg)] bg-[var(--gosslan-warning-soft)] p-3 text-meta" role="region" :aria-label="t('share.archiveTitle')">
       <template v-if="archivePlan.status === 'complete'">
         <div class="mb-1 font-medium">{{ t("share.archiveConfirmTitle") }}</div>
         <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.archiveSummary", { count: archivePlan.fileCount, size: formatBytes(archivePlan.totalBytes) }) }}</p>
@@ -672,21 +827,27 @@ async function download(e: ShareEntry) {
       <template v-else-if="archivePlan.status === 'io_error'">
         <div class="mb-1 font-medium">{{ t("share.archiveErrorTitle") }}</div>
         <p class="mb-2 text-[var(--gosslan-text-2)]">{{ archivePlan.error || t("share.archiveError") }}</p>
-        <button type="button" class="rounded-[var(--gosslan-radius-sm)] px-3 py-1" @click="archivePlan = null">{{ t("common.close") }}</button>
+        <div class="flex justify-end">
+          <SecondaryBtn size="xs" @click="archivePlan = null">{{ t("common.close") }}</SecondaryBtn>
+        </div>
       </template>
       <template v-else>
         <div class="mb-1 font-medium">{{ t("share.batchTitle") }}</div>
         <p class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.batchReason", { reason: archiveReason, count: archivePlan.fileCount }) }}</p>
-        <SecondaryBtn v-for="batch in archivePlan.batches" :key="batch.path" size="xs" class="mr-2 mb-1" :disabled="archiveBusy" @click="downloadBatch(batch)">{{ batch.name }}</SecondaryBtn>
+        <div class="mb-2 flex flex-wrap gap-1.5">
+          <SecondaryBtn v-for="batch in archivePlan.batches" :key="batch.path" size="xs" :disabled="archiveBusy" @click="downloadBatch(batch)">{{ batch.name }}</SecondaryBtn>
+        </div>
         <p v-if="archivePlan.batches.length === 0" class="mb-2 text-[var(--gosslan-text-2)]">{{ t("share.batchEmpty") }}</p>
-        <button type="button" class="ml-1 text-[var(--gosslan-accent-ink)]" @click="archivePlan = null">{{ t("common.close") }}</button>
+        <div class="flex justify-end">
+          <button type="button" class="tap-safe rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]" @click="archivePlan = null">{{ t("common.close") }}</button>
+        </div>
       </template>
     </div>
 
     <div
       v-if="archiveDestination"
       data-share-archive-progress
-      class="my-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] p-3 text-meta"
+      class="rounded-[var(--gosslan-radius-lg)] bg-[var(--gosslan-hover)] p-3 text-meta"
       role="status"
     >
       <div class="mb-1 flex items-center justify-between gap-2">
@@ -706,15 +867,21 @@ async function download(e: ShareEntry) {
     </div>
 
     <div
-      v-if="error"
-      class="mb-2 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-danger-soft)] px-2 py-1 text-caption text-[var(--gosslan-danger-ink)]"
+      v-if="view === 'files' && error"
+      class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] px-3 py-2 text-caption text-[var(--gosslan-danger-ink)]"
       role="alert"
     >
       {{ t("errors.toastJoined", { prefix: t("share.loadFail"), detail: error }) }}
       <button v-if="entries.length > 0" type="button" class="ml-2 underline" @click="load">{{ t("common.retry") }}</button>
     </div>
 
-    <OverlayScroll class="max-h-80">
+    <!-- 递归目录树：Apple inset grouped 容器 + GitHub/VSCode 文件树交互
+         （树行 roving tabindex、↑↓/Home/End/→/← 导航、缩进参考线、单枚 chevron 旋转、
+         行尾轻量下载动作、文件按扩展名识别图标）。外层 BaseModal 已有滚动，不再嵌套第二层滚动。 -->
+    <div
+      v-if="view === 'files'"
+      class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)]"
+    >
       <!-- 首次读取：此前这里**什么都不画**，弹窗里一片空白 ⇒ 用户分不清"在读"与"对方没有文件"。
            有旧清单时不换成整块状态（保留仍可用的数据，只在上面提示一行）。 -->
       <StateBlock
@@ -747,86 +914,112 @@ async function download(e: ShareEntry) {
       />
 
       <div
-        v-for="e in visibleEntries"
-        :key="e.path"
-        class="flex items-center gap-2 rounded-[var(--gosslan-radius-sm)] px-2 transition hover:bg-[var(--gosslan-hover)]"
-        :style="{ paddingLeft: `${12 + depth(e.path) * 16}px`, height: '36px' }"
+        v-else
+        ref="treeRef"
+        role="tree"
+        :aria-label="t('share.treeAria')"
+        class="py-1"
+        @keydown="onTreeKeydown"
       >
-        <!-- 目录一条分支、文件一条分支：各自内部自洽，避免同条件下另起一条 v-if 链。 -->
-        <template v-if="e.is_dir">
-          <button
-            v-if="hasChild(e.path)"
-            type="button"
-            class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
-            :aria-label="isExpanded(e.path) ? t('share.collapseDir') : t('share.expandDir')"
-            :title="isExpanded(e.path) ? t('share.collapseDir') : t('share.expandDir')"
-            @click="toggleDir(e.path)"
-          >
-            <Spinner v-if="loadingDirs.has(e.path)" size-class="h-3.5 w-3.5" decorative />
-            <Icon v-else :name="isExpanded(e.path) ? 'chevron-down' : 'chevron-right'" class="h-4 w-4" />
-          </button>
-          <span v-else class="w-6 shrink-0" aria-hidden="true"></span>
-          <Icon name="folder" class="h-4 w-4 shrink-0 text-[var(--gosslan-warning-ink)]" />
-          <button
-            type="button"
-            class="min-w-0 flex-1 truncate text-left text-body"
-            :title="dirErrors[e.path] || e.name"
-            @click="hasChild(e.path) ? toggleDir(e.path) : undefined"
-          >{{ e.name }}</button>
-          <button
-            v-if="isExpanded(e.path) && hasMore(e.path)"
-            type="button"
-            data-share-load-more
-            :data-path="e.path"
-            class="tap-safe shrink-0 rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-caption text-[var(--gosslan-accent-ink)] hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
-            :disabled="loadingDirs.has(e.path) || !peerOnline"
-            @click.stop="loadDir(e.path, true)"
-          >
-            <Spinner v-if="loadingDirs.has(e.path)" size-class="h-3.5 w-3.5" decorative />
-            <span v-else>{{ t("share.loadMore") }}</span>
-          </button>
-          <Icon v-if="dirErrors[e.path]" name="alert-circle" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-danger-ink)]" :title="dirErrors[e.path]" />
-          <!-- 整目录下载：ZIP 归档，真实字节进度由 file-progress 驱动。 -->
-          <span v-if="dirTasks.get(e.path)" class="shrink-0 text-caption text-[var(--gosslan-text-2)]">
-            {{ t("share.dirProgress", { done: dirTasks.get(e.path)!.done, total: dirTasks.get(e.path)!.total }) }}
-          </span>
-          <button
-            type="button"
-            class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
-            :disabled="dirTasks.has(e.path) || !peerOnline || archiveBusy || archiveInFlight"
-            :title="t('share.downloadDir')" :aria-label="t('share.downloadDir')"
-            @click.stop="downloadDir(e)"
-          >
-            <Spinner v-if="dirTasks.has(e.path) || archiveBusy || archiveInFlight" size-class="h-3.5 w-3.5" decorative />
-            <Icon v-else name="download" class="h-4 w-4" />
-          </button>
-        </template>
-        <template v-else>
-          <span class="w-6 shrink-0" aria-hidden="true"></span>
-          <span class="min-w-0 flex-1 truncate text-body" :title="e.name">{{ e.name }}</span>
-          <span class="shrink-0 text-caption text-[var(--gosslan-text-2)]">{{ formatBytes(e.size) }}</span>
-          <button
-            type="button"
-            class="tap-safe flex h-7 w-7 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
-            :disabled="!peerOnline"
-            :title="t('common.download')" :aria-label="t('common.download')"
-            @click="download(e)"
-          >
-            <Icon name="download" class="h-4 w-4" />
-          </button>
-        </template>
+        <div
+          v-for="e in visibleEntries"
+          :key="e.path"
+          role="treeitem"
+          :data-share-path="e.path"
+          :aria-level="depth(e.path) + 1"
+          :aria-expanded="e.is_dir ? isExpanded(e.path) : undefined"
+          :aria-selected="activePath === e.path"
+          :tabindex="rowTabIndex(e)"
+          class="group tap-safe relative mx-1 flex h-8 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] pr-1.5 text-meta outline-none transition-colors duration-[var(--gosslan-duration-fast)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--gosslan-focus-ring)] coarse:h-11"
+          :class="activePath === e.path ? 'bg-[var(--gosslan-hover)]' : 'hover:bg-[var(--gosslan-hover)]'"
+          :style="{ paddingLeft: `${8 + depth(e.path) * 16}px` }"
+          @focus="activePath = e.path"
+          @click="onRowClick(e)"
+        >
+          <!-- 祖先层级参考线（VSCode/树形结构）：与父级 chevron 中心对齐、逐行连成竖线。 -->
+          <span
+            v-for="level in depth(e.path)"
+            :key="level"
+            class="pointer-events-none absolute inset-y-0 w-px bg-[var(--gosslan-divider)]"
+            :style="{ left: `${16 + (level - 1) * 16}px` }"
+            aria-hidden="true"
+          ></span>
+          <!-- 目录一条分支、文件一条分支：各自内部自洽，避免同条件下另起一条 v-if 链。 -->
+          <template v-if="e.is_dir">
+            <span
+              class="flex h-4 w-4 shrink-0 items-center justify-center text-[var(--gosslan-text-2)]"
+              :title="isExpanded(e.path) ? t('share.collapseDir') : t('share.expandDir')"
+              aria-hidden="true"
+            >
+              <Spinner v-if="loadingDirs.has(e.path)" size-class="h-3.5 w-3.5" decorative />
+              <Icon
+                v-else-if="hasChild(e.path)"
+                name="chevron-right"
+                class="h-3.5 w-3.5 transition-transform duration-[var(--gosslan-duration-fast)] motion-reduce:transition-none"
+                :class="isExpanded(e.path) ? 'rotate-90' : ''"
+              />
+            </span>
+            <Icon :name="isExpanded(e.path) ? 'folder-open' : 'folder'" class="h-4 w-4 shrink-0 text-[var(--gosslan-warning-ink)]" />
+            <span data-share-entry class="min-w-0 flex-1 truncate select-none" :title="dirErrors[e.path] || e.name">{{ e.name }}</span>
+            <Icon v-if="dirErrors[e.path]" name="alert-circle" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-danger-ink)]" :title="dirErrors[e.path]" />
+            <!-- 整目录下载：ZIP 归档，真实字节进度由 file-progress 驱动。 -->
+            <span v-if="dirTasks.get(e.path)" class="shrink-0 text-caption tabular-nums text-[var(--gosslan-text-2)]">
+              {{ t("share.dirProgress", { done: dirTasks.get(e.path)!.done, total: dirTasks.get(e.path)!.total }) }}
+            </span>
+            <button
+              v-if="isExpanded(e.path) && hasMore(e.path)"
+              type="button"
+              data-share-load-more
+              :data-path="e.path"
+              class="tap-safe shrink-0 rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-pressed)] disabled:opacity-50"
+              :disabled="loadingDirs.has(e.path) || !peerOnline"
+              @click.stop="loadDir(e.path, true)"
+            >
+              <Spinner v-if="loadingDirs.has(e.path)" size-class="h-3.5 w-3.5" decorative />
+              <span v-else>{{ t("share.loadMore") }}</span>
+            </button>
+            <button
+              type="button"
+              class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-pressed)] hover:text-[var(--gosslan-accent-ink)] disabled:opacity-50"
+              :disabled="dirTasks.has(e.path) || !peerOnline || archiveBusy || archiveInFlight"
+              :title="t('share.downloadDir')"
+              :aria-label="t('share.downloadDir')"
+              @click.stop="downloadDir(e)"
+            >
+              <Spinner v-if="dirTasks.has(e.path) || archiveBusy || archiveInFlight" size-class="h-3.5 w-3.5" decorative />
+              <Icon v-else name="download" class="h-4 w-4" />
+            </button>
+          </template>
+          <template v-else>
+            <span class="h-4 w-4 shrink-0" aria-hidden="true"></span>
+            <Icon :name="fileIcon(e.name)" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
+            <span class="min-w-0 flex-1 truncate select-none" :title="e.name">{{ e.name }}</span>
+            <span class="shrink-0 text-caption tabular-nums text-[var(--gosslan-text-2)]">{{ formatBytes(e.size) }}</span>
+            <button
+              type="button"
+              class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-pressed)] hover:text-[var(--gosslan-accent-ink)] disabled:opacity-50"
+              :disabled="!peerOnline"
+              :title="t('common.download')"
+              :aria-label="t('common.download')"
+              @click.stop="download(e)"
+            >
+              <Icon name="download" class="h-4 w-4" />
+            </button>
+          </template>
+        </div>
       </div>
       <button
         v-if="hasMore('')"
         type="button"
         data-share-load-more-root
-        class="tap-safe mx-2 my-1 rounded-[var(--gosslan-radius-sm)] px-3 py-1.5 text-caption text-[var(--gosslan-accent-ink)] hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        class="tap-safe flex w-full items-center justify-center gap-1.5 border-t border-[var(--gosslan-divider)] px-3 py-2 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
         :disabled="loadingDirs.has('') || !peerOnline"
         @click="loadDir('', true)"
       >
         <Spinner v-if="loadingDirs.has('')" size-class="h-3.5 w-3.5" decorative />
         <span v-else>{{ t("share.loadMore") }}</span>
       </button>
-    </OverlayScroll>
+    </div>
+    </div>
   </BaseModal>
 </template>
