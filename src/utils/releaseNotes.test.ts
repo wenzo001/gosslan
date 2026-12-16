@@ -137,7 +137,17 @@ test("decideReleaseNotesAutoShow：整张真值表", () => {
 
 test("parseReleaseNotes 与 scripts/updater-manifest.mjs::notesForRelease 一致", () => {
   const sections = parseReleaseNotes(CHANGELOG);
-  assert.ok(sections.length >= 15);
+  // 2026-12-16：CHANGELOG 分卷压缩（`npm run changelog:compress`，默认 `--keep 12`）后，
+  // 全文版本节**保证保留 12 个**，更早的整节只留摘要行（`parseReleaseNotes` 按设计不把
+  // 「历史版本摘要」当节）。原先写死的 `>= 15` 是压缩前的存量下限，压缩后恒假 —— 判据失去
+  // 信息量（这不是放宽阈值，是换参照物）：下限改与压缩契约同源的 12，并补反例自证，
+  // 确保这条下限仍然拦得住「解析器空转」。
+  const FULL_SECTION_FLOOR = 12;
+  assert.ok(
+    sections.length >= FULL_SECTION_FLOOR,
+    `全文版本节只有 ${sections.length} 个（压缩契约保证 ≥ ${FULL_SECTION_FLOOR}）`,
+  );
+  assert.equal(parseReleaseNotes("").length, 0, "反例自证：解析器读空必须为 0（下限不是空转）");
   for (const version of ["7.19.0", "7.18.0"]) {
     const hit = sections.find((s) => s.version === version);
     assert.ok(hit, `缺 ${version} 节`);
