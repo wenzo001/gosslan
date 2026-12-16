@@ -6,6 +6,13 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.21.2] - 2026-12-16
+
+### Improvement: reclaim WebView processes when closing to tray, rebuild the main window on return
+- **Close to tray**: closing the main window now hides it and destroys the whole WebView process tree (on Windows the WebView2 renderer, GPU, network, storage and crashpad child processes all exit) while the host process keeps running messaging, discovery, notifications and file transfers. Idle tray memory drops from hundreds of MB of browser processes to the host process alone (measured around 15-24 MB on this machine); previously only the window was hidden and the WebView stayed resident.
+- **Return**: the tray icon / "Show main window", clicking a system notification, a second-instance launch, deep links (sharing and device authorization) and macOS Dock/menu actions all recreate the main window on demand with the same parameters and restore its size and position; the reloaded frontend restores the last conversation, drafts and unread counts, and replays UI intents received while the window was being recreated. Unread badges, tray menus, notifications and background transfers keep working.
+- **Watchdog**: renderer heartbeat checks pause while the main window is reclaimed, so the missing window is no longer reported as an unresponsive UI; probes and heartbeat baseline resume after the window is recreated, so load time is not mistaken for a hang.
+
 ## [7.21.1] - 2026-12-16
 
 ### Fix: group task list no longer squeezed out in short windows
