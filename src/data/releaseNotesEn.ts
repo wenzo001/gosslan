@@ -6,6 +6,17 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.21.1] - 2026-12-16
+
+### Fix: group task list no longer squeezed out in short windows
+- **Group task board**: in narrow/short windows (e.g. 360x640) the "?" help card auto-expanded on first open and pushed the task list to nearly zero height (Windows production smoke measured \`clientH=34\` -> 0, so rows were visible but the list could not scroll). The list now keeps a floor height, the help card can shrink and scrolls internally, and both the task list and task details stay scrollable in short windows.
+
+### Fix: undo protection for local Pending QA marks
+- **Pending QA marks**: undoing a mark now writes a tombstone instead of deleting the key, and a change generation counter was added; migration re-checks the legacy key and the per-item keys before writing and compares the generation afterwards, rolling back its own writes, so a stale aggregate snapshot held by another window can no longer resurrect an undone mark.
+
+### Improvement: failure evidence in the Windows production smoke
+- **Smoke**: when the scroll container cannot be found or does not overflow, it now records the window size, \`is-mobile\`, the current window label, the counts of \`.gosslan-dialog-page\` and \`.gosslan-os\`, the \`scrollHeight\`/\`clientHeight\` of every candidate scroll area, the number of task rows and whether the first/last seeded tasks are in the list, and uploads a screenshot plus a DOM snapshot; the timeout is also recorded as an explicit failed check, so a step can no longer fail while the report still shows "27/27 checks passed".
+
 ## [7.21.0] - 2026-12-16
 
 ### Fix: local Pending QA marks no longer overwrite each other across windows
