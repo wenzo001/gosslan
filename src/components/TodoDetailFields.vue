@@ -260,13 +260,19 @@ const ime = useImeEnterGuard();
 const copyWithToast = useCopyToast();
 /** 正在回复的那条回复的 reply_id；null = 直接回复任务。 */
 const replyTarget = ref<string | null>(null);
-// 切任务必须重置草稿与回复目标（bug #6）：右栏/弹窗复用同一个组件实例，
-// 不重置的话，A 任务写了一半的回复会带进 B 任务，目标还可能指向 B 里不存在的回复。
+/** 在途回复：ack 回来前不许第二次提交（双击 / 回车重入只放行一次）。 */
+const replySending = ref(false);
+let replyRequestSeq = 0;
+// 切任务必须重置草稿、回复目标与在途态（bug #6）：右栏/弹窗复用同一个组件实例，
+// 不重置的话，A 任务写了一半的回复会带进 B 任务，目标还可能指向 B 里不存在的回复；
+// 旧任务的 ack 返回也不能再清掉新任务的在途/草稿状态。
 watch(
   () => props.item.todoId,
   () => {
+    replyRequestSeq += 1;
     replyDraft.value = "";
     replyTarget.value = null;
+    replySending.value = false;
   },
 );
 const repliesList = computed(() => props.replies ?? []);
@@ -302,8 +308,6 @@ function startReplyTo(replyId: string) {
 function cancelReplyTo() {
   replyTarget.value = null;
 }
-/** 在途回复：ack 回来前不许第二次提交（双击 / 回车重入只放行一次）。 */
-const replySending = ref(false);
 function submitReply() {
   if (replySending.value) return;
   const raw = replyDraft.value;
@@ -311,10 +315,12 @@ function submitReply() {
   if (!text) return;
   const target = replyTarget.value;
   const todoId = props.item.todoId;
+  const requestId = ++replyRequestSeq;
   replySending.value = true;
   // 发送成功才清草稿（bug #6）：旧的"emit 后立刻清"会在失败时丢稿。
   // ack(false) 草稿原样保留；期间切了任务或用户继续输入，也不动当前草稿。
   emit("reply", text, target ?? undefined, (ok) => {
+    if (requestId !== replyRequestSeq) return;
     replySending.value = false;
     if (ok && props.item.todoId === todoId && replyDraft.value === raw) {
       replyDraft.value = "";

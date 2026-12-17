@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useAppStore, type AppearanceMode } from "@/stores/useAppStore";
 import { isMobilePlatform } from "@/utils/platform";
 import { parseUiScale, uiScaleLabel, uiScaleSupported, UI_SCALE_LEVELS, UI_SCALE_STORAGE_KEY } from "@/utils/uiScale";
-import { setUiScalePercent } from "@/utils/uiScaleRuntime";
+import { onUiScaleChanged, setUiScalePercent } from "@/utils/uiScaleRuntime";
 import { storageGet } from "@/utils/safeStorage";
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
 import SettingsRow from "@/components/settings/SettingsRow.vue";
@@ -85,6 +85,14 @@ const fontOptions = computed(() => fonts.map((f) => ({ value: f.value, label: t(
 const uiScale = ref(parseUiScale(storageGet(UI_SCALE_STORAGE_KEY)));
 const uiScaleOptions = computed(() => UI_SCALE_LEVELS.map((v) => ({ value: String(v), label: uiScaleLabel(v) })));
 const uiScaleSupportedHere = uiScaleSupported({ mobile: isMobilePlatform });
+let offUiScaleChanged: (() => void) | null = null;
+onMounted(() => {
+  // 恢复默认 / 快捷键 / 其它窗口改缩放时，本地快照必须跟着实际生效档位更新。
+  offUiScaleChanged = onUiScaleChanged((percent) => {
+    uiScale.value = percent;
+  });
+});
+onBeforeUnmount(() => offUiScaleChanged?.());
 function onUiScale(value: string) {
   uiScale.value = setUiScalePercent(parseUiScale(value));
 }

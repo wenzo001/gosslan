@@ -1806,6 +1806,7 @@ pub fn open_link_window(
         .map_err(|e| format!("code=LINK_MENU_BUILD_FAILED：{e}"))?;
     let initial_bridge = link_window::bridge_script(policy.as_ref(), &runtime);
     let cleanup_runtime = runtime.clone();
+    let focus_app = app.clone();
     let geo = aux_window_geometry(&app, (1000.0, 720.0), (420.0, 320.0), AUX_WINDOW_MARGIN);
     let (win, created) = ensure_aux_window(
         &app,
@@ -1891,10 +1892,16 @@ pub fn open_link_window(
                 apply_aux_geometry(win, g);
             }
             let cleanup_runtime = cleanup_runtime.clone();
-            win.on_window_event(move |event| {
-                if matches!(event, tauri::WindowEvent::Destroyed) {
+            let focus_app = focus_app.clone();
+            win.on_window_event(move |event| match event {
+                tauri::WindowEvent::Destroyed => {
                     cleanup_runtime.close();
+                    link_window::set_link_menu_active(&focus_app, false);
                 }
+                tauri::WindowEvent::Focused(focused) => {
+                    link_window::set_link_menu_active(&focus_app, *focused);
+                }
+                _ => {}
             });
         },
     )?;
@@ -1904,6 +1911,8 @@ pub fn open_link_window(
             .map_err(|e| format!("code=LINK_REUSE_NAVIGATE_FAILED：{e}"))?;
         let _ = win.set_title(&title);
     }
+    // 复用/新建后同步一次菜单状态：新建窗口的 Focused(true) 事件可能早于这里。
+    link_window::set_link_menu_active(&app, win.is_focused().unwrap_or(false));
     Ok(())
 }
 

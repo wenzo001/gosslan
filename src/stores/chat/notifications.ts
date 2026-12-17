@@ -395,6 +395,9 @@ export function createNotificationsModule(ctx: ChatContext) {
   const NOTIFIED_TODO_EVENT_MAX = 500;
 
   function maybeNotify(rec: MessageRecord) {
+    // 只有主窗口负责全局系统通知；辅助窗口（设置窗重绑事件等）也会建 store/订阅，
+    // 不拦住会让每条消息/任务事件重复弹一遍系统通知。
+    if (!isMainWindow()) return;
     const myId = app.device?.device_id;
     if (!myId || rec.sender_id === myId) return;
     // 群任务**建卡**只打扰相关人（创建人 + 被指派人，用户 2026-11-02 拍板）。
@@ -409,6 +412,7 @@ export function createNotificationsModule(ctx: ChatContext) {
       (rec.kind === "todo" || rec.kind === "todo_update" || rec.kind === "todo_reply") &&
       isStaleTodoEvent({
         recvTs: rec.ts,
+        originTs: rec.origin_ts,
         localNow: Date.now(),
         delivery: rec.delivery,
         maxAgeMs: TODO_NOTIFY_MAX_AGE_MS,
@@ -636,6 +640,7 @@ export function createNotificationsModule(ctx: ChatContext) {
    * 只做「按总开关聚焦/抖窗 + 一条会话内灰字」，60 秒以上的迟到帧直接丢。
    */
   function handleIncomingNudge(rec: MessageRecord) {
+    if (!isMainWindow()) return;
     const myId = app.device?.device_id;
     if (!myId || rec.sender_id === myId) return;
     if (isStaleNudge(rec.ts)) return;
@@ -647,6 +652,7 @@ export function createNotificationsModule(ctx: ChatContext) {
   }
 
   function handleIncomingRemind(rec: MessageRecord) {
+    if (!isMainWindow()) return;
     const myId = app.device?.device_id;
     if (!myId || rec.sender_id === myId) return;
     const payload = parseRemind(rec);
@@ -859,8 +865,16 @@ export function createNotificationsModule(ctx: ChatContext) {
       const items = getItems();
       if (!items.length) return;
       const stored = readTodoReminderState();
-      const state = pruneTodoReminderState(stored, items);
-      if (Object.keys(state).length !== Object.keys(stored).length) {
+      // 只有所有群的任务行都已经读到过才允许清理旧去重记录：部分加载时
+      // 不能把尚未加载群的任务当成“已不存在”删掉，否则当天会重复提醒。
+      const allGroupRowsLoaded = conversations.value.every(
+        (c) => c.kind !== "group" || groupTodoRows.value[c.id] !== undefined,
+      );
+      const state = allGroupRowsLoaded ? pruneTodoReminderState(stored, items) : { ...stored };
+      if (
+        allGroupRowsLoaded &&
+        Object.keys(state).length !== Object.keys(stored).length
+      ) {
         storageSet(TODO_REMINDER_KEY, JSON.stringify(state));
       }
       const due = collectTodoDueReminders(

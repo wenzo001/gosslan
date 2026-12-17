@@ -6,6 +6,7 @@ import SegmentedControl from "@/components/ui/SegmentedControl.vue";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { refDebounced } from "@vueuse/core";
 import { useQuery } from "@tanstack/vue-query";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
@@ -18,6 +19,7 @@ import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import DangerBtn from "@/components/ui/DangerBtn.vue";
 import { formatBytes } from "@/utils/format";
 import { detailText } from "@/composables/useErrorText";
+import { INPUT_DEFER_MS } from "@/utils/defer";
 import { rawErrorMessage } from "@/utils/errors";
 import { shareTreeQueryOptions } from "@/utils/shareTreeQuery";
 import { storageGet, storageSet } from "@/utils/safeStorage";
@@ -331,17 +333,29 @@ const entries = computed<ShareEntry[]>(() => legacyFullTree.value ?? [
   ...(loadedChildren.value[""] ?? snapshot.value?.entries ?? []),
   ...Object.entries(loadedChildren.value).filter(([path]) => path !== "").flatMap(([, rows]) => rows),
 ]);
-/** 可见行：保留「所有祖先目录都已展开」的条目。O(n·depth)，只在展开态变化时重算。 */
+/** 可见行：按父目录递归展开，保证树顺序（子项紧跟自己的父目录，而不是全堆在根条目之后）。 */
 const visibleEntries = computed<ShareEntry[]>(() => {
   const open = expanded.value;
-  return entries.value.filter((e) => {
-    const parts = e.path.split("/");
-    // 顶层（无父目录）永远可见
-    for (let i = 1; i < parts.length; i++) {
-      if (!open.has(parts.slice(0, i).join("/"))) return false;
+  if (legacyFullTree.value) {
+    return legacyFullTree.value.filter((e) => {
+      const parts = e.path.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        if (!open.has(parts.slice(0, i).join("/"))) return false;
+      }
+      return true;
+    });
+  }
+  const out: ShareEntry[] = [];
+  const visit = (rows: readonly ShareEntry[]) => {
+    for (const e of rows) {
+      out.push(e);
+      if (!e.is_dir || !open.has(e.path)) continue;
+      const children = loadedChildren.value[e.path];
+      if (children) visit(children);
     }
-    return true;
-  });
+  };
+  visit(loadedChildren.value[""] ?? snapshot.value?.entries ?? []);
+  return out;
 });
 watch(visibleEntries, (list) => {
   if (activePath.value && !list.some((e) => e.path === activePath.value)) activePath.value = null;
@@ -594,6 +608,7 @@ function exclusionReason(reason: string) {
 const historyRole = ref<"owner" | "downloader">("owner");
 const historyStatus = ref("all");
 const historyQuery = ref("");
+const deferredHistoryQuery = refDebounced(historyQuery, INPUT_DEFER_MS);
 const historyRoleOptions = computed(() => [
   { value: "owner", label: t("share.historyOwner") },
   { value: "downloader", label: t("share.historyDownloader") },
@@ -618,23 +633,27 @@ const historyError = ref<string | null>(null);
 const pendingHistoryDelete = ref<ShareDownloadEvent | null>(null);
 const expandedEventId = ref<string | null>(null);
 const historyEntries = ref<Record<string, ShareArchiveEntry[]>>({});
-const entriesLoadingId = ref<string | null>(null);
-const entriesError = ref("");
+const entriesLoading = ref<Record<string, boolean>>({});
+const entriesErrors = ref<Record<string, string>>({});
 async function toggleHistoryEntries(event: ShareDownloadEvent) {
-  if (expandedEventId.value === event.eventId) {
+  const id = event.eventId;
+  if (expandedEventId.value === id) {
     expandedEventId.value = null;
     return;
   }
-  expandedEventId.value = event.eventId;
-  entriesError.value = "";
-  if (historyEntries.value[event.eventId] || entriesLoadingId.value) return;
-  entriesLoadingId.value = event.eventId;
+  expandedEventId.value = id;
+  if (historyEntries.value[id] || entriesLoading.value[id]) return;
+  entriesLoading.value = { ...entriesLoading.value, [id]: true };
+  entriesErrors.value = { ...entriesErrors.value, [id]: "" };
   try {
-    historyEntries.value = { ...historyEntries.value, [event.eventId]: await api.getShareDownloadEntries(event.eventId) };
+    const rows = await api.getShareDownloadEntries(id);
+    historyEntries.value = { ...historyEntries.value, [id]: rows };
   } catch (err) {
-    entriesError.value = detailText(err, { log: true });
+    entriesErrors.value = { ...entriesErrors.value, [id]: detailText(err, { log: true }) };
   } finally {
-    entriesLoadingId.value = null;
+    const next = { ...entriesLoading.value };
+    delete next[id];
+    entriesLoading.value = next;
   }
 }
 let historyRequestSeq = 0;
@@ -659,7 +678,7 @@ async function loadHistory() {
     // 历史是本地全量视图：owner 不按当前会话过滤，downloader 也不传对端过滤。
     const rows = await api.listShareDownloads(
       historyRole.value, undefined,
-      historyStatus.value === "all" ? undefined : historyStatus.value, historyQuery.value || undefined,
+      historyStatus.value === "all" ? undefined : historyStatus.value, deferredHistoryQuery.value || undefined,
     );
     if (seq === historyRequestSeq) history.value = rows;
   } catch (err) {
@@ -670,7 +689,7 @@ async function loadHistory() {
   }
 }
 watch([historyRole, historyStatus], () => { void loadHistory(); });
-watch(historyQuery, () => { void loadHistory(); });
+watch(deferredHistoryQuery, () => { void loadHistory(); });
 watch(() => props.open, (open) => {
   if (!open) return;
   view.value = "files";
@@ -957,11 +976,11 @@ async function download(e: ShareEntry) {
             </div>
           </div>
           <div v-if="expandedEventId === event.eventId" class="ml-9 mt-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] p-2">
-            <div v-if="entriesLoadingId === event.eventId" class="flex items-center gap-2 text-caption text-[var(--gosslan-text-2)]">
+            <div v-if="entriesLoading[event.eventId]" class="flex items-center gap-2 text-caption text-[var(--gosslan-text-2)]">
               <Spinner size-class="h-3 w-3" decorative />
               {{ t("share.loading") }}
             </div>
-            <div v-else-if="entriesError" class="text-caption text-[var(--gosslan-danger-ink)]" role="alert">{{ entriesError }}</div>
+            <div v-else-if="entriesErrors[event.eventId]" class="text-caption text-[var(--gosslan-danger-ink)]" role="alert">{{ entriesErrors[event.eventId] }}</div>
             <ul v-else-if="historyEntries[event.eventId]?.length" class="max-h-44 space-y-0.5 overflow-auto">
               <li v-for="item in historyEntries[event.eventId]" :key="item.path" class="flex items-center justify-between gap-3 rounded-[var(--gosslan-radius-sm)] px-1.5 py-0.5 text-caption">
                 <span class="flex min-w-0 items-center gap-1.5">

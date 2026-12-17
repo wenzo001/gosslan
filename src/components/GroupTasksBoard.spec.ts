@@ -544,7 +544,9 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     expect(action.text()).toContain(t("todo.completeTask"));
     await action.trigger("click");
     await flushPromises();
-    expect(chatState.updateTodo.mock.calls[0][2]).toMatchObject({ action: "complete" });
+    // 旧版任务没有责任模型动作：必须走 status patch，action="complete" 会被后端拒绝。
+    expect(chatState.updateTodo.mock.calls[0][2]).toMatchObject({ status: "done" });
+    expect(chatState.updateTodo.mock.calls[0][2]).not.toHaveProperty("action");
     w.unmount();
   });
 

@@ -87,10 +87,28 @@ test("F11-6 Ack 局部补丁 + ChatWindow 稳定派生列表", () => {
   assert.match(store, /patchMessageInConvLocal\(messages\.value, convIdOfMessage\(msgId\)/);
   const chat = read("src/components/ChatWindow.vue");
   assert.match(chat, /reconcileRenderedMessages\(messages\.value, source/);
-  assert.match(chat, /immediate: true, flush: "sync", deep: true/);
+  assert.match(chat, /chat\.messagesRevision/);
+  assert.match(chat, /immediate: true, flush: "sync" \}/);
+  assert.doesNotMatch(chat, /deep:\s*true/);
   assert.ok(!/const messages = computed\(\(\) =>[\s\S]*?\.filter\(\(m\) => isRenderedInTimeline/.test(chat));
+  assert.match(store, /if \(found\) messagesRevision\.value \+= 1;/);
+  // 所有原地改消息字段的路径（failed / cancelled / message-status-changed）都必须递增版本号，
+  // 否则去掉 deep 监听后那些气泡状态不会再刷新。
+  assert.equal(
+    (store.match(/messagesRevision\.value \+= 1/g) ?? []).length,
+    4,
+    "messagesRevision 递增点必须覆盖 Ack / 取消 / 失败 / 状态变更四处",
+  );
+  const courses = [
+    /const changed = markFailureInCache\(messages\.value, p\.msg_id, p\.fail_code\);\s*if \(changed > 0\) messagesRevision\.value \+= 1;/,
+    /const changed = markStatusInCache\(messages\.value, msgId, status\);\s*if \(changed > 0\) messagesRevision\.value \+= 1;/,
+    /const changed = markStatusInCache\(\s*messages\.value,\s*transferFailureMsgIds\(transferId\),\s*"cancelled",\s*\);\s*if \(changed > 0\) \{\s*messagesRevision\.value \+= 1;/,
+  ];
+  for (const re of courses) assert.match(store, re, "原地状态修改后缺 messagesRevision 递增");
   const gutted = store.replace("patchMessageInConvLocal(messages.value", "patchMessageInConv(messages.value");
   assert.ok(!/patchMessageInConvLocal\(messages\.value/.test(gutted), "反例：Ack 退回整表替换必须检出");
+  const noBump = store.replaceAll("if (changed > 0) messagesRevision.value += 1;", "");
+  assert.equal((noBump.match(/messagesRevision\.value \+= 1/g) ?? []).length, 2, "反例：漏递增必须被计数检出");
 });
 
 test("F11-8 浏览器专用挂载器也装配共享 Query 插件", () => {

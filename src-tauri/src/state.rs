@@ -424,6 +424,9 @@ pub struct IncomingMessage<'a> {
     /// B5：传输来源标签（\`live\` / \`backfill\`）；缺省（旧发送方/无来源位）时不写这个键。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<&'static str>,
+    /// 原始发送时间（发送方 ts；只随本次事件传递，不落库）；用于 backfill 陈旧事件过滤。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_ts: Option<i64>,
 }
 
 /// B5：`message-received` 的投递来源标记（**只随本机事件传递**，不落库、不进协议/加密载荷）。
@@ -438,6 +441,9 @@ pub struct DeliveredMessageEvent<'a> {
     #[serde(flatten)]
     pub record: &'a MessageRecord,
     pub delivery: &'static str,
+    /// 原始发送时间（发送方 ts；仅入站事件携带）；本机即时事件为 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_ts: Option<i64>,
 }
 
 /// 一条收藏（与前端一致）。
@@ -1635,6 +1641,9 @@ pub struct AppState {
     pub cache_clean_started: AtomicBool,
     /// 主窗口前端心跳（Unix 毫秒；0 = 还没发过）。
     pub ui_heartbeat_ms: std::sync::atomic::AtomicI64,
+    /// 主窗口被关窗回收后重建的代数（每次重建 +1），看门狗据此为新 WebView
+    /// 重新等待首拍并在长期无心跳时报警，不会因为进程启动期的一次性检查已消费而失明。
+    pub ui_main_generation: std::sync::atomic::AtomicU64,
     /// 前端**最后一次已知**在途的 IPC 操作名（看门狗写卡死现场用）。
     /// 心跳带 `None` 时不清空：那一刻没有命令在飞，不代表我们不想知道上一步是什么。
     pub ui_current_op: Mutex<Option<String>>,
@@ -2960,6 +2969,7 @@ impl AppState {
             db_hold_note: Mutex::new(None),
             cache_clean_started: AtomicBool::new(false),
             ui_heartbeat_ms: std::sync::atomic::AtomicI64::new(0),
+            ui_main_generation: std::sync::atomic::AtomicU64::new(0),
             ui_current_op: Mutex::new(None),
             ui_current_op_at: std::sync::atomic::AtomicI64::new(0),
             ui_heartbeat_active: AtomicBool::new(false),
@@ -3854,6 +3864,7 @@ mod tests {
             let v = serde_json::to_value(DeliveredMessageEvent {
                 record: &rec,
                 delivery,
+                origin_ts: None,
             })
             .unwrap();
             assert_eq!(v.get("msg_id").and_then(|x| x.as_str()), Some("m2"));
@@ -3951,6 +3962,7 @@ mod tests {
         let ids = vec!["dev-b".to_string()];
         let with: serde_json::Value = serde_json::to_value(IncomingMessage {
             delivery: None,
+            origin_ts: None,
             record: &rec,
             mention_ids: Some(&ids),
             mention_targets: None,
@@ -3967,6 +3979,7 @@ mod tests {
         // 键在不在不该靠序列化器的默认行为猜。
         let none: serde_json::Value = serde_json::to_value(IncomingMessage {
             delivery: None,
+            origin_ts: None,
             record: &rec,
             mention_ids: None,
             mention_targets: None,

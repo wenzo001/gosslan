@@ -806,6 +806,12 @@ function rowActionOf(x: TodoItem) {
 function runRowAction(x: TodoItem) {
   const a = rowActionOf(x);
   if (!a) return;
+  // 旧版任务没有责任模型动作：行内「完成任务」走普通 status patch，
+  // 不能把 action="complete" 发给后端（会被 apply_todo_action 的 v2 门拒绝）。
+  if (x.model !== "v2" && a.action === "complete") {
+    void setStatus(x, "done");
+    return;
+  }
   if (a.action === "decide") {
     requestActionFor(x, "decide");
     return;
@@ -1647,6 +1653,24 @@ const draftRoleLocked = computed(() => {
   const s = draftStageNow.value;
   return s === "done" || s === "closed";
 });
+/**
+ * 验收人字段的额外锁定：后端禁止非创建者/管理员把仍在群里的验收人移除
+ * （防止绕过验收闭环）。当前合同里若还有在群验收人且当前用户无权移除，
+ * 表单就不能提供一个点了必被拒的下拉。
+ */
+const draftReviewerRemovalRestricted = computed(() => {
+  const cur = draftCurrent.value;
+  if (!cur) return false;
+  // 群资料未加载时无法判断验收人是否仍在群：先不锁定，加载完再按真实名册收紧。
+  if (!group.value) return false;
+  const hasActiveReviewer = cur.reviewerIds.some((id) => groupMembers.value.includes(id));
+  if (!hasActiveReviewer) return false;
+  const me = myId.value;
+  return !me || !(cur.creator === me || isGroupAdmin.value);
+});
+const draftReviewerLocked = computed(
+  () => draftRoleLocked.value || draftReviewerRemovalRestricted.value,
+);
 const draftDueLocked = computed(() => {
   const cur = draftCurrent.value;
   const s = draftStageNow.value;
@@ -3318,7 +3342,7 @@ onBeforeUnmount(() => {
           :current="reviewerPickCurrent"
           current-class="bg-[var(--gosslan-hover)] text-[var(--gosslan-text)]"
           :options="reviewerPickOptions"
-          :disabled="draftRoleLocked"
+          :disabled="draftReviewerLocked"
           @update:model-value="setDraftReviewer"
         />
         <TodoAttrDateField
@@ -3329,6 +3353,9 @@ onBeforeUnmount(() => {
         />
         <p v-if="draftRoleLocked" class="text-caption text-[var(--gosslan-text-2)]">
           {{ t(draftRoleLockedHintKey) }}
+        </p>
+        <p v-else-if="draftReviewerLocked" class="text-caption text-[var(--gosslan-text-2)]">
+          {{ t("todo.reviewerLockedActive") }}
         </p>
         <p v-else-if="draftDueLocked" class="text-caption text-[var(--gosslan-text-2)]">
           {{ t(draftDueLockedHintKey) }}

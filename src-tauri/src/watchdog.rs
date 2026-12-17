@@ -420,6 +420,11 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
     // 启动时刻与"60 s 仍无心跳"的一次性检查（见 [`BOOT_HEARTBEAT_GRACE_MS`]）。
     let boot_at = now_ms();
     let mut boot_checked = false;
+    // 主窗口重建后的“无心跳”观察窗：与进程启动期的 boot 检查分开，避免启动检查
+    // 已消费后新 WebView 在首拍前挂死永远无人发现。
+    let mut seen_ui_generation = state.ui_main_generation.load(Ordering::SeqCst);
+    let mut recreate_grace_at: Option<i64> = None;
+    let mut recreate_no_hb_noted = false;
     // reload 之后的 verify 窗口。
     let mut verify: Option<Verify> = None;
     // 已经请求过进程重启 ⇒ 不再重复动作（进程正在退出）。
@@ -516,6 +521,16 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
             recover_episode = None;
             hb_floor = now;
         }
+        let ui_generation = state.ui_main_generation.load(Ordering::SeqCst);
+        if ui_generation != seen_ui_generation {
+            seen_ui_generation = ui_generation;
+            recreate_grace_at = Some(now);
+            recreate_no_hb_noted = false;
+        }
+        if ui_reclaimed {
+            recreate_grace_at = None;
+            recreate_no_hb_noted = false;
+        }
 
         // ---- 启动 60 s 仍无任何心跳 ⇒ 渲染层从开机起就是死的（只提示，不动作）----
         if !boot_checked && now - boot_at >= BOOT_HEARTBEAT_GRACE_MS {
@@ -572,6 +587,28 @@ fn run<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Arc<crate::state::App
 
         // ---- 渲染层心跳：只有它发过至少一次才判（启动早期 hb=0）----
         let hb = state.ui_heartbeat_ms.load(Ordering::SeqCst);
+        if hb > 0 {
+            recreate_grace_at = None;
+            recreate_no_hb_noted = false;
+        } else if let Some(started) = recreate_grace_at {
+            if !ui_reclaimed && !recreate_no_hb_noted && now - started >= BOOT_HEARTBEAT_GRACE_MS {
+                recreate_no_hb_noted = true;
+                if autorecover_enabled {
+                    crate::logging::crash_note(&format!(
+                        ">>> code=UI_AUTO_RECOVER_FAILED reason=no_heartbeat_after_window_recreate \
+                         waited_ms={BOOT_HEARTBEAT_GRACE_MS}"
+                    ));
+                    let _ = crate::notifications::show_if_enabled(
+                        &state,
+                        "Gosslan 界面仍无响应",
+                        "请从状态栏菜单点击「重启」恢复。",
+                    );
+                    #[cfg(desktop)]
+                    crate::tray::set_watchdog_tooltip(&app, Some("界面无响应，可从状态栏重启"));
+                    set_recovery_notice(&state, "suggest_restart", BOOT_HEARTBEAT_GRACE_MS, 0);
+                }
+            }
+        }
         let active = state.ui_heartbeat_active.load(Ordering::SeqCst);
         // 当前心跳周期随低内存档位变化：所有阈值都按它推导，不能写死 3 s/10 s。
         let hb_interval = crate::mem_shed::heartbeat_interval_ms();

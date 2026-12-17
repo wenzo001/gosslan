@@ -1667,6 +1667,7 @@ export const zhCN: MessageDict = {
   "todo.legacyResponsibility": "旧版任务：责任待确认",
   "todo.legacyEditHint": "旧版任务不参与责任模型（负责人/验收人/截止日从新建任务开始生效）",
   "todo.roleLockedTerminal": "任务已结束：负责人和验收人不可修改（可重新打开后再调整）",
+  "todo.reviewerLockedActive": "只有发起人、群主或管理员可以移除仍在群里的验收人",
   "todo.dueLockedTerminal": "任务已结束：截止日期不可修改",
   "todo.dueLockedActive": "待验收/待决策期间不能改截止日期：待决策请用「处理决定」，待验收请先退回或通过",
   "todo.alreadyDeleted": "任务已被删除，本次修改没有保存",

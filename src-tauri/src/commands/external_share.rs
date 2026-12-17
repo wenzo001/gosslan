@@ -188,6 +188,18 @@ pub fn spawn_share_link(app: tauri::AppHandle, raw: String) {
     tauri::async_runtime::spawn(async move {
         if let Err(e) = begin_share(&app, &raw).await {
             eprintln!("[share] 分享入口处理失败：{e}");
+            // 主窗口可能已被关窗回收：先唤起（坏了就重建）；重建期间事件会丢，
+            // 暂存错误给前端就绪后补 toast，不能只 emit 给空气。
+            #[cfg(desktop)]
+            {
+                let recreated = crate::tray::show_main_window(&app);
+                if recreated {
+                    crate::pending_ui::queue_share_error(&e);
+                } else {
+                    let _ = app.emit("share-error", &e);
+                }
+            }
+            #[cfg(not(desktop))]
             let _ = app.emit("share-error", &e);
         }
     });

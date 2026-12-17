@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::menu::{Menu, SubmenuBuilder};
+use tauri::menu::{Menu, MenuItem, SubmenuBuilder};
 use tauri::webview::{DownloadEvent, NewWindowResponse, PermissionResponse};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -617,13 +617,46 @@ pub fn link_menu_accelerator(id: &str) -> Option<&'static str> {
     }
 }
 
-/// 单条导航菜单项（Windows/Linux 窗口菜单与 macOS 应用菜单共用，带标准快捷键）。
+/// 单条导航菜单项（Windows/Linux 的链接窗口本地菜单用：始终带标准快捷键）。
 pub fn link_menu_item(
     app: &AppHandle,
     id: &str,
     label: &str,
-) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
-    tauri::menu::MenuItem::with_id(app, id, label, true, link_menu_accelerator(id))
+) -> tauri::Result<MenuItem<tauri::Wry>> {
+    MenuItem::with_id(app, id, label, true, link_menu_accelerator(id))
+}
+
+/// macOS 应用级菜单里的链接菜单项：只有链接窗口聚焦（`active=true`）时才启用并注册
+/// 标准快捷键；否则禁用且不注册任何 accelerator。菜单重建由 `menu::set_link_menu_active`
+/// 负责（`set_accelerator(None)` 在 macOS 上不会真正清掉旧 key equivalent）。
+#[cfg(target_os = "macos")]
+pub fn link_menu_global_item(
+    app: &AppHandle,
+    id: &str,
+    label: &str,
+    active: bool,
+) -> tauri::Result<MenuItem<tauri::Wry>> {
+    let accelerator: Option<&'static str> = if active {
+        link_menu_accelerator(id)
+    } else {
+        None
+    };
+    MenuItem::with_id(app, id, label, active, accelerator)
+}
+
+/// 仅在链接窗口聚焦时启用 macOS 应用菜单里的导航项并注册快捷键；失焦/销毁时重建菜单。
+/// 主窗口、设置窗口等聚焦时链接项保持禁用且无快捷键，因此不会抢占 Cmd/Ctrl+[ 等按键。
+pub fn set_link_menu_active(app: &AppHandle, active: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(error) = crate::menu::set_link_menu_active(app, active) {
+            log_error(app, "LINK_MENU_STATE_FAILED", &error.to_string());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, active);
+    }
 }
 
 pub fn build_menu(app: &AppHandle, zh: bool) -> tauri::Result<Menu<tauri::Wry>> {
@@ -1027,8 +1060,33 @@ mod tests {
         }
         let menu = include_str!("menu.rs");
         assert!(menu.contains("link_menu_labels(matches!(lang, UiLang::Zh))"));
-        assert!(menu.contains("link_menu_item(app, id, label)"));
+        assert!(menu.contains("link_menu_global_item(app, id, label, link_active)"));
         assert!(menu.contains("handle_menu_action(app, event.id().as_ref())"));
+        assert!(
+            menu.contains("LINK_MENU_ACTIVE.load(Ordering::Acquire)"),
+            "链接菜单快捷键必须由焦点状态决定是否注册"
+        );
+        assert!(
+            menu.contains("pub fn set_link_menu_active("),
+            "焦点变化必须重建应用菜单，不能依赖 set_accelerator(None) 清快捷键"
+        );
+        let prod_module = &module[..module.find("mod tests {").unwrap_or(module.len())];
+        assert!(
+            !prod_module.contains("item.set_accelerator("),
+            "macOS/muda 的 set_accelerator(None) 不会清除旧快捷键，禁止走这条假清除路径"
+        );
+        assert!(
+            logs.contains("WindowEvent::Focused(focused)"),
+            "链接窗口必须按聚焦状态启停菜单快捷键"
+        );
+        assert!(
+            logs.contains("link_window::set_link_menu_active(&focus_app"),
+            "聚焦事件必须驱动菜单项启用/禁用"
+        );
+        assert!(
+            include_str!("external_link_window.rs").contains("set_link_menu_active"),
+            "必须提供动态菜单状态切换函数"
+        );
         let fixture = include_str!("../tests/fixtures/external-link-window.html");
         for anchor in [
             "id=\"share\"",

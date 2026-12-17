@@ -55,14 +55,23 @@ function applyPrompt(p: DeviceAuthPrompt) {
 
 // 订阅与定时器都交给 initScope 成对拆除（判据 ㊷：不许手工卸载句柄）。
 const scope = createInitScope();
+let livePromptSeq = 0;
 onMounted(() => {
-  void api.onDeviceAuthRequest((p) => applyPrompt(p)).then((un) => scope.onDispose(un));
+  void api
+    .onDeviceAuthRequest((p) => {
+      livePromptSeq += 1;
+      applyPrompt(p);
+    })
+    .then((un) => scope.onDispose(un));
   // 冷启动 / 关窗回收主窗口后由深链重建：`device-auth-request` 事件可能发在页面注册监听
   // 之前而丢失（后端已入队）⇒ 挂载后补拉当前仍有效的待确认事务。
+  // 若补拉响应回来前已有实时新事务到达，旧的补拉结果必须丢弃，不能覆盖新事务。
+  const snapshotSeq = livePromptSeq;
   void api
     .deviceAuthGetAnyPending()
     .then((p) => {
-      if (p) applyPrompt(p);
+      if (!p || livePromptSeq !== snapshotSeq) return;
+      applyPrompt(p);
     })
     .catch(() => {
       /* 补拉失败不影响实时事件；没有待确认事务是常态 */

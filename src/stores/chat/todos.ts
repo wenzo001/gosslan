@@ -178,15 +178,27 @@ export function createTodosModule(ctx: ChatContext) {
       const gid = cid.startsWith("group:") ? cid.slice("group:".length) : cid;
       const grp = groupsById.get(gid);
       const memberCanTake = !!grp && (grp.members ?? []).includes(myId);
-      const n = openTodosForMe(foldTodos(list), myId, Date.now(), { memberCanTake }).length;
+      const adminCanDecide =
+        !!grp && (grp.creator === myId || (grp.admins ?? []).includes(myId));
+      const n = openTodosForMe(foldTodos(list), myId, Date.now(), {
+        memberCanTake,
+        adminCanDecide,
+      }).length;
       if (n > 0) next[cid] = n;
     }
     openTodoByConv.value = next;
   }
 
-  // 群列表/成员变化时重算蓝徽标（v2 待接手口径依赖成员关系；沿用 150ms 尾沿合并）。
+  // 群列表/成员/管理员变化时重算蓝徽标（v2 待接手/待决策口径依赖成员与管理员关系；
+  // 沿用 150ms 尾沿合并）。
   watch(
-    () => groups.value.map((g) => `${g.id}:${(g.members ?? []).join(",")}`).join("|"),
+    () =>
+      groups.value
+        .map(
+          (g) =>
+            `${g.id}:${g.creator}:${(g.members ?? []).join(",")}:${(g.admins ?? []).join(",")}`,
+        )
+        .join("|"),
     () => {
       if (myDeviceId.value) refreshOpenTodos();
     },

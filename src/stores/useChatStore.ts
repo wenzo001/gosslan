@@ -235,6 +235,11 @@ export const useChatStore = defineStore("chat", () => {
    */
   const updaterStatus = ref<UpdaterStatus | null>(null);
   const messages = ref<Record<string, MessageRecord[]>>({});
+  /**
+   * 消息列表的显式版本号：只有 Ack 走 `patchMessageInConvLocal` 原地替换行，数组/对象引用
+   * 都不变；递增它让 ChatWindow 用浅层 watcher 收到通知，不再 deep 遍历整个消息数组。
+   */
+  const messagesRevision = ref(0);
   /** msg_id → 显式代码语言；见 `ChatState.renderLangs` 的说明。 */
   const renderLangs = ref<Record<string, string>>({});
   /**
@@ -700,6 +705,7 @@ export const useChatStore = defineStore("chat", () => {
           status: furthestStatus(m.status, "delivered"),
         }));
         const found = hit !== null;
+        if (found) messagesRevision.value += 1;
         // Ack 先于乐观→真实替换到达（store 里找不到 real msg_id）：
         // 暂存 Ack，send() 拿到真实记录后立即消费。
         if (!found) {
@@ -768,7 +774,10 @@ export const useChatStore = defineStore("chat", () => {
           transferFailureMsgIds(transferId),
           "cancelled",
         );
-        if (changed > 0) app.toast(t("msg.canceled"), "info");
+        if (changed > 0) {
+          messagesRevision.value += 1;
+          app.toast(t("msg.canceled"), "info");
+        }
         void refreshTransfers();
       },
       onMessageFailed: (p) => {
@@ -780,7 +789,8 @@ export const useChatStore = defineStore("chat", () => {
         //
         // 5.16.91：载荷多了 `fail_code` ⇒ 连原因一起盖。只盖 status 也能"看起来对"，
         // 但气泡会退回"发送失败"这句没有信息量的话，直到重启后回库读 —— 而码明明就在事件里。
-        markFailureInCache(messages.value, p.msg_id, p.fail_code);
+        const changed = markFailureInCache(messages.value, p.msg_id, p.fail_code);
+        if (changed > 0) messagesRevision.value += 1;
         // J2-4（旅程走查 2026-11-20）：cancelled 一直有 toast，失败终态却只能靠
         // 气泡上的红叹号被动发现 —— 用户离开屏幕就什么都不知道。原因与气泡 tooltip
         // 走同一个家（`fileFailReasonText`），没码回落通用文案，绝不念裸码。
@@ -809,7 +819,8 @@ export const useChatStore = defineStore("chat", () => {
           // 后台会话里一直不更新（重发入口判据 `status === "failed"` 也跟着失真）。
           // 直接盖是安全的：载荷就是库里那一份的值，事件按写库顺序到达，后到的事件
           // 带更新的值；`markStatusInCache` 幂等（相同状态跳过）。
-          markStatusInCache(messages.value, msgId, status);
+          const changed = markStatusInCache(messages.value, msgId, status);
+          if (changed > 0) messagesRevision.value += 1;
           return;
         }
         // 不带结论（群文件聚合台账 / done 闸门 / 写库失败那一族）：真相不是单一状态，
@@ -918,6 +929,17 @@ export const useChatStore = defineStore("chat", () => {
         const actions = new Set(pending.appActions ?? []);
         for (const action of Object.values(APP_ACTION)) {
           if (actions.has(action)) emitAction(action);
+        }
+        if (pending.deviceAuthAutoApproved) {
+          app.toast(
+            t("deviceAuth.autoApproved", {
+              name: pending.deviceAuthAutoApproved.display_name,
+            }),
+            "success",
+          );
+        }
+        for (const err of pending.shareErrors ?? []) {
+          app.toastError(err, t("shareToChat.openFail"));
         }
       } catch (e) {
         console.error("[chat] 恢复关窗期间待处理意图失败", e);
@@ -1089,6 +1111,7 @@ export const useChatStore = defineStore("chat", () => {
     operations,
     liveOperationCount,
     messages,
+    messagesRevision,
     renderLangs,
     groupDeliveries,
     refreshGroupDeliveries,

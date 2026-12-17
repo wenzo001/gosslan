@@ -337,5 +337,5 @@ pub fn insert_system_message(state: &AppState, conv_id: &str, text: &str) {
         );
     }
     drop(dbc);
-    let _ = state.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE });
+    let _ = state.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE, origin_ts: None });
 }

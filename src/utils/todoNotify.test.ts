@@ -90,6 +90,25 @@ test("事件收件人矩阵：责任变化给相关人，普通协作人不被�
     ["alice", "bob", "carol", "dave"],
     "改派：新旧验收人都算相关人",
   );
+  // 改期与移出协作人/替换验收人同批保存时，被移出的旧成员也不能漏通知。
+  const dueChanged = item("due_changed", { reviewerIds: ["carol"] });
+  dueChanged.event = {
+    ...dueChanged.event!,
+    prevAssignees: ["bob", "dave"],
+    prevReviewerIds: ["erin"],
+  };
+  assert.deepEqual(
+    [...todoEventRecipients(dueChanged)].sort(),
+    ["alice", "bob", "carol", "dave", "erin"],
+    "改期：旧协作人/旧验收人也是收件人",
+  );
+  const reviewReplaced = item("review_requested", { reviewerIds: ["carol"] });
+  reviewReplaced.event = { ...reviewReplaced.event!, prevReviewerIds: ["erin"] };
+  assert.deepEqual(
+    [...todoEventRecipients(reviewReplaced)].sort(),
+    ["carol"],
+    "换验收人：只通知新验收人；旧验收人不收到「等你验收」文案",
+  );
   // 没有事件 ⇒ 没有人（旧客户端委托给终态兜底）
   assert.equal(todoEventRecipients(item(null)).size, 0);
 });

@@ -23,6 +23,25 @@ import {
 
 /** 记录当前实际生效的档位（跨窗口同步/步进都读它，不重复解析存储）。 */
 let current: UiScalePercent | null = null;
+const uiScaleListeners = new Set<(percent: UiScalePercent) => void>();
+
+/** 界面缩放实际生效档位变化（本窗口快捷键/设置/恢复默认/跨窗口 storage 事件都会通知）。 */
+export function onUiScaleChanged(listener: (percent: UiScalePercent) => void): () => void {
+  uiScaleListeners.add(listener);
+  return () => {
+    uiScaleListeners.delete(listener);
+  };
+}
+
+function notifyUiScaleChanged(percent: UiScalePercent) {
+  for (const listener of [...uiScaleListeners]) {
+    try {
+      listener(percent);
+    } catch {
+      // 单个订阅者异常不能阻断缩放应用或其它订阅者。
+    }
+  }
+}
 
 function supported(): boolean {
   return uiScaleSupported({ mobile: isMobilePlatform });
@@ -53,9 +72,11 @@ export async function applyUiScalePercent(percent: UiScalePercent): Promise<void
   if (!supported()) {
     current = percent;
     clearCssZoom();
+    notifyUiScaleChanged(percent);
     return;
   }
   current = percent;
+  notifyUiScaleChanged(percent);
   const factor = uiScaleFactor(percent);
   try {
     await getCurrentWebview().setZoom(factor);

@@ -18,6 +18,7 @@
 //! 随后由前端在启动完成、以及每次切换语言时调用 `set_ui_language` 推送解析后的 locale 重建。
 //! 这属于启动期的一次轻量调用，不阻塞渲染（前端 fire-and-forget）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tauri::{
@@ -99,6 +100,10 @@ fn labels(lang: UiLang) -> Labels {
 /// 已经从持久化偏好推出过一次的语言（仅初始值，供 `initial_lang` 使用）。
 /// 用 `Mutex<Option<..>>` 而不是 `OnceLock`：语言可以来回切换，需要记录"当前生效值"。
 static APPLIED: Mutex<Option<UiLang>> = Mutex::new(None);
+
+/// 链接窗口是否聚焦。只有为 true 时应用菜单里的链接导航项才启用并带快捷键；
+/// 切换时重建菜单，因为 macOS 的 `set_accelerator(None)` 不会清除已有 key equivalent。
+static LINK_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 启动时的初始菜单语言：只认**显式**偏好（`zh-CN` / `en-US`）。
 ///
@@ -192,10 +197,13 @@ fn build(app: &AppHandle, lang: UiLang) -> tauri::Result<Menu<tauri::Wry>> {
             Some("CmdOrCtrl+W"),
         )?);
     // macOS 的菜单是应用级的，不能像 Windows/Linux 那样只挂在外链窗。把同一组
-    // 基础导航动作放进 Window 菜单，由外链窗模块仅在当前聚焦窗为 link 时执行。
+    // 基础导航动作放进 Window 菜单；初始禁用且不挂快捷键，链接窗聚焦时由
+    // `external_link_window::set_link_menu_active` 动态启用并注册快捷键，
+    // 避免吞掉主窗口/设置窗口的 Cmd/Ctrl+[ 返回等快捷键。
     window_menu = window_menu.separator();
+    let link_active = LINK_MENU_ACTIVE.load(Ordering::Acquire);
     for (id, label) in link_labels {
-        let item = crate::external_link_window::link_menu_item(app, id, label)?;
+        let item = crate::external_link_window::link_menu_global_item(app, id, label, link_active)?;
         window_menu = window_menu.item(&item);
     }
     let window_menu = window_menu
@@ -311,6 +319,34 @@ pub fn apply(app: &AppHandle, lang: UiLang) -> tauri::Result<()> {
     }
     let menu = build(app, lang)?;
     app.set_menu(menu)?;
+    Ok(())
+}
+
+/// 链接窗口焦点变化时重建应用菜单，按 active 决定链接导航项是否启用并注册快捷键。
+/// 不依赖 `MenuItem::set_accelerator(None)`：macOS/muda 在 None 时是 no-op，旧快捷键会残留。
+pub fn set_link_menu_active(app: &AppHandle, active: bool) -> tauri::Result<()> {
+    let previous = LINK_MENU_ACTIVE.swap(active, Ordering::AcqRel);
+    if previous == active {
+        return Ok(());
+    }
+    let lang = {
+        let cur = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(lang) = *cur else {
+            return Ok(());
+        };
+        lang
+    };
+    let menu = match build(app, lang) {
+        Ok(menu) => menu,
+        Err(error) => {
+            LINK_MENU_ACTIVE.store(previous, Ordering::Release);
+            return Err(error);
+        }
+    };
+    if let Err(error) = app.set_menu(menu) {
+        LINK_MENU_ACTIVE.store(previous, Ordering::Release);
+        return Err(error);
+    }
     Ok(())
 }
 

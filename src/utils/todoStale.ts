@@ -8,12 +8,27 @@ export type MessageDelivery = "live" | "backfill";
 
 export interface StaleTodoEventInput {
   recvTs: number;
+  /** 发送方原始时间（入站事件携带）；缺省时回退 recvTs（旧后端兼容）。 */
+  originTs?: number | null;
   localNow: number;
   delivery?: MessageDelivery | null;
   maxAgeMs: number;
 }
 
-export function isStaleTodoEvent({ recvTs, localNow: now, delivery, maxAgeMs }: StaleTodoEventInput): boolean {
+export function isStaleTodoEvent({
+  recvTs,
+  originTs,
+  localNow: now,
+  delivery,
+  maxAgeMs,
+}: StaleTodoEventInput): boolean {
   if (delivery === "live") return false;
-  return now - recvTs > maxAgeMs;
+  const refTs =
+    delivery === "backfill" &&
+    typeof originTs === "number" &&
+    Number.isFinite(originTs) &&
+    originTs > 0
+      ? originTs
+      : recvTs;
+  return now - refTs > maxAgeMs;
 }

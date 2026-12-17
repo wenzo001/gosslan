@@ -1019,6 +1019,29 @@ test("徽标只数「与我相关且还活着」：完成与归档都排掉，�
   );
 });
 
+test("管理员能处理的阻塞任务也进会话徽标（与「我的任务」待决策桶同口径）", () => {
+  const blocked = todoFixture({
+    todoId: "blocked",
+    assignees: ["x"],
+    creator: "x",
+    ownerId: "y",
+    model: "v2",
+    event: {
+      actionId: "act-1",
+      type: "blocked",
+      note: "等决定",
+      prevOwnerId: "y",
+      prevAssignees: ["x"],
+      prevReviewerIds: [],
+    },
+  });
+  assert.deepEqual(openTodosForMe([blocked], "admin"), [], "未声明管理员身份时不算");
+  assert.deepEqual(
+    openTodosForMe([blocked], "admin", Date.now(), { adminCanDecide: true }).map((t) => t.todoId),
+    ["blocked"],
+  );
+});
+
 test("归档优先于状态：未完成但已归档的任务也不进徽标（用户说的「除了归档」）", () => {
   const items = [todoFixture({ todoId: "z", assignees: ["me"], status: "doing", archived: true })];
   assert.deepEqual(openTodosForMe(items, "me"), []);

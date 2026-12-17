@@ -59,6 +59,8 @@ test("单条消息列：可程序化聚焦 + 有 msg_id 钩子 + 可见焦点环
   assert.ok(messageItem.includes('tabindex="-1"'), "消息列必须可程序化聚焦（-1，不占 Tab 顺序）");
 
   assert.ok(styleCss.includes(".msg-stack:focus-visible"), "消息列缺少焦点环");
+  assert.ok(messageItem.includes(':data-msg-tip-id="message.msg_id"'), "提示行也必须有可聚焦钩子");
+  assert.ok(styleCss.includes(".msg-tip:focus-visible"), "提示行缺少焦点环");
   const focusRule = styleCss.slice(styleCss.indexOf(".msg-stack:focus-visible"));
   assert.ok(focusRule.includes("var(--gosslan-focus-ring)"), "焦点环必须用全局 focus-ring token");
   assert.ok(styleCss.includes(".msg-region:focus-visible"), "消息区（Esc 退回态）也要有可见焦点");

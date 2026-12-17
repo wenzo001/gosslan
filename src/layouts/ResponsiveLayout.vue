@@ -974,8 +974,11 @@ function onResizeEnd() {
  * Windows/Linux 窄窗仍保留自绘标题栏（z-[85]），而覆盖层是 z-[60] 的 fixed inset-0，
  * 不让开的话标题栏会压住覆盖层头部与返回键。Android/iOS/macOS 移动布局没有标题栏，让位为 0。
  */
+const mobileHidesTitleBar = computed(
+  () => app.isMobile && (isAndroid || isIOS || isMac),
+);
 const mobileOverlayTop = computed(() =>
-  app.isMobile && !(isAndroid || isIOS || isMac) ? "var(--gosslan-title-h)" : "0px",
+  app.isMobile && !mobileHidesTitleBar.value ? "var(--gosslan-title-h)" : "0px",
 );
 </script>
 
@@ -993,8 +996,9 @@ const mobileOverlayTop = computed(() =>
       : 'h-screen ring-1 ring-inset ring-[var(--gosslan-window-ring)]'"
     :style="{ '--gosslan-mobile-overlay-top': mobileOverlayTop }"
   >
-    <!-- 移动端顶部安全区：大圆角/刘海屏下为状态栏留出空间，避免搜索框顶到屏幕外框 -->
-    <div v-if="app.isMobile" class="safe-top shrink-0"></div>
+    <!-- 移动端顶部安全区：只有不显示自绘标题栏的平台/布局（Android/iOS/macOS 移动档）
+         才需要让出系统状态栏；Windows/Linux 窄窗仍保留自绘 TitleBar，不能再叠 24px safe-top。 -->
+    <div v-if="mobileHidesTitleBar" class="safe-top shrink-0"></div>
 
     <!-- 顶部 caption：横贯整个窗口（盖在 rail + list + chat 三列之上），微信 4.0 顶部是整条浅灰拖拽条 -->
     <!--
@@ -1003,7 +1007,7 @@ const mobileOverlayTop = computed(() =>
       唯一可见入口（Alt+F4 不是可发现的操作）。macOS 窄窗仍按用户要求隐藏（三颗键交给 AppKit，
       进入移动布局时一并收起，2026-10-24）；Android/iOS 本来就没有标题栏。
     -->
-    <TitleBar :is-mobile="app.isMobile && (isAndroid || isIOS || isMac)">
+    <TitleBar :is-mobile="mobileHidesTitleBar">
       <!-- 主窗口标题栏右侧功能组（画板 DesktopChats）。辅助窗口不传插槽 ⇒ 完全保持原样。
            本人头像与在线点从 rail 移到这里：同一份身份状态只出现一次。 -->
       <template v-if="!app.isMobile" #right>

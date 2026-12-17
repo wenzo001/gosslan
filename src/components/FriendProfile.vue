@@ -214,16 +214,21 @@ function toggleSafetyVerified() {
   writeSafetyVerified(safeStorageBackend, trimSafetyVerified(cache) ?? cache);
 }
 
+let safetyRequestId = 0;
 watch(
   () => [props.friend.device_id, props.friend.isFriend] as const,
   async ([id, friend]) => {
+    const requestId = ++safetyRequestId;
     safetyNumber.value = null;
     safetyFailed.value = false;
     loadSafetyVerified(id);
     if (!friend || id === app.device?.device_id) return;
     try {
-      safetyNumber.value = await api.getSafetyNumber(id);
+      const next = await api.getSafetyNumber(id);
+      if (requestId !== safetyRequestId || props.friend.device_id !== id) return;
+      safetyNumber.value = next;
     } catch {
+      if (requestId !== safetyRequestId || props.friend.device_id !== id) return;
       safetyFailed.value = true;
     }
   },
@@ -242,10 +247,18 @@ async function copySafetyNumber() {
 }
 /** 中继跳数：与聊天头部那颗链路徽标**同一来源**（`get_conv_link`），不另造一份。 */
 const convLink = ref<LinkState | null>(null);
+let convLinkRequestId = 0;
 watch(
   () => [props.friend.device_id, props.friend.isFriend] as const,
   async ([id, friend]) => {
-    convLink.value = friend && id ? await api.getConvLink(id).catch(() => null) : null;
+    const requestId = ++convLinkRequestId;
+    if (!friend || !id) {
+      convLink.value = null;
+      return;
+    }
+    const next = await api.getConvLink(id).catch(() => null);
+    if (requestId !== convLinkRequestId || props.friend.device_id !== id) return;
+    convLink.value = next;
   },
   { immediate: true },
 );

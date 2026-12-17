@@ -540,7 +540,7 @@ pub(crate) async fn send_group_file_impl(
                 crate::logging::log_write_failure(&s.logger, "upsert_transfer", e);
             }
         }
-        let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE });
+        let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE, origin_ts: None });
     }
 
     // 可达成员：有 TCP link 且能拿到有效 X25519；读库失败按本轮不可达处理并留痕。

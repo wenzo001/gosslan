@@ -657,13 +657,43 @@ pub async fn handle_device_auth_link(app: &tauri::AppHandle, url: String) -> Res
         .await
         {
             Ok(outcome) => {
-                let _ = s.app.emit(
-                    "device-auth-auto-approved",
-                    &serde_json::json!({
-                        "display_name": outcome.display_name,
-                        "rp_origin": outcome.rp_origin,
-                    }),
-                );
+                // 自动批准不抢焦点：主窗还在时只 emit toast；只有它已被关窗回收（不存在）
+                // 才重建并把 toast 暂存给前端就绪后补发（新建 WebView 会丢实时事件）。
+                #[cfg(desktop)]
+                {
+                    let window_missing = s
+                        .app
+                        .get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
+                        .is_none();
+                    if window_missing && crate::tray::show_main_window(&s.app) {
+                        crate::pending_ui::queue_device_auth_auto_approved(
+                            &outcome.display_name,
+                            &outcome.rp_origin,
+                        );
+                    } else {
+                        let _ = s.app.emit(
+                            "device-auth-auto-approved",
+                            &serde_json::json!({
+                                "display_name": outcome.display_name,
+                                "rp_origin": outcome.rp_origin,
+                            }),
+                        );
+                    }
+                }
+                #[cfg(not(desktop))]
+                {
+                    if let Some(w) = s.app.get_webview_window(crate::WINDOW_MAIN) {
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                    let _ = s.app.emit(
+                        "device-auth-auto-approved",
+                        &serde_json::json!({
+                            "display_name": outcome.display_name,
+                            "rp_origin": outcome.rp_origin,
+                        }),
+                    );
+                }
                 // 返回值只被「粘贴入口」的 store.handleLink 用；auto_approved=true 让它不 setPending。
                 let mut p = prompt;
                 p.auto_approved = true;

@@ -107,7 +107,7 @@ async fn handle_messaging_arm(state: &Arc<AppState>, peer_id: &str, msg: Message
             to,
             kind,
             content,
-            ts: _ts,
+            ts: sender_ts,
             seq,
             lang,
             delivery_origin,
@@ -320,7 +320,11 @@ async fn handle_messaging_arm(state: &Arc<AppState>, peer_id: &str, msg: Message
                 };
                 let _ = state.app.emit(
                     "message-received",
-                    &crate::state::DeliveredMessageEvent { record: &out_rec, delivery: delivery_label },
+                    &crate::state::DeliveredMessageEvent {
+                        record: &out_rec,
+                        delivery: delivery_label,
+                        origin_ts: Some(sender_ts),
+                    },
                 );
                 // 代码消息的显式语言：先推进本机 LWW 表，再通知前端（顺序保证先消息后渲染）。
                 // 老发送方不带 lang ⇒ 归一化为 None ⇒ 什么都不做（接收端按内容自动识别）。

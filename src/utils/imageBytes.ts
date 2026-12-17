@@ -101,6 +101,38 @@ export function dataUrlBase64(url: string): string | null {
 }
 
 /**
+ * 把 data URL 直接还原成 `Blob`，**不经过 `fetch`**。
+ *
+ * 严格 CSP 的 `connect-src` 不含 `data:`，`fetch("data:...")` 会被 WebView 拒绝；
+ * HEIC 转换结果、旧消息里的 data URL 图片都走这里。输入不是合法 data URL 时返回 `null`。
+ */
+export function dataUrlToBlob(url: string): Blob | null {
+  if (!url.startsWith("data:")) return null;
+  const comma = url.indexOf(",");
+  if (comma < 0) return null;
+  const meta = url.slice(5, comma);
+  const payload = url.slice(comma + 1);
+  const parts = meta.split(";");
+  const mime = parts[0] || "application/octet-stream";
+  const isBase64 = parts.includes("base64");
+  try {
+    let bytes: Uint8Array;
+    if (isBase64) {
+      const binary = atob(payload);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    } else {
+      bytes = new TextEncoder().encode(decodeURIComponent(payload));
+    }
+    const buffer = new ArrayBuffer(bytes.length);
+    new Uint8Array(buffer).set(bytes);
+    return new Blob([buffer], { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 取图片字节并编码成 base64，供 `invoke("save_data_file", { base64Data })` 落盘。
  *
  * data URL 走零拷贝短路；其余（`blob:` / asset URL / http）才付一次 `fetch`。

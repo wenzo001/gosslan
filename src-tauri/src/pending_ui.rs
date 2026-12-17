@@ -14,6 +14,13 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
+/// 快捷设备授权自动批准后的用户提示（重建期间事件会丢，等前端就绪补 toast）。
+#[derive(Clone, Serialize)]
+pub struct PendingDeviceAuthAutoApproved {
+    pub display_name: String,
+    pub rp_origin: String,
+}
+
 /// 一条待补执行的意图。`appActions` 的值与前端 `APP_ACTION`（`src/utils/appActions.ts`）一致。
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +28,8 @@ pub struct PendingUiIntents {
     pub notification_clicks: Vec<crate::notifications::NotificationClick>,
     pub tray_open_unread: bool,
     pub app_actions: Vec<String>,
+    pub device_auth_auto_approved: Option<PendingDeviceAuthAutoApproved>,
+    pub share_errors: Vec<String>,
 }
 
 #[derive(Default)]
@@ -28,12 +37,16 @@ struct Pending {
     notification_clicks: Vec<crate::notifications::NotificationClick>,
     tray_open_unread: bool,
     app_actions: Vec<String>,
+    device_auth_auto_approved: Option<PendingDeviceAuthAutoApproved>,
+    share_errors: Vec<String>,
 }
 
 static PENDING: Mutex<Pending> = Mutex::new(Pending {
     notification_clicks: Vec::new(),
     tray_open_unread: false,
     app_actions: Vec::new(),
+    device_auth_auto_approved: None,
+    share_errors: Vec::new(),
 });
 
 /// 暂存一条「点了系统通知」。多次点击只留最后一条（与实时事件"先到先切"最终只落最新一条一致，
@@ -61,6 +74,30 @@ pub fn queue_app_action(action: &str) {
     }
 }
 
+/// 暂存一条「设备认证已自动批准」的 toast 信息（主窗口重建期间）。
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn queue_device_auth_auto_approved(display_name: &str, rp_origin: &str) {
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    p.device_auth_auto_approved = Some(PendingDeviceAuthAutoApproved {
+        display_name: display_name.to_string(),
+        rp_origin: rp_origin.to_string(),
+    });
+}
+
+/// 暂存一条外部分享失败提示（主窗口重建期间）；最多保留 8 条，避免坏链接刷屏。
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn queue_share_error(error: &str) {
+    const MAX_PENDING_SHARE_ERRORS: usize = 8;
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if p.share_errors.iter().any(|x| x == error) {
+        return;
+    }
+    if p.share_errors.len() >= MAX_PENDING_SHARE_ERRORS {
+        p.share_errors.remove(0);
+    }
+    p.share_errors.push(error.to_string());
+}
+
 /// 取走并清空暂存队列。前端主窗口就绪后经命令层调用一次。
 pub fn take() -> PendingUiIntents {
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -68,5 +105,7 @@ pub fn take() -> PendingUiIntents {
         notification_clicks: std::mem::take(&mut p.notification_clicks),
         tray_open_unread: std::mem::take(&mut p.tray_open_unread),
         app_actions: std::mem::take(&mut p.app_actions),
+        device_auth_auto_approved: p.device_auth_auto_approved.take(),
+        share_errors: std::mem::take(&mut p.share_errors),
     }
 }

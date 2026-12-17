@@ -229,12 +229,19 @@ pub async fn focus_window(app: tauri::AppHandle, state: State<'_, Arc<AppState>>
     })
     .await
     .map_err(|e| format!("主题底色读取被线程池中断: {e}"))??;
-    let color = if dark {
-        crate::WINDOW_BG_DARK // #141517
-    } else {
-        crate::WINDOW_BG_LIGHT // #f1f2f6
-    };
-    let _ = win.set_background_color(Some(color));
+    // macOS 在 `apply_rounded_corners` 后窗口必须保持透明底（20px 圆角外透桌面），
+    // 这里只在窗口仍是默认不透明状态（冷启动首帧）时写主题底色，避免把透明圆角盖回实色。
+    #[cfg(target_os = "macos")]
+    let _ = crate::macos_window::set_background_color_if_opaque(&win, dark);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let color = if dark {
+            crate::WINDOW_BG_DARK // #141517
+        } else {
+            crate::WINDOW_BG_LIGHT // #f1f2f6
+        };
+        let _ = win.set_background_color(Some(color));
+    }
     let _ = win.unminimize();
     let _ = win.show();
     let _ = win.set_focus();

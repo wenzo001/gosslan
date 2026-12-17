@@ -536,7 +536,7 @@ pub(crate) async fn send_group_payload(
     // 位置两处都是硬约束：必须在上面的锁作用域**闭合之后**（持锁 emit 是既有不变量），
     // 且 `tx.commit()` 成功之后（emit 一条没落库的消息会让前端显示一条刷新即消失的记录）。
     // 重复渲染不用担心：前端 `applyIncoming` 按 `msg_id` upsert，自发的那条也不计未读。
-    let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE });
+    let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE, origin_ts: None });
 
     // 显式语言：本机与接收端同一步进 LWW 表并通知前端，顺序仍是"消息先到、渲染后到"。
     if kind == "code" {

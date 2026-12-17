@@ -1830,8 +1830,10 @@ async function copyFileToClipboard() {
          纵向间距同正文块：上间距看 `needsTopPad`（分割行会自己带），下间距由消息块那层的 `pb-0.5`。 -->
     <div
       v-if="isTip"
-      class="px-4 text-center text-meta text-[var(--gosslan-text-2)]"
+      class="msg-tip px-4 text-center text-meta text-[var(--gosslan-text-2)]"
       :class="needsTopPad && atGroupStart ? 'pt-2.5' : ''"
+      :data-msg-tip-id="message.msg_id"
+      tabindex="-1"
     >
       {{ message.kind === "recalled" ? t(recalledTextKey) : message.content }}
     </div>

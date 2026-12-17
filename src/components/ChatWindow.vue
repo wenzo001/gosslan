@@ -254,8 +254,12 @@ function focusMessageAt(index: number) {
   keyboardMsgId.value = target.msg_id;
   void listRef.value?.scrollToIndex?.(clamped, "bottom");
   const findRow = () =>
-    Array.from(msgRegionRef.value?.querySelectorAll<HTMLElement>("[data-msg-id]") ?? []).find(
-      (el) => el.dataset.msgId === target.msg_id,
+    Array.from(
+      msgRegionRef.value?.querySelectorAll<HTMLElement>(
+        "[data-msg-id], [data-msg-tip-id]",
+      ) ?? [],
+    ).find(
+      (el) => el.dataset.msgId === target.msg_id || el.dataset.msgTipId === target.msg_id,
     ) ?? null;
   const attempt = (tries: number) => {
     const el = findRow();
@@ -274,11 +278,18 @@ function onMessagesRegionFocus() {
   }
   focusMessageAt(messages.value.length - 1);
 }
+/** 鼠标点击消息区间空白处会让容器获得焦点；不能因此把阅读位置跳回最新消息。 */
+function onMessagesRegionPointerDown() {
+  suppressRegionAutoFocus = true;
+  window.setTimeout(() => {
+    suppressRegionAutoFocus = false;
+  }, 0);
+}
 function onMessagesKeydown(e: KeyboardEvent) {
   if (e.defaultPrevented || e.isComposing || e.altKey || e.metaKey || e.ctrlKey) return;
   if (e.key === "Escape") {
     const active = document.activeElement as HTMLElement | null;
-    if (active && active.dataset.msgId) {
+    if (active && (active.dataset.msgId || active.dataset.msgTipId)) {
       suppressRegionAutoFocus = true;
       msgRegionRef.value?.focus();
       e.preventDefault();
@@ -301,11 +312,15 @@ watch(
   },
 );
 watch(
-  () => chat.messages[chat.activeConv ?? ""] ?? EMPTY_MESSAGES,
-  (source) => {
+  () =>
+    [
+      chat.messages[chat.activeConv ?? ""] ?? EMPTY_MESSAGES,
+      chat.messagesRevision,
+    ] as const,
+  ([source]) => {
     reconcileRenderedMessages(messages.value, source, (m) => isRenderedInTimeline(m.kind));
   },
-  { immediate: true, flush: "sync", deep: true },
+  { immediate: true, flush: "sync" },
 );
 
 /**
@@ -2504,6 +2519,7 @@ function retryHistory() {
           role="group"
           :aria-label="t('chat.messagesRegion')"
           @focus="onMessagesRegionFocus"
+          @pointerdown="onMessagesRegionPointerDown"
           @keydown="onMessagesKeydown"
         >
         <VirtualList

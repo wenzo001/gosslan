@@ -234,9 +234,17 @@ fn publish_bot_change(app: &tauri::AppHandle, bot_id: &str) {
 
 // ---------------- HTTP（与服务端对话） ----------------
 
+/// 通知服务请求错误的安全文本：`reqwest::Error` 的 Display 会带完整 URL，
+/// 而 bot 的 URL 路径里含 `client_token`；写日志/落 `last_error`/回前端前必须去掉 URL。
+fn bot_http_error_text(e: reqwest::Error) -> String {
+    e.without_url().to_string()
+}
+
 fn bot_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(BOT_HTTP_TIMEOUT_SECS))
+        // URL 路径里带 client_token，禁止跟随重定向，避免凭据被转发到其他来源。
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| {
             crate::error_codes::coded(
@@ -641,7 +649,10 @@ pub async fn bot_set_status(
             .map_err(|e| {
                 crate::error_codes::coded(
                     crate::error_codes::BOT_STATUS_FAILED,
-                    format!("连不上通知服务，撤销失败（本地已保留，可重试）：{e}"),
+                    format!(
+                        "连不上通知服务，撤销失败（本地已保留，可重试）：{}",
+                        bot_http_error_text(e)
+                    ),
                 )
             })?;
         if !resp.status().is_success() {
@@ -733,7 +744,12 @@ pub async fn bot_get_publish_url(
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("连不上通知服务：{e}"))?;
+        .map_err(|e| {
+            format!(
+                "连不上通知服务：{}",
+                bot_http_error_text(e)
+            )
+        })?;
     if !resp.status().is_success() {
         return Err(format!(
             "通知服务没找到这个机器人（HTTP {}）",
@@ -897,7 +913,10 @@ pub async fn bot_delete(state: State<'_, Arc<AppState>>, bot_id: String) -> Resu
             .map_err(|e| {
                 crate::error_codes::coded(
                     crate::error_codes::BOT_STATUS_FAILED,
-                    format!("连不上通知服务，未能撤销 hook（本地记录已保留，可重试）：{e}"),
+                    format!(
+                        "连不上通知服务，未能撤销 hook（本地记录已保留，可重试）：{}",
+                        bot_http_error_text(e)
+                    ),
                 )
             })?;
         // 404/401 = 服务端已经没有这个机器人（被删过 / 服务端重建丢了状态 / token 失效）。
@@ -1010,7 +1029,7 @@ async fn pull_bot_once(
     let resp = client.get(&pull_url).send().await.map_err(|e| {
         crate::error_codes::coded(
             crate::error_codes::BOT_PULL_FAILED,
-            format!("取件失败：{e}"),
+            format!("取件失败：{}", bot_http_error_text(e)),
         )
     })?;
     let st = resp.status();
@@ -1073,13 +1092,24 @@ async fn pull_bot_once(
             );
             match client.get(&ack_url).send().await {
                 Ok(resp) if resp.status().is_success() => {}
-                other => {
+                Ok(resp) => {
                     // ack 失败不是灾难：服务端留存 ⇒ 下轮重投，本地幂等挡重复。
                     s.logger.info(
                         "bot",
                         format!(
-                            "event={} ack 未确认（{other:?}），下轮靠本地幂等兜底",
-                            entry.event_id
+                            "event={} ack 未确认（HTTP {}），下轮靠本地幂等兜底",
+                            entry.event_id,
+                            resp.status()
+                        ),
+                    );
+                }
+                Err(e) => {
+                    s.logger.info(
+                        "bot",
+                        format!(
+                            "event={} ack 未确认（{}），下轮靠本地幂等兜底",
+                            entry.event_id,
+                            bot_http_error_text(e)
                         ),
                     );
                 }
@@ -1239,7 +1269,7 @@ async fn deliver_event(
             // 载荷是完整的 MessageRecord（与正常入站消息同形）；前端 onMessage 只把它
             // enqueue 进内存队列，不会重复写库。
             if let Some(rec) = emitted {
-                let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE });
+                let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE, origin_ts: None });
             }
             Ok(())
         }
@@ -1980,6 +2010,35 @@ mod bot_cmd_tests {
         assert!(
             prod.contains("db::set_bot_dnd("),
             "免打扰必须走字段级原子更新（同一把锁内读改写，不与轮询统计互相覆盖）",
+        );
+    }
+
+    #[test]
+    fn http_errors_never_expose_client_token_and_redirects_are_disabled() {
+        let src = include_str!("bots.rs");
+        let prod = &src[..src.find("mod bot_cmd_tests").unwrap_or(src.len())];
+        assert!(
+            prod.contains(".redirect(reqwest::redirect::Policy::none())"),
+            "带 client_token 的 URL 必须禁止重定向"
+        );
+        let helper = prod
+            .find("fn bot_http_error_text(")
+            .expect("缺 URL 脱敏错误文本函数");
+        let helper_end = prod[helper..]
+            .find("\n}\n")
+            .map(|i| helper + i)
+            .expect("bot_http_error_text 函数体未闭合");
+        assert!(
+            prod[helper..helper_end].contains("without_url()"),
+            "reqwest 错误文本必须去掉包含 client_token 的 URL"
+        );
+        assert!(
+            prod.matches("bot_http_error_text(e)").count() >= 5,
+            "带 token 的取件/撤销/删除/查询地址错误都必须经过脱敏"
+        );
+        assert!(
+            !prod.contains("ack 未确认（{other:?}"),
+            "ack 失败日志不得直接打印含 token URL 的 reqwest Debug"
         );
     }
 

@@ -2367,6 +2367,7 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                             mention_ids: mentions.as_deref(),
                             mention_targets: mention_targets.as_deref(),
                             delivery: delivery_label,
+                            origin_ts: Some(env.ts),
                         },
                     );
                     // 代码消息的显式语言：先推进本机 LWW 表，再通知前端（顺序保证前端

@@ -225,7 +225,12 @@ async function take(item: PersonalTodoItem) {
           :title="t('todo.myTasks.empty')"
           :detail="t('todo.myTasks.emptyHint')"
         />
-        <OverlayScroll v-else size="thin" class="gosslan-scroll max-h-[60vh]">
+        <OverlayScroll
+          v-else
+          size="thin"
+          class="gosslan-scroll"
+          :class="app.isMobile ? 'min-h-0 flex-1' : 'max-h-[60vh]'"
+        >
           <div class="space-y-5 pb-2">
             <section v-for="s in sections" :key="s.key">
               <!-- Apple 分组列表：小节标题在卡片外，计数右对齐，卡片内行分隔线内缩。 -->

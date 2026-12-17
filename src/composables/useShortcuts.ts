@@ -41,10 +41,13 @@ export function useShortcuts() {
 
     // ⌘/Ctrl + ⌥ = 聊天消息字号（动态字体精神；只影响消息文本，不影响整个界面）。
     if (e.altKey) {
-      if (e.key === "=" || e.key === "+") {
+      // macOS 的 Option 会把 e.key 变成 ≠ / – 等字符，必须优先用物理键 code。
+      const plus = e.code === "Equal" || e.code === "NumpadAdd" || e.key === "=" || e.key === "+";
+      const minus = e.code === "Minus" || e.code === "NumpadSubtract" || e.key === "-";
+      if (plus) {
         e.preventDefault();
         shiftFontSize(1);
-      } else if (e.key === "-") {
+      } else if (minus) {
         e.preventDefault();
         shiftFontSize(-1);
       }

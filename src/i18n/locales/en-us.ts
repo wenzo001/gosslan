@@ -1619,6 +1619,7 @@ export const enUS: MessageDict = {
   "todo.legacyResponsibility": "Legacy task: responsibility needs confirming",
   "todo.legacyEditHint": "Legacy tasks don't use the responsibility model (owner/reviewer/due apply to newly created tasks)",
   "todo.roleLockedTerminal": "This task is finished: owner and reviewers can't be changed (reopen it first)",
+  "todo.reviewerLockedActive": "Only the creator, group owner, or an admin can remove a reviewer who is still in the group",
   "todo.dueLockedTerminal": "This task is finished: the due date can't be changed",
   "todo.dueLockedActive": "Can't change the due date while waiting for review/decision: use Resolve for blocked tasks, or reject/approve first",
   "todo.alreadyDeleted": "This task was deleted; your changes weren't saved",

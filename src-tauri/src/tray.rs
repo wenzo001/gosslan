@@ -682,6 +682,9 @@ fn recreate_main_window(app: &tauri::AppHandle) {
                     state
                         .ui_heartbeat_ms
                         .store(0, std::sync::atomic::Ordering::SeqCst);
+                    state
+                        .ui_main_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     crate::watchdog::attach_window_event_probe(&app, state.inner());
                 }
                 decorate_main_window(&app, &win);

@@ -1,3 +1,5 @@
+import { dataUrlToBlob } from "./imageBytes.ts";
+
 /**
  * 图片复制到系统剪贴板的共享实现（消息气泡与图片灯箱共用）。
  *
@@ -5,9 +7,13 @@
  * 哪一帧进入 canvas，这里**不承诺复制当前显示帧**，但写进剪贴板的始终是静态 PNG。
  */
 export async function copyImageToClipboard(url: string): Promise<void> {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`image fetch failed: ${response.status}`);
-  const blob = await response.blob();
+  // 严格 CSP 的 connect-src 不含 data:，旧消息里的 data URL 图片不能走 fetch。
+  let blob = dataUrlToBlob(url);
+  if (!blob) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`image fetch failed: ${response.status}`);
+    blob = await response.blob();
+  }
   const png = blob.type.toLowerCase() === "image/png" ? blob : await rasterizeToPng(blob);
   await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
 }

@@ -199,6 +199,11 @@ export interface MessageRecord {
    */
   delivery?: "live" | "backfill" | null;
   /**
+   * B5：随入站 `message-received` 事件带来的原始发送方时间（不落库）；
+   * backfill 时用它判断是否陈旧，而不是用本机接收时间 `ts`。
+   */
+  origin_ts?: number | null;
+  /**
    * 每条 @ 在正文里的**落点**（#122：群里两个人同名时，只有被点名的那一段该算"@到我"）。
    * 与 `mention_ids` 同样三态；结构与后端 `protocol::MentionTarget` 一字不差
    * （`n` = 该昵称在正文里第几次以 `@昵称` 出现，1 起 —— 不用字符偏移是因为 Rust 按字节、

@@ -1299,6 +1299,10 @@ export interface PendingUiIntents {
   trayOpenUnread: boolean;
   /** 值同 `APP_ACTION`（`src/utils/appActions.ts`）。 */
   appActions: string[];
+  /** 重建期间自动批准的设备授权，前端就绪后补一条成功 toast。 */
+  deviceAuthAutoApproved?: { display_name: string; rp_origin: string } | null;
+  /** 重建期间失败的外部分享链接，前端就绪后补提示。 */
+  shareErrors?: string[];
 }
 
 export type EventHandlers = {

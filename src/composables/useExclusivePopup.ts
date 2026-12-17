@@ -23,7 +23,11 @@ export function useExclusivePopup(key: string) {
   const unsubscribe = subscribePopup(() => {
     isActive.value = activePopupKey() === key;
   });
-  onUnmounted(unsubscribe);
+  onUnmounted(() => {
+    unsubscribe();
+    // 组件带着展开态被卸载（虚拟列表回收/路由切换）时不能留下 stale owner。
+    releasePopup(key);
+  });
   return {
     isActive,
     claim: () => claimPopup(key),

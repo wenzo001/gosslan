@@ -43,7 +43,7 @@ import AvatarBox from "@/components/ui/AvatarBox.vue";
 import { composerMaxHeight, clampComposerHeight } from "@/utils/composerLayout";
 import { caretScrollDelta } from "@/utils/caretScroll";
 import { pastedImageRejection, type PastedImageRejection } from "@/utils/composerAttachments";
-import { fileToDataUrl } from "@/utils/imageBytes";
+import { dataUrlToBlob, fileToDataUrl } from "@/utils/imageBytes";
 import { emojiUrl } from "@/utils/emoji";
 import { MENTION_POP_MAX_H, POPOVER_EDGE } from "@/utils/popoverBounds";
 
@@ -356,7 +356,8 @@ async function normalizePastedImage(file: File): Promise<File | null> {
   }
   try {
     const jpegDataUrl = await api.convertHeicDataUrl(await fileToDataUrl(file));
-    const blob = await fetch(jpegDataUrl).then((response) => response.blob());
+    const blob = dataUrlToBlob(jpegDataUrl);
+    if (!blob) throw new Error("HEIC_CONVERT_INVALID");
     return new File([blob], file.name.replace(/\.(heic|heif)$/i, ".jpg"), {
       type: "image/jpeg",
       lastModified: file.lastModified,

@@ -35,8 +35,9 @@ export function todoEventRecipients(item: TodoItem): Set<string> {
       break;
     case "due_changed":
       add(item.creator, item.ownerId, event.prevOwnerId);
-      // 改期会改变实际执行人/验收人的承诺：协作人与验收人也要知道。
+      // 改期可能和改派/改验收人同批保存：被移出的旧协作人/旧验收人也要知道。
       add(...assignees, ...reviewers);
+      add(...event.prevAssignees, ...event.prevReviewerIds);
       break;
     case "blocked":
       // 决策责任是发起人；主负责人要在场。
@@ -48,7 +49,8 @@ export function todoEventRecipients(item: TodoItem): Set<string> {
       add(...assignees, ...reviewers);
       break;
     case "review_requested":
-      // 只通知验收人（提交者自己知道）；发给主负责人会与“等你验收”的文案错配。
+      // 只通知当前验收人：被替换掉的旧验收人不再通知，否则会收到
+      // 「有任务等你验收」这句与实际身份不符的文案。
       add(...reviewers);
       break;
     case "review_approved":

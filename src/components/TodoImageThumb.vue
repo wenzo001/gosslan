@@ -60,6 +60,8 @@ const MAX_RETRY_ATTEMPTS = 10;
 let timer: number | null = null;
 let delay = RETRY_BASE_MS;
 let attempts = 0;
+let disposed = false;
+let generation = 0;
 
 function cancelRetry() {
   if (timer !== null) {
@@ -69,13 +71,14 @@ function cancelRetry() {
 }
 
 /** 安排下一次重试；返回 false = 次数用尽，调用方据此落到终态。 */
-function scheduleRetry(cid: string, name: string): boolean {
+function scheduleRetry(cid: string, name: string, gen: number): boolean {
   cancelRetry();
+  if (disposed || gen !== generation) return false;
   if (attempts >= MAX_RETRY_ATTEMPTS) return false;
   attempts += 1;
   timer = window.setTimeout(() => {
     timer = null;
-    void load(cid, name);
+    if (!disposed && gen === generation) void load(cid, name, gen);
   }, delay);
   delay = Math.min(delay * 2, RETRY_MAX_MS);
   return true;
@@ -90,7 +93,8 @@ function scheduleRetry(cid: string, name: string): boolean {
  * 拉取这条路的权限在**对端**判：`ContentRequest` 走"拥有即授权" + 当前群名册校验
  * （`network/transport.rs`），所以问谁都可以、不在群里的对端会自己拒 —— 本机不做授权假设。
  */
-async function pullFromPeers(cid: string, name: string) {
+async function pullFromPeers(cid: string, name: string, gen: number) {
+  if (disposed || gen !== generation) return;
   const me = app.device?.device_id;
   const online = chat.peers.map((x) => x.device_id).filter((x) => x && x !== me);
   const known = chat.friends.map((x) => x.device_id).filter((x) => x && x !== me);
@@ -103,22 +107,26 @@ async function pullFromPeers(cid: string, name: string) {
   }
 }
 
-async function load(cid: string, name: string) {
+async function load(cid: string, name: string, gen: number) {
+  if (disposed || gen !== generation) return;
   loading.value = true;
   gaveUp.value = false;
   try {
     const r: PreviewResult = await loadContentPreview(cid, name);
+    if (disposed || gen !== generation) return;
     if (r.url) {
       url.value = r.url;
       loading.value = false;
       return; // 成功 ⇒ 不再重试
     }
   } catch {
+    if (disposed || gen !== generation) return;
     /* 失败走下面的退避；错误内容不进界面 */
   }
+  if (disposed || gen !== generation) return;
   loading.value = false;
-  void pullFromPeers(cid, name);
-  gaveUp.value = !scheduleRetry(cid, name);
+  void pullFromPeers(cid, name, gen);
+  gaveUp.value = !scheduleRetry(cid, name, gen);
 }
 
 watch(
@@ -130,12 +138,17 @@ watch(
     attempts = 0;
     gaveUp.value = false;
     cancelRetry();
-    if (cid) void load(cid, props.image.name);
+    const gen = ++generation;
+    if (cid) void load(cid, props.image.name, gen);
   },
   { immediate: true },
 );
 
-onBeforeUnmount(cancelRetry);
+onBeforeUnmount(() => {
+  disposed = true;
+  generation += 1;
+  cancelRetry();
+});
 
 function rememberOrigin(e: PointerEvent) {
   // 记下缩略图矩形，灯箱才能从这里放大、关闭时缩回这里（拿不到就退化为居中放大）。

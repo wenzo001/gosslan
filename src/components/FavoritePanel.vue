@@ -21,7 +21,7 @@
  * `ForwardModal` 必须写在页面根节点的**同级**：页面由 `v-if` 挂载，转发弹窗写进页面容器里
  * 会随页面一起卸载。
  */
-import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { refDebounced } from "@vueuse/core";
 import { routeLocationKey, routerKey } from "vue-router";
@@ -127,6 +127,11 @@ const loadedOnce = ref(false);
 const loadError = ref("");
 /** 搜索关键词（在标题 / 正文 / 文件名里找）。 */
 const keyword = ref("");
+const searchInput = ref<HTMLInputElement | null>(null);
+function clearKeyword() {
+  keyword.value = "";
+  void nextTick(() => searchInput.value?.focus());
+}
 /**
  * 搜索用的是**防抖之后**的值：这个 computed 每行还要 `JSON.parse` 一次内容快照，
  * 收藏上百条时按原值每键重算一次就是输入框掉字的来源（120ms 与其它搜索框同一口径）。
@@ -776,6 +781,7 @@ async function confirmDelete() {
                 aria-hidden="true"
               />
               <input
+                ref="searchInput"
                 v-model="keyword"
                 type="search"
                 :maxlength="MAX_LIST_FILTER_KEYWORD_CHARS"
@@ -789,7 +795,7 @@ async function confirmDelete() {
                 class="tap-safe absolute right-1 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
                 :title="t('search.clear')"
                 :aria-label="t('search.clear')"
-                @click="keyword = ''"
+                @click="clearKeyword"
               >
                 <Icon name="x" class="h-3.5 w-3.5" />
               </button>

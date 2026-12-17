@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   bytesToBase64,
   dataUrlBase64,
+  dataUrlToBlob,
   MAX_PASTED_IMAGE_BYTES,
   MAX_TODO_IMAGE_BYTES,
   PASTED_IMAGE_LIMIT_MB,
@@ -75,6 +76,19 @@ test("dataUrlBase64 只认 ;base64 那一种 data URL", () => {
   assert.equal(dataUrlBase64("data:image/png;base64"), null, "没有逗号 ⇒ null");
   assert.equal(dataUrlBase64("blob:http://localhost/abc"), null);
   assert.equal(dataUrlBase64("https://example.com/a.png"), null);
+});
+
+test("dataUrlToBlob 不经 fetch 还原 base64 data URL 的字节与 MIME", async () => {
+  const blob = dataUrlToBlob("data:image/png;base64,AAEC/w==");
+  assert.ok(blob);
+  assert.equal(blob.type, "image/png");
+  assert.deepEqual(Array.from(new Uint8Array(await blob.arrayBuffer())), [0, 1, 2, 255]);
+  const text = dataUrlToBlob("data:text/plain,hello%20world");
+  assert.ok(text);
+  assert.equal(text.type, "text/plain");
+  assert.equal(await text.text(), "hello world");
+  assert.equal(dataUrlToBlob("blob:image"), null);
+  assert.equal(dataUrlToBlob("data:image/png;base64,@@@"), null);
 });
 
 test("urlToBase64：data URL 直接摘载荷（不再解码-再-编码同一个串）", async () => {

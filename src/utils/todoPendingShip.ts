@@ -255,51 +255,61 @@ function bumpGeneration(store: SafeStorage): number {
  * 「本次写入」之间的微秒窗口时，可能出现撤销被复活或并发标记被还原；墓碑 + 实时复核 +
  * 代数回滚把窗口压到这一格，测试里用可控时序钉住。
  */
+let migrationInProgress = false;
+
 export function migratePendingShipStorage(store: SafeStorage = defaultStore): boolean {
-  const raw = store.get(TODO_PENDING_SHIP_LEGACY_KEY);
-  if (raw == null) return false;
-  const legacy = parseLegacyForMigration(raw);
-  if (!legacy) return false;
-  const gen0 = readPendingShipGeneration(store);
-  const genChanged = () => readPendingShipGeneration(store) !== gen0;
-  const written: { key: string; value: string; previous: string | null }[] = [];
-  const rollback = () => {
-    for (const w of written) {
-      // 只还原**仍是我们写的那份**；别窗口已经改过就留着它的值。
-      if (store.get(w.key) !== w.value) continue;
-      if (w.previous == null) store.remove(w.key);
-      else store.set(w.key, w.previous);
+  // 同一 JS 上下文里的重入（测试注入 / 事件回调）不再嵌套迁移，交给外层完成；
+  // 真正的多 WebView 并发由逐条键、实时复核与代数保护处理。
+  if (migrationInProgress) return false;
+  migrationInProgress = true;
+  try {
+    const raw = store.get(TODO_PENDING_SHIP_LEGACY_KEY);
+    if (raw == null) return false;
+    const legacy = parseLegacyForMigration(raw);
+    if (!legacy) return false;
+    const gen0 = readPendingShipGeneration(store);
+    const genChanged = () => readPendingShipGeneration(store) !== gen0;
+    const written: { key: string; value: string; previous: string | null }[] = [];
+    const rollback = () => {
+      for (const w of written) {
+        // 只还原**仍是我们写的那份**；别窗口已经改过就留着它的值。
+        if (store.get(w.key) !== w.value) continue;
+        if (w.previous == null) store.remove(w.key);
+        else store.set(w.key, w.previous);
+      }
+    };
+    const abort = () => {
+      // 旧聚合键已经被别的窗口删掉 ⇒ 迁移已经由它完成，本次写的是同值的逐条键，
+      // 即使代数后来被别人推进也不能回滚，否则会把另一窗口已迁好的标记删掉。
+      if (store.get(TODO_PENDING_SHIP_LEGACY_KEY) != null) rollback();
+      return false;
+    };
+    for (const [jsonKey, at] of Object.entries(legacy)) {
+      const entryKey = TODO_PENDING_SHIP_ENTRY_PREFIX + jsonKey;
+      const liveRaw = store.get(TODO_PENDING_SHIP_LEGACY_KEY);
+      if (liveRaw == null) return abort();
+      const live = parsePendingShip(liveRaw);
+      // 这条已被撤销/清理，或值已变：以实时状态为准，不写旧快照。
+      if (!Object.prototype.hasOwnProperty.call(live, jsonKey) || live[jsonKey] !== at) continue;
+      if (store.get(entryKey) != null) continue; // 已有标记或墓碑：不覆盖
+      if (genChanged()) return abort();
+      const previous = store.get(entryKey);
+      if (previous != null) continue;
+      const value = String(at);
+      if (!store.set(entryKey, value)) return abort();
+      written.push({ key: entryKey, value, previous });
+      if (genChanged()) return abort();
     }
-  };
-  const abort = () => {
-    // 只有「确实有别的窗口改过」或「旧键还在（这次迁移仍归我们管）」才回滚；
-    // 旧键已被别的窗口迁完且代数没变 ⇒ 我们写的与它迁的同值，回滚反而会抹掉它的数据。
-    if (genChanged() || store.get(TODO_PENDING_SHIP_LEGACY_KEY) != null) rollback();
-    return false;
-  };
-  for (const [jsonKey, at] of Object.entries(legacy)) {
-    const entryKey = TODO_PENDING_SHIP_ENTRY_PREFIX + jsonKey;
-    const liveRaw = store.get(TODO_PENDING_SHIP_LEGACY_KEY);
-    if (liveRaw == null) return abort();
-    const live = parsePendingShip(liveRaw);
-    // 这条已被撤销/清理，或值已变：以实时状态为准，不写旧快照。
-    if (!Object.prototype.hasOwnProperty.call(live, jsonKey) || live[jsonKey] !== at) continue;
-    if (store.get(entryKey) != null) continue; // 已有标记或墓碑：不覆盖
+    const finalRaw = store.get(TODO_PENDING_SHIP_LEGACY_KEY);
+    if (finalRaw == null) return abort();
+    for (const jsonKey of Object.keys(parsePendingShip(finalRaw))) {
+      if (store.get(TODO_PENDING_SHIP_ENTRY_PREFIX + jsonKey) == null) return abort();
+    }
     if (genChanged()) return abort();
-    const previous = store.get(entryKey);
-    if (previous != null) continue;
-    const value = String(at);
-    if (!store.set(entryKey, value)) return abort();
-    written.push({ key: entryKey, value, previous });
-    if (genChanged()) return abort();
+    return store.remove(TODO_PENDING_SHIP_LEGACY_KEY);
+  } finally {
+    migrationInProgress = false;
   }
-  const finalRaw = store.get(TODO_PENDING_SHIP_LEGACY_KEY);
-  if (finalRaw == null) return abort();
-  for (const jsonKey of Object.keys(parsePendingShip(finalRaw))) {
-    if (store.get(TODO_PENDING_SHIP_ENTRY_PREFIX + jsonKey) == null) return abort();
-  }
-  if (genChanged()) return abort();
-  return store.remove(TODO_PENDING_SHIP_LEGACY_KEY);
 }
 
 /** 读取全部有效标记（逐条键 + 迁移未完成时合并旧聚合键；墓碑会抹掉旧键里的同一条）。 */

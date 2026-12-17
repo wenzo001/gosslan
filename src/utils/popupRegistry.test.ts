@@ -136,4 +136,9 @@ test("浮层协议：每个 `const X = useExclusivePopup(...)` 都必须 watch(X
   }
   assert.ok(seen >= 8, `只扫到 ${seen} 处浮层使用点 —— 判据形状失配，这条守卫等于没跑`);
   assert.deepEqual(missing, [], "这些浮层只 claim 不监听被抢 ⇒ 同类缺陷会原地复发");
+  const composable = readFileSync(
+    join(import.meta.dirname, "..", "composables", "useExclusivePopup.ts"),
+    "utf8",
+  );
+  assert.match(composable, /onUnmounted\(\(\) => \{[\s\S]*?releasePopup\(key\);[\s\S]*?\}\);/);
 });

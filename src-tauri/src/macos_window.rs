@@ -51,6 +51,35 @@
  * ⚠️ 必须在**主线程**调用（AppKit）；`lib.rs` 的 setup 与 `decorate_aux_window` 都已经在主线程上。
  * ⚠️ 前端 `TitleBar.vue` 在 macOS 上不再画那三颗圆点，改用等宽占位让出系统按钮的位置。
  */
+/// 冷启动 `focus_window` 在 show 之前给窗口填主题底色，防止第一帧白闪。
+/// 但 `apply_rounded_corners` 之后窗口必须保持非不透明 + 透明底（20px 圆角外透桌面）；
+/// 后续点击通知/抖动等再次调用 `focus_window` 时不能再把不透明主题底色盖回去，
+/// 否则 16pt 系统遮罩会重新露出一圈实色背景。
+#[cfg(target_os = "macos")]
+pub fn set_background_color_if_opaque(
+    window: &tauri::WebviewWindow,
+    dark: bool,
+) -> Result<(), String> {
+    use objc2_app_kit::{NSColor, NSWindow};
+
+    let raw = window.ns_window().map_err(|e| e.to_string())?;
+    if raw.is_null() {
+        return Ok(());
+    }
+    let ns_window: &NSWindow = unsafe { &*(raw as *mut NSWindow) };
+    if !ns_window.isOpaque() {
+        return Ok(());
+    }
+    let (r, g, b) = if dark {
+        (20.0 / 255.0, 21.0 / 255.0, 23.0 / 255.0)
+    } else {
+        (241.0 / 255.0, 242.0 / 255.0, 246.0 / 255.0)
+    };
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
+    ns_window.setBackgroundColor(Some(&color));
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 pub fn use_native_titlebar(window: &tauri::WebviewWindow) {
     use objc2_app_kit::{NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};

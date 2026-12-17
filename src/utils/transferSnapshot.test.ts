@@ -143,7 +143,7 @@ test("messageListEqual：mention_targets 逐格比较（对象是新引用但内
 test("MESSAGE_FIELDS 覆盖 MessageRecord 的全部字段（含两个数组列）", () => {
   const want = interfaceFields("MessageRecord");
   assert.deepEqual(
-    [...MESSAGE_FIELDS, "mention_ids", "mention_targets", "delivery"].sort(),
+    [...MESSAGE_FIELDS, "mention_ids", "mention_targets", "delivery", "origin_ts"].sort(),
     [...want].sort(),
     "字段清单与 MessageRecord 对不上：类型加了列没登记 ⇒ 那个列的变化不再触发渲染",
   );

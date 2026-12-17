@@ -33,6 +33,18 @@ function installClipboard(t: TestContext, write: (items: FakeClipboardItem[]) =>
   return written;
 }
 
+test("copyImageToClipboard：data URL 直接解码，不调用会被 CSP 拦截的 fetch", async (t) => {
+  const written = installClipboard(t, async () => {});
+  installGlobal(t, "fetch", (() => {
+    throw new Error("fetch must not be called for data URLs");
+  }) as unknown as typeof fetch);
+  await copyImageToClipboard("data:image/png;base64,cG5n");
+  assert.equal(written.length, 1);
+  const blob = written[0].data["image/png"];
+  assert.equal(blob.type, "image/png");
+  assert.equal(await blob.text(), "png");
+});
+
 test("copyImageToClipboard：PNG 保留原字节，不经过 canvas", async (t) => {
   const png = new Blob(["original png bytes"], { type: "image/png" });
   const written = installClipboard(t, async () => {});

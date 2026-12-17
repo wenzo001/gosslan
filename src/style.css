@@ -2200,6 +2200,11 @@ html.has-caption {
 
 /* 键盘焦点：消息列（Apple HIG：列表/内容用"高亮/焦点环"标示当前目标）。
    消息列是内容列本身（气泡 + 昵称 + 回执），环画在它的圆角边界上，不是满宽行。 */
+.msg-tip:focus-visible {
+  outline: 2px solid var(--gosslan-focus-ring);
+  outline-offset: -2px;
+}
+
 .msg-stack:focus-visible {
   outline: 2px solid var(--gosslan-focus-ring);
   outline-offset: 2px;
