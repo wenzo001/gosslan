@@ -120,8 +120,14 @@ CASES: list[Case] = [
         "     注入 = 把历史上那行原样放回 TodoImageThumb 的卸载钩子，必须被 ⑭ 抓住。",
         file=ROOT / "src" / "components" / "TodoImageThumb.vue",
         injections=[(
-            "onBeforeUnmount(cancelRetry);",
             "onBeforeUnmount(() => {\n"
+            "  disposed = true;\n"
+            "  generation += 1;\n"
+            "  cancelRetry();\n"
+            "});",
+            "onBeforeUnmount(() => {\n"
+            "  disposed = true;\n"
+            "  generation += 1;\n"
             "  cancelRetry();\n"
             "  if (url.value) URL.revokeObjectURL(url.value);\n"
             "});",
