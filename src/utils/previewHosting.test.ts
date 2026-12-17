@@ -95,11 +95,27 @@ test("两个会点图的文档都挂了覆盖层，且窗口宿主时让位", ()
   assert.match(STORE, /origin\.value = takeImageOrigin\(\)/, "打开时没记缩略图矩形 ⇒ 覆盖层没有 FLIP");
 });
 
-test("桌面/移动分支：移动端继续走覆盖层，桌面走窗口", () => {
-  const branch = /if \(app\.isMobile \|\| !deliverableToWindow\(items\)\) \{[\s\S]{0,120}?inWindow\.value = false;[\s\S]{0,120}?return;/.exec(
+test("桌面/移动分支：移动平台继续走覆盖层，桌面走窗口（窄桌面窗也不许退回覆盖层）", () => {
+  // 必须按平台身份判（`isMobilePlatform`），不能用布局形态 `app.isMobile`：
+  // 桌面窄窗（≤767px）也会命中移动布局，于是最大化/还原之间同一台电脑的宿主来回切换
+  // （用户 2026-12-17 实报：点击群图片先是覆盖层，全屏/还原后变成独立窗口）。
+  const branch = /if \(isMobilePlatform \|\| !deliverableToWindow\(items\)\) \{[\s\S]{0,120}?inWindow\.value = false;[\s\S]{0,120}?return;/.exec(
     STORE,
   );
-  assert.ok(branch, "找不到「移动端 / 不可投递 ⇒ 覆盖层」分支 ⇒ 手机上会去开不存在的窗口");
+  assert.ok(branch, "找不到「移动平台 / 不可投递 ⇒ 覆盖层」分支 ⇒ 手机上会去开不存在的窗口");
+  assert.match(
+    STORE,
+    /import \{ isMobilePlatform \} from "@\/utils\/platform";/,
+    "预览宿主必须引用平台身份 isMobilePlatform（布局形态 app.isMobile 会把桌面窄窗误判成移动端）",
+  );
+  // 反面：宿主分支里不许再出现 `app.isMobile`（反例：改回去 ⇒ 这条点名报红）。
+  // 注释里可以解释"为什么不能用它"，所以剥掉注释后再查。
+  const storeCode = STORE.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(?:^|(?<=\s))\/\/[^\n]*/gm, "");
+  assert.doesNotMatch(
+    storeCode,
+    /app\.isMobile/,
+    "预览宿主又按 app.isMobile（布局形态）判宿主 ⇒ 桌面窄窗/最大化还原时宿主会来回变",
+  );
   assert.match(STORE, /deliverableToWindow\s*\(\s*items\s*\)/, "可投递性判据不见了");
   assert.match(STORE, /api\s*\n?\s*\.openImagePreview/, "桌面端没投递给独立窗口");
   // 降级必须两条：窗口建不出来时有覆盖层就退回，没覆盖层的文档（群任务窗）必须收起状态。

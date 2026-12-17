@@ -25,6 +25,7 @@ import { ref } from "vue";
 import { useAuxWindowFailureReport } from "@/composables/useAuxWindowFailureReport";
 import { isAuxWindowCreateFailure } from "@/utils/auxWindowFailure";
 import { useAppStore } from "@/stores/useAppStore";
+import { isMobilePlatform } from "@/utils/platform";
 import { api } from "@/api";
 import { t } from "@/i18n";
 import { takeImageOrigin, type ImageRect } from "@/utils/imageZoom";
@@ -116,11 +117,14 @@ export const useImagePreviewStore = defineStore("imagePreview", () => {
     origin.value = takeImageOrigin();
     // 桌面端 + 每个条目都可跨文档寻址 ⇒ 交给那扇**全局唯一**的预览窗口（用户 #40：
     // "不同界面查看图片会替换里面的内容"）。两种情况宁可留在覆盖层也不递过去：
-    //  - 移动端没有独立窗口（那条命令只有桌面实现）；
+    //  - 移动平台没有独立窗口（那条命令只有桌面实现）；
     //  - 带 `blob:` objectURL 的相册跨文档一定是破图（见 `deliverableToWindow`）。
+    // ⚠️ 这里必须按**平台身份**（`isMobilePlatform`）判，不能用 `app.isMobile`：
+    // 后者还会在桌面窄窗（≤767px）命中移动布局，导致同一台电脑上窗口一大就走独立
+    // 预览窗、一小又退回覆盖层（最大化/还原时间窗口就变宿主）。
     // 投递被拒（超出上限、窗口建不出来）同样退回覆盖层 ——
     // 用户点了就必须看到图，而不是"什么都没发生"。
-    if (app.isMobile || !deliverableToWindow(items)) {
+    if (isMobilePlatform || !deliverableToWindow(items)) {
       inWindow.value = false;
       return;
     }
