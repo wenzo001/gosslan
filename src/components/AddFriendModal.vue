@@ -5,7 +5,7 @@ import SearchField from "@/components/ui/SearchField.vue";
 import { t } from "@/i18n";
 import { addressText, linkLabelKey, linkLabelParams, maybeOffline } from "@/utils/peerConnectionInfo";
 import { computed, onUnmounted, ref, watch } from "vue";
-import { dedupePeers, sortPeersForAdd } from "@/utils/peerMerge";
+import { dedupePeers, stableDiscoveryOrder } from "@/utils/peerMerge";
 import { copyText } from "@/utils/crashReport";
 import { INPUT_DEFER_MS } from "@/utils/defer";
 import { refDebounced } from "@vueuse/core";
@@ -22,6 +22,7 @@ import AvatarBox from "@/components/ui/AvatarBox.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
 import BotSetupWizard from "@/components/BotSetupWizard.vue";
 import type { BotCreatedView } from "@/types";
 
@@ -120,6 +121,32 @@ async function respond(peerId: string, accept: boolean) {
   }
 }
 
+/**
+ * 「首次发现序号」：先扫到的排前面，后来扫到的只追加在末尾。
+ *
+ * 以前每次渲染都按「好友优先 → 直连优先 → 最近 Presence」重排：扫描过程中
+ * 对端链路/好友状态/Presence 每拍都在变，列表就一行行往中间插，用户点的一瞬间
+ * 目标已经换成别人（2026-12-17 实测反馈）。现在序号一旦分配永不改，展示层只按它排。
+ */
+const discoveryRank = new Map<string, number>();
+let discoverySeq = 0;
+
+function noteDiscovered(list: readonly Peer[]) {
+  const fresh = dedupePeers(list).filter((p) => !discoveryRank.has(p.device_id));
+  if (fresh.length === 0) return;
+  // 同一批新出现的设备：后端给了 first_seen 就按真实发现时间，没有就按到达顺序。
+  const ordered = fresh
+    .map((p, idx) => ({ p, idx, at: p.first_seen ?? Number.POSITIVE_INFINITY }))
+    .sort((a, b) => a.at - b.at || a.idx - b.idx);
+  for (const { p } of ordered) discoveryRank.set(p.device_id, discoverySeq++);
+}
+
+watch(
+  () => chat.peers.map((p) => p.device_id).join("\u0000"),
+  () => noteDiscovered(chat.peers),
+  { immediate: true, flush: "sync" },
+);
+
 const filteredPeers = computed(() => {
   const k = query.value.trim().toLowerCase();
   // 先按 `device_id` 去重：同一台设备可能同时经局域网/中继/蓝牙被发现，
@@ -133,8 +160,8 @@ const filteredPeers = computed(() => {
           p.device_id.toLowerCase().includes(k),
       )
     : unique;
-  // 排序同样是显示层的：好友优先 → 直连优先 → 最近 Presence 优先 → 昵称。
-  const sorted = sortPeersForAdd(pool, { friendIds: friendIds.value });
+  // 只按首次发现序号排；不因好友/链路/Presence 变化重排（见 noteDiscovered）。
+  const sorted = stableDiscoveryOrder(pool, (id) => discoveryRank.get(id));
   return { total: sorted.length, list: sorted.slice(0, MAX_RENDER) };
 });
 
@@ -353,19 +380,27 @@ async function add(peerId: string) {
   if (inCooldown(peerId)) return; // 防抖：3 秒内不重复发送
   cooldown.value = { ...cooldown.value, [peerId]: Date.now() };
   window.clearTimeout(cooldownTimers.get(peerId));
-  cooldownTimers.set(
-    peerId,
-    window.setTimeout(() => {
-      cooldownTimers.delete(peerId);
-      const next = { ...cooldown.value };
-      delete next[peerId];
-      cooldown.value = next;
-    }, SEND_COOLDOWN_MS),
-  );
+  const timer = window.setTimeout(() => {
+    cooldownTimers.delete(peerId);
+    const next = { ...cooldown.value };
+    delete next[peerId];
+    cooldown.value = next;
+  }, SEND_COOLDOWN_MS);
+  cooldownTimers.set(peerId, timer);
   try {
     await chat.sendFriendRequest(peerId);
     app.toast(t("friend.add.toast.sent"), "success");
   } catch (e) {
+    // 发送失败不能留着「完成」冷却态：那是把失败画成已发送，还锁住 3 秒不能重试。
+    // 只撤销本次尝试的冷却：请求超过 3 秒还没回来时，用户可能已发起新一轮尝试，
+    // 旧请求迟到的失败不能把新一轮的「完成」态/定时器清掉（否则会多放一次重复申请）。
+    if (cooldownTimers.get(peerId) === timer) {
+      window.clearTimeout(timer);
+      cooldownTimers.delete(peerId);
+      const next = { ...cooldown.value };
+      delete next[peerId];
+      cooldown.value = next;
+    }
     app.toastError(e, t("msg.sendFailed"));
   }
 }
@@ -376,15 +411,17 @@ async function add(peerId: string) {
     <!-- 添加机器人（本机假身份，像联系人一样进会话）—— 放在最上面，别让用户翻半天。 -->
     <button
       type="button"
-      class="mb-3 flex w-full items-center gap-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-soft)] px-3 py-2.5 text-left transition hover:opacity-90"
+      class="mb-3 flex min-h-11 w-full items-center gap-3 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] px-3 py-2.5 text-left transition hover:bg-[var(--gosslan-hover)]"
       @click="botWizardOpen = true"
     >
-      <Icon name="sparkles" class="h-5 w-5 shrink-0 text-[var(--gosslan-accent-ink)]" />
-      <span class="min-w-0 flex-1">
-        <span class="block text-body font-medium">{{ t("bot.wizard.addPersonal") }}</span>
-        <span class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="t('bot.wizard.addPersonalHint')">{{ t("bot.wizard.addPersonalHint") }}</span>
+      <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-light)] text-[var(--gosslan-accent-ink)]">
+        <Icon name="sparkles" class="h-4 w-4" aria-hidden="true" />
       </span>
-      <Icon name="chevron-right" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
+      <span class="min-w-0 flex-1">
+        <span class="block text-body font-medium text-[var(--gosslan-text)]">{{ t("bot.wizard.addPersonal") }}</span>
+        <span class="block truncate text-meta text-[var(--gosslan-text-2)]" :title="t('bot.wizard.addPersonalHint')">{{ t("bot.wizard.addPersonalHint") }}</span>
+      </span>
+      <Icon name="chevron-right" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" aria-hidden="true" />
     </button>
     <BotSetupWizard
       :open="botWizardOpen"
@@ -393,144 +430,178 @@ async function add(peerId: string) {
       @created="(_b: BotCreatedView) => {}"
     />
 
-    <StateBlock v-if="loading" kind="loading" compact :title="t('friend.add.scanning')" />
-
-    <div v-else-if="chat.peers.length === 0" class="py-4">
-      <div class="text-center text-body text-[var(--gosslan-text)]">{{ t("friend.add.noPeers") }}</div>
-      <p class="mx-auto mt-1.5 max-w-[42ch] text-left text-meta leading-relaxed text-[var(--gosslan-text-2)]">
-        {{ emptyReason }}
-      </p>
-      <p class="mx-auto mt-1 max-w-[42ch] text-left text-meta leading-relaxed text-[var(--gosslan-text-2)]">
-        {{ t("friend.add.noPeers.hint") }}
-      </p>
-
-      <!-- 就地开关：把"发现不到节点"的**头号原因**（通道没开）直接摆在失败现场 -->
-      <div class="mt-3 space-y-2">
-        <div
-          v-for="ch in channels"
-          :key="ch.channel"
-          class="flex items-center justify-between gap-3 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] px-3 py-2"
-        >
-          <div class="min-w-0">
-            <div class="text-body text-[var(--gosslan-text)]">
-              {{ ch.channel === "lan" ? t("friend.add.channel.lan") : t("friend.add.channel.bluetooth") }}
-            </div>
-            <div class="text-meta text-[var(--gosslan-text-2)]">
-              {{ ch.available
-                ? (ch.running ? t("friend.add.channel.running")
-                  : ch.enabled ? t("friend.add.channel.on") : t("friend.add.channel.off"))
-                : t("friend.add.channel.unavailable") }}
-            </div>
-          </div>
-          <!-- 手机端蓝牙通道默认常开、不给开关（与设置页同一口径，见 NetworkSection 的说明） -->
-          <SettingsToggle
-            v-if="!(app.isMobile && ch.channel === 'bluetooth')"
-            :model-value="ch.enabled"
-            :pending="channelBusy === ch.channel || app.isChannelPending(ch.channel)"
-            :disabled="!ch.available"
-            :label="ch.channel === 'lan' ? t('friend.add.channel.lan') : t('friend.add.channel.bluetooth')"
-            @update:model-value="(v: boolean) => toggleChannel(ch, v)"
-          />
-        </div>
-      </div>
-
-      <!-- 跨网通道（VPN / 公网中转）：**不是发现通道**，开关与配置都在设置页。这里只如实告知
-           "局域网/蓝牙之外还开着什么"，并说清它们只连通**已是好友**的人 —— 避免用户在中转场景
-           误以为"中转能搜到陌生人"（哑管道不为陌生人配对，公网首次加好友需经共同好友）。 -->
-      <div class="mt-3 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] px-3 py-2">
-        <div class="text-meta font-medium text-[var(--gosslan-text-2)]">
-          {{ t("friend.add.crossNet.title") }}
-        </div>
-        <div class="mt-1.5 flex items-center justify-between gap-3">
-          <span class="text-body text-[var(--gosslan-text)]">{{ t("friend.add.crossNet.routed") }}</span>
-          <span class="text-meta text-[var(--gosslan-text-2)]">
-            {{ routedCount > 0 ? t("friend.add.crossNet.routed.on", { n: routedCount }) : t("friend.add.crossNet.routed.off") }}
-          </span>
-        </div>
-        <div class="mt-1 flex items-center justify-between gap-3">
-          <span class="text-body text-[var(--gosslan-text)]">{{ t("friend.add.crossNet.relay") }}</span>
-          <span class="text-meta text-[var(--gosslan-text-2)]">
-            {{ relay?.enabled
-              ? (relay.connected ? t("friend.add.crossNet.relay.connected") : t("friend.add.crossNet.relay.connecting"))
-              : t("friend.add.crossNet.relay.off") }}
-          </span>
-        </div>
-        <p class="mt-1.5 text-meta leading-relaxed text-[var(--gosslan-text-2)] opacity-80">
-          {{ t("friend.add.crossNet.hint") }}
-        </p>
-      </div>
-
-      <PrimaryBtn size="large" class="mt-3 w-full" :disabled="loading" @click="scan">
-        {{ t("friend.add.rescan") }}
-      </PrimaryBtn>
+    <!-- 固定内容区高度：加载 / 空态 / 列表三档共用同一高度，扫描出人时弹窗不再忽高忽低
+         （用户 2026-12-17 困惑：窗口跟着内容跳）。内容超出时只在内部滚动。 -->
+    <div v-if="loading" class="flex h-[min(400px,56vh)] items-center justify-center">
+      <StateBlock kind="loading" compact :title="t('friend.add.scanning')" />
     </div>
 
-    <template v-else>
+    <div v-else-if="chat.peers.length === 0" class="h-[min(400px,56vh)] min-h-0">
+      <OverlayScroll class="gosslan-scroll h-full">
+        <div class="space-y-3 pr-1">
+          <div class="px-1 text-center">
+            <div class="text-body font-medium text-[var(--gosslan-text)]">{{ t("friend.add.noPeers") }}</div>
+            <p class="mx-auto mt-1.5 max-w-[42ch] text-meta leading-relaxed text-[var(--gosslan-text-2)]">
+              {{ emptyReason }}
+            </p>
+            <p class="mx-auto mt-1 max-w-[42ch] text-meta leading-relaxed text-[var(--gosslan-text-2)]">
+              {{ t("friend.add.noPeers.hint") }}
+            </p>
+          </div>
+
+          <!-- 就地开关：把"发现不到节点"的**头号原因**（通道没开）直接摆在失败现场 -->
+          <section aria-labelledby="add-friend-channels-title">
+            <h4 id="add-friend-channels-title" class="mb-1.5 px-1 text-caption font-medium text-[var(--gosslan-text-2)]">
+              {{ t("friend.add.discoveryChannels") }}
+            </h4>
+            <div class="space-y-2">
+              <div
+                v-for="ch in channels"
+                :key="ch.channel"
+                class="flex min-h-11 items-center justify-between gap-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] px-3 py-2"
+              >
+                <div class="min-w-0">
+                  <div class="text-body text-[var(--gosslan-text)]">
+                    {{ ch.channel === "lan" ? t("friend.add.channel.lan") : t("friend.add.channel.bluetooth") }}
+                  </div>
+                  <div class="mt-0.5 text-meta text-[var(--gosslan-text-2)]">
+                    {{ ch.available
+                      ? (ch.running ? t("friend.add.channel.running")
+                        : ch.enabled ? t("friend.add.channel.on") : t("friend.add.channel.off"))
+                      : t("friend.add.channel.unavailable") }}
+                  </div>
+                </div>
+                <!-- 手机端蓝牙通道默认常开、不给开关（与设置页同一口径，见 NetworkSection 的说明） -->
+                <SettingsToggle
+                  v-if="!(app.isMobile && ch.channel === 'bluetooth')"
+                  :model-value="ch.enabled"
+                  :pending="channelBusy === ch.channel || app.isChannelPending(ch.channel)"
+                  :disabled="!ch.available"
+                  :label="ch.channel === 'lan' ? t('friend.add.channel.lan') : t('friend.add.channel.bluetooth')"
+                  @update:model-value="(v: boolean) => toggleChannel(ch, v)"
+                />
+              </div>
+            </div>
+          </section>
+
+          <!-- 跨网通道（VPN / 公网中转）：**不是发现通道**，开关与配置都在设置页。这里只如实告知
+               "局域网/蓝牙之外还开着什么"，并说清它们只连通**已是好友**的人 —— 避免用户在中转场景
+               误以为"中转能搜到陌生人"（哑管道不为陌生人配对，公网首次加好友需经共同好友）。 -->
+          <section class="rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] px-3 py-2.5">
+            <div class="text-caption font-medium text-[var(--gosslan-text-2)]">
+              {{ t("friend.add.crossNet.title") }}
+            </div>
+            <div class="mt-2 flex items-center justify-between gap-3">
+              <span class="text-body text-[var(--gosslan-text)]">{{ t("friend.add.crossNet.routed") }}</span>
+              <span class="text-meta text-[var(--gosslan-text-2)]">
+                {{ routedCount > 0 ? t("friend.add.crossNet.routed.on", { n: routedCount }) : t("friend.add.crossNet.routed.off") }}
+              </span>
+            </div>
+            <div class="mt-1.5 flex items-center justify-between gap-3">
+              <span class="text-body text-[var(--gosslan-text)]">{{ t("friend.add.crossNet.relay") }}</span>
+              <span class="text-meta text-[var(--gosslan-text-2)]">
+                {{ relay?.enabled
+                  ? (relay.connected ? t("friend.add.crossNet.relay.connected") : t("friend.add.crossNet.relay.connecting"))
+                  : t("friend.add.crossNet.relay.off") }}
+              </span>
+            </div>
+            <p class="mt-2 border-t border-[var(--gosslan-divider)] pt-2 text-meta leading-relaxed text-[var(--gosslan-text-2)]">
+              {{ t("friend.add.crossNet.hint") }}
+            </p>
+          </section>
+
+          <PrimaryBtn size="large" class="w-full" :disabled="loading" @click="scan">
+            {{ t("friend.add.rescan") }}
+          </PrimaryBtn>
+        </div>
+      </OverlayScroll>
+    </div>
+
+    <div v-else class="flex h-[min(400px,56vh)] min-h-0 flex-col">
       <SearchField
         v-model="keyword"
-        class="mb-2 w-full"
+        class="mb-2 w-full shrink-0"
         :maxlength="MAX_SEARCH_KEYWORD_CHARS"
         :placeholder="t('friend.add.searchPlaceholder')"
         :aria-label="t('friend.add.searchPlaceholder')"
       />
-      <OverlayScroll class="gosslan-scroll max-h-72">
+      <div v-if="filteredPeers.list.length === 0" class="flex min-h-0 flex-1 items-center justify-center">
+        <StateBlock
+          kind="empty"
+          compact
+          :title="t('friend.add.noMatch')"
+          :detail="t('friend.add.noMatchHint')"
+        />
+      </div>
+      <OverlayScroll v-else class="gosslan-scroll min-h-0 flex-1" data-add-friend-list :aria-label="t('friend.add.deviceList')">
         <div
           v-for="p in filteredPeers.list"
           :key="p.device_id"
+          data-add-friend-row
           class="flex items-center gap-3 border-b border-[var(--gosslan-border)] px-1 py-2 last:border-0 [contain-intrinsic-size:auto_53px] [content-visibility:auto]"
           :class="{ 'opacity-60': isMaybeOffline(p) }"
         >
           <AvatarBox class="h-9 w-9" :id="p.device_id" :src="p.avatar" />
           <div class="min-w-0 flex-1">
-            <div class="truncate text-body" :title="p.nickname">{{ p.nickname }}</div>
+            <div class="truncate text-body text-[var(--gosslan-text)]" :title="p.nickname"><HighlightText :text="p.nickname" :keyword="query" /></div>
             <!-- 链路类型**必须由后端给**（`peer.link`）：以前用 `p.ip || 蓝牙直连` 反推，
                  于是同一 Tailscale 网段（Routed）的设备也被标成"蓝牙直连"（用户 2026-09-12
                  实测反馈）。现在只有后端确认是 BLE 链路（`link === "bluetooth"`）才这么写。 -->
-            <div class="text-meta text-[var(--gosslan-text-2)]">
-              {{ peerAddress(p) }}
+            <div class="truncate text-meta text-[var(--gosslan-text-2)]" :title="`${peerAddress(p)}${isMaybeOffline(p) ? ' · ' + t('friend.add.maybeOffline') : ''}`">
+              <HighlightText :text="peerAddress(p)" :keyword="query" />
               <span v-if="isMaybeOffline(p)"> · {{ t("friend.add.maybeOffline") }}</span>
             </div>
           </div>
-          <button
+          <SecondaryBtn
             v-if="friendIds.has(p.device_id)"
-            class="tap-safe flex shrink-0 items-center gap-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-1.5 text-meta font-medium text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
+            variant="outline"
+            size="xs"
+            shrink
             :title="t('friend.add.alreadyFriend')"
             :aria-label="t('friend.add.alreadyFriend')"
             @click="emit('chat', p.device_id)"
           >
-            <Icon name="message-circle" class="h-3.5 w-3.5" />
+            <Icon name="message-circle" class="h-3.5 w-3.5" aria-hidden="true" />
             {{ t("conv.startChat") }}
-          </button>
+          </SecondaryBtn>
           <!-- 对方已先申请加我 → 直接同意/拒绝（与「新朋友」页同一套动作） -->
           <span v-else-if="pendingFromIds.has(p.device_id)" class="flex shrink-0 items-center gap-1.5">
-            <button
-              class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-avatar-radius)] bg-[var(--gosslan-primary-active)] text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)] disabled:opacity-50"
-              :title="t('common.agree')" :aria-label="t('common.agree')"
-              :disabled="responding[p.device_id]"
+            <PrimaryBtn
+              size="xs"
+              shrink
+              :title="t('common.agree')"
+              :aria-label="t('common.agree')"
+              :disabled="!!responding[p.device_id]"
               @click="respond(p.device_id, true)"
             >
-              <Icon name="check" class="h-4 w-4" />
-            </button>
-            <button
-              class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
-              :title="t('common.reject')" :aria-label="t('common.reject')"
-              :disabled="responding[p.device_id]"
+              <Icon name="check" class="h-3.5 w-3.5" aria-hidden="true" />
+              {{ t("common.agree") }}
+            </PrimaryBtn>
+            <SecondaryBtn
+              variant="outline"
+              size="xs"
+              shrink
+              :title="t('common.reject')"
+              :aria-label="t('common.reject')"
+              :disabled="!!responding[p.device_id]"
               @click="respond(p.device_id, false)"
             >
-              <Icon name="x" class="h-4 w-4" />
-            </button>
+              {{ t("common.reject") }}
+            </SecondaryBtn>
           </span>
           <!-- 我发出、还没被处理 → 「等待对方同意」+ 可取消；撤回后保留一行终态并可再次添加 -->
           <span v-else-if="outgoingByPeer.get(p.device_id)" class="flex shrink-0 items-center gap-1.5">
             <template v-if="outgoingByPeer.get(p.device_id)!.status === 'waiting'">
               <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("friend.add.waiting") }}</span>
-              <button
-                class="tap-safe rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2.5 py-1 text-meta text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
-                :disabled="cancelling[p.device_id]"
+              <SecondaryBtn
+                variant="outline"
+                size="xs"
+                shrink
+                :disabled="!!cancelling[p.device_id]"
                 @click="cancel(p.device_id)"
               >
                 {{ t("friend.add.cancel") }}
-              </button>
+              </SecondaryBtn>
             </template>
             <template v-else>
               <span
@@ -541,43 +612,37 @@ async function add(peerId: string) {
                   ? t("friend.add.withdrawn")
                   : t("friend.add.withdrawnUnconfirmed") }}
               </span>
-              <button
-                class="tap-safe flex items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-2.5 py-1 text-meta font-medium text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
-                @click="add(p.device_id)"
-              >
-                <Icon name="user-plus" class="h-3 w-3" />
+              <PrimaryBtn size="xs" shrink @click="add(p.device_id)">
+                <Icon name="user-plus" class="h-3.5 w-3.5" aria-hidden="true" />
                 {{ t("friend.add.addAgain") }}
-              </button>
+              </PrimaryBtn>
             </template>
           </span>
           <button
             v-else-if="inCooldown(p.device_id)"
             disabled
-            class="flex cursor-default items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-1.5 text-meta font-medium text-[var(--gosslan-text-2)]"
+            class="tap-safe flex min-h-7 shrink-0 cursor-default items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-1 text-meta font-medium text-[var(--gosslan-text-2)]"
           >
-            <Icon name="check" class="h-3.5 w-3.5" />
+            <Icon name="check" class="h-3.5 w-3.5" aria-hidden="true" />
             {{ t("friend.add.done") }}
           </button>
-          <button
-            v-else
-            class="tap-safe flex items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-1.5 text-meta font-medium text-[var(--gosslan-on-primary)] transition hover:bg-[var(--gosslan-primary-hover)]"
-            @click="add(p.device_id)"
-          >
-            <Icon name="user-plus" class="h-3.5 w-3.5" />
+          <PrimaryBtn v-else size="xs" shrink @click="add(p.device_id)">
+            <Icon name="user-plus" class="h-3.5 w-3.5" aria-hidden="true" />
             {{ t("friend.add.add") }}
-          </button>
+          </PrimaryBtn>
         </div>
       </OverlayScroll>
       <div
         v-if="filteredPeers.total > MAX_RENDER"
-        class="mt-1 text-center text-meta text-[var(--gosslan-text-2)]"
+        class="mt-1 shrink-0 text-center text-meta text-[var(--gosslan-text-2)]"
       >
         {{ t("friend.add.truncated", { shown: MAX_RENDER, total: filteredPeers.total }) }}
       </div>
-    </template>
+    </div>
 
     <!-- 复制邀请：常驻（空态与有节点时都能拿到），跨网段口头交换设备 ID 的唯一入口 -->
-    <SecondaryBtn variant="outline" size="large" class="mt-2 w-full" @click="copyInvite">
+    <SecondaryBtn variant="outline" size="large" class="mt-3 w-full" @click="copyInvite">
+      <Icon name="copy" class="h-4 w-4" aria-hidden="true" />
       {{ t("friend.add.copyInvite") }}
     </SecondaryBtn>
   </BaseModal>

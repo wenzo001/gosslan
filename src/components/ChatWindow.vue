@@ -2321,11 +2321,12 @@ function retryHistory() {
          浅警告底 + 描边 + 圆角，点正文开全文弹窗，右侧 ✕ 只收起、不删公告。 -->
     <div
       v-if="isGroup && announcementVisible"
-      class="mx-2 mt-1 flex shrink-0 items-start gap-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-warning-soft)] bg-[color-mix(in_srgb,var(--gosslan-warning)_8%,transparent)] px-3 py-2"
+      data-announcement-banner
+      class="mx-2 mt-1 flex shrink-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-warning-soft)] bg-[color-mix(in_srgb,var(--gosslan-warning)_8%,transparent)] px-2 py-1"
     >
-      <Icon name="megaphone" class="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gosslan-warning-ink)]" aria-hidden="true" />
+      <Icon name="megaphone" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-warning-ink)]" aria-hidden="true" />
       <button
-        class="tap-safe min-w-0 flex-1 truncate rounded-[var(--gosslan-radius-sm)] px-1.5 py-0.5 text-left text-meta text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
+        class="tap-safe min-w-0 flex-1 truncate rounded-[var(--gosslan-radius-sm)] px-1 py-0.5 text-left text-meta leading-4 text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
         :title="announcement?.text"
         @click="announceViewOpen = true"
       >
@@ -2333,12 +2334,12 @@ function retryHistory() {
       </button>
       <button
         type="button"
-        class="tap-safe -mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+        class="tap-safe -mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
         :title="t('group.announceDismiss')"
         :aria-label="t('group.announceDismiss')"
         @click="dismissAnnouncement"
       >
-        <Icon name="x" class="h-3.5 w-3.5" />
+        <Icon name="x" class="h-3 w-3" aria-hidden="true" />
       </button>
     </div>
 

@@ -6,6 +6,15 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.25.0] - 2026-12-18
+
+### New & improved: long-text folding, search highlighting and interaction polish
+- **Long-text folding**: added ClampedText, which defaults to 3 / 5 / 7 lines by importance with an Expand / Collapse control at the end; applied to task descriptions, replies and history, favorite bodies and merged-forward items, group announcements, logs and forwarding lists.
+- **Search keyword highlighting**: added HighlightText to mark matched text in contacts, favorites, add-friend, group member, forward target, task attribute, @-mention, shared directory and history search results; rendering goes through the template, with no new v-html sink.
+- **Task board**: the local-only marker is now a private Undone / Done classification with a lock and clear local-only wording; already marked terminal tasks can still be unmarked; the whole task row opens details; descriptions start at 6 lines and cap at 8 before scrolling inside; filter wrapping and coarse-pointer targets were fixed.
+- **Dialogs and chat**: add-friend has a fixed content height and a stable first-discovery order; group announcement, group member, create-group and add-friend dialogs use the unified Apple HIG styling and confirm dialogs; the full-text modal has a fixed height; pasting into the composer scrolls the caret into view; the announcement banner and help dialog are more compact.
+- **My Network and contacts**: the topology list supports filtering, search and theme following, with loading and stale hints; contact search highlights matched keywords, a group-member hit opens the group chat and a friend hit opens the profile.
+
 ## [7.24.0] - 2026-12-17
 
 ### New & improved: global search, unified inputs and task reply deletion

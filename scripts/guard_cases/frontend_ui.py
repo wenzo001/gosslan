@@ -1016,17 +1016,12 @@ CASES: list[Case] = [
         "     原路退了回来。真浏览器实测过两态：旧顺序停在 /contacts，新顺序进 /chats/<peer> 且输入框在场。"
         "     纯逻辑那半边另有 `backStack.test.ts` 的「端口拒退」一格，这一条钉的是**调用点顺序**"
         "     （它没有任何其它机器凭据，退回 fire-and-forget 不报错也不影响构建）。"
-        "     注入 = 退回「先关弹窗 + void router.push」那一份原样代码。",
+        "     注入 = 把唯一那处 `await pushRoute` 改回 fire-and-forget 的 `void pushRoute`"
+        "     （先落路由再开 activeConv 的修复不允许顺手把 await 丢掉）。",
         file=ROOT / "src" / "layouts" / "ResponsiveLayout.vue",
         injections=[(
-            """  try {
-    await pushRoute(router, { name: "conversation", params: { convId: peerId } });
-  } finally {
-    // 导航被守卫挡掉也要关弹窗，否则弹窗永远关不上。
-    addFriendOpen.value = false;
-  }""",
-            """  addFriendOpen.value = false;
-  void pushRoute(router, { name: "conversation", params: { convId: peerId } });""",
+            "    await pushRoute(router, { name: \"conversation\", params: { convId: peerId } });",
+            "    void pushRoute(router, { name: \"conversation\", params: { convId: peerId } });",
         )],
         cmd=["node", "--test", "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
              "src/utils/designGuards.test.ts"],
@@ -1095,6 +1090,7 @@ CASES: list[Case] = [
     // 拿不到 caret/range（极端情形，例如编辑器没被聚焦就收到粘贴）：退回原生插入。
     // 宁可那一次慢一点，也不能把用户粘贴的内容吞掉。
     document.execCommand("insertText", false, text.slice(0, room));
+    scrollCaretVisibleAfterPaste();
   }""",
             """  document.execCommand("insertText", false, text.slice(0, room));""",
         )],

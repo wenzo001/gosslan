@@ -2,6 +2,7 @@
 import { t } from "@/i18n";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import SearchField from "@/components/ui/SearchField.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
 import { computed, ref, watch } from "vue";
 import { INPUT_DEFER_MS } from "@/utils/defer";
 import { refDebounced } from "@vueuse/core";
@@ -147,7 +148,7 @@ const kindLabel = computed(() => KIND_LABELS[props.kind] ?? t("msg.message"));
             {{ t("common.group") }}
           </span>
           <AvatarBox v-else class="h-9 w-9 shrink-0 text-body" :id="c.id" :src="c.avatar" />
-          <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="c.name">{{ c.name }}</span>
+          <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="c.name"><HighlightText :text="c.name" :keyword="query" /></span>
         </button>
         <StateBlock v-if="filtered.length === 0" kind="empty" compact :title="t('msg.noMatch')" />
       </OverlayScroll>

@@ -20,7 +20,7 @@ test("主视图：待我处理复用 isTodoBoardMine（含成员可接手的 v2 
   const unclaimed = item({ todoId: "c", status: "todo", ownerId: null, creator: "alice" });
   const legacyUnclaimed = item({ todoId: "d", status: "todo", ownerId: null, model: "", creator: "alice" });
   const all = [mineOwned, others, unclaimed, legacyUnclaimed];
-  const base = { createdOnly: false, stage: "any" as const, pendingOnly: false, myId: "me", memberCanTake: true };
+  const base = { createdOnly: false, stage: "any" as const, progress: "all" as const, myId: "me", memberCanTake: true };
   assert.deepEqual(
     filterActiveBoardTodos(all, { ...base, view: "mine" }).map((x) => x.todoId),
     ["a", "c"],
@@ -36,41 +36,67 @@ test("主视图：待我处理复用 isTodoBoardMine（含成员可接手的 v2 
   );
 });
 
-test("次级筛选：我创建的 / 阶段 / 待提测（可叠加，不改变任务本身）", () => {
+test("次级筛选：我创建的 / 阶段 / 个人进度（可叠加，不改变任务本身）", () => {
   const a = item({ todoId: "a", creator: "me", ownerId: "bob", status: "doing" });
   const b = item({ todoId: "b", creator: "alice", ownerId: "bob", status: "done" });
   const legacy = item({ todoId: "c", creator: "me", ownerId: "bob", model: "", status: "overdue" });
   const list = [a, b, legacy];
   const base = { view: "all" as const, myId: "me", memberCanTake: false };
   assert.deepEqual(
-    filterActiveBoardTodos(list, { ...base, createdOnly: true, stage: "any", pendingOnly: false }).map((x) => x.todoId),
+    filterActiveBoardTodos(list, { ...base, createdOnly: true, stage: "any", progress: "all" }).map((x) => x.todoId),
     ["a", "c"],
   );
   assert.deepEqual(
-    filterActiveBoardTodos(list, { ...base, createdOnly: false, stage: "done", pendingOnly: false }).map((x) => x.todoId),
+    filterActiveBoardTodos(list, { ...base, createdOnly: false, stage: "done", progress: "all" }).map((x) => x.todoId),
     ["b"],
   );
   assert.deepEqual(
-    filterActiveBoardTodos(list, { ...base, createdOnly: true, stage: "doing", pendingOnly: false }).map((x) => x.todoId),
+    filterActiveBoardTodos(list, { ...base, createdOnly: true, stage: "doing", progress: "all" }).map((x) => x.todoId),
     ["a"],
   );
   assert.deepEqual(
-    filterActiveBoardTodos(list, { ...base, createdOnly: false, stage: "legacy_overdue", pendingOnly: false }).map((x) => x.todoId),
+    filterActiveBoardTodos(list, { ...base, createdOnly: false, stage: "legacy_overdue", progress: "all" }).map((x) => x.todoId),
     ["c"],
   );
+  // 做完了：只保留本机打了个人标记的任务（与共享任务状态无关）
   assert.deepEqual(
     filterActiveBoardTodos(list, {
       ...base,
       createdOnly: false,
       stage: "any",
-      pendingOnly: true,
+      progress: "done",
       pendingIds: new Set(["b", "c"]),
     }).map((x) => x.todoId),
     ["b", "c"],
   );
+  // 还没做：只保留「可打个人标记」且未标记的任务（范围外/已标记都排除）
+  assert.deepEqual(
+    filterActiveBoardTodos(list, {
+      ...base,
+      createdOnly: false,
+      stage: "any",
+      progress: "undone",
+      pendingIds: new Set(["c"]),
+      personalScope: (x) => x.todoId !== "b",
+    }).map((x) => x.todoId),
+    ["a"],
+  );
+  // 做完了也必须收窄到仍与我相关的标记：否则任务转交/移除我的角色后，
+  // 它仍留在「做完了」里，但行上的撤销入口已经隐藏，用户清不掉。
+  assert.deepEqual(
+    filterActiveBoardTodos(list, {
+      ...base,
+      createdOnly: false,
+      stage: "any",
+      progress: "done",
+      pendingIds: new Set(["b", "c"]),
+      personalScope: (x) => x.todoId !== "b",
+    }).map((x) => x.todoId),
+    ["c"],
+  );
   // 空 myId 时 createdOnly 不给任何人命中（身份未就绪不误判）
   assert.equal(
-    filterActiveBoardTodos(list, { view: "all", createdOnly: true, stage: "any", pendingOnly: false, myId: "", memberCanTake: false }).length,
+    filterActiveBoardTodos(list, { view: "all", createdOnly: true, stage: "any", progress: "all", myId: "", memberCanTake: false }).length,
     0,
   );
 });

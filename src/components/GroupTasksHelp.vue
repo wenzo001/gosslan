@@ -8,6 +8,7 @@
  */
 import BaseModal from "@/components/BaseModal.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
+import Icon from "@/components/ui/Icon.vue";
 import { useAppStore } from "@/stores/useAppStore";
 import { t } from "@/i18n";
 
@@ -63,6 +64,17 @@ const app = useAppStore();
       <p>{{ t("todo.help.now") }}</p>
       <p class="text-[var(--gosslan-text-2)]">{{ t("todo.help.legacy") }}</p>
       <p class="text-caption text-[var(--gosslan-text-2)]">{{ t("todo.help.roles") }}</p>
+
+      <div
+        role="note"
+        class="rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] p-2 text-caption"
+      >
+        <div class="flex items-center gap-1.5 font-medium text-[var(--gosslan-text)]">
+          <Icon name="lock" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" aria-hidden="true" />
+          {{ t("todo.help.personalMarkTitle") }}
+        </div>
+        <p class="mt-1 leading-relaxed text-[var(--gosslan-text-2)]">{{ t("todo.help.personalMark") }}</p>
+      </div>
     </div>
 
     <template #footer>

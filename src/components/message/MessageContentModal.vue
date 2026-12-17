@@ -63,62 +63,77 @@ async function openLink(href: string) {
 
 <template>
   <!-- 全文弹窗：文本 / 代码共用，内容可滚动、可复制；关闭后消息布局不变 -->
+  <!-- 全文弹窗：文本 / 代码共用，内容可滚动、可复制；关闭后消息布局不变。
+       2026-12-17：固定内容区高度（不随文案长短弹跳）；文本档收窄成阅读列 + 两侧留白，
+       复制按钮移入 BaseModal #footer（固定底部不随内容滚走）。 -->
   <BaseModal
     :open="open"
     :title="kind === 'code' ? t('msg.codePreview') : t('msg.fullText')"
-    width="max-w-4xl"
+    :width="kind === 'code' ? 'max-w-4xl' : 'max-w-2xl'"
     @close="emit('close')"
   >
-    <!-- 代码档：滚动收进 CodeBlock 的代码区（头部固定），外层不再滚 ⇒ 只有一层滚动条；
-         文本档保持原来的整块滚动。 -->
-    <CodeBlock
+    <!-- 代码档：滚动收进 CodeBlock 的代码区（头部固定），外层不再滚 ⇒ 只有一层滚动条。 -->
+    <div
       v-if="kind === 'code'"
-      :code="content"
-      :language="language"
-      scrollable
-      max-height="60vh"
-    />
-    <OverlayScroll v-else class="max-h-[70vh]">
-      <div
-        class="gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed text-[var(--gosslan-text)]"
-        :style="{ wordBreak: 'break-word' }"
-      >
-        <template v-for="(seg, i) in segments" :key="i">
-          <MessageLinkText
-            v-if="seg.kind === 'link'"
-            class="text-[var(--gosslan-accent-ink)]"
-            :href="seg.href"
-            :label="seg.value"
-            @open="openLink"
-          />
-          <img
-            loading="lazy" decoding="async"
-            v-else-if="seg.kind === 'emoji'"
-            :src="seg.url"
-            :alt="seg.value"
-            :title="seg.value"
-            class="emoji-img"
-          />
-          <MentionToken
-            v-else-if="seg.kind === 'mention' || seg.kind === 'mention-self'"
-            :self="seg.kind === 'mention-self'"
-            :foreground="mentionFg"
-            :background="mentionBg"
-          >{{ seg.value }}</MentionToken>
-          <span v-else>{{ seg.value }}</span>
-        </template>
-      </div>
-    </OverlayScroll>
-    <div class="mt-3 flex justify-end">
-      <button
-        class="tap-safe preview-action"
-        :class="copied ? 'text-[var(--gosslan-accent-ink)]' : ''"
-        @click="emit('copy', content)"
-      >
-        <Icon name="check" v-if="copied" class="h-3 w-3" />
-        <Icon name="copy" v-else class="h-3 w-3" />
-        {{ copied ? t("common.copied") : t("common.copy") }}
-      </button>
+      class="h-[min(56vh,520px)] min-h-0 overflow-hidden"
+    >
+      <CodeBlock
+        :code="content"
+        :language="language"
+        scrollable
+        fill
+      />
     </div>
+    <!-- 文本档：固定高度 + 阅读列两侧留白；长文只在内部滚动，弹窗高度稳定。
+         ⚠️ 固定高度必须落在**外层 div**：OverlayScroll 宿主自带 `height:100%`（更高优先级），
+         直接挂在它身上会被覆盖回内容高度（实测短/长两档 151 vs 868）。 -->
+    <div v-else class="h-[min(56vh,520px)] min-h-0 overflow-hidden">
+      <OverlayScroll>
+        <div class="mx-auto w-full max-w-[40rem] px-2 pb-1">
+          <div
+            class="gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed text-[var(--gosslan-text)]"
+            :style="{ wordBreak: 'break-word' }"
+          >
+            <template v-for="(seg, i) in segments" :key="i">
+              <MessageLinkText
+                v-if="seg.kind === 'link'"
+                class="text-[var(--gosslan-accent-ink)]"
+                :href="seg.href"
+                :label="seg.value"
+                @open="openLink"
+              />
+              <img
+                loading="lazy" decoding="async"
+                v-else-if="seg.kind === 'emoji'"
+                :src="seg.url"
+                :alt="seg.value"
+                :title="seg.value"
+                class="emoji-img"
+              />
+              <MentionToken
+                v-else-if="seg.kind === 'mention' || seg.kind === 'mention-self'"
+                :self="seg.kind === 'mention-self'"
+                :foreground="mentionFg"
+                :background="mentionBg"
+              >{{ seg.value }}</MentionToken>
+              <span v-else>{{ seg.value }}</span>
+            </template>
+          </div>
+        </div>
+      </OverlayScroll>
+    </div>
+    <template #footer>
+      <div class="flex items-center justify-end">
+        <button
+          class="tap-safe preview-action"
+          :class="copied ? 'text-[var(--gosslan-accent-ink)]' : ''"
+          @click="emit('copy', content)"
+        >
+          <Icon name="check" v-if="copied" class="h-3 w-3" />
+          <Icon name="copy" v-else class="h-3 w-3" />
+          {{ copied ? t("common.copied") : t("common.copy") }}
+        </button>
+      </div>
+    </template>
   </BaseModal>
 </template>

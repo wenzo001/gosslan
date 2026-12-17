@@ -19,6 +19,7 @@ import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
 import { useAutoGrowTextarea } from "@/composables/useAutoGrowTextarea";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import SearchField from "@/components/ui/SearchField.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
 import AvatarBox from "@/components/ui/AvatarBox.vue";
 import GroupAvatar from "@/components/ui/GroupAvatar.vue";
 import { useMemberProfile } from "@/composables/useMemberProfile";
@@ -303,6 +304,7 @@ async function onClose() {
           :key="c.id"
           type="button"
           role="checkbox"
+          :aria-label="c.name"
           :aria-checked="selected.includes(c.id)"
           class="flex w-full items-center gap-2.5 px-3 py-2 text-left transition"
           :class="selected.includes(c.id) ? 'gosslan-row-selected' : 'hover:bg-[var(--gosslan-hover)]'"
@@ -333,7 +335,7 @@ async function onClose() {
             class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]"
             :class="selected.includes(c.id) ? 'font-medium' : ''"
             :title="c.name"
-          >{{ c.name }}</span>
+          ><HighlightText :text="c.name" :keyword="query" /></span>
         </button>
       </OverlayScroll>
     </div>

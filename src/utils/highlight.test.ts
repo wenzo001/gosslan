@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { escHtml, highlightText } from "./highlight.ts";
+import { escHtml, highlightSegments, highlightText } from "./highlight.ts";
 
 test("escHtml 转义 HTML 元字符（XSS 第一道防线）", () => {
   assert.equal(escHtml(`<img src=x onerror="alert(1)">`), "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
@@ -53,6 +53,21 @@ test("关键词命中 HTML 实体名时不破坏转义（用户 2026-09-16）", 
   // lt / gt / quot 同理
   assert.ok(highlightText("a < b", "lt").includes("&lt;"));
   assert.ok(highlightText('say "hi"', "quot").includes("&quot;"));
+});
+
+test("highlightSegments：与 highlightText 同一匹配口径，切出命中片段供模板渲染", () => {
+  const seg = highlightSegments("Foo bar FOO", "foo");
+  assert.deepEqual(seg, [
+    { text: "Foo", hit: true },
+    { text: " bar ", hit: false },
+    { text: "FOO", hit: true },
+  ]);
+  assert.deepEqual(highlightSegments("plain", "  "), [{ text: "plain", hit: false }]);
+  assert.deepEqual(highlightSegments("", "x"), []);
+  assert.deepEqual(highlightSegments("1x2", "1.2"), [{ text: "1x2", hit: false }]);
+  // 片段拼接后必须与原文完全一致（不丢空格、不重复命中）
+  const text = "收藏 image-e5d1 1 文本";
+  assert.equal(highlightSegments(text, "1").map((x) => x.text).join(""), text);
 });
 
 test("文本里的 HTML 先被转义，再标记 —— 不产生可执行标记", () => {

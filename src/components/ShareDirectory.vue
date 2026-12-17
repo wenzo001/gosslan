@@ -4,6 +4,7 @@ import Icon from "@/components/ui/Icon.vue";
 import type { IconName } from "@/components/ui/iconRegistry";
 import SegmentedControl from "@/components/ui/SegmentedControl.vue";
 import SearchField from "@/components/ui/SearchField.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
@@ -958,8 +959,8 @@ async function download(e: ShareEntry) {
               <Icon name="file-archive" class="h-4 w-4" />
             </span>
             <div class="min-w-0 flex-1">
-              <div class="truncate font-medium" :title="event.rootPath">{{ event.rootPath || "/" }}</div>
-              <div class="mt-0.5 truncate text-caption text-[var(--gosslan-text-2)]" :title="t('share.historyPeer', { nickname: event.peerNickname, size: formatBytes(event.size), status: t(`share.status.${event.status}`) })">{{ t("share.historyPeer", { nickname: event.peerNickname, size: formatBytes(event.size), status: t(`share.status.${event.status}`) }) }}</div>
+              <div class="truncate font-medium" :title="event.rootPath"><HighlightText :text="event.rootPath || '/'" :keyword="deferredHistoryQuery" /></div>
+              <div class="mt-0.5 truncate text-caption text-[var(--gosslan-text-2)]" :title="t('share.historyPeer', { nickname: event.peerNickname, size: formatBytes(event.size), status: t(`share.status.${event.status}`) })"><HighlightText :text="t('share.historyPeer', { nickname: event.peerNickname, size: formatBytes(event.size), status: t(`share.status.${event.status}`) })" :keyword="deferredHistoryQuery" /></div>
             </div>
             <div class="flex shrink-0 items-center gap-0.5">
               <button
@@ -985,7 +986,7 @@ async function download(e: ShareEntry) {
               <li v-for="item in historyEntries[event.eventId]" :key="item.path" class="flex items-center justify-between gap-3 rounded-[var(--gosslan-radius-sm)] px-1.5 py-0.5 text-caption">
                 <span class="flex min-w-0 items-center gap-1.5">
                   <Icon :name="item.isDir ? 'folder' : fileIcon(item.path)" class="h-3.5 w-3.5 shrink-0" :class="item.isDir ? 'text-[var(--gosslan-warning-ink)]' : 'text-[var(--gosslan-text-2)]'" />
-                  <span class="min-w-0 truncate" :title="item.path">{{ item.path }}</span>
+                  <span class="min-w-0 truncate" :title="item.path"><HighlightText :text="item.path" :keyword="deferredHistoryQuery" /></span>
                 </span>
                 <span class="shrink-0 tabular-nums text-[var(--gosslan-text-2)]">{{ item.isDir ? t("share.folder") : formatBytes(item.size) }}</span>
               </li>

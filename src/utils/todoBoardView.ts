@@ -5,7 +5,7 @@
  *  - 主视图两个：`mine`=「待我处理」（复用 `isTodoBoardMine`，与蓝徽标/我的任务同谓词）、
  *    `all`=「全部任务」（所有未归档任务，不按角色隐藏）；`archived` 走单独入口。
  *  - 次级筛选：`createdOnly`（我创建的）、`stage`（阶段投影 `todoStage`）、
- *    `pendingOnly`（本机个人「待提测」标记，不改变共享状态与计数）。
+ *    `progress`（本机个人标记的「还没做 / 做完了」分类，不改变共享状态与计数）。
  *  - 行内主动作按阶段/权限给出，复用 `todoActionPermissions`（与详情、后端同一套判据）；
  *    旧版任务保留直接完成但文案明确「完成任务」；终态/无权/归档返回 null（隐藏而不是点了失败）。
  */
@@ -38,13 +38,18 @@ export function legacyFilterMapping(f: LegacyTodoFilter): LegacyFilterMapping {
   }
 }
 
+/** 本机个人标记分类（仅当前用户/设备可见，与共享任务状态无关）。 */
+export type PersonalProgress = "all" | "undone" | "done";
+
 export interface ActiveBoardFilter {
   view: "mine" | "all";
   createdOnly: boolean;
   stage: TodoStage | "any";
-  pendingOnly: boolean;
-  /** 当前用户本机「待提测」todoId 集合（无标记传空集）。 */
+  progress: PersonalProgress;
+  /** 当前用户本机标记为「做完了」的 todoId 集合（无标记传空集）。 */
   pendingIds?: ReadonlySet<string>;
+  /** 个人标记档的收窄范围：「还没做」只列可打标任务；「做完了」只留仍与我相关、还能撤销的标记。 */
+  personalScope?: (x: TodoItem) => boolean;
   myId: string;
   /** 当前用户是否为本群成员（待接手任务的「待我处理」资格）。 */
   memberCanTake: boolean;
@@ -55,7 +60,11 @@ export function filterActiveBoardTodos(items: TodoItem[], q: ActiveBoardFilter):
     if (q.view === "mine" && !isTodoBoardMine(x, q.myId, { memberCanTake: q.memberCanTake })) return false;
     if (q.createdOnly && (!q.myId || x.creator !== q.myId)) return false;
     if (q.stage !== "any" && todoStage(x) !== q.stage) return false;
-    if (q.pendingOnly && !(q.pendingIds?.has(x.todoId) ?? false)) return false;
+    if (q.progress !== "all") {
+      const marked = q.pendingIds?.has(x.todoId) ?? false;
+      if (q.progress === "done" ? !marked : marked) return false;
+      if (q.personalScope && !q.personalScope(x)) return false;
+    }
     return true;
   });
 }

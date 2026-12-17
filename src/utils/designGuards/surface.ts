@@ -1733,10 +1733,10 @@ export function checkComposerUnitDelete(o: ComposerUnitDeleteSources): GuardIssu
 /**
  * 群任务「新建 / 编辑」草稿弹窗的尺寸判据（用户 2026-11-09：「这个框框太窄了」）。
  *
- * 用户要的是「描述能舒适写长文」+「整页只有一层滚动」，不是某一处截图好看：
+ * 用户要的是「描述能舒适写长文」+「到 8 行封顶后只在描述框内部滚动」，不是某一处截图好看：
  *   - 弹窗宽度按内容放宽（`max-w-2xl`），新增/编辑共用同一个 BaseModal，窄窗由 `w-full` 回退；
- *   - 描述框有最小高度、不许死高度、不许内部再滚一层（`resize-none` + `overflow-y-hidden`）；
- *   - 自动长高必须真的接在 `scrollHeight` 上。
+ *   - 描述框有最小高度、不许死高度（`resize-none`）；上限滚动交给统一的 `useAutoGrowTextarea`；
+ *   - 自动长高必须真的接在 `scrollHeight` 上，到 8 行封顶。
  * 反例自证：宽度改回 `max-w-lg`、给描述框加 `h-24`，都必须红（见 designGuards.test.ts）。
  */
 export function checkTodoDraftForm(src: string): Array<{ line: number; message: string }> {
@@ -1777,7 +1777,7 @@ export function checkTodoDraftForm(src: string): Array<{ line: number; message: 
       if (dead) {
         out.push({
           line,
-          message: `TD-02：描述框不许死高度/内部滚动（命中 \`${dead}\`）—— 长文会被钉在一个固定高度里。`,
+          message: `TD-02：描述框 class 不许写死高度/手写 overflow-y-auto（命中 \`${dead}\`）—— 高度与上限滚动只交给统一自增高。`,
         });
       }
     }
@@ -1794,4 +1794,3 @@ export function checkTodoDraftForm(src: string): Array<{ line: number; message: 
   }
   return out;
 }
-

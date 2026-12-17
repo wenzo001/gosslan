@@ -468,11 +468,14 @@ function toastLocateFailure(result: "found" | "not-found" | "error") {
   else if (reason === "load-error") app.toast(t("search.locateLoadFail"), "error");
 }
 
-async function onOpenSearchHit(payload: { convId: string; msgId: string }) {
+async function onOpenSearchHit(payload: { convId: string; msgId: string; fromContacts?: boolean }) {
   if (app.isMobile) app.setMobileView("chat");
   // 先同步打开会话（activeConv 立刻写），路由 watcher 看到已打开就不会重复拉一次。
   const opening = chat.openConversation(payload.convId);
-  await replaceRoute(router, { name: "conversation", params: { convId: payload.convId } });
+  // 从通讯录下拉进群聊是「从列表进详情」：push 保留通讯录作为返回目标；
+  // 搜索结果弹窗/消息页建议才用 replace（离开 /search 覆盖层，不把浮层留在历史里）。
+  const navigate = payload.fromContacts ? pushRoute : replaceRoute;
+  await navigate(router, { name: "conversation", params: { convId: payload.convId } });
   try {
     await opening;
   } catch (e) {
@@ -503,12 +506,18 @@ function onOpenFavorite(favId: string) {
  */
 async function openChatFromFriend(peerId: string) {
   if (app.isMobile) app.setMobileView("chat");
-  const opening = chat.openConversation(peerId);
-  void opening.catch((e: unknown) => {
-    app.toastError(e, t("common.operationFail"));
-  });
   try {
+    // ⚠️ 不能先写 activeConv：下面那个 activeConv watcher 会立刻并发推同一条路由，
+    // 把这里的 pushRoute 取消掉 ⇒ await 提前返回、finally 提前关弹窗 ⇒ 弹窗的
+    // backLayer 在 URL 还没变时 history.back() 把刚推进的聊天页撤销（用户实测
+    // 「点发起聊天没跳进去」）。先落路由，再打开会话；此时 watcher 看到 current 已匹配。
     await pushRoute(router, { name: "conversation", params: { convId: peerId } });
+    if (chat.activeConv !== peerId) {
+      const opening = chat.openConversation(peerId);
+      void opening.catch((e: unknown) => {
+        app.toastError(e, t("common.operationFail"));
+      });
+    }
   } finally {
     // 导航被守卫挡掉也要关弹窗，否则弹窗永远关不上。
     addFriendOpen.value = false;

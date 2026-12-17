@@ -68,7 +68,7 @@ describe("useAutoGrowTextarea：多行输入统一自增高", () => {
     wrapper.unmount();
   });
 
-  it("maxRows 为 Infinity 时永不封顶、也不产生内部滚动（任务描述约定）", async () => {
+  it("maxRows 为 Infinity 时永不封顶、也不产生内部滚动（统一自增高的可选档）", async () => {
     const { wrapper, ta, resizeWith } = await mountAuto({ minRows: 3, maxRows: Number.POSITIVE_INFINITY });
     resizeWith(500);
     expect(ta.style.height).toBe("502px");

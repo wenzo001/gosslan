@@ -13,7 +13,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mergePeerList, mergePeerNames, dedupePeers, sortPeersForAdd } from "./peerMerge.ts";
+import { mergePeerList, mergePeerNames, dedupePeers, stableDiscoveryOrder } from "./peerMerge.ts";
 import type { Peer } from "../types.ts";
 
 function peer(id: string, over: Partial<Peer> = {}): Peer {
@@ -89,27 +89,45 @@ test("多路径去重：同一 device_id 只留一条，优先保留链路更具
   assert.equal(dedupePeers([first, peer("c", { link: null, last_seen: 10 })])[0], first);
 });
 
-test("添加好友列表排序：好友优先 → 直连优先 → 最近 Presence → 昵称", () => {
-  const friends = new Set(["f"]);
-  const list = [
-    peer("z", { link: "relay", last_seen: 50, nickname: "阿Z" }),
-    peer("a", { link: "lan", last_seen: 10, nickname: "阿A" }),
-    peer("f", { link: null, last_seen: 1, nickname: "阿F" }),
-    peer("b", { link: "lan", last_seen: 40, nickname: "阿B" }),
-  ];
-  const sorted = sortPeersForAdd(list, { friendIds: friends });
-  assert.deepEqual(
-    sorted.map((p) => p.device_id),
-    ["f", "b", "a", "z"],
-    "好友最先；同为直连时 last_seen 大的在前；无链路/中继最后",
-  );
-});
-
-test("添加好友列表排序是纯函数：不修改入参", () => {
+test("稳定发现顺序是纯函数：不修改入参", () => {
   const list = [peer("b", { link: null }), peer("a", { link: "lan" })];
   const before = list.map((p) => p.device_id);
-  sortPeersForAdd(list, { friendIds: new Set() });
+  const ranks = new Map([["a", 0], ["b", 1]]);
+  const out = stableDiscoveryOrder(list, (id) => ranks.get(id));
   assert.deepEqual(list.map((p) => p.device_id), before, "排序必须返回新数组，store 里的顺序不许被动");
+  assert.deepEqual(out.map((p) => p.device_id), ["a", "b"], "输出按首次发现序号");
+});
+
+test("稳定发现顺序：只按首次发现序号，好友/链路/Presence 变化都不重排", () => {
+  const ranks = new Map([["a", 0], ["b", 1], ["c", 2]]);
+  const rankOf = (id: string) => ranks.get(id);
+  // 同一批设备，字段怎么翻、数组怎么乱序，输出顺序必须恒定 a→b→c
+  const shuffled = [
+    peer("c", { nickname: "阿C", link: "relay", last_seen: 999 }),
+    peer("a", { nickname: "阿A", link: null, last_seen: 1 }),
+    peer("b", { nickname: "阿B", link: "lan", last_seen: 50 }),
+  ];
+  assert.notDeepEqual(shuffled.map((p) => p.device_id), ["a", "b", "c"],
+    "反例自证：入参本身是乱序，输出必须是排过的、不是照抄");
+  const first = stableDiscoveryOrder(shuffled, rankOf);
+  assert.deepEqual(first.map((p) => p.device_id), ["a", "b", "c"], "最早发现 a 永远在最上");
+  // b 链路升级、a 链路降级：动态排序会把它们换位，稳定顺序必须不动
+  const second = stableDiscoveryOrder(
+    [
+      peer("a", { link: null, last_seen: 1 }),
+      peer("b", { link: "bluetooth", last_seen: 2 }),
+      peer("c", { link: "lan", last_seen: 1000 }),
+    ],
+    rankOf,
+  );
+  assert.deepEqual(second.map((p) => p.device_id), ["a", "b", "c"], "状态变化不许插队");
+  // 后来扫到的新设备拿更大序号 ⇒ 只追加在末尾
+  ranks.set("d", 3);
+  const appended = stableDiscoveryOrder(
+    [peer("d"), peer("b"), peer("a"), peer("c")],
+    rankOf,
+  );
+  assert.deepEqual(appended.map((p) => p.device_id), ["a", "b", "c", "d"], "新设备只往后补");
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

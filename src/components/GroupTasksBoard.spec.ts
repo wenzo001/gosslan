@@ -434,6 +434,43 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     clearAllPendingShipStorage();
   });
 
+  it("整张任务卡可点开详情：左侧图标/编号等非按钮区有效，行内动作按钮点击不误开详情", async () => {
+    const w = mountBoard();
+    await flushPromises();
+    expect(w.find("[data-detail-edit]").exists()).toBe(false);
+
+    const row = w.find('[data-todo-row="t1"]');
+    const mark = row.find("[data-todo-pending-ship]");
+    expect(mark.exists()).toBe(true);
+
+    // 行内真按钮：只执行自己的动作（个人标记），不触发整行打开详情。
+    await mark.trigger("click");
+    await flushPromises();
+    expect(w.find("[data-detail-edit]").exists()).toBe(false);
+
+    // 行列容器本身的空白/非按钮区域（图标、编号、阶段胶囊等）→ 打开详情。
+    await row.trigger("click");
+    await flushPromises();
+    expect(w.find("[data-detail-edit]").exists()).toBe(true);
+    w.unmount();
+  });
+
+  it("已归档任务行同样整卡可点开详情", async () => {
+    chatState.groupTodoRows = {
+      "group:g1": [todoMessage({ todo_id: "t3", status: "done", archived: true })],
+    };
+    const w = mountBoard();
+    await flushPromises();
+    await w.find('[data-filter="archived"]').trigger("click");
+    await flushPromises();
+    const row = w.find('[data-todo-row="t3"]');
+    expect(row.exists()).toBe(true);
+    await row.trigger("click");
+    await flushPromises();
+    expect(w.find("[data-detail-edit]").exists()).toBe(true);
+    w.unmount();
+  });
+
   it("主视图：默认「待我处理」只列与我相关的任务；切「全部任务」列出全部活动任务；已归档单独入口", async () => {
     chatState.groupTodoRows = {
       "group:g1": [
@@ -551,44 +588,85 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     w.unmount();
   });
 
-  it("本机「待提测」标记：勾选/撤销、仅本设备存储、待提测筛选与空态", async () => {
+  it("本机个人标记：仅我可见（还没做 / 做完了）、不改共享状态、分类筛选与空态", async () => {
     const w = mountBoard();
     await flushPromises();
     const mark = w.find("[data-todo-pending-ship]");
     expect(mark.exists()).toBe(true);
     expect(mark.attributes("aria-pressed")).toBe("false");
+    expect(mark.text()).toContain(t("todo.myProgress.off"));
+    expect(mark.attributes("title")).toBe(t("todo.myProgress.offTitle"));
+    expect(w.find("[data-filter-progress-group]").text()).toContain(t("todo.myProgress.localOnly"));
     await mark.trigger("click");
     await flushPromises();
     expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("true");
-    expect(w.find("[data-todo-pending-ship]").text()).toContain(t("todo.pendingShip.on"));
+    expect(w.find("[data-todo-pending-ship]").text()).toContain(t("todo.myProgress.on"));
+    // 选中态用主题强调色，不用成功绿/警告黄（避免看起来像共享任务已完成）
+    expect(w.find("[data-todo-pending-ship]").classes().join(" ")).toContain("primary-light");
     expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).not.toBeNull();
     expect(Object.prototype.hasOwnProperty.call(loadPendingShip(), JSON.stringify(["me", "g1", "t1"]))).toBe(true);
     // 不改变共享任务状态：只做本机存储与提示，不调用 updateTodo。
     expect(chatState.updateTodo).not.toHaveBeenCalled();
 
-    await w.find("[data-filter-pending]").trigger("click");
+    // 过滤：做完了 → 只剩已标记；再点一次取消筛选回到全部
+    await w.find('[data-filter-progress="done"]').trigger("click");
     await flushPromises();
     expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
-
-    await w.find("[data-filter-pending]").trigger("click");
+    expect(w.find('[data-filter-progress="done"]').attributes("aria-pressed")).toBe("true");
+    await w.find('[data-filter-progress="done"]').trigger("click");
     await flushPromises();
+    expect(w.find('[data-filter-progress="done"]').attributes("aria-pressed")).toBe("false");
+
+    // 取消个人标记：写墓碑（不删键），但绝不调用共享 updateTodo
     await w.find("[data-todo-pending-ship]").trigger("click");
     await flushPromises();
     expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("false");
-    // 撤销写墓碑（不删键）：读作未标记，且别的窗口的旧快照无法把它复活。
+    expect(w.find("[data-todo-pending-ship]").text()).toContain(t("todo.myProgress.off"));
     expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).toBe("0");
     expect(Object.prototype.hasOwnProperty.call(loadPendingShip(), JSON.stringify(["me", "g1", "t1"]))).toBe(false);
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
 
-    await w.find("[data-filter-pending]").trigger("click");
+    await w.find('[data-filter-progress="done"]').trigger("click");
     await flushPromises();
     expect(w.find('[data-todo-row="t1"]').exists()).toBe(false);
     const empty = w.find('[data-state-block="empty"]');
     expect(empty.exists()).toBe(true);
-    expect(empty.attributes("data-title")).toBe(t("todo.pendingShip.empty"));
+    expect(empty.attributes("data-title")).toBe(t("todo.myProgress.emptyDone"));
+
+    // 还没做：未标记的我的任务仍在，并进入「还没做」分类
+    await w.find('[data-filter-progress="undone"]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-filter-progress="done"]').attributes("aria-pressed")).toBe("false");
+    expect(w.find('[data-filter-progress="undone"]').attributes("aria-pressed")).toBe("true");
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
     w.unmount();
   });
 
-  it("本机「待提测」标记：其它窗口写入经 storage 事件同步；任务行未就绪/读失败时不误删", async () => {
+  it("个人标记对每个相关角色开放：发起人 / 负责人 / 协作人 / 验收人 / 可接手成员；无关与终态不显示", async () => {
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage({ todo_id: "t-creator", creator: "me", owner_id: "bob", assignees: ["bob"] }),
+        todoMessage({ todo_id: "t-owner", creator: "alice", owner_id: "me", assignees: ["me"] }),
+        todoMessage({ todo_id: "t-assignee", creator: "alice", owner_id: "bob", assignees: ["me", "bob"] }),
+        todoMessage({ todo_id: "t-reviewer", creator: "alice", owner_id: "bob", assignees: ["bob"], reviewer_ids: ["me"] }),
+        todoMessage({ todo_id: "t-unclaimed", creator: "alice", owner_id: null, assignees: [], status: "todo" }),
+        todoMessage({ todo_id: "t-other", creator: "alice", owner_id: "bob", assignees: ["bob"], reviewer_ids: ["carol"] }),
+        todoMessage({ todo_id: "t-done", creator: "me", owner_id: "me", assignees: ["me"], status: "done" }),
+      ],
+    };
+    const w = mountBoard();
+    await flushPromises();
+    await w.find('[data-filter="all"]').trigger("click");
+    await flushPromises();
+    for (const id of ["t-creator", "t-owner", "t-assignee", "t-reviewer", "t-unclaimed"]) {
+      expect(w.find(`[data-todo-row="${id}"] [data-todo-pending-ship]`).exists(), `${id} 应可打个人标记`).toBe(true);
+    }
+    expect(w.find('[data-todo-row="t-other"] [data-todo-pending-ship]').exists()).toBe(false);
+    expect(w.find('[data-todo-row="t-done"] [data-todo-pending-ship]').exists()).toBe(false);
+    w.unmount();
+  });
+
+  it("本机个人标记：其它窗口写入经 storage 事件同步；任务行未就绪/读失败时不误删", async () => {
     const w = mountBoard();
     await flushPromises();
     const entryKey = pendingShipEntryKey("me", "g1", "t1");

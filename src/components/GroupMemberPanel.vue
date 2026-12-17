@@ -11,8 +11,11 @@ import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import BaseModal from "@/components/BaseModal.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
-import DangerBtn from "@/components/ui/DangerBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
+import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
+import SearchField from "@/components/ui/SearchField.vue";
+import ClampedText from "@/components/ui/ClampedText.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
 import { useMemberProfile } from "@/composables/useMemberProfile";
 import { adoptRemoteDraft } from "@/utils/draftGuard";
 import { DropdownMenuItem } from "reka-ui";
@@ -24,6 +27,7 @@ import { errorText } from "@/composables/useErrorText";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
 import { useAutoGrowTextarea } from "@/composables/useAutoGrowTextarea";
 import { MAX_ANNOUNCEMENT_CHARS, MAX_GROUP_NAME_CHARS } from "@/utils/validation";
+import { pinyinMatch } from "@/utils/pinyinMatch";
 import CharCounter from "@/components/ui/CharCounter.vue";
 import type { Friend } from "@/types";
 import AvatarBox from "@/components/ui/AvatarBox.vue";
@@ -45,13 +49,14 @@ const props = defineProps<{
   tasksOpening?: boolean;
 }>();
 /**
- * 群公告编辑区是否展开（默认**收起**成一行摘要）。
- *
- * 用户 2026-12-01：窗口一矮，成员列表整个没了。除了收间距，最大的那块是公告编辑区
- * （label + 3 行 textarea + 发布按钮 ≈ 130px）—— 它多数时候只是"看一眼/偶发改一次"，
- * 没理由常驻占高。默认收起成「群公告：摘要 + 编辑」，点开才铺编辑区。
+ * 群公告编辑弹窗（默认关闭）。面板头部只保留一行摘要 + 修改/清除入口 ——
+ * 弹窗里专注编辑（Apple HIG: 模态只承载一件短任务），面板本身不被编辑区撑高；
+ * 矮窗时成员列表仍有空间。
  */
-const announceOpen = ref(false);
+const announceEditOpen = ref(false);
+/** 清除公告的二次确认弹窗（全群不可恢复的破坏性操作）。 */
+const announceClearOpen = ref(false);
+const clearingAnnouncement = ref(false);
 /** 群机器人向导（仅群主/管理员看得到入口，后端还会再挡一道）。 */
 const botWizardOpen = ref(false);
 /**
@@ -185,6 +190,10 @@ const adminCount = computed(() => group.value?.admins.length ?? 0);
 const canAppointAdmin = computed(() => isOwner.value && adminCount.value < 3);
 /** 展示「添加成员」面板 */
 const showAdd = ref(false);
+/** 添加成员弹窗内的搜索与在途项（防连点 + 视觉反馈）。 */
+const addFriendQuery = ref("");
+const addingMemberId = ref<string | null>(null);
+const confirmBusy = ref(false);
 /** 待确认的破坏性操作（转让群主 / 移除成员 / 退出群聊）。null = 无弹窗。
  *  「移除成员」是**对别人生效**的操作，一次点击就执行不合适（HIG：让用户容易从错误中恢复）。 */
 const pendingConfirm = ref<
@@ -200,11 +209,20 @@ watch(
   (v) => {
     // 两个方向都要复位「添加成员」弹窗：面板关掉时它不该继续挂在上面。
     showAdd.value = false;
-    // 公告编辑区同理：每次重新打开回到"一行摘要"，不让上次的展开态把成员列表继续挤掉。
-    if (v) announceOpen.value = false;
+    addFriendQuery.value = "";
+    // 公告弹窗/确认弹窗同样两个方向都复位：面板被外部关掉（切会话、路由变化）时若只依赖
+    // 打开时复位，它们会变成孤儿弹窗留在新画面上，甚至按换过之后的 groupId 提交。
+    announceEditOpen.value = false;
+    announceClearOpen.value = false;
+    pendingConfirm.value = null;
     if (v && props.groupId) void chat.refreshGroups();
   },
 );
+// 添加成员弹窗通过任何方式关闭（按钮 / Esc / 点遮罩 / 加完自动关）都清掉搜索词；
+// 否则下次打开还带着上次的过滤，列表的「没有符合的好友」会让人以为候选丢了。
+watch(showAdd, (visible) => {
+  if (!visible) addFriendQuery.value = "";
+});
 
 // ---------------- 群名称（用户 2026-09-17：改名并入本弹窗，一个弹窗管两件事） ----------------
 
@@ -275,9 +293,9 @@ async function saveName() {
 
 const announceDraft = ref("");
 const announceEl = ref<HTMLTextAreaElement | null>(null);
-useAutoGrowTextarea(announceEl, () => (announceOpen.value ? announceDraft.value : ""), {
-  minRows: 2,
-  maxRows: 6,
+useAutoGrowTextarea(announceEl, () => (announceEditOpen.value ? announceDraft.value : ""), {
+  minRows: 3,
+  maxRows: 8,
 });
 /** 公告草稿的基线（与群名同理：编辑中不许被公告列表刷新覆盖）。 */
 const announceBaseline = ref("");
@@ -286,6 +304,10 @@ const publishing = ref(false);
 const currentAnnouncement = computed(() =>
   props.groupId ? (chat.activeAnnouncements.get(props.groupId) ?? null) : null,
 );
+// 公告被别的管理员清除/替换掉时，针对旧公告打开的「清除确认」不能留到新公告出现再自动弹出。
+watch(currentAnnouncement, (ann) => {
+  if (!ann) announceClearOpen.value = false;
+});
 
 // 打开面板 / 换群：预填当前公告（与群名同一口径，force 语义）。
 watch(
@@ -314,20 +336,65 @@ watch(
   },
 );
 
+const announceUnchanged = computed(
+  () => announceDraft.value.trim() === (currentAnnouncement.value?.text ?? ""),
+);
+
+function resetAnnounceDraft() {
+  const text = currentAnnouncement.value?.text ?? "";
+  announceDraft.value = text;
+  announceBaseline.value = text;
+}
+
+function openAnnounceEditor() {
+  resetAnnounceDraft();
+  announceEditOpen.value = true;
+}
+
+function closeAnnounceEditor() {
+  if (publishing.value) return;
+  announceEditOpen.value = false;
+  resetAnnounceDraft();
+}
+
 async function publishAnnouncement() {
   const gid = props.groupId;
   const text = announceDraft.value.trim();
-  if (!gid || !text) return;
+  if (!gid || !text || publishing.value || announceUnchanged.value) return;
   publishing.value = true;
   try {
     await chat.publishAnnouncement(gid, text);
     announceDraft.value = text;
     announceBaseline.value = text;
+    announceEditOpen.value = false;
     app.toast(t("group.announceDone"), "success");
   } catch (e) {
+    // 失败保留草稿与弹窗，用户可以直接重试。
     app.toastError(e, t("group.announceFail"));
   } finally {
     publishing.value = false;
+  }
+}
+
+async function clearAnnouncement() {
+  const gid = props.groupId;
+  const ann = currentAnnouncement.value;
+  if (!gid || clearingAnnouncement.value) return;
+  if (!ann) {
+    announceClearOpen.value = false;
+    return;
+  }
+  clearingAnnouncement.value = true;
+  try {
+    await chat.deleteAnnouncement(gid, ann.msgId);
+    announceClearOpen.value = false;
+    announceEditOpen.value = false;
+    resetAnnounceDraft();
+    app.toast(t("group.announceDeleted"), "success");
+  } catch (e) {
+    app.toastError(e, t("group.announceDeleteFail"));
+  } finally {
+    clearingAnnouncement.value = false;
   }
 }
 
@@ -432,17 +499,30 @@ const addableFriends = computed(() => {
   const members = new Set(group.value?.members ?? []);
   return chat.friends.filter((f) => !members.has(f.device_id) && f.device_id !== myId.value);
 });
+// 搜索框只要已有搜索词就不能隐藏：否则好友数掉到 6 以内时，过滤还在生效、清空输入框的入口却没了。
+const showAddSearch = computed(() => addableFriends.value.length > 6 || addFriendQuery.value.trim().length > 0);
+const filteredAddableFriends = computed(() => {
+  const k = addFriendQuery.value.trim().toLowerCase();
+  if (!k) return addableFriends.value;
+  return addableFriends.value.filter(
+    (f) => pinyinMatch(f.nickname, k) || f.device_id.toLowerCase().includes(k),
+  );
+});
 
 async function addMember(f: Friend) {
-  if (!props.groupId) return;
+  if (!props.groupId || addingMemberId.value) return;
+  addingMemberId.value = f.device_id;
   try {
     await chat.addGroupMember(props.groupId, f.device_id);
     app.toast(t("group.toast.added", { name: f.nickname }), "success");
     // 用户 2026-12-01：加完**立刻**关弹窗，成员列表在原面板上就地更新（addGroupMember 已做
     // 乐观插入 + 权威刷新，memberRows 直接跟着小组件重算）。失败则保持打开，方便直接重试。
     showAdd.value = false;
+    addFriendQuery.value = "";
   } catch (e) {
     app.toastError(e, t("group.toast.addFail"));
+  } finally {
+    addingMemberId.value = null;
   }
 }
 
@@ -496,43 +576,73 @@ function leaveGroup() {
   pendingConfirm.value = { kind: "leave", name };
 }
 
-/** 确认弹窗的「确定」：按类型执行真实的破坏性操作。 */
+/** 破坏性确认弹窗（ConfirmDialog）的文案：动作名、标题、正文与确认键都跟真实动作一致。 */
+const confirmCopy = computed(() => {
+  const a = pendingConfirm.value;
+  if (!a) return { title: "", body: "", action: "" };
+  if (a.kind === "transfer") {
+    return {
+      title: t("group.confirmTransfer.title"),
+      body: t("group.confirmTransfer.body", { name: a.name }),
+      action: t("group.confirmTransfer.action"),
+    };
+  }
+  if (a.kind === "remove") {
+    return {
+      title: t("group.confirmRemove.title"),
+      body: t("group.confirmRemove.body", { name: a.name }),
+      action: t("group.confirmRemove.action"),
+    };
+  }
+  if (a.kind === "removeBot") {
+    return {
+      title: t("group.confirmRemoveBot.title"),
+      body: t("group.confirmRemoveBot.body", { name: a.name }),
+      action: t("group.confirmRemoveBot.action"),
+    };
+  }
+  return {
+    title: t("group.confirmLeave.title"),
+    body: t("group.confirmLeave.body", { name: a.name }),
+    action: t("group.confirmLeave.action"),
+  };
+});
+
+/** 确认弹窗的「确定」：按类型执行真实的破坏性操作（busy 期间两键与 Esc 都禁用）。 */
 async function confirmAction() {
   const a = pendingConfirm.value;
-  if (!a || !props.groupId) return;
-  pendingConfirm.value = null;
-  if (a.kind === "transfer") {
-    try {
+  if (!a || !props.groupId || confirmBusy.value) return;
+  confirmBusy.value = true;
+  try {
+    if (a.kind === "transfer") {
       await chat.transferGroupCreator(props.groupId, a.targetId);
       app.toast(t("group.toast.transferred", { name: a.name }), "success");
-    } catch (e) {
-      app.toastError(e, t("group.toast.transferFail"));
-    }
-  } else if (a.kind === "remove") {
-    try {
+    } else if (a.kind === "remove") {
       await chat.removeGroupMember(props.groupId, a.targetId);
       app.toast(t("group.toast.removed", { name: a.name }), "success");
-    } catch (e) {
-      app.toastError(e, t("group.toast.removeFail"));
-    }
-  } else if (a.kind === "removeBot") {
-    try {
+    } else if (a.kind === "removeBot") {
       await api.botDelete(a.botId);
       void invalidateBots(queryClient);
       app.toast(t("bot.deleted"), "success");
       // 会话列表里那扇 bot 会话由后端一并删除，这里让主窗口刷新一次。
       void chat.refreshConversations();
-    } catch (e) {
-      app.toastError(e, t("bot.deleteFailed"));
-    }
-  } else {
-    try {
+    } else {
       await chat.leaveGroup(props.groupId);
       app.toast(t("group.toast.left"), "success");
       emit("close");
-    } catch (e) {
-      app.toastError(e, t("group.toast.leaveFail"));
     }
+    pendingConfirm.value = null;
+  } catch (e) {
+    const key = a.kind === "transfer"
+      ? "group.toast.transferFail"
+      : a.kind === "remove"
+        ? "group.toast.removeFail"
+        : a.kind === "removeBot"
+          ? "bot.deleteFailed"
+          : "group.toast.leaveFail";
+    app.toastError(e, t(key));
+  } finally {
+    confirmBusy.value = false;
   }
 }
 </script>
@@ -558,6 +668,7 @@ async function confirmAction() {
             class="gosslan-field h-10 w-full px-3 py-1.5 text-body outline-none"
             :placeholder="t('group.namePlaceholder')"
             :aria-label="t('group.name')"
+            :disabled="renaming"
             @keydown.enter="ime.enter(saveName, $event)"
             @compositionstart="ime.onStart"
             @compositionend="ime.onEnd"
@@ -575,7 +686,7 @@ async function confirmAction() {
       </div>
 
       <div
-        class="flex items-center justify-between gap-4 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3"
+        class="flex items-center justify-between gap-4 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] px-3"
         :class="denseHeight ? 'py-1.5' : 'py-2'"
       >
         <div class="min-w-0">
@@ -591,15 +702,12 @@ async function confirmAction() {
         />
       </div>
 
-      <!-- 群公告：**群主看到编辑入口，其他成员看到正文**（用户 2026-09-29 需求汇总八：
-           "群详情中可查看公告"）。以前整段挂在 `isOwner` 下 ⇒ 普通成员进这个面板
-           什么都看不到，只能顺着聊天记录往回翻那条公告消息。
-           2026-12-01：群主的编辑区默认**收起**成一行摘要（textarea + 按钮 ≈ 130px，
-           常驻会把成员列表挤没），点「编辑 / 发布」才展开。 -->
+      <!-- 群公告：**群主/管理员有修改与清除入口，其他成员只读正文**（用户 2026-09-29 需求汇总八：
+           "群详情中可查看公告"）。修改不再在面板内展开输入区（会挤掉成员列表），
+           改为打开独立弹窗；修改旁提供「清除」入口（二次确认后同步全群）。 -->
       <div>
         <template v-if="canManage">
-          <!-- 收起态：一行摘要 + 编辑入口 -->
-          <div v-if="!announceOpen" class="flex items-center gap-2">
+          <div class="flex min-w-0 items-center gap-2">
             <span class="shrink-0 text-meta text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
             <span
               class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]"
@@ -609,58 +717,37 @@ async function confirmAction() {
               type="button"
               data-announce-toggle
               class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] px-2 py-1 text-meta text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
-              @click="announceOpen = true"
+              @click="openAnnounceEditor"
             >
               {{ currentAnnouncement ? t("group.announceEdit") : t("group.announcePublish") }}
             </button>
+            <button
+              v-if="currentAnnouncement"
+              type="button"
+              data-announce-clear
+              class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] px-2 py-1 text-meta text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)] disabled:opacity-50"
+              :disabled="clearingAnnouncement"
+              :title="t('group.announceClearTitle')"
+              :aria-label="t('group.announceClearTitle')"
+              @click="announceClearOpen = true"
+            >
+              {{ t("common.clear") }}
+            </button>
           </div>
-          <!-- 展开态：label + 读数 + textarea + 发布/收起 -->
-          <template v-else>
-            <div class="mb-1.5 flex items-baseline justify-between gap-2">
-              <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
-              <!-- 公告是会被**整段替换**的字段：粘一条超长的进来、maxlength 静默砍掉尾巴，
-                   发出去的公告就少了半段而人不知道。读数只在编辑那一档出现。 -->
-              <CharCounter :text="announceDraft" :max="MAX_ANNOUNCEMENT_CHARS" />
-            </div>
-            <textarea
-              ref="announceEl"
-              v-model="announceDraft"
-              :maxlength="MAX_ANNOUNCEMENT_CHARS"
-              :rows="denseHeight ? 2 : 3"
-              data-announce-input
-              aria-keyshortcuts="Meta+Enter Control+Enter"
-              class="gosslan-field w-full resize-none px-3 py-2 text-body outline-none"
-              :placeholder="t('group.announcePlaceholder')"
-              :aria-label="t('group.announce')"
-              @keydown.meta.enter.prevent="ime.enter(publishAnnouncement, $event)"
-              @keydown.ctrl.enter.prevent="ime.enter(publishAnnouncement, $event)"
-              @compositionstart="ime.onStart"
-              @compositionend="ime.onEnd"
-            ></textarea>
-            <div class="flex items-center justify-end gap-2" :class="denseHeight ? 'mt-1' : 'mt-2'">
-              <span v-if="!denseHeight" class="text-caption text-[var(--gosslan-text-2)]">{{ t("group.announceEnterHint") }}</span>
-              <SecondaryBtn variant="outline" size="dense" @click="announceOpen = false">
-                {{ t("common.collapse") }}
-              </SecondaryBtn>
-              <PrimaryBtn
-                :disabled="publishing || !announceDraft.trim()"
-                @click="publishAnnouncement"
-                >
-                {{ currentAnnouncement ? t("group.announceEdit") : t("group.announcePublish") }}
-              </PrimaryBtn>
-            </div>
-          </template>
         </template>
         <template v-else>
           <div class="mb-1.5 flex items-baseline justify-between gap-2">
             <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
           </div>
-          <p
+          <!-- 公告是面板里的次级信息：默认最多 3 行，超出折叠，展开按钮在尾部。 -->
+          <ClampedText
             v-if="currentAnnouncement?.text"
-            class="gosslan-selectable whitespace-pre-wrap break-words px-3 py-2 text-body text-[var(--gosslan-text)]"
+            :text="currentAnnouncement.text"
+            importance="compact"
+            class="gosslan-selectable px-3 py-2 text-body text-[var(--gosslan-text)]"
           >
             {{ currentAnnouncement.text }}
-          </p>
+          </ClampedText>
           <p v-else class="px-3 py-2 text-body text-[var(--gosslan-text-2)]">{{ t("group.announceEmpty") }}</p>
         </template>
       </div>
@@ -738,8 +825,8 @@ async function confirmAction() {
             >
               {{ row.name }}
             </button>
-            <Icon name="crown" v-if="group.creator === row.id" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-warning-ink)]" :title="t('group.owner')" />
-            <Icon name="shield" v-else-if="group.admins.includes(row.id)" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-accent-ink)]" :title="t('group.admin')" />
+            <Icon name="crown" v-if="group.creator === row.id" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-warning-ink)]" :title="t('group.owner')" :label="t('group.owner')" />
+            <Icon name="shield" v-else-if="group.admins.includes(row.id)" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-accent-ink)]" :title="t('group.admin')" :label="t('group.admin')" />
             <span v-if="row.id === myId" class="shrink-0 text-caption text-[var(--gosslan-text-2)]">{{ t("group.me") }}</span>
             <span class="shrink-0 text-caption text-[var(--gosslan-text-2)]">
               {{ row.isBot ? t("bot.listBadge") : row.online ? t("common.online") : t("common.offline") }}
@@ -790,6 +877,12 @@ async function confirmAction() {
           :title="t('group.noMembers')"
         />
     </div>
+    <StateBlock
+      v-else
+      kind="empty"
+      compact
+      :title="t('group.notFound')"
+    />
 
     <template #footer>
     <div v-if="group" class="space-y-3" data-group-footer>
@@ -854,20 +947,20 @@ async function confirmAction() {
       <template v-if="canManage">
         <div :class="denseHeight ? 'space-y-1.5' : 'space-y-2'">
           <button
-            class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-dashed border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+            class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
             :class="denseHeight ? 'py-1.5 text-meta' : 'py-2 text-body'"
             @click="showAdd = true"
           >
-            <Icon name="plus" class="h-4 w-4" />
+            <Icon name="plus" class="h-4 w-4" aria-hidden="true" />
             {{ t("group.addMember") }}
           </button>
           <!-- 添加群机器人（同样只有群主/管理员能操作） -->
           <button
-            class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-soft)] text-[var(--gosslan-accent-ink)] transition hover:opacity-90"
+            class="flex w-full items-center justify-center gap-1.5 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
             :class="denseHeight ? 'py-1.5 text-meta' : 'py-2 text-body'"
             @click="botWizardOpen = true"
           >
-            <Icon name="sparkles" class="h-4 w-4" />
+            <Icon name="sparkles" class="h-4 w-4 text-[var(--gosslan-accent-ink)]" aria-hidden="true" />
             {{ t("bot.wizard.addGroup") }}
           </button>
         </div>
@@ -921,6 +1014,68 @@ async function confirmAction() {
     </DropdownMenuItem>
   </ContextMenu>
 
+  <!-- 修改 / 发布群公告：独立弹窗（不在面板头部展开输入区，不挤占成员列表高度）。 -->
+  <BaseModal
+    :open="announceEditOpen"
+    width="max-w-lg"
+    :title="currentAnnouncement ? t('group.announceEditTitle') : t('group.announcePublishTitle')"
+    @close="closeAnnounceEditor"
+  >
+    <div class="space-y-3">
+      <p class="text-meta leading-relaxed text-[var(--gosslan-text-2)]">{{ t("group.announceModalHint") }}</p>
+      <div>
+        <div class="mb-1.5 flex items-baseline justify-between gap-2">
+          <label for="group-announce-input" class="text-meta text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</label>
+          <!-- 公告是会被**整段替换**的字段：粘一条超长的进来、maxlength 静默砍掉尾巴，
+               发出去的公告就少了半段而人不知道。读数只在编辑这一档出现。 -->
+          <CharCounter :text="announceDraft" :max="MAX_ANNOUNCEMENT_CHARS" />
+        </div>
+        <textarea
+          id="group-announce-input"
+          ref="announceEl"
+          v-model="announceDraft"
+          :maxlength="MAX_ANNOUNCEMENT_CHARS"
+          rows="4"
+          data-announce-input
+          aria-keyshortcuts="Meta+Enter Control+Enter"
+          class="gosslan-field w-full resize-none px-3 py-2 text-body outline-none"
+          :placeholder="t('group.announcePlaceholder')"
+          :aria-label="t('group.announce')"
+          @keydown.meta.enter.prevent="ime.enter(publishAnnouncement, $event)"
+          @keydown.ctrl.enter.prevent="ime.enter(publishAnnouncement, $event)"
+          @compositionstart="ime.onStart"
+          @compositionend="ime.onEnd"
+        ></textarea>
+      </div>
+      <p class="text-caption text-[var(--gosslan-text-2)]">{{ t("group.announceEnterHint") }}</p>
+    </div>
+    <template #footer>
+      <div class="flex justify-end gap-2">
+        <SecondaryBtn variant="outline" size="large" :disabled="publishing" @click="closeAnnounceEditor">
+          {{ t("common.cancel") }}
+        </SecondaryBtn>
+        <PrimaryBtn
+          size="large"
+          :disabled="publishing || !announceDraft.trim() || announceUnchanged"
+          @click="publishAnnouncement"
+        >
+          <Spinner v-if="publishing" size-class="h-4 w-4" decorative />
+          {{ currentAnnouncement ? t("group.announceSave") : t("group.announcePublish") }}
+        </PrimaryBtn>
+      </div>
+    </template>
+  </BaseModal>
+
+  <ConfirmDialog
+    :open="announceClearOpen && !!currentAnnouncement"
+    :title="t('group.announceClearTitle')"
+    :body="t('group.announceDeleteBody')"
+    :confirm-label="t('common.clear')"
+    :busy="clearingAnnouncement"
+    @cancel="announceClearOpen = false"
+    @confirm="clearAnnouncement"
+  />
+
   <!-- 添加成员：独立弹窗（原因见 footer 那段注释）。
        点一条即加、加完立刻关（`addMember` 成功后 `showAdd = false`），成员列表回原面板就地更新。 -->
   <BaseModal
@@ -929,29 +1084,45 @@ async function confirmAction() {
     :title="t('group.addMember')"
     @close="showAdd = false"
   >
-    <div v-if="group">
+    <div v-if="group" data-add-member-list>
       <p class="mb-2 px-1 text-caption text-[var(--gosslan-text-2)]">{{ t("group.selectFriends") }}</p>
-      <div data-add-member-list class="space-y-0.5">
+      <SearchField
+        v-if="showAddSearch"
+        v-model="addFriendQuery"
+        class="mb-2 w-full"
+        :placeholder="t('group.searchMembers')"
+        :aria-label="t('group.searchMembers')"
+      />
+      <div class="space-y-0.5">
         <!-- 真按钮（不是 `div @click`）：键盘要能 Tab 到并回车添加 -->
         <button
-          v-for="f in addableFriends"
+          v-for="f in filteredAddableFriends"
           :key="f.device_id"
           type="button"
           data-add-member-row
-          class="flex w-full items-center gap-2 rounded-[var(--gosslan-radius-md)] px-2 py-2 text-left transition hover:bg-[var(--gosslan-hover)]"
+          class="flex min-h-11 w-full items-center gap-2 rounded-[var(--gosslan-radius-md)] px-2 py-2 text-left transition hover:bg-[var(--gosslan-hover)] disabled:opacity-60"
           :title="f.nickname"
           :aria-label="`${t('group.addMember')} ${f.nickname}`"
+          :disabled="addingMemberId !== null"
           @click="addMember(f)"
         >
           <AvatarBox class="h-8 w-8 shrink-0" :id="f.device_id" :src="f.avatar" />
-          <span class="min-w-0 flex-1 truncate text-body" :title="f.nickname">{{ f.nickname }}</span>
-          <Icon name="plus" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" />
+          <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="f.nickname"><HighlightText :text="f.nickname" :keyword="addFriendQuery" /></span>
+          <Spinner v-if="addingMemberId === f.device_id" size-class="h-3.5 w-3.5" decorative />
+          <Icon v-else name="plus" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" aria-hidden="true" />
         </button>
         <StateBlock
           v-if="addableFriends.length === 0"
           kind="empty"
           compact
           :title="t('group.allInGroup')"
+          class="py-3"
+        />
+        <StateBlock
+          v-else-if="filteredAddableFriends.length === 0"
+          kind="empty"
+          compact
+          :title="t('group.noMatchFriends')"
           class="py-3"
         />
       </div>
@@ -965,36 +1136,14 @@ async function confirmAction() {
     </template>
   </BaseModal>
 
-  <!-- 破坏性操作二次确认（替代 window.confirm：应用内弹窗，与整体样式一致） -->
-  <BaseModal
+  <!-- 破坏性操作二次确认（统一走 ConfirmDialog：busy 期间两键与 Esc 都禁用，动作名与按钮一致） -->
+  <ConfirmDialog
     :open="!!pendingConfirm"
-    :title="pendingConfirm?.kind === 'transfer'
-      ? t('group.confirmTransfer.title')
-      : pendingConfirm?.kind === 'remove'
-        ? t('group.confirmRemove.title')
-        : t('group.confirmLeave.title')"
-    @close="pendingConfirm = null"
-  >
-    <template v-if="pendingConfirm">
-      <p class="text-body leading-relaxed text-[var(--gosslan-text-2)]">
-        <template v-if="pendingConfirm.kind === 'transfer'">
-          {{ t("group.confirmTransfer.body", { name: pendingConfirm.name }) }}
-        </template>
-        <template v-else-if="pendingConfirm.kind === 'remove'">
-          {{ t("group.confirmRemove.body", { name: pendingConfirm.name }) }}
-        </template>
-        <template v-else>
-          {{ t("group.confirmLeave.body", { name: pendingConfirm.name }) }}
-        </template>
-      </p>
-      <div class="mt-5 flex justify-end gap-2">
-        <SecondaryBtn variant="outline" size="large" @click="pendingConfirm = null">
-          {{ t("common.cancel") }}
-        </SecondaryBtn>
-        <DangerBtn size="large" @click="confirmAction">
-          {{ t("common.confirm") }}
-        </DangerBtn>
-      </div>
-    </template>
-  </BaseModal>
+    :title="confirmCopy.title"
+    :body="confirmCopy.body"
+    :confirm-label="confirmCopy.action"
+    :busy="confirmBusy"
+    @cancel="pendingConfirm = null"
+    @confirm="confirmAction"
+  />
 </template>

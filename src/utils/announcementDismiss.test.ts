@@ -77,6 +77,23 @@ test("横幅只经『可见性』那一个家，收起按钮存在且真的落�
   assert.doesNotMatch(src, /(?:read|write)AnnounceSeen\(localStorage/, "公告收起表不许直连全局存储（要走 utils/safeStorage 那个家）");
 });
 
+test("群公告横幅：单行垂直居中、关闭键紧凑、整体占位收窄", () => {
+  const src = chatWindow();
+  const start = src.indexOf('v-if="isGroup && announcementVisible"');
+  assert.ok(start > 0, "找不到公告横幅模板");
+  const block = src.slice(start, src.indexOf("</div>", start) + 6);
+  assert.match(block, /items-center gap-1\.5/, "图标 / 正文 / 关闭键必须垂直居中（原先 items-start 导致文字偏上）");
+  assert.doesNotMatch(block, /items-start/, "不许再顶对齐");
+  assert.match(block, /px-2 py-1/, "上下内距收成 4px（原先 py-2 占位大）");
+  assert.match(block, /h-6 w-6/, "关闭键视觉尺寸 24px（原先 28px 过大）");
+  assert.doesNotMatch(block, /h-7 w-7/, "不许留回 28px 关闭键");
+  assert.match(block, /<Icon name="x" class="h-3 w-3"/, "叉图标同步缩小到 12px");
+  // 反例自证：改回顶对齐必须被同一条判据抓到
+  const broken = block.replace("items-center gap-1.5", "items-start gap-1.5");
+  assert.notEqual(broken, block, "锚点漂了");
+  assert.ok(!/items-center gap-1\.5/.test(broken), "改回 items-start 后居中判据还绿 ⇒ 在空转");
+});
+
 test("群管理在聊天头部只剩一个入口；改名能力收在弹窗里", () => {
   const header = chatHeader();
   assert.doesNotMatch(header, /emit\("rename"\)|emit\('rename'\)/, "第二枚改名入口必须消失");

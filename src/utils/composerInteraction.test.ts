@@ -250,6 +250,35 @@ test("Shift+Enter 换行后把 caret 滚进可视区（删掉这句会红）", (
 });
 
 /**
+ * 2026-12-17 用户实报：连续粘贴长文本时，编辑器已经封顶可滚，但内容停在上面、
+ * 光标跑到下面看不见，要手动滚。粘贴两条路径都必须把 caret 滚进可视区。
+ */
+test("粘贴长文本后把 caret 滚进可视区（删掉会红）", () => {
+  const helper = tsFnBody(composerSrc, "function scrollCaretVisibleAfterPaste(");
+  assert.ok(helper.length > 20, "helper 不存在 ⇒ 接线断了");
+  assert.match(helper, /flushComposerResize\(\)/, "先结清自适应高度再量 caret");
+  assert.match(helper, /requestAnimationFrame\(ensureCaretVisible\)/, "下一帧把 caret 滚进可视区");
+
+  const insertBody = tsFnBody(composerSrc, "function insertPastedText(");
+  const atDispatch = insertBody.indexOf('el.dispatchEvent(new InputEvent("input"');
+  const atScroll = insertBody.indexOf("scrollCaretVisibleAfterPaste()");
+  assert.ok(atDispatch > 0 && atScroll > atDispatch, "一次插入主路径：补发 input 之后要滚到 caret");
+
+  const pasteBody = tsFnBody(composerSrc, "async function onPaste(");
+  const atFallback = pasteBody.indexOf('document.execCommand("insertText"');
+  assert.ok(atFallback > 0, "兜底分支锚点缺失");
+  assert.match(
+    pasteBody.slice(atFallback),
+    /scrollCaretVisibleAfterPaste\(\)/,
+    "execCommand 兜底路径也要把 caret 滚进可视区",
+  );
+  // 反例自证：删掉主路径调用必须被抓到
+  const broken = insertBody.replace("scrollCaretVisibleAfterPaste();", "");
+  assert.notEqual(broken, insertBody, "锚点漂了");
+  assert.ok(broken.indexOf("scrollCaretVisibleAfterPaste()") < 0, "删掉调用后判据还绿 ⇒ 在空转");
+});
+
+/**
  * @ 候选列表的键盘滚动跟随（2026-11-27 用户实测：↑↓ 选到下面，列表还停在顶部）。
  *
  * 三条一起才成立：① 拿到 OverlayScroll 暴露的**真正滚动层**（宿主 overflow:hidden）；

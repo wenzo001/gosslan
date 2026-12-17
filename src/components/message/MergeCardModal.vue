@@ -16,6 +16,7 @@ import { computed, onBeforeUnmount, reactive, watch } from "vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
+import ClampedText from "@/components/ui/ClampedText.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import { useImagePreviewStore } from "@/stores/useImagePreview";
 import { api } from "@/api";
@@ -276,12 +277,24 @@ onBeforeUnmount(() => {
             </div>
           </template>
 
-          <!-- 文本/代码给**全文**（详情页再截断就没有意义了）；媒体走占位行 -->
+          <!-- 长文本同样默认折叠（最多 5 行），需要时原地展开；媒体走占位行 -->
           <template v-else-if="it.kind === 'text' || it.kind === 'code'">
-            <div class="gosslan-selectable break-words whitespace-pre-wrap text-body text-[var(--gosslan-text)]">{{ it.content }}</div>
+            <ClampedText
+              :text="String(it.content ?? '')"
+              importance="standard"
+              class="gosslan-selectable text-body text-[var(--gosslan-text)]"
+            >
+              {{ it.content }}
+            </ClampedText>
           </template>
           <template v-else>
-            <div class="gosslan-selectable break-words whitespace-pre-wrap text-body text-[var(--gosslan-text)]">{{ mergeItemLine(it) }}</div>
+            <ClampedText
+              :text="mergeItemLine(it)"
+              importance="standard"
+              class="gosslan-selectable text-body text-[var(--gosslan-text)]"
+            >
+              {{ mergeItemLine(it) }}
+            </ClampedText>
           </template>
         </div>
       </OverlayScroll>

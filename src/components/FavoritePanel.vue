@@ -40,6 +40,8 @@ import BackArrow from "@/components/ui/BackArrow.vue";
 import DangerBtn from "@/components/ui/DangerBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
+import ClampedText from "@/components/ui/ClampedText.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
 import { detailText } from "@/composables/useErrorText";
 import { useClipboard } from "@/composables/useClipboard";
 import { fmtConversationTime } from "@/utils/time";
@@ -821,7 +823,7 @@ async function confirmDelete() {
                   :class="'text-[var(--gosslan-text)]'"
                   :title="row.title"
                 >
-                  {{ row.title }}
+                  <HighlightText :text="row.title" :keyword="query" />
                 </span>
                 <!-- Apple 列表两行式：标题 + 一行元信息（时间 · 大小/摘要），不再堆三行。 -->
                 <span
@@ -831,7 +833,9 @@ async function confirmDelete() {
                   <span class="shrink-0 tabular-nums">{{ fmtConversationTime(row.f.favorited_at, t) }}</span>
                   <template v-if="row.subtitle">
                     <span aria-hidden="true" class="opacity-60">·</span>
-                    <span class="min-w-0 truncate" :title="row.subtitle">{{ row.subtitle }}</span>
+                    <span class="min-w-0 truncate" :title="row.subtitle">
+                      <HighlightText :text="row.subtitle" :keyword="query" />
+                    </span>
                   </template>
                   <template v-if="!row.f.available">
                     <span aria-hidden="true" class="opacity-60">·</span>
@@ -889,7 +893,7 @@ async function confirmDelete() {
             >
               <BackArrow />
             </button>
-            <span class="min-w-0 truncate text-title font-semibold text-[var(--gosslan-text)]" :title="favTitle">{{ favTitle }}</span>
+            <span class="min-w-0 truncate text-title font-semibold text-[var(--gosslan-text)]" :title="favTitle"><HighlightText :text="favTitle" :keyword="query" /></span>
           </header>
 
           <OverlayScroll class="gosslan-scroll min-h-0 flex-1 py-4 pb-[max(var(--gosslan-inset-bottom),0.75rem)]">
@@ -899,12 +903,14 @@ async function confirmDelete() {
               <span class="shrink-0">{{ t("favorite.from", { time: fmtConversationTime(active.favorited_at, t) }) }}</span>
             </div>
 
-            <div
+            <ClampedText
               v-if="active.kind === 'text' || active.kind === 'code'"
-              class="gosslan-selectable break-words whitespace-pre-wrap rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4 text-body leading-relaxed text-[var(--gosslan-text)]"
+              :text="String(active.content ?? '')"
+              importance="primary"
+              class="gosslan-selectable rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4 text-body leading-relaxed text-[var(--gosslan-text)]"
             >
-              {{ active.content }}
-            </div>
+              <HighlightText :text="String(active.content ?? '')" :keyword="query" />
+            </ClampedText>
 
             <!-- ⚠️ 这里**不能**用 `w-full` + `object-contain`：`w-full` 把 img 元素框撑成整栏宽
                  （实测 910×288），而 `object-contain` 把真实像素缩成 423×288 居中；
@@ -934,14 +940,22 @@ async function confirmDelete() {
             />
 
             <div v-else-if="active.kind === 'merge'" class="space-y-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4">
-              <div class="text-meta text-[var(--gosslan-text-2)]">{{ mergeSummary(active.content) }}</div>
+              <div class="text-meta text-[var(--gosslan-text-2)]"><HighlightText :text="mergeSummary(active.content)" :keyword="query" /></div>
               <div class="space-y-2">
                 <div v-for="(it, i) in activeMergeItems" :key="i" class="space-y-0.5">
-                  <div class="text-caption text-[var(--gosslan-text-2)]">{{ it.sender }}</div>
-                  <div class="gosslan-selectable break-words whitespace-pre-wrap text-body text-[var(--gosslan-text)]">
-                    <template v-if="it.kind === 'text' || it.kind === 'code'">{{ it.content }}</template>
-                    <template v-else>{{ mergeItemLine(it) }}</template>
-                  </div>
+                  <div class="text-caption text-[var(--gosslan-text-2)]"><HighlightText :text="it.sender" :keyword="query" /></div>
+                  <ClampedText
+                    :text="it.kind === 'text' || it.kind === 'code' ? String(it.content ?? '') : mergeItemLine(it)"
+                    importance="compact"
+                    class="gosslan-selectable text-body text-[var(--gosslan-text)]"
+                  >
+                    <HighlightText
+                      v-if="it.kind === 'text' || it.kind === 'code'"
+                      :text="String(it.content ?? '')"
+                      :keyword="query"
+                    />
+                    <HighlightText v-else :text="mergeItemLine(it)" :keyword="query" />
+                  </ClampedText>
                 </div>
               </div>
             </div>
@@ -960,16 +974,22 @@ async function confirmDelete() {
                   aria-hidden="true"
                 />
                 <div class="min-w-0 flex-1">
-                  <div class="gosslan-selectable break-words whitespace-pre-wrap text-body leading-relaxed text-[var(--gosslan-text)]">
-                    {{ activeCardText }}
-                  </div>
-                  <!-- 待办的描述（卡片信息补全：之前只渲染了标题） -->
-                  <p
-                    v-if="activeCardDesc"
-                    class="gosslan-selectable mt-1 whitespace-pre-wrap break-words text-meta leading-relaxed text-[var(--gosslan-text-2)]"
+                  <ClampedText
+                    :text="activeCardText ?? ''"
+                    importance="standard"
+                    class="gosslan-selectable text-body leading-relaxed text-[var(--gosslan-text)]"
                   >
-                    {{ activeCardDesc }}
-                  </p>
+                    <HighlightText :text="activeCardText ?? ''" :keyword="query" />
+                  </ClampedText>
+                  <!-- 待办的描述（卡片信息补全：之前只渲染了标题） -->
+                  <ClampedText
+                    v-if="activeCardDesc"
+                    :text="activeCardDesc"
+                    importance="standard"
+                    class="gosslan-selectable mt-1 text-meta leading-relaxed text-[var(--gosslan-text-2)]"
+                  >
+                    <HighlightText :text="activeCardDesc" :keyword="query" />
+                  </ClampedText>
                   <!-- 投票选项（只读） -->
                   <ul v-if="activePollOptions.length" class="gosslan-selectable mt-1.5 space-y-0.5">
                     <li
@@ -977,7 +997,9 @@ async function confirmDelete() {
                       :key="i"
                       class="break-words text-meta leading-relaxed text-[var(--gosslan-text-2)]"
                     >
-                      {{ o }}
+                      <ClampedText :text="o" importance="compact" class="gosslan-selectable">
+                        <HighlightText :text="o" :keyword="query" />
+                      </ClampedText>
                     </li>
                   </ul>
                   <!-- 群任务图片：与聊天里任务卡**同一组件**（按 cid 取字节 + 退避重试）。
@@ -1007,7 +1029,7 @@ async function confirmDelete() {
 
             <div v-else class="min-w-0 overflow-hidden rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4">
               <div class="max-w-full truncate text-body font-medium text-[var(--gosslan-text)]" :title="displayName(active)">
-                {{ displayName(active) }}
+                <HighlightText :text="displayName(active)" :keyword="query" />
               </div>
               <div class="mt-1 text-caption text-[var(--gosslan-text-2)]">
                 {{ extBadgeLabel(displayName(active), t("common.file")) }} ·

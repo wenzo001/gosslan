@@ -3797,7 +3797,7 @@ test("㊶ 真实树：实底危险按钮只剩 DangerBtn（分母现算）", () 
   console.log(`· ㊶ 分母：扫 ${files.length} 份 .vue（排除 DangerBtn 自身），手写实底危险按钮 0 处`);
 });
 
-test("通讯录点击好友必须打开资料页（不是直达会话）；右键「发起聊天」仍直接开会话", () => {
+test("通讯录点击好友必须打开资料页（不是直达会话）；搜索下拉群成员进入所属群聊", () => {
   const src = readFileSync(
     join(import.meta.dirname, "..", "components", "ConversationList.vue"),
     "utf8",
@@ -3815,8 +3815,35 @@ test("通讯录点击好友必须打开资料页（不是直达会话）；右�
   assert.match(chatBody, /openConversation\(f\.device_id\)/, "右键「发起聊天」没开会话");
   const hitBody = /function openContactHit\(idx\?: number\) \{([\s\S]*?)\n\}/.exec(src)?.[1] ?? "";
   assert.ok(hitBody.length > 0, "找不到 openContactHit 的函数体 ⇒ 这条判据失去分母");
-  assert.match(hitBody, /emit\("open-friend", friend\)/, "通讯录搜索下拉命中后没打开资料页");
-  assert.doesNotMatch(hitBody, /openConversation|pushRoute/, "通讯录搜索下拉又直接进聊天了");
+  // 群成员行带着所属群副标题 ⇒ 点它进入那个群聊（2026-12-17 用户：搜人点开发群那行没进群）。
+  assert.match(hitBody, /if \(hit\.kind === "member" && hit\.convId\)/, "群成员命中必须先按行语义分流到群聊");
+  assert.match(
+    hitBody,
+    /emit\("open-chat", \{ convId: hit\.convId, msgId: "", fromContacts: true \}\)/,
+    "群成员命中要发 open-chat 进入所属群聊（fromContacts 保留返回通讯录）",
+  );
+  // 好友/自己仍是资料页（与通讯录列表点击一致）。
+  assert.match(hitBody, /emit\("open-friend", friend\)/, "好友命中必须仍打开资料页");
+  assert.doesNotMatch(hitBody, /openConversation|pushRoute/, "组件自身不直接开会话/改路由（走父级事件）");
+  assert.match(
+    src,
+    /out\.push\(\{ deviceId: mid, name, sub: g\.name, kind: "member", convId: `group:\$\{g\.id\}` \}\)/,
+    "群成员命中必须携带 group:<gid>（没有 convId 就只能落回资料页）",
+  );
+  // 反例自证：把群成员分流分支摘掉，上面那条 open-chat 判据必须红。
+  const noMember = hitBody.replace(/if \(hit\.kind === "member" && hit\.convId\) \{[\s\S]*?return;\n  \}/, "");
+  assert.notEqual(noMember, hitBody, "反例锚点没命中：群成员分流分支变了");
+  assert.ok(!/emit\("open-chat"/.test(noMember), "摘掉群成员分流后判据仍绿 ⇒ 锚点空转");
+  // 父级接线：通讯录进群聊 push（可返回通讯录），搜索/建议才 replace。
+  const layoutSrc = readFileSync(
+    join(import.meta.dirname, "..", "layouts", "ResponsiveLayout.vue"),
+    "utf8",
+  );
+  assert.match(
+    layoutSrc,
+    /async function onOpenSearchHit\(payload: \{ convId: string; msgId: string; fromContacts\?: boolean \}\)[\s\S]{0,600}payload\.fromContacts \? pushRoute : replaceRoute/,
+    "从通讯录下拉进群聊必须 push 保留返回路径（与搜索弹窗 replace 区分）",
+  );
 });
 
 test("通讯录空态必须有专属文案与可执行动作（不能复用聊天空态的『发起聊天』）", () => {
@@ -9879,7 +9906,7 @@ test("PG-05 「传输队列」改名与图标：中英文与入口一起换，�
   assert.match('"task.center": "任务中心"', /任务中心/);
 });
 
-test("TD-01 群任务草稿弹窗：宽度放宽，描述框最小高度 + 随内容长高（只留一层滚动）", () => {
+test("TD-01 群任务草稿弹窗：宽度放宽，描述框最小高度 + 随内容长高（8 行封顶）", () => {
   const src = readFileSync(join(PG_SRC, "components", "GroupTasksBoard.vue"), "utf8");
   assert.deepEqual(checkTodoDraftForm(src), [], "真实源码必须零告警");
 });

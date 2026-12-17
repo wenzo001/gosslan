@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
 import { t } from "@/i18n";
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useEventListener } from "@vueuse/core";
@@ -714,6 +715,18 @@ function ensureCaretVisible() {
   if (delta !== 0) el.scrollTop += delta;
 }
 
+/**
+ * 粘贴/程序化插入长文后，把 caret 滚进输入框可视区（用户 2026-12-17：连续粘贴长文时
+ * 光标已经跑到下面、框里还停在上面，得手动滚）。
+ *
+ * 先同步结清自适应高度（插入会让编辑器长到 5 行封顶），再在下一帧量 caret 矩形：
+ * 高度过渡还在跑时 scrollTop 也会被浏览器夹到新的底部，所以不会停在半路。
+ */
+function scrollCaretVisibleAfterPaste() {
+  flushComposerResize();
+  requestAnimationFrame(ensureCaretVisible);
+}
+
 function onKeydown(e: KeyboardEvent) {
   // 输入法组合中的按键**一律不拦截**：
   //   · Enter 交给 IME 提交字母（用户要的"把拼音字母落下来"）；
@@ -841,6 +854,8 @@ const mentionFiltered = computed(() => {
   const list = mentionCandidates.value;
   return (q ? list.filter((m) => pinyinMatch(m.name, q)) : list).slice(0, 8);
 });
+/** @ 候选过滤框的当前关键字：与 `mentionFiltered` 同一口径，结果行高亮命中部分。 */
+const mentionKeyword = computed(() => mention.value?.query ?? "");
 
 /** 原子 token：@提及 与 表情 都是 contentEditable=false 的 span，退格时都应整体删除。 */
 function isTokenSpan(n: Node | null): boolean {
@@ -1399,6 +1414,7 @@ function insertPastedText(text: string): boolean {
   pasteUndo = { html: before, chars: (el.textContent ?? "").length };
   pasteUndoOwnEvent = true;
   el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+  scrollCaretVisibleAfterPaste();
   return true;
 }
 
@@ -1497,6 +1513,7 @@ async function onPaste(e: ClipboardEvent) {
     // 拿不到 caret/range（极端情形，例如编辑器没被聚焦就收到粘贴）：退回原生插入。
     // 宁可那一次慢一点，也不能把用户粘贴的内容吞掉。
     document.execCommand("insertText", false, text.slice(0, room));
+    scrollCaretVisibleAfterPaste();
   }
 }
 
@@ -1531,6 +1548,7 @@ async function onPaste(e: ClipboardEvent) {
           v-for="(m, i) in mentionFiltered"
           :key="m.id"
           :data-mention-index="i"
+          :aria-label="m.name"
           class="tap-safe flex w-full items-center gap-2 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left text-body transition"
           :class="i === mentionActive
             ? 'gosslan-row-selected'
@@ -1546,7 +1564,7 @@ async function onPaste(e: ClipboardEvent) {
             <Icon name="users" class="h-3.5 w-3.5" aria-hidden="true" />
           </span>
           <AvatarBox v-else class="h-6 w-6 shrink-0" round="full" :id="m.id" />
-          <span class="min-w-0 flex-1 truncate" :title="m.name">{{ m.name }}</span>
+          <span class="min-w-0 flex-1 truncate" :title="m.name"><HighlightText :text="m.name" :keyword="mentionKeyword" /></span>
         </button>
       </OverlayScroll>
       <!-- J2-2（旅程走查 2026-11-20）：对端离线时输入框上方给一行说明 —— 原来输入框

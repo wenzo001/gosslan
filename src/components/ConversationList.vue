@@ -37,6 +37,7 @@ import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import SearchField from "@/components/ui/SearchField.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
 import UnreadBadge from "@/components/UnreadBadge.vue";
 import SelfAvatar from "@/components/SelfAvatar.vue";
 import AvatarBox from "@/components/ui/AvatarBox.vue";
@@ -74,7 +75,7 @@ const emit = defineEmits<{
   /** 在搜索框里按回车 → 打开「搜索聊天记录」结果页（微信式分工：输入即过滤，回车进结果页） */
   (e: "search-history", keyword: string): void;
   /** 点搜索建议直接进会话（msgId 为空 = 只进会话；带 msgId = 定位到该消息）。 */
-  (e: "open-chat", payload: { convId: string; msgId: string }): void;
+  (e: "open-chat", payload: { convId: string; msgId: string; fromContacts?: boolean }): void;
   /** 点收藏建议直接进收藏详情。 */
   (e: "open-favorite", favId: string): void;
   /** 移动端顶栏本人头像 → 打开资料页（桌面端该入口在标题栏）。 */
@@ -240,11 +241,14 @@ const allFriends = computed(() =>
  *
  * 「通讯录界面的搜索…应该是优先只搜索通讯录里面的人名的过滤，
  *   它应该就是一个下拉，不应该回车弹窗。」
- * ⇒ 这一处搜索**只**在通讯录里找人（好友 + 群成员），结果以**下拉**呈现，
- *   点一条打开这个人的资料页；**回车不弹任何窗**（弹窗是「消息」页搜索的语义）。
+ * ⇒ 这一处搜索**只**在通讯录里找人（好友 + 群成员），结果以**下拉**呈现；
+ *   **回车不弹任何窗**（弹窗是「消息」页搜索的语义）。
  *
  * 数据源与 `filteredFriends` 同源（好友 + 自己），另加群成员 —— 群里的人
  * 也算"通讯录里的人"，而全库消息检索归搜索结果页管。
+ *
+ * 点的落点按行语义分流（2026-12-17 用户）：好友/自己 = 资料页（与通讯录列表点击一致）；
+ * 群成员行带着「所属群」副标题，点它进的是**那个群聊**（与全局搜索里群成员命中一致）。
  */
 interface ContactHit {
   /** 这个人是谁：好友/自己 = device_id，群成员 = 成员 device_id。 */
@@ -254,6 +258,8 @@ interface ContactHit {
   /** 副标题：群成员标出所属群，好友没有。 */
   sub?: string;
   kind: "friend" | "member";
+  /** 群成员命中时要进入的群会话 id（`group:<gid>`）；好友命中为空。 */
+  convId?: string;
 }
 
 const MAX_CONTACT_HITS = 20;
@@ -279,7 +285,7 @@ const contactHits = computed<ContactHit[]>(() => {
       // 跳过"未知成员 xxxx"兜底：那不是真人名（与搜索结果页同一口径）。
       if (name.startsWith(unknownPrefix)) continue;
       if (pinyinMatch(name, kw)) {
-        out.push({ deviceId: mid, name, sub: g.name, kind: "member" });
+        out.push({ deviceId: mid, name, sub: g.name, kind: "member", convId: `group:${g.id}` });
         if (out.length >= MAX_CONTACT_HITS) return out;
       }
     }
@@ -393,6 +399,20 @@ function onSearchFocus() {
 }
 
 /**
+ * 下拉展开后，点击/聚焦搜索框自己不应被 Reka 当成「点到浮层外面」而关掉。
+ *
+ * 2026-12-18 用户复现：通讯录点群成员进群后，点消息列表搜索框，最近搜索下拉闪一下就没。
+ * 原因：`PopoverAnchor` 不是 `PopoverTrigger`（没有登记进 branches），点击/聚焦搜索框
+ * 本身会触发 `interact-outside` → 刚由 focus 打开的最近搜索浮层当场被 dismiss。
+ * 只放行「交互目标仍在搜索框外壳内」的情况；点真正的外面照常收起。
+ */
+function onDropInteractOutside(ev: Event) {
+  const target = ev.target as Element | null;
+  // 用 DOM 标记判断（模板 ref 在 PopoverAnchor as-child 的插槽里不稳定），子元素（input/清除钮）都算自己人。
+  if (target?.closest?.("[data-search-anchor]")) ev.preventDefault();
+}
+
+/**
  * 通讯录按首字母分组（用户需求 2026-09-12 第 17 条）：
  * 「以他们的这个字母名字母的首字母，和用一套规则首字母或用户的拼音的首字母去排列
  *  顺序然后去分组，然后这个头像可以小一些……离线、在线的这个还是要有的。
@@ -499,7 +519,11 @@ function onSearchEnter(e: KeyboardEvent) {
 
 /**
  * 打开下拉里指定的那一条（缺省 = 键盘当前高亮，再缺省 = 第一条）。
- * 命中 = 通讯录里的某个人 ⇒ 打开他的资料页（与左列点击同一条链）。
+ *
+ * 落点按行的语义分流（2026-12-17 用户：搜「黄志强」时好友行该看资料、开发群那行该进群聊）：
+ * - 好友/自己 ⇒ 资料页（与左列点击同一条链）；
+ * - 群成员 ⇒ 进入该成员所属的群聊（副标题已经写明群名，点它就是要进这个群）。
+ * 两种都在选择后清掉搜索词，否则跳到目标页后输入框还残留旧词、返回时浮层又弹回来。
  *
  * ⚠️ 行号必须由调用点显式传入：鼠标点击路径过去不传行号，`contactActiveIdx`
  * 只有 ↑↓ 键盘走位才写 ⇒ 恒为 -1 ⇒ `hits[-1]` 回落第一条 —— 点第 3 行开的是第 1 行
@@ -516,16 +540,14 @@ function openContactHit(idx?: number) {
   const hit = hits[idx ?? contactActiveIdx.value] ?? hits[0];
   if (!hit) return;
   closeContactDrop();
-  // 资料页只按 device_id 解析真实身份；群成员不是好友，按搜索结果快照构造最小 Friend。
-  const friend: Friend =
-    allFriends.value.find((f) => f.device_id === hit.deviceId) ?? {
-      device_id: hit.deviceId,
-      nickname: hit.name,
-      avatar: null,
-      device_type: "unknown",
-      online: false,
-    };
-  emit("open-friend", friend);
+  clearSearchKeyword();
+  if (hit.kind === "member" && hit.convId) {
+    // 从通讯录跳群聊用 push（可返回通讯录）；搜索弹窗那条路才 replace 掉 /search。
+    emit("open-chat", { convId: hit.convId, msgId: "", fromContacts: true });
+    return;
+  }
+  const friend = allFriends.value.find((f) => f.device_id === hit.deviceId);
+  if (friend) emit("open-friend", friend);
 }
 
 /** 下拉里的 ↑↓ 键盘走位。 */
@@ -587,6 +609,12 @@ watch(
   () => [props.view, query.value.trim()] as const,
   ([view, kw]) => {
     chatActiveIdx.value = -1;
+    // 输入词已被清空（如通讯录选人后 clearSearchKeyword）时，延迟镜像 query 还会滞后一个防抖窗口；
+    // 若这正是切视图的那一刻，不能拿旧 query 把下拉重新弹开（用户 2026-12-18：下拉闪一下）。
+    if (!keyword.value.trim()) {
+      closeContactDrop();
+      return;
+    }
     if (view === "contacts") {
       if (kw) contactDropOpen.value = true;
       else closeContactDrop();
@@ -1054,7 +1082,7 @@ useEventListener(document, "click", closeFriendMenu);
              暗色下 panel(#1e293b) 与本栏 list(#1e293b) 是同一个值，输入框会"消失"；
              field 在两套主题里都与所在栏拉开一档。 -->
         <PopoverAnchor as-child>
-          <div class="flex min-w-0 flex-1" :style="{ minHeight: 'var(--gosslan-search-h)' }">
+          <div data-search-anchor class="flex min-w-0 flex-1" :style="{ minHeight: 'var(--gosslan-search-h)' }">
             <SearchField
               ref="searchField"
               v-model="keyword"
@@ -1087,6 +1115,7 @@ useEventListener(document, "click", closeFriendMenu);
             :collision-padding="POPOVER_EDGE"
             class="gosslan-menu surface-float z-[70] w-[min(20rem,var(--reka-popper-available-width))] p-1"
             @open-auto-focus.prevent
+            @interact-outside="onDropInteractOutside"
           >
             <template v-if="view === 'contacts'">
               <button
@@ -1094,6 +1123,7 @@ useEventListener(document, "click", closeFriendMenu);
                 :key="`${h.kind}-${h.deviceId}-${hi}`"
                 type="button"
                 :data-contact-hit="hi"
+                :aria-label="h.sub ? `${h.name} · ${h.sub}` : h.name"
                 class="flex w-full items-center gap-2.5 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left transition"
                 :class="hi === contactActiveIdx
                   ? 'gosslan-row-selected'
@@ -1102,8 +1132,16 @@ useEventListener(document, "click", closeFriendMenu);
               >
                 <AvatarBox :id="h.deviceId" :src="null" class="h-7 w-7" />
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate text-body" :class="'text-[var(--gosslan-text)]'" :title="h.name">{{ h.name }}</span>
-                  <span v-if="h.sub" class="block truncate text-caption" :class="'text-[var(--gosslan-text-2)]'" :title="h.sub">{{ h.sub }}</span>
+                  <span class="block truncate text-body" :class="'text-[var(--gosslan-text)]'" :title="h.name"><HighlightText :text="h.name" :keyword="query" /></span>
+                  <span
+                    v-if="h.sub"
+                    class="flex items-center gap-1 truncate text-caption"
+                    :class="'text-[var(--gosslan-text-2)]'"
+                    :title="h.sub"
+                  >
+                    <Icon v-if="h.kind === 'member'" name="users" class="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span class="min-w-0 truncate" :title="h.sub"><HighlightText :text="h.sub" :keyword="query" /></span>
+                  </span>
                 </span>
               </button>
               <p
@@ -1149,14 +1187,15 @@ useEventListener(document, "click", closeFriendMenu);
                   :key="s.key"
                   type="button"
                   data-suggest-hit
+                  :aria-label="s.label"
                   class="flex w-full items-center gap-2.5 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left transition"
                   :class="chatActiveIdx === si ? 'gosslan-row-selected' : 'hover:bg-[var(--gosslan-list-hover)]'"
                   @click="activateChatDropRow(si)"
                 >
                   <Icon name="search" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" aria-hidden="true" />
                   <span class="min-w-0 flex-1">
-                    <span class="block truncate text-body text-[var(--gosslan-text)]" :title="s.label">{{ s.label }}</span>
-                    <span v-if="s.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="s.sub">{{ s.sub }}</span>
+                    <span class="block truncate text-body text-[var(--gosslan-text)]" :title="s.label"><HighlightText :text="s.label" :keyword="query" /></span>
+                    <span v-if="s.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="s.sub"><HighlightText :text="s.sub" :keyword="query" /></span>
                   </span>
                 </button>
                 <button

@@ -18,10 +18,25 @@ const atCap = computed(() => count.value >= props.max || props.text.length >= pr
 </script>
 
 <template>
+  <!-- 空输入时也用**同字体的幽灵占位**（CSS ::before）按最宽可能值撑住宽高：
+       不显示 "0/40" 的视觉噪声，但也不会在输入第一个字或到两位数时把布局顶动。
+       textContent 仍为空 ⇒ 运行时读数检查「空值不出读数」依然成立。 -->
   <span
-    v-if="text"
-    class="shrink-0 tabular-nums text-caption"
-    :class="atCap ? 'text-[var(--gosslan-danger-ink)]' : 'text-[var(--gosslan-text-2)]'"
-    >{{ count }}/{{ max }}</span
+    class="inline-flex shrink-0 items-center justify-end whitespace-nowrap tabular-nums text-caption"
+    :class="[
+      atCap ? 'text-[var(--gosslan-danger-ink)]' : 'text-[var(--gosslan-text-2)]',
+      text ? '' : 'ghost-space',
+    ]"
+    :data-ghost="text ? undefined : `${max}/${max}`"
+    :aria-hidden="text ? undefined : 'true'"
+    ><template v-if="text">{{ count }}/{{ max }}</template></span
   >
 </template>
+
+<style scoped>
+.ghost-space::before {
+  content: attr(data-ghost);
+  visibility: hidden;
+  white-space: nowrap;
+}
+</style>

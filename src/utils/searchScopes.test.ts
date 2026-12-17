@@ -149,7 +149,8 @@ test("跳转闭环：点搜索结果跳进聊天后，聊天界面搜索框里�
 });
 
 test("通讯录的搜索是下拉过滤：回车不弹搜索结果页", () => {
-  // 回车在通讯录视图下走的是"打开下拉里高亮的那一条"，**不是** emit('search-history')。
+  // 回车在通讯录视图下走的是"打开下拉里高亮的那一条"（按行语义分流：好友=资料、群成员=群聊），
+  // **不是** emit('search-history')。
   assert.match(
     listSrc,
     /if \(props\.view === "contacts"\) \{\s*\n?\s*openContactHit\(\);\s*\n?\s*return;/,
@@ -193,6 +194,60 @@ test("通讯录的搜索是下拉过滤：回车不弹搜索结果页", () => {
     listSrc,
     /if \(!hits\.length\) \{[\s\S]{0,200}app\.toast\(/,
     "无命中按回车必须给反馈（静默 return 让人分不清坏了还是没这个人）",
+  );
+});
+
+test("搜索下拉的落点按行语义分流：好友=资料页、群成员=所属群聊、选择后清词", () => {
+  // 用户 2026-12-17：「通讯录搜索里搜一个人…点底下那个开发群的那个人应该跳到群聊界面，
+  // 点上面通讯录名字应该跟通讯录里点这个人一样，右边展示他的信息」。
+  // 同一份下拉里两种行必须落到不同出口：
+  assert.match(listSrc, /kind: "member", convId: `group:\$\{g\.id\}`/, "群成员命中必须绑定所属群会话 id");
+  const hitBody = /function openContactHit\(idx\?: number\) \{([\s\S]*?)\n\}/.exec(listSrc)?.[1] ?? "";
+  assert.ok(hitBody.length > 0, "openContactHit 函数体锚点缺失");
+  assert.match(
+    hitBody,
+    /if \(hit\.kind === "member" && hit\.convId\) \{[\s\S]{0,260}emit\("open-chat", \{ convId: hit\.convId, msgId: "", fromContacts: true \}\);/,
+    "群成员行必须 emit open-chat 进入群聊（不是落回资料页）",
+  );
+  assert.match(hitBody, /emit\("open-friend", friend\)/, "好友/自己行必须仍 emit open-friend 打开资料页");
+  // 好友分支不能误发 open-chat：把成员分支的 if 条件改成永假后，emit("open-chat") 不该再被命中。
+  const noMemberBranch = hitBody.replace('if (hit.kind === "member" && hit.convId)', "if (false)");
+  assert.notEqual(noMemberBranch, hitBody, "反例锚点没命中：群成员分流条件变了");
+  assert.ok(
+    !/if \(hit\.kind === "member" && hit\.convId\) \{[\s\S]{0,260}emit\("open-chat"/.test(noMemberBranch),
+    "把群成员分支关掉后判据仍绿 ⇒ 锚点空转",
+  );
+  // 选完清词：否则跳到资料/群聊后输入框残留关键词，返回时浮层又弹回来。
+  assert.match(hitBody, /closeContactDrop\(\);\s*\n\s*clearSearchKeyword\(\);/, "选择后必须先收浮层并清搜索词");
+  // 反例自证：把清词那行摘掉必须让这条判据红。
+  const noClear = hitBody.replace("clearSearchKeyword();", "");
+  assert.notEqual(noClear, hitBody, "反例锚点没命中：clearSearchKeyword 行变了");
+  assert.ok(!/clearSearchKeyword\(\)/.test(noClear), "摘掉清词后判据仍绿 ⇒ 锚点空转");
+});
+
+test("消息搜索框：点搜索框自己不算外点（最近搜索下拉不闪退，外点仍收起）", () => {
+  // 2026-12-18 用户：通讯录点群成员进群后，再点消息列表搜索框，最近搜索下拉闪一下就没。
+  // 根因：PopoverAnchor 不是 PopoverTrigger，focusin/pointerdown 落在搜索框输入框上会被
+  // Reka 当成 interact-outside → 刚由 focus 打开的浮层当场 dismiss。
+  assert.match(listSrc, /data-search-anchor/, "搜索框外壳要有锚点标记");
+  assert.match(
+    listSrc,
+    /@interact-outside="onDropInteractOutside"/,
+    "PopoverContent 必须接 interact-outside，拦住搜索框自身的误判",
+  );
+  const body = /function onDropInteractOutside\(ev: Event\) \{([\s\S]*?)\n\}/.exec(listSrc)?.[1] ?? "";
+  assert.ok(body.length > 0, "onDropInteractOutside 函数体锚点缺失");
+  assert.match(body, /target\?\.closest\?\.\("\[data-search-anchor\]"\)/, "只放行搜索框外壳内的交互");
+  assert.match(body, /ev\.preventDefault\(\)/, "搜索框自身交互必须 preventDefault，否则下拉被当场关掉");
+  // 反例自证：摘掉 preventDefault 后，上面那条判据必须红。
+  const noPrevent = body.replace("ev.preventDefault();", "");
+  assert.notEqual(noPrevent, body, "反例锚点没命中：preventDefault 行变了");
+  assert.ok(!/ev\.preventDefault\(\)/.test(noPrevent), "摘掉 preventDefault 后判据仍绿 ⇒ 锚点空转");
+  // 延迟镜像保护：清词后切视图时，不能让旧 query 把空下拉重新弹开。
+  assert.match(
+    listSrc,
+    /watch\(\s*\(\) => \[props\.view, query\.value\.trim\(\)\] as const,[\s\S]{0,260}if \(!keyword\.value\.trim\(\)\) \{[\s\S]{0,80}closeContactDrop\(\);[\s\S]{0,40}return;/,
+    "下拉开关必须认输入框当前值，防旧 query 在切视图瞬间闪开空面板",
   );
 });
 

@@ -11,6 +11,7 @@
  */
 import Icon from "@/components/ui/Icon.vue";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
+import ClampedText from "@/components/ui/ClampedText.vue";
 import CharCounter from "@/components/ui/CharCounter.vue";
 import { computed, ref, watch } from "vue";
 import { useImagePreviewStore } from "@/stores/useImagePreview";
@@ -240,6 +241,10 @@ function changeText(c: TodoHistoryChange): string {
     case "deleted": return t("todo.history.deleted");
     default: return "";
   }
+}
+/** 操作记录一行的纯文本（供折叠组件判断是否超过 3 行）。 */
+function historyLine(entry: TodoHistoryEntry): string {
+  return entry.changes.map((c) => changeText(c)).join(" · ");
 }
 
 /**
@@ -598,12 +603,14 @@ function submitReply() {
       </div>
     </div>
 
-    <!-- 描述（全文，不截断） -->
+    <!-- 描述：主要阅读内容 → 最多 7 行，超出默认折叠（行数判定，不按窗口宽度猜）。 -->
     <div>
       <div class="mb-1.5 text-meta text-[var(--gosslan-text-2)]">{{ t("todo.description") }}</div>
-      <p
+      <ClampedText
         v-if="item.description"
-        class="gosslan-selectable whitespace-pre-wrap break-words text-meta leading-relaxed text-[var(--gosslan-text)]"
+        :text="item.description"
+        importance="primary"
+        class="gosslan-selectable text-meta leading-relaxed text-[var(--gosslan-text)]"
         @dblclick="copyWithToast(item.description)"
       >
         <!-- 与聊天里的同一条 @ 走同一份渲染件（§9）：判定单源在 utils/linkify。 -->
@@ -612,17 +619,19 @@ function submitReply() {
           :mention-names="mentionNames"
           :self-mention="selfMention"
         />
-      </p>
+      </ClampedText>
       <!-- 没填描述时**回填标题**（用户 2026-11-20）：详情里不该出现一段空白。
            ⚠️ 回填只发生在展示层 —— 编辑态的 `draft.description` 仍然是空的，
            否则「没描述」会被悄悄写成一条与标题重复的描述，下次一键复制就重复了两遍。 -->
-      <p
+      <ClampedText
         v-else
-        class="gosslan-selectable whitespace-pre-wrap break-words text-meta leading-relaxed text-[var(--gosslan-text)]"
+        :text="item.title"
+        importance="compact"
+        class="gosslan-selectable text-meta leading-relaxed text-[var(--gosslan-text)]"
         :title="t('todo.noDescription')"
       >
         {{ item.title }}
-      </p>
+      </ClampedText>
     </div>
 
     <!-- 任务回复（用户 2026-11-13）：平铺楼层（旧→新），"谁回复谁"只引用一层，不嵌套渲染。 -->
@@ -663,7 +672,10 @@ function submitReply() {
               </button>
             </span>
           </div>
-          <p class="whitespace-pre-wrap break-words text-[var(--gosslan-text)]">{{ r.text }}</p>
+          <!-- 回复：常规正文 → 最多 5 行，超出默认折叠；尾部蓝色「展开 / 收起」。 -->
+          <ClampedText :text="r.text" importance="standard" class="text-[var(--gosslan-text)]">
+            {{ r.text }}
+          </ClampedText>
         </li>
       </ul>
       <p v-else class="text-meta text-[var(--gosslan-text-2)]">{{ t("todo.noReplies") }}</p>
@@ -681,6 +693,9 @@ function submitReply() {
             <Icon name="x" class="h-3 w-3" aria-hidden="true" />
           </button>
         </div>
+        <!-- 字数读数收进发送按钮下方（与按钮同列、右对齐）：
+             它比两行输入框矮，不额外占一行 ⇒ 不顶下面模块，也没有突兀留白；
+             CharCounter 自己带幽灵占位，输入首字时零位移。 -->
         <div class="flex items-end gap-2">
           <textarea
             ref="replyEl"
@@ -696,18 +711,18 @@ function submitReply() {
             @compositionstart="ime.onStart"
             @compositionend="ime.onEnd"
           ></textarea>
-          <button
-            type="button"
-            class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-2 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-            :disabled="!replyDraft.trim() || replySending"
-            :title="t('common.submitShortcut')"
-            @click="submitReply"
-          >
-            {{ t("todo.replySend") }}
-          </button>
-        </div>
-        <div v-if="replyDraft" class="flex justify-end">
-          <CharCounter :text="replyDraft" :max="MAX_TODO_REPLY_CHARS" />
+          <div class="flex shrink-0 flex-col items-end gap-1">
+            <button
+              type="button"
+              class="tap-safe rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-2 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+              :disabled="!replyDraft.trim() || replySending"
+              :title="t('common.submitShortcut')"
+              @click="submitReply"
+            >
+              {{ t("todo.replySend") }}
+            </button>
+            <CharCounter :text="replyDraft" :max="MAX_TODO_REPLY_CHARS" />
+          </div>
         </div>
       </div>
     </div>
@@ -734,11 +749,16 @@ function submitReply() {
         >
           <span class="shrink-0 tabular-nums text-[var(--gosslan-text-2)]">{{ fmtTodoTime(entry.ts) }}</span>
           <span class="shrink-0 font-medium text-[var(--gosslan-text)]">{{ nameOf(entry.actor) }}</span>
-          <span class="min-w-0 flex-1 text-[var(--gosslan-text-2)]">
+          <!-- 操作记录是次级信息 → 最多 3 行，超出默认折叠。 -->
+          <ClampedText
+            :text="historyLine(entry)"
+            importance="compact"
+            class="min-w-0 flex-1 text-[var(--gosslan-text-2)]"
+          >
             <span v-for="(c, j) in entry.changes" :key="c.kind + j">
               <span v-if="j > 0" class="mx-0.5 text-[var(--gosslan-text-2)]">·</span>{{ changeText(c) }}
             </span>
-          </span>
+          </ClampedText>
         </li>
       </ul>
     </div>

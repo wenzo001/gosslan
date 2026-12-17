@@ -24,6 +24,9 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import SearchField from "@/components/ui/SearchField.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
+import SegmentedControl from "@/components/ui/SegmentedControl.vue";
 import { useMediaQuery } from "@vueuse/core";
 import ForceGraph from "force-graph";
 import Icon from "@/components/ui/Icon.vue";
@@ -102,12 +105,17 @@ interface TopoLink {
 
 const convLinks = ref<Record<string, LinkState>>({});
 const linksLoading = ref(false);
+const refreshing = ref(false);
+/** 首帧读取是否还从未完成：为 true 时显示加载态，不把"还没读到"画成空场景。 */
+const initialLoading = ref(true);
 const selectedId = ref<string | null>(null);
 /** 图 / 列表 双视图（方案 §交互：图与列表是**等价入口**，小屏与读屏用户走列表）。 */
 const VIEWS = ["graph", "list"] as const;
 const view = ref<(typeof VIEWS)[number]>("graph");
 /** 列表筛选（**只影响呈现，不改数据**）。 */
 const listFilter = ref<TopologyFilter>("all");
+/** 列表搜索（只过滤当前列表，不改语义数据）。 */
+const listQuery = ref("");
 /** 路径摘要的解释是否展开（摘要卡点开说明「这是路径类型，不是本机控制中心」）。 */
 const summaryOpen = ref(false);
 /** 最后一次**成功**刷新的时刻（数据时间；陈旧状态据此判断）。 */
@@ -116,6 +124,7 @@ const cooldown = ref<Record<string, number>>({});
 const host = ref<HTMLElement | null>(null);
 let graph: ForceGraph<TopoNode, TopoLink> | null = null;
 let resizeObs: ResizeObserver | null = null;
+let themeObs: MutationObserver | null = null;
 let boundHost: HTMLElement | null = null;
 let refreshTimer = 0;
 let cooldownTimer = 0;
@@ -187,14 +196,46 @@ const stats = computed(() => ({
   mesh: topoPeers.value.summary.mesh,
 }));
 
-/** 列表条目：在线设备 + 离线好友（**同源**：与图共用 `topologyInput`）。 */
-const listItems = computed<TopologyListItem[]>(
-  () => filterTopologyList(buildTopologyList(topologyInput.value), listFilter.value),
+/** 列表全量条目：在线设备 + 离线好友（**同源**：与图共用 `topologyInput`）。 */
+const allListItems = computed<TopologyListItem[]>(() => buildTopologyList(topologyInput.value));
+/** 列表条目：先按筛选分段，再按关键词过滤（只影响呈现，不改数据）。 */
+const listItems = computed<TopologyListItem[]>(() => {
+  const filtered = filterTopologyList(allListItems.value, listFilter.value);
+  const k = listQuery.value.trim().toLowerCase();
+  if (!k) return filtered;
+  return filtered.filter(
+    (i) => i.label.toLowerCase().includes(k) || i.id.toLowerCase().includes(k),
+  );
+});
+const filterCounts = computed(() => ({
+  all: allListItems.value.length,
+  friends: allListItems.value.filter((i) => i.isFriend).length,
+  offline: allListItems.value.filter((i) => i.offline).length,
+}));
+const viewOptions = computed(() =>
+  VIEWS.map((v) => ({
+    value: v,
+    label: t(v === "graph" ? "topology.view.graph" : "topology.view.list"),
+  })),
 );
+const filterOptions = computed(() => [
+  { value: "all", label: t("topology.filter.all"), badge: filterCounts.value.all },
+  { value: "friends", label: t("topology.filter.friends"), badge: filterCounts.value.friends },
+  { value: "offline", label: t("topology.filter.offline"), badge: filterCounts.value.offline },
+]);
+function setView(v: string) {
+  if (v === "graph" || v === "list") view.value = v;
+}
+function setListFilter(v: string) {
+  if (v === "all" || v === "friends" || v === "offline") listFilter.value = v as TopologyFilter;
+}
 /** 列表一次渲染多少行（1000 个设备全渲染太重 ⇒ 先给一段，再「显示更多」）。 */
 const LIST_PAGE = 120;
 const listShown = ref(LIST_PAGE);
 const listVisible = computed(() => listItems.value.slice(0, listShown.value));
+watch([listFilter, listQuery], () => {
+  listShown.value = LIST_PAGE;
+});
 /** 数据是否可能已过期（最近一次刷新失败 ⇒ 保留上次成功视图但要说明）。 */
 const stale = computed(() => loadError.value !== null);
 
@@ -234,11 +275,13 @@ function buildPalette() {
   const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
   return {
     primary: v("--gosslan-primary", "#3b82f6"),
+    primaryInk: v("--gosslan-on-primary", "#ffffff"),
     panel: v("--gosslan-panel", "#ffffff"),
     text: v("--gosslan-text", "#111827"),
     text2: v("--gosslan-text-2", "#6b7280"),
     border: v("--gosslan-border", "#e5e7eb"),
     warn: v("--gosslan-warning", "#f59e0b"),
+    font: getComputedStyle(document.body).fontFamily || "system-ui, sans-serif",
   };
 }
 
@@ -251,14 +294,24 @@ function palette(): TopoPalette {
   return value;
 }
 
-const linkStyle: Record<TopoLink["kind"], { color: string; dash: number[] | null; width: number }> = {
-  lan: { color: "rgba(59,130,246,.75)", dash: null, width: 1.6 },
-  routed: { color: "rgba(124,147,179,.8)", dash: [4, 3], width: 1.4 },
-  bluetooth: { color: "rgba(168,85,247,.8)", dash: [2, 3], width: 1.4 },
-  relay: { color: "rgba(245,158,11,.85)", dash: [5, 4], width: 1.6 },
-  mesh: { color: "rgba(245,158,11,.85)", dash: [2, 4], width: 1.4 },
-  unknown: { color: "rgba(148,163,184,.55)", dash: [2, 4], width: 1 },
-};
+/** 路径的画法全部跟随当前主题令牌；线型本身也区分路径（不靠颜色当唯一信号）。 */
+function linkPaint(kind: TopoLink["kind"] | undefined): { color: string; dash: number[] | null; width: number } {
+  const p = palette();
+  switch (kind ?? "unknown") {
+    case "lan":
+      return { color: p.primary, dash: null, width: 1.6 };
+    case "routed":
+      return { color: p.text2, dash: [5, 4], width: 1.4 };
+    case "bluetooth":
+      return { color: p.warn, dash: [2, 3], width: 1.5 };
+    case "relay":
+      return { color: p.warn, dash: [8, 4], width: 1.6 };
+    case "mesh":
+      return { color: p.warn, dash: [8, 3, 2, 3], width: 1.4 };
+    default:
+      return { color: p.text2, dash: [2, 4], width: 1 };
+  }
+}
 
 function drawNode(node: TopoNode, ctx: CanvasRenderingContext2D, scale: number) {
   const p = palette();
@@ -269,6 +322,7 @@ function drawNode(node: TopoNode, ctx: CanvasRenderingContext2D, scale: number) 
   const r = (node.kind === "self" ? 18 : nodeRadius.value) / s;
   const x = node.x ?? 0;
   const y = node.y ?? 0;
+  const isPeer = node.kind === "peer";
   ctx.save();
   {
     if (node.kind === "self") {
@@ -282,15 +336,22 @@ function drawNode(node: TopoNode, ctx: CanvasRenderingContext2D, scale: number) 
       ctx.stroke();
       ctx.setLineDash([]);
     }
-    ctx.fillStyle = node.kind === "friend" ? p.primary : node.kind === "peer" ? p.text2 : p.primary;
+    // 好友：主色实心；非好友：空心描边（与好友在形状上就分得开，暗色下也不靠对比色硬撑）；
+    // 本机：主色实心 + 外圈虚线（观察端点）。
+    ctx.fillStyle = isPeer ? p.panel : p.primary;
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = p.panel;
-    ctx.lineWidth = 2 / s;
+    if (isPeer) {
+      ctx.strokeStyle = p.text2;
+      ctx.lineWidth = 1.5 / s;
+    } else {
+      ctx.strokeStyle = p.panel;
+      ctx.lineWidth = 2 / s;
+    }
     ctx.stroke();
-    ctx.fillStyle = "#fff";
-    ctx.font = `600 ${(node.kind === "self" ? 13 : 10) / s}px sans-serif`;
+    ctx.fillStyle = isPeer ? p.text2 : p.primaryInk;
+    ctx.font = `600 ${(node.kind === "self" ? 13 : 10) / s}px ${p.font}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText((node.label || "?").slice(0, 1).toUpperCase(), x, y + 0.5 / s);
@@ -301,12 +362,12 @@ function drawNode(node: TopoNode, ctx: CanvasRenderingContext2D, scale: number) 
   if (node.kind === "self" || node.showLabel !== false) {
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    ctx.font = `500 ${10 / scale}px sans-serif`;
+    ctx.font = `500 ${10 / scale}px ${p.font}`;
     ctx.fillStyle = p.text;
     ctx.fillText(clip(node.label, 10), x, labelY);
     if (node.kind !== "self") {
-      ctx.font = `${9 / scale}px sans-serif`;
-      ctx.fillStyle = linkStyle[node.pathKind ?? "unknown"].color;
+      ctx.font = `${9 / scale}px ${p.font}`;
+      ctx.fillStyle = linkPaint(node.pathKind).color;
       ctx.fillText(linkText(node.pathKind, node.hop), x, labelY + 12 / scale);
     }
   }
@@ -478,16 +539,23 @@ async function refreshLinks() {
 const loadError = ref<string | null>(null);
 
 async function refreshAll() {
+  if (refreshing.value) return;
+  refreshing.value = true;
   loadError.value = null;
-  const [peers, friends] = await Promise.allSettled([chat.refreshPeers(), chat.refreshFriends()]);
-  if (peers.status === "rejected") {
-    loadError.value = detailText(peers.reason, { log: true });
-  } else if (friends.status === "rejected") {
-    loadError.value = detailText(friends.reason, { log: true });
+  try {
+    const [peers, friends] = await Promise.allSettled([chat.refreshPeers(), chat.refreshFriends()]);
+    if (peers.status === "rejected") {
+      loadError.value = detailText(peers.reason, { log: true });
+    } else if (friends.status === "rejected") {
+      loadError.value = detailText(friends.reason, { log: true });
+    }
+    await refreshLinks();
+    // 数据时间：**只有成功**才更新（失败时旧视图要标「可能已过期」，不能装作是新的）。
+    if (!loadError.value) updatedAt.value = Date.now();
+  } finally {
+    refreshing.value = false;
+    initialLoading.value = false;
   }
-  await refreshLinks();
-  // 数据时间：**只有成功**才更新（失败时旧视图要标「可能已过期」，不能装作是新的）。
-  if (!loadError.value) updatedAt.value = Date.now();
 }
 
 function addFriend(peerId: string) {
@@ -605,9 +673,9 @@ function buildGraph() {
     .backgroundColor("rgba(0,0,0,0)")
     .nodeId("id")
     .nodeCanvasObject(drawNode)
-    .linkColor((l) => linkStyle[l.kind]?.color ?? linkStyle.unknown.color)
-    .linkWidth((l) => linkStyle[l.kind]?.width ?? 1)
-    .linkLineDash((l) => linkStyle[l.kind]?.dash ?? null)
+    .linkColor((l) => linkPaint(l.kind).color)
+    .linkWidth((l) => linkPaint(l.kind).width)
+    .linkLineDash((l) => linkPaint(l.kind).dash)
     .linkDirectionalParticles((l) => (l.kind === "lan" || l.kind === "bluetooth" ? 2 : 0))
     .linkDirectionalParticleWidth(1.4)
     .linkDirectionalParticleSpeed(0.004)
@@ -696,6 +764,18 @@ onMounted(() => {
     });
     resizeObs.observe(host.value);
   }
+  // 主题 / 主色 / 暗色切换要重绘画布：Canvas 的颜色是建图时读进缓存的，
+  // 不监听根节点属性就会停留在旧主题（用户切主题后图不变）。
+  if (typeof MutationObserver !== "undefined") {
+    themeObs = new MutationObserver(() => {
+      paletteCache = null;
+      syncGraph(true);
+    });
+    themeObs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "style", "data-theme"],
+    });
+  }
   void refreshAll();
   refreshTimer = window.setInterval(() => void refreshAll(), 15_000);
 });
@@ -708,6 +788,8 @@ onBeforeUnmount(() => {
   boundHost = null;
   resizeObs?.disconnect();
   resizeObs = null;
+  themeObs?.disconnect();
+  themeObs = null;
   window.clearInterval(refreshTimer);
   window.clearTimeout(cooldownTimer);
   graph?._destructor?.();
@@ -728,23 +810,25 @@ const selectedRole = computed(() => {
 
 <template>
   <div class="fixed inset-x-0 bottom-0 top-[var(--gosslan-window-safe-top)] z-[70] flex flex-col bg-[var(--gosslan-chat)]">
-    <!-- 顶栏：返回 / 标题 / 刷新。让顶只让**刘海那一段**（--gosslan-inset-top）：
+    <!-- 顶栏：返回 / 标题 / 视图与工具。让顶只让**刘海那一段**（--gosslan-inset-top）：
          桌面的自绘 caption 已经由外壳的 top-[window-safe-top] 让过了，这里再读
          --gosslan-safe-top（= max(caption, 刘海)）会把 caption 高度算第二遍，
-         桌面上返回键上方多出一条死间距（2026-11-11 用户实报）。 -->
+         桌面上返回键上方多出一条死间距（2026-11-11 用户实报）。
+         窄屏时工具组折到第二行，标题与返回键始终完整可见（不靠挤压）。 -->
     <header
-      class="flex shrink-0 items-center gap-3 border-b border-[var(--gosslan-divider)] px-3"
+      class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] px-[var(--gosslan-scroll-inset)]"
       :style="{ paddingTop: 'var(--gosslan-inset-top)', minHeight: 'calc(var(--gosslan-header-h) + var(--gosslan-inset-top))' }"
     >
       <button
-        class="tap-safe -ml-1 flex h-9 w-9 items-center justify-center rounded-[var(--gosslan-radius-md)] transition hover:bg-[var(--gosslan-hover)]"
+        class="tap-safe -ml-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
+        :title="t('topology.back')"
         :aria-label="t('topology.back')"
         @click="emit('close')"
       >
-        <Icon name="arrow-left" class="h-5 w-5" />
+        <Icon name="arrow-left" class="h-5 w-5" aria-hidden="true" />
       </button>
       <div class="min-w-0 flex-1">
-        <div class="truncate text-title font-medium" :title="t('topology.title')">{{ t("topology.title") }}</div>
+        <div class="truncate text-title font-semibold text-[var(--gosslan-text)]" :title="t('topology.title')">{{ t("topology.title") }}</div>
         <!-- 头部原来三行（标题 / 副标题 / 统计）挤成一团（用户 2026-11-16）⇒
              收成**两行**：第二行「副标题 + 统计 + 时间」并排，窄屏只留副标题。 -->
         <div
@@ -760,138 +844,199 @@ const selectedRole = computed(() => {
           <span class="shrink-0">{{ stale ? t("topology.stale") : updatedAtText() }}</span>
         </div>
       </div>
-      <!-- 图 / 列表：等价入口（方案 §交互：小屏、键盘与读屏用户走列表）。 -->
-      <div
-        class="flex shrink-0 items-center gap-0.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] p-0.5"
-        role="tablist"
-        :aria-label="t('topology.view.label')"
-      >
-        <button
-          v-for="v in VIEWS"
-          :key="v"
-          type="button"
-          role="tab"
-          class="tap-safe rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-caption transition"
-          :class="view === v
-            ? 'bg-[var(--gosslan-primary-soft)] text-[var(--gosslan-accent-ink)]'
-            : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
-          :aria-selected="view === v"
-          @click="view = v"
+      <div class="flex w-full shrink-0 items-center justify-end gap-2 sm:w-auto">
+        <!-- 图 / 列表：等价入口（方案 §交互：小屏、键盘与读屏用户走列表）。 -->
+        <SegmentedControl
+          :model-value="view"
+          :options="viewOptions"
+          size="sm"
+          :aria-label="t('topology.view.label')"
+          class="shrink-0"
+          @update:model-value="setView"
+        />
+        <!-- 恢复默认布局（阶段 2）：只清本机偏好，不动任何数据/协议。 -->
+        <SecondaryBtn
+          v-if="view === 'graph'"
+          variant="outline"
+          size="xs"
+          shrink
+          :title="t('topology.layoutResetHint')"
+          :aria-label="t('topology.layoutResetHint')"
+          @click="resetLayout"
         >
-          {{ t(v === "graph" ? "topology.view.graph" : "topology.view.list") }}
+          <Icon name="rotate-ccw" class="h-3.5 w-3.5" aria-hidden="true" />
+          <span class="hidden sm:inline">{{ t("topology.layoutReset") }}</span>
+        </SecondaryBtn>
+        <button
+          class="tap-safe flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+          :aria-label="t('topology.refresh')"
+          :title="t('topology.refresh')"
+          :aria-busy="refreshing || linksLoading ? 'true' : 'false'"
+          :disabled="refreshing"
+          @click="refreshAll"
+        >
+          <Spinner v-if="refreshing || linksLoading" size-class="h-4 w-4" decorative />
+          <Icon v-else name="refresh-cw" class="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
-      <!-- 恢复默认布局（阶段 2）：只清本机偏好，不动任何数据/协议。 -->
-      <button
-        v-if="view === 'graph'"
-        type="button"
-        class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2 py-1 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
-        :title="t('topology.layoutResetHint')"
-        :aria-label="t('topology.layoutResetHint')"
-        @click="resetLayout"
-      >
-        {{ t("topology.layoutReset") }}
-      </button>
-      <button
-        class="tap-safe flex h-9 w-9 items-center justify-center rounded-[var(--gosslan-radius-md)] transition hover:bg-[var(--gosslan-hover)]"
-        :aria-label="t('topology.refresh')"
-        @click="refreshAll"
-      >
-        <Spinner v-if="linksLoading" size-class="h-4 w-4" decorative />
-        <Icon v-else name="refresh-cw" class="h-4 w-4" />
-      </button>
     </header>
 
     <div class="relative min-h-0 flex-1">
       <!-- 图区（切到列表时用 v-show 保留画布，尺寸变化由 watcher 重排）。 -->
-      <div v-show="view === 'graph'" ref="host" class="absolute inset-0"></div>
+      <div
+        v-show="view === 'graph'"
+        ref="host"
+        class="absolute inset-0"
+        role="img"
+        :aria-label="t('topology.graphAria', { n: topoPeers.peers.length })"
+      ></div>
 
-      <!-- 列表视图：与图**同源**（同一份语义数据），加筛选与可执行动作。 -->
+      <!-- 首帧加载态：还没读到任何名单前不显示"还没有发现其他节点"（那会把加载画成空场）。 -->
+      <div
+        v-if="initialLoading && chat.peers.length === 0"
+        class="pointer-events-none absolute inset-0 flex items-center justify-center px-6"
+      >
+        <StateBlock
+          kind="loading"
+          compact
+          class="pointer-events-auto rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] px-5 py-3"
+          :title="t('topology.loading')"
+        />
+      </div>
+
+      <!-- 刷新失败但手上还有旧视图：顶部给出可重试的时效提示，不把旧数据装作新的。 -->
+      <div
+        v-if="loadError && chat.peers.length > 0"
+        class="pointer-events-none absolute inset-x-0 top-2 z-[5] flex justify-center px-4"
+      >
+        <div
+          class="pointer-events-auto flex max-w-[420px] items-start gap-2 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] px-3 py-2 text-caption text-[var(--gosslan-warning-ink)]"
+          role="alert"
+        >
+          <Icon name="alert-circle" class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <div class="min-w-0 flex-1">
+            <div class="font-medium">{{ t("topology.stale") }}</div>
+            <div class="mt-0.5 leading-relaxed text-[var(--gosslan-text-2)]">{{ t("topology.staleHint") }}</div>
+          </div>
+          <SecondaryBtn variant="outline" size="xs" shrink :disabled="refreshing" @click="refreshAll">
+            {{ t("common.retry") }}
+          </SecondaryBtn>
+        </div>
+      </div>
+
+      <!-- 列表视图：与图**同源**（同一份语义数据），加筛选、搜索与可执行动作。 -->
       <OverlayScroll v-if="view === 'list'" class="absolute inset-0 p-3" data-topo-list>
-        <div class="mb-2 flex flex-wrap items-center gap-1.5">
-          <button
-            v-for="f in (['all', 'friends', 'offline'] as const)"
-            :key="f"
-            type="button"
-            class="tap-safe rounded-[var(--gosslan-radius-md)] border px-2 py-1 text-caption transition"
-            :class="listFilter === f
-              ? 'border-[var(--gosslan-primary)] text-[var(--gosslan-accent-ink)]'
-              : 'border-[var(--gosslan-border)] text-[var(--gosslan-text-2)]'"
-            :aria-pressed="listFilter === f"
-            @click="listFilter = f"
+        <div class="mx-auto flex max-w-3xl flex-col gap-3">
+          <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <SegmentedControl
+              :model-value="listFilter"
+              :options="filterOptions"
+              size="sm"
+              :aria-label="t('topology.filters.label')"
+              class="sm:w-auto"
+              @update:model-value="setListFilter"
+            />
+            <SearchField
+              v-model="listQuery"
+              class="w-full sm:w-64"
+              :placeholder="t('topology.searchPlaceholder')"
+              :aria-label="t('topology.searchPlaceholder')"
+            />
+          </div>
+          <div
+            v-if="listVisible.length"
+            class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)]"
           >
-            {{ t(f === "all" ? "topology.filter.all" : f === "friends" ? "topology.filter.friends" : "topology.filter.offline") }}
+            <ul class="divide-y divide-[var(--gosslan-divider)]">
+              <li
+                v-for="item in listVisible"
+                :key="item.id"
+                class="flex min-h-14 items-center gap-3 px-3 py-2.5 transition hover:bg-[var(--gosslan-hover)]"
+              >
+                <AvatarBox class="h-9 w-9 shrink-0" :id="item.id" :src="item.avatar" />
+                <div class="min-w-0 flex-1">
+                  <div class="flex min-w-0 items-center gap-1.5">
+                    <span class="truncate text-body text-[var(--gosslan-text)]" :title="item.label"><HighlightText :text="item.label" :keyword="listQuery" /></span>
+                    <span
+                      class="shrink-0 rounded-full px-1.5 py-0.5 text-caption leading-none"
+                      :class="item.isFriend
+                        ? 'bg-[var(--gosslan-primary-light)] text-[var(--gosslan-accent-ink)]'
+                        : 'bg-[var(--gosslan-bg)] text-[var(--gosslan-text-2)]'"
+                    >
+                      {{ item.isFriend ? t("topology.role.friend") : t("topology.role.peer") }}
+                    </span>
+                  </div>
+                  <div
+                    class="mt-0.5 truncate text-caption text-[var(--gosslan-text-2)]"
+                    :title="item.offline ? t('topology.offlineState') : linkText(item.pathKind, item.hop)"
+                  >
+                    <span :class="item.offline ? 'opacity-70' : ''">
+                      {{ item.offline ? t("topology.offlineState") : linkText(item.pathKind, item.hop) }}
+                    </span>
+                  </div>
+                </div>
+                <PrimaryBtn v-if="item.isFriend && !item.offline" size="xs" shrink @click="emit('open-chat', item.id)">
+                  {{ t("topology.action.chat") }}
+                </PrimaryBtn>
+                <SecondaryBtn
+                  v-else-if="!item.isFriend && !item.offline"
+                  variant="outline"
+                  size="xs"
+                  shrink
+                  :disabled="reqSent(item.id) || cooling(item.id)"
+                  @click="addFriend(item.id)"
+                >
+                  {{ reqPending(item.id)
+                    ? t("topology.action.accept")
+                    : reqSent(item.id)
+                      ? t("topology.action.requested")
+                      : t("topology.action.add") }}
+                </SecondaryBtn>
+              </li>
+            </ul>
+          </div>
+          <StateBlock
+            v-else
+            kind="empty"
+            compact
+            :title="t('topology.list.empty')"
+            class="rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] py-6"
+          />
+          <button
+            v-if="listItems.length > listShown"
+            type="button"
+            class="tap-safe w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] py-2 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+            @click="listShown += LIST_PAGE"
+          >
+            {{ t("topology.list.more", { n: listItems.length - listShown }) }}
           </button>
         </div>
-        <ul class="flex flex-col gap-1">
-          <li
-            v-for="item in listVisible"
-            :key="item.id"
-            class="flex items-center gap-3 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] px-3 py-2"
-          >
-            <AvatarBox class="h-9 w-9 shrink-0" :id="item.id" :src="item.avatar" />
-            <div class="min-w-0 flex-1">
-              <div class="truncate text-body" :title="item.label">{{ item.label }}</div>
-              <div
-                class="truncate text-caption text-[var(--gosslan-text-2)]"
-                :title="`${item.isFriend ? t('topology.role.friend') : t('topology.role.peer')} · ${item.offline ? t('topology.offlineState') : linkText(item.pathKind, item.hop)}`"
-              >
-                {{ item.isFriend ? t("topology.role.friend") : t("topology.role.peer") }} ·
-                <span :class="item.offline ? 'opacity-70' : ''">
-                  {{ item.offline ? t("topology.offlineState") : linkText(item.pathKind, item.hop) }}
-                </span>
-              </div>
-            </div>
-            <PrimaryBtn v-if="item.isFriend && !item.offline" size="dense" @click="emit('open-chat', item.id)">
-              {{ t("topology.action.chat") }}
-            </PrimaryBtn>
-            <SecondaryBtn
-              v-else-if="!item.isFriend && !item.offline"
-              size="dense"
-              :disabled="reqSent(item.id) || cooling(item.id)"
-              @click="addFriend(item.id)"
-            >
-              {{ reqPending(item.id)
-                ? t("topology.action.accept")
-                : reqSent(item.id)
-                  ? t("topology.action.requested")
-                  : t("topology.action.add") }}
-            </SecondaryBtn>
-          </li>
-        </ul>
-        <p v-if="listItems.length === 0" class="mt-6 text-center text-caption text-[var(--gosslan-text-2)]">
-          {{ t("topology.list.empty") }}
-        </p>
-        <button
-          v-else-if="listItems.length > listShown"
-          type="button"
-          class="tap-safe mt-2 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] py-1.5 text-caption text-[var(--gosslan-text-2)]"
-          @click="listShown += LIST_PAGE"
-        >
-          {{ t("topology.list.more", { n: listItems.length - listShown }) }}
-        </button>
       </OverlayScroll>
 
       <!-- 路径摘要（**图外**）：公网中转 / Mesh 是**路径类型**，不是设备清单；
            展开后说明「中间节点当前不可见」与「这不是本机控制中心」。 -->
       <div
         v-if="view === 'graph'"
-        class="absolute left-3 top-3 max-w-[260px] rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] px-2.5 py-2 text-caption text-[var(--gosslan-text-2)]"
+        class="absolute left-3 top-3 max-w-[260px] rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] px-3 py-2 text-caption text-[var(--gosslan-text-2)]"
         data-topo-summary
       >
-        <button type="button" class="flex w-full items-center gap-1.5 text-left" :aria-expanded="summaryOpen" @click="summaryOpen = !summaryOpen">
-          <Icon :name="summaryOpen ? 'chevron-down' : 'chevron-right'" class="h-3 w-3 shrink-0" />
-          <span>{{ t("topology.summary.title") }}</span>
+        <button
+          type="button"
+          class="flex w-full items-center gap-1.5 text-left text-[var(--gosslan-text)]"
+          :aria-expanded="summaryOpen"
+          @click="summaryOpen = !summaryOpen"
+        >
+          <Icon :name="summaryOpen ? 'chevron-down' : 'chevron-right'" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span class="font-medium">{{ t("topology.summary.title") }}</span>
         </button>
-        <div class="mt-1 flex flex-col gap-0.5">
+        <div class="mt-1.5 flex flex-col gap-0.5">
           <span v-if="stats.relay">{{ t("topology.summary.relay", { n: stats.relay }) }}</span>
           <span v-if="stats.mesh">{{ t("topology.summary.mesh", { n: stats.mesh }) }}</span>
           <span v-if="!stats.relay && !stats.mesh">{{ t("topology.summary.none") }}</span>
         </div>
-        <p v-if="summaryOpen" class="mt-1.5 leading-relaxed">
+        <p v-if="summaryOpen" class="mt-2 border-t border-[var(--gosslan-divider)] pt-2 leading-relaxed">
           {{ t("topology.summary.explain") }}
         </p>
-
       </div>
 
       <!-- 图例：节点种类 + 路径类型（**没有「中转节点」这一项** —— 中转不是设备）。
@@ -899,16 +1044,16 @@ const selectedRole = computed(() => {
       <div
         v-if="view === 'graph'"
         data-topo-legend
-        class="pointer-events-none absolute bottom-3 left-3 grid grid-cols-2 gap-x-3 gap-y-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] px-2.5 py-2 text-caption text-[var(--gosslan-text-2)]"
+        class="pointer-events-none absolute bottom-3 left-3 grid grid-cols-2 gap-x-3 gap-y-1.5 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] px-3 py-2 text-caption text-[var(--gosslan-text-2)]"
       >
         <span class="flex items-center gap-1.5"><i class="inline-block h-2.5 w-2.5 rounded-full border border-dashed border-[var(--gosslan-primary)]"></i>{{ t("topology.legend.self") }}</span>
         <span class="flex items-center gap-1.5"><i class="inline-block h-2.5 w-2.5 rounded-full bg-[var(--gosslan-primary)]"></i>{{ t("topology.legend.friend") }}</span>
-        <span class="flex items-center gap-1.5"><i class="inline-block h-2.5 w-2.5 rounded-full bg-[var(--gosslan-text-2)]"></i>{{ t("topology.legend.peer") }}</span>
+        <span class="flex items-center gap-1.5"><i class="inline-block h-2.5 w-2.5 rounded-full border border-[var(--gosslan-text-2)] bg-[var(--gosslan-panel)]"></i>{{ t("topology.legend.peer") }}</span>
         <span class="flex items-center gap-1.5"><i class="inline-block h-0.5 w-4 bg-[var(--gosslan-primary)]"></i>{{ t("topology.link.lan") }}</span>
         <span class="flex items-center gap-1.5"><i class="inline-block h-0.5 w-4 border-t border-dashed border-[var(--gosslan-text-2)]"></i>{{ t("topology.link.routed") }}</span>
         <span class="flex items-center gap-1.5"><i class="inline-block h-0.5 w-4 border-t border-dotted border-[var(--gosslan-warning)]"></i>{{ t("topology.link.bluetooth") }}</span>
-        <span class="flex items-center gap-1.5"><i class="inline-block h-0.5 w-4 border-t border-dashed border-[var(--gosslan-warning)]"></i>{{ t("topology.link.relay") }}</span>
-        <span class="flex items-center gap-1.5"><i class="inline-block h-0.5 w-4 border-t border-dashed border-[var(--gosslan-text-2)]"></i>{{ t("topology.link.hop", { n: 2 }) }}</span>
+        <span class="flex items-center gap-1.5"><i class="inline-block h-0.5 w-4 border-t-2 border-dashed border-[var(--gosslan-warning)]"></i>{{ t("topology.link.relay") }}</span>
+        <span class="flex items-center gap-1.5"><i class="inline-block h-0.5 w-4 border-t border-dotted border-[var(--gosslan-text-2)]"></i>{{ t("topology.link.hop", { n: 2 }) }}</span>
       </div>
 
       <!-- 空态/失败态：失败优先 —— 名单读不到时说"读不到 + 重试"（INV-P36 同族），
@@ -917,13 +1062,13 @@ const selectedRole = computed(() => {
            （2026-11-11 用户：只有一个节点时文字压住了自己）。外层不吃指针，
            StateBlock / 刷新按钮自己恢复可点。 -->
       <div
-        v-if="chat.peers.length === 0 && loadError"
+        v-if="!initialLoading && chat.peers.length === 0 && loadError"
         class="pointer-events-none absolute inset-x-0 top-[calc(50%+64px)] flex justify-center px-6"
       >
         <StateBlock
           kind="error"
           compact
-          class="pointer-events-auto max-w-[340px]"
+          class="pointer-events-auto max-w-[340px] rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] px-4 py-3"
           :title="loadError"
           :detail="t('topology.loadFailedHint')"
           :retry-label="t('common.retry')"
@@ -931,16 +1076,22 @@ const selectedRole = computed(() => {
         />
       </div>
       <div
-        v-else-if="chat.peers.length === 0"
-        class="pointer-events-none absolute inset-x-0 top-[calc(50%+64px)] flex justify-center"
+        v-else-if="!initialLoading && chat.peers.length === 0"
+        class="pointer-events-none absolute inset-x-0 top-[calc(50%+64px)] flex justify-center px-6"
       >
-        <div class="max-w-[280px] text-center text-caption leading-relaxed text-[var(--gosslan-text-2)]">
+        <div class="pointer-events-auto max-w-[300px] rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] px-3 py-2.5 text-center text-caption leading-relaxed text-[var(--gosslan-text-2)]">
           {{ t("topology.empty") }}
-          <button class="pointer-events-auto mt-2 block w-full text-[var(--gosslan-accent-ink)]" @click="refreshAll">{{ t("topology.refresh") }}</button>
+          <button
+            type="button"
+            class="tap-safe mt-2 inline-flex min-h-7 items-center justify-center rounded-[var(--gosslan-radius-md)] px-2.5 py-1 text-meta font-medium text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+            @click="refreshAll"
+          >
+            {{ t("topology.refresh") }}
+          </button>
         </div>
       </div>
 
-      <div v-if="offlineFriendCount > 0" class="pointer-events-none absolute bottom-3 right-3 text-caption text-[var(--gosslan-text-2)] opacity-70">
+      <div v-if="view === 'graph' && offlineFriendCount > 0" class="pointer-events-none absolute bottom-3 right-3 text-caption text-[var(--gosslan-text-2)] opacity-70">
         {{ t("topology.offline", { n: offlineFriendCount }) }}
       </div>
 
@@ -948,63 +1099,86 @@ const selectedRole = computed(() => {
       <transition :name="panelTransition">
         <aside
           v-if="selectedNode"
-          class="absolute inset-x-0 bottom-0 z-10 border-t border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] pb-[var(--gosslan-inset-bottom)] md:inset-y-0 md:left-auto md:right-0 md:w-[300px] md:border-l md:border-t-0"
+          class="absolute inset-x-0 bottom-0 z-10 flex max-h-[72vh] flex-col border-t border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] pb-[var(--gosslan-inset-bottom)] md:inset-y-0 md:left-auto md:right-0 md:max-h-none md:w-[300px] md:border-l md:border-t-0 md:pb-0"
+          :aria-label="selectedNode.label"
         >
-          <div class="p-4">
-            <div class="flex items-start gap-3">
-              <AvatarBox class="h-12 w-12" :id="selectedNode.id" :src="selectedNode.avatar" />
-              <div class="min-w-0 flex-1">
-                <div class="truncate text-body font-medium" :title="selectedNode.label">{{ selectedNode.label }}</div>
-                <div class="text-caption text-[var(--gosslan-text-2)]" data-topo-role>{{ selectedRole }}</div>
+          <OverlayScroll class="gosslan-scroll min-h-0 flex-1">
+            <div class="p-4">
+              <div class="flex items-start gap-3">
+                <AvatarBox class="h-12 w-12" :id="selectedNode.id" :src="selectedNode.avatar" />
+                <div class="min-w-0 flex-1">
+                  <div class="truncate text-body font-semibold text-[var(--gosslan-text)]" :title="selectedNode.label">{{ selectedNode.label }}</div>
+                  <span
+                    class="mt-1 inline-flex rounded-full bg-[var(--gosslan-bg)] px-2 py-0.5 text-caption text-[var(--gosslan-text-2)]"
+                    data-topo-role
+                  >{{ selectedRole }}</span>
+                </div>
+                <button
+                  class="tap-safe -mr-1 flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+                  :aria-label="t('common.close')"
+                  @click="selectedId = null"
+                >
+                  <Icon name="x" class="h-4 w-4" aria-hidden="true" />
+                </button>
               </div>
-              <button
-                class="tap-safe -mr-1 flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]"
-                :aria-label="t('common.close')"
-                @click="selectedId = null"
+
+              <dl class="mt-3 overflow-hidden rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] text-caption">
+                <template v-if="selectedNode.kind === 'friend' && selectedFriend">
+                  <div class="flex justify-between gap-3 border-b border-[var(--gosslan-divider)] px-3 py-2">
+                    <dt class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("topology.field.link") }}</dt>
+                    <dd class="min-w-0 truncate text-right text-[var(--gosslan-text)]" :title="linkText(selectedNode.pathKind, selectedNode.hop)">{{ linkText(selectedNode.pathKind, selectedNode.hop) }}</dd>
+                  </div>
+                  <div v-if="selectedPeer?.rtt_ms != null" class="flex justify-between gap-3 border-b border-[var(--gosslan-divider)] px-3 py-2">
+                    <dt class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("topology.field.rtt") }}</dt>
+                    <dd class="tabular-nums text-[var(--gosslan-text)]">{{ selectedPeer.rtt_ms }} ms</dd>
+                  </div>
+                  <div class="flex justify-between gap-3 border-b border-[var(--gosslan-divider)] px-3 py-2">
+                    <dt class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("topology.field.device") }}</dt>
+                    <dd class="min-w-0 truncate text-right text-[var(--gosslan-text)]" :title="selectedFriend.device_type || selectedNode.deviceType || '—'">{{ selectedFriend.device_type || selectedNode.deviceType || "—" }}</dd>
+                  </div>
+                  <div v-if="selectedFriend.peer_app_version" class="flex justify-between gap-3 border-b border-[var(--gosslan-divider)] px-3 py-2">
+                    <dt class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("topology.field.version") }}</dt>
+                    <dd class="tabular-nums text-[var(--gosslan-text)]">{{ selectedFriend.peer_app_version }}</dd>
+                  </div>
+                </template>
+                <div class="flex justify-between gap-3 px-3 py-2">
+                  <dt class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("topology.field.updated") }}</dt>
+                  <dd :class="stale ? 'text-[var(--gosslan-warning-ink)]' : 'text-[var(--gosslan-text)]'">{{ stale ? t("topology.stale") : updatedAtText() }}</dd>
+                </div>
+              </dl>
+
+              <!-- 公网中转 / Mesh 多跳：**中间节点身份当前不可见**（后端只给跳数）——
+                   说出来，免得「看不见中转」被当成「没有中转」。 -->
+              <p
+                v-if="selectedNode.kind !== 'self' && needsIntermediateNotice(selectedNode.pathKind ?? 'unknown')"
+                class="mt-3 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] px-3 py-2 text-caption leading-relaxed text-[var(--gosslan-text-2)]"
+                data-topo-intermediate
               >
-                <Icon name="x" class="h-4 w-4" />
-              </button>
-            </div>
+                {{ selectedNode.pathKind === "relay" ? t("topology.relayHint") : t("topology.meshHint") }}
+              </p>
 
-            <dl v-if="selectedNode.kind === 'friend' && selectedFriend" class="mt-3 space-y-1.5 text-caption">
-              <div class="flex justify-between gap-3"><dt class="text-[var(--gosslan-text-2)]">{{ t("topology.field.link") }}</dt><dd>{{ linkText(selectedNode.pathKind, selectedNode.hop) }}</dd></div>
-              <div v-if="selectedPeer?.rtt_ms != null" class="flex justify-between gap-3"><dt class="text-[var(--gosslan-text-2)]">{{ t("topology.field.rtt") }}</dt><dd>{{ selectedPeer.rtt_ms }} ms</dd></div>
-              <div class="flex justify-between gap-3"><dt class="text-[var(--gosslan-text-2)]">{{ t("topology.field.device") }}</dt><dd class="truncate" :title="selectedFriend.device_type || selectedNode.deviceType || '—'">{{ selectedFriend.device_type || selectedNode.deviceType || "—" }}</dd></div>
-              <div v-if="selectedFriend.peer_app_version" class="flex justify-between gap-3"><dt class="text-[var(--gosslan-text-2)]">{{ t("topology.field.version") }}</dt><dd>{{ selectedFriend.peer_app_version }}</dd></div>
-            </dl>
-
-            <!-- 公网中转 / Mesh 多跳：**中间节点身份当前不可见**（后端只给跳数）——
-                 说出来，免得「看不见中转」被当成「没有中转」。 -->
-            <p
-              v-if="selectedNode.kind !== 'self' && needsIntermediateNotice(selectedNode.pathKind ?? 'unknown')"
-              class="mt-3 text-caption leading-relaxed text-[var(--gosslan-text-2)]"
-              data-topo-intermediate
-            >
-              {{ selectedNode.pathKind === "relay" ? t("topology.relayHint") : t("topology.meshHint") }}
-            </p>
-            <div class="mt-3 flex justify-between gap-3 text-caption">
-              <dt class="text-[var(--gosslan-text-2)]">{{ t("topology.field.updated") }}</dt>
-              <dd :class="stale ? 'text-[var(--gosslan-warning-ink)]' : ''">{{ stale ? t("topology.stale") : updatedAtText() }}</dd>
+              <div v-if="selectedNode.kind !== 'self'" class="mt-4 flex gap-2">
+                <PrimaryBtn v-if="selectedNode.kind === 'friend'" size="large" class="flex-1" @click="emit('open-chat', selectedNode.id)">
+                  <Icon name="message-circle" class="h-4 w-4" aria-hidden="true" />
+                  {{ t("topology.action.chat") }}
+                </PrimaryBtn>
+                <SecondaryBtn
+                  v-if="selectedNode.kind === 'peer'"
+                  variant="outline"
+                  size="large"
+                  class="flex-1"
+                  :disabled="reqSent(selectedNode.id) || cooling(selectedNode.id)"
+                  @click="addFriend(selectedNode.id)"
+                >
+                  {{ reqPending(selectedNode.id)
+                    ? t("topology.action.accept")
+                    : reqSent(selectedNode.id)
+                      ? t("topology.action.requested")
+                      : t("topology.action.add") }}
+                </SecondaryBtn>
+              </div>
             </div>
-
-            <div class="mt-4 flex gap-2">
-              <PrimaryBtn v-if="selectedNode.kind === 'friend'" class="flex-1" @click="emit('open-chat', selectedNode.id)">
-                {{ t("topology.action.chat") }}
-              </PrimaryBtn>
-              <SecondaryBtn
-                v-if="selectedNode.kind === 'peer'"
-                class="flex-1"
-                :disabled="reqSent(selectedNode.id) || cooling(selectedNode.id)"
-                @click="addFriend(selectedNode.id)"
-              >
-                {{ reqPending(selectedNode.id)
-                  ? t("topology.action.accept")
-                  : reqSent(selectedNode.id)
-                    ? t("topology.action.requested")
-                    : t("topology.action.add") }}
-              </SecondaryBtn>
-            </div>
-          </div>
+          </OverlayScroll>
         </aside>
       </transition>
     </div>

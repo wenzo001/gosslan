@@ -823,6 +823,9 @@ window.__probe = (() => {
         onClose: () => events.push(['close']),
         onOpenConversation: (p) => events.push(['open', JSON.stringify(p)]),
         onOpenFavorite: (id) => events.push(['open-favorite', String(id)]),
+        // 会话列表搜索下拉的两种出口（--only=contactfilter）：好友=资料页、群成员=群聊。
+        onOpenFriend: (f) => events.push(['open-friend', f && f.device_id]),
+        onOpenChat: (p) => events.push(['open-chat', p && p.convId]),
         // 任务卡底部那个入口 emit 的是 "open"（载荷是 todo_id）。tag 刻意叫 open-id：
         // 与上面那条 'open'（搜索弹窗的 open-conversation）区分开，免得两段互相污染判据。
         onOpen: (v) => events.push(['open-id', String(v)]),
@@ -4892,9 +4895,14 @@ async function main() {
     const pasteframe = want("pasteframe");
     const errtext = want("errtext");
     const namecap = want("namecap");
+    const friendadd = want("friendadd");
+    const friendstable = want("friendstable");
+    const clampedtext = want("clampedtext");
+    const fulltextmodal = want("fulltextmodal");
     const friendfilter = want("friendfilter");
     const forwardfilter = want("forwardfilter");
     const contactfilter = want("contactfilter");
+    const contactjump = want("contactjump");
     const navicon = want("navicon");
     const menufit = want("menufit");
     const popclamp = want("popclamp");
@@ -5136,9 +5144,14 @@ async function main() {
     await runSegment("favorites", favorites, () => runFavorites(cdp, url));
     await runSegment("favthumb", favthumb, () => runFavThumb(cdp, url));
     await runSegment("namecap", namecap, () => runNameCap(cdp, url));
+    await runSegment("friendadd", friendadd, () => runFriendAddFlow(cdp, url));
+    await runSegment("friendstable", friendstable, () => runFriendStable(cdp, url));
+    await runSegment("clampedtext", clampedtext, () => runClampedText(cdp, url));
+    await runSegment("fulltextmodal", fulltextmodal, () => runFullTextModal(cdp, url));
     await runSegment("friendfilter", friendfilter, () => runFriendFilter(cdp, url));
     await runSegment("forwardfilter", forwardfilter, () => runForwardFilter(cdp, url));
     await runSegment("contactfilter", contactfilter, () => runContactFilter(cdp, url));
+    await runSegment("contactjump", contactjump, () => runContactJump(cdp, url));
     await runSegment("navicon", navicon, () => runNavIcon(cdp, url));
     await runSegment("menufit", menufit, () => runMenuFit(cdp, url));
     await runSegment("popclamp", popclamp, () => runPopClamp(cdp, url));
@@ -8386,8 +8399,8 @@ async function runTodoArchive(cdp, url) {
       && archived.calls.length === 1
       && archived.calls[0].todoId === 'todo-done-1'
       && archived.calls[0].patch.archived === true
-      && archived.calls[0].patch.status === 'done',
-    "1 次 update_group_todo：todoId=todo-done-1 / archived=true / status 保持 done（归档不改状态）",
+      && !Object.prototype.hasOwnProperty.call(archived.calls[0].patch, "status"),
+    "1 次 update_group_todo：todoId=todo-done-1 / patch 只带 archived=true（不动状态位）",
     JSON.stringify(archived));
 }
 
@@ -8555,13 +8568,14 @@ async function runTaskPaste(cdp, url) {
 }
 
 /**
- * 群任务「新建 / 编辑」草稿弹窗的尺寸与长文录入（`--only=tododraft`，用户 2026-11-09）。
+ * 群任务「新建 / 编辑」草稿弹窗的尺寸与长文录入（`--only=tododraft`，用户 2026-11-09；2026-12-17 封顶）。
  *
  * 用户原话：「新增编辑这个框框太窄了」「描述录入长文变编辑的时候上下滚动编辑很不方便」。
  * 这里量三件事，全部读真矩形与溢出量，不读 class：
  *   ① 弹窗宽度与描述框宽度（宽窗 ≥640 / 窄窗仍留在视口内）；
- *   ② 描述框最小高度，以及长文后**高度真的变大**（不是内部冒出一条小滚动条）；
- *   ③ 整页只有一层滚动（弹窗内容区），描述框自身 `scrollHeight == clientHeight`。
+ *   ② 描述框最小 6 行，长文随内容长高，到 8 行封顶后改为内部滚动；
+ *   ③ 超出 8 行后只有描述框内部滚动，弹窗内容区仍可滚且没有别的第二层；
+ *      清空后缩回最小高度并取消内部滚动。
  * 修前/修后各跑一次，`--shot=/tmp/x.png` 会在同一目录留下 wide/narrow + empty/long 四张真图。
  */
 async function runTodoDraft(cdp, url) {
@@ -8644,12 +8658,16 @@ async function runTodoDraft(cdp, url) {
     const tr = ta.getBoundingClientRect();
     const ts = getComputedStyle(ta);
     const ss = getComputedStyle(scroller);
-    // "还有谁在滚"：弹窗内容区之外的任何纵向可滚动元素都是第二层（描述框自己也算）。
+    // 记下所有纵向可滚元素：超长时描述框自己也应当在内（2026-12-17 封顶后的新契约）。
     const others = [...card.querySelectorAll('*')].filter((el) => {
       if (el === scroller) return false;
       const st = getComputedStyle(el);
       return /(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 1;
     }).map((el) => el.tagName.toLowerCase() + (el === ta ? '[description]' : ''));
+    const lh = Number.parseFloat(ts.lineHeight) || (Number.parseFloat(ts.fontSize) || 14) * 1.5;
+    const chromeY =
+      (Number.parseFloat(ts.paddingTop) || 0) + (Number.parseFloat(ts.paddingBottom) || 0) +
+      (Number.parseFloat(ts.borderTopWidth) || 0) + (Number.parseFloat(ts.borderBottomWidth) || 0);
     return {
       ok: true,
       viewport: { w: innerWidth, h: innerHeight },
@@ -8662,6 +8680,7 @@ async function runTodoDraft(cdp, url) {
         w: +tr.width.toFixed(2), h: +tr.height.toFixed(2), rows: ta.rows,
         scrollH: ta.scrollHeight, clientH: ta.clientHeight,
         overflowY: ts.overflowY, resize: ts.resize,
+        min6: Math.round(lh * 6 + chromeY), max8: Math.round(lh * 8 + chromeY),
       },
       taInnerScroll: ta.scrollHeight > ta.clientHeight + 1,
       scroller: {
@@ -8683,7 +8702,7 @@ async function runTodoDraft(cdp, url) {
 
   const LONG = Array.from(
     { length: 24 },
-    (_, i) => `第 ${i + 1} 行：这是用来验证描述框能舒适写长文的一段说明，内容多了应当让弹窗内容区滚动，而不是在框里再滚一层。`,
+    (_, i) => `第 ${i + 1} 行：这是用来验证描述框封顶的一段说明，内容多了最多长到 8 行，再长就在描述框里滚动。`,
   ).join("\n");
   await cdp.eval(`(async () => {
     const ta = document.querySelector('.surface-modal textarea');
@@ -8706,24 +8725,32 @@ async function runTodoDraft(cdp, url) {
   check("宽窗：描述框也跟着弹窗变宽（≥600px）",
     !!wideEmpty && wideEmpty.ok === true && wideEmpty.ta.w >= 600,
     "textarea.w ≥ 600", JSON.stringify(wideEmpty && wideEmpty.ta));
-  check("描述框有舒适的最小高度（≥128px，不是旧 rows=3 的 ~88px）",
-    !!wideEmpty && wideEmpty.ok === true && wideEmpty.ta.h >= 128,
-    "textarea.h ≥ 128", JSON.stringify(wideEmpty && wideEmpty.ta));
-  check("长文让描述框**长高**，而不是内部出现小滚动条",
+  check("描述框有舒适的最小高度（6 行，≥128px，不是旧 rows=3 的 ~88px）",
+    !!wideEmpty && wideEmpty.ok === true && wideEmpty.ta.h >= 128
+      && Math.abs(wideEmpty.ta.h - wideEmpty.ta.min6) <= 2,
+    "textarea.h ≈ 6 行（≥128）", JSON.stringify(wideEmpty && wideEmpty.ta));
+  check("长文随内容长高，到 8 行封顶后改为描述框内部滚动",
     !!wideLong && wideLong.ok === true
-      && wideLong.ta.h > wideEmpty.ta.h + 120
-      && wideLong.taInnerScroll === false,
-    "h 明显变大 + 内部无滚动", JSON.stringify({
+      && wideLong.ta.h > wideEmpty.ta.h + 20
+      && Math.abs(wideLong.ta.h - wideLong.ta.max8) <= 2
+      && wideLong.ta.overflowY === "auto"
+      && wideLong.taInnerScroll === true,
+    "h 到 8 行上限 + overflowY:auto + 描述框内部可滚", JSON.stringify({
       emptyH: wideEmpty && wideEmpty.ta.h,
       longH: wideLong && wideLong.ta.h,
+      max8: wideLong && wideLong.ta.max8,
+      overflowY: wideLong && wideLong.ta.overflowY,
       inner: wideLong && wideLong.taInnerScroll,
     }));
-  check("整页只有一层滚动（弹窗内容区）；描述框自身不在可滚名单里",
+  const otherWideScrollables = wideLong && wideLong.ok
+    ? wideLong.otherYScrollables.filter((x) => x !== "textarea[description]")
+    : ["<read-failed>"];
+  check("长文超出 8 行后只有描述框内部滚动，弹窗内容区仍可滚且没有第二层",
     !!wideLong && wideLong.ok === true
-      && wideLong.otherYScrollables.length === 0
+      && otherWideScrollables.length === 0
       && wideLong.scroller.scrollable === true,
-    "only modal scrolls", JSON.stringify(wideLong && {
-      others: wideLong.otherYScrollables,
+    "描述框内部滚动 + 其余纵向滚动只有弹窗内容区", JSON.stringify(wideLong && {
+      others: otherWideScrollables,
       scroller: wideLong.scroller.scrollable,
     }));
   // ⚠️ 这条原来钉 `scrollbar-gutter: both-edges` + 两侧 8px。那套口径已随 2026-11-20 的
@@ -8755,12 +8782,14 @@ async function runTodoDraft(cdp, url) {
     "0 ≤ left, right ≤ viewport, w ≥ 360", JSON.stringify(narrowLong && {
       card: narrowLong.card, viewport: narrowLong.viewport,
     }));
-  check("窄窗：描述框仍足够宽（≥300px）且长文不长出内部滚动条",
+  check("窄窗：描述框仍足够宽（≥300px）且长文封顶后只在描述框内部滚动",
     !!narrowLong && narrowLong.ok === true
-      && narrowLong.ta.w >= 300 && narrowLong.taInnerScroll === false
-      && narrowLong.otherYScrollables.length === 0
+      && narrowLong.ta.w >= 300 && narrowLong.taInnerScroll === true
+      && Math.abs(narrowLong.ta.h - narrowLong.ta.max8) <= 2
+      && narrowLong.otherYScrollables.length === 1
+      && narrowLong.otherYScrollables[0] === "textarea[description]"
       && narrowLong.horizOverflow === 0,
-    "ta.w ≥ 300 / 无内部滚动 / 仅一层",
+    "ta.w ≥ 300 / 到 8 行上限 / 描述框内部滚动 / 无其它溢出",
     JSON.stringify(narrowLong && { ta: narrowLong.ta, inner: narrowLong.taInnerScroll, others: narrowLong.otherYScrollables, h: narrowLong.horizOverflow }));
 
   // 清空后回到最小高度（长文留下的死高度不允许回不去）。
@@ -8792,7 +8821,8 @@ async function runTodoDraft(cdp, url) {
     narrowEmpty: brief(narrowEmpty),
   }));
   check("清空长文后描述框缩回最小高度（不是被死高度钉住）",
-    !!narrowEmpty && narrowEmpty.ok === true && narrowEmpty.ta.h <= wideEmpty.ta.h + 1,
+    !!narrowEmpty && narrowEmpty.ok === true && narrowEmpty.ta.h <= wideEmpty.ta.h + 1
+      && narrowEmpty.taInnerScroll === false,
     "h ≤ 空态高度 + 1", JSON.stringify(narrowEmpty && narrowEmpty.ta));
 }
 
@@ -14779,6 +14809,16 @@ async function runPasteFrame(cdp, url) {
     + "   innerNewlines: (ed.innerText.match(/\\n/g) || []).length,"
     + "   caretInText: !!node && node.nodeType === 3,"
     + "   caretAtNodeEnd: !!node && node.nodeType === 3 && sel.focusOffset === node.length,"
+    + "   scrollTop: Math.round(ed.scrollTop),"
+    + "   maxScroll: Math.max(0, Math.round(ed.scrollHeight - ed.clientHeight)),"
+    + "   caretVisible: await (async () => {"
+    + "     await new Promise((r) => requestAnimationFrame(r));"
+    + "     const s2 = window.getSelection();"
+    + "     if (!s2 || s2.rangeCount === 0) return false;"
+    + "     const cr = s2.getRangeAt(0).cloneRange(); cr.collapse(false);"
+    + "     const cc = cr.getBoundingClientRect(); const er = ed.getBoundingClientRect();"
+    + "     return cc.bottom <= er.bottom + 1 && cc.top >= er.top - 1;"
+    + "   })(),"
     + "   sendEnabled: await (async () => {"
     + "     const pick = () => {"
     + "       const all = Array.from(document.querySelectorAll('#probe-host button'));"
@@ -14810,6 +14850,11 @@ async function runPasteFrame(cdp, url) {
   check("caret 落在文本节点内部的末尾（落在编辑器上会让 @ 触发态静默失效）",
     !!run && run.caretInText && run.caretAtNodeEnd, "文本节点内 + 偏移 == 节点长度",
     JSON.stringify({ caretInText: run && run.caretInText, atEnd: run && run.caretAtNodeEnd }));
+  check("粘贴长文本后输入框自动滚到底部、光标在可视区内",
+    !!run && run.maxScroll > 0 && run.scrollTop > 0 && run.scrollTop >= run.maxScroll - 2
+      && run.caretVisible === true,
+    "scrollTop 贴近 maxScroll + caretVisible",
+    JSON.stringify({ scrollTop: run && run.scrollTop, maxScroll: run && run.maxScroll, caretVisible: run && run.caretVisible }));
   // 2026-11-04：这一格曾经在同一帧读按钮禁用态 ⇒ 全量跑里和 `hasDraft` 的异步投影赛跑；
   // 后来又按文案 `发送` 找按钮 ⇒ `i18nshots` 段把 `gosslan.locale` 落成 en-US 后，
   // 全量跑里那颗按钮叫 "Send"，一个都匹配不到（诊断读数是 `states: []`）。现在按
@@ -17968,6 +18013,142 @@ async function runGroupFiles(cdp, url) {
 }
 
 /**
+ * 添加好友弹窗的完整应用链路（--only=friendadd）：
+ * 通讯录右栏点「添加好友」→ 搜索/点已是好友行的「发起聊天」→ 必须真的进入该好友会话并关掉弹窗；
+ * 非好友行点「加好友」→ 必须真的发出申请（调用 sendFriendRequest + 行变成等待态）。
+ * 挂真实 ResponsiveLayout + 真路由，原因同「成员浮窗发起聊天」e2e：useBackLayer 的
+ * history.back 时序只在真路由 + 真弹窗下才现形。
+ */
+async function runFriendAddFlow(cdp, url) {
+  await cdp.send("Page.bringToFront").catch(() => {});
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(3_000);
+  await cdp.eval(PAGE_FIXTURE);
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  })()`);
+  const mounted = await cdp.eval("window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', "
+    + JSON.stringify(JSON.stringify({ router: true, hostHeight: "800px" })) + ")");
+  await sleep(1200);
+  const seeded = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    const P = window.__pinia;
+    const chat = useChatStore(P); const app = useAppStore(P);
+    app.device = Object.assign({}, app.device, { device_id: 'dev-me', nickname: 'Alex' });
+    chat.friends = [{ device_id: 'bob', nickname: 'Bob', avatar: null, device_type: 'desktop', online: true }];
+    chat.peers = [
+      { device_id: 'bob', nickname: 'Bob', avatar: null, device_type: 'desktop', ip: '10.0.0.2', tcp_port: 1420, link: 'lan', online: true },
+      { device_id: 'carol', nickname: 'Carol', avatar: null, device_type: 'desktop', ip: '10.0.0.3', tcp_port: 1420, link: 'lan', online: true },
+    ];
+    chat.conversations = [
+      { id: 'bob', kind: 'single', name: 'Bob', avatar: null, last_msg: '', last_ts: Date.now(), unread: 0, pinned: false },
+    ];
+    chat.friendsLoaded = true; chat.groupsLoaded = true; chat.conversationsLoaded = true;
+    chat.initialized = true;
+    const sent = [];
+    window.__friendAddProbe = { sent };
+    const m = await import('/src/api/index.ts');
+    m.api.sendFriendRequest = async (id) => { sent.push(id); };
+    m.api.getOutgoingFriendRequests = async () => sent.map((id) => ({
+      peer_id: id, status: 'waiting', withdraw_confirmed: false, first_at: Date.now(),
+    }));
+    const R = await import('/src/router/main.ts');
+    await R.mainRouter.push({ name: 'contacts' });
+    await window.__probe.vue.nextTick();
+    return { ok: true };
+  })()`);
+  await sleep(600);
+  const opened = await cdp.eval(`(async () => {
+    const I = await import('/src/i18n/index.ts');
+    const btn = [...document.querySelectorAll('button')].find((b) =>
+      (b.textContent || '').includes(I.t('common.addFriend')) && b.getClientRects().length > 0);
+    if (!btn) return { ok: false, hasBtn: false };
+    btn.click();
+    await window.__probe.vue.nextTick();
+    await new Promise((r) => setTimeout(r, 700));
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find((d) =>
+      (d.textContent || '').includes(I.t('friend.add.title')));
+    return { ok: !!dlg, hasBtn: true, rows: dlg ? dlg.querySelectorAll('button').length : 0 };
+  })()`);
+  check("添加好友（完整应用）：通讯录「添加好友」能打开弹窗",
+    !!mounted && mounted.ok === true && !!seeded && seeded.ok === true && opened.ok === true,
+    "弹窗打开", JSON.stringify({ mounted: mounted && mounted.ok, seeded, opened }));
+
+  const hrefBefore = await cdp.eval("location.href");
+  const clickedChat = await cdp.eval(`(async () => {
+    const I = await import('/src/i18n/index.ts');
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find((d) =>
+      (d.textContent || '').includes(I.t('friend.add.title')));
+    if (!dlg) return { ok: false, why: 'no-dialog' };
+    const btns = [...dlg.querySelectorAll('button')].filter((b) => (b.textContent || '').includes(I.t('conv.startChat')));
+    if (!btns.length) return { ok: false, why: 'no-chat-button', text: (dlg.textContent || '').slice(0, 200) };
+    btns[0].click();
+    return { ok: true, count: btns.length };
+  })()`);
+  await sleep(900);
+  const afterChat = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const R = await import('/src/router/main.ts');
+    const chat = useChatStore(window.__pinia);
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find((d) =>
+      (d.textContent || '').includes('Add Friend') || (d.textContent || '').includes('添加好友'));
+    return {
+      href: location.href,
+      route: R.mainRouter.currentRoute.value.fullPath,
+      activeConv: chat.activeConv,
+      dialogGone: !dlg,
+    };
+  })()`);
+  check("添加好友（完整应用）：点「发起聊天」直接进入该好友会话并关掉弹窗",
+    clickedChat.ok === true && afterChat.href !== hrefBefore
+      && /\/chats\/bob$/.test(afterChat.href) && afterChat.route === "/chats/bob"
+      && afterChat.activeConv === "bob" && afterChat.dialogGone === true,
+    "href/route/activeConv 切到 bob + 弹窗关闭",
+    JSON.stringify({ hrefBefore, clickedChat, afterChat }));
+
+  // 回到通讯录，重新打开弹窗，测非好友行的「加好友」流程
+  await cdp.eval(`(async () => {
+    const R = await import('/src/router/main.ts');
+    await R.mainRouter.push({ name: 'contacts' });
+    await window.__probe.vue.nextTick();
+    await new Promise((r) => setTimeout(r, 400));
+    const I = await import('/src/i18n/index.ts');
+    const btn = [...document.querySelectorAll('button')].find((b) =>
+      (b.textContent || '').includes(I.t('common.addFriend')) && b.getClientRects().length > 0);
+    if (btn) btn.click();
+    return !!btn;
+  })()`);
+  await sleep(800);
+  const addedFriend = await cdp.eval(`(async () => {
+    const I = await import('/src/i18n/index.ts');
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find((d) =>
+      (d.textContent || '').includes(I.t('friend.add.title')));
+    if (!dlg) return { ok: false, why: 'no-dialog' };
+    const addBtn = [...dlg.querySelectorAll('button')].find((b) => {
+      const t = (b.textContent || '').trim();
+      return t === I.t('friend.add.add');
+    });
+    if (!addBtn) return { ok: false, why: 'no-add-button', buttons: [...dlg.querySelectorAll('button')].map((b) => (b.textContent || '').trim()) };
+    addBtn.click();
+    await new Promise((r) => setTimeout(r, 600));
+    const sent = (window.__friendAddProbe && window.__friendAddProbe.sent) || [];
+    const text = (dlg.textContent || '').replace(/\\s+/g, ' ');
+    return { ok: sent.includes('carol'), sent, waiting: text.includes(I.t('friend.add.waiting')) };
+  })()`);
+  check("添加好友（完整应用）：非好友行点「加好友」发出申请并切成等待态",
+    addedFriend.ok === true && addedFriend.waiting === true,
+    "sendFriendRequest 收到 carol + 行变等待对方同意",
+    JSON.stringify(addedFriend));
+}
+
+/**
  * 收藏面板（--only=favorites）：只替 api.listFavorites 一条 IPC，store/面板逻辑全真实。
  * 判据是可观察结局：行数、搜索/筛选后的剩余行、详情正文与操作条、移动端两级下钻与返回。
  */
@@ -17996,15 +18177,28 @@ async function runNameCap(cdp, url) {
     if (!i) return { found: false };
     const row = i.previousElementSibling;
     const span = row && row.lastElementChild;
+    const sr = span ? span.getBoundingClientRect() : null;
     return {
       found: true,
       attr: i.getAttribute('maxlength'),
       counter: span ? span.textContent.trim() : null,
+      counterW: sr ? +sr.width.toFixed(2) : 0,
       cls: span ? String(span.className) : null,
       utf16: i.value.length,
     };
   })()`);
   const before = await read();
+  // 幽灵占位必须按最宽的计数（max/max）预留：旧写法只看 0/max，输入到 10/40
+  // 时仍会多出一个数字宽，把相邻的输入框/按钮挤一下 —— 视觉上等于布局又跳一次。
+  const tenChars = await cdp.eval(`(() => {
+    const i = document.querySelector('input[maxlength]');
+    if (!i) return false;
+    i.value = '1234567890';
+    i.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(120);
+  const ten = await read();
   const typed = await cdp.eval(`(() => {
     const i = document.querySelector('input[maxlength]');
     if (!i) return false;
@@ -18033,6 +18227,13 @@ async function runNameCap(cdp, url) {
       && String(before.counter || "").indexOf("/") === -1,
     'maxlength="40" 且 未输入时没有 n/max',
     JSON.stringify({ mounted: mounted && mounted.ok, before }));
+  check("建群名称：空值幽灵占位按最大计数预留宽度（到 10/40 时计数器不变宽）",
+    !!mounted && mounted.ok === true && tenChars === true
+      && before.found === true && before.counter === "" && before.counterW > 0
+      && ten.found === true && ten.counter === "10/40"
+      && Math.abs(before.counterW - ten.counterW) <= 0.5,
+    "空值 counterW == 10/40 counterW",
+    JSON.stringify({ before, ten }));
   check("建群名称：超限读数按码点算（41 个 emoji 是 41/40，不是 82/40）",
     typed && after.found && after.utf16 === 82 && after.counter === "41/40",
     "DOM 里 UTF-16 长度 82，而计数器印 41/40",
@@ -18142,6 +18343,191 @@ async function mirrorLadder(cdp, url, cfg) {
   return { mounted, seeded, before, inside, after, cleared, back };
 }
 
+/**
+ * 添加好友的稳定体验（--only=friendstable，用户 2026-12-17）：
+ * ① 空态 → 2 人列表 → 扫描新增第 3 人并伴随好友/链路/活跃度变化，弹窗高度必须三档一致；
+ * ② 行顺序只按首次发现：A|B → 新扫描的 C 加好友关系变化后仍是 A|B|C，绝不让 B 插到最上。
+ */
+async function runFriendStable(cdp, url) {
+  await cdp.send("Page.bringToFront").catch(() => {});
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(3_000);
+  await cdp.eval(PAGE_FIXTURE);
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  })()`);
+  const mounted = await cdp.eval(
+    "window.__probe.install(" + JSON.stringify("/src/components/AddFriendModal.vue") + ", '', "
+    + JSON.stringify(JSON.stringify({ open: true })) + ")");
+  await sleep(500);
+  await cdp.eval(mirrorSeed("chat.peers = [];"));
+  await sleep(400);
+  const read = () => cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const rows = [...document.querySelectorAll('[data-add-friend-row]')].map((el) => {
+      const n = el.querySelector('.text-body');
+      return n ? String(n.textContent || '').trim() : '';
+    });
+    return { h: dlg ? Math.round(dlg.getBoundingClientRect().height) : 0, rows };
+  })()`);
+  const empty = await read();
+  const seeded = await cdp.eval(mirrorSeed("chat.peers = ["
+    + "{ device_id: 'pA', nickname: '最早甲', ip: '10.0.0.11', tcp_port: 1, link: 'lan', last_seen: 10 },"
+    + "{ device_id: 'pB', nickname: '随后乙', ip: '10.0.0.12', tcp_port: 1, link: 'relay', last_seen: 5 }];"));
+  await sleep(400);
+  const two = await read();
+  const scanned = await cdp.eval(mirrorSeed(
+    "chat.friends = [{ device_id: 'pB', nickname: '随后乙', avatar: null, device_type: 'desktop', online: true }];"
+    + " chat.peers = ["
+    + "{ device_id: 'pC', nickname: '后来丙', ip: '10.0.0.13', tcp_port: 1, link: 'lan', last_seen: 9999 },"
+    + "{ device_id: 'pB', nickname: '随后乙', ip: '10.0.0.12', tcp_port: 1, link: 'bluetooth', last_seen: 2 },"
+    + "{ device_id: 'pA', nickname: '最早甲', ip: '10.0.0.11', tcp_port: 1, link: 'lan', last_seen: 99999 }];"));
+  await sleep(400);
+  const three = await read();
+  check("添加好友：空态/两人/三人时弹窗高度一致（扫描出人不跳窗）",
+    !!mounted && mounted.ok === true && empty.h > 0
+      && Math.abs(empty.h - two.h) <= 2 && Math.abs(two.h - three.h) <= 2,
+    "三档弹窗高度一致",
+    JSON.stringify({ mounted: mounted && mounted.ok, empty, two, three }));
+  check("添加好友：行顺序按首次发现稳定，新扫描/变好友/链路变化都不插队",
+    !!seeded && seeded.ok === true && two.rows.join("|") === "最早甲|随后乙"
+      && !!scanned && scanned.ok === true && three.rows.join("|") === "最早甲|随后乙|后来丙",
+    "A|B → A|B|C",
+    JSON.stringify({ seeded, scanned, two, three }));
+}
+
+/**
+ * 全局长文本折叠组件（--only=clampedtext）：
+ * 长文默认按 importance 行数折叠（CSS line-clamp 省略号 + 尾部蓝色展开），
+ * 点展开看全文、再点收起回原高度；短文本不出现按钮。
+ */
+async function runClampedText(cdp, url) {
+  await cdp.send("Page.bringToFront").catch(() => {});
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(3_000);
+  await cdp.eval(PAGE_FIXTURE);
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  })()`);
+  const longText = "测试长文本内容".repeat(300);
+  const mounted = await cdp.eval(
+    "window.__probe.install('/src/components/ui/ClampedText.vue', '', "
+    + JSON.stringify(JSON.stringify({ text: longText, importance: "compact", isolated: true })) + ")");
+  await sleep(500);
+  const read = () => cdp.eval(`(() => {
+    const host = document.getElementById('probe-host');
+    const content = host ? host.querySelector('.clamped-content') : null;
+    const btn = host ? host.querySelector('[data-clamped-toggle]') : null;
+    if (!content || !btn) return { content: !!content, btn: !!btn, aria: btn ? btn.getAttribute('aria-expanded') : null };
+    const cs = getComputedStyle(content);
+    return {
+      content: true, btn: true,
+      aria: btn.getAttribute('aria-expanded'),
+      h: Math.round(content.getBoundingClientRect().height),
+      lineClamp: cs.webkitLineClamp || cs.lineClamp || '',
+      text: (btn.textContent || '').trim(),
+      color: getComputedStyle(btn).color,
+    };
+  })()`);
+  const collapsed = await read();
+  await cdp.eval(`(() => { const b = document.querySelector('#probe-host [data-clamped-toggle]'); if (b) b.click(); })()`);
+  await sleep(300);
+  const expanded = await read();
+  await cdp.eval(`(() => { const b = document.querySelector('#probe-host [data-clamped-toggle]'); if (b) b.click(); })()`);
+  await sleep(300);
+  const recollapsed = await read();
+  check("全局长文本折叠：超过 3 行默认折叠（省略号）并出现尾部蓝色展开按钮",
+    !!mounted && mounted.ok === true && collapsed.content && collapsed.btn
+      && collapsed.aria === "false" && collapsed.h > 0 && collapsed.lineClamp === "3",
+    "clamped 内容 3 行 + aria-expanded=false + 有按钮",
+    JSON.stringify({ mounted: mounted && mounted.ok, collapsed }));
+  check("全局长文本折叠：展开可看全文、再点收起回到折叠高度",
+    expanded.aria === "true" && expanded.h > collapsed.h * 1.5
+      && recollapsed.aria === "false" && Math.abs(recollapsed.h - collapsed.h) <= 2,
+    "展开显著增高 + 收起恢复原高度",
+    JSON.stringify({ collapsed, expanded, recollapsed }));
+  const shortMount = await cdp.eval(
+    "window.__probe.install('/src/components/ui/ClampedText.vue', '', "
+    + JSON.stringify(JSON.stringify({ text: "短文本", importance: "compact", isolated: true })) + ")");
+  await sleep(400);
+  const shortRead = await cdp.eval(`(() => ({
+    btn: !!document.querySelector('#probe-host [data-clamped-toggle]'),
+    h: (() => { const el = document.querySelector('#probe-host .clamped-content'); return el ? Math.round(el.getBoundingClientRect().height) : 0; })(),
+  }))()`);
+  check("全局长文本折叠：未超行数时不显示展开按钮、不占额外高度",
+    !!shortMount && shortMount.ok === true && shortRead.btn === false && shortRead.h > 0,
+    "短文本无按钮",
+    JSON.stringify({ shortMount: shortMount && shortMount.ok, shortRead }));
+}
+
+/**
+ * 超长文本弹窗（--only=fulltextmodal）：短文本与长文本的弹窗高度必须一致（固定内容区），
+ * 且左右留有舒适的阅读边距（不是贴边）；复制按钮固定在底部。
+ */
+async function runFullTextModal(cdp, url) {
+  await cdp.send("Page.bringToFront").catch(() => {});
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(3_000);
+  await cdp.eval(PAGE_FIXTURE);
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  })()`);
+  const mount = async (content) => {
+    const r = await cdp.eval(
+      "window.__probe.install('/src/components/message/MessageContentModal.vue', '', "
+      + JSON.stringify(JSON.stringify({ open: true, kind: "text", content, copied: false, isolated: true })) + ")");
+    await sleep(500);
+    return r;
+  };
+  const read = () => cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const card = dlg ? dlg.querySelector('.surface-modal') : null;
+    const text = dlg ? dlg.querySelector('.gosslan-selectable') : null;
+    const footerBtn = dlg ? dlg.querySelector('.preview-action') : null;
+    if (!dlg || !card) return { found: false };
+    const cr = card.getBoundingClientRect();
+    const tr = text ? text.getBoundingClientRect() : null;
+    return {
+      found: true,
+      cardH: Math.round(cr.height),
+      cardW: Math.round(cr.width),
+      leftPad: tr ? Math.round(tr.left - cr.left) : -1,
+      rightPad: tr ? Math.round(cr.right - tr.right) : -1,
+      hasFooterBtn: !!footerBtn,
+      viewportW: window.innerWidth,
+    };
+  })()`);
+  const shortMount = await mount("短文本");
+  const short = await read();
+  const longMount = await mount("超长文本文档按行阅读与滚动测试。".repeat(120));
+  const long = await read();
+  check("超长文本弹窗：短文本与长文本高度一致（内容区固定高，不随内容弹跳）",
+    !!shortMount && shortMount.ok === true && !!longMount && longMount.ok === true
+      && short.found && long.found && Math.abs(short.cardH - long.cardH) <= 2,
+    "两档弹窗高度差 <= 2px",
+    JSON.stringify({ short, long }));
+  check("超长文本弹窗：内容两侧留白舒适（>= 20px）且复制按钮固定底部",
+    long.found && long.leftPad >= 20 && long.rightPad >= 20
+      && Math.abs(long.leftPad - long.rightPad) <= 2 && long.hasFooterBtn === true,
+    "左右边距对称且 >=20px + footer 复制按钮",
+    JSON.stringify({ long }));
+}
+
 /** §6.44 那一族的第一个挂载段：添加好友的昵称过滤（派生读 `refDebounced(keyword, 120)`）。 */
 async function runFriendFilter(cdp, url) {
   await mirrorLadder(cdp, url, {
@@ -18155,7 +18541,7 @@ async function runFriendFilter(cdp, url) {
       + "{ device_id: 'probe-f3', nickname: '别的项', ip: '10.0.0.13', tcp_port: 1, link: 'lan' }];",
     mode: "text",
     inputSel: "body",
-    boxSel: ".max-h-72",
+    boxSel: "[data-add-friend-list]",
   });
 }
 
@@ -18234,7 +18620,15 @@ async function runContactFilter(cdp, url) {
       const r = el.getBoundingClientRect();
       return r.width > 40 && r.height > 10 && !el.closest('[data-reka-popper-content-wrapper]');
     });
-    return { found: true, input: i ? i.value : null, hits: hits.length, names: names.join('|'), listRows: listRows.length };
+    const hitMarks = hits.map((el) => [...el.querySelectorAll('mark')].map((m) => String(m.textContent || '').trim()));
+    const subs = hits.map((el) => {
+      const t = el.querySelector('.text-caption');
+      return t ? String(t.textContent || '').trim() : '';
+    });
+    return {
+      found: true, input: i ? i.value : null, hits: hits.length, names: names.join('|'), hitMarks, subs,
+      listRows: listRows.length,
+    };
   })()`);
 
   const typeExpr = (v) => "(() => {"
@@ -18270,6 +18664,11 @@ async function runContactFilter(cdp, url) {
     after.found === true && after.hits === 2 && after.names === "探针甲|探针乙",
     "窗口后 hits=2、名字为 探针甲|探针乙",
     JSON.stringify({ after }));
+  check("通讯录搜索：下拉命中行用 <mark> 标出匹配关键字",
+    after.found === true && after.hitMarks.length === 2
+      && after.hitMarks.every((ms) => ms.includes("探针")),
+    "两条候选各带 <mark>探针</mark>",
+    JSON.stringify({ hitMarks: after.hitMarks }));
   check("通讯录搜索：列表本体不被搜索结果替换（浏览态保持）",
     after.found === true && before.listRows === after.listRows,
     "列表行数在搜索前后必须一致（结果只进下拉）",
@@ -18278,6 +18677,204 @@ async function runContactFilter(cdp, url) {
     cleared.found === true && cleared.hits === 2 && back.found === true && back.hits === 0,
     "清空后 50ms 仍读到 2 个候选、窗口后回到 0",
     JSON.stringify({ cleared, back }));
+
+  // ── 行语义分流（2026-12-17 用户）：搜同一个人既命中好友、也命中群成员 ──
+  // 好友行 ⇒ 资料页（open-friend）；带「开发群」副标题的成员行 ⇒ 进那个群聊（open-chat）。
+  await cdp.eval(mirrorSeed("chat.groups = [{ id: 'probe-dev', name: '开发群', creator: 'probe-n1',"
+    + " members: ['probe-n1'], admins: [], history_status: null }];"));
+  await sleep(300);
+  await cdp.eval(typeExpr("探针"));
+  await sleep(400);
+  const withGroup = await read();
+  check("通讯录搜索：好友与群成员同名时分别成行，群成员副标题标出所属群",
+    withGroup.found === true && withGroup.hits === 3 && withGroup.names === "探针甲|探针乙|探针甲"
+      && withGroup.subs.join("|") === "||开发群",
+    "3 行：好友探针甲 / 好友探针乙 / 探针甲·开发群",
+    JSON.stringify({ hits: withGroup.hits, names: withGroup.names, subs: withGroup.subs }));
+
+  const clickHit = async (i) => {
+    const pt = await cdp.eval(`(() => {
+      const el = document.querySelector('[data-contact-hit="${i}"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (!pt) return false;
+    await cdp.eval("window.__probe.reset()");
+    await cdp.click(pt.x, pt.y);
+    await sleep(350);
+    return true;
+  };
+  const events = () => cdp.eval("window.__probe.events.slice()");
+
+  const clickedMember = await clickHit(2);
+  const memberEvents = await events();
+  const afterMember = await read();
+  check("通讯录搜索：点群成员行（开发群）进入所属群聊，而不是落回资料页",
+    clickedMember && memberEvents.length === 1
+      && memberEvents[0][0] === "open-chat" && memberEvents[0][1] === "group:probe-dev"
+      && memberEvents.every((e) => e[0] !== "open-friend"),
+    "emit open-chat(group:probe-dev)",
+    JSON.stringify({ memberEvents, hits: afterMember.hits, input: afterMember.input }));
+  check("通讯录搜索：选中群成员后收起下拉并清掉关键词（返回不会再弹回旧结果）",
+    afterMember.found === true && afterMember.hits === 0 && afterMember.input === "",
+    "hits=0 且 input 空",
+    JSON.stringify({ hits: afterMember.hits, input: afterMember.input }));
+
+  await cdp.eval(typeExpr("探针"));
+  await sleep(400);
+  const clickedFriend = await clickHit(0);
+  const friendEvents = await events();
+  const afterFriend = await read();
+  check("通讯录搜索：点好友行仍走资料页（与通讯录列表点击同一条链）",
+    clickedFriend && friendEvents.length === 1
+      && friendEvents[0][0] === "open-friend" && friendEvents[0][1] === "probe-n1"
+      && friendEvents.every((e) => e[0] !== "open-chat"),
+    "emit open-friend(probe-n1)",
+    JSON.stringify({ friendEvents, hits: afterFriend.hits, input: afterFriend.input }));
+  check("通讯录搜索：选中好友后同样收起下拉并清掉关键词",
+    afterFriend.found === true && afterFriend.hits === 0 && afterFriend.input === "",
+    "hits=0 且 input 空",
+    JSON.stringify({ hits: afterFriend.hits, input: afterFriend.input }));
+}
+
+/**
+ * 通讯录搜索群成员进群 → 消息列表点搜索框：不得闪出空下拉（--only=contactjump）。
+ *
+ * 用户 2026-12-18：在通讯录搜「黄志强」点带群的成员进群后，再点消息列表上面的搜索框，
+ * 下拉面板会「出来一下又消失」，但里面没东西。本段挂完整 ResponsiveLayout + 真路由，
+ * 用 16ms 采样器记录 `[data-contact-drop]` 的出现/消失跳变，确认关闭后不会再闪开。
+ */
+async function runContactJump(cdp, url) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(2200);
+  await cdp.eval(PAGE_FIXTURE);
+  // 真实用户多半有最近搜索历史：点击空搜索框应当稳定展开最近搜索，而不是闪一下关掉。
+  await cdp.eval("try { localStorage.setItem('gosslan:recent-searches', JSON.stringify(['旧搜索词'])); } catch (e) {}");
+  await cdp.eval(`(() => {
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+      invoke: async () => null, transformCallback: (cb) => cb, convertFileSrc: (p) => p,
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  })()`);
+  await cdp.eval("window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', "
+    + JSON.stringify(JSON.stringify({ router: true, hostHeight: "800px" })) + ")");
+  await sleep(1200);
+  const seeded = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    const R = await import('/src/router/main.ts');
+    const chat = useChatStore(window.__pinia);
+    const app = useAppStore(window.__pinia);
+    app.device = Object.assign({}, app.device, { device_id: 'probe-me', nickname: '我' });
+    chat.friends = [{ device_id: 'probe-friend', nickname: '黄志强', avatar: null, device_type: 'desktop', online: true }];
+    chat.groups = [{ id: 'dev', name: '开发群', creator: 'probe-me', members: ['probe-me', 'probe-friend'], admins: [], avatar: null, history_status: null }];
+    chat.conversations = [
+      { id: 'group:dev', kind: 'group', name: '开发群', avatar: null, last_msg: 'hi', last_ts: Date.now(), unread: 0, pinned: false },
+      { id: 'probe-friend', kind: 'single', name: '黄志强', avatar: null, last_msg: 'yo', last_ts: Date.now() - 1000, unread: 0, pinned: false },
+    ];
+    await R.mainRouter.push({ name: 'contacts' });
+    await window.__probe.vue.nextTick();
+    return { route: R.mainRouter.currentRoute.value.fullPath };
+  })()`);
+  await sleep(500);
+  const inputPoint = () => cdp.eval(`(() => {
+    const i = document.querySelector('#probe-host input[role="searchbox"]');
+    if (!i) return null;
+    const r = i.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  const p1 = await inputPoint();
+  if (p1) {
+    await cdp.click(p1.x, p1.y);
+    await cdp.send("Input.insertText", { text: "黄志强" });
+  }
+  await sleep(400);
+  const hits = await cdp.eval(`(() => [...document.querySelectorAll('[data-contact-hit]')]
+    .map((r) => ({ text: (r.innerText || '').trim(), aria: r.getAttribute('aria-label') || '' })))()`);
+  const startDropTrace = () => cdp.eval(`(() => {
+    window.__dropProbe = [];
+    window.__dropLast = !!document.querySelector('[data-contact-drop]');
+    window.__dropTimer = setInterval(() => {
+      const el = document.querySelector('[data-contact-drop]');
+      const present = !!el;
+      if (present !== window.__dropLast) {
+        window.__dropProbe.push({
+          t: Math.round(performance.now()),
+          present,
+          text: present ? String(el.innerText || '').trim().slice(0, 40) : '',
+        });
+        window.__dropLast = present;
+      }
+    }, 16);
+    return true;
+  })()`);
+  const stopDropTrace = () => cdp.eval(`(() => {
+    clearInterval(window.__dropTimer);
+    const input = document.querySelector('#probe-host input[role="searchbox"]');
+    return {
+      probe: window.__dropProbe.slice(),
+      dropNow: !!document.querySelector('[data-contact-drop]'),
+      dropText: (() => { const el = document.querySelector('[data-contact-drop]'); return el ? String(el.innerText || '').trim().slice(0, 40) : ''; })(),
+      inputValue: input ? input.value : null,
+      placeholder: input ? input.getAttribute('placeholder') : null,
+    };
+  })()`);
+  await startDropTrace();
+  const memberPt = await cdp.eval(`(() => {
+    const rows = [...document.querySelectorAll('[data-contact-hit]')];
+    const el = rows.find((r) => (r.innerText || '').includes('开发群')) || rows[rows.length - 1];
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  if (memberPt) await cdp.click(memberPt.x, memberPt.y);
+  await sleep(700);
+  const afterJump = await cdp.eval(`(async () => {
+    const R = await import('/src/router/main.ts');
+    const route = R.mainRouter.currentRoute.value;
+    return { name: route.name, convId: String(route.params.convId || ''), fullPath: route.fullPath };
+  })()`);
+  const trace1 = await stopDropTrace();
+  const closeIdx = trace1.probe.findIndex((e) => !e.present);
+  const reopened = closeIdx >= 0 ? trace1.probe.slice(closeIdx + 1).filter((e) => e.present) : [];
+  check("通讯录搜群成员进群：搜索词清空且路由落到该群会话",
+    seeded && hits.length >= 2 && !!memberPt && afterJump.name === "conversation"
+      && afterJump.convId === "group:dev" && trace1.inputValue === "",
+    "2 命中行 → 点开发群成员 → /chats/group:dev + 输入框空",
+    JSON.stringify({ seeded, hits, afterJump, inputValue: trace1.inputValue }));
+  check("通讯录→群聊后：下拉关闭后不再自己弹开（不闪）",
+    closeIdx >= 0 && reopened.length === 0 && trace1.dropNow === false,
+    "关闭后没有任何 present=true 跳变",
+    JSON.stringify({ trace1, reopened }));
+  // 切到消息列表后，点一下上面的搜索框（用户复现的最后一步）：
+  // 有最近搜索历史时应稳定展开并保持打开，而不是「TRUE→FALSE」闪一下。
+  await startDropTrace();
+  const p2 = await inputPoint();
+  if (p2) await cdp.click(p2.x, p2.y);
+  await sleep(500);
+  const trace2 = await stopDropTrace();
+  check("通讯录→群聊后点消息列表搜索框：最近搜索下拉稳定展开、不闪退",
+    trace2.probe.some((e) => e.present) && trace2.dropNow === true
+      && !trace2.probe.some((e) => e.present && e.text.length === 0)
+      && trace2.dropText.includes("旧搜索词"),
+    "展开并保持打开，内容=旧搜索词",
+    JSON.stringify({ p2, trace2 }));
+  // 反向：点真正的「外面」（右侧消息区）时仍要正常收起，不能为了防闪退把外点关闭也堵死。
+  const mainPt = await cdp.eval(`(() => {
+    const el = document.querySelector('#probe-host main') || document.body;
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width * 0.75), y: Math.round(r.top + r.height * 0.5) };
+  })()`);
+  await cdp.click(mainPt.x, mainPt.y);
+  await sleep(300);
+  const dropAfterOutside = await cdp.eval("!!document.querySelector('[data-contact-drop]')");
+  check("点搜索框外面：最近搜索下拉正常收起（外点关闭没有被堵死）",
+    dropAfterOutside === false, "点击消息区后下拉消失", JSON.stringify({ mainPt, dropAfterOutside }));
 }
 
 /**
@@ -20610,6 +21207,7 @@ async function runFavorites(cdp, url) {
       return st.position === 'fixed' && (d.innerText || '').includes('收藏的文本');
     });
     return {
+      marks: [...document.querySelectorAll('#probe-host mark')].map((m) => (m.textContent || '').trim()),
       txt, rows: rowTexts.length, rowTexts, actions,
       vw: innerWidth,
       hostW: (() => { const h = document.getElementById('probe-host'); return h ? Math.round(h.getBoundingClientRect().width) : 0; })(),
@@ -20674,6 +21272,9 @@ async function runFavorites(cdp, url) {
     check("搜索『季度』只剩文件行（标题与正文都参与匹配）",
       s.rows === 1 && s.rowTexts.join("|").includes("季度报告.pdf"),
       "1 行且是季度报告.pdf", JSON.stringify(s.rowTexts));
+    check("收藏搜索：命中行的关键字用 <mark> 高亮（用户知道为什么被搜出来）",
+      s.marks.includes("季度"),
+      "结果行里出现 <mark>季度</mark>", JSON.stringify(s.marks));
 
     await clickText("图片");
     s = await info();
@@ -25000,6 +25601,8 @@ async function runTasksMobile(cdp, url) {
     await cdp.settled(); // 段间导航竞态收进活体探针（工具层，不动判据）
     await sleep(3_000);
     await cdp.eval(PAGE_FIXTURE);
+    // 帮助弹窗走 BaseModal 后，本段必须自己排除首次自动帮助，不能靠前一段留下的 seen。
+    await cdp.eval("try { localStorage.setItem('gosslan.todoHelp.seen.v1', '1'); } catch (e) {}");
     await cdp.eval(`(async () => {
       window.GID = 'g1';
       window.CONV = 'group:g1';
@@ -25090,7 +25693,8 @@ async function runTasksMobile(cdp, url) {
         coarse: matchMedia('(pointer: coarse)').matches,
         title: us(d.querySelector('h3')),
         titleText: (d.querySelector('h3')?.textContent || '').trim().slice(0, 12),
-        descCount: open.filter((el) => el.tagName === 'P').length,
+        // 描述现在走 ClampedText（根是 div）——按内容认，不再钉死标签名。
+        descCount: open.filter((el) => (el.textContent || '').includes('移动端描述')).length,
         openBad: open.filter((el) => us(el) !== 'text').length,
         openTotal: open.length,
         chromeTotal: chrome.length,
@@ -26675,6 +27279,8 @@ async function runGroupAdmin(cdp, url) {
       { device_id: 'carol', nickname: 'Carol', avatar: null, device_type: 'desktop', online: true },
       { device_id: 'dave', nickname: 'Dave', avatar: null, device_type: 'desktop', online: false },
     ];
+    // 给群种一条公告：头部的「修改 / 清除」入口与公告编辑弹窗都需要有内容才出现。
+    chat.activeAnnouncements = new Map([['g1', { text: '探针公告：今晚九点集合', msgId: 'ann-probe' }]]);
     await window.__probe.vue.nextTick();
     await new Promise((r) => setTimeout(r, 260));
     const rows = [...document.querySelectorAll('[data-member-row]')];
@@ -26718,21 +27324,25 @@ async function runGroupAdmin(cdp, url) {
     JSON.stringify(dense));
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false }).catch(() => {});
   await sleep(200);
-  // 公告区默认收起（一行摘要 + 编辑入口），点开才铺出 textarea —— 这是矮窗下把高度
-  // 让给成员列表的那一刀，必须双向可用（能展开编辑、能收起）。
+  // 公告编辑走独立弹窗：面板头部只有一行摘要 + 修改/清除入口；点「修改」打开的
+  // textarea 必须位于 dialog 里（不是面板头部原地铺开），且有公告时出现「清除」。
   const announce = await cdp.eval(`(async () => {
     const btn = document.querySelector('[data-announce-toggle]');
+    const clear = document.querySelector('[data-announce-clear]');
     if (!btn) return { found: false };
     const collapsedHasInput = !!document.querySelector('[data-announce-input]');
     btn.click();
     await window.__probe.vue.nextTick();
-    await new Promise((r) => setTimeout(r, 120));
-    const openedHasInput = !!document.querySelector('[data-announce-input]');
-    return { found: true, collapsedHasInput, openedHasInput };
+    await new Promise((r) => setTimeout(r, 180));
+    const input = document.querySelector('[data-announce-input]');
+    const inDialog = !!(input && input.closest('[role="dialog"]'));
+    return { found: true, hasClear: !!clear, collapsedHasInput, openedHasInput: !!input, inDialog };
   })()`);
-  check("群公告：默认收起成一行摘要，点「编辑/发布」才铺出编辑区",
-    announce.found === true && announce.collapsedHasInput === false && announce.openedHasInput === true,
-    "收起无 textarea / 展开有 textarea",
+  check("群公告：面板无内联输入区；点「修改」在独立弹窗里编辑，且有「清除」入口",
+    announce.found === true && announce.hasClear === true
+      && announce.collapsedHasInput === false && announce.openedHasInput === true
+      && announce.inDialog === true,
+    "有清除键 + 收起无 textarea + 弹窗内有 textarea",
     JSON.stringify(announce));
 }
 
@@ -29646,6 +30256,8 @@ async function runTasksRealtime(cdp, url) {
   await cdp.settled(); // 段间导航竞态收进活体探针（工具层，不动判据）
   await sleep(3_000);
   await cdp.eval(PAGE_FIXTURE);
+  // 帮助弹窗现在走 BaseModal；本段只测实时同步，不让首次自动帮助抢走"唯一 dialog"。
+  await cdp.eval("try { localStorage.setItem('gosslan.todoHelp.seen.v1', '1'); } catch (e) {}");
 
   // 有界等待：全量连跑时长会话里 150ms 去抖定时器偶发 >450ms 才落地（固定 sleep
   // 在 solo 跑绿、全集跑红）。条件满足即继续，到点才报红，不把时序写成脆弱断言。
@@ -29729,7 +30341,7 @@ async function runTasksRealtime(cdp, url) {
   // isAssignedToMe 恒 false ⇒ mine 被数成 0 ⇒ 按现行契约落「全部」——这是**正确行为**，
   // 不是 5.20.0 的"锁死"回归（那个 bug 的形状是"身份到位后也不重判"，现在判过即锁是刻意的）。
   // 仍要钉的：mine 计数在身份落地后真的是 1（身份链路没断）+ 行真的渲染了。
-  check("初始：看板列出 A，页签顺序 全部→我的→我创建→已归档；身份后到 ⇒ 默认落「全部」（0f0566b5），mine 计数仍=1",
+  check("初始：看板列出 A，页签顺序 待我处理→全部任务→已归档；身份后到 ⇒ 默认落「全部」（0f0566b5），mine 计数仍=1",
     v0.pills.length === 3
       && v0.pills.map((p) => p.key).join(",") === "mine,all,archived"
       && v0.pills.map((p) => p.count).join(",") === "1,1,0"
@@ -29915,13 +30527,13 @@ async function runTasksRealtime(cdp, url) {
   await cdp.eval(`window.__probe.install('/src/components/GroupTasksBoard.vue', '', ${JSON.stringify(JSON.stringify({ groupId: "g1", open: true }))})`);
   await cdp.eval(`window.__probe.seedDevice('probe-me')`);
   await waitFor(async () =>
-    (await view()).pills.map((p) => p.count).join(",") === "3,3,0,1", 4_000);
+    (await view()).pills.map((p) => p.count).join(",") === "3,3,1", 4_000);
   const v6 = await view();
   check("面板关闭重开：首屏直接呈现持久化终态（A 改名/B 新增/C 归档/D 已到），不靠事件补",
     v6.uniqTitles.includes("周报已发出") && v6.uniqTitles.includes("修打印机")
       && v6.uniqTitles.includes("新任务 D") && !v6.uniqTitles.includes("订场地")
-      && v6.pills.map((p) => p.count).join(",") === "3,3,0,1",
-    "3,3,0,1", JSON.stringify({ t: v6.uniqTitles, pills: v6.pills.map((p) => p.count) }));
+      && v6.pills.map((p) => p.count).join(",") === "3,3,1",
+    "3,3,1", JSON.stringify({ t: v6.uniqTitles, pills: v6.pills.map((p) => p.count) }));
   void finalRows;
 
   // —— 「我的」为空 ⇒ 实际选中「全部」（用户 2026-11-09 要求这条读数）——
@@ -29930,10 +30542,10 @@ async function runTasksRealtime(cdp, url) {
   // 「身份晚到也不能先判」。
   const mountBoard = () => cdp.eval(`window.__probe.install('/src/components/GroupTasksBoard.vue', '', ${JSON.stringify(JSON.stringify({ groupId: "g1", open: true }))})`);
   await mountBoard();
-  await cdp.eval(`window.__probe.seedDevice('probe-other')`);
+  await cdp.eval(`window.__probe.seedDevice('probe-stranger')`);
   await waitFor(async () => {
     const v = await view();
-    return v.pills.length === 4 && v.pills.find((p) => p.key === "mine")?.count === 0;
+    return v.pills.length === 3 && v.pills.find((p) => p.key === "mine")?.count === 0;
   }, 4_000);
   const vEmpty = await view();
   check("「我的」为空：默认选中「全部」（不停在空的「我的」）",
@@ -29944,7 +30556,7 @@ async function runTasksRealtime(cdp, url) {
   // 还原身份与看板，后续检查继续按 probe-me 跑
   await mountBoard();
   await cdp.eval(`window.__probe.seedDevice('probe-me')`);
-  await waitFor(async () => (await view()).pills.map((p) => p.count).join(",") === "3,3,0,1", 4_000);
+  await waitFor(async () => (await view()).pills.map((p) => p.count).join(",") === "3,3,1", 4_000);
 
   // 第三档（overdue）那一行本段原本没有，必须自己造一条**创建记录**（`kind:'todo'` 那条带绝对号，
   // `foldTodos` 只认它；`todo_update` 不行）。两条实测到的前提，写在这里省下一次重复踩：
@@ -30175,6 +30787,8 @@ async function runTaskPane(cdp, url) {
     await cdp.settled();
     await sleep(3_000);
     await cdp.eval(PAGE_FIXTURE);
+    // 帮助弹窗走 BaseModal 后，本段必须自己排除首次自动帮助，不能靠前一段留下的 seen。
+    await cdp.eval("try { localStorage.setItem('gosslan.todoHelp.seen.v1', '1'); } catch (e) {}");
     await cdp.eval(`(async () => {
       window.GID = 'g1'; window.CONV = 'group:g1';
       window.ME = 'probe-me'; window.OTHER = 'probe-other';
@@ -30298,10 +30912,10 @@ async function runTaskPane(cdp, url) {
       JSON.stringify({ hostW: wideFinal.hostW, listW: wideFinal.listW, detailW: wideFinal.detailW,
         dividerNow: wideFinal.dividerNow, dividerMax: wideFinal.dividerMax, paneParentW: wideFinal.paneParentW,
         beforeRoTick: { listW: wide.listW, dividerMax: wide.dividerMax } }));
-    check("两栏（780）：页签顺序 = 全部/我的/我创建/已归档",
-      wide.tabs.length === 4 && wide.tabs[0].startsWith("全部") && wide.tabs[1].startsWith("我的")
-        && wide.tabs[2].startsWith("我创建") && wide.tabs[3].startsWith("已归档"),
-      "全部,我的,我创建,已归档", JSON.stringify(wide.tabs));
+    check("两栏（780）：页签顺序 = 待我处理/全部任务/已归档",
+      wide.tabs.length === 3 && wide.tabs[0].startsWith("待我处理")
+        && wide.tabs[1].startsWith("全部任务") && wide.tabs[2].startsWith("已归档"),
+      "待我处理,全部任务,已归档", JSON.stringify(wide.tabs));
     // 0f0566b5（2026-11-18）：判定时身份未到 ⇒ mine 被数成 0 ⇒ 默认落「全部」是现行契约
     // （本夹具刻意"渲染先起、身份后到"；真正要守的是"没停在空页"——下面那条详情常驻就是）。
     check("两栏（780）：默认落在「全部」（0f0566b5：身份后到时 mine 计 0，落全部不停在空页）",
@@ -30596,6 +31210,26 @@ async function runTaskPane(cdp, url) {
         && back.detailText.includes(firstRow.title),
       "首行选中 + 无 C + 右栏=首行标题",
       JSON.stringify({ ids: back.rows.map((x) => x.id), cur: back.rows.filter((x) => x.current === "true").map((x) => x.id), detail: back.detailText.slice(0, 40) }));
+
+    // 整张任务卡可点（2026-12-17 用户）：点行左侧图标/编号等**非按钮**区域也要能选中该行。
+    const leftArea = await cdp.eval(`(() => {
+      const row = Array.from(document.querySelectorAll('#probe-host [data-todo-row]'))
+        .find((r) => r.dataset.todoRow === 'B');
+      if (!row) return null;
+      const r = row.getBoundingClientRect();
+      return { x: Math.round(r.left + 24), y: Math.round(r.top + r.height / 2) };
+    })()`);
+    if (leftArea) {
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: leftArea.x, y: leftArea.y, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: leftArea.x, y: leftArea.y, button: "left", clickCount: 1 });
+      await sleep(500);
+    }
+    const byLeftArea = await read();
+    check("两栏（整卡可点）：点任务行左侧图标/编号区（非按钮）也能选中该任务，右栏同步",
+      !!leftArea && byLeftArea.rows.find((x) => x.id === "B")?.current === "true"
+        && byLeftArea.detailText.includes("对账单") && byLeftArea.dialogs === 0,
+      "点左侧非按钮区 → B 选中 + 右栏=对账单",
+      JSON.stringify({ leftArea, cur: byLeftArea.rows.filter((x) => x.current === "true").map((x) => x.id), detail: byLeftArea.detailText.slice(0, 40), dialogs: byLeftArea.dialogs }));
 
     // 窄窗回退：把宿主压到 680（窗口最小宽度以下是真实场景），右栏必须让位给单栏弹窗。
     await cdp.eval("document.querySelector('#probe-host').style.width = '680px'");

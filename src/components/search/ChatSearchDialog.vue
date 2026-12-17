@@ -41,6 +41,7 @@ import { addRecentSearch, useRecentSearches } from "@/composables/useRecentSearc
 import { currentLocale, t } from "@/i18n";
 import BaseModal from "@/components/BaseModal.vue";
 import MessageAvatar from "@/components/message/MessageAvatar.vue";
+import HighlightText from "@/components/ui/HighlightText.vue";
 import { highlightText } from "@/utils/highlight";
 import { fmtTimeDivider } from "@/utils/time";
 import {
@@ -1035,7 +1036,7 @@ function showSender(group: ChatSearchGroup): boolean {
                     :title="p.sub ? t('search.peopleTitle', { name: p.name, sub: p.sub }) : peopleKindLabel(p.kind)"
                   >{{ peopleKindLabel(p.kind) }}</span>
                 </span>
-                <span v-if="p.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="p.sub">{{ p.sub }}</span>
+                <span v-if="p.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="p.sub"><HighlightText :text="p.sub" :keyword="localKeyword" /></span>
               </span>
             </button>
             <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
@@ -1066,7 +1067,7 @@ function showSender(group: ChatSearchGroup): boolean {
               <Icon name="star" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
               <span class="min-w-0 flex-1">
                 <span class="block truncate text-body text-[var(--gosslan-text)]" :title="f.title" v-html="highlightText(f.title, localKeyword)"></span>
-                <span v-if="f.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="f.sub">{{ f.sub }}</span>
+                <span v-if="f.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="f.sub"><HighlightText :text="f.sub" :keyword="localKeyword" /></span>
               </span>
             </button>
             <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
@@ -1097,7 +1098,7 @@ function showSender(group: ChatSearchGroup): boolean {
               <Icon name="list-todo" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
               <span class="min-w-0 flex-1">
                 <span class="block truncate text-body text-[var(--gosslan-text)]" :title="td.title" v-html="highlightText(td.title, localKeyword)"></span>
-                <span v-if="td.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="td.sub">{{ td.sub }}</span>
+                <span v-if="td.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="td.sub"><HighlightText :text="td.sub" :keyword="localKeyword" /></span>
               </span>
             </button>
             <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
@@ -1179,7 +1180,7 @@ function showSender(group: ChatSearchGroup): boolean {
                 <span class="ml-auto shrink-0 text-caption text-[var(--gosslan-text-2)]">{{ fmtTimeDivider(m.ts, t, currentLocale()) }}</span>
               </div>
               <div
-                class="mt-0.5 gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed text-[var(--gosslan-text)]"
+                class="mt-0.5 line-clamp-3 gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed text-[var(--gosslan-text)]"
                 v-html="highlightText(cellText(m), resultKeyword)"
               ></div>
             </div>

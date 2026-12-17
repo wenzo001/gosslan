@@ -113,24 +113,20 @@ export function dedupePeers(list: readonly Peer[]): Peer[] {
 }
 
 /**
- * 「添加好友」列表的排序（纯展示顺序，不改任何数据）。
+ * 添加好友列表的**稳定展示顺序**（用户 2026-12-17：扫到一个就插到中间，点的一瞬间
+ * 行已经换成别人了）。
  *
- * 顺序的口径，按用户最可能先找谁：
- * 1. **已是好友**（可直接发起聊天）优先；
- * 2. 有直连链路（局域网 / 蓝牙）优先于跨网/中继；
- * 3. 最近有 Presence 的优先（`last_seen` 大）；
- * 4. 其余按昵称，保证同一批数据每次渲染顺序一致。
+ * 判据：只按调用方维护的「首次发现序号」升序；好友关系、链路升级、Presence 刷新、
+ * 昵称变化都**不重排**。后来扫描到的设备只会拿到更大的序号，天然追加在末尾。
+ * 未登记序号的（正常不会出现）排在最后并按 device_id 兜底，保证顺序确定。
  */
-export function sortPeersForAdd(
+export function stableDiscoveryOrder(
   list: readonly Peer[],
-  opts: { friendIds: ReadonlySet<string> },
+  rankOf: (deviceId: string) => number | undefined,
 ): Peer[] {
-  const friend = (p: Peer) => (opts.friendIds.has(p.device_id) ? 1 : 0);
-  return [...list].sort(
-    (a, b) =>
-      friend(b) - friend(a) ||
-      linkRank(b) - linkRank(a) ||
-      b.last_seen - a.last_seen ||
-      a.nickname.localeCompare(b.nickname, "zh-CN"),
-  );
+  const rank = (p: Peer) => rankOf(p.device_id) ?? Number.MAX_SAFE_INTEGER;
+  return [...list].sort((a, b) => {
+    const diff = rank(a) - rank(b);
+    return diff !== 0 ? diff : a.device_id.localeCompare(b.device_id);
+  });
 }

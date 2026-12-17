@@ -55,3 +55,29 @@ export function highlightText(text: string, kw: string): string {
     .map((part, i) => (i % 2 === 1 ? `${MARK_OPEN}${escHtml(part)}</mark>` : escHtml(part)))
     .join("");
 }
+
+export interface HighlightSegment {
+  text: string;
+  hit: boolean;
+}
+
+/**
+ * 把文本按关键词切成「命中 / 未命中」片段，供 `HighlightText.vue` 用模板渲染 `<mark>`。
+ *
+ * 与 `highlightText` 共用同一份正则缓存与大小写口径；区别只是不拼 HTML 字符串、
+ * 也不经 `v-html` —— 组件模板会做转义，避免为了高亮把每个搜索结果列表都开成 HTML sink。
+ */
+export function highlightSegments(text: string, kw: string): HighlightSegment[] {
+  if (!text) return [];
+  const k = kw.trim();
+  if (!k) return [{ text, hit: false }];
+  const regex = highlightRegex(k);
+  const out: HighlightSegment[] = [];
+  const parts = text.split(regex);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    out.push({ text: part, hit: i % 2 === 1 });
+  }
+  return out;
+}

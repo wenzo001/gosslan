@@ -108,7 +108,7 @@ import { MAX_TODO_NOTE_CHARS } from "@/utils/todos";
 import { storageGet, storageRemove, storageSet } from "@/utils/safeStorage";
 import { archivedBadge, groupActiveTodos } from "@/utils/todoBoard";
 import { isTodoBoardMine, isTodoRelatedToMe } from "@/utils/todoPredicates";
-import { filterActiveBoardTodos, rowQuickAction, type BoardMainView } from "@/utils/todoBoardView";
+import { filterActiveBoardTodos, rowQuickAction, type BoardMainView, type PersonalProgress } from "@/utils/todoBoardView";
 import {
   isPendingShipStorageKey,
   loadPendingShip,
@@ -343,7 +343,7 @@ function categoryText(x: Pick<TodoItem, "category" | "customCategory">): string 
   return n.text ?? t(n.key);
 }
 
-// ---------------- 视图与筛选（主视图：待我处理 / 全部任务；次级：我创建 / 阶段 / 待提测；已归档单独入口） ----------------
+// ---------------- 视图与筛选（主视图：待我处理 / 全部任务；次级：我创建 / 阶段 / 仅我可见的个人分类；已归档单独入口） ----------------
 
 /** 主视图标签（`mine`=待我处理、`all`=全部任务；`archived` 为独立入口）。 */
 const MAIN_VIEWS: { key: BoardMainView; labelKey: string }[] = [
@@ -368,18 +368,24 @@ const filter = ref<BoardMainView>("mine");
 const createdOnly = ref(false);
 /** 次级筛选：阶段投影（旧版任务按 todoStage 旧版投影匹配）。 */
 const stageFilter = ref<TodoStage | "any">("any");
-/** 次级筛选：本机「待提测」个人标记。 */
-const pendingOnly = ref(false);
+/** 次级筛选：本机个人标记分类（仅我可见：还没做 / 做完了）。 */
+const personalProgress = ref<PersonalProgress>("all");
 
-// ---------------- 本机个人「待提测」标记（仅当前用户/设备；不改变共享任务状态/通知/事件） ----------------
+// ---------------- 本机个人标记（仅当前用户/设备可见；不改变共享任务状态/通知/事件） ----------------
 const pendingShipMap = ref<PendingShipMap>(loadPendingShip());
 const pendingShipSet = computed(() => pendingShipIdsFor(pendingShipMap.value, myId.value, props.groupId ?? ""));
 function pendingShipOf(x: TodoItem): boolean {
   return pendingShipSet.value.has(x.todoId);
 }
-/** 仅与当前用户相关的任务可标记：创建人/负责人/协作者/验收人；待接手按群成员资格。 */
+/**
+ * 仅与当前用户相关且仍在进行中的任务可新打个人标记（创建人/负责人/协作者/验收人；
+ * 待接手按群成员资格）。已打标的终态任务保留入口以便撤销，不让标记变成清不掉的孤儿。
+ */
 function canMarkPendingShip(x: TodoItem): boolean {
-  return !!myId.value && !!props.groupId && isTodoRelatedToMe(x, myId.value, { memberCanTake: currentGroupMember.value });
+  if (!myId.value || !props.groupId) return false;
+  if (!isTodoRelatedToMe(x, myId.value, { memberCanTake: currentGroupMember.value })) return false;
+  const stage = todoStage(x);
+  return (stage !== "done" && stage !== "closed") || pendingShipOf(x);
 }
 function togglePendingShipOf(x: TodoItem) {
   if (!canMarkPendingShip(x) || !props.groupId) return;
@@ -387,10 +393,10 @@ function togglePendingShipOf(x: TodoItem) {
   // 不论成败都从持久化层重读：同设备其他窗口可能刚改过（同一任务并发也收敛到同一结果）。
   pendingShipMap.value = loadPendingShip();
   if (!result.persisted) {
-    app.toast(t("todo.pendingShip.saveFail"), "error");
+    app.toast(t("todo.myProgress.saveFail"), "error");
     return;
   }
-  app.toast(t(result.marked ? "todo.pendingShip.marked" : "todo.pendingShip.cleared"), "success");
+  app.toast(t(result.marked ? "todo.myProgress.marked" : "todo.myProgress.cleared"), "success");
 }
 // 同设备多窗口：沿用 localStorage 的同源 storage 事件刷新（不新建通用同步框架）。
 useEventListener(window, "storage", (e: StorageEvent) => {
@@ -581,8 +587,9 @@ const filteredActive = computed(() =>
     view: filter.value === "archived" ? "all" : filter.value,
     createdOnly: createdOnly.value,
     stage: stageFilter.value,
-    pendingOnly: pendingOnly.value,
+    progress: personalProgress.value,
     pendingIds: pendingShipSet.value,
+    personalScope: (x) => canMarkPendingShip(x),
     myId: myId.value,
     memberCanTake: currentGroupMember.value,
   }),
@@ -605,7 +612,12 @@ const counts = computed(() => ({
   mine: activeTodos.value.filter(isAssignedToMe).length,
   created: activeTodos.value.filter(isCreatedByMe).length,
   archived: archivedTodos.value.length,
-  pendingShip: activeTodos.value.filter((x) => pendingShipSet.value.has(x.todoId)).length,
+  personalDone: activeTodos.value.filter(
+    (x) => canMarkPendingShip(x) && pendingShipSet.value.has(x.todoId),
+  ).length,
+  personalUndone: activeTodos.value.filter(
+    (x) => canMarkPendingShip(x) && !pendingShipSet.value.has(x.todoId),
+  ).length,
 }));
 
 /**
@@ -1213,6 +1225,19 @@ function closeDetail() {
 }
 
 /**
+ * 整张任务卡都是「打开详情」的命中区（2026-12-17 用户：以前只有标题那一块按钮能点，
+ * 左侧优先级/类型/编号、右侧阶段胶囊和行间留白点了都没反应）。
+ *
+ * 真正的按钮/链接/表单控件各管各的（它们已经 `@click.stop`；这里再兜一层，
+ * 将来新增控件漏写 stop 也不会被行点击误开详情）。
+ */
+function onTodoRowClick(ev: MouseEvent, x: TodoItem) {
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest("button, a, input, select, textarea, [role='menu']")) return;
+  openDetail(x);
+}
+
+/**
  * 落到某条任务的详情。**两种触发共用这一个动作**（用户 #23 与 #39）：
  * 应用内弹窗由下面的 watch 触发（ChatWindow 传 prop），独立窗口由根组件调
  * （挂载时取一次性暂存、或收到定向事件后再取）。
@@ -1232,10 +1257,10 @@ function focusTodo(id: string, mode: "detail" | "highlight" = "detail") {
   }
   pendingFocus = null;
   filter.value = isEffectivelyArchived(x) ? "archived" : "all";
-  // 定向跳转必须先清掉次级筛选，否则目标任务可能被「我创建/阶段/待提测」隐藏。
+  // 定向跳转必须先清掉次级筛选，否则目标任务可能被「我创建/阶段/仅我可见分类」隐藏。
   createdOnly.value = false;
   stageFilter.value = "any";
-  pendingOnly.value = false;
+  personalProgress.value = "all";
   // 定向跳转是"用户已经指明了要看哪一屏"，不是默认视野 ⇒ 锁住，别让随后落定的默认页签把它拽回去。
   filterSettled.value = true;
   if (mode === "highlight") {
@@ -2010,14 +2035,12 @@ function unsubscribeImageDrop() {
 }
 
 /**
- * 描述框按内容长高（用户 2026-11-09）：
- * 旧形状是 `rows=3` + 内部滚动，长文编辑时只剩一条上下滚动的小格子。现在给足最小高度，
- * 输入时把 height 直接量成 scrollHeight ⇒ 框随正文变高，滚动只留给弹窗内容区这一层。
- * 补回上下边框（scrollHeight 不含边框）：不补的话长文末尾会被 2px 边框挤出一条内层滚动条。
+ * 描述框按内容长高（用户 2026-11-09），但**必须封顶**（用户 2026-12-17）：
+ * 旧形状是 `rows=3` + 内部滚动；后来改成不限高，结果输多少字都把弹窗往下顶，
+ * 底部按钮被推走。现在最小 6 行、最多长到 8 行，再长就在框内滚动。
  */
 const draftDescEl = ref<HTMLTextAreaElement | null>(null);
-// 描述框沿用既有约定：不限高、永不出内部滚动（整页只剩弹窗内容区一层滚动）。
-useAutoGrowTextarea(draftDescEl, () => draft.value?.description, { minRows: 6, maxRows: Number.POSITIVE_INFINITY });
+useAutoGrowTextarea(draftDescEl, () => draft.value?.description, { minRows: 6, maxRows: 8 });
 const actionNoteEl = ref<HTMLTextAreaElement | null>(null);
 useAutoGrowTextarea(actionNoteEl, () => actionPrompt.value?.note, { minRows: 3, maxRows: 6 });
 
@@ -2454,7 +2477,7 @@ watch(
       filter.value = "mine";
       createdOnly.value = false;
       stageFilter.value = "any";
-      pendingOnly.value = false;
+      personalProgress.value = "all";
       filterSettled.value = false;
     }
   },
@@ -2647,7 +2670,7 @@ onBeforeUnmount(() => {
     <div
       v-if="todos.length && filter !== 'archived'"
       data-board-filters
-      class="flex shrink-0 flex-wrap items-center gap-1.5 px-[var(--gosslan-scroll-inset)] pt-2"
+      class="flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-2.5 px-[var(--gosslan-scroll-inset)] pt-2"
     >
       <button
         type="button"
@@ -2662,34 +2685,45 @@ onBeforeUnmount(() => {
         {{ t("todo.filter.created") }}
         <span class="tabular-nums">{{ counts.created }}</span>
       </button>
-      <button
-        type="button"
-        data-filter-pending
-        class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-caption transition"
-        :class="pendingOnly
-          ? 'border-transparent bg-[var(--gosslan-warning-soft)] font-medium text-[var(--gosslan-warning-text-ink)]'
-          : 'border-[var(--gosslan-border)] bg-[var(--gosslan-card)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
-        :aria-pressed="pendingOnly"
-        :title="t('todo.pendingShip.filterTitle')"
-        @click="pendingOnly = !pendingOnly"
+      <!-- 仅我可见的个人分类：锁图标 + 明确说出「仅我可见」，避免被当成共享的完成/交接状态。
+           两个胶囊互斥单选；再点一次回到全部。颜色走主题强调色，不用成功绿（避免暗示任务已完成）。 -->
+      <div
+        data-filter-progress-group
+        role="group"
+        :aria-label="t('todo.myProgress.label')"
+        class="inline-flex shrink-0 items-center gap-1"
       >
         <span
-          aria-hidden="true"
-          class="inline-flex h-3.5 w-3.5 items-center justify-center rounded-[var(--gosslan-radius-sm)] border"
-          :class="pendingOnly ? 'border-current' : 'border-[var(--gosslan-text-2)]'"
+          class="inline-flex shrink-0 items-center gap-1 px-0.5 text-caption text-[var(--gosslan-text-2)]"
+          :title="t('todo.myProgress.localOnlyTitle')"
         >
-          <Icon v-if="pendingOnly" name="check" class="h-2.5 w-2.5" />
+          <Icon name="lock" class="h-3 w-3 shrink-0" aria-hidden="true" />
+          {{ t("todo.myProgress.localOnly") }}
         </span>
-        {{ t("todo.pendingShip.filter") }}
-        <span class="tabular-nums">{{ counts.pendingShip }}</span>
-      </button>
+        <button
+          v-for="p in (['undone', 'done'] as const)"
+          :key="p"
+          type="button"
+          :data-filter-progress="p"
+          class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-caption transition"
+          :class="personalProgress === p
+            ? 'border-transparent bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
+            : 'border-[var(--gosslan-border)] bg-[var(--gosslan-card)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
+          :aria-pressed="personalProgress === p"
+          :title="t(p === 'undone' ? 'todo.myProgress.undoneTitle' : 'todo.myProgress.doneTitle')"
+          @click="personalProgress = personalProgress === p ? 'all' : p"
+        >
+          {{ t(p === "undone" ? "todo.myProgress.undone" : "todo.myProgress.done") }}
+          <span class="tabular-nums">{{ p === "undone" ? counts.personalUndone : counts.personalDone }}</span>
+        </button>
+      </div>
       <div class="ml-auto flex shrink-0 items-center gap-1.5 text-caption text-[var(--gosslan-text-2)]">
         <span>{{ t("todo.stageFilter.label") }}</span>
         <SettingsSelect
           :model-value="stageFilter"
           :options="STAGE_FILTER_OPTIONS"
           :select-label="t('todo.stageFilter.label')"
-          trigger-class="h-8 px-2.5 text-caption"
+          trigger-class="tap-safe-own h-8 px-2.5 text-caption coarse:h-11"
           @update:model-value="onStageFilter"
         />
       </div>
@@ -2721,11 +2755,13 @@ onBeforeUnmount(() => {
         kind="empty"
         :title="filter === 'archived'
           ? t('todo.archivedEmpty')
-          : pendingOnly
-            ? t('todo.pendingShip.empty')
-            : filter === 'all' && !createdOnly && stageFilter === 'any'
-              ? t('todo.empty')
-              : t('todo.filterEmpty')"
+          : personalProgress === 'undone'
+            ? t('todo.myProgress.emptyUndone')
+            : personalProgress === 'done'
+              ? t('todo.myProgress.emptyDone')
+              : filter === 'all' && !createdOnly && stageFilter === 'any'
+                ? t('todo.empty')
+                : t('todo.filterEmpty')"
       />
 
       <!-- 列表卡片：给条目一个**独立的面** —— 此前行是透明的、直接坐在窗口底色上，看起来
@@ -2740,13 +2776,14 @@ onBeforeUnmount(() => {
         <p class="border-b border-[var(--gosslan-divider)] px-3 py-2 text-caption leading-relaxed text-[var(--gosslan-text-2)]">
           {{ t("todo.archivedHint") }}
         </p>
-        <div
+        <motion.div
           v-for="x in archivedTodos"
           :key="x.todoId"
           :data-todo-row="x.todoId"
           :class="[{ 'todo-row-flash': flashRowId === x.todoId, 'todo-row-leaving': leavingRowId === x.todoId }, rowBgClass(x.todoId)]"
           :aria-current="isRowSelected(x.todoId) ? 'true' : undefined"
-          class="relative flex items-center gap-2.5 border-b border-[var(--gosslan-divider)] px-3 py-2.5 transition last:border-b-0"
+          class="relative flex cursor-pointer items-center gap-2.5 border-b border-[var(--gosslan-divider)] px-3 py-2.5 transition last:border-b-0"
+          @click="onTodoRowClick($event, x)"
         >
           <!-- 状态色条（用户 2026-09-24 #37）：与活动列表同一套语言，色值走 `TODO_STATUS_BAR` 唯一映射 -->
           <span
@@ -2758,7 +2795,7 @@ onBeforeUnmount(() => {
             class="w-9 shrink-0 font-mono text-caption tabular-nums text-[var(--gosslan-text-2)]"
             :title="codeTip(x)"
           >{{ codeLabel(x) }}</span>
-          <button type="button" class="min-w-0 flex-1 text-left" @click="openDetail(x)">
+          <button type="button" class="min-w-0 flex-1 text-left" @click.stop="openDetail(x)">
             <div class="truncate text-body font-medium text-[var(--gosslan-text-2)]" :title="x.title">
               {{ x.title }}
             </div>
@@ -2827,7 +2864,7 @@ onBeforeUnmount(() => {
           >
             <Icon name="trash2" class="h-4 w-4" />
           </button>
-        </div>
+        </motion.div>
       </template>
 
       <!-- 活动任务：按状态分组（空组不占位） -->
@@ -2883,7 +2920,8 @@ onBeforeUnmount(() => {
             :data-todo-row="x.todoId"
             :class="[{ 'todo-row-flash': flashRowId === x.todoId, 'todo-row-leaving': leavingRowId === x.todoId }, rowBgClass(x.todoId)]"
             :aria-current="isRowSelected(x.todoId) ? 'true' : undefined"
-            class="relative flex items-center gap-2.5 border-b border-[var(--gosslan-divider)] px-3 py-2.5 transition last:border-b-0"
+            class="relative flex cursor-pointer items-center gap-2.5 border-b border-[var(--gosslan-divider)] px-3 py-2.5 transition last:border-b-0"
+            @click="onTodoRowClick($event, x)"
           >
             <!-- 状态色条：整行左缘一道 2px（判据与颜色都在 `TODO_STATUS_BAR` 一处，
                  与分组头、状态胶囊同族）。底色会盖掉 hover/选中态、四色同屏也花，所以只做一条。 -->
@@ -2923,7 +2961,7 @@ onBeforeUnmount(() => {
               class="w-9 shrink-0 font-mono text-caption tabular-nums text-[var(--gosslan-text-2)]"
               :title="codeTip(x)"
             >{{ codeLabel(x) }}</span>
-            <button type="button" class="min-w-0 flex-1 text-left" @click="openDetail(x)">
+            <button type="button" class="min-w-0 flex-1 text-left" @click.stop="openDetail(x)">
               <!-- 完成态**不再划删除线**（用户 2026-09-24 #37：「完成的不要加横线，像删除一样」）：
                    完成是这条任务的结论，划掉会让它读成"作废"。状态由左缘色条 + 右侧胶囊 +
                    分组头三处一起说清楚，不靠划线。 -->
@@ -3046,31 +3084,26 @@ onBeforeUnmount(() => {
               <!-- 菜单不在这里：它 Teleport 到 body（被卡片 overflow-hidden 与滚动容器
                    两层裁过，见脚本里 `openRowMenu` 上方的注释）-->
             </div>
-            <!-- 本机个人「待提测」标记（仅当前用户/设备可见；不改变共享状态/通知/待处理计数）。
-                 轻量勾选按钮：未勾显示「标记待提测」，已勾显示「待提测」可一键撤销。 -->
+            <!-- 仅我可见的个人标记：给「关于我的、进行中的任务」做私人分类（还没做 / 做完了）。
+                 不改共享状态/通知/待处理计数；锁图标 + 「仅我可见」文案 + 提示明确它是本地私记，
+                 颜色走主题强调色而不是成功绿（避免误解为任务已完成/已交接）。 -->
             <button
               v-if="canMarkPendingShip(x)"
               type="button"
               data-todo-pending-ship
               class="tap-safe tap-safe-x inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-caption transition"
               :class="pendingShipOf(x)
-                ? 'bg-[var(--gosslan-warning-soft)] font-medium text-[var(--gosslan-warning-text-ink)]'
+                ? 'bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
                 : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
               :aria-pressed="pendingShipOf(x)"
               :aria-label="pendingShipOf(x)
-                ? t('todo.pendingShip.onAria', { title: x.title })
-                : t('todo.pendingShip.offAria', { title: x.title })"
-              :title="pendingShipOf(x) ? t('todo.pendingShip.onTitle') : t('todo.pendingShip.offTitle')"
+                ? t('todo.myProgress.onAria', { title: x.title })
+                : t('todo.myProgress.offAria', { title: x.title })"
+              :title="pendingShipOf(x) ? t('todo.myProgress.onTitle') : t('todo.myProgress.offTitle')"
               @click.stop="togglePendingShipOf(x)"
             >
-              <span
-                aria-hidden="true"
-                class="inline-flex h-3.5 w-3.5 items-center justify-center rounded-[var(--gosslan-radius-sm)] border"
-                :class="pendingShipOf(x) ? 'border-current' : 'border-[var(--gosslan-text-2)]'"
-              >
-                <Icon v-if="pendingShipOf(x)" name="check" class="h-2.5 w-2.5" />
-              </span>
-              <span>{{ pendingShipOf(x) ? t("todo.pendingShip.on") : t("todo.pendingShip.off") }}</span>
+              <Icon name="lock" class="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{{ pendingShipOf(x) ? t("todo.myProgress.on") : t("todo.myProgress.off") }}</span>
             </button>
             <!-- 行内阶段主动作（取代单一「完成勾号」）：按阶段/权限显示 接手 / 提交验收 / 通过 / 处理决定 / 完成；
                  旧版任务显示「完成任务」。无权/终态/归档不渲染（不出现点了必失败的按钮）。 -->
