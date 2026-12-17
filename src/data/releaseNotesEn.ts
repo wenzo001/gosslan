@@ -6,6 +6,18 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.23.1] - 2026-12-17
+
+### Fixes
+- **Bot credential safety**: the bot HTTP client no longer follows redirects, and connection/pull/revoke/delete error text strips URLs containing \`client_token\` so tokens never reach logs or UI messages.
+- **Window recreation**: auto-approval and external-share failure notices that arrive while the main window is being recreated are queued and delivered once the frontend is ready; the watchdog re-arms its missing-heartbeat observation after a recreation instead of staying blind after the boot check has been consumed; auto-approval no longer steals focus and only emits a toast when the main window still exists.
+- **macOS windows**: re-focusing a rounded, transparent window no longer paints the opaque theme background over it; external-link navigation shortcuts are registered only while the link window is focused and no longer override main/settings window shortcuts.
+- **Messages and notifications**: the message list uses a shallow watcher plus an explicit revision that bumps on Ack, cancel, failure and status changes; backfilled todo events judge staleness by the sender's original timestamp; auxiliary windows no longer duplicate system notifications or strong reminders; the todo reminder dedupe state is no longer pruned for groups whose task rows have not loaded yet.
+- **Group tasks**: blocked tasks that admins/owners can decide now count toward the conversation badge; the legacy row action "Complete task" uses a status patch instead of the v2 action gate; reviewer field locking matches backend permissions and replaced reviewers no longer receive the "waiting for your review" notice; due-date/reassignment notices include removed members; the group tasks window preserves the pending focus target when loading fails.
+- **Task details and images**: switching tasks or replies prevents stale callbacks from overwriting the new task; reply submission guards against double clicks/re-entry; todo image thumbnails stop retrying and pulling from peers after unmount or image change; the "ready for QA" marker migration guards against re-entry.
+- **Images and CSP**: HEIC conversion and copying legacy data-URL images decode locally instead of calling \`fetch(data:...)\`, which strict CSP blocks.
+- **UI details**: message tip rows are keyboard-focusable and clicking blank space in the message area no longer jumps the reading position to the newest message; the shared directory renders in tree order, debounces history search and isolates per-event loading state; clearing favorites search refocuses the input; the mobile My Tasks scroll area fills the screen; UI scale stays in sync across windows; Option-based shortcut keys use physical key codes on macOS; unmounting a popup releases its global exclusivity claim.
+
 ## [7.23.0] - 2026-12-17
 
 ### Improvement: My Tasks, Contacts, Favorites and External Links redesigned to Apple HIG standards
