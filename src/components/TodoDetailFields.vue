@@ -10,6 +10,7 @@
  * 纯展示 + 意图上抛：真正的改状态/归档/编辑/删除都在 `GroupTasksBoard`。
  */
 import Icon from "@/components/ui/Icon.vue";
+import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import CharCounter from "@/components/ui/CharCounter.vue";
 import { computed, ref, watch } from "vue";
 import { useImagePreviewStore } from "@/stores/useImagePreview";
@@ -54,6 +55,7 @@ import {
 } from "@/utils/todoStage";
 import { t } from "@/i18n";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
+import { useAutoGrowTextarea } from "@/composables/useAutoGrowTextarea";
 import { useCopyToast } from "@/composables/useCopyToast";
 import { useAppStore } from "@/stores/useAppStore";
 
@@ -101,6 +103,8 @@ const emit = defineEmits<{
   /** 发一条回复；parentReplyId 给了 = 回复某条回复（平铺引用，不嵌套）。
    *  ack 由宿主在发送落定后回调：true=成功（此时才清草稿），false=失败（草稿保留，bug #6）。 */
   (e: "reply", text: string, parentReplyId: string | undefined, ack: (ok: boolean) => void): void;
+  /** 删除自己的某条回复（仅作者本人可见入口，后端同样校验作者）。 */
+  (e: "delete-reply", replyId: string): void;
   /** 跳到某条关联任务（来源或被关联）。 */
   (e: "open-linked", todoId: string): void;
   /** 基于本任务新建一条关联任务。 */
@@ -254,6 +258,8 @@ function openAt(i: number) {
 // ---------------- 任务回复（用户 2026-11-13） ----------------
 // 平铺楼层（旧→新），parentReplyId 只画一层"A 回复 B"引用，不嵌套渲染（用户明确不要无限递归）。
 const replyDraft = ref("");
+const replyEl = ref<HTMLTextAreaElement | null>(null);
+useAutoGrowTextarea(replyEl, () => replyDraft.value, { minRows: 2, maxRows: 6 });
 // 回车发送必须让路给输入法（与任务描述编辑器同一个守卫，判据 53）。
 const ime = useImeEnterGuard();
 // 双击描述整段复制（与详情标题同口径，见 useCopyToast）。
@@ -308,6 +314,28 @@ function startReplyTo(replyId: string) {
 function cancelReplyTo() {
   replyTarget.value = null;
 }
+/** 只有自己的回复才显示删除入口（与后端「仅作者可删」同一条判据）。 */
+function isOwnReply(r: TodoReply): boolean {
+  return !!props.selfId && r.author === props.selfId;
+}
+const pendingDeleteReply = ref<TodoReply | null>(null);
+function confirmDeleteReply() {
+  const r = pendingDeleteReply.value;
+  pendingDeleteReply.value = null;
+  if (r && repliesList.value.some((x) => x.replyId === r.replyId)) {
+    emit("delete-reply", r.replyId);
+  }
+}
+// 被回复的那条回复消失（自己删掉或被对端剔除）后，回复目标必须跟着收掉，
+// 否则草稿会继续挂在一条不存在的回复上。
+watch(repliesList, (list) => {
+  if (replyTarget.value && !list.some((x) => x.replyId === replyTarget.value)) {
+    replyTarget.value = null;
+  }
+  if (pendingDeleteReply.value && !list.some((x) => x.replyId === pendingDeleteReply.value!.replyId)) {
+    pendingDeleteReply.value = null;
+  }
+});
 function submitReply() {
   if (replySending.value) return;
   const raw = replyDraft.value;
@@ -615,14 +643,25 @@ function submitReply() {
               {{ t("todo.replyTo", { name: parentAuthorOf(r) }) }}
             </span>
             <span class="shrink-0 tabular-nums text-[var(--gosslan-text-2)]">{{ fmtTodoTime(r.ts) }}</span>
-            <button
-              v-if="canReply"
-              type="button"
-              class="ml-auto shrink-0 text-meta text-[var(--gosslan-accent-ink)] transition hover:opacity-80"
-              @click="startReplyTo(r.replyId)"
-            >
-              {{ t("todo.replyAction") }}
-            </button>
+            <span v-if="canReply" class="ml-auto flex shrink-0 items-center gap-2">
+              <button
+                v-if="isOwnReply(r)"
+                type="button"
+                class="shrink-0 text-meta text-[var(--gosslan-danger-ink)] transition hover:opacity-80"
+                :title="t('todo.deleteReply')"
+                :aria-label="t('todo.deleteReply')"
+                @click="pendingDeleteReply = r"
+              >
+                {{ t("common.delete") }}
+              </button>
+              <button
+                type="button"
+                class="shrink-0 text-meta text-[var(--gosslan-accent-ink)] transition hover:opacity-80"
+                @click="startReplyTo(r.replyId)"
+              >
+                {{ t("todo.replyAction") }}
+              </button>
+            </span>
           </div>
           <p class="whitespace-pre-wrap break-words text-[var(--gosslan-text)]">{{ r.text }}</p>
         </li>
@@ -644,11 +683,14 @@ function submitReply() {
         </div>
         <div class="flex items-end gap-2">
           <textarea
+            ref="replyEl"
             v-model="replyDraft"
             rows="2"
             :maxlength="MAX_TODO_REPLY_CHARS"
-            class="gosslan-selectable w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+            class="gosslan-field gosslan-selectable w-full resize-none px-3 py-2 text-body outline-none"
             :placeholder="t('todo.replyPlaceholder')"
+            :aria-label="t('todo.replyPlaceholder')"
+            aria-keyshortcuts="Meta+Enter Control+Enter"
             @keydown.meta.enter.prevent="ime.enter(submitReply, $event)"
             @keydown.ctrl.enter.prevent="ime.enter(submitReply, $event)"
             @compositionstart="ime.onStart"
@@ -658,6 +700,7 @@ function submitReply() {
             type="button"
             class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-primary-active)] px-3 py-2 text-body text-[var(--gosslan-on-primary)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
             :disabled="!replyDraft.trim() || replySending"
+            :title="t('common.submitShortcut')"
             @click="submitReply"
           >
             {{ t("todo.replySend") }}
@@ -668,6 +711,15 @@ function submitReply() {
         </div>
       </div>
     </div>
+
+    <ConfirmDialog
+      :open="pendingDeleteReply !== null"
+      :title="t('todo.deleteReplyTitle')"
+      :body="t('todo.deleteReplyBody')"
+      :confirm-label="t('common.delete')"
+      @cancel="pendingDeleteReply = null"
+      @confirm="confirmDeleteReply"
+    />
 
     <!-- 全员操作记录：这条任务从创建到当前的全部改动流水（diff 来自事件日志，见 buildTodoHistory）。
          ⚠️ 这里**不写** `max-h-*` + `overflow-y-auto`（用户 2026-10-14：「操作记录不要在内置滚动条」）：

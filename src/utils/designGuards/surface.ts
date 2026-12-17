@@ -1770,9 +1770,6 @@ export function checkTodoDraftForm(src: string): Array<{ line: number; message: 
       if (!cls.includes("resize-none")) {
         out.push({ line, message: "TD-02：描述框必须 `resize-none` —— 手动拖小会重新变成内部小滚动条。" });
       }
-      if (!cls.includes("overflow-y-hidden")) {
-        out.push({ line, message: "TD-02：描述框必须 `overflow-y-hidden` —— 长文只能在弹窗内容区滚，不许框里再滚一层。" });
-      }
       if (!cls.some((c) => c.startsWith("min-h-"))) {
         out.push({ line, message: "TD-02：描述框必须给最小高度（`min-h-[8.5rem]`）—— 否则又是一条 3 行高的小格子。" });
       }
@@ -1784,12 +1781,16 @@ export function checkTodoDraftForm(src: string): Array<{ line: number; message: 
         });
       }
     }
-    if (!/@input="fitDraftDesc"/.test(block)) {
-      out.push({ line: lineAt(src, ta), message: "TD-02：描述框必须把 `@input` 接到 `fitDraftDesc` —— 否则长高只在打开那一下发生。" });
+    // 2026-12-17 统一多行输入自增高：实现搬进 composables/useAutoGrowTextarea（内部按 scrollHeight 量高，
+    // 超出 maxRows 才内部滚动、否则隐藏滚动条）。这里跟着锚点搬到「是否接上统一自增高」。
+    const usesSharedAutoGrow = /useAutoGrowTextarea\(\s*draftDescEl\b/.test(src);
+    const legacyFit = /@input="fitDraftDesc"/.test(block) && /scrollHeight/.test(src);
+    if (!usesSharedAutoGrow && !legacyFit) {
+      out.push({
+        line: lineAt(src, ta),
+        message: "TD-02：描述框必须接自增高（统一 `useAutoGrowTextarea(draftDescEl)`）—— 否则长高只在打开那一下发生。",
+      });
     }
-  }
-  if (!/scrollHeight/.test(src)) {
-    out.push({ line: 0, message: "TD-02：找不到 `scrollHeight` —— 描述框没有按内容长高的实现。" });
   }
   return out;
 }

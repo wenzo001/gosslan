@@ -111,3 +111,31 @@ test("宿主发送落定必须回 ack 且两处 @reply 都透传（删掉接线�
   assert.notEqual(noCatchAck, boardSrc, "锚点没命中：catch 形状变了");
   assert.ok(!hostAcksSettled(noCatchAck), "反例：失败不回 ack 必须判红");
 });
+
+/**
+ * 删除自己的回复（2026-12-17 用户）：入口只给自己的回复、必须二次确认、
+ * 删除走 chat.deleteTodoReply（后端再校验作者），两个宿主形态都要透传。
+ */
+function deleteReplyWired(fields: string, dialog: string, board: string): boolean {
+  const own = fields.includes("return !!props.selfId && r.author === props.selfId;");
+  const gated = fields.includes('v-if="isOwnReply(r)"');
+  const confirm = fields.includes('emit("delete-reply", r.replyId)') && fields.includes("<ConfirmDialog");
+  const forwarded = dialog.includes("emit('delete-reply', id)");
+  const host = /async function deleteDetailReply\(replyId: string\)[\s\S]*?await chat\.deleteTodoReply\(\s*props\.groupId,\s*detailItem\.value\.todoId,\s*replyId,?\s*\)[\s\S]*?app\.toast\(t\("todo\.replyDeleted"\), "success"\)[\s\S]*?catch[\s\S]*?app\.toastError\(e, t\("todo\.replyDeleteFail"\)\)/.test(board);
+  return own && gated && confirm && forwarded && host;
+}
+
+test("删除任务回复：仅作者可见 + 二次确认 + 透传宿主 + 调 store（删掉任一处会红）", () => {
+  assert.ok(deleteReplyWired(fieldsSrc, dialogSrc, boardSrc), "删除回复接线不完整");
+  const wired = boardSrc.split("@delete-reply=").length - 1;
+  assert.equal(wired, 2, `两个宿主形态都必须接 @delete-reply（实际 ${wired}）`);
+  // 反例自证：去掉仅作者判断 / 去掉弹窗透传 必须判红
+  assert.ok(
+    !deleteReplyWired(fieldsSrc.replace('v-if="isOwnReply(r)"', ""), dialogSrc, boardSrc),
+    "反例：去掉仅作者门控必须判红",
+  );
+  assert.ok(
+    !deleteReplyWired(fieldsSrc, dialogSrc.replace("emit('delete-reply', id)", ""), boardSrc),
+    "反例：去掉弹窗透传必须判红",
+  );
+});

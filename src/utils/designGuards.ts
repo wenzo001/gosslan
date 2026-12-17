@@ -562,6 +562,10 @@ export function findOutlineNoneWithoutFocusRing(src: string): GuardIssue[] {
   for (const m of src.matchAll(CLASS_ATTR_RE)) {
     const classes = m[1].split(/\s+/).filter(Boolean);
     if (!classes.includes("outline-none")) continue;
+    // 2026-12-17 统一输入框：`.gosslan-field` / `.gosslan-field-input` 的焦点由 style.css
+    // `.gosslan-field:focus-within { border-color: var(--gosslan-primary) }` 画在 1px 边框上，
+    // 属于「边线级焦点指示」，不是把焦点环关掉。
+    if (classes.includes("gosslan-field") || classes.includes("gosslan-field-input")) continue;
     const tag = enclosingTag(src, m.index ?? 0);
     if (FOCUS_INDICATOR_RE.test(tag)) continue;
     // 元素级逃生阀：只豁免**这一个**元素（见函数上方"两个逃生阀"）
@@ -1424,17 +1428,21 @@ export function checkTextFieldFocusRing(css: string, composer: string): GuardIss
       line: lineAt(css, fieldFocus.index ?? 0),
       message:
         "`input:focus / textarea:focus / select:focus` 的**规则体是空的** —— 选择器在、但没有任何可见焦点，" +
-        "键盘用户完全看不出焦点在哪（WCAG 2.4.7）。至少要有 `border-color` + `box-shadow: inset 0 0 0 1px`。",
+        "键盘用户完全看不出焦点在哪（WCAG 2.4.7）。至少要有 `border-color: var(--gosslan-primary)`。",
     });
-  } else if (
-    !/box-shadow\s*:\s*inset/.test(fieldFocus[1]) ||
-    !/border-color\s*:\s*var\(--gosslan-/.test(fieldFocus[1])
-  ) {
+  } else if (!/border-color\s*:\s*var\(--gosslan-/.test(fieldFocus[1])) {
     out.push({
       line: lineAt(css, fieldFocus.index ?? 0),
       message:
-        "文本输入类的焦点提示必须画 1px **内描边**（`box-shadow: inset 0 0 0 1px`）并改 `border-color`；" +
+        "文本输入类的焦点提示必须改 `border-color: var(--gosslan-primary)`；" +
         "只画外框会把用户 2026-09-16 否掉的「主题色方框」又放回来。",
+    });
+  } else if (/box-shadow\s*:\s*inset/.test(fieldFocus[1])) {
+    out.push({
+      line: lineAt(css, fieldFocus.index ?? 0),
+      message:
+        "输入框聚焦只改 1px 边框颜色，不许再叠 `box-shadow: inset` —— 2026-12-17 统一后，" +
+        "搜索壳里会套出第二圈矩形（用户截图实测）。",
     });
   }
 

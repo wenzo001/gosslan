@@ -131,9 +131,9 @@ function fmtTime(ms: number | null): string {
           <input
             v-model="linkDraft"
             type="text"
-            class="gosslan-selectable h-9 min-w-0 flex-1 basis-56 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+            class="gosslan-field gosslan-selectable h-9 min-w-0 flex-1 basis-56 px-3 text-body outline-none"
             :placeholder="t('deviceAuth.linkPlaceholder')"
-            @keydown.enter.prevent="ime.enter(onHandleLink, $event)"
+            @keydown.enter="ime.enter(onHandleLink, $event)"
             @compositionstart="ime.onStart"
             @compositionend="ime.onEnd"
           />

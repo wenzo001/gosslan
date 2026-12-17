@@ -427,6 +427,20 @@ export function createTodosModule(ctx: ChatContext) {
   }
 
   /**
+   * 删除自己发的一条任务回复（2026-12-17）：发一条删除墓碑事件进本地列表，
+   * 折叠时把原回复隐藏；后端命令层校验「只能删自己的」。
+   */
+  async function deleteTodoReply(
+    groupId: string,
+    todoId: string,
+    replyId: string,
+  ): Promise<MessageRecord> {
+    const rec = await api.deleteGroupTodoReply(groupId, todoId, replyId);
+    enqueueMessage(rec);
+    return rec;
+  }
+
+  /**
    * 更新一条群任务：改状态 / 改标题与指派人 / 删除。
    *
    * 前端把**整份定义**发过去（标题、指派人、状态一起）：定义层是"同 `todo_id` 取最新一份"
@@ -541,6 +555,7 @@ export function createTodosModule(ctx: ChatContext) {
     createTodo,
     updateTodo,
     sendTodoReply,
+    deleteTodoReply,
     pinMessage,
   };
 }

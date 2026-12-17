@@ -299,7 +299,7 @@ async function confirmCleanup() {
             <input
               v-model="backupPass1"
               type="password"
-              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none focus:border-[var(--gosslan-primary)]"
+              class="gosslan-field h-10 w-full px-3 text-body outline-none"
               :aria-label="t('backup.export.passHint')"
               autocomplete="new-password"
             />
@@ -309,7 +309,7 @@ async function confirmCleanup() {
             <input
               v-model="backupPass2"
               type="password"
-              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none focus:border-[var(--gosslan-primary)]"
+              class="gosslan-field h-10 w-full px-3 text-body outline-none"
               :aria-label="t('backup.export.passAgain')"
               autocomplete="new-password"
             />
@@ -346,7 +346,7 @@ async function confirmCleanup() {
             <input
               v-model="backupImportPass"
               type="password"
-              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 text-body outline-none focus:border-[var(--gosslan-primary)]"
+              class="gosslan-field h-10 w-full px-3 text-body outline-none"
               :aria-label="t('backup.import.passLabel')"
               autocomplete="off"
             />

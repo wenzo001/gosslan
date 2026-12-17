@@ -4,8 +4,9 @@
  * 正文随界面语言：中文用 CHANGELOG.md，英文优先 releaseNotesEn.ts，缺英文节逐节回退中文。
  * 多版本按节分别交给 MarkdownText（唯一 v-html 落点）渲染，避免拼成巨型 source。
  */
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import BaseModal from "@/components/BaseModal.vue";
+import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import MarkdownText from "@/components/ui/MarkdownText.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import { useAppStore } from "@/stores/useAppStore";
@@ -66,8 +67,13 @@ watch(
   { immediate: true },
 );
 
+const bodyScroll = ref<InstanceType<typeof OverlayScroll> | null>(null);
+
 function pickVersion(version: string) {
+  if (version === activeVersion.value) return;
   activeVersion.value = version;
+  // 切换版本回到正文顶部：高度固定后滚动位置不该继承上一版的阅读进度。
+  void nextTick(() => bodyScroll.value?.scrollToTop());
 }
 </script>
 
@@ -79,14 +85,23 @@ function pickVersion(version: string) {
     :fullscreen="app.isMobile"
     @close="emit('close')"
   >
-    <div class="space-y-3 px-[var(--gosslan-scroll-inset)]">
-      <div v-if="installs.length === 0" class="py-4 text-body text-[var(--gosslan-text-2)]">
+    <!-- 定高窗口（2026-12-17 用户反馈「切版本高度会跳」）：
+         桌面端给固定内容高度（随视口收缩但**不随正文长短变化**），版本页签与版本信息固定，
+         只有正文区域滚动；内容少时正文仍从顶部起排，下面留稳定空白，整张卡片高度不变。
+         移动端整屏天然定高：根节点吃满剩余高度，同样只让正文滚。 -->
+    <div
+      class="flex min-h-0 flex-col gap-3"
+      :class="app.isMobile
+        ? 'min-h-0 flex-1 px-[var(--gosslan-scroll-inset)]'
+        : 'h-[min(360px,calc(100vh-240px))]'"
+    >
+      <div v-if="installs.length === 0" class="flex flex-1 items-center justify-center py-4 text-body text-[var(--gosslan-text-2)]">
         {{ t("releaseNotes.empty") }}
       </div>
       <template v-else>
         <div
           v-if="installs.length > 1"
-          class="flex flex-wrap gap-1.5"
+          class="flex shrink-0 flex-wrap gap-1.5"
           role="tablist"
           :aria-label="t('releaseNotes.history')"
         >
@@ -106,8 +121,8 @@ function pickVersion(version: string) {
             v{{ s.version }}
           </button>
         </div>
-        <div v-if="activeSection" class="space-y-2 pb-1">
-          <div class="flex flex-wrap items-baseline gap-x-2 text-meta text-[var(--gosslan-text-2)]">
+        <div v-if="activeSection" class="flex min-h-0 flex-1 flex-col gap-2">
+          <div class="flex shrink-0 flex-wrap items-baseline gap-x-2 text-meta text-[var(--gosslan-text-2)]">
             <span class="font-medium text-[var(--gosslan-text)]">v{{ activeSection.version }}</span>
             <span>{{ t("releaseNotes.releasedAt", { date: activeSection.date }) }}</span>
             <span
@@ -117,12 +132,16 @@ function pickVersion(version: string) {
               {{ t("releaseNotes.current") }}
             </span>
           </div>
-          <MarkdownText :source="activeSection.body" />
+          <OverlayScroll ref="bodyScroll" class="min-h-0 flex-1">
+            <div class="pb-1">
+              <MarkdownText :source="activeSection.body" />
+            </div>
+          </OverlayScroll>
         </div>
       </template>
       <div
         v-if="app.isMobile"
-        class="sticky bottom-0 z-10 mt-3 flex justify-end bg-[var(--gosslan-app-bg)] pb-1 pt-2"
+        class="mt-3 flex shrink-0 justify-end pb-1 pt-2"
       >
         <PrimaryBtn @click="emit('close')">
           {{ installs.length > 1 || autoMode ? t("releaseNotes.know") : t("releaseNotes.close") }}

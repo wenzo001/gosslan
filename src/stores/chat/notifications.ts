@@ -21,6 +21,7 @@ import { buildRemindAckPayload, parseRemind } from "@/utils/reminders";
 import { countsTowardUnread } from "@/utils/messageKinds";
 import {
   foldTodos,
+  isTodoReplyDeleteEvent,
   parseTodo,
   parseTodoReply,
   todoCardConcernsMe,
@@ -495,7 +496,7 @@ export function createNotificationsModule(ctx: ChatContext) {
     // 任务详情回复 → 给任务关联人提示（上面 todoReplyConcernsMe 已过滤掉不相关的）。
     // todo_reply 是静默事件（不计未读、不进时间线），与「终态给创建人」那条例外同族：
     // 单独放行通知，按 msg_id 去重；正看着该会话时用 toast，否则进系统通知队列。
-    if (rec.kind === "todo_reply" && !notifiedTodoReply.has(rec.msg_id)) {
+    if (rec.kind === "todo_reply" && !isTodoReplyDeleteEvent(rec) && !notifiedTodoReply.has(rec.msg_id)) {
       notifiedTodoReply.add(rec.msg_id);
       trimOldest(notifiedTodoReply, NOTIFIED_TODO_REPLY_MAX);
       if (!document.hidden && document.hasFocus() && activeConv.value === rec.conv_id) {

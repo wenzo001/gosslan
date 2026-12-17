@@ -21,8 +21,9 @@
  * `ForwardModal` 必须写在页面根节点的**同级**：页面由 `v-if` 挂载，转发弹窗写进页面容器里
  * 会随页面一起卸载。
  */
-import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import SearchField from "@/components/ui/SearchField.vue";
 import { refDebounced } from "@vueuse/core";
 import { routeLocationKey, routerKey } from "vue-router";
 import { pushRoute, replaceRoute } from "@/router/navigation";
@@ -127,11 +128,6 @@ const loadedOnce = ref(false);
 const loadError = ref("");
 /** 搜索关键词（在标题 / 正文 / 文件名里找）。 */
 const keyword = ref("");
-const searchInput = ref<HTMLInputElement | null>(null);
-function clearKeyword() {
-  keyword.value = "";
-  void nextTick(() => searchInput.value?.focus());
-}
 /**
  * 搜索用的是**防抖之后**的值：这个 computed 每行还要 `JSON.parse` 一次内容快照，
  * 收藏上百条时按原值每键重算一次就是输入框掉字的来源（120ms 与其它搜索框同一口径）。
@@ -772,34 +768,14 @@ async function confirmDelete() {
               </button>
               <span class="text-title font-semibold text-[var(--gosslan-text)]">{{ t("nav.favorites") }}</span>
             </div>
-            <!-- Apple 搜索框：输入框本体仍与列表内容同一条左缘（探针按 input 左缘对账），
-                 图标与清除键绝对定位在框内，不改变输入框矩形左边。 -->
-            <div class="relative">
-              <Icon
-                name="search"
-                class="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--gosslan-text-2)]"
-                aria-hidden="true"
-              />
-              <input
-                ref="searchInput"
-                v-model="keyword"
-                type="search"
-                :maxlength="MAX_LIST_FILTER_KEYWORD_CHARS"
-                autocomplete="off"
-                :placeholder="t('favorite.searchPlaceholder')"
-                class="h-9 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] pl-8 pr-9 text-body outline-none placeholder:text-[var(--gosslan-placeholder)] focus:border-[var(--gosslan-primary)] [&::-webkit-search-cancel-button]:hidden"
-              />
-              <button
-                v-if="keyword"
-                type="button"
-                class="tap-safe absolute right-1 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
-                :title="t('search.clear')"
-                :aria-label="t('search.clear')"
-                @click="clearKeyword"
-              >
-                <Icon name="x" class="h-3.5 w-3.5" />
-              </button>
-            </div>
+            <!-- 统一搜索框：输入框本体仍与列表内容同一条左缘（探针按 input 左缘对账）。 -->
+            <SearchField
+              v-model="keyword"
+              class="w-full"
+              :maxlength="MAX_LIST_FILTER_KEYWORD_CHARS"
+              :placeholder="t('favorite.searchPlaceholder')"
+              :aria-label="t('favorite.searchPlaceholder')"
+            />
             <!-- 类型筛选：Apple 分段控件外观；保留 button[aria-pressed] 语义（探针按此读数）。 -->
             <div class="flex shrink-0 items-center gap-0.5 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] p-0.5">
               <button

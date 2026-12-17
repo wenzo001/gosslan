@@ -112,6 +112,7 @@ const emit = defineEmits<{
   (e: "remove"): void;
   /** 任务回复 / 关联任务（用户 2026-11-13）：透传给共用字段区。ack 透传：成功才清草稿（bug #6）。 */
   (e: "reply", text: string, parentReplyId: string | undefined, ack: (ok: boolean) => void): void;
+  (e: "delete-reply", replyId: string): void;
   (e: "open-linked", todoId: string): void;
   (e: "create-linked"): void;
   /** 责任模型动作（take/submit_review/approve/reject/block/decide/close/reopen/complete）。 */
@@ -194,6 +195,7 @@ const fullCode = computed(() =>
       @tags="(tags: string[]) => emit('tags', tags)"
       @claim="emit('claim')"
       @reply="(text, parentReplyId, ack) => emit('reply', text, parentReplyId, ack)"
+      @delete-reply="(id: string) => emit('delete-reply', id)"
       @open-linked="(id: string) => emit('open-linked', id)"
       @create-linked="emit('create-linked')"
     />

@@ -22,6 +22,7 @@ import {
 import { useNowMs } from "@/utils/nowTick";
 import { errorText } from "@/composables/useErrorText";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
+import { useAutoGrowTextarea } from "@/composables/useAutoGrowTextarea";
 import { MAX_ANNOUNCEMENT_CHARS, MAX_GROUP_NAME_CHARS } from "@/utils/validation";
 import CharCounter from "@/components/ui/CharCounter.vue";
 import type { Friend } from "@/types";
@@ -273,6 +274,11 @@ async function saveName() {
 // 横幅只在**有公告**时出现；没有公告时聊天区不再常驻一条空横幅，发布入口收进这里。
 
 const announceDraft = ref("");
+const announceEl = ref<HTMLTextAreaElement | null>(null);
+useAutoGrowTextarea(announceEl, () => (announceOpen.value ? announceDraft.value : ""), {
+  minRows: 2,
+  maxRows: 6,
+});
 /** 公告草稿的基线（与群名同理：编辑中不许被公告列表刷新覆盖）。 */
 const announceBaseline = ref("");
 const publishing = ref(false);
@@ -549,8 +555,9 @@ async function confirmAction() {
           <input
             v-model="nameDraft"
             :maxlength="MAX_GROUP_NAME_CHARS"
-            class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+            class="gosslan-field h-10 w-full px-3 py-1.5 text-body outline-none"
             :placeholder="t('group.namePlaceholder')"
+            :aria-label="t('group.name')"
             @keydown.enter="ime.enter(saveName, $event)"
             @compositionstart="ime.onStart"
             @compositionend="ime.onEnd"
@@ -616,12 +623,15 @@ async function confirmAction() {
               <CharCounter :text="announceDraft" :max="MAX_ANNOUNCEMENT_CHARS" />
             </div>
             <textarea
+              ref="announceEl"
               v-model="announceDraft"
               :maxlength="MAX_ANNOUNCEMENT_CHARS"
               :rows="denseHeight ? 2 : 3"
               data-announce-input
-              class="w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+              aria-keyshortcuts="Meta+Enter Control+Enter"
+              class="gosslan-field w-full resize-none px-3 py-2 text-body outline-none"
               :placeholder="t('group.announcePlaceholder')"
+              :aria-label="t('group.announce')"
               @keydown.meta.enter.prevent="ime.enter(publishAnnouncement, $event)"
               @keydown.ctrl.enter.prevent="ime.enter(publishAnnouncement, $event)"
               @compositionstart="ime.onStart"

@@ -24124,10 +24124,10 @@ async function runOpsCenter(cdp, url) {
     check("页脚入口带未完成数（与面板同一份读模型）",
       counted.present && counted.count === "1",
       "计数=1", JSON.stringify({ count: counted.count, entryText: counted.entryText }));
-    // 形如「任务中心 · 1」（分隔符带空格，数字在末尾）。英文词典下前缀不同，但形状一致。
-    check("页脚文案是「任务中心 · N」",
-      counted.present && /\s·\s1$/.test(counted.entryText),
-      "末段「· 1」", JSON.stringify({ entryText: counted.entryText }));
+    // 2026-12-17 重设计：数字收成紧贴标题的计数气泡，不再用孤立的「·」拉开距离。
+    check("页脚文案是「任务中心 + 计数气泡」（无分隔点、数字紧邻）",
+      counted.present && /1$/.test(counted.entryText) && !counted.entryText.includes("·"),
+      "末尾计数 1 且无 ·", JSON.stringify({ entryText: counted.entryText }));
 
     // 点页脚入口 → 共享开关打开（面板与入口读同一个 ref）。
     const entryPoint = { x: Math.round((counted.left + counted.right) / 2), y: 0 };
@@ -24146,6 +24146,64 @@ async function runOpsCenter(cdp, url) {
       "(async () => { const T = await import('/src/stores/useAppStore.ts'); return T.useAppStore().taskCenterOpen; })()",
     );
     check("点页脚入口打开共享任务面板", openedByEntry === true, "open=true", JSON.stringify({ openedByEntry }));
+
+    // 窄侧栏（拖拽下限 280px）：以前文字+版本一起把行撑破，hover 高亮边界被裁得残缺。
+    // 现在按容器宽度收起文字标签（只留图标+计数气泡），入口盒必须完整落在页脚边界里。
+    await cdp.eval("(() => { const h = document.getElementById('probe-host'); if (h) { h.style.width = '280px'; h.style.margin = '0'; } return true; })()");
+    await sleep(250);
+    const narrowFoot = await cdp.eval(`(() => {
+      const host = document.getElementById('probe-host');
+      const entry = host ? host.querySelector('[data-task-entry]') : null;
+      const footer = entry ? entry.closest('div.shrink-0') : null;
+      if (!entry || !footer) return { present: false };
+      const r = entry.getBoundingClientRect();
+      const fr = footer.getBoundingClientRect();
+      const row = footer.querySelector('.conv-footer-row');
+      const labels = [...footer.querySelectorAll('.footer-label')];
+      return {
+        present: true,
+        entryLeft: Math.round(r.left), entryRight: Math.round(r.right),
+        footerLeft: Math.round(fr.left), footerRight: Math.round(fr.right),
+        rowSw: row ? row.scrollWidth : 0, rowCw: row ? row.clientWidth : 0,
+        labelsShown: labels.some((x) => getComputedStyle(x).display !== 'none'),
+      };
+    })()`);
+    check("280 窄侧栏：页脚不横向溢出、入口完整落在边界内（hover 边界不再被裁）",
+      narrowFoot.present && narrowFoot.rowSw <= narrowFoot.rowCw + 1
+        && narrowFoot.entryLeft >= narrowFoot.footerLeft - 1
+        && narrowFoot.entryRight <= narrowFoot.footerRight + 1
+        && narrowFoot.labelsShown === false,
+      "无溢出 + 文字标签按容器收起 + 入口在页脚内", JSON.stringify(narrowFoot));
+    await cdp.eval("(() => { const h = document.getElementById('probe-host'); if (h) h.style.width = '320px'; return true; })()");
+    await sleep(250);
+    const midFoot = await cdp.eval(`(() => {
+      const host = document.getElementById('probe-host');
+      const entry = host ? host.querySelector('[data-task-entry]') : null;
+      const footer = entry ? entry.closest('div.shrink-0') : null;
+      if (!entry || !footer) return { present: false };
+      const r = entry.getBoundingClientRect();
+      const fr = footer.getBoundingClientRect();
+      const row = footer.querySelector('.conv-footer-row');
+      const taskLabel = entry.querySelector('.footer-label');
+      const myBtn = footer.querySelector('[data-my-tasks-entry]');
+      const myLabel = myBtn ? myBtn.querySelector('.footer-label') : null;
+      return {
+        present: true,
+        rowSw: row ? row.scrollWidth : 0, rowCw: row ? row.clientWidth : 0,
+        entryLeft: Math.round(r.left), entryRight: Math.round(r.right),
+        footerLeft: Math.round(fr.left), footerRight: Math.round(fr.right),
+        taskLabelShown: taskLabel ? getComputedStyle(taskLabel).display !== 'none' : null,
+        myLabelShown: myLabel ? getComputedStyle(myLabel).display !== 'none' : null,
+      };
+    })()`);
+    check("320 默认侧栏：传输队列保留标题+计数气泡、不溢出、hover 盒完整",
+      midFoot.present && midFoot.rowSw <= midFoot.rowCw + 1
+        && midFoot.entryLeft >= midFoot.footerLeft - 1
+        && midFoot.entryRight <= midFoot.footerRight + 1
+        && midFoot.taskLabelShown === true
+        && midFoot.myLabelShown === false,
+      "标题在 + 我的任务先收字 + 无溢出", JSON.stringify(midFoot));
+    await cdp.eval("(() => { const h = document.getElementById('probe-host'); if (h) h.style.width = ''; return true; })()");
 
     // 390 宽：页脚必须整体在 TabBar 之上（`--gosslan-mobile-tabbar-h`），且不横向溢出。
     await cdp.send("Emulation.setDeviceMetricsOverride", {

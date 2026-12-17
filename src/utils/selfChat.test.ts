@@ -62,6 +62,59 @@ test("selfFriendOf：设备信息 → 一条可按好友路径渲染的『自己
  * "粘贴/拖入/点附件没反应"——正是这次要修掉的东西。落库那一半由后端
  * `commands/files.rs::persist_self_file` 的形状判据守着（不许建传输/补发/广播）。
  */
+/**
+ * 2026-12-17 用户反馈：自聊删一条记录时提示「（对方仍可见）」——自聊没有"对方"；
+ * 且自聊记录应当右键直接有「删除」入口（不必绕进多选）。
+ */
+test("自聊删除语义：文案不出现「对方」，右键/长按直接有删除入口", () => {
+  const root = join(import.meta.dirname, "..");
+  const read = (rel: string) => readFileSync(join(root, rel), "utf8");
+
+  const menu = read("components/message/MessageContextMenu.vue");
+  const item = read("components/MessageItem.vue");
+  const win = read("components/ChatWindow.vue");
+  const convList = read("components/ConversationList.vue");
+  const convMenu = read("components/conversation/ConversationContextMenu.vue");
+  const zh = read("i18n/locales/zh-cn.ts");
+  const en = read("i18n/locales/en-us.ts");
+
+  // 1) 自聊消息右键直接删除入口（桌面菜单 + 移动长按面板同源）
+  assert.match(menu, /canDelete\?: boolean/);
+  assert.match(menu, /v-if="canDelete"[\s\S]{0,200}@select="emit\('delete'\)"/);
+  assert.match(item, /:can-delete="isSelfMsg"/);
+  assert.match(item, /@delete="doDeleteSelf"/);
+  const deleteFn = item.slice(item.indexOf("function doDeleteSelf()"), item.indexOf("function doDeleteSelf()") + 240);
+  assert.match(deleteFn, /closeActionSheet\(\)/, "自聊删除入口必须收起长按面板");
+  assert.match(deleteFn, /emit\("delete"\)/);
+  assert.match(item, /v-if="isSelfMsg"[\s\S]{0,260}@click="doDeleteSelf"/, "移动端长按面板也必须给自聊删除入口");
+
+  // 2) 上层二次确认 + 按自聊分支选文案（不能把单聊/群聊的「对方仍可见」套给自聊）
+  assert.match(win, /@delete="askDeleteSingle\(item\.msg_id\)"/);
+  assert.match(win, /pendingDeleteOne/);
+  assert.match(win, /t\(isSelfChat\.value \? "multi\.deletedSelf" : "multi\.deleted", \{ n \}\)/);
+  assert.match(win, /t\(isSelfChat \? 'multi\.deleteConfirmSelf' : 'multi\.deleteConfirm', \{ n: selectedCount \}\)/);
+  assert.match(win, /t\('msg\.deleteConfirm'\)/);
+
+  // 3) 左栏会话右键删除自聊记录：菜单提示与确认弹窗也不再提「对方」
+  assert.match(convMenu, /selfChat \? t\("conv\.deleteSelf\.hint"\) : t\("conv\.delete\.hint"\)/);
+  assert.match(convList, /pendingDeleteIsSelf[\s\S]{0,120}conv\.deleteSelf\.body/);
+  assert.match(convList, /:self-chat="isSelfConversation\(\{ id: convMenu\.conv\.id \}, app\.device\?\.device_id\)"/);
+
+  // 4) 中英文案：自聊键存在且不带「对方 / other side」
+  for (const key of ["multi.deletedSelf", "multi.deleteConfirmSelf", "msg.delete", "msg.deleteConfirm", "conv.deleteSelf.hint", "conv.deleteSelf.body"]) {
+    assert.ok(zh.includes(`"${key}"`), `zh-cn 缺 ${key}`);
+    assert.ok(en.includes(`"${key}"`), `en-us 缺 ${key}`);
+  }
+  const zhSelfToast = /"multi\.deletedSelf":\s*"([^"]*)"/.exec(zh)?.[1] ?? "";
+  assert.ok(zhSelfToast && !/对方/.test(zhSelfToast), `自聊删除提示不能出现「对方」：${zhSelfToast}`);
+  assert.match(zh, /"multi\.deleted": "已删除 \{n\} 条（对方仍可见）"/, "单聊/群聊的非自聊文案保持原样");
+
+  // 反例自证：把自聊 toast 改回无条件 multi.deleted 必须被上面第 2 条锚点抓到
+  const broken = win.replace(/t\(isSelfChat\.value \? "multi\.deletedSelf" : "multi\.deleted", \{ n \}\)/g, 't("multi.deleted", { n })');
+  assert.notEqual(broken, win, "反例锚点没命中：自聊 toast 选择写法变了");
+  assert.ok(!/t\(isSelfChat\.value \? "multi\.deletedSelf" : "multi\.deleted", \{ n \}\)/.test(broken));
+});
+
 test("自聊允许发图片/文件：输入框、粘贴、附件、拖入都不许再按 selfChat 拦", () => {
   const root = join(import.meta.dirname, "..");
   const composer = readFileSync(join(root, "components", "chat", "MessageComposer.vue"), "utf8");

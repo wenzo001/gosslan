@@ -53,6 +53,8 @@ export function useImeEnterGuard() {
     enter: (fn: () => void, e?: KeyboardEvent) => {
       const handler = (ev: KeyboardEvent) => {
         if (isImeKey(ev, composing.value, endedAt, Date.now())) return;
+        // 确认不是输入法选字之后才拦默认行为（避免模板 `.prevent` 在 IME 之前抢先吃掉回车）。
+        ev.preventDefault();
         fn();
       };
       if (e) handler(e);

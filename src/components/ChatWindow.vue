@@ -1814,6 +1814,8 @@ const forwardMode = ref<"per-message" | "merged" | null>(null);
 const openMerge = ref<{ content: string; senderId: string } | null>(null);
 /** 批量删除的二次确认（本地删除不可逆）。 */
 const confirmBatchDelete = ref(false);
+/** 自聊右键/长按「删除」的单条二次确认（记下 msg_id + 所属会话，确认时不被切换会话带偏）。 */
+const pendingDeleteOne = ref<{ msgId: string; convId: string } | null>(null);
 
 function enterMultiSelect(msgId: string) {
   // 微信：从某条消息进入多选时**那一条默认已选中**（否则用户还得再点一下）
@@ -1844,7 +1846,7 @@ function exitMultiSelect() {
  */
 function onGlobalKey(e: KeyboardEvent) {
   if (e.key !== "Escape" || e.defaultPrevented || !multiSelect.value) return;
-  if (activePopupKey() !== null || forward.value || confirmBatchDelete.value) return;
+  if (activePopupKey() !== null || forward.value || confirmBatchDelete.value || pendingDeleteOne.value !== null) return;
   exitMultiSelect();
 }
 
@@ -1974,8 +1976,28 @@ async function doBatchDelete() {
   const ids = selectedMessages.value.map((m) => m.msg_id);
   try {
     const n = await chat.deleteMessages(convId, ids);
-    app.toast(t("multi.deleted", { n }), "success");
+    // 自聊只有本机一份记录，没有「对方仍可见」；别把单聊/群聊的提示套过来。
+    app.toast(t(isSelfChat.value ? "multi.deletedSelf" : "multi.deleted", { n }), "success");
     exitMultiSelect();
+  } catch (e) {
+    app.toastError(e, t("multi.deleteFail"));
+  }
+}
+
+/** 自聊消息右键/长按「删除」：先二次确认，再按同样本地删除路径落库。 */
+function askDeleteSingle(msgId: string) {
+  const convId = chat.activeConv;
+  if (!convId) return;
+  pendingDeleteOne.value = { msgId, convId };
+}
+
+async function confirmDeleteSingle() {
+  const pending = pendingDeleteOne.value;
+  pendingDeleteOne.value = null;
+  if (!pending) return;
+  try {
+    const n = await chat.deleteMessages(pending.convId, [pending.msgId]);
+    app.toast(t(isSelfChat.value ? "multi.deletedSelf" : "multi.deleted", { n }), "success");
   } catch (e) {
     app.toastError(e, t("multi.deleteFail"));
   }
@@ -2564,6 +2586,7 @@ function retryHistory() {
             @forward="forward = $event"
             @favorite="doFavorite(item.msg_id)"
             @multi-select="enterMultiSelect(item.msg_id)"
+            @delete="askDeleteSingle(item.msg_id)"
             @toggle-select="toggleSelect(item.msg_id)"
             @open-merge="openMerge = $event"
             @locate="locateMessage"
@@ -2870,9 +2893,19 @@ function retryHistory() {
       :open="confirmBatchDelete"
       :title="t('multi.delete')"
       :confirm-label="t('common.delete')"
-      :body="t('multi.deleteConfirm', { n: selectedCount })"
+      :body="t(isSelfChat ? 'multi.deleteConfirmSelf' : 'multi.deleteConfirm', { n: selectedCount })"
       @cancel="confirmBatchDelete = false"
       @confirm="doBatchDelete"
+    />
+
+    <!-- 自聊右键/长按「删除」的单条二次确认 -->
+    <ConfirmDialog
+      :open="pendingDeleteOne !== null"
+      :title="t('msg.delete')"
+      :confirm-label="t('common.delete')"
+      :body="t('msg.deleteConfirm')"
+      @cancel="pendingDeleteOne = null"
+      @confirm="confirmDeleteSingle"
     />
 
 

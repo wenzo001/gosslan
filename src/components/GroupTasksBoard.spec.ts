@@ -89,6 +89,7 @@ const chatState = reactive({
   createTodo: vi.fn(async () => null),
   updateTodo: vi.fn(async (_groupId: string, _todo: unknown, _patch?: unknown) => undefined),
   sendTodoReply: vi.fn(async () => undefined),
+  deleteTodoReply: vi.fn(async () => undefined),
 });
 
 function todoMessage(over: Record<string, unknown> = {}) {

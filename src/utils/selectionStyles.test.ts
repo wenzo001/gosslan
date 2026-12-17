@@ -82,7 +82,7 @@ test("所有选中行都走唯一语义类，不许再各写 list-active 背景"
     assert.ok(src.includes("gosslan-row-selected"), `${name} 的选中行没接语义类`);
   }
   // 反例自证：把唯一语义类换回旧写法，扫描器必须抓到（否则这条是空转）。
-  const gutted = rowSources.search.replace("gosslan-row-selected", "bg-[var(--gosslan-list-active)]");
+  const gutted = rowSources.search.replaceAll("gosslan-row-selected", "bg-[var(--gosslan-list-active)]");
   assert.notEqual(gutted, rowSources.search);
   assert.ok(!gutted.includes("gosslan-row-selected"), "反例 fixture 没换掉语义类");
 

@@ -227,6 +227,8 @@ const CODE_RULES: Record<string, string> = {
   GROUP_TODO_REPLY_EMPTY: "errors.rule.groupTodoReplyEmpty",
   GROUP_TODO_REPLY_TOO_LONG: "errors.rule.groupTodoReplyTooLong",
   GROUP_TODO_REPLY_PARENT_MISSING: "errors.rule.groupTodoReplyParentMissing",
+  GROUP_TODO_REPLY_DELETE_MISSING: "errors.rule.groupTodoReplyDeleteMissing",
+  GROUP_TODO_REPLY_DELETE_FORBIDDEN: "errors.rule.groupTodoReplyDeleteForbidden",
   // 外部应用设备认证（2026-11-13，Phase 2）。
   DEVICE_AUTH_INVALID_LINK: "errors.rule.deviceAuthInvalidLink",
   DEVICE_AUTH_INVALID_ORIGIN: "errors.rule.deviceAuthInvalidOrigin",

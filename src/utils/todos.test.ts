@@ -29,6 +29,8 @@ import {
   todoMentionsMe,
   todoCardConcernsMe,
   parseTodoReply,
+  parseTodoReplyEvent,
+  isTodoReplyDeleteEvent,
   foldTodoReplies,
   todoReplyConcernsMe,
   openTodosForMe,
@@ -1304,6 +1306,51 @@ test("foldTodoReplies：按 reply_id 去重、(seq,msg_id) 正序，只收本任
   assert.deepEqual(foldTodoReplies(recs, "t1").map((r) => r.replyId), ["r1", "r2"], "去重 + 旧→新 + 不串任务");
 });
 
+test("回复删除墓碑：parseTodoReply 忽略墓碑，parseTodoReplyEvent 认 deleted 标记", () => {
+  const tomb = rec("todo_reply", "m-del", "b", { todo_id: "t1", reply_id: "r1", parent_reply_id: null, text: "", deleted: true }, 3);
+  assert.equal(parseTodoReply(tomb), null, "墓碑不是一条可见回复");
+  assert.deepEqual(parseTodoReplyEvent(tomb), {
+    replyId: "r1", todoId: "t1", parentReplyId: null, text: "", author: "b", ts: 0, seq: 3, msgId: "m-del", deleted: true,
+  });
+  assert.equal(isTodoReplyDeleteEvent(tomb), true);
+  assert.equal(isTodoReplyDeleteEvent(reply("t1", "r1", 2)), false, "普通回复不是墓碑");
+  assert.equal(isTodoReplyDeleteEvent(def("t1", 1)), false, "非 todo_reply 不是墓碑");
+  assert.equal(parseTodoReplyEvent(rec("todo_reply", "m-bad", "b", { todo_id: "t1", reply_id: "r1", text: "" }, 1)), null, "非墓碑空正文仍判畸形");
+});
+
+test("foldTodoReplies：作者自己的墓碑隐藏原回复；伪造者墓碑无效；乱序墓碑也生效", () => {
+  const normal = reply("t1", "r1", 2, { text: "发错了" });
+  const keep = reply("t1", "r2", 3, { text: "这条留着" });
+  const ownTomb = rec("todo_reply", "m-del-r1", "b", { todo_id: "t1", reply_id: "r1", text: "", deleted: true }, 4);
+  assert.deepEqual(foldTodoReplies([normal, keep, ownTomb], "t1").map((r) => r.replyId), ["r2"], "自己的墓碑隐藏自己的回复");
+  assert.deepEqual(
+    foldTodoReplies([normal, keep, rec("todo_reply", "m-forged", "c", { todo_id: "t1", reply_id: "r1", text: "", deleted: true }, 4)], "t1").map((r) => r.replyId),
+    ["r1", "r2"],
+    "别人发同 reply_id 的墓碑不能删作者的回复",
+  );
+  assert.deepEqual(
+    foldTodoReplies([ownTomb, normal, keep], "t1").map((r) => r.replyId),
+    ["r2"],
+    "墓碑先于原回复到达（乱序）也生效",
+  );
+  const otherTask = reply("t2", "r1", 5);
+  assert.equal(foldTodoReplies([normal, ownTomb, otherTask], "t2").length, 1, "墓碑只作用于本任务");
+});
+
+test("删除墓碑落同一份任务行源：实时删可见 + 墓碑不被分池裁掉", () => {
+  const loaded = putTodoRows({}, ["group:g1"], [def("t1", 1), reply("t1", "r1", 2)]);
+  assert.equal(foldTodoReplies(loaded["group:g1"], "t1").length, 1);
+  const del = rec("todo_reply", "m-del", "b", { todo_id: "t1", reply_id: "r1", text: "", deleted: true }, 3);
+  const merged = mergeIncomingTodoRows(loaded, [del]);
+  assert.equal(foldTodoReplies(merged["group:g1"], "t1").length, 0, "增量墓碑立刻隐藏回复");
+  // 超过回复池上限时，墓碑仍按回复归池保留在尾部（否则删掉的回复会重新出现）
+  const flood = Array.from({ length: MAX_TODO_ROWS_PER_CONV }, (_, i) => reply("t1", `r${i + 2}`, i + 4));
+  const rows = putTodoRows({}, ["group:g1"], [def("t1", 1), reply("t1", "r1", 2), ...flood, del])["group:g1"];
+  assert.equal(rows.includes(del), true, "墓碑按回复归池并保留在尾部");
+  assert.equal(foldTodoReplies(rows, "t1").some((r) => r.replyId === "r1"), false, "墓碑在主回复池尾裁后仍生效");
+  assert.equal(foldTodos(rows).length, 1, "墓碑不挤掉任务定义");
+});
+
 test("todoReplyConcernsMe：只通知创建人 + 被指派人；未知/读不出/未就绪 ⇒ 抑制（fail-closed，bug #7）", () => {
   const task = foldTodos([def("t1", 1, { creator: "a", assignees: ["a", "c"] })])[0];
   const find = (id: string) => (id === "t1" ? task : undefined);
@@ -1316,6 +1363,11 @@ test("todoReplyConcernsMe：只通知创建人 + 被指派人；未知/读不出
   assert.equal(todoReplyConcernsMe(r, "z", () => undefined), false, "查不到任务 ⇒ 抑制（任务行未加载/迟到）");
   assert.equal(todoReplyConcernsMe(r, "", find), false, "myId 未就绪 ⇒ 抑制");
   assert.equal(todoReplyConcernsMe({ ...r, content: "{broken" }, "a", find), false, "载荷读不出 ⇒ 抑制");
+  assert.equal(
+    todoReplyConcernsMe(rec("todo_reply", "m-del", "b", { todo_id: "t1", reply_id: "r1", text: "", deleted: true }, 20), "a", find),
+    false,
+    "删除墓碑不通知关联人",
+  );
   assert.equal(todoReplyConcernsMe(def("t1", 1), "a", find), true, "非回复 kind 不受这条闸管辖");
 });
 

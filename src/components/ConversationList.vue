@@ -22,6 +22,8 @@ import {
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { clearSearchKeyword, useSearchKeyword } from "@/composables/useSearchKeyword";
+import { addRecentSearch, useRecentSearches } from "@/composables/useRecentSearches";
+import { hitsOfScope, runGlobalSearch, type GlobalSearchAction, type GlobalSearchContext } from "@/utils/globalSearch";
 import { useExclusivePopup } from "@/composables/useExclusivePopup";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
 import ConversationListItem from "@/components/conversation/ConversationListItem.vue";
@@ -34,6 +36,7 @@ import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import SearchField from "@/components/ui/SearchField.vue";
 import UnreadBadge from "@/components/UnreadBadge.vue";
 import SelfAvatar from "@/components/SelfAvatar.vue";
 import AvatarBox from "@/components/ui/AvatarBox.vue";
@@ -70,6 +73,10 @@ const emit = defineEmits<{
   (e: "open-requests"): void;
   /** 在搜索框里按回车 → 打开「搜索聊天记录」结果页（微信式分工：输入即过滤，回车进结果页） */
   (e: "search-history", keyword: string): void;
+  /** 点搜索建议直接进会话（msgId 为空 = 只进会话；带 msgId = 定位到该消息）。 */
+  (e: "open-chat", payload: { convId: string; msgId: string }): void;
+  /** 点收藏建议直接进收藏详情。 */
+  (e: "open-favorite", favId: string): void;
   /** 移动端顶栏本人头像 → 打开资料页（桌面端该入口在标题栏）。 */
   (e: "open-profile"): void;
 }>();
@@ -280,6 +287,111 @@ const contactHits = computed<ContactHit[]>(() => {
   return out;
 });
 
+/** 最近搜索 + 消息视图的轻量建议（输入即给反馈；点建议直接执行跳转，回车或「查看全部结果」进全局搜索页）。 */
+const { recentSearches, removeRecentSearch, clearRecentSearches } = useRecentSearches();
+interface ChatSuggestion {
+  key: string;
+  label: string;
+  sub?: string;
+  /** 直接执行的动作：人物/会话建议直接进会话，收藏建议直接进收藏详情（与全局搜索同一套语义）。 */
+  action: GlobalSearchAction;
+}
+const MAX_CHAT_SUGGESTIONS = 8;
+const suggestContext = computed<GlobalSearchContext>(() => ({
+  friends: chat.friends,
+  groups: chat.groups,
+  nicknameOf: chat.nicknameOf,
+  favorites: chat.favorites,
+  groupTodoRows: chat.groupTodoRows,
+}));
+const chatSuggestions = computed<ChatSuggestion[]>(() => {
+  if (props.view !== "chats") return [];
+  const kw = query.value.trim();
+  if (!kw) return [];
+  const out: ChatSuggestion[] = [];
+  const seen = new Set<string>();
+  const push = (s: ChatSuggestion) => {
+    if (out.length >= MAX_CHAT_SUGGESTIONS || seen.has(s.key)) return;
+    seen.add(s.key);
+    out.push(s);
+  };
+  for (const c of chat.conversations) {
+    if (out.length >= 3) break;
+    if (pinyinMatch(c.name, kw)) {
+      push({
+        key: `conv:${c.id}`,
+        label: c.name,
+        sub: t("search.messagesSection"),
+        action: { type: "conversation", convId: c.id, msgId: "" },
+      });
+    }
+  }
+  const hits = runGlobalSearch(suggestContext.value, kw);
+  for (const h of hitsOfScope(hits, "people").slice(0, 3)) {
+    push({
+      key: `p:${h.key}`,
+      label: h.title,
+      sub: h.kind === "group" ? t("search.scope.people") : (h.sub ?? t("search.scope.people")),
+      action: h.action,
+    });
+  }
+  for (const h of hitsOfScope(hits, "favorites").slice(0, 2)) {
+    push({ key: `f:${h.key}`, label: h.title, sub: t("search.favoritesSection"), action: h.action });
+  }
+  for (const h of hitsOfScope(hits, "todos").slice(0, 2)) {
+    push({ key: `t:${h.key}`, label: h.title, sub: t("search.todosSection"), action: h.action });
+  }
+  return out;
+});
+const chatDropCount = computed(() =>
+  props.view !== "chats" ? 0 : keyword.value.trim() ? chatSuggestions.value.length : recentSearches.value.length,
+);
+const chatActiveIdx = ref(-1);
+
+function openSearchPage() {
+  const kw = keyword.value.trim();
+  if (!kw) return;
+  closeContactDrop();
+  addRecentSearch(kw);
+  emit("search-history", kw);
+}
+
+/** 点最近搜索：填回关键词并聚焦（下一步即可从候选里选或回车看全部结果）。 */
+function runRecent(term: string) {
+  keyword.value = term;
+  chatActiveIdx.value = -1;
+  void nextTick(() => searchField.value?.focus());
+}
+
+/** 点建议：收起下拉并直接执行动作 —— 不再在列表弹窗上再叠一层搜索弹窗。 */
+function activateSuggestion(s: ChatSuggestion) {
+  closeContactDrop();
+  addRecentSearch(keyword.value.trim() || s.label);
+  clearSearchKeyword();
+  if (s.action.type === "favorite") {
+    emit("open-favorite", s.action.favId);
+    return;
+  }
+  emit("open-chat", { convId: s.action.convId, msgId: s.action.msgId });
+}
+
+function activateChatDropRow(idx: number) {
+  if (!keyword.value.trim()) {
+    const term = recentSearches.value[idx];
+    if (term) runRecent(term);
+    return;
+  }
+  const s = chatSuggestions.value[idx];
+  if (s) activateSuggestion(s);
+}
+
+/** 聚焦搜索框：只有空词且有最近搜索时才主动展开；有词时由输入触发（避免清空/失焦后被焦点回调重新弹开）。 */
+function onSearchFocus() {
+  chatActiveIdx.value = -1;
+  if (props.view === "contacts") return;
+  if (!keyword.value.trim() && recentSearches.value.length) contactDropOpen.value = true;
+}
+
 /**
  * 通讯录按首字母分组（用户需求 2026-09-12 第 17 条）：
  * 「以他们的这个字母名字母的首字母，和用一套规则首字母或用户的拼音的首字母去排列
@@ -350,14 +462,13 @@ function clearSearchInput() {
   keyword.value = "";
   closeContactDrop();
   // 焦点回到输入框：用户多半是"改一个词重搜"，不是"清空就走"。
-  searchInput.value?.focus();
+  searchField.value?.focus();
 }
 
 // 聚焦搜索框（⌘F / Ctrl+F 与 macOS 菜单「会话 → 搜索」共用同一动作）
-const searchInput = ref<HTMLInputElement | null>(null);
+const searchField = ref<InstanceType<typeof SearchField> | null>(null);
 function focusSearch() {
-  searchInput.value?.focus();
-  searchInput.value?.select();
+  searchField.value?.select();
 }
 /**
  * 回车：用当前关键词打开「搜索聊天记录」结果页。
@@ -373,8 +484,17 @@ function onSearchEnter(e: KeyboardEvent) {
     openContactHit();
     return;
   }
+  if (chatActiveIdx.value >= 0 && chatActiveIdx.value < chatDropCount.value) {
+    activateChatDropRow(chatActiveIdx.value);
+    return;
+  }
   const kw = keyword.value.trim();
-  if (kw) emit("search-history", kw);
+  if (kw) {
+    // 进搜索弹窗之前先收起下拉：否则弹窗打开后左栏还会残留一块建议浮层。
+    closeContactDrop();
+    addRecentSearch(kw);
+    emit("search-history", kw);
+  }
 }
 
 /**
@@ -415,6 +535,40 @@ function stepContactHit(d: number) {
   contactActiveIdx.value = Math.max(0, Math.min(n - 1, contactActiveIdx.value + d));
 }
 
+/** SearchField 的方向键：↑↓ 走当前下拉候选，左右仍是输入框自己的 caret 移动。 */
+function onSearchNavigate(dir: "up" | "down" | "left" | "right", e: KeyboardEvent) {
+  if (dir === "left" || dir === "right") return;
+  if (props.view === "chats" && contactDropOpen.value) {
+    const n = chatDropCount.value;
+    if (!n) return;
+    e.preventDefault();
+    const base = chatActiveIdx.value < 0 ? 0 : chatActiveIdx.value;
+    chatActiveIdx.value = Math.max(0, Math.min(n - 1, base + (dir === "up" ? -1 : 1)));
+    return;
+  }
+  if (dir === "up") {
+    e.preventDefault();
+    stepContactHit(-1);
+  } else if (dir === "down") {
+    e.preventDefault();
+    stepContactHit(1);
+  }
+}
+
+/** Esc：先收下拉 / 清词（两级），不是直接离开搜索。 */
+function onSearchEscape(e: KeyboardEvent) {
+  if (contactDropOpen.value) {
+    e.preventDefault();
+    closeContactDrop();
+    return;
+  }
+  if (keyword.value) {
+    e.preventDefault();
+    keyword.value = "";
+    closeContactDrop();
+  }
+}
+
 /** 点下拉外面 / 切视图 / 清关键词 ⇒ 收起下拉。 */
 function closeContactDrop() {
   contactDropOpen.value = false;
@@ -430,14 +584,26 @@ function closeContactDrop() {
  *   ⇒ 改成 watch 关键词：有词就开（通讯录视图），清空就收。
  */
 watch(
-  () => query.value.trim(),
-  (kw) => {
-    if (props.view !== "contacts") return;
-    if (kw) {
-      contactDropOpen.value = true;
-    } else {
-      closeContactDrop();
+  () => [props.view, query.value.trim()] as const,
+  ([view, kw]) => {
+    chatActiveIdx.value = -1;
+    if (view === "contacts") {
+      if (kw) contactDropOpen.value = true;
+      else closeContactDrop();
+      return;
     }
+    // 消息视图：有关键词展开轻量建议；清空（含 Esc / 跳转后外部清词）就收起，
+    // 不再因焦点残留自动弹回最近搜索（只有下一次真正聚焦空框才展开，见 onSearchFocus）。
+    if (kw) contactDropOpen.value = true;
+    else closeContactDrop();
+  },
+);
+
+// 最近搜索在浮层里被清空（清历史 / 删掉最后一条）且输入框为空 ⇒ 浮层已无内容可显示，直接收起。
+watch(
+  () => recentSearches.value.length,
+  (n) => {
+    if (n === 0 && props.view === "chats" && !keyword.value.trim()) closeContactDrop();
   },
 );
 
@@ -674,6 +840,9 @@ async function confirmDeleteFriend() {
 
 // ---------------- 删除聊天记录（仅本地，二次确认） ----------------
 const pendingDelete = ref<Conversation | null>(null);
+const pendingDeleteIsSelf = computed(() =>
+  isSelfConversation(pendingDelete.value, app.device?.device_id),
+);
 
 /**
  * 会话行右键 / 长按 → 弹统一菜单（用户 2026-09-12 晚 #3：
@@ -885,46 +1054,28 @@ useEventListener(document, "click", closeFriendMenu);
              暗色下 panel(#1e293b) 与本栏 list(#1e293b) 是同一个值，输入框会"消失"；
              field 在两套主题里都与所在栏拉开一档。 -->
         <PopoverAnchor as-child>
-          <div
-            class="flex h-[var(--gosslan-search-h)] min-w-0 flex-1 items-center gap-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-2.5 transition"
-          >
-            <Icon name="search" class="h-[15px] w-[15px] shrink-0 text-[var(--gosslan-text-2)]" />
-            <input
-              ref="searchInput"
+          <div class="flex min-w-0 flex-1" :style="{ minHeight: 'var(--gosslan-search-h)' }">
+            <SearchField
+              ref="searchField"
               v-model="keyword"
+              class="flex-1"
               :maxlength="MAX_SEARCH_KEYWORD_CHARS"
-              enterkeyhint="search"
-              autocomplete="off"
-              autocorrect="off"
-              autocapitalize="off"
-              spellcheck="false"
-              class="w-full bg-transparent text-small placeholder:text-[var(--gosslan-placeholder)] outline-none focus:border-transparent"
               :placeholder="
                 view === 'chats'
                   ? app.isMobile ? t('conv.searchLong') : t('common.search')
                   : t('common.searchContacts')
               "
-              @keydown.enter.prevent="onSearchEnter"
-              @keydown.down.prevent="stepContactHit(1)"
-              @keydown.up.prevent="stepContactHit(-1)"
-              @keydown.esc.prevent="closeContactDrop"
-
-              @compositionstart="ime.onStart"
-              @compositionend="ime.onEnd"
+              :aria-label="
+                view === 'chats'
+                  ? app.isMobile ? t('conv.searchLong') : t('common.search')
+                  : t('common.searchContacts')
+              "
+              @enter="onSearchEnter"
+              @navigate="onSearchNavigate"
+              @escape="onSearchEscape"
+              @clear="clearSearchInput"
+              @focus="onSearchFocus"
             />
-            <!-- 快速清除（用户 2026-11-20：「搜索框里面的内容应该可以快速清除」）。
-                 没有它就只能逐个退格；输入了字却看不见清空的按钮 ⇒ 很容易以为搜索框坏了。
-                 点击后焦点回到输入框：可以立刻改一个词重搜，不必重新点进来。 -->
-            <button
-              v-if="keyword"
-              type="button"
-              class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--gosslan-border)] text-[var(--gosslan-panel)] transition hover:opacity-80"
-              :title="t('search.clear')"
-              :aria-label="t('search.clear')"
-              @click="clearSearchInput"
-            >
-              <Icon name="x" class="h-3 w-3" />
-            </button>
           </div>
         </PopoverAnchor>
         <PopoverPortal>
@@ -937,27 +1088,90 @@ useEventListener(document, "click", closeFriendMenu);
             class="gosslan-menu surface-float z-[70] w-[min(20rem,var(--reka-popper-available-width))] p-1"
             @open-auto-focus.prevent
           >
-            <button
-              v-for="(h, hi) in contactHits"
-              :key="`${h.kind}-${h.deviceId}-${hi}`"
-              type="button"
-              :data-contact-hit="hi"
-              class="flex w-full items-center gap-2.5 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left transition"
-              :class="hi === contactActiveIdx
-                ? 'gosslan-row-selected'
-                : 'hover:bg-[var(--gosslan-list-hover)]'"
-              @click="openContactHit(hi)"
-            >
-              <AvatarBox :id="h.deviceId" :src="null" class="h-7 w-7" />
-              <span class="min-w-0 flex-1">
-                <span class="block truncate text-body" :class="'text-[var(--gosslan-text)]'" :title="h.name">{{ h.name }}</span>
-                <span v-if="h.sub" class="block truncate text-caption" :class="'text-[var(--gosslan-text-2)]'" :title="h.sub">{{ h.sub }}</span>
-              </span>
-            </button>
-            <p
-              v-if="!contactHits.length"
-              class="px-2 py-2 text-center text-caption text-[var(--gosslan-text-2)]"
-            >{{ t("conv.noMatchContact") }}</p>
+            <template v-if="view === 'contacts'">
+              <button
+                v-for="(h, hi) in contactHits"
+                :key="`${h.kind}-${h.deviceId}-${hi}`"
+                type="button"
+                :data-contact-hit="hi"
+                class="flex w-full items-center gap-2.5 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left transition"
+                :class="hi === contactActiveIdx
+                  ? 'gosslan-row-selected'
+                  : 'hover:bg-[var(--gosslan-list-hover)]'"
+                @click="openContactHit(hi)"
+              >
+                <AvatarBox :id="h.deviceId" :src="null" class="h-7 w-7" />
+                <span class="min-w-0 flex-1">
+                  <span class="block truncate text-body" :class="'text-[var(--gosslan-text)]'" :title="h.name">{{ h.name }}</span>
+                  <span v-if="h.sub" class="block truncate text-caption" :class="'text-[var(--gosslan-text-2)]'" :title="h.sub">{{ h.sub }}</span>
+                </span>
+              </button>
+              <p
+                v-if="!contactHits.length"
+                class="px-2 py-2 text-center text-caption text-[var(--gosslan-text-2)]"
+              >{{ t("conv.noMatchContact") }}</p>
+            </template>
+            <template v-else>
+              <template v-if="!keyword.trim() && recentSearches.length">
+                <div class="flex items-center justify-between gap-2 px-2 pb-1 text-caption text-[var(--gosslan-text-2)]">
+                  <span>{{ t("search.recent") }}</span>
+                  <button
+                    type="button"
+                    class="rounded-[var(--gosslan-radius-xs)] px-1 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+                    @click="clearRecentSearches"
+                  >{{ t("search.clearHistory") }}</button>
+                </div>
+                <div v-for="(kw, ri) in recentSearches" :key="kw" class="flex items-center gap-1">
+                  <button
+                    type="button"
+                    data-recent-hit
+                    class="flex min-w-0 flex-1 items-center gap-2 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left transition"
+                    :class="chatActiveIdx === ri ? 'gosslan-row-selected' : 'hover:bg-[var(--gosslan-list-hover)]'"
+                    @click="activateChatDropRow(ri)"
+                  >
+                    <Icon name="clock" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" aria-hidden="true" />
+                    <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="kw">{{ kw }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+                    :title="t('search.removeRecent')"
+                    :aria-label="t('search.removeRecent')"
+                    @click="removeRecentSearch(kw)"
+                  >
+                    <Icon name="x" class="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+              </template>
+              <template v-else-if="keyword.trim()">
+                <button
+                  v-for="(s, si) in chatSuggestions"
+                  :key="s.key"
+                  type="button"
+                  data-suggest-hit
+                  class="flex w-full items-center gap-2.5 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left transition"
+                  :class="chatActiveIdx === si ? 'gosslan-row-selected' : 'hover:bg-[var(--gosslan-list-hover)]'"
+                  @click="activateChatDropRow(si)"
+                >
+                  <Icon name="search" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" aria-hidden="true" />
+                  <span class="min-w-0 flex-1">
+                    <span class="block truncate text-body text-[var(--gosslan-text)]" :title="s.label">{{ s.label }}</span>
+                    <span v-if="s.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="s.sub">{{ s.sub }}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  data-search-all
+                  class="mt-0.5 flex w-full items-center gap-2 rounded-[var(--gosslan-radius-xs)] px-2 py-2 text-left text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+                  @click="openSearchPage()"
+                >
+                  <Icon name="search" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {{ keyword.trim() || query.trim()
+                    ? t("search.searchFor", { kw: (keyword.trim() || query.trim()) })
+                    : t("search.searchAll") }}
+                </button>
+              </template>
+            </template>
           </PopoverContent>
         </PopoverPortal>
       </PopoverRoot>
@@ -1214,24 +1428,28 @@ useEventListener(document, "click", closeFriendMenu);
     >
       <!-- 页脚 = 任务入口 + 右端版本号（用户 2026-11-07 决策：主界面要能一瞟看到当前版本，
            桌面与移动共用这一个落点；「关于」里那份保留）。
-           ⚠️ 版本号必须是**纯展示**：`pointer-events-none` ⇒ 不吃点击，也绝不包成「关于」的入口。 -->
-      <div class="conv-footer-row flex items-center gap-2">
+           ⚠️ 版本号必须是**纯展示**：`pointer-events-none` ⇒ 不吃点击，也绝不包成「关于」的入口。
+           2026-12-17 重做：两个入口收成同规格圆角胶囊按钮（内缩于行内，hover 边界完整不贴边）；
+           标题 + 计数是紧邻的一组（计数是小圆角气泡，不再用孤立的「·」拉开距离）；
+           侧栏缩窄时按容器宽度优先收字（只留图标 + 计数，tooltip/aria 仍完整），不横向溢出。 -->
+      <div class="conv-footer-row flex min-w-0 items-center gap-1 px-1.5 py-0.5">
         <!-- 跨群「我的任务」（ADR-0026 S2）：与「任务中心（传输队列）」并列的页脚入口。
              移动端 TabBar 固定 4 项，所以入口放这里 + 「我的」页菜单；徽标与面板读同一份投影。 -->
         <button
           v-if="app.taskRedesignEnabled"
           type="button"
           data-my-tasks-entry
-          class="tap-safe flex h-[42px] shrink-0 items-center gap-1.5 px-2 text-left transition hover:bg-[var(--gosslan-list-hover)]"
+          class="gosslan-footer-btn tap-safe flex h-[42px] min-w-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] px-2 text-left transition hover:bg-[var(--gosslan-list-hover)] hover:text-[var(--gosslan-text)]"
           :aria-label="chat.myTaskBadge > 0 ? t('todo.myTasks.badge', { n: chat.myTaskBadge }) : t('todo.myTasks.entry')"
           :title="chat.myTaskBadge > 0 ? t('todo.myTasks.badge', { n: chat.myTaskBadge }) : t('todo.myTasks.entry')"
           @click="app.openMyTasks()"
         >
           <Icon name="list-todo" class="h-4 w-4 shrink-0" />
-          <span class="hidden font-medium desktop:inline">{{ t("todo.myTasks.entry") }}</span>
+          <span class="footer-label min-w-0 truncate font-medium" :title="t('todo.myTasks.entry')">{{ t("todo.myTasks.entry") }}</span>
           <span
             v-if="chat.myTaskBadge > 0"
-            class="shrink-0 text-caption font-semibold tabular-nums text-[var(--gosslan-text)]"
+            data-my-task-count
+            class="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[var(--gosslan-hover)] px-1.5 text-caption font-semibold tabular-nums text-[var(--gosslan-text)]"
           >
             {{ chat.myTaskBadge }}
           </span>
@@ -1239,26 +1457,25 @@ useEventListener(document, "click", closeFriendMenu);
         <button
           type="button"
           data-task-entry
-          class="tap-safe flex h-[42px] min-w-0 flex-1 items-center gap-2 px-3 text-left transition hover:bg-[var(--gosslan-list-hover)] desktop:px-4"
+          class="gosslan-footer-btn tap-safe flex h-[42px] min-w-0 items-center gap-1.5 rounded-[var(--gosslan-radius-md)] px-2 text-left transition hover:bg-[var(--gosslan-list-hover)] hover:text-[var(--gosslan-text)] desktop:px-2.5"
           :aria-label="taskCount > 0 ? t('task.open', { n: taskCount }) : t('task.title')"
           :title="taskCount > 0 ? t('task.open', { n: taskCount }) : t('task.title')"
           @click="app.openTaskCenter()"
         >
           <Icon name="arrow-right-left" class="h-4 w-4 shrink-0" />
-          <span class="shrink-0 font-medium">{{ t("task.center") }}</span>
-          <template v-if="taskCount > 0">
-            <span class="shrink-0 opacity-50">·</span>
-            <!-- 数字上限见 utils/queueCount.ts：999 本身照常显示，1000 起 `999+`，
-                 否则四位数会把整行撑开、把「任务中心」挤窄。 -->
-            <span
-              data-task-count
-              class="shrink-0 text-caption font-semibold tabular-nums text-[var(--gosslan-text)]"
-            >
-              {{ taskCountLabel }}
-            </span>
-          </template>
-          <span class="flex-1"></span>
+          <span class="footer-label min-w-0 truncate font-medium" :title="t('task.center')">{{ t("task.center") }}</span>
+          <!-- 数字上限见 utils/queueCount.ts：999 本身照常显示，1000 起 `999+`，
+               否则四位数会把整行撑开、把「任务中心」挤窄。 -->
+          <span
+            v-if="taskCount > 0"
+            data-task-count
+            class="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[var(--gosslan-hover)] px-1.5 text-caption font-semibold tabular-nums text-[var(--gosslan-text)]"
+          >
+            {{ taskCountLabel }}
+          </span>
         </button>
+        <!-- 中间留白把版本号推到右端；两个入口不再抢 flex-1，hover 背景只包住自己的内容。 -->
+        <span class="min-w-0 flex-1" aria-hidden="true"></span>
         <!-- 版本号：11px 最小一档 + 第二档灰（`--gosslan-text-3` 从来没定义过，见
              docs/architecture/refactor-5.0-report.md；要更浅就得新造色档并过对比度账）。
              数据源只有 package.json 一处（与「关于」同一个 import），判据见 appVersion.test.ts。
@@ -1284,6 +1501,7 @@ useEventListener(document, "click", closeFriendMenu);
       :pinned="convMenu.conv.pinned"
       :group-id="convMenu.conv.id.startsWith('group:') ? convMenu.conv.id.slice('group:'.length) : null"
       :dnd="convMenu.conv.id.startsWith('group:') ? !!app.groupDnd[convMenu.conv.id.slice('group:'.length)] : false"
+      :self-chat="isSelfConversation({ id: convMenu.conv.id }, app.device?.device_id)"
       @close="closeConvMenu"
       @toggle-pin="onTogglePinConv"
       @toggle-dnd="onToggleDndConv"
@@ -1360,11 +1578,14 @@ useEventListener(document, "click", closeFriendMenu);
       @confirm="confirmDeleteConv"
     >
       <p class="text-body text-[var(--gosslan-text)]">
-        {{ t("conv.delete.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ pendingDelete?.name }}</span>{{ t("conv.delete.bodySuffix") }}
+        <template v-if="pendingDeleteIsSelf">{{ t("conv.deleteSelf.body") }}</template>
+        <template v-else>{{ t("conv.delete.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ pendingDelete?.name }}</span>{{ t("conv.delete.bodySuffix") }}</template>
       </p>
       <ul class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
-        <li>· {{ t("conv.delete.item1") }}</li>
-        <li>· {{ t("conv.delete.item2") }}</li>
+        <template v-if="!pendingDeleteIsSelf">
+          <li>· {{ t("conv.delete.item1") }}</li>
+          <li>· {{ t("conv.delete.item2") }}</li>
+        </template>
         <li>· {{ t("conv.delete.item3") }}</li>
       </ul>
     </ConfirmDialog>
@@ -1383,16 +1604,31 @@ useEventListener(document, "click", closeFriendMenu);
 
 <style scoped>
 /*
- * 极窄容器先让出版本号（用户 2026-11-08）：宽度不够时**保留任务入口**，别两边一起挤成不可读。
+ * 页脚按**容器宽度**（不是视口宽度）自适应 —— 桌面侧栏宽 280–400（ResponsiveLayout 的
+ * LIST_W_MIN/MAX，默认 320），移动端整列铺满。
  *
- * 用容器查询而不是视口宽度 —— 桌面侧栏宽 280–400（`ResponsiveLayout` 的 LIST_W_MIN/MAX），
- * 与视口无关；移动端整列铺满，窗口再窄也不会把两者叠到一起。
- * 阈值 240px ≈ 「图标 + 任务中心 + 计数 + chevron + 两侧内边距」(桌面 `px-4` 下 ≈148)
- * + 版本号 12ch + 加左右内边距(≈89) + 间距 8；低于它版本号先消失。
- * 桌面最低 280px 时两者都放得下，所以正常情况下看不到这一步。
+ * 2026-12-17 重设计：
+ *   · 行本身左右各留 6px，两个入口是内缩的圆角胶囊（hover 高亮永远落在完整边界内）；
+ *   · 标题与计数紧邻成一组（计数是气泡），中间不再塞「·」拉开距离；
+ *   · 宽度 < 340px：「我的任务」先收成图标 + 计数气泡（它不是本栏主入口，让位给传输队列）；
+ *   · 宽度 < 290px（侧栏拖到最窄 280 附近）：传输队列也收成图标 + 计数气泡；
+ *     两者的 tooltip / aria-label 仍完整；版本号继续可见；
+ *   · 宽度 < 240px：连版本号也放不下时最后隐藏版本号（保留任务入口）。
  */
 .conv-footer-row {
   container-type: inline-size;
+}
+
+@container (max-width: 339px) {
+  .conv-footer-row [data-my-tasks-entry] .footer-label {
+    display: none;
+  }
+}
+
+@container (max-width: 289px) {
+  .conv-footer-row [data-task-entry] .footer-label {
+    display: none;
+  }
 }
 
 @container (max-width: 240px) {

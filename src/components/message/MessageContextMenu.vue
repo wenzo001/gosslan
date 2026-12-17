@@ -35,6 +35,8 @@ const props = defineProps<{
   /** 自己发的、可提醒的消息 —— 显示「强提醒」入口 */
   canRemind?: boolean;
   canAddSticker?: boolean;
+  /** 自聊消息：只有本机一份记录，右键直接给「删除」（不必先绕进多选）。 */
+  canDelete?: boolean;
   x: number;
   y: number;
   kind: MsgKind;
@@ -72,6 +74,8 @@ const emit = defineEmits<{
   (e: "remind"): void;
   /** 进入多选模式（微信式批量操作：转发/收藏/删除） */
   (e: "multi-select"): void;
+  /** 直接删除这一条（自聊场景，由上层做二次确认）。 */
+  (e: "delete"): void;
 }>();
 
 /**
@@ -212,13 +216,22 @@ const hasCopyOps = computed(
       <Icon name="bell-ring" />
       {{ t("remind.menuEntry") }}
     </DropdownMenuItem>
-    <!-- 分隔线同上面那条：只有真的会出现「多选」时才画 -->
-    <DropdownMenuSeparator v-if="isMultiSelectable(kind)" class="gosslan-menu-sep" />
+    <!-- 分隔线同上面那条：只有真的会出现「多选」或自聊「删除」时才画 -->
+    <DropdownMenuSeparator v-if="isMultiSelectable(kind) || canDelete" class="gosslan-menu-sep" />
     <!-- 多选：微信放在菜单末尾（进入后是可批量转发/收藏/删除的模式）。
          待办卡片不进批量操作（见 isMultiSelectable），所以不给这个入口。 -->
     <DropdownMenuItem v-if="isMultiSelectable(kind)" class="gosslan-menu-item" @select="emit('multi-select')">
       <Icon name="list-checks" />
       {{ t("multi.enter") }}
+    </DropdownMenuItem>
+    <!-- 自聊：没有「对方仍可见」的语义，右键直接给删除（仍由 ChatWindow 二次确认）。 -->
+    <DropdownMenuItem
+      v-if="canDelete"
+      class="gosslan-menu-item gosslan-menu-item--danger"
+      @select="emit('delete')"
+    >
+      <Icon name="trash2" />
+      {{ t("msg.delete") }}
     </DropdownMenuItem>
   </ContextMenu>
 </template>

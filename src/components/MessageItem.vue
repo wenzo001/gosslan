@@ -976,6 +976,8 @@ const emit = defineEmits<{
   (e: "open-merge", payload: { content: string; senderId: string }): void;
   /** 进入多选模式（微信式批量操作） */
   (e: "multi-select"): void;
+  /** 自聊消息：直接删除这一条（上层 ChatWindow 做二次确认与落库）。 */
+  (e: "delete"): void;
   /** 多选模式下切换本行的勾选态（由覆盖层点击触发） */
   (e: "toggle-select"): void;
   /**
@@ -1466,6 +1468,13 @@ function doMultiSelect() {
   closeActionSheet();
   closeContextMenu();
   emit("multi-select");
+}
+
+/** 自聊消息右键/长按面板的「删除」：与多选一样只上抛事件，确认与落库归 ChatWindow。 */
+function doDeleteSelf() {
+  closeActionSheet();
+  closeContextMenu();
+  emit("delete");
 }
 
 // ---------------- 强提醒：发起 / 接收标识 / 确认 ----------------
@@ -2444,7 +2453,9 @@ async function copyFileToClipboard() {
     :can-cancel-send="canCancelSend"
     :can-remind="canRemindEntry"
     :can-add-sticker="message.kind === 'image'"
+    :can-delete="isSelfMsg"
     @add-sticker="addToStickers"
+    @delete="doDeleteSelf"
     @pin="emit('pin')"
     @recall="doRecall"
     @render="doRender"
@@ -2608,6 +2619,15 @@ async function copyFileToClipboard() {
       >
         <Icon name="list-checks" class="h-5 w-5 text-[var(--gosslan-text-2)]" />
         {{ t("multi.enter") }}
+      </button>
+      <!-- 自聊：与桌面右键菜单同源（isSelfMsg），长按面板同样给直接删除入口。 -->
+      <button
+        v-if="isSelfMsg"
+        class="flex items-center gap-3 border-t border-[var(--gosslan-divider)] px-4 py-3 text-left text-title text-[var(--gosslan-danger-ink)] transition active:bg-[var(--gosslan-hover)]"
+        @click="doDeleteSelf"
+      >
+        <Icon name="trash2" class="h-5 w-5" />
+        {{ t("msg.delete") }}
       </button>
     </div>
   </ActionSheet>

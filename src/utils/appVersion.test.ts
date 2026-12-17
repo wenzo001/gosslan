@@ -159,10 +159,13 @@ test("页脚排版：真实源码通过", () => {
 });
 
 test("反例：去掉页脚行的间距（hover 贴到版本号）⇒ 红", () => {
+  // 2026-12-17 页脚重做：行 class 增加了 min-w-0 / px-1.5 / py-0.5；反例锚点跟着新行类搬。
+  const ROW_CLASS = 'class="conv-footer-row flex min-w-0 items-center gap-1 px-1.5 py-0.5"';
   const src = readFileSync(COMPONENT, "utf8").replace(
-    'class="conv-footer-row flex items-center gap-2"',
-    'class="conv-footer-row flex items-center"',
+    ROW_CLASS,
+    'class="conv-footer-row flex min-w-0 items-center px-1.5 py-0.5"',
   );
+  assert.notEqual(src, readFileSync(COMPONENT, "utf8"), "反例锚点没命中：页脚行 class 变了");
   assert.ok(checkFooterLayout(src).some((x) => x.includes("间距")), "缺 gap-* 必须报红");
 });
 
@@ -170,15 +173,19 @@ test("反例：把内边距改回单侧（只有右侧留白）⇒ 红", () => {
   const src = readFileSync(COMPONENT, "utf8").replace("whitespace-nowrap p-2 ", "whitespace-nowrap pr-2 ");
   assert.ok(checkFooterLayout(src).some((x) => x.includes("对称")), "单侧内边距必须报红");
   // 行级单侧内边距同样算回退（旧实现就是行上 `pr-3`）。
+  const ROW_CLASS = 'class="conv-footer-row flex min-w-0 items-center gap-1 px-1.5 py-0.5"';
   const rowSide = readFileSync(COMPONENT, "utf8").replace(
-    'class="conv-footer-row flex items-center gap-2"',
-    'class="conv-footer-row flex items-center gap-2 pr-3"',
+    ROW_CLASS,
+    'class="conv-footer-row flex min-w-0 items-center gap-1 px-1.5 py-0.5 pr-3"',
   );
+  assert.notEqual(rowSide, readFileSync(COMPONENT, "utf8"), "反例锚点没命中");
   assert.ok(checkFooterLayout(rowSide).some((x) => x.includes("单侧")), "行级单侧留白必须报红");
 });
 
 test("反例：把传输队列宽度收回旧值（去掉 PC 端加宽）⇒ 红", () => {
-  const src = readFileSync(COMPONENT, "utf8").replace(" desktop:px-4", "");
+  // 2026-12-17 页脚重设计：桌面加宽档从 px-4 收紧为 px-2.5（两个入口同规格胶囊）；锚点跟着新值搬。
+  const src = readFileSync(COMPONENT, "utf8").replace(" desktop:px-2.5", "");
+  assert.notEqual(src, readFileSync(COMPONENT, "utf8"), "反例锚点没命中：页脚的 desktop:px-* 可能又被改了");
   assert.ok(checkFooterLayout(src).some((x) => x.includes("加宽")), "缺 desktop:px-* 必须报红");
 });
 
@@ -219,16 +226,24 @@ test("反例：预留宽度里漏掉内边距（只写 12ch）⇒ 红", () => {
 
 test("反例：把版本号塞进任务入口按钮里（hover 罩住它）⇒ 红", () => {
   const src = readFileSync(COMPONENT, "utf8");
-  // 把 </button> 挪到版本号之后，模拟「版本号在按钮内部」。
-  const broken = src.replace("</button>\n        <!-- 版本号", "<!-- 版本号").replace(
-    ">{{ appVersion }}</span>\n      </div>",
-    ">{{ appVersion }}</span>\n        </button>\n      </div>",
-  );
+  // 把任务入口按钮的 </button> 挪到版本号之后，模拟「版本号在按钮内部」。
+  const broken = src
+    .replace(/(data-task-entry[\s\S]*?)<\/button>\n\s*<!-- 中间留白/, "$1\n        <!-- 中间留白")
+    .replace(
+      ">{{ appVersion }}</span>\n      </div>",
+      ">{{ appVersion }}</span>\n        </button>\n      </div>",
+    );
   assert.notEqual(broken, src, "反例构造失败");
+  assert.ok(broken.includes("<!-- 中间留白"), "反例锚点没命中：页脚结构变了");
   assert.ok(checkFooterLayout(broken).some((x) => x.includes("按钮内部")), "版本号在按钮内必须报红");
 });
 
 test("反例：删掉极窄容器的隐藏规则 ⇒ 红", () => {
-  const src = readFileSync(COMPONENT, "utf8").replace(/@container[^}]*\}[^}]*\}/s, "");
+  // 删掉专门隐藏版本号的容器查询块（保留上面隐藏 footer-label 那条）。
+  const src = readFileSync(COMPONENT, "utf8").replace(
+    /@container \(max-width: 240px\) \{[\s\S]*?\n\}/,
+    "",
+  );
+  assert.notEqual(src, readFileSync(COMPONENT, "utf8"), "反例锚点没命中：240px 容器查询块变了");
   assert.ok(checkFooterLayout(src).some((x) => x.includes("容器查询")), "删掉容器查询必须报红");
 });

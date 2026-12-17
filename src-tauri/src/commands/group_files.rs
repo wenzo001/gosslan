@@ -581,13 +581,95 @@ pub async fn send_group_todo_reply(
             .filter(|p| !p.is_empty())
             .map(str::to_string),
         text,
+        deleted: false,
     };
     let content = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     send_group_payload(s, &group_id, "todo_reply", content, None, None, None, None).await
 }
 
+/// 删除自己发的一条任务回复（2026-12-17 用户：发错了但没处撤回/删除）。
+///
+/// 复用 `todo_reply` 事件通道发一条墓碑事件（同 reply_id、`deleted=true`、空正文）：
+/// 不新增线上 kind ⇒ 不需要兼容位与老端协商；接收端折叠时按作者匹配隐藏原回复。
+/// 只有原回复作者本人能删（命令层按库里的 sender_id 判，不信任参数自报）。
+#[tauri::command(async)]
+pub async fn delete_group_todo_reply(
+    state: State<'_, Arc<AppState>>,
+    group_id: String,
+    todo_id: String,
+    reply_id: String,
+) -> Result<MessageRecord, String> {
+    let s = state.inner();
+    let conv_id = format!("group:{group_id}");
+    let reply_id = reply_id.trim().to_string();
+    if reply_id.is_empty() {
+        return Err(crate::error_codes::coded(
+            crate::error_codes::GROUP_TODO_REPLY_DELETE_MISSING,
+            "要删除的回复不存在",
+        ));
+    }
+    let s_db = s.clone();
+    let conv_db = conv_id.clone();
+    let todo_db = todo_id.clone();
+    let reply_db = reply_id.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let dbc = s_db.db.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(author) = todo_reply_author_of(&dbc, &conv_db, &todo_db, &reply_db) else {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_TODO_REPLY_DELETE_MISSING,
+                "要删除的回复不存在",
+            ));
+        };
+        if author.as_str() != s_db.device_id.as_str() {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_TODO_REPLY_DELETE_FORBIDDEN,
+                "只能删除自己的回复",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("删除回复校验被线程池中断: {e}"))??;
+    let payload = crate::protocol::TodoReplyPayload {
+        todo_id,
+        reply_id,
+        parent_reply_id: None,
+        text: String::new(),
+        deleted: true,
+    };
+    let content = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    send_group_payload(s, &group_id, "todo_reply", content, None, None, None, None).await
+}
+
+/// 一条未删除回复的作者（本任务下按 reply_id 命中）；找不到返回 None。
+fn todo_reply_author_of(
+    conn: &rusqlite::Connection,
+    conv_id: &str,
+    todo_id: &str,
+    reply_id: &str,
+) -> Option<String> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT sender_id, content FROM messages WHERE conv_id = ?1 AND kind = 'todo_reply' ORDER BY seq ASC, id ASC",
+    ) else {
+        return None;
+    };
+    let rows = stmt.query_map(rusqlite::params![conv_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    });
+    let Ok(rows) = rows else { return None };
+    for (sender, content) in rows.flatten() {
+        if let Ok(p) = serde_json::from_str::<crate::protocol::TodoReplyPayload>(&content) {
+            if !p.deleted && p.todo_id == todo_id && p.reply_id == reply_id {
+                return Some(sender);
+            }
+        }
+    }
+    None
+}
+
 /// 某条回复是否真实存在（本任务下）：扫 `todo_reply` 事件按 reply_id 匹配。
 /// 回复是低频轻量讨论，全量扫这一群的回复可接受；与前端 foldTodoReplies 同一口径。
+/// ⚠️ 删除墓碑（`deleted=true`）不算存在：已删回复不能再被回复成父子关系。
 fn todo_reply_exists(conn: &rusqlite::Connection, conv_id: &str, todo_id: &str, reply_id: &str) -> bool {
     let Ok(mut stmt) = conn.prepare(
         "SELECT content FROM messages WHERE conv_id = ?1 AND kind = 'todo_reply'",
@@ -598,7 +680,7 @@ fn todo_reply_exists(conn: &rusqlite::Connection, conv_id: &str, todo_id: &str, 
     let Ok(rows) = rows else { return false };
     for content in rows.flatten() {
         if let Ok(p) = serde_json::from_str::<crate::protocol::TodoReplyPayload>(&content) {
-            if p.todo_id == todo_id && p.reply_id == reply_id {
+            if !p.deleted && p.todo_id == todo_id && p.reply_id == reply_id {
                 return true;
             }
         }

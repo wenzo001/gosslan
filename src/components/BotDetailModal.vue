@@ -232,7 +232,7 @@ async function remove() {
             v-model="editName"
             type="text"
             :maxlength="MAX_BOT_NAME_CHARS"
-            class="mt-1 h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-bg)] px-3 text-body text-[var(--gosslan-text)]"
+            class="gosslan-field mt-1 h-10 w-full px-3 text-body outline-none"
             :aria-label="t('bot.field.name')"
           />
           <CharCounter :text="editName" :max="MAX_BOT_NAME_CHARS" />
@@ -242,7 +242,7 @@ async function remove() {
           <input
             v-model="editServerUrl"
             type="url"
-            class="mt-1 h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-bg)] px-3 text-body text-[var(--gosslan-text)]"
+            class="gosslan-field mt-1 h-10 w-full px-3 text-body outline-none"
             :aria-label="t('bot.field.server')"
           />
         </label>

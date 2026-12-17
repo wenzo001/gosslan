@@ -592,8 +592,8 @@ async function confirmRemoveEndpointNow() {
         type="text"
         :aria-label="t('settings.network.routed.placeholder')"
         :placeholder="t('settings.network.routed.placeholder')"
-        class="h-9 min-w-0 flex-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1 text-body outline-none placeholder:text-[var(--gosslan-placeholder)] focus:border-[var(--gosslan-primary)]"
-        @keyup.enter="ime.enter(addEndpoint, $event)"
+        class="gosslan-field h-9 min-w-0 flex-1 px-3 py-1 text-body outline-none placeholder:text-[var(--gosslan-placeholder)]"
+        @keydown.enter="ime.enter(addEndpoint, $event)"
         @compositionstart="ime.onStart"
         @compositionend="ime.onEnd"
       />
@@ -640,8 +640,8 @@ async function confirmRemoveEndpointNow() {
         spellcheck="false"
         :aria-label="t('settings.network.relayServer.server')"
         :placeholder="t('settings.network.relayServer.serverPlaceholder')"
-        class="h-9 w-44 min-w-0 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1 text-right font-mono text-body outline-none placeholder:text-[var(--gosslan-placeholder)] focus:border-[var(--gosslan-primary)]"
-        @keyup.enter="ime.enter(saveRelayConfig, $event)"
+        class="gosslan-field h-9 w-44 min-w-0 px-3 py-1 text-right font-mono text-body outline-none placeholder:text-[var(--gosslan-placeholder)]"
+        @keydown.enter="ime.enter(saveRelayConfig, $event)"
         @compositionstart="ime.onStart"
         @compositionend="ime.onEnd"
       />
@@ -666,8 +666,8 @@ async function confirmRemoveEndpointNow() {
           spellcheck="false"
           :aria-label="t('settings.network.relayServer.token')"
           :placeholder="t('settings.network.relayServer.tokenPlaceholder')"
-          class="h-9 w-44 min-w-0 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1 text-right font-mono text-body outline-none placeholder:text-[var(--gosslan-placeholder)] focus:border-[var(--gosslan-primary)]"
-          @keyup.enter="ime.enter(saveRelayConfig, $event)"
+          class="gosslan-field h-9 w-44 min-w-0 px-3 py-1 text-right font-mono text-body outline-none placeholder:text-[var(--gosslan-placeholder)]"
+          @keydown.enter="ime.enter(saveRelayConfig, $event)"
           @compositionstart="ime.onStart"
           @compositionend="ime.onEnd"
         />

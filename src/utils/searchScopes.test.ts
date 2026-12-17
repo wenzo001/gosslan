@@ -210,20 +210,53 @@ test("通讯录：搜索结果只进下拉，列表本体不被替换（浏览�
 });
 
 test("搜索框能快速清除（清除按钮 + 焦点回到输入框）", () => {
+  // 2026-12-17：8 处搜索框收编为 SearchField；锚点从「会话列表内联 input」搬到共享组件 + 列表接线。
+  const fieldSrc = read("../components/ui/SearchField.vue");
   assert.match(
-    listSrc,
-    /v-if="keyword"[\s\S]{0,400}@click="clearSearchInput"/,
-    "会话列表的搜索框必须有清除按钮（有内容才出现）",
+    fieldSrc,
+    /v-if="props\.showClear && props\.modelValue"[\s\S]{0,500}@click="clear"/,
+    "统一搜索框必须有清除按钮（有内容才出现）",
   );
   assert.match(
-    listSrc,
-    /:aria-label="t\('search\.clear'\)"/,
+    fieldSrc,
+    /:aria-label="props\.clearLabel \|\| t\('search\.clear'\)"/,
     "清除按钮必须有 aria-label（图标按钮的可访问名）",
   );
   assert.match(
-    listSrc,
-    /function clearSearchInput\(\)[\s\S]{0,300}searchInput\.value\?\.focus\(\)/,
+    fieldSrc,
+    /function clear\(\) \{[^{}]*inputRef\.value\?\.focus\(\);/,
     "清空后焦点要回到输入框（可以立刻改一个词重搜）",
+  );
+  assert.match(listSrc, /<SearchField[\s\S]{0,1400}@clear="clearSearchInput"/, "会话列表搜索框必须接统一 SearchField 的清除事件");
+  assert.match(
+    listSrc,
+    /function clearSearchInput\(\)[\s\S]{0,300}searchField\.value\?\.focus\(\)/,
+    "列表侧清空同样要把焦点还给输入框",
+  );
+  // 反例自证：摘掉共享组件里那行 focus，上面的锚点必须找不到。
+  const noFocus = fieldSrc.replace(
+    /(function clear\(\) \{[^{}]*?)inputRef\.value\?\.focus\(\);/,
+    "$1",
+  );
+  assert.notEqual(noFocus, fieldSrc, "反例锚点没命中：SearchField.clear 的 focus 行变了");
+  assert.ok(!/function clear\(\) \{[^{}]*inputRef\.value\?\.focus\(\);/.test(noFocus), "摘掉 focus 后判据仍绿 ⇒ 锚点空转");
+});
+
+test("全局搜索入口兜底：收藏页 / 链接视图 / 移动端聊天页也能打开搜索页", () => {
+  assert.match(
+    layoutSrc,
+    /function focusSearch\(\)[\s\S]{0,900}pushRoute\(router, \{ name: "search" \}\)/,
+    "focusSearch 在左栏搜索框不可用时必须回退到 /search（否则收藏页/链接页/移动端聊天页按 ⌘K 无反应）",
+  );
+  assert.match(layoutSrc, /const listSearchVisible =/, "是否聚焦列表搜索框要有显式判据");
+  const stripped = layoutSrc.replace(
+    'if (route.name !== "search") void pushRoute(router, { name: "search" });',
+    "",
+  );
+  assert.notEqual(stripped, layoutSrc, "反例锚点没命中：focusSearch 的 /search 兜底行变了");
+  assert.ok(
+    !/function focusSearch\(\)[\s\S]{0,900}pushRoute\(router, \{ name: "search" \}\)/.test(stripped),
+    "摘掉兜底后判据仍绿 ⇒ 锚点空转",
   );
 });
 

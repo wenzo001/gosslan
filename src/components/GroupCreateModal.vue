@@ -89,8 +89,9 @@ async function create() {
       </div>
       <input
         v-model="name"
-        class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+        class="gosslan-field h-10 w-full px-3 py-1.5 text-body outline-none"
         :placeholder="t('group.namePlaceholder')"
+        :aria-label="t('group.name')"
         :maxlength="MAX_GROUP_NAME_CHARS"
         enterkeyhint="done"
         @keydown.enter="ime.enter(create, $event)"

@@ -92,7 +92,7 @@ function addCustom() {
     <template #trigger>
       <button
         type="button"
-        class="tap-safe relative flex h-10 w-full items-center gap-1 overflow-hidden rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 pr-8 text-left text-body ring-1 ring-[var(--gosslan-field-border)] transition hover:ring-[var(--gosslan-primary)]"
+        class="gosslan-field tap-safe relative flex h-10 w-full items-center gap-1 overflow-hidden px-3 pr-8 text-left text-body"
         :title="hint ?? label"
         :aria-label="hint ?? label"
       >
@@ -111,7 +111,7 @@ function addCustom() {
     </template>
 
     <template #readonly>
-      <div class="flex min-h-10 w-full flex-wrap items-center gap-1 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body ring-1 ring-[var(--gosslan-field-border)]">
+      <div class="gosslan-field flex min-h-10 w-full flex-wrap items-center gap-1 px-3 py-1.5 text-body">
         <template v-if="modelValue.length">
           <span
             v-for="tag in modelValue"
@@ -130,7 +130,7 @@ function addCustom() {
           v-model="input"
           :maxlength="TODO_TAG_MAX_LEN"
           :disabled="full"
-          class="tap-safe h-9 min-w-0 flex-1 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-field)] px-2 text-meta ring-1 ring-[var(--gosslan-field-border)] disabled:opacity-50"
+          class="gosslan-field gosslan-field--sm tap-safe h-9 min-w-0 flex-1 px-2 text-meta outline-none"
           :placeholder="t('todo.tagsInputPlaceholder')"
           @keydown.enter="ime.enter(addCustom, $event)"
           @compositionstart="ime.onStart"

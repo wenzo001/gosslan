@@ -1582,11 +1582,18 @@ pub struct TodoReplyPayload {
     /// 回复的目标回复（可选）：None = 直接回复任务；Some = 回复某条回复（平铺引用，不嵌套）
     #[serde(default)]
     pub parent_reply_id: Option<String>,
-    /// 回复正文
+    /// 回复正文（删除墓碑事件时为空串，由删除标记区分）
     pub text: String,
+    /// 删除墓碑：true = 作者删除自己这条回复（同 reply_id 再发一条事件，text 空）。
+    ///
+    /// 复用 `todo_reply` kind 而不新增线上 kind：旧端收到后 `parseTodoReply` 因空正文忽略它
+    /// （仍显示原回复，属于可接受的降级），新端折叠时按 (todo_id, reply_id) 与作者匹配隐藏原回复。
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 /// 校验一条任务回复载荷（发送侧挡畸形：缺任务/缺 id/空文本/超长都发不出去要当场说清楚）。
+/// 删除墓碑允许空正文（只要求 todo_id + reply_id）。
 pub fn parse_todo_reply_payload(content: &str) -> Result<TodoReplyPayload, String> {
     let p: TodoReplyPayload =
         serde_json::from_str(content).map_err(|e| format!("任务回复载荷解析失败：{e}"))?;
@@ -1595,6 +1602,9 @@ pub fn parse_todo_reply_payload(content: &str) -> Result<TodoReplyPayload, Strin
     }
     if p.reply_id.trim().is_empty() {
         return Err("回复缺少标识".to_string());
+    }
+    if p.deleted {
+        return Ok(p);
     }
     let text = p.text.trim();
     if text.is_empty() {

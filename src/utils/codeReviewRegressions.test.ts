@@ -44,13 +44,18 @@ test("MyTasks：移动端全屏时滚动区必须撑满而不是被 60vh 截断"
   assert.doesNotMatch(src, /class="gosslan-scroll max-h-\[60vh\]"/);
 });
 
-test("FavoritePanel：清除搜索按钮必须有输入框 ref 并在清空后回焦", () => {
+test("FavoritePanel：搜索框接统一 SearchField（清除后回焦由 SearchField 保证）", () => {
+  // 2026-12-17：收藏的左栏搜索收编到共享 SearchField —— 锚点从内联 input/clearKeyword 搬到「列表接线 + 组件清除回焦」。
   const src = read("src/components/FavoritePanel.vue");
-  assert.match(src, /const searchInput = ref<HTMLInputElement \| null>\(null\);/);
-  assert.match(src, /function clearKeyword\(\) \{[\s\S]*?keyword\.value = "";[\s\S]*?searchInput\.value\?\.focus\(\)/);
-  assert.match(src, /ref="searchInput"/);
-  assert.match(src, /@click="clearKeyword"/);
-  assert.doesNotMatch(src, /@click="keyword = ''"/);
+  const field = read("src/components/ui/SearchField.vue");
+  assert.match(src, /<SearchField[\s\S]{0,400}v-model="keyword"/);
+  assert.match(src, /:placeholder="t\('favorite\.searchPlaceholder'\)"/);
+  assert.doesNotMatch(src, /@click="keyword = ''"/, "又退回内联清空按钮了");
+  assert.match(field, /v-if="props\.showClear && props\.modelValue"[\s\S]{0,400}@click="clear"/);
+  assert.match(field, /function clear\(\) \{[^{}]*inputRef\.value\?\.focus\(\);/);
+  const gutted = src.replace("<SearchField", "<input");
+  assert.notEqual(gutted, src);
+  assert.throws(() => assert.match(gutted, /<SearchField[\s\S]{0,400}v-model="keyword"/), "回退到内联 input 必须被抓住");
 });
 
 test("ShareDirectory：历史搜索必须防抖后再发起 IPC", () => {

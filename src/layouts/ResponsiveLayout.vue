@@ -323,9 +323,40 @@ function openAppearanceSettings() {
   openSettings();
 }
 
-/** 标题栏「全局搜索」：复用既有快捷键动作，聚焦左栏搜索框（入口与 ⌘K 同一实现）。 */
+/**
+ * 左栏搜索框是否真的可见可聚焦（标题栏按钮 / ⌘K / 原生菜单搜索共用同一判据）。
+ */
+const listSearchVisible = computed(() =>
+  app.isMobile
+    ? (route.name === "chats" || route.name === "contacts") && !favoritesOpen.value && !isLinksView.value
+    : !favoritesOpen.value && !isLinksView.value,
+);
+
+/**
+ * 标题栏「全局搜索」/ ⌘K / 原生菜单搜索（入口与 ⌘K 同一实现）：
+ *   · 左栏搜索框可见时聚焦它（复用自己的列表搜索）；
+ *   · 收藏页、链接视图、移动端聊天页等左栏搜索框不存在/被 inert 的页面，
+ *     直接打开 /search 全局搜索页 —— 以前这里广播事件没人接，按了没反应。
+ */
+let focusSearchInAction = false;
 function focusSearch() {
-  emitAction(APP_ACTION.focusSearch);
+  if (listSearchVisible.value) {
+    // 来自 action 监听时不再回发 action（否则会自己 -> ConversationList -> 自己递归）；
+    // 由 ConversationList 自己的监听聚焦左栏搜索框。
+    if (!focusSearchInAction) emitAction(APP_ACTION.focusSearch);
+    return;
+  }
+  if (route.name !== "search") void pushRoute(router, { name: "search" });
+}
+
+/** APP_ACTION.focusSearch（⌘K / ⌘F / 原生菜单「搜索」）的兜底监听。 */
+function onFocusSearchAction() {
+  focusSearchInAction = true;
+  try {
+    focusSearch();
+  } finally {
+    focusSearchInAction = false;
+  }
 }
 
 function closeSettings() {
@@ -912,6 +943,7 @@ onMounted(() => {
   appActionScope.onDispose(onAction(APP_ACTION.openSettings, openSettings));
   appActionScope.onDispose(onAction(APP_ACTION.addFriend, onAddFriendAction));
   appActionScope.onDispose(onAction(APP_ACTION.openLogs, openLogs));
+  appActionScope.onDispose(onAction(APP_ACTION.focusSearch, onFocusSearchAction));
   // 原生菜单（仅 macOS）；非 macOS 平台该 Promise 仍会 resolve，只是收不到事件
   void bindMenuEvents().then((fns) => {
     for (const fn of fns) appActionScope.onDispose(fn);
@@ -1121,6 +1153,8 @@ const mobileOverlayTop = computed(() =>
         @open-requests="openRequests"
         @open-profile="openProfile"
         @search-history="openSearchHistory"
+        @open-chat="onOpenSearchHit"
+        @open-favorite="onOpenFavorite"
       />
     </aside>
 

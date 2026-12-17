@@ -1432,14 +1432,19 @@ export interface TodoReply {
   msgId: string;
 }
 
-/** 读一条 todo_reply；畸形/缺格返回 null（与 parseTodo 同口径）。 */
-export function parseTodoReply(rec: MessageRecord): TodoReply | null {
+/**
+ * 读一条 todo_reply 事件（包括删除墓碑：`deleted=true` 时正文为空）。
+ * 畸形/缺格返回 null（与 parseTodo 同口径）。
+ */
+export function parseTodoReplyEvent(rec: MessageRecord): (TodoReply & { deleted: boolean }) | null {
   if (rec.kind !== "todo_reply") return null;
   try {
     const p = rawOf(rec);
     if (typeof p.todo_id !== "string" || !p.todo_id) return null;
     if (typeof p.reply_id !== "string" || !p.reply_id) return null;
-    if (typeof p.text !== "string" || !p.text.trim()) return null;
+    const deleted = p.deleted === true;
+    const text = typeof p.text === "string" ? p.text : "";
+    if (!deleted && !text.trim()) return null;
     const parent =
       typeof p.parent_reply_id === "string" && p.parent_reply_id.trim()
         ? p.parent_reply_id
@@ -1448,15 +1453,29 @@ export function parseTodoReply(rec: MessageRecord): TodoReply | null {
       replyId: p.reply_id,
       todoId: p.todo_id,
       parentReplyId: parent,
-      text: p.text,
+      text,
       author: rec.sender_id,
       ts: rec.ts,
       seq: rec.seq,
       msgId: rec.msg_id,
+      deleted,
     };
   } catch {
     return null;
   }
+}
+
+/** 读一条可见回复；删除墓碑或畸形载荷返回 null。 */
+export function parseTodoReply(rec: MessageRecord): TodoReply | null {
+  const ev = parseTodoReplyEvent(rec);
+  if (!ev || ev.deleted) return null;
+  const { deleted: _deleted, ...reply } = ev;
+  return reply;
+}
+
+/** 这条记录是不是「删除回复」墓碑事件（通知闸门用：墓碑不弹通知）。 */
+export function isTodoReplyDeleteEvent(rec: MessageRecord): boolean {
+  return rec.kind === "todo_reply" && parseTodoReplyEvent(rec)?.deleted === true;
 }
 
 /**
@@ -1466,24 +1485,41 @@ export function parseTodoReply(rec: MessageRecord): TodoReply | null {
  * O(行数 × 记录数) —— 群里几十条任务、上千条事件时会在每次渲染里扫全表。
  * 单个任务的取数（详情）仍走 `foldTodoReplies`，它现在**委托**给这里 ⇒
  * "去重 / 平铺 / 正序"只有一份实现，不会两处排序口径漂移。
+ *
+ * 删除墓碑（`deleted=true`，同 reply_id 的后续事件）：只有与原作者一致的墓碑才生效
+ * （防别的成员伪造删除事件；消息 sender_id 由签名保证，载荷里不自报作者）；
+ * 墓碑先于原回复到达也照样生效（按 reply_id 收集墓碑作者集合，最后统一过滤）。
  */
 export function foldTodoRepliesByTodo(records: MessageRecord[]): Map<string, TodoReply[]> {
-  const byTodo = new Map<string, Map<string, TodoReply>>();
+  const buckets = new Map<
+    string,
+    { replies: Map<string, TodoReply>; deleted: Map<string, Set<string>> }
+  >();
   for (const rec of records) {
-    const r = parseTodoReply(rec);
-    if (!r) continue;
-    let bucket = byTodo.get(r.todoId);
+    const ev = parseTodoReplyEvent(rec);
+    if (!ev) continue;
+    let bucket = buckets.get(ev.todoId);
     if (!bucket) {
-      bucket = new Map();
-      byTodo.set(r.todoId, bucket);
+      bucket = { replies: new Map(), deleted: new Map() };
+      buckets.set(ev.todoId, bucket);
     }
-    if (!bucket.has(r.replyId)) bucket.set(r.replyId, r);
+    if (ev.deleted) {
+      const authors = bucket.deleted.get(ev.replyId) ?? new Set<string>();
+      authors.add(ev.author);
+      bucket.deleted.set(ev.replyId, authors);
+      continue;
+    }
+    const { deleted: _deleted, ...reply } = ev;
+    if (!bucket.replies.has(reply.replyId)) bucket.replies.set(reply.replyId, reply);
   }
   const out = new Map<string, TodoReply[]>();
-  for (const [todoId, bucket] of byTodo) {
+  for (const [todoId, bucket] of buckets) {
+    const visible = [...bucket.replies.values()].filter(
+      (r) => !bucket.deleted.get(r.replyId)?.has(r.author),
+    );
     out.set(
       todoId,
-      [...bucket.values()].sort((a, b) =>
+      visible.sort((a, b) =>
         a.seq !== b.seq ? a.seq - b.seq : a.msgId < b.msgId ? -1 : 1,
       ),
     );
@@ -1716,7 +1752,7 @@ function capTodoRows(rows: MessageRecord[]): MessageRecord[] {
   // `bounded.ts::trimOldest` 只接受 Map/Set；这里是按插入序的数组，等价地按池保留末尾。
   const defs: MessageRecord[] = [];
   const replies: MessageRecord[] = [];
-  for (const r of rows) (parseTodoReply(r) !== null ? replies : defs).push(r);
+  for (const r of rows) (parseTodoReplyEvent(r) !== null ? replies : defs).push(r);
   const keepDefs = defs.length > MAX_TODO_ROWS_PER_CONV ? defs.slice(-MAX_TODO_ROWS_PER_CONV) : defs;
   const keepReplies =
     replies.length > MAX_TODO_ROWS_PER_CONV ? replies.slice(-MAX_TODO_ROWS_PER_CONV) : replies;
@@ -1780,7 +1816,7 @@ export function mergeIncomingTodoRows(
 ): TodoRowsByConv {
   // 任务定义（todo/todo_update）与任务回复（todo_reply）都落这份源：看板折定义、详情折回复
   // （foldTodoReplies）。实时收到的回复若不进来，就要等整表重读才看得见 —— 与建卡同一份增量口。
-  const todo = incoming.filter((m) => parseTodo(m) !== null || parseTodoReply(m) !== null);
+  const todo = incoming.filter((m) => parseTodo(m) !== null || parseTodoReplyEvent(m) !== null);
   if (todo.length === 0) return rows;
   const next: TodoRowsByConv = { ...rows };
   let changed = false;

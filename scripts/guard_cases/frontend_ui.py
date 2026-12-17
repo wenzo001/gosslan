@@ -838,8 +838,8 @@ CASES: list[Case] = [
         "     全站六处容器里搜索面板那两处漏了）。注入 = 把 sender 菜单的 surface-float 摘掉；"
         "     2026-10-18 迁 Reka 后菜单内容改由 DropdownMenuContent 承载，锚点跟着新形状走。",
         file=ROOT / "src" / "components" / "search" / "ChatSearchDialog.vue",
-        injections=[('class="surface-float gosslan-menu z-[80]"\n          >\n            <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">',
-                     'class="gosslan-menu z-[80]"\n          >\n            <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">')],
+        injections=[('class="surface-float gosslan-menu z-[80]"\n            >\n              <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">',
+                     'class="gosslan-menu z-[80]"\n            >\n              <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">')],
         cmd=node_test("src/utils/designGuards.test.ts"),
         cwd=ROOT,
         expect_fail_hint="没有不透明底的自绘菜单",
@@ -1300,13 +1300,13 @@ CASES: list[Case] = [
         name="输入承载面边框又写回 border-transparent",
         why="2026-11-06 用户报「暗色 + 玻璃 + 浮动背景全开时看不到群管理输入框」。根因是"
         "输入面 `border-transparent` + 填充与背景只差 1.04（暗）/1.11（亮）—— 边界全靠填充，"
-        "特效一开就消失。本条把 `GroupMemberPanel.vue` 群名输入框的 `field-border` 换回"
-        "`border-transparent`（正是用户截图那一个框），必须由 ㊷ 判据点名并红；"
+        "特效一开就消失。本条把 `GroupMemberPanel.vue` 群名输入框（2026-12-17 起统一挂 `.gosslan-field`）"
+        "换成同时写 `border-transparent` + field 底（正是用户截图那一个框），必须由 ㊷ 判据点名并红；"
         "同时 `tokenContrast` 里 field-border 的 3.0 契约守着颜色不许被调回接近背景。",
         file=ROOT / "src" / "components" / "GroupMemberPanel.vue",
         injections=[(
-            "border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none",
-            "border border-transparent bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none",
+            "gosslan-field h-10 w-full px-3 py-1.5 text-body outline-none",
+            "gosslan-field border-transparent bg-[var(--gosslan-field)] h-10 w-full px-3 py-1.5 text-body outline-none",
         )],
         cmd=node_test("src/utils/designGuards.test.ts"),
         cwd=ROOT,
@@ -1393,24 +1393,24 @@ CASES: list[Case] = [
         "必须由 PC-01 判据点名并红。",
         file=ROOT / "src" / "components" / "search" / "ChatSearchDialog.vue",
         injections=[(
-            '            {{ senderName ?? t("search.sender") }}\n'
-            "          </button>\n"
-            "        </DropdownMenuTrigger>\n"
-            "        <DropdownMenuPortal>\n"
-            "          <DropdownMenuContent\n"
-            '            align="end"\n'
-            '            :side-offset="0"\n'
-            '            :collision-padding="POPOVER_EDGE"\n'
-            '            class="surface-float gosslan-menu z-[80]"',
-            '            {{ senderName ?? t("search.sender") }}\n'
-            "          </button>\n"
-            "        </DropdownMenuTrigger>\n"
-            "        <DropdownMenuPortal>\n"
-            "          <DropdownMenuContent\n"
-            '            align="end"\n'
-            '            :side-offset="0"\n'
-            '            :collision-padding="POPOVER_EDGE"\n'
-            '            class="surface-float gosslan-menu z-[80] max-h-64"',
+            '              {{ senderName ?? t("search.sender") }}\n'
+            "            </button>\n"
+            "          </DropdownMenuTrigger>\n"
+            "          <DropdownMenuPortal>\n"
+            "            <DropdownMenuContent\n"
+            '              align="end"\n'
+            '              :side-offset="0"\n'
+            '              :collision-padding="POPOVER_EDGE"\n'
+            '              class="surface-float gosslan-menu z-[80]"',
+            '              {{ senderName ?? t("search.sender") }}\n'
+            "            </button>\n"
+            "          </DropdownMenuTrigger>\n"
+            "          <DropdownMenuPortal>\n"
+            "            <DropdownMenuContent\n"
+            '              align="end"\n'
+            '              :side-offset="0"\n'
+            '              :collision-padding="POPOVER_EDGE"\n'
+            '              class="surface-float gosslan-menu z-[80] max-h-64"',
         )],
         cmd=node_test("src/utils/designGuards.test.ts"),
         cwd=ROOT,

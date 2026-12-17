@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import SearchField from "@/components/ui/SearchField.vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useEventListener } from "@vueuse/core";
 import { useVirtualizer } from "@tanstack/vue-virtual";
@@ -777,30 +778,15 @@ function close() {
       <span class="shrink-0 text-caption text-[var(--gosslan-text-2)]">{{ t("logs.mergeButton") }}</span>
       <SettingsToggle v-model="mergeDup" :label="t('logs.mergeButton')" />
       <!-- 过滤：字面包含匹配，命中处高亮。搜索框吃剩余宽度。 -->
-      <div class="ml-auto flex min-w-0 max-w-[260px] flex-1 items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-field)] px-2 ring-1 ring-[var(--gosslan-field-border)]">
-        <Icon name="search" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" />
-        <input
-          v-model="filter"
-          type="text"
-          :maxlength="MAX_LOG_FILTER_CHARS"
-          enterkeyhint="search"
-          autocapitalize="off"
-          autocorrect="off"
-          spellcheck="false"
-          class="min-w-0 flex-1 border-0 bg-transparent py-1 text-caption text-[var(--gosslan-text)] placeholder:text-[var(--gosslan-placeholder)]"
-          :placeholder="t('logs.filterPlaceholder')"
-          :aria-label="t('logs.filter')"
-        />
-        <button
-          v-if="trimmedFilter"
-          class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
-          :title="t('logs.filterClear')"
-          :aria-label="t('logs.filterClear')"
-          @click="filter = ''"
-        >
-          <Icon name="x" class="h-3.5 w-3.5" />
-        </button>
-      </div>
+      <SearchField
+        v-model="filter"
+        class="ml-auto max-w-[280px] flex-1"
+        size="sm"
+        :maxlength="MAX_LOG_FILTER_CHARS"
+        :placeholder="t('logs.filterPlaceholder')"
+        :aria-label="t('logs.filter')"
+        :clear-label="t('logs.filterClear')"
+      />
     </div>
 
     <!-- 日志区：宽窗（≥ Tailwind md）右侧常驻详情面板；窄窗退回画板的底部详情条。 -->
@@ -999,31 +985,18 @@ function close() {
       </div>
 
       <div class="flex shrink-0 items-center gap-2 border-b border-[var(--gosslan-divider)] px-3 py-1.5">
-        <Icon name="search" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" />
-        <input
+        <SearchField
           v-model="filter"
-          type="text"
+          class="min-w-0 flex-1"
+          size="sm"
           :maxlength="MAX_LOG_FILTER_CHARS"
-          enterkeyhint="search"
-          autocapitalize="off"
-          autocorrect="off"
-          spellcheck="false"
-          class="min-w-0 flex-1 rounded-[var(--gosslan-radius-sm)] border border-transparent bg-transparent text-body placeholder:text-[var(--gosslan-placeholder)] outline-none transition focus:border-transparent"
           :placeholder="t('logs.filterPlaceholder')"
           :aria-label="t('logs.filter')"
+          :clear-label="t('logs.filterClear')"
         />
         <span v-if="trimmedFilter" class="shrink-0 text-meta text-[var(--gosslan-text-2)]">
           {{ t("logs.filterCount", { n: mergedRows.length, total: logs.length }) }}
         </span>
-        <button
-          v-if="trimmedFilter"
-          class="tap-safe flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
-          :title="t('logs.filterClear')"
-          :aria-label="t('logs.filterClear')"
-          @click="filter = ''"
-        >
-          <Icon name="x" class="h-3.5 w-3.5" />
-        </button>
       </div>
 
       <div class="relative min-h-0 min-w-0 flex-1">

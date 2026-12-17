@@ -81,6 +81,7 @@ import type { IconName } from "@/components/ui/iconRegistry";
 import { TODO_CUSTOM_ICON_NAMES } from "@/utils/todoCustomIcons";
 import { errorText } from "@/composables/useErrorText";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
+import { useAutoGrowTextarea } from "@/composables/useAutoGrowTextarea";
 import { useCopyToast } from "@/composables/useCopyToast";
 import { api } from "@/api";
 import { useExclusivePopup } from "@/composables/useExclusivePopup";
@@ -1163,6 +1164,15 @@ async function sendDetailReply(
     ack(false); // 失败保留草稿，用户不用重打一遍
   }
 }
+async function deleteDetailReply(replyId: string) {
+  if (!detailItem.value || !props.groupId) return;
+  try {
+    await chat.deleteTodoReply(props.groupId, detailItem.value.todoId, replyId);
+    app.toast(t("todo.replyDeleted"), "success");
+  } catch (e) {
+    app.toastError(e, t("todo.replyDeleteFail"));
+  }
+}
 /** 跳到关联任务详情（来源或被关联）：复用 focusTodo 的筛选切换 + 定位。 */
 function openLinkedTodo(todoId: string) {
   focusTodo(todoId, "detail");
@@ -2006,12 +2016,10 @@ function unsubscribeImageDrop() {
  * 补回上下边框（scrollHeight 不含边框）：不补的话长文末尾会被 2px 边框挤出一条内层滚动条。
  */
 const draftDescEl = ref<HTMLTextAreaElement | null>(null);
-function fitDraftDesc() {
-  const el = draftDescEl.value;
-  if (!el) return;
-  el.style.height = "auto";
-  el.style.height = `${el.scrollHeight + (el.offsetHeight - el.clientHeight)}px`;
-}
+// 描述框沿用既有约定：不限高、永不出内部滚动（整页只剩弹窗内容区一层滚动）。
+useAutoGrowTextarea(draftDescEl, () => draft.value?.description, { minRows: 6, maxRows: Number.POSITIVE_INFINITY });
+const actionNoteEl = ref<HTMLTextAreaElement | null>(null);
+useAutoGrowTextarea(actionNoteEl, () => actionPrompt.value?.note, { minRows: 3, maxRows: 6 });
 
 // 草稿弹窗开/关：接上 / 退订粘贴与拖入（**Android 两者都不订阅**；按平台判，不按视口宽度）。
 watch(
@@ -2020,12 +2028,6 @@ watch(
     // 每次开关表单都回到"没点亮"的那一句提示（上一次草稿的状态不该留下）
     pasteArmed.value = false;
     imageDragOver.value = false;
-    if (open) {
-      window.addEventListener("resize", fitDraftDesc);
-      void nextTick(fitDraftDesc);
-    } else {
-      window.removeEventListener("resize", fitDraftDesc);
-    }
     if (isAndroid) return;
     if (open) {
       document.addEventListener("paste", onDocPaste);
@@ -2038,7 +2040,6 @@ watch(
 );
 onBeforeUnmount(() => {
   document.removeEventListener("paste", onDocPaste);
-  window.removeEventListener("resize", fitDraftDesc);
   unsubscribeImageDrop();
 });
 function removeImage(idx: number) {
@@ -3190,6 +3191,7 @@ onBeforeUnmount(() => {
             @tags="(tags: string[]) => detailItem && setTagsFor(detailItem, tags)"
             @claim="detailItem && claim(detailItem)"
             @reply="(text, parentReplyId, ack) => sendDetailReply(text, parentReplyId, ack)"
+            @delete-reply="deleteDetailReply"
             @open-linked="openLinkedTodo"
             @create-linked="createLinkedFromDetail"
           />
@@ -3252,6 +3254,7 @@ onBeforeUnmount(() => {
     @tags="(tags: string[]) => detailItem && setTagsFor(detailItem, tags)"
     @claim="detailItem && claim(detailItem)"
     @reply="(text, parentReplyId, ack) => sendDetailReply(text, parentReplyId, ack)"
+    @delete-reply="deleteDetailReply"
     @open-linked="openLinkedTodo"
     @create-linked="createLinkedFromDetail"
     @archive="detailItem && archiveTodo(detailItem)"
@@ -3281,8 +3284,9 @@ onBeforeUnmount(() => {
           v-model="draft.title"
           :maxlength="MAX_TODO_TITLE_CHARS"
           :disabled="!draftCanEditTitle"
-          class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none transition focus:border-[var(--gosslan-primary)] disabled:opacity-60"
+          class="gosslan-field h-10 w-full px-3 py-1.5 text-body outline-none disabled:opacity-60"
           :placeholder="t('todo.titlePlaceholder')"
+          :aria-label="t('todo.titleLabel')"
           @keydown.enter="ime.enter(saveDraft, $event)"
           @compositionstart="ime.onStart"
           @compositionend="ime.onEnd"
@@ -3450,9 +3454,10 @@ onBeforeUnmount(() => {
           v-model="draft.description"
           :maxlength="MAX_TODO_DESC_CHARS"
           rows="6"
-          class="min-h-[8.5rem] w-full resize-none overflow-y-hidden rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+          class="gosslan-field min-h-[8.5rem] w-full resize-none px-3 py-2 text-body outline-none"
           :placeholder="t('todo.descriptionPlaceholder')"
-          @input="fitDraftDesc"
+          :aria-label="t('todo.descriptionLabel')"
+          aria-keyshortcuts="Meta+Enter Control+Enter"
           @keydown.meta.enter.prevent="ime.enter(saveDraft, $event)"
           @keydown.ctrl.enter.prevent="ime.enter(saveDraft, $event)"
           @compositionstart="ime.onStart"
@@ -3588,14 +3593,20 @@ onBeforeUnmount(() => {
           >{{ t("todo.actionRequired") }}</span>
         </div>
         <textarea
+          ref="actionNoteEl"
           v-model="actionPrompt.note"
           rows="3"
           :maxlength="MAX_TODO_NOTE_CHARS"
           :aria-label="t(actionReasonLabelKey)"
           :aria-required="actionReasonRequired"
+          aria-keyshortcuts="Meta+Enter Control+Enter"
           :disabled="actionBusy"
-          class="w-full resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-2 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+          class="gosslan-field w-full resize-none px-3 py-2 text-body outline-none"
           :placeholder="t(actionReasonPlaceholderKey)"
+          @keydown.meta.enter.prevent="ime.enter(confirmActionPrompt, $event)"
+          @keydown.ctrl.enter.prevent="ime.enter(confirmActionPrompt, $event)"
+          @compositionstart="ime.onStart"
+          @compositionend="ime.onEnd"
         ></textarea>
         <div class="mt-1 flex justify-end">
           <CharCounter :text="actionPrompt.note" :max="MAX_TODO_NOTE_CHARS" />
@@ -3612,6 +3623,7 @@ onBeforeUnmount(() => {
             (actionPrompt.action === 'change_due' &&
               actionPrompt.dueAt === (actionPrompt.todo.dueAt ?? ''))
           "
+          :title="t('common.submitShortcut')"
           @click="confirmActionPrompt"
         >
           {{ t(actionConfirmKey) }}

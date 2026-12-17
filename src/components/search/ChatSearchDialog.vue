@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import SearchField from "@/components/ui/SearchField.vue";
+import SegmentedControl from "@/components/ui/SegmentedControl.vue";
+import Spinner from "@/components/ui/Spinner.vue";
 /**
  * 「搜索聊天记录」结果页（用户需求 2026-09-12 晚）：
  * 「搜索并点击回车后，弹出一个框。样式参考微信，但配色/圆角按本项目的约束标准。」
@@ -34,6 +37,7 @@ import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
 import { clearSearchKeyword } from "@/composables/useSearchKeyword";
+import { addRecentSearch, useRecentSearches } from "@/composables/useRecentSearches";
 import { currentLocale, t } from "@/i18n";
 import BaseModal from "@/components/BaseModal.vue";
 import MessageAvatar from "@/components/message/MessageAvatar.vue";
@@ -114,6 +118,13 @@ const keyword = ref("");
 const debouncedKeyword = ref("");
 const activeConvId = ref<string | null>(null);
 
+/** 最近搜索（本机最多 8 条，可清空）；空关键词时在左栏初始态展示。 */
+const { recentSearches, removeRecentSearch, clearRecentSearches } = useRecentSearches();
+
+/** 结果范围：默认「全部」（宽范围），用户可收窄到某一类（Apple Scope bar）。 */
+type SearchScope = "all" | "messages" | "people" | "favorites" | "todos";
+const scope = ref<SearchScope>("all");
+
 /** 筛选条件。筛选项与日期都走后端（命中总数必须按当前筛选算，不能只筛已加载的那几条）。 */
 const senderFilter = ref<string | null>(null);
 const datePreset = ref<SearchDatePreset>("all");
@@ -125,10 +136,15 @@ const dateMenuOpen = ref(false);
  * 否则一旦选了某个人，候选里就只剩他自己，用户无法切换（这是设计，不是漏考虑）。
  */
 const senderOptions = ref<SenderOption[]>([]);
+/** 已选发送人的显示名：关键词变了、候选项暂时没回来时仍能正确显示筛选条件。 */
+const senderChosenName = ref<string | null>(null);
 
 /** 「发送人」按钮上的文字：未筛选显示"发送人"，已筛选显示那个人的名字。 */
 const senderName = computed(
-  () => senderOptions.value.find((o) => o.id === senderFilter.value)?.name ?? null,
+  () =>
+    senderChosenName.value ??
+    senderOptions.value.find((o) => o.id === senderFilter.value)?.name ??
+    null,
 );
 
 /**
@@ -158,6 +174,30 @@ const searchQuery = useQuery(
   })),
 );
 
+/**
+ * 发送人候选项的 facet 查询：只在已选发送人时才启用，始终按「不带发送人筛选」取。
+ * 否则选了发送人再改关键词，菜单里会一直留着旧关键词的发送人和计数。
+ */
+const senderFacetParams = computed<ChatSearchParams>(() => ({
+  keyword: debouncedKeyword.value,
+  senderId: null,
+  preset: datePreset.value,
+}));
+const senderFacetQuery = useQuery(
+  computed(() => ({
+    ...chatSearchQueryOptions(senderFacetParams.value, (p) => {
+      const range = dateRangeFor(p.preset);
+      return api.searchChatHistory({
+        keyword: p.keyword,
+        senderId: p.senderId,
+        sinceMs: range.sinceMs,
+        untilMs: range.untilMs,
+      });
+    }),
+    enabled: props.open && !!debouncedKeyword.value && senderFilter.value !== null,
+  })),
+);
+
 /** 渲染用的结果：关着 / 关键词空 / 检索失败都不铺旧数据（旧实现失败时会清空 groups）。 */
 const groups = computed<ChatSearchGroup[]>(() => {
   if (!props.open || !keyword.value.trim() || !debouncedKeyword.value) return [];
@@ -182,10 +222,11 @@ const searchContext = computed<GlobalSearchContext>(() => ({
   groupTodoRows: chat.groupTodoRows,
 }));
 
-/** 本次关键词下全部本地命中（按 provider 顺序拼接，供各分区取自己那份）。 */
+/** 本次关键词下全部本地命中（按 provider 顺序拼接，供各分区取自己那份）。
+ *  跟消息检索共用同一个防抖关键词：连打时本地分区不再每个字符重算，两边刷新节奏一致。 */
 const globalHits = computed<GlobalSearchHit[]>(() => {
-  if (!props.open || !keyword.value.trim()) return [];
-  return runGlobalSearch(searchContext.value, keyword.value);
+  if (!props.open || !debouncedKeyword.value.trim()) return [];
+  return runGlobalSearch(searchContext.value, debouncedKeyword.value);
 });
 
 /**
@@ -235,6 +276,7 @@ function peopleKindLabel(kind: PeopleHit["kind"]): string {
  * 点人名结果：直接开对应会话（msgId 留空 = 只进会话，复用现成跳转链）。
  */
 function openPerson(hit: PeopleHit) {
+  addRecentSearch(keyword.value.trim());
   emit("open-conversation", { convId: hit.convId, msgId: "" });
   // 搜索"用完了"：左栏搜索框里的词要清掉（用户 2026-11-20：「搜索界面关掉之后，
   // 聊天界面搜索框里的搜索词应该是清掉的」——留着会让人以为还在搜这个）。
@@ -264,6 +306,7 @@ const favoriteHits = computed<FavoriteHit[]>(() =>
 
 /** 点收藏结果：进收藏详情页（父组件 router.replace 到 /favorites/:id，弹窗随导航关闭）。 */
 function openFavorite(favId: string) {
+  addRecentSearch(keyword.value.trim());
   emit("open-favorite", favId);
   clearSearchKeyword();
   if (!props.routeDriven) emit("close");
@@ -292,6 +335,7 @@ const todoHits = computed<TodoHit[]>(() =>
 
 /** 点任务命中：进该任务所在群并定位到这一条（与点消息命中同一条跳转路径）。 */
 function openTodo(hit: TodoHit) {
+  addRecentSearch(keyword.value.trim());
   emit("open-conversation", { convId: hit.convId, msgId: hit.msgId });
   clearSearchKeyword();
   if (!props.routeDriven) emit("close");
@@ -337,7 +381,93 @@ function stepHit(d: number) {
     ?.scrollIntoView({ block: "nearest" });
 }
 const total = computed(() => totalHits(groups.value));
-const inputRef = ref<HTMLInputElement | null>(null);
+const searchFieldRef = ref<InstanceType<typeof SearchField> | null>(null);
+
+/** 当前展示的数据对应的关键词：占位旧数据期间不把新词和旧计数拼在一起。 */
+const resultKeyword = computed(() => searched.value || keyword.value.trim());
+/** 本地分区（人/收藏/任务）命中的关键词：它们跟 `debouncedKeyword` 走，不等消息检索返回。 */
+const localKeyword = computed(() => debouncedKeyword.value.trim());
+
+/** 范围分段的计数徽标（超过 99 用 99+，移动端不把分段控件撑爆）。 */
+function badgeText(n: number): string | undefined {
+  if (n <= 0) return undefined;
+  return n > 99 ? "99+" : String(n);
+}
+const scopeOptions = computed(() => [
+  { value: "all", label: t("search.scope.all") },
+  { value: "messages", label: t("search.scope.messages"), badge: badgeText(total.value) },
+  { value: "people", label: t("search.scope.people"), badge: badgeText(peopleHits.value.length) },
+  { value: "favorites", label: t("search.scope.favorites"), badge: badgeText(favoriteHits.value.length) },
+  { value: "todos", label: t("search.scope.todos"), badge: badgeText(todoHits.value.length) },
+]);
+const showMessagePane = computed(() => scope.value === "all" || scope.value === "messages");
+const showFilters = computed(() => scope.value === "all" || scope.value === "messages");
+const hasLocalHits = computed(
+  () => peopleHits.value.length + favoriteHits.value.length + todoHits.value.length > 0,
+);
+const hasAnyResults = computed(() => hasLocalHits.value || groups.value.length > 0);
+const emptyTitle = computed(() => {
+  if (!keyword.value.trim() || searching.value || searchError.value) return "";
+  if (scope.value === "messages") return groups.value.length ? "" : t('search.empty');
+  if (scope.value === "people") return peopleHits.value.length ? "" : t('search.emptyAll');
+  if (scope.value === "favorites") return favoriteHits.value.length ? "" : t('search.emptyAll');
+  if (scope.value === "todos") return todoHits.value.length ? "" : t('search.emptyAll');
+  return hasAnyResults.value ? "" : t('search.emptyAll');
+});
+
+/** 读屏播报：搜索中 / 结果数（常驻 live region，不随 v-if 挂载）。 */
+const statusText = computed(() => {
+  if (!keyword.value.trim()) return "";
+  if (searching.value) return t("search.searching");
+  if (searchError.value) return t("search.fail");
+  return t("search.statusResults", {
+    n: total.value + peopleHits.value.length + favoriteHits.value.length + todoHits.value.length,
+  });
+});
+
+/** 本地命中按当前范围拼成可键盘遍历的扁平列表（默认全部优先走消息的两栏键盘模型）。 */
+const localRows = computed<Array<() => void>>(() => {
+  const rows: Array<() => void> = [];
+  if (scope.value === "all" || scope.value === "people") {
+    for (const p of peopleHits.value) rows.push(() => openPerson(p));
+  }
+  if (scope.value === "all" || scope.value === "favorites") {
+    for (const f of favoriteHits.value) rows.push(() => openFavorite(f.id));
+  }
+  if (scope.value === "all" || scope.value === "todos") {
+    for (const td of todoHits.value) rows.push(() => openTodo(td));
+  }
+  return rows;
+});
+const localNavMode = computed(
+  () =>
+    scope.value === "people" ||
+    scope.value === "favorites" ||
+    scope.value === "todos" ||
+    (scope.value === "all" && groups.value.length === 0),
+);
+const localActive = ref(-1);
+/** 各分区的本地行在扁平列表里的起始下标（用于高亮与滚动定位）。 */
+function localOffset(which: "people" | "favorites" | "todos"): number {
+  if (scope.value !== "all" || which === "people") return 0;
+  if (which === "favorites") return peopleHits.value.length;
+  return peopleHits.value.length + favoriteHits.value.length;
+}
+function stepLocal(d: number) {
+  const n = localRows.value.length;
+  if (!n) return;
+  const base = localActive.value < 0 ? (d > 0 ? -1 : n) : localActive.value;
+  localActive.value = Math.max(0, Math.min(n - 1, base + d));
+  listRef.value
+    ?.querySelector(`[data-local-row="${localActive.value}"]`)
+    ?.scrollIntoView({ block: "nearest" });
+}
+watch([scope, debouncedKeyword], () => {
+  localActive.value = -1;
+});
+watch(() => activeGroup.value?.conv_id, () => {
+  activeIdx.value = 0;
+});
 
 /** 正在做打开时的状态复位：这期间 keyword watcher 不该再排防抖。 */
 const opening = ref(false);
@@ -365,10 +495,22 @@ watch(
   { immediate: true },
 );
 
+/** 已选发送人时：发送人候选项从「不带发送人筛选」的 facet 结果刷新（避免旧关键词的名单残留）。 */
+watch(
+  () => [senderFacetQuery.data.value, senderFacetQuery.isPlaceholderData.value, senderFacetQuery.status.value] as const,
+  ([data, isPlaceholder, status]) => {
+    if (!props.open || senderFilter.value === null) return;
+    if (status !== "success" || isPlaceholder || !data) return;
+    senderOptions.value = senderOptionsFrom(data);
+  },
+  { immediate: true },
+);
+
 /** 立即检索（回车 / 重试）：已出结果的关键词也要重扫一次（原语义保留）。 */
 function forceSearch() {
   const kw = keyword.value.trim();
   if (!kw) return;
+  addRecentSearch(kw);
   pushKeyword.cancel();
   syncKeywordToRoute();
   if (debouncedKeyword.value !== kw) {
@@ -378,15 +520,51 @@ function forceSearch() {
   void searchQuery.refetch();
 }
 
-/** 回车：关键词已经落成结果 ⇒ 打开高亮那一条；还没搜过 ⇒ 立刻重搜。 */
+/** 回车：按当前范围走 —— 本地范围打开本地高亮/第一条；消息范围打开高亮命中；否则立刻重搜。 */
 function onEnter(e: KeyboardEvent) {
   if (ime.isIme(e)) return;
   const kw = keyword.value.trim();
-  if (searched.value === kw && activeGroup.value?.messages.length) {
+  if (!kw) return;
+  // 本地命中跟已防抖关键词走：刚敲完还没落防抖时，不能把上一轮的行当成本次结果打开。
+  const fresh = debouncedKeyword.value.trim() === kw;
+  if (localNavMode.value) {
+    if (fresh && localRows.value.length) {
+      e.preventDefault();
+      localRows.value[localActive.value >= 0 ? localActive.value : 0]();
+      return;
+    }
+    forceSearch();
+    return;
+  }
+  if (showMessagePane.value && fresh && searched.value === kw && activeGroup.value?.messages.length) {
+    e.preventDefault();
     openHit(activeIdx.value);
     return;
   }
   forceSearch();
+}
+
+/** 方向键：↑↓ 走当前范围内的结果；←→ 留给单行输入框移动光标（不抢用户改错字的键）。 */
+function onSearchNavigate(dir: "up" | "down" | "left" | "right", e: KeyboardEvent) {
+  if (dir === "left" || dir === "right") return;
+  const delta = dir === "up" ? -1 : 1;
+  if (localNavMode.value && localRows.value.length) {
+    e.preventDefault();
+    stepLocal(delta);
+    return;
+  }
+  if (showMessagePane.value) {
+    e.preventDefault();
+    stepHit(delta);
+  }
+}
+
+/** Esc：有关键词时先清关键词（保留弹窗）；再按一次才由 BaseModal 关闭。 */
+function onSearchEscape(e: KeyboardEvent) {
+  if (!keyword.value) return;
+  e.preventDefault();
+  e.stopPropagation();
+  keyword.value = "";
 }
 
 /**
@@ -400,6 +578,7 @@ function openHit(idx: number) {
   if (!target) return;
   // 鼠标点的那一行也同步成键盘高亮，免得弹窗还没关时视觉焦点停在上一次的位置。
   activeIdx.value = Math.max(0, Math.min((activeGroup.value?.messages.length ?? 1) - 1, idx));
+  addRecentSearch(keyword.value.trim());
   emit("open-conversation", target);
   // 同 openPerson：用完搜索就收工，左栏搜索框的词清掉。
   clearSearchKeyword();
@@ -430,6 +609,7 @@ watch(keyword, () => {
     searched.value = "";
     activeConvId.value = null;
     activeIdx.value = 0;
+    localActive.value = -1;
     syncKeywordToRoute();
     return;
   }
@@ -452,10 +632,13 @@ watch(
       keyword.value = next;
       debouncedKeyword.value = next;
       senderFilter.value = null;
+      senderChosenName.value = null;
       datePreset.value = "all";
+      scope.value = "all";
       senderOptions.value = [];
       activeConvId.value = null;
       activeIdx.value = 0;
+      localActive.value = -1;
       searched.value = "";
       pushKeyword.cancel();
     } finally {
@@ -475,10 +658,13 @@ watch(
       keyword.value = "";
       debouncedKeyword.value = "";
       senderFilter.value = null;
+      senderChosenName.value = null;
       datePreset.value = "all";
+      scope.value = "all";
       senderOptions.value = [];
       activeConvId.value = null;
       activeIdx.value = 0;
+      localActive.value = -1;
       searched.value = "";
       senderMenuOpen.value = false;
       dateMenuOpen.value = false;
@@ -491,17 +677,20 @@ watch(
     try {
       keyword.value = (props.initialKeyword ?? "").trim();
       senderFilter.value = null;
+      senderChosenName.value = null;
       datePreset.value = "all";
+      scope.value = "all";
       debouncedKeyword.value = keyword.value;
       senderOptions.value = [];
       activeConvId.value = null;
       activeIdx.value = 0;
+      localActive.value = -1;
       searched.value = "";
       await nextTick();
     } finally {
       opening.value = false;
     }
-    inputRef.value?.focus();
+    searchFieldRef.value?.focus();
     // 新 A：收藏可能还没加载过（用户从没进过收藏页）⇒ 全局搜收藏前先拉一次。
     // 只在空表时拉，避免覆盖已有缓存 / 探针夹具种的数据；失败静默（搜索照常，只是没收藏命中）。
     if (chat.favorites.length === 0) void chat.refreshFavorites().catch(() => {});
@@ -511,14 +700,36 @@ watch(
   },
 );
 
-function chooseSender(id: string | null) {
+function chooseSender(id: string | null, name?: string) {
   senderMenuOpen.value = false;
-  senderFilter.value = id;
+  // 再点一次当前已选项 = 取消筛选（不用绕回「全部发送人」）
+  const next = id !== null && senderFilter.value === id ? null : id;
+  senderFilter.value = next;
+  senderChosenName.value = next
+    ? (name ?? senderOptions.value.find((o) => o.id === next)?.name ?? null)
+    : null;
 }
 
 function choosePreset(p: SearchDatePreset) {
   dateMenuOpen.value = false;
-  datePreset.value = p;
+  datePreset.value = datePreset.value === p && p !== "all" ? "all" : p;
+}
+
+/** 清空发送人/日期筛选（保留关键词与范围）。 */
+function clearFilters() {
+  senderFilter.value = null;
+  senderChosenName.value = null;
+  datePreset.value = "all";
+}
+
+/** 点最近搜索：填回关键词并立即检索。 */
+function runRecent(kw: string) {
+  keyword.value = kw;
+  forceSearch();
+}
+
+function setScope(v: string) {
+  scope.value = v as SearchScope;
 }
 
 /** 两个筛选菜单互斥：打开一个就收起另一个（旧实现是在按钮的 @click 里手写）。 */
@@ -538,6 +749,7 @@ function onDateOpen(open: boolean) {
 function enterChat() {
   const g = activeGroup.value;
   if (!g) return;
+  addRecentSearch(keyword.value.trim());
   emit("open-conversation", { convId: g.conv_id, msgId: "" });
   clearSearchKeyword();
   if (!props.routeDriven) emit("close");
@@ -562,196 +774,174 @@ function showSender(group: ChatSearchGroup): boolean {
     @close="emit('close')"
   >
     <div class="flex min-h-0 flex-1 flex-col" :class="app.isMobile ? 'px-[var(--gosslan-scroll-inset)]' : ''">
+    <!-- 读屏状态播报（常驻节点，不挂 v-if） -->
+    <p class="sr-only" role="status" aria-live="polite">{{ statusText }}</p>
+
     <!-- 搜索框 + 筛选 -->
-    <div class="flex shrink-0 items-center gap-2">
-      <div
-        class="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 transition"
-      >
-        <Icon name="search" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
-        <input
-          ref="inputRef"
-          v-model="keyword"
-          :maxlength="MAX_SEARCH_KEYWORD_CHARS"
-          enterkeyhint="search"
-          autocomplete="off"
-          autocorrect="off"
-          autocapitalize="off"
-          spellcheck="false"
-          :placeholder="t('search.placeholder')"
-          :aria-label="t('search.placeholder')"
-          class="w-full bg-transparent text-body placeholder:text-[var(--gosslan-placeholder)] outline-none focus:border-transparent"
-          @keydown.enter.prevent="onEnter"
-          @keydown.down.prevent="stepHit(1)"
-          @keydown.up.prevent="stepHit(-1)"
-          @compositionstart="ime.onStart"
-          @compositionend="ime.onEnd"
-        />
-        <button
-          v-if="keyword"
-          class="tap-safe flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--gosslan-border)] text-[var(--gosslan-panel)]"
-          :title="t('search.clear')" :aria-label="t('search.clear')"
-          @click="keyword = ''"
-        >
-          <Icon name="x" class="h-3 w-3" />
-        </button>
-      </div>
+    <div class="flex shrink-0 flex-wrap items-center gap-2" role="search">
+      <SearchField
+        ref="searchFieldRef"
+        v-model="keyword"
+        class="min-w-[160px] flex-1"
+        :maxlength="MAX_SEARCH_KEYWORD_CHARS"
+        :placeholder="t('search.placeholder')"
+        :aria-label="t('search.placeholder')"
+        aria-controls="search-results"
+        @enter="onEnter"
+        @navigate="onSearchNavigate"
+        @escape="onSearchEscape"
+      />
 
       <!-- 发送人 / 日期：与微信同位置、同语义（点开一个小菜单选，不做日历控件）。
-           菜单的开关/键盘/点外部由 Reka DropdownMenu 承担；两个筛选互斥，靠 onSenderOpen/onDateOpen。 -->
-      <DropdownMenuRoot :open="senderMenuOpen" :modal="false" @update:open="onSenderOpen">
-        <DropdownMenuTrigger as-child>
-          <button
-            class="gosslan-filter-chip"
-            :class="senderFilter ? 'gosslan-filter-chip--on' : ''"
-          >
-            {{ senderName ?? t("search.sender") }}
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuPortal>
-          <DropdownMenuContent
-            align="end"
-            :side-offset="0"
-            :collision-padding="POPOVER_EDGE"
-            class="surface-float gosslan-menu z-[80]"
-          >
-            <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">
-              {{ t("search.sender.all") }}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              v-for="o in senderOptions"
-              :key="o.id"
-              class="gosslan-menu-item"
-              @select="chooseSender(o.id)"
+           菜单的开关/键盘/点外部由 Reka DropdownMenu 承担；两个筛选互斥，靠 onSenderOpen/onDateOpen。
+           仅消息范围显示（联系人/收藏/任务不受消息筛选影响）。 -->
+      <template v-if="showFilters">
+        <DropdownMenuRoot :open="senderMenuOpen" :modal="false" @update:open="onSenderOpen">
+          <DropdownMenuTrigger as-child>
+            <button
+              class="gosslan-filter-chip"
+              :class="senderFilter ? 'gosslan-filter-chip--on' : ''"
             >
-              <span class="min-w-0 flex-1 truncate" :title="o.name">{{ o.name }}</span>
-              <span class="text-[var(--gosslan-text-2)]">{{ o.count }}</span>
-            </DropdownMenuItem>
-            <div v-if="!senderOptions.length" class="gosslan-menu-hint">{{ t("search.sender.empty") }}</div>
-          </DropdownMenuContent>
-        </DropdownMenuPortal>
-      </DropdownMenuRoot>
+              <Icon v-if="senderFilter" name="check" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {{ senderName ?? t("search.sender") }}
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuPortal>
+            <DropdownMenuContent
+              align="end"
+              :side-offset="0"
+              :collision-padding="POPOVER_EDGE"
+              class="surface-float gosslan-menu z-[80]"
+            >
+              <DropdownMenuItem class="gosslan-menu-item" @select="chooseSender(null)">
+                <Icon v-if="senderFilter === null" name="check" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span v-else class="h-3.5 w-3.5 shrink-0" aria-hidden="true"></span>
+                {{ t("search.sender.all") }}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                v-for="o in senderOptions"
+                :key="o.id"
+                class="gosslan-menu-item"
+                @select="chooseSender(o.id, o.name)"
+              >
+                <Icon v-if="senderFilter === o.id" name="check" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span v-else class="h-3.5 w-3.5 shrink-0" aria-hidden="true"></span>
+                <span class="min-w-0 flex-1 truncate" :title="o.name">{{ o.name }}</span>
+                <span class="text-[var(--gosslan-text-2)]">{{ o.count }}</span>
+              </DropdownMenuItem>
+              <div v-if="!senderOptions.length" class="gosslan-menu-hint">{{ t("search.sender.empty") }}</div>
+            </DropdownMenuContent>
+          </DropdownMenuPortal>
+        </DropdownMenuRoot>
 
-      <DropdownMenuRoot :open="dateMenuOpen" :modal="false" @update:open="onDateOpen">
-        <DropdownMenuTrigger as-child>
-          <button
-            class="gosslan-filter-chip"
-            :class="datePreset !== 'all' ? 'gosslan-filter-chip--on' : ''"
-          >
-            {{ datePreset === "all" ? t("search.date") : t(`search.date.${datePreset}`) }}
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuPortal>
-          <DropdownMenuContent
-            align="end"
-            :side-offset="0"
-            :collision-padding="POPOVER_EDGE"
-            class="surface-float gosslan-menu z-[80]"
-          >
-            <DropdownMenuItem
-              v-for="p in SEARCH_DATE_PRESETS"
-              :key="p"
-              class="gosslan-menu-item"
-              @select="choosePreset(p)"
+        <DropdownMenuRoot :open="dateMenuOpen" :modal="false" @update:open="onDateOpen">
+          <DropdownMenuTrigger as-child>
+            <button
+              class="gosslan-filter-chip"
+              :class="datePreset !== 'all' ? 'gosslan-filter-chip--on' : ''"
             >
-              {{ t(`search.date.${p}`) }}
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenuPortal>
-      </DropdownMenuRoot>
+              <Icon v-if="datePreset !== 'all'" name="check" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {{ datePreset === "all" ? t("search.date") : t(`search.date.${datePreset}`) }}
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuPortal>
+            <DropdownMenuContent
+              align="end"
+              :side-offset="0"
+              :collision-padding="POPOVER_EDGE"
+              class="surface-float gosslan-menu z-[80]"
+            >
+              <DropdownMenuItem
+                v-for="p in SEARCH_DATE_PRESETS"
+                :key="p"
+                class="gosslan-menu-item"
+                @select="choosePreset(p)"
+              >
+                <Icon v-if="datePreset === p" name="check" class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span v-else class="h-3.5 w-3.5 shrink-0" aria-hidden="true"></span>
+                {{ t(`search.date.${p}`) }}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenuPortal>
+        </DropdownMenuRoot>
+
+        <button
+          v-if="senderFilter || datePreset !== 'all'"
+          type="button"
+          class="tap-safe shrink-0 rounded-[var(--gosslan-radius-md)] px-2 py-1 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+          @click="clearFilters"
+        >
+          {{ t("search.clearFilters") }}
+        </button>
+      </template>
+    </div>
+
+    <!-- 范围分段：默认「全部」（宽范围），可收窄到某一类结果（Apple Scope bar）。 -->
+    <div class="mt-2 flex min-w-0 shrink-0 items-center">
+      <SegmentedControl
+        class="min-w-0 flex-1"
+        :model-value="scope"
+        :options="scopeOptions"
+        size="xs"
+        :aria-label="t('search.scopeAria')"
+        @update:model-value="setScope"
+      />
     </div>
 
     <!-- 结果：左会话 / 右命中消息（微信同款两栏） -->
-    <div class="mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] desktop:md:h-[52vh] desktop:md:flex-none desktop:md:flex-row">
+    <div
+      id="search-results"
+      class="mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-divider)] desktop:md:h-[52vh] desktop:md:flex-none desktop:md:flex-row"
+    >
       <!-- 左栏 -->
-      <OverlayScroll class="gosslan-scroll max-h-[38%] w-full shrink-0 border-b border-[var(--gosslan-divider-strong)] desktop:md:max-h-none desktop:md:w-[240px] desktop:md:border-b-0 desktop:md:border-r"><div class="flex flex-col">
-        <!-- 人名命中（好友 / 群成员 / 群名）：支持汉字全拼与首字母。点一下直接进聊天。
-             分区标题带**图标**（user-round），与下面「聊天记录」区（message-circle）一眼可分。 -->
-        <template v-if="peopleHits.length">
-          <p class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]">
-            <Icon name="user-round" class="h-3.5 w-3.5 shrink-0" />
-            {{ t("search.peopleSection") }}
+      <OverlayScroll
+        class="gosslan-scroll max-h-[38%] w-full shrink-0 border-b border-[var(--gosslan-divider-strong)] desktop:md:max-h-none desktop:md:w-[260px] desktop:md:border-b-0 desktop:md:border-r"
+        :style="showMessagePane ? undefined : { width: '100%', maxHeight: 'none', flex: '1 1 0%', borderRightWidth: '0px' }"
+      ><div class="flex flex-col">
+        <!-- 初始态：提示 + 最近搜索（可删单条 / 清空全部） -->
+        <template v-if="!keyword.trim()">
+          <p class="px-3 pb-2 pt-3 text-center text-meta leading-relaxed text-[var(--gosslan-text-2)]">
+            {{ t("search.hint") }}
           </p>
-          <button
-            v-for="(p, pi) in peopleHits"
-            :key="`${p.kind}-${p.convId}-${pi}`"
-            type="button"
-            :data-people-hit="pi"
-            class="flex items-center gap-2.5 px-3 py-2 text-left transition hover:bg-[var(--gosslan-list-hover)]"
-            :title="p.sub ? t('search.peopleTitle', { name: p.name, sub: p.sub }) : p.name"
-            :aria-label="`${t('search.peopleOpen')}${p.name}`"
-            @click="openPerson(p)"
-          >
-            <MessageAvatar :id="p.convId" :name="p.name" />
-            <span class="min-w-0 flex-1">
-              <span class="flex items-center gap-1.5">
-                <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="p.name" v-html="highlightText(p.name, keyword)"></span>
-                <!-- 类型徽标：这行是「一个人」而不是「一条消息」 -->
-                <span
-                  class="shrink-0 rounded-full bg-[var(--gosslan-hover)] px-1.5 py-px text-micro text-[var(--gosslan-text-2)]"
-                  :title="p.sub ? t('search.peopleTitle', { name: p.name, sub: p.sub }) : peopleKindLabel(p.kind)"
-                >{{ peopleKindLabel(p.kind) }}</span>
+          <template v-if="recentSearches.length">
+            <p class="flex shrink-0 items-center justify-between gap-2 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]">
+              <span class="inline-flex items-center gap-1.5">
+                <Icon name="clock" class="h-3.5 w-3.5 shrink-0" />
+                {{ t("search.recent") }}
               </span>
-              <span v-if="p.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="p.sub">{{ p.sub }}</span>
-            </span>
-          </button>
-          <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
+              <button
+                type="button"
+                class="tap-safe rounded-[var(--gosslan-radius-sm)] px-1 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+                @click="clearRecentSearches"
+              >
+                {{ t("search.clearHistory") }}
+              </button>
+            </p>
+            <div v-for="kw in recentSearches" :key="kw" class="flex items-center gap-1 px-1">
+              <button
+                type="button"
+                class="gosslan-result-row flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-left text-body text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-list-hover)] coarse:min-h-11"
+                @click="runRecent(kw)"
+              >
+                <Icon name="clock" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)]" aria-hidden="true" />
+                <span class="min-w-0 flex-1 truncate" :title="kw">{{ kw }}</span>
+              </button>
+              <button
+                type="button"
+                class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+                :title="t('search.removeRecent')"
+                :aria-label="t('search.removeRecent')"
+                @click="removeRecentSearch(kw)"
+              >
+                <Icon name="x" class="h-3 w-3" aria-hidden="true" />
+              </button>
+            </div>
+          </template>
         </template>
-        <!-- 收藏命中（新 A：全局搜索覆盖收藏）：与人员 / 消息并列，点一下进收藏详情。 -->
-        <template v-if="favoriteHits.length">
-          <p class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]">
-            <Icon name="star" class="h-3.5 w-3.5 shrink-0" />
-            {{ t("search.favoritesSection") }}
-          </p>
-          <button
-            v-for="(f, fi) in favoriteHits"
-            :key="f.id"
-            type="button"
-            :data-favorite-hit="fi"
-            class="flex items-center gap-2.5 px-3 py-2 text-left transition hover:bg-[var(--gosslan-list-hover)]"
-            :title="f.title"
-            :aria-label="`${t('search.favoriteOpen')}${f.title}`"
-            @click="openFavorite(f.id)"
-          >
-            <Icon name="star" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
-            <span class="min-w-0 flex-1">
-              <span class="block truncate text-body text-[var(--gosslan-text)]" :title="f.title" v-html="highlightText(f.title, keyword)"></span>
-              <span v-if="f.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="f.sub">{{ f.sub }}</span>
-            </span>
-          </button>
-          <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
-        </template>
-        <!-- 任务命中（全局搜索的第三个数据源）：与人员 / 收藏 / 消息并列，点一下进群并定位到这条任务。 -->
-        <template v-if="todoHits.length">
-          <p class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]">
-            <Icon name="list-todo" class="h-3.5 w-3.5 shrink-0" />
-            {{ t("search.todosSection") }}
-          </p>
-          <button
-            v-for="(td, ti) in todoHits"
-            :key="td.msgId"
-            type="button"
-            :data-todo-hit="ti"
-            class="flex items-center gap-2.5 px-3 py-2 text-left transition hover:bg-[var(--gosslan-list-hover)]"
-            :title="td.sub ? t('search.todoTitle', { name: td.title, sub: td.sub }) : td.title"
-            :aria-label="`${t('search.todoOpen')}${td.title}`"
-            @click="openTodo(td)"
-          >
-            <Icon name="list-todo" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
-            <span class="min-w-0 flex-1">
-              <span class="block truncate text-body text-[var(--gosslan-text)]" :title="td.title" v-html="highlightText(td.title, keyword)"></span>
-              <span v-if="td.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="td.sub">{{ td.sub }}</span>
-            </span>
-          </button>
-          <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
-        </template>
-        <p v-if="!keyword.trim()" class="px-3 py-6 text-center text-meta text-[var(--gosslan-text-2)]">
-          {{ t("search.hint") }}
-        </p>
-        <!-- 搜索中：用户反馈「感觉显示得比较慢、当前状态没有提示」——
-             以前只有"有没有结果"两种静态文案，请求在途时界面看起来像卡住了。 -->
-        <StateBlock v-else-if="searching" kind="loading" compact :title="t('search.searching')" />
+
+        <!-- 错误出口：有结果时保留结果，错误在结果上方说明 -->
         <StateBlock
-          v-else-if="searchError"
+          v-if="searchError && keyword.trim()"
           kind="error"
           compact
           :title="t('search.fail')"
@@ -759,52 +949,164 @@ function showSender(group: ChatSearchGroup): boolean {
           :retry-label="t('common.retry')"
           @retry="retrySearch"
         />
+        <!-- 首次检索在途：还没有任何结果时才占位；已有结果时保留旧结果、只在右栏头部显示进度 -->
         <StateBlock
-          v-else-if="!groups.length"
-          kind="empty"
+          v-if="searching && !hasAnyResults && keyword.trim() && !searchError"
+          kind="loading"
           compact
-          :title="t('search.empty')"
+          :title="t('search.searching')"
         />
-        <!-- 消息命中区：**必须有分区标题**（用户 2026-11-20：分不清哪条是人、哪条是消息）。
-             图标用 message-circle，与上面人名区的 user-round 配成一对。 -->
-        <p
-          v-if="groups.length"
-          class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]"
-        >
-          <Icon name="message-circle" class="h-3.5 w-3.5 shrink-0" />
-          {{ t("search.messagesSection") }}
-          <span class="text-[var(--gosslan-text-2)]">{{ t("search.messagesCount", { n: total }) }}</span>
-        </p>
-        <button
-          v-for="g in groups"
-          :key="g.conv_id"
-          class="flex items-start gap-2.5 px-3 py-2.5 text-left transition"
-          :class="activeGroup?.conv_id === g.conv_id
-            ? 'gosslan-row-selected'
-            : 'hover:bg-[var(--gosslan-list-hover)]'"
-          @click="activeConvId = g.conv_id"
-        >
-          <MessageAvatar :id="g.conv_id" :name="g.name" :avatar="g.avatar" />
-          <span class="min-w-0 flex-1">
-            <span class="flex items-baseline gap-2">
-              <span class="min-w-0 flex-1 truncate text-body font-medium" :class="'text-[var(--gosslan-text)]'" :title="g.name">{{ g.name }}</span>
-              <span class="shrink-0 text-caption" :class="'text-[var(--gosslan-text-2)]'">{{ fmtTimeDivider(g.latest_ts, t, currentLocale()) }}</span>
-            </span>
-            <span
-              class="mt-0.5 block truncate text-meta"
-              :class="'text-[var(--gosslan-text-2)]'"
-              :title="cellText(g.messages[0])"
-              v-html="highlightText(hitSnippet(cellText(g.messages[0]), keyword), keyword)"
-            ></span>
-            <span class="mt-0.5 block text-caption" :class="'text-[var(--gosslan-text-2)]'">
-              {{ t("search.groupCount", { n: g.total }) }}
-            </span>
-          </span>
-        </button>
+        <!-- 空态：按当前范围给结论（消息范围与全局空态分开提示） -->
+        <StateBlock v-if="emptyTitle" kind="empty" compact :title="emptyTitle" />
+
+        <!-- 消息会话分区（默认全部下第一位：消息是全局搜索的首要意图） -->
+        <template v-if="groups.length">
+          <template v-if="showMessagePane">
+            <p
+              v-if="groups.length"
+              class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]"
+            >
+              <Icon name="message-circle" class="h-3.5 w-3.5 shrink-0" />
+              {{ t("search.messagesSection") }}
+              <span class="text-[var(--gosslan-text-2)]">{{ t("search.messagesCount", { n: total }) }}</span>
+            </p>
+            <button
+              v-for="g in groups"
+              :key="g.conv_id"
+              type="button"
+              :aria-current="activeGroup?.conv_id === g.conv_id ? 'true' : undefined"
+              class="gosslan-result-row flex items-start gap-2.5 px-3 py-2.5 text-left transition coarse:min-h-11"
+              :class="activeGroup?.conv_id === g.conv_id
+                ? 'gosslan-row-selected'
+                : 'hover:bg-[var(--gosslan-list-hover)]'"
+              @click="activeConvId = g.conv_id"
+            >
+              <MessageAvatar :id="g.conv_id" :name="g.name" :avatar="g.avatar" />
+              <span class="min-w-0 flex-1">
+                <span class="flex items-baseline gap-2">
+                  <span class="min-w-0 flex-1 truncate text-body font-medium" :class="'text-[var(--gosslan-text)]'" :title="g.name">{{ g.name }}</span>
+                  <span class="shrink-0 text-caption" :class="'text-[var(--gosslan-text-2)]'">{{ fmtTimeDivider(g.latest_ts, t, currentLocale()) }}</span>
+                </span>
+                <span
+                  class="mt-0.5 block truncate text-meta"
+                  :class="'text-[var(--gosslan-text-2)]'"
+                  :title="cellText(g.messages[0])"
+                  v-html="highlightText(hitSnippet(cellText(g.messages[0]), resultKeyword), resultKeyword)"
+                ></span>
+                <span class="mt-0.5 block text-caption" :class="'text-[var(--gosslan-text-2)]'">
+                  {{ t("search.groupCount", { n: g.total }) }}
+                </span>
+              </span>
+            </button>
+            <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
+          </template>
+        </template>
+
+        <!-- 人名命中（好友 / 群成员 / 群名）：支持汉字全拼与首字母。点一下直接进聊天。
+             分区标题带**图标**（user-round），与「聊天记录」区（message-circle）一眼可分。 -->
+        <template v-if="peopleHits.length">
+          <template v-if="scope === 'all' || scope === 'people'">
+            <p class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]">
+              <Icon name="user-round" class="h-3.5 w-3.5 shrink-0" />
+              {{ t("search.peopleSection") }}
+              <span class="text-[var(--gosslan-text-2)]">{{ peopleHits.length }}</span>
+            </p>
+            <button
+              v-for="(p, pi) in peopleHits"
+              :key="`${p.kind}-${p.convId}-${pi}`"
+              type="button"
+              :data-people-hit="pi"
+              :data-local-row="localOffset('people') + pi"
+              class="gosslan-result-row flex items-center gap-2.5 px-3 py-2 text-left transition coarse:min-h-11"
+              :class="localActive === localOffset('people') + pi
+                ? 'gosslan-row-selected'
+                : 'hover:bg-[var(--gosslan-list-hover)]'"
+              :title="p.sub ? t('search.peopleTitle', { name: p.name, sub: p.sub }) : p.name"
+              :aria-label="`${t('search.peopleOpen')}${p.name}`"
+              @click="openPerson(p)"
+            >
+              <MessageAvatar :id="p.convId" :name="p.name" />
+              <span class="min-w-0 flex-1">
+                <span class="flex items-center gap-1.5">
+                  <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="p.name" v-html="highlightText(p.name, localKeyword)"></span>
+                  <!-- 类型徽标：这行是「一个人」而不是「一条消息」 -->
+                  <span
+                    class="shrink-0 rounded-full bg-[var(--gosslan-hover)] px-1.5 py-px text-micro text-[var(--gosslan-text-2)]"
+                    :title="p.sub ? t('search.peopleTitle', { name: p.name, sub: p.sub }) : peopleKindLabel(p.kind)"
+                  >{{ peopleKindLabel(p.kind) }}</span>
+                </span>
+                <span v-if="p.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="p.sub">{{ p.sub }}</span>
+              </span>
+            </button>
+            <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
+          </template>
+        </template>
+        <!-- 收藏命中（新 A：全局搜索覆盖收藏）：与人员 / 消息并列，点一下进收藏详情。 -->
+        <template v-if="favoriteHits.length">
+          <template v-if="scope === 'all' || scope === 'favorites'">
+            <p class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]">
+              <Icon name="star" class="h-3.5 w-3.5 shrink-0" />
+              {{ t("search.favoritesSection") }}
+              <span class="text-[var(--gosslan-text-2)]">{{ favoriteHits.length }}</span>
+            </p>
+            <button
+              v-for="(f, fi) in favoriteHits"
+              :key="f.id"
+              type="button"
+              :data-favorite-hit="fi"
+              :data-local-row="localOffset('favorites') + fi"
+              class="gosslan-result-row flex items-center gap-2.5 px-3 py-2 text-left transition coarse:min-h-11"
+              :class="localActive === localOffset('favorites') + fi
+                ? 'gosslan-row-selected'
+                : 'hover:bg-[var(--gosslan-list-hover)]'"
+              :title="f.title"
+              :aria-label="`${t('search.favoriteOpen')}${f.title}`"
+              @click="openFavorite(f.id)"
+            >
+              <Icon name="star" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
+              <span class="min-w-0 flex-1">
+                <span class="block truncate text-body text-[var(--gosslan-text)]" :title="f.title" v-html="highlightText(f.title, localKeyword)"></span>
+                <span v-if="f.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="f.sub">{{ f.sub }}</span>
+              </span>
+            </button>
+            <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
+          </template>
+        </template>
+        <!-- 任务命中（全局搜索的第三个数据源）：与人员 / 收藏 / 消息并列，点一下进群并定位到这条任务。 -->
+        <template v-if="todoHits.length">
+          <template v-if="scope === 'all' || scope === 'todos'">
+            <p class="flex shrink-0 items-center gap-1.5 px-3 pb-1 pt-2 text-caption font-medium text-[var(--gosslan-text-2)]">
+              <Icon name="list-todo" class="h-3.5 w-3.5 shrink-0" />
+              {{ t("search.todosSection") }}
+              <span class="text-[var(--gosslan-text-2)]">{{ todoHits.length }}</span>
+            </p>
+            <button
+              v-for="(td, ti) in todoHits"
+              :key="td.msgId"
+              type="button"
+              :data-todo-hit="ti"
+              :data-local-row="localOffset('todos') + ti"
+              class="gosslan-result-row flex items-center gap-2.5 px-3 py-2 text-left transition coarse:min-h-11"
+              :class="localActive === localOffset('todos') + ti
+                ? 'gosslan-row-selected'
+                : 'hover:bg-[var(--gosslan-list-hover)]'"
+              :title="td.sub ? t('search.todoTitle', { name: td.title, sub: td.sub }) : td.title"
+              :aria-label="`${t('search.todoOpen')}${td.title}`"
+              @click="openTodo(td)"
+            >
+              <Icon name="list-todo" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
+              <span class="min-w-0 flex-1">
+                <span class="block truncate text-body text-[var(--gosslan-text)]" :title="td.title" v-html="highlightText(td.title, localKeyword)"></span>
+                <span v-if="td.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="td.sub">{{ td.sub }}</span>
+              </span>
+            </button>
+            <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
+          </template>
+        </template>
       </div></OverlayScroll>
 
-      <!-- 右栏 -->
-      <div class="flex min-w-0 flex-1 flex-col">
+      <!-- 右栏（仅消息范围显示；其它范围左栏独占整宽） -->
+      <div v-if="showMessagePane" class="flex min-w-0 flex-1 flex-col">
         <div class="flex h-10 shrink-0 items-center gap-2 border-b border-[var(--gosslan-divider)] px-4">
           <!-- 右栏是「**某个人/群的消息**」这一侧 ⇒ 头部自报身份：
                ① 当前会话名（用户 2026-11-20：搜 15 时分不清这些消息是谁说的）；
@@ -815,10 +1117,18 @@ function showSender(group: ChatSearchGroup): boolean {
             :title="activeGroup.name"
           >{{ activeGroup.name }}</span>
           <span
-            class="min-w-0 flex-1 truncate text-caption text-[var(--gosslan-text-2)]"
-            :title="keyword.trim() ? t('search.header', { n: activeGroup?.total ?? 0, kw: keyword.trim() }) : t('search.hint')"
+            v-if="searching"
+            class="inline-flex shrink-0 items-center gap-1 text-caption text-[var(--gosslan-text-2)]"
+            role="status"
           >
-            {{ keyword.trim() ? t("search.header", { n: activeGroup?.total ?? 0, kw: keyword.trim() }) : t("search.hint") }}
+            <Spinner decorative size-class="h-3 w-3" />
+            {{ t("search.searching") }}
+          </span>
+          <span
+            class="min-w-0 flex-1 truncate text-caption text-[var(--gosslan-text-2)]"
+            :title="keyword.trim() ? (searchError ? t('search.fail') : t('search.header', { n: activeGroup?.total ?? 0, kw: resultKeyword })) : t('search.hint')"
+          >
+            {{ keyword.trim() ? (searchError ? t("search.fail") : t("search.header", { n: activeGroup?.total ?? 0, kw: resultKeyword })) : t("search.hint") }}
           </span>
           <button
             v-if="activeGroup"
@@ -845,15 +1155,16 @@ function showSender(group: ChatSearchGroup): boolean {
             v-for="(m, hi) in activeGroup?.messages ?? []"
             :key="m.msg_id"
             type="button"
+            :id="`search-hit-${hi}`"
             :data-hit="hi"
             :data-msg="m.msg_id"
+            @click="openHit(hi)"
             :aria-current="hi === activeIdx ? 'true' : undefined"
             :title="t('search.jumpToHit')"
-            class="flex w-full gap-2.5 rounded-[var(--gosslan-radius-md)] px-2 py-2.5 text-left transition"
+            class="gosslan-result-row flex w-full gap-2.5 rounded-[var(--gosslan-radius-md)] px-2 py-2.5 text-left transition coarse:min-h-11"
             :class="hi === activeIdx
               ? 'bg-[var(--gosslan-hover)]'
               : 'hover:bg-[var(--gosslan-list-hover)]'"
-            @click="openHit(hi)"
           >
             <MessageAvatar :id="m.sender_id" :name="m.sender_name" />
             <div class="min-w-0 flex-1">
@@ -869,7 +1180,7 @@ function showSender(group: ChatSearchGroup): boolean {
               </div>
               <div
                 class="mt-0.5 gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed text-[var(--gosslan-text)]"
-                v-html="highlightText(cellText(m), keyword)"
+                v-html="highlightText(cellText(m), resultKeyword)"
               ></div>
             </div>
           </button>

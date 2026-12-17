@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { t } from "@/i18n";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import SearchField from "@/components/ui/SearchField.vue";
 import { computed, ref, watch } from "vue";
 import { INPUT_DEFER_MS } from "@/utils/defer";
 import { refDebounced } from "@vueuse/core";
@@ -115,15 +116,12 @@ const kindLabel = computed(() => KIND_LABELS[props.kind] ?? t("msg.message"));
         </template>
       </div>
 
-      <input
+      <SearchField
         v-model="keyword"
+        class="w-full"
         :maxlength="MAX_LIST_FILTER_KEYWORD_CHARS"
-        autocomplete="off"
-        autocorrect="off"
-        autocapitalize="off"
-        spellcheck="false"
         :placeholder="t('msg.searchConversation')"
-        class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none placeholder:text-[var(--gosslan-placeholder)] focus:border-[var(--gosslan-primary)]"
+        :aria-label="t('msg.searchConversation')"
       />
 
       <OverlayScroll class="gosslan-scroll max-h-64 select-none">

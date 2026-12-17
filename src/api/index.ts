@@ -499,6 +499,9 @@ export const api = {
       text,
       parentReplyId: parentReplyId ?? null,
     }),
+  /** 删除自己发的一条任务回复（墓碑事件，群成员侧都隐藏）。 */
+  deleteGroupTodoReply: (groupId: string, todoId: string, replyId: string) =>
+    invoke<MessageRecord>("delete_group_todo_reply", { groupId, todoId, replyId }),
   /**
    * 更新群任务：改状态 / 改标题与指派人 / 改描述与图片 / 删除（`deleted: true`）。
    *

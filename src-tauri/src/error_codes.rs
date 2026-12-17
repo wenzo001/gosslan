@@ -584,6 +584,10 @@ pub const GROUP_TODO_REPLY_EMPTY: &str = "GROUP_TODO_REPLY_EMPTY";
 pub const GROUP_TODO_REPLY_TOO_LONG: &str = "GROUP_TODO_REPLY_TOO_LONG";
 /// 群待办回复：被回复的那条回复不存在（悬空引用）。
 pub const GROUP_TODO_REPLY_PARENT_MISSING: &str = "GROUP_TODO_REPLY_PARENT_MISSING";
+/// 群待办回复：要删除的回复不存在。
+pub const GROUP_TODO_REPLY_DELETE_MISSING: &str = "GROUP_TODO_REPLY_DELETE_MISSING";
+/// 群待办回复：试图删除不属于自己的回复。
+pub const GROUP_TODO_REPLY_DELETE_FORBIDDEN: &str = "GROUP_TODO_REPLY_DELETE_FORBIDDEN";
 
 // ── B6 第十三批：收藏 ──────────────────────────────────────────────────────
 /// 收藏批量删除超过一次上限。

@@ -15,7 +15,10 @@
  *   本期只显示调用方**自己给的**标题与正文，来源只作为线索展示、不参与任何信任判断。
  */
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { useImeEnterGuard } from "@/composables/useImeEnterGuard";
+import { useAutoGrowTextarea } from "@/composables/useAutoGrowTextarea";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import SearchField from "@/components/ui/SearchField.vue";
 import AvatarBox from "@/components/ui/AvatarBox.vue";
 import GroupAvatar from "@/components/ui/GroupAvatar.vue";
 import { useMemberProfile } from "@/composables/useMemberProfile";
@@ -57,6 +60,9 @@ const app = useAppStore();
 const scope = createInitScope();
 const query = ref("");
 const draft = ref("");
+const draftEl = ref<HTMLTextAreaElement | null>(null);
+useAutoGrowTextarea(draftEl, () => draft.value, { minRows: 3, maxRows: 6 });
+const ime = useImeEnterGuard();
 const selected = ref<string[]>([]);
 const sending = ref(false);
 
@@ -257,31 +263,30 @@ async function onClose() {
 
       <!-- 编辑器（固定，紧凑 5 行）：内容可改；编辑提示降级为 aria-label，不再占一行。 -->
       <textarea
+        ref="draftEl"
         v-model="draft"
-        class="h-20 w-full shrink-0 resize-none rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-app-bg)] p-2.5 text-body text-[var(--gosslan-text)] focus:border-[var(--gosslan-primary)] focus:outline-none"
+        rows="3"
+        class="gosslan-field w-full shrink-0 resize-none p-2.5 text-body outline-none"
         :aria-label="t('shareToChat.editHint')"
+        aria-keyshortcuts="Meta+Enter Control+Enter"
         :maxlength="MAX_SHARE_TEXT_CHARS + 1"
+        @keydown.meta.enter.prevent="ime.enter(onSend, $event)"
+        @keydown.ctrl.enter.prevent="ime.enter(onSend, $event)"
+        @compositionstart="ime.onStart"
+        @compositionend="ime.onEnd"
       ></textarea>
 
       <p v-if="textError === 'tooLong'" class="shrink-0 text-caption text-[var(--gosslan-danger-ink)]">
         {{ t("shareToChat.tooLong", { max: MAX_SHARE_TEXT_CHARS }) }}
       </p>
 
-      <!-- 搜索（固定，紧凑 h-9） -->
-      <div class="relative shrink-0">
-        <Icon
-          name="search"
-          class="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-[var(--gosslan-text-2)]"
-          aria-hidden="true"
-        />
-        <input
-          v-model="query"
-          type="search"
-          class="h-9 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-app-bg)] pl-8 pr-2.5 text-body text-[var(--gosslan-text)] focus:border-[var(--gosslan-primary)] focus:outline-none"
-          :placeholder="t('shareToChat.searchPlaceholder')"
-          :aria-label="t('shareToChat.searchPlaceholder')"
-        />
-      </div>
+      <!-- 搜索（统一 SearchField） -->
+      <SearchField
+        v-model="query"
+        class="w-full shrink-0"
+        :placeholder="t('shareToChat.searchPlaceholder')"
+        :aria-label="t('shareToChat.searchPlaceholder')"
+      />
 
       <!-- 会话列表：**唯一的滚动区**，吃满剩余高度。选中态：左侧方形勾选 + 底色 + 加粗，
            一眼能看出"要发给谁"（用户 2026-11-23：最重要的是分享列表的选择）。 -->
@@ -340,7 +345,7 @@ async function onClose() {
         <SecondaryBtn :disabled="sending" @click="onClose">
           {{ t("common.cancel") }}
         </SecondaryBtn>
-        <PrimaryBtn :disabled="!canSend" @click="onSend">
+        <PrimaryBtn :disabled="!canSend" :title="t('common.submitShortcut')" @click="onSend">
           <!-- 多选时把目标数写进按钮：点之前就能看见这次要发给几个会话。 -->
           <template v-if="sending">{{ t("shareToChat.sending") }}</template>
           <template v-else-if="selected.length > 1">

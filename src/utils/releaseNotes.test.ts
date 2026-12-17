@@ -272,3 +272,33 @@ test("英文源结构校验：每个节合法；当前 package 版本存在英�
     );
   }
 });
+
+/**
+ * 2026-12-17 用户反馈：更新说明弹窗切换历史版本时高度会随正文长短跳动。
+ * 契约：桌面端根节点定高（不随内容变）；页签/版本信息固定，只有正文区滚动；切版本回顶；
+ * 桌面不再重复叠一层 scroll-inset（BaseModal 的滚动区已经提供 16px 内缩，双份会让内容比标题缩进多 16px）。
+ */
+test("ReleaseNotesDialog：定高窗口 + 正文独立滚动 + 切版本回顶（反例自证）", () => {
+  const src = readFileSync(join(ROOT, "src", "components", "ReleaseNotesDialog.vue"), "utf8");
+  const problems = (s: string) => {
+    const out: string[] = [];
+    if (!s.includes("h-[min(360px,calc(100vh-240px))]")) out.push("桌面端缺少定高根 —— 高度会随正文长度跳动");
+    if (!s.includes('<OverlayScroll ref="bodyScroll" class="min-h-0 flex-1">')) out.push("正文缺少独立滚动区（溢出时滚不了）");
+    if (!/pickVersion[\s\S]{0,260}scrollToTop\(\)/.test(s)) out.push("切换版本没有回到正文顶部");
+    if (!s.includes('class="flex shrink-0 flex-wrap gap-1.5"')) out.push("页签行没有 shrink-0（会被长正文挤出固定头）");
+    if (!/app\.isMobile[\s\S]{0,120}px-\[var\(--gosslan-scroll-inset\)\]/.test(s)) out.push("移动端根节点缺水平内边距");
+    if (/class="flex min-h-0 flex-col gap-3 px-\[var\(--gosslan-scroll-inset\)\]"/.test(s)) {
+      out.push("桌面端重复叠了 scroll-inset 内边距（BaseModal 已提供）");
+    }
+    return out;
+  };
+  assert.deepEqual(problems(src), []);
+
+  // 反例自证：去掉定高 / 摘掉正文滚动区 / 去掉回顶，都必须红。
+  assert.ok(problems(src.replace("h-[min(360px,calc(100vh-240px))]", "")).length > 0, "去定高必须红");
+  assert.ok(
+    problems(src.replace('<OverlayScroll ref="bodyScroll" class="min-h-0 flex-1">', "<div>")).length > 0,
+    "摘掉正文滚动区必须红",
+  );
+  assert.ok(problems(src.replace("void nextTick(() => bodyScroll.value?.scrollToTop());", "")).length > 0, "去掉回顶必须红");
+});

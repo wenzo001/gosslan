@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
+import SearchField from "@/components/ui/SearchField.vue";
 import { t } from "@/i18n";
 import { addressText, linkLabelKey, linkLabelParams, maybeOffline } from "@/utils/peerConnectionInfo";
 import { computed, onUnmounted, ref, watch } from "vue";
@@ -465,15 +466,12 @@ async function add(peerId: string) {
     </div>
 
     <template v-else>
-      <input
+      <SearchField
         v-model="keyword"
+        class="mb-2 w-full"
         :maxlength="MAX_SEARCH_KEYWORD_CHARS"
-        autocomplete="off"
-        autocorrect="off"
-        autocapitalize="off"
-        spellcheck="false"
-        class="mb-2 h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
         :placeholder="t('friend.add.searchPlaceholder')"
+        :aria-label="t('friend.add.searchPlaceholder')"
       />
       <OverlayScroll class="gosslan-scroll max-h-72">
         <div

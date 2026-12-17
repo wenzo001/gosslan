@@ -538,6 +538,11 @@ test("给了替代焦点指示就通过（ring / border 都算）", () => {
     const ok = `<template>\n  <input class="outline-none ${extra}" />\n</template>`;
     assert.deepEqual(findOutlineNoneWithoutFocusRing(ok), [], `带 ${extra} 时不该报`);
   }
+  // 2026-12-17 统一输入框：`.gosslan-field` 的焦点由 style.css 的 :focus-within 边框提供。
+  const field = `<template>\n  <input class="gosslan-field outline-none" />\n</template>`;
+  assert.deepEqual(findOutlineNoneWithoutFocusRing(field), [], "gosslan-field 必须被认作边线级焦点指示");
+  const bare = `<template>\n  <input class="outline-none" />\n</template>`;
+  assert.equal(findOutlineNoneWithoutFocusRing(bare).length, 1, "没有 gosslan-field 的裸露 outline-none 仍必须报");
 });
 
 test("删掉 outline-none（改用全局焦点环）就通过", () => {
@@ -1421,7 +1426,6 @@ input:focus,
 textarea:focus,
 select:focus {
   border-color: var(--gosslan-primary);
-  box-shadow: inset 0 0 0 1px var(--gosslan-focus-ring);
 }
 .gosslan-composer:focus-within {
   border-color: var(--gosslan-primary);
@@ -1478,6 +1482,18 @@ test("反例：焦点规则体留空 → 报红（修复前就是这么写空的
   assert.ok(
     issues.some((i) => /规则体是空的/.test(i.message)),
     "空的焦点规则必须报红 —— 否则「焦点可见」这条判据等于空转",
+  );
+});
+
+test("反例：输入框聚焦重新叠 inset 内描边 → 报红（搜索壳会套第二个矩形）", () => {
+  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8").replace(
+    /(input[^,{}]*:focus[\s\S]{0,200}?select:focus\s*\{[^{}]*?)\}/,
+    "$1  box-shadow: inset 0 0 0 1px var(--gosslan-primary);\n}",
+  );
+  const issues = checkTextFieldFocusRing(css, "gosslan-composer");
+  assert.ok(
+    issues.some((i) => /box-shadow: inset/.test(i.message)),
+    "重新叠 inset 阴影必须报红 —— 否则 2026-12-17 的搜索框双框缺陷会回归",
   );
 });
 
@@ -8171,12 +8187,38 @@ function allComponentFiles(): Array<{ name: string; src: string }> {
 test("㊷ 真实树：所有输入承载面都有可见边框（0 处透明）", () => {
   const files = allComponentFiles();
   assert.ok(files.length > 100, `组件目录只扫到 ${files.length} 份 .vue —— 判据可能扫错了目录`);
-  const fieldFiles = files.filter((f) => f.src.includes("bg-[var(--gosslan-field)]"));
-  assert.ok(fieldFiles.length >= 10, `只有 ${fieldFiles.length} 份文件用到 field 底 —— 输入面清单变少了，先确认不是判据空转`);
+  // 2026-12-17 统一输入框：输入面改挂 `.gosslan-field` 语义类（底色/边框/状态由 style.css 一处提供）。
+  // 分母口径跟着锚点一起搬（旧写法 bg-[var(--gosslan-field)] 仍计入）。
+  const fieldFiles = files.filter(
+    (f) => f.src.includes("bg-[var(--gosslan-field)]") || /\bgosslan-field\b/.test(f.src),
+  );
+  assert.ok(fieldFiles.length >= 10, `只有 ${fieldFiles.length} 份文件用到 field 输入面 —— 输入面清单变少了，先确认不是判据空转`);
   const offenders = files.flatMap((f) =>
     findTransparentFieldBorder(f.src).map((i) => `${f.name}:${i.line} ${i.message.slice(0, 40)}`),
   );
   assert.deepEqual(offenders, [], offenders.join("\n"));
+
+  // `.gosslan-field` 自己的基础规则必须是实色边框 + field 底（否则语义类化以后边界判据在扫空气）。
+  const fieldBaseProblems = (cssText: string) => {
+    const out: string[] = [];
+    const base = /\.gosslan-field\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
+    if (!base) return ["找不到 `.gosslan-field` 基础规则"];
+    if (!/border:\s*1px solid var\(--gosslan-field-border\)/.test(base)) {
+      out.push(".gosslan-field 缺少 1px field-border 边框");
+    }
+    if (!/background-color:\s*var\(--gosslan-field\)/.test(base)) {
+      out.push(".gosslan-field 缺少 field 底色");
+    }
+    return out;
+  };
+  const css = readFileSync(new URL("../style.css", import.meta.url), "utf8");
+  assert.deepEqual(fieldBaseProblems(css), [], fieldBaseProblems(css).join("\n"));
+  const guttedCss = css.replace(
+    /(\.gosslan-field\s*\{[^}]*?)border:\s*1px solid var\(--gosslan-field-border\);/,
+    "$1border: 1px solid transparent;",
+  );
+  assert.notEqual(guttedCss, css, "反例锚点没命中：`.gosslan-field` 边框写法变了");
+  assert.ok(fieldBaseProblems(guttedCss).length >= 1, "把 `.gosslan-field` 边框改透明后判据仍绿 ⇒ 这条在空转");
 });
 
 test("㊷ 反例自证：border-transparent / 弱 border 必须变成 3 条红", () => {
@@ -8208,8 +8250,10 @@ test("㊷ 合法写法放行：border 或 ring 走 field-border", () => {
 test("PH-01 真实树：所有占位符类都是 token，且顶层兜底规则存在", () => {
   const files = allComponentFiles();
   assert.ok(files.length > 100, `组件目录只扫到 ${files.length} 份 .vue —— 判据可能扫错了目录`);
-  const owners = files.filter((f) => f.src.includes("placeholder:text-"));
-  assert.ok(owners.length >= 5, `只有 ${owners.length} 份文件写占位符类 —— 清单变少了，先确认不是判据空转`);
+  // 2026-12-17 起多数输入统一挂 `.gosslan-field`（不再逐处写 placeholder:text-*），
+  // 分母改数「带输入元素的文件」，确保占位符兜底真的覆盖到输入面而不是扫空气。
+  const inputOwners = files.filter((f) => /<(?:input|textarea)\b/.test(f.src));
+  assert.ok(inputOwners.length >= 5, `只有 ${inputOwners.length} 份文件带输入元素 —— 判据分母塌了`);
   const offenders = files.flatMap((f) =>
     findRawPlaceholderColor(f.src).map((i) => `${f.name}:${i.line} ${i.message.slice(0, 40)}`),
   );
@@ -9851,20 +9895,25 @@ test("TD-01 反例自证：弹窗宽度改回 max-w-lg 必须红", () => {
 test("TD-01 反例自证：给描述框加死高度（h-24）必须红", () => {
   const src = readFileSync(join(PG_SRC, "components", "GroupTasksBoard.vue"), "utf8");
   const fixed = src.replace(
-    'class="min-h-[8.5rem] w-full resize-none overflow-y-hidden',
-    'class="h-24 min-h-[8.5rem] w-full resize-none overflow-y-hidden',
+    'class="gosslan-field min-h-[8.5rem] w-full resize-none',
+    'class="gosslan-field h-24 min-h-[8.5rem] w-full resize-none',
   );
   assert.notEqual(fixed, src, "fixture 没替换成功 ⇒ 这条在测空气");
   const issues = checkTodoDraftForm(fixed);
   assert.ok(issues.some((i) => /TD-02/.test(i.message) && /死高度/.test(i.message)), "死高度没被抓到 ⇒ 判据空转");
 });
 
-test("TD-01 反例自证：描述框去掉 overflow-y-hidden / 改回 resize-y 必须红", () => {
+test("TD-01 反例自证：描述框改回 resize-y / 摘掉统一自增高必须红", () => {
   const src = readFileSync(join(PG_SRC, "components", "GroupTasksBoard.vue"), "utf8");
-  const broken = src.replace("resize-none overflow-y-hidden", "resize-y overflow-y-auto");
+  const broken = src.replace("resize-none px-3 py-2", "resize-y px-3 py-2");
   assert.notEqual(broken, src, "fixture 没替换成功 ⇒ 这条在测空气");
   const issues = checkTodoDraftForm(broken);
-  assert.ok(issues.some((i) => /TD-02/.test(i.message) && /框里再滚一层/.test(i.message)), "内层滚动没被抓到 ⇒ 判据空转");
+  assert.ok(issues.some((i) => /TD-02/.test(i.message) && /resize-none/.test(i.message)), "resize-y 没被抓到 ⇒ 判据空转");
+
+  const noAutoGrow = src.replace("useAutoGrowTextarea(draftDescEl", "resize(draftDescEl");
+  assert.notEqual(noAutoGrow, src, "fixture 没替换成功（自增高锚点漂了）");
+  const issues2 = checkTodoDraftForm(noAutoGrow);
+  assert.ok(issues2.some((i) => /TD-02/.test(i.message) && /自增高/.test(i.message)), "摘掉统一自增高没被抓到 ⇒ 判据空转");
 });
 
 test("预览手势接线：起点与当前位置分家、手势挂在图片区域容器上（2026-11-09 用户报滑动不翻页）", () => {

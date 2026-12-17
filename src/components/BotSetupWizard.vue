@@ -193,7 +193,7 @@ async function submit() {
           id="bot-name"
           v-model="name"
           :maxlength="MAX_BOT_NAME_CHARS"
-          class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-2.5 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+          class="gosslan-field h-10 w-full px-3 text-body outline-none"
           :placeholder="t('bot.field.namePlaceholder')"
         />
         <CharCounter :text="name" :max="MAX_BOT_NAME_CHARS" />
@@ -206,7 +206,7 @@ async function submit() {
         <input
           id="bot-server"
           v-model="serverUrl"
-          class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-2.5 text-body outline-none transition focus:border-[var(--gosslan-primary)]"
+          class="gosslan-field h-10 w-full px-3 text-body outline-none"
           :placeholder="t('bot.field.serverPlaceholder')"
         />
       </div>

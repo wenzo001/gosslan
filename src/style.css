@@ -160,6 +160,8 @@
      跌破既有判据「占位符在字段底 ≥4.65」；#edeff3 是 4.71，是"看得见 + 提示字仍达标"的平衡点。 */
   --gosslan-field: #edeef2;
   --gosslan-field-border: #87888b;
+  /* 输入框悬停边框：比静息再强调一档（不改变 3.0 非文本档的最低要求）。 */
+  --gosslan-field-border-hover: #6d6e71;
   /* 中性卡片气泡底（文件 / 代码 / 无类型兜底）：不跟随主题色的那类气泡。
      必须与不透明聊天画布差一档，否则气泡等于没有（见 utils/previewMetrics.ts 的历史坑）。
      实际对比由 tokenContrast 直接读取 chat/list token 验证。
@@ -648,6 +650,8 @@ html.is-mobile {
      全站分隔线（divider-strong）保持原值 —— 分隔线不该为输入框的边界背锅。
      2026-11-09 起它是**独立 literal**（求解器给 #a1a2a5），divider-strong 已降成"结构缝"（≈1.4:1）。 */
   --gosslan-field-border: #a1a2a5;
+  /* 暗色悬停边框：抬亮一档（与亮色压深同向，都是"更强调"而不是反色）。 */
+  --gosslan-field-border-hover: #c1c3c6;
   --gosslan-card: #232426;
   --gosslan-card-ink: #e8eaed;
   --gosslan-card-line: rgba(255, 255, 255, 0.08);
@@ -891,20 +895,36 @@ html.is-mobile #app {
   height: 36px;
   padding: 0 12px;
   border-radius: var(--gosslan-radius-md);
-  border: 1px solid var(--gosslan-border);
-  background: transparent;
+  /* 控件边界必须过 3.0 非文本档：--gosslan-border 对白底只有 1.23，搜索筛选是控件不是分隔线。 */
+  border: 1px solid var(--gosslan-field-border);
+  background: var(--gosslan-field);
   color: var(--gosslan-text-2);
   font-size: 13px;
-  transition: background-color var(--gosslan-duration-fast) var(--gosslan-ease);
+  transition:
+    background-color var(--gosslan-duration-fast) var(--gosslan-ease),
+    border-color var(--gosslan-duration-fast) var(--gosslan-ease),
+    color var(--gosslan-duration-fast) var(--gosslan-ease);
 }
 .gosslan-filter-chip:hover {
   background: var(--gosslan-hover);
+  border-color: var(--gosslan-field-border-hover);
   color: var(--gosslan-text);
 }
-/* 已筛选：主色描边 + 主色文字（不用实心块，避免与发送键抢视觉） */
+/* 已筛选：主色描边 + 主色文字 + 淡主色底；模板同时给勾选图标，不能只靠颜色表达状态。 */
 .gosslan-filter-chip--on {
   border-color: var(--gosslan-primary);
+  background: var(--gosslan-primary-light);
   color: var(--gosslan-accent-ink);
+}
+.gosslan-filter-chip--on:hover {
+  background: var(--gosslan-primary-light);
+  border-color: var(--gosslan-primary);
+  color: var(--gosslan-accent-ink);
+}
+@media (pointer: coarse) {
+  .gosslan-filter-chip {
+    min-height: 44px;
+  }
 }
 
 /* 可选文本标记：正文气泡 / 代码块用。
@@ -1080,27 +1100,93 @@ button:not(:disabled):active,
   outline-offset: 1px;
 }
 
-/* 表单字段（input / textarea / select）聚焦：**只画 1px 内描边，不画外圈方框**。
+/* 表单字段（input / textarea / select）聚焦：**只改 1px 边框颜色，不画外圈方框，也不叠第二圈内描边**。
    用户 2026-09-16 拒绝的是那个"2px 主题色外框"（浏览器把文本控件恒判 :focus-visible ⇒
    点一下就冒框）；但规则体留空等于**完全没有焦点指示**（WCAG 2.4.7），键盘用户只剩光标。
-   现在改成文档 docs/design-language/controls.md §4.3 的方案：只改边线，不占位、不改尺寸。
-   `box-shadow: inset` 而不是 `border-width` —— 后者会把盒内宽高各挤掉 1px。
-   ⚠️ 组件里的 `focus:border-transparent` 特异性更高，会吃掉 border-color；
-      真正**看得见**的是那条 inset 阴影，所以两条必须成对保留，只留一条等于没改。 */
-/* ⚠️ 排除非文本型 input：复选框/单选框/滑杆外面没有边框可言，套一圈 inset 会在
-   圆形单选框里画出一个方框（负优化），它们另有自己的焦点表达。 */
+   2026-12-17 统一：所有输入框（含搜索壳）都走同一套「边框变色」。
+   ⚠️ 排除非文本型 input：复选框/单选框/滑杆外面没有边框可言，套边框会在圆形单选框里画方框。 */
 input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):focus,
 textarea:focus,
 select:focus {
   border-color: var(--gosslan-primary);
-  box-shadow: inset 0 0 0 1px var(--gosslan-primary);
+}
+/* 物理上承载边框的控件/外壳（独立输入框与搜索壳都挂这个类）：
+   静息 field-border，悬停 field-border-hover，聚焦 primary，错误 danger-ink。
+   焦点只画在这一层，壳内裸 input 用 .gosslan-field-input 清掉自己那圈（见下）。
+   守卫：designGuards.test.ts（⑨ / ㊷ / outline-none）与 SearchField.spec.ts。 */
+.gosslan-field {
+  background-color: var(--gosslan-field);
+  border: 1px solid var(--gosslan-field-border);
+  border-radius: var(--gosslan-radius-md);
+  color: var(--gosslan-text);
+  transition: border-color var(--gosslan-duration-fast) var(--gosslan-ease);
+}
+.gosslan-field--sm {
+  border-radius: var(--gosslan-radius-sm);
+}
+/* 悬停只在「真正可交互、且没聚焦、也没报错」时生效。
+   否则高特异性悬停选择器会把 :focus-within 的主题色边框和 aria-invalid 错误边框一起盖掉
+   （鼠标点进输入框后指针还在框上 = 永远看不到焦点提示）。 */
+.gosslan-field:hover:not(:disabled):not([readonly]):not([aria-disabled="true"]):not(:focus-within):not([aria-invalid="true"]):not(:has([aria-invalid="true"])) {
+  border-color: var(--gosslan-field-border-hover);
+}
+.gosslan-field:focus-within {
+  border-color: var(--gosslan-primary);
+}
+/* 触屏：输入控件本体至少 44pt（Apple HIG Mobility 下限），视觉尺寸不靠热区糊弄。 */
+@media (pointer: coarse) {
+  .gosslan-field {
+    min-height: 44px;
+  }
+}
+.gosslan-field[aria-invalid="true"],
+.gosslan-field:has([aria-invalid="true"]) {
+  border-color: var(--gosslan-danger-ink);
+}
+/* 搜索壳里的裸输入框：边框/底色由外壳负责，自己不再画任何边线或焦点框。
+   以前全局 inset 阴影会在这里套出第二个矩形（用户截图实测）。 */
+.gosslan-field-input {
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--gosslan-text);
+  outline: none;
+  box-shadow: none;
+  caret-color: var(--gosslan-primary);
+}
+.gosslan-field-input:focus {
+  border-color: transparent;
+  box-shadow: none;
+}
+.gosslan-field-input::-webkit-search-cancel-button {
+  display: none;
+}
+/* 清空按钮（SearchField 统一消费）：28px 视觉热区 + 移动端 .tap-safe 扩到 44px。 */
+.gosslan-field-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 9999px;
+  color: var(--gosslan-text-2);
+  transition:
+    background-color var(--gosslan-duration-fast) var(--gosslan-ease),
+    color var(--gosslan-duration-fast) var(--gosslan-ease);
+}
+.gosslan-field-clear:hover {
+  background: var(--gosslan-hover);
+  color: var(--gosslan-text);
+}
+/* 结果行 / 列表按钮的键盘焦点：容器常带 overflow-hidden，外扩 outline 会被裁掉 ⇒ 用内描边。 */
+.gosslan-result-row:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--gosslan-focus-ring);
 }
 
-/* 消息输入框：编辑区是卡片里一块透明矩形，焦点提示画在**卡片边框**上（1px 内描边），
-   编辑区自己仍然不画外框。 */
-/* 输入框聚焦：**全应用一套标准** —— 只改边框颜色，不加外圈、不加光晕。
-   为什么（用户 2026-11-16）：2px 内环 + 一圈光晕看着太夸张、太亮。
-   其它输入框本来就只有 `focus:border-[var(--gosslan-primary)]` ⇒ 这里回到同一口径。 */
+/* 消息输入框：编辑区是卡片里一块透明矩形，焦点提示画在**卡片边框**上（1px），
+   编辑区自己仍然不画外框。与其它输入框走同一条「只改边框颜色」口径。 */
 .gosslan-composer:focus-within {
   border-color: var(--gosslan-primary);
 }
@@ -2720,6 +2806,7 @@ img {
     --gosslan-divider-strong: #475569;
     /* 控件边框不再跟随 divider-strong（它已是"结构缝"），高对比档单独提档到同一实值。 */
     --gosslan-field-border: #475569;
+    --gosslan-field-border-hover: #2f3a4a;
     --gosslan-list-hover: rgba(15, 23, 42, 0.09);
     --gosslan-hover: rgba(15, 23, 42, 0.11);
     --gosslan-window-ring: rgba(15, 23, 42, 0.45);
@@ -2735,6 +2822,7 @@ img {
        反例：删掉这一行 → 高对比档边框退回 #a1a2a5，`--only=fieldcontrast` 的
        "比常规暗色更亮"读数会翻假。 */
     --gosslan-field-border: #b7c4d6;
+    --gosslan-field-border-hover: #d6e0ec;
     --gosslan-list-hover: rgba(248, 250, 252, 0.12);
     --gosslan-hover: rgba(248, 250, 252, 0.14);
     --gosslan-window-ring: rgba(248, 250, 252, 0.5);

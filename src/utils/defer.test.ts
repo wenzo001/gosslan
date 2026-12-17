@@ -173,7 +173,9 @@ test("会话列表：输入不改列表，回车才搜索（用户 2026-09-12 �
   );
   assert.ok(!list.includes('v-for="c in filtered"'), "不得再用过滤结果渲染会话列表");
   assert.ok(!list.includes("api.searchMessages"), "列表不再查消息内容（搜消息全在弹窗里做）");
-  assert.match(list, /@keydown\.enter\.prevent="onSearchEnter"/, "回车仍然要打开搜索弹窗");
+  // 2026-12-17：搜索框统一走 SearchField，Enter 由它过完 IME 守卫后 emit 给 onSearchEnter。
+  assert.match(list, /@enter="onSearchEnter"/, "回车仍然要打开搜索弹窗");
+  assert.ok(!list.includes('@keydown.enter.prevent="onSearchEnter"'), "旧的裸 keydown 绑定不应回来（IME 守卫已收进 SearchField）");
   // ② 联系人页的姓名过滤仍走延迟镜像（连发粘贴不卡）
   assert.match(list, /const \{ keyword, query \} = useSearchKeyword\(\)/, "输入状态来自 useSearchKeyword");
   const composable = read("composables/useSearchKeyword.ts");

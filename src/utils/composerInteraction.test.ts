@@ -164,9 +164,10 @@ test("回到最新按钮纯圆无文字且水平居中（回退成文字胶囊�
 test("输入框高度收敛为三档（单行 36/40、多行 44；出现 h-7/h-8 会红）", () => {
   // 高度归外壳/工具条行所有的输入，逐条登记理由；不登记就会因"没有档位"判红。
   const heightOwnedByShell = new Set([
-    "components/ConversationList.vue", // 输入在 h-9 搜索壳内
-    "components/search/ChatSearchDialog.vue", // 输入在 h-9 搜索壳内
-    "components/LogViewer.vue", // 透明内联筛选，行高由工具条决定
+    "components/ConversationList.vue", // 输入在 SearchField 外壳内
+    "components/search/ChatSearchDialog.vue", // 输入在 SearchField 外壳内
+    "components/LogViewer.vue", // 输入在 SearchField 外壳内
+    "components/ui/SearchField.vue", // 2026-12-17 统一搜索框：高度由 size 档（h-8/h-9/h-11）外壳决定
   ]);
   const walk = (dir: string): string[] =>
     readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {

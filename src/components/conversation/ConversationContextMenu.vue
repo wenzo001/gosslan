@@ -14,7 +14,7 @@ import { DropdownMenuItem, DropdownMenuSeparator } from "reka-ui";
 import { t } from "@/i18n";
 import ContextMenu from "@/components/ContextMenu.vue";
 
-defineProps<{ x: number; y: number; pinned: boolean; groupId?: string | null; dnd?: boolean }>();
+defineProps<{ x: number; y: number; pinned: boolean; groupId?: string | null; dnd?: boolean; selfChat?: boolean }>();
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "toggle-pin"): void;
@@ -45,6 +45,6 @@ const emit = defineEmits<{
       <Icon name="trash2" />
       {{ t("conv.delete") }}
     </DropdownMenuItem>
-    <div class="gosslan-menu-hint">{{ t("conv.delete.hint") }}</div>
+    <div class="gosslan-menu-hint">{{ selfChat ? t("conv.deleteSelf.hint") : t("conv.delete.hint") }}</div>
   </ContextMenu>
 </template>

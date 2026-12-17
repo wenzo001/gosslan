@@ -3,6 +3,7 @@ import { createInitScope } from "@/utils/initScope";
 import Icon from "@/components/ui/Icon.vue";
 import type { IconName } from "@/components/ui/iconRegistry";
 import SegmentedControl from "@/components/ui/SegmentedControl.vue";
+import SearchField from "@/components/ui/SearchField.vue";
 import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
@@ -925,11 +926,10 @@ async function download(e: ShareEntry) {
           trigger-class="h-9 min-w-0 flex-1"
           class="min-w-0 flex-1"
         />
-        <div class="relative min-w-0 flex-1">
-          <Icon name="search" class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--gosslan-text-2)]" aria-hidden="true" />
-          <input
+        <div class="flex min-w-0 flex-1">
+          <SearchField
             v-model="historyQuery"
-            class="h-9 w-full min-w-0 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] pl-9 pr-3 text-meta outline-none transition focus:border-[var(--gosslan-primary)]"
+            class="min-w-0 flex-1"
             :placeholder="t('share.filterPath')"
             :aria-label="t('share.filterPath')"
           />
