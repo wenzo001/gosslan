@@ -844,6 +844,24 @@ async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
     report.shortWindow = await a.eval("({width:innerWidth,height:innerHeight,mobile:document.documentElement.classList.contains('is-mobile')})");
     await clickButtonByTitle(a, ["Group Tasks", "群任务"]);
     await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[data-todo-row]').length>0`), "embedded task board", 45_000);
+    // 首次进入群任务会自动弹出「帮助」弹窗（BaseModal，窄窗移动布局下为整页形态）。它是模态层，
+    // 盖在列表上会吃掉真实滚轮事件（2026-12-17 实测：截图确认帮助弹窗铺满 360×640 视口，
+    // 下方列表的 wheel 判据读到 first=0 wheeled=0）。这里先按用户路径确认它以弹窗形态出现并关掉，
+    // 再验证任务列表本身的滚动 —— 不是把弹窗绕过或预写 seen。
+    const helpDialogOpen = () =>
+      a.eval(`${VISIBLE_MATCHES}('[role=dialog]').some(d => !!d.querySelector('#group-tasks-help-card'))`);
+    let helpOpened = false;
+    try {
+      await waitFor(helpDialogOpen, "group tasks first-run help dialog", 10_000);
+      helpOpened = true;
+    } catch {
+      /* 下方 ledger 明确记录，不静默跳过 */
+    }
+    ledger.add("group tasks first-run help opens as dialog", helpOpened, { helpOpened });
+    if (helpOpened) {
+      await closeTop(a);
+      await waitFor(async () => !(await helpDialogOpen()), "group tasks help dialog closed", 5_000);
+    }
     await checkScroller(a, ledger, artifactDir, "task-board-short-window", ".gosslan-dialog-page .gosslan-os", { overflow: true, startText: `SCROLL-TODO-${String(todoCount - 1).padStart(4, "0")}`, endText: "SCROLL-TODO-0000" });
     await a.eval(`(() => { const b=${VISIBLE_MATCHES}('[data-todo-row]')[0]?.querySelector('button'); if(!b)throw new Error('todo row button missing'); b.click(); })()`);
     await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[role=dialog]').length>=2`), "nested task detail", 15_000);
