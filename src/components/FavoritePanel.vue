@@ -765,27 +765,45 @@ async function confirmDelete() {
               >
                 <BackArrow />
               </button>
-              <span class="text-title font-medium text-[var(--gosslan-text)]">{{ t("nav.favorites") }}</span>
+              <span class="text-title font-semibold text-[var(--gosslan-text)]">{{ t("nav.favorites") }}</span>
             </div>
-            <input
-              v-model="keyword"
-              :maxlength="MAX_LIST_FILTER_KEYWORD_CHARS"
-              autocomplete="off"
-              :placeholder="t('favorite.searchPlaceholder')"
-              class="h-10 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] px-3 py-1.5 text-body outline-none placeholder:text-[var(--gosslan-placeholder)] focus:border-[var(--gosslan-primary)]"
-            />
-            <!-- 类型筛选：独立胶囊 chips，与「群任务过滤 / 日志时间窗口」同款
-                 （此前激活态写了不存在的 `bg-primary` 类导致选中没底色，用户 2026-09-20；
-                 这里对齐 GroupTasksBoard 的标准 chip 配方）。 -->
-            <div class="flex shrink-0 flex-wrap items-center gap-1">
+            <!-- Apple 搜索框：输入框本体仍与列表内容同一条左缘（探针按 input 左缘对账），
+                 图标与清除键绝对定位在框内，不改变输入框矩形左边。 -->
+            <div class="relative">
+              <Icon
+                name="search"
+                class="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--gosslan-text-2)]"
+                aria-hidden="true"
+              />
+              <input
+                v-model="keyword"
+                type="search"
+                :maxlength="MAX_LIST_FILTER_KEYWORD_CHARS"
+                autocomplete="off"
+                :placeholder="t('favorite.searchPlaceholder')"
+                class="h-9 w-full rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-field)] pl-8 pr-9 text-body outline-none placeholder:text-[var(--gosslan-placeholder)] focus:border-[var(--gosslan-primary)] [&::-webkit-search-cancel-button]:hidden"
+              />
+              <button
+                v-if="keyword"
+                type="button"
+                class="tap-safe absolute right-1 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+                :title="t('search.clear')"
+                :aria-label="t('search.clear')"
+                @click="keyword = ''"
+              >
+                <Icon name="x" class="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <!-- 类型筛选：Apple 分段控件外观；保留 button[aria-pressed] 语义（探针按此读数）。 -->
+            <div class="flex shrink-0 items-center gap-0.5 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] p-0.5">
               <button
                 v-for="f in FILTERS"
                 :key="f.key"
                 type="button"
-                class="tap-safe rounded-full px-2.5 py-1 text-meta transition"
+                class="tap-safe min-h-7 flex-1 whitespace-nowrap rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-center text-caption transition"
                 :class="filterKind === f.key
-                  ? 'border border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
-                  : 'border border-transparent text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
+                  ? 'bg-[var(--gosslan-primary-active)] font-medium text-[var(--gosslan-on-primary)] shadow-[var(--gosslan-shadow-control)]'
+                  : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
                 :aria-pressed="filterKind === f.key"
                 @click="filterKind = f.key"
               >
@@ -816,24 +834,31 @@ async function confirmDelete() {
                 <Icon :name="row.icon" class="h-4 w-4" />
               </span>
               <span class="min-w-0 max-w-full flex-1" :class="app.isMobile ? 'pr-7' : ''">
-                <span class="block max-w-full truncate text-body" :class="'text-[var(--gosslan-text)]'" :title="row.title">
+                <span
+                  class="block max-w-full truncate text-body font-medium"
+                  :class="'text-[var(--gosslan-text)]'"
+                  :title="row.title"
+                >
                   {{ row.title }}
                 </span>
+                <!-- Apple 列表两行式：标题 + 一行元信息（时间 · 大小/摘要），不再堆三行。 -->
                 <span
-                  v-if="row.subtitle"
-                  class="mt-0.5 block truncate text-caption"
-                  :class="'text-[var(--gosslan-text-2)]'"
-                  :title="row.subtitle"
+                  class="mt-0.5 flex min-w-0 items-center gap-1.5 truncate text-caption text-[var(--gosslan-text-2)]"
+                  :title="row.subtitle ? `${fmtConversationTime(row.f.favorited_at, t)} · ${row.subtitle}` : undefined"
                 >
-                  {{ row.subtitle }}
-                </span>
-                <span class="mt-0.5 block text-caption" :class="'text-[var(--gosslan-text-2)]'">
-                  {{ fmtConversationTime(row.f.favorited_at, t) }}
-                  <template v-if="!row.f.available"> · {{ t("favorite.mediaGone") }}</template>
+                  <span class="shrink-0 tabular-nums">{{ fmtConversationTime(row.f.favorited_at, t) }}</span>
+                  <template v-if="row.subtitle">
+                    <span aria-hidden="true" class="opacity-60">·</span>
+                    <span class="min-w-0 truncate" :title="row.subtitle">{{ row.subtitle }}</span>
+                  </template>
+                  <template v-if="!row.f.available">
+                    <span aria-hidden="true" class="opacity-60">·</span>
+                    <span class="shrink-0">{{ t("favorite.mediaGone") }}</span>
+                  </template>
                 </span>
               </span>
             </button>
-            <!-- 微信式行间细分隔线：从文本列起（图标后缩进 = px-3 + 32 图标 + gap-2.5），
+            <!-- 行间细分隔线：从文本列起（图标后缩进 = px-3 + 32 图标 + gap-2.5），
                  与聊天/通讯录列表同款（用户 2026-09-20：收藏列表的风格要和别的列表统一）。 -->
             <div class="pointer-events-none absolute bottom-0 left-[54px] right-0 h-px bg-[var(--gosslan-divider)]"></div>
             <button
@@ -882,19 +907,19 @@ async function confirmDelete() {
             >
               <BackArrow />
             </button>
-            <span class="min-w-0 truncate text-title font-medium text-[var(--gosslan-text)]" :title="favTitle">{{ favTitle }}</span>
+            <span class="min-w-0 truncate text-title font-semibold text-[var(--gosslan-text)]" :title="favTitle">{{ favTitle }}</span>
           </header>
 
-          <OverlayScroll class="gosslan-scroll min-h-0 flex-1 py-3 pb-[max(var(--gosslan-inset-bottom),0.75rem)]">
-            <div class="mb-2 flex items-center gap-2 text-caption text-[var(--gosslan-text-2)]">
-              <span class="truncate" :title="senderName(active)">{{ senderName(active) }}</span>
-              <span>·</span>
-              <span>{{ t("favorite.from", { time: fmtConversationTime(active.favorited_at, t) }) }}</span>
+          <OverlayScroll class="gosslan-scroll min-h-0 flex-1 py-4 pb-[max(var(--gosslan-inset-bottom),0.75rem)]">
+            <div class="mb-3 flex min-w-0 items-center gap-1.5 text-caption text-[var(--gosslan-text-2)]">
+              <span class="truncate font-medium text-[var(--gosslan-text)]" :title="senderName(active)">{{ senderName(active) }}</span>
+              <span aria-hidden="true" class="opacity-60">·</span>
+              <span class="shrink-0">{{ t("favorite.from", { time: fmtConversationTime(active.favorited_at, t) }) }}</span>
             </div>
 
             <div
               v-if="active.kind === 'text' || active.kind === 'code'"
-              class="gosslan-selectable break-words whitespace-pre-wrap rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-panel)] p-3 text-body text-[var(--gosslan-text)]"
+              class="gosslan-selectable break-words whitespace-pre-wrap rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4 text-body leading-relaxed text-[var(--gosslan-text)]"
             >
               {{ active.content }}
             </div>
@@ -926,9 +951,9 @@ async function confirmDelete() {
               @keydown.enter.prevent="previewImage(active)"
             />
 
-            <div v-else-if="active.kind === 'merge'" class="space-y-2">
+            <div v-else-if="active.kind === 'merge'" class="space-y-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4">
               <div class="text-meta text-[var(--gosslan-text-2)]">{{ mergeSummary(active.content) }}</div>
-              <div class="space-y-1.5">
+              <div class="space-y-2">
                 <div v-for="(it, i) in activeMergeItems" :key="i" class="space-y-0.5">
                   <div class="text-caption text-[var(--gosslan-text-2)]">{{ it.sender }}</div>
                   <div class="gosslan-selectable break-words whitespace-pre-wrap text-body text-[var(--gosslan-text)]">
@@ -944,7 +969,7 @@ async function confirmDelete() {
                  把 JSON 载荷当文件名/后缀显示（用户 2026-09-21：「收藏的卡片收藏详情里不显示」）。 -->
             <div
               v-else-if="activeCardText !== null"
-              class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-panel)] p-3"
+              class="rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4"
             >
               <div class="flex items-start gap-2">
                 <Icon
@@ -998,7 +1023,7 @@ async function confirmDelete() {
               </div>
             </div>
 
-            <div v-else class="min-w-0 overflow-hidden rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-panel)] p-3">
+            <div v-else class="min-w-0 overflow-hidden rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4">
               <div class="max-w-full truncate text-body font-medium text-[var(--gosslan-text)]" :title="displayName(active)">
                 {{ displayName(active) }}
               </div>
@@ -1009,13 +1034,12 @@ async function confirmDelete() {
             </div>
           </OverlayScroll>
 
-          <!-- 底部操作条：图标在上、11px 字在下、等宽分布（微信 PC 收藏详情同款）。
-               每项**必带图标** —— 旧版"查看图片/另存为"是裸文字，跟带图标项混排就是参差感的主因。
-               min-w-14 保证字不挤压截断；真放不下时横向滚动兜底，绝不折行。 -->
-          <div class="mt-2 flex shrink-0 items-stretch gap-0.5 overflow-x-auto border-t border-[var(--gosslan-divider)] px-2 pb-2 pt-1">
+          <!-- 底部操作条：Apple 工具栏样式 —— 面板底、顶部细分隔，图标在上、短标签在下，
+               等宽分布，每项 44pt 命中高度；放不下时横向滚动兜底，绝不折行。 -->
+          <div class="flex shrink-0 items-stretch gap-0.5 overflow-x-auto border-t border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] px-2 pb-[max(var(--gosslan-inset-bottom),0.5rem)] pt-1.5">
             <button
               v-if="canCopyActive"
-              class="tap-safe flex min-w-14 flex-1 flex-col items-center gap-0.5 rounded-[var(--gosslan-radius-sm)] py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
               @click="copyItem(active)"
             >
               <Icon name="copy" class="h-4 w-4" aria-hidden="true" />
@@ -1023,7 +1047,7 @@ async function confirmDelete() {
             </button>
             <button
               v-if="isForwardableKind(active.kind)"
-              class="tap-safe flex min-w-14 flex-1 flex-col items-center gap-0.5 rounded-[var(--gosslan-radius-sm)] py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
               @click="startForward(active)"
             >
               <Icon name="share2" class="h-4 w-4" aria-hidden="true" />
@@ -1031,7 +1055,7 @@ async function confirmDelete() {
             </button>
             <button
               v-if="active.kind === 'image'"
-              class="tap-safe flex min-w-14 flex-1 flex-col items-center gap-0.5 rounded-[var(--gosslan-radius-sm)] py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
               @click="previewImage(active)"
             >
               <Icon name="image-icon" class="h-4 w-4" aria-hidden="true" />
@@ -1039,7 +1063,7 @@ async function confirmDelete() {
             </button>
             <button
               v-if="active.kind === 'file'"
-              class="tap-safe flex min-w-14 flex-1 flex-col items-center gap-0.5 rounded-[var(--gosslan-radius-sm)] py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
               @click="openItem(active)"
             >
               <Icon name="folder-open" class="h-4 w-4" aria-hidden="true" />
@@ -1047,21 +1071,21 @@ async function confirmDelete() {
             </button>
             <button
               v-if="active.kind === 'image' || active.kind === 'file'"
-              class="tap-safe flex min-w-14 flex-1 flex-col items-center gap-0.5 rounded-[var(--gosslan-radius-sm)] py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
               @click="saveItem(active)"
             >
               <Icon name="download" class="h-4 w-4" aria-hidden="true" />
               <span class="whitespace-nowrap">{{ t("favorite.saveAs") }}</span>
             </button>
             <button
-              class="tap-safe flex min-w-14 flex-1 flex-col items-center gap-0.5 rounded-[var(--gosslan-radius-sm)] py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+              class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
               @click="locate(active)"
             >
               <Icon name="corner-up-left" class="h-4 w-4" aria-hidden="true" />
               <span class="whitespace-nowrap">{{ t("favorite.locate") }}</span>
             </button>
             <button
-              class="tap-safe flex min-w-14 flex-1 flex-col items-center gap-0.5 rounded-[var(--gosslan-radius-sm)] py-1.5 text-caption text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
+              class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
               @click="askDelete(active)"
             >
               <Icon name="trash2" class="h-4 w-4" aria-hidden="true" />
@@ -1070,8 +1094,11 @@ async function confirmDelete() {
           </div>
         </div>
         </Transition>
-        <div v-if="!active" class="hidden flex-1 items-center justify-center text-meta text-[var(--gosslan-text-2)] desktop:sm:flex">
-          {{ t("favorite.pickOne") }}
+        <div v-if="!active" class="hidden flex-1 flex-col items-center justify-center gap-3 text-[var(--gosslan-text-2)] desktop:sm:flex">
+          <span class="flex h-14 w-14 items-center justify-center rounded-[var(--gosslan-radius-xl)] bg-[var(--gosslan-panel)] shadow-[inset_0_0_0_1px_var(--gosslan-border)]">
+            <Icon name="bookmark" class="h-6 w-6 opacity-60" aria-hidden="true" />
+          </span>
+          <span class="text-meta">{{ t("favorite.pickOne") }}</span>
         </div>
       </div>
 

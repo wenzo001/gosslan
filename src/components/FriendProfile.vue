@@ -305,54 +305,64 @@ const confirmRemove = ref(false);
       >
         <BackArrow />
       </button>
-      <span class="truncate text-title font-medium" :title="nickname">{{ nickname }}</span>
+      <span class="truncate text-title font-semibold text-[var(--gosslan-text)]" :title="nickname">{{ nickname }}</span>
     </div>
 
     <OverlayScroll class="gosslan-scroll flex-1 py-6">
       <div class="mx-auto w-full max-w-[560px]">
-        <!-- 头部（紧凑版）：头像 + 昵称行（含在线状态 + 发消息按钮一行内）
-             信息密度翻倍：原来 mt-7 才到分组卡，现在 mt-3 就到了。
-             发消息按钮放到头像右侧，一进来就能点，不用滑。 -->
-        <div class="flex items-start gap-4">
-          <AvatarBox
-            class="h-14 w-14 shrink-0 text-xl font-medium"
-            :class="!onlineShown ? 'grayscale opacity-70' : ''"
-            :id="friend.device_id"
-            :src="avatar"
-          />
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2">
-              <span class="truncate text-lg font-semibold" :title="nickname">{{ nickname }}</span>
-              <span
-                v-if="friend.onlineKnown"
-                class="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-caption"
-                :class="onlineShown
-                  ? 'bg-[var(--gosslan-success-soft)] text-[var(--gosslan-success-ink)]'
-                  : 'bg-[var(--gosslan-hover)] text-[var(--gosslan-text-2)]'"
-              >
-                <span
-                  class="h-1.5 w-1.5 rounded-full"
-                  :class="onlineShown ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
-                ></span>
-                {{ onlineShown ? t("common.online") : t("common.offline") }}
-              </span>
-              <!-- 发消息按钮：primary，跟在昵称后面，一抬头就能点；
-                   shrink-0 whitespace-nowrap：长昵称时不被挤得换行（移动端窄屏最容易撞此问题）。 -->
-              <button
-                v-if="isFriend"
-                class="tap-safe ml-auto inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-primary-active px-3 text-meta font-medium text-[var(--gosslan-on-primary)] transition hover:bg-primary-hover"
-                @click="emit('send-message', friend.device_id)"
-              >
-                <Icon name="message-circle" class="h-3.5 w-3.5" />
-                {{ t("common.sendMessage") }}
-              </button>
-            </div>
-            <!-- 次行：连接方式 + 安全码首段（一行，不再两行） -->
-            <div v-if="isFriend && !isSelf" class="mt-1 flex items-center gap-3 truncate text-meta leading-relaxed text-[var(--gosslan-text-2)]" :title="safetyFirstGroup ? `${address} · ${safetyFirstGroup}` : address">
-              <span class="truncate" :title="address">{{ t("peer.link.label") }}{{ t("common.sep.colon") }}<span class="font-mono">{{ address }}</span></span>
-              <span class="h-3 w-px shrink-0 bg-[var(--gosslan-divider)]"></span>
-              <span>{{ t("friend.profile.safetyFirst") }}{{ t("common.sep.colon") }}<span class="font-mono">{{ safetyFirstGroup ?? t("common.notSet") }}</span><span v-if="safetyFirstGroup" class="opacity-60">…</span></span>            </div>
+        <!-- Apple 联系人式头部：居中大头像 + 姓名 + 在线/连接信息，主操作「发消息」紧随其下。 -->
+        <div class="flex flex-col items-center px-2 pt-1 text-center">
+          <div class="relative shrink-0">
+            <AvatarBox
+              class="h-20 w-20 shrink-0 text-2xl font-medium"
+              :class="!onlineShown ? 'grayscale opacity-70' : ''"
+              :id="friend.device_id"
+              :src="avatar"
+            />
+            <span
+              v-if="friend.onlineKnown"
+              class="absolute bottom-1 right-1 h-3.5 w-3.5 rounded-full border-2 border-[var(--gosslan-chat)]"
+              :class="onlineShown ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
+            ></span>
           </div>
+          <h2 class="mt-3 max-w-full truncate text-display font-semibold text-[var(--gosslan-text)]" :title="nickname">
+            {{ nickname }}
+          </h2>
+          <div
+            v-if="friend.onlineKnown"
+            class="mt-1 inline-flex items-center gap-1.5 text-caption"
+            :class="onlineShown ? 'text-[var(--gosslan-success-ink)]' : 'text-[var(--gosslan-text-2)]'"
+          >
+            <span
+              class="h-1.5 w-1.5 rounded-full"
+              :class="onlineShown ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
+            ></span>
+            {{ onlineShown ? t("common.online") : t("common.offline") }}
+          </div>
+          <!-- 连接方式 + 安全码首段（一行，完整值在下面资料卡里） -->
+          <div
+            v-if="isFriend && !isSelf"
+            class="mt-1.5 flex max-w-full items-center gap-2 truncate text-caption leading-relaxed text-[var(--gosslan-text-2)]"
+            :title="safetyFirstGroup ? `${address} · ${safetyFirstGroup}` : address"
+          >
+            <span class="truncate" :title="address">
+              {{ t("peer.link.label") }}{{ t("common.sep.colon") }}<span class="font-mono">{{ address }}</span>
+            </span>
+            <span class="h-3 w-px shrink-0 bg-[var(--gosslan-divider)]"></span>
+            <span class="truncate" :title="safetyNumber ?? undefined">
+              {{ t("friend.profile.safetyFirst") }}{{ t("common.sep.colon") }}<span class="font-mono">{{ safetyFirstGroup ?? t("common.notSet") }}</span><span v-if="safetyFirstGroup" class="opacity-60">…</span>
+            </span>
+          </div>
+          <PrimaryBtn
+            v-if="isFriend"
+            size="large"
+            shrink
+            class="mt-4"
+            @click="emit('send-message', friend.device_id)"
+          >
+            <Icon name="message-circle" class="h-4 w-4" />
+            {{ t("common.sendMessage") }}
+          </PrimaryBtn>
         </div>
 
         <!-- 单张合并卡：去掉两个 section 标题 + 收紧 py-3 → py-2.5。
@@ -371,7 +381,7 @@ const confirmRemove = ref(false);
                 </span>
               </span>
             </div>
-            <div class="h-px bg-[var(--gosslan-divider)]"></div>
+            <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
             <!-- 安全码（防中间人核心，放在最上面让它显眼，但不再占两大块）。「自己」不适用 -->
             <template v-if="isFriend && !isSelf">
             <div class="flex items-start justify-between gap-3 px-4 py-2.5">
@@ -429,7 +439,7 @@ const confirmRemove = ref(false);
               </div>
             </div>
             </template>
-            <div class="h-px bg-[var(--gosslan-divider)]"></div>
+            <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
             <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceType") }}</span>
               <span>{{ t(deviceTypeKey(deviceType)) }}</span>
@@ -437,7 +447,7 @@ const confirmRemove = ref(false);
             <!-- 版本行：只在"知道点什么"时出现。老实例（两个字段都没报）整行不显示 ——
                  不猜版本、也不用"未知"占位糊一面墙。 -->
             <template v-if="appVersion || versionNewer">
-              <div class="h-px bg-[var(--gosslan-divider)]"></div>
+              <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
               <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-body">
                 <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.version") }}</span>
                 <span class="text-right">
@@ -453,25 +463,25 @@ const confirmRemove = ref(false);
               </div>
             </template>
             <template v-if="addressLine">
-              <div class="h-px bg-[var(--gosslan-divider)]"></div>
+              <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
               <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
                 <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.ip") }}</span>
                 <span class="truncate font-mono text-meta" :title="addressLine">{{ addressLine }}</span>
               </div>
             </template>
             <template v-if="linkInfo.tcp_port">
-              <div class="h-px bg-[var(--gosslan-divider)]"></div>
+              <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
               <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
                 <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.port") }}</span>
                 <span class="font-mono text-meta">{{ linkInfo.tcp_port }}</span>
               </div>
             </template>
-            <div class="h-px bg-[var(--gosslan-divider)]"></div>
+            <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
             <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-body">
               <span class="shrink-0 pt-0.5 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceId") }}</span>              <span class="break-all text-right font-mono text-meta">{{ friend.device_id }}</span>
             </div>
             <template v-if="isFriend">
-            <div class="h-px bg-[var(--gosslan-divider)]"></div>
+            <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
             <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.e2ee") }}</span>
               <span class="text-right text-meta text-[var(--gosslan-success-ink)]">{{ t("friend.profile.e2eeOn") }}</span>
@@ -521,15 +531,17 @@ const confirmRemove = ref(false);
           </div>
         </section>
 
-        <!-- 底部只留"删除好友"——发消息按钮已经在头部。用紧凑横排而不是图标在上的大按钮。 -->
-        <div class="mt-4 flex justify-center pb-4">
-          <button
-            v-if="isFriend && !isSelf"
-            class="tap-safe inline-flex items-center gap-1.5 rounded-full border border-[var(--gosslan-border)] px-4 py-1.5 text-meta text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
-            @click="confirmRemove = true"
-          >
-            <Icon name="user-minus" class="h-3.5 w-3.5" />
-            {{ t("common.deleteFriend") }}          </button>
+        <!-- 破坏性操作独立成组（Apple 设置/联系人标准）：不放在头部抢主操作，居中一行红字。 -->
+        <div v-if="isFriend && !isSelf" class="mt-4 pb-4">
+          <div class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)]">
+            <button
+              class="tap-safe flex min-h-11 w-full items-center justify-center gap-1.5 px-4 py-2.5 text-body font-medium text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
+              @click="confirmRemove = true"
+            >
+              <Icon name="user-minus" class="h-4 w-4" />
+              {{ t("common.deleteFriend") }}
+            </button>
+          </div>
         </div>
       </div>
     </OverlayScroll>

@@ -13,7 +13,7 @@ const props = defineProps<{
   /**
    * 通讯录分组模式（用户需求 2026-09-12 第 17 条）：
    * 「这个头像可以小一些……但是离线、在线的这个还是要有的。就是它跟那个消息列表可以区别一下。」
-   * compact = 头像 40→32px、行高 64→56px、缩进线跟着左移；**在线状态点保留**（离线仍标灰半透），
+   * compact = 头像 40→36px、行高 64→56px、缩进线跟着左移；**在线状态点保留**（离线仍标灰半透），
    * 只是省掉「在线/离线」文字行把列表压得更紧凑。
    */
   compact?: boolean;
@@ -101,19 +101,19 @@ function openFriend(friend: Friend) {
     @touchend.passive="press.clear"
     @touchcancel.passive="press.clear"
   >
-    <!-- 微信式行间细分隔线：从文本列起（头像后缩进） -->
+    <!-- 行间细分隔线：从文本列起（头像后缩进）。头像按 Apple 联系人列表取 36/40pt 档。 -->
     <div
       class="absolute bottom-0 right-0 h-px bg-[var(--gosslan-divider)]"
-      :class="compact ? 'left-[56px]' : 'left-[64px]'"
+      :class="compact ? 'left-[60px]' : 'left-[64px]'"
     ></div>
     <div class="relative shrink-0">
       <AvatarBox
-        :class="[compact ? 'h-8 w-8' : 'h-10 w-10', !friend.online ? 'grayscale opacity-70' : '']"
+        :class="[compact ? 'h-9 w-9' : 'h-10 w-10', !friend.online ? 'grayscale opacity-70' : '']"
         :id="friend.device_id"
         :src="friend.avatar"
       />
       <span
-        class="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--gosslan-list)]"
+        class="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-[var(--gosslan-list)]"
         :class="friend.online ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
       ></span>
     </div>
@@ -132,7 +132,7 @@ function openFriend(friend: Friend) {
         </span>
         <div
           class="truncate text-body leading-5"
-          :class="active ? 'font-medium text-[var(--gosslan-text)]' : 'text-[var(--gosslan-text)]'"
+          :class="active ? 'font-semibold text-[var(--gosslan-text)]' : 'font-medium text-[var(--gosslan-text)]'"
           :title="displayName"
         >
           {{ displayName }}

@@ -195,7 +195,8 @@ fn build(app: &AppHandle, lang: UiLang) -> tauri::Result<Menu<tauri::Wry>> {
     // 基础导航动作放进 Window 菜单，由外链窗模块仅在当前聚焦窗为 link 时执行。
     window_menu = window_menu.separator();
     for (id, label) in link_labels {
-        window_menu = window_menu.text(id, label);
+        let item = crate::external_link_window::link_menu_item(app, id, label)?;
+        window_menu = window_menu.item(&item);
     }
     let window_menu = window_menu
         .separator()

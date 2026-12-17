@@ -185,6 +185,7 @@ async function take(item: PersonalTodoItem) {
       :open="app.myTasksOpen"
       :title="t('todo.myTasks.title')"
       width="max-w-lg"
+      :fullscreen="app.isMobile"
       @close="app.closeMyTasks()"
     >
       <StateBlock
@@ -206,12 +207,12 @@ async function take(item: PersonalTodoItem) {
         <!-- 部分群读取失败：不把整块已有数据换成错误页，但要让失败可见且能重试。 -->
         <div
           v-if="errorText"
-          class="mb-2 flex items-center gap-2 text-caption text-[var(--gosslan-danger-ink)]"
+          class="mb-3 flex items-center gap-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] px-3 py-2 text-caption text-[var(--gosslan-danger-ink)]"
         >
           <span class="min-w-0 flex-1">{{ t("todo.myTasks.loadFailHint") }}</span>
           <button
             type="button"
-            class="tap-safe shrink-0 rounded-[var(--gosslan-radius-sm)] px-1.5 py-0.5 font-medium text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
+            class="tap-safe shrink-0 rounded-[var(--gosslan-radius-sm)] px-2 py-0.5 font-medium text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-hover)]"
             @click="retry"
           >
             {{ t("common.retry") }}
@@ -225,58 +226,60 @@ async function take(item: PersonalTodoItem) {
           :detail="t('todo.myTasks.emptyHint')"
         />
         <OverlayScroll v-else size="thin" class="gosslan-scroll max-h-[60vh]">
-          <div class="space-y-4 pb-1">
+          <div class="space-y-5 pb-2">
             <section v-for="s in sections" :key="s.key">
-              <div class="mb-1 flex items-baseline gap-2 px-1">
-                <h3 class="text-meta font-medium text-[var(--gosslan-text)]">{{ t(s.titleKey) }}</h3>
-                <span class="text-caption tabular-nums text-[var(--gosslan-text-2)]">{{ s.items.length }}</span>
+              <!-- Apple 分组列表：小节标题在卡片外，计数右对齐，卡片内行分隔线内缩。 -->
+              <div class="mb-1.5 flex items-baseline justify-between gap-2 px-1">
+                <h3 class="text-caption font-semibold text-[var(--gosslan-text-2)]">{{ t(s.titleKey) }}</h3>
+                <span class="shrink-0 text-caption tabular-nums text-[var(--gosslan-text-2)]">{{ s.items.length }}</span>
               </div>
-              <p v-if="s.hintKey" class="mb-1 px-1 text-caption text-[var(--gosslan-text-2)]">
+              <p v-if="s.hintKey" class="mb-1.5 px-1 text-caption leading-relaxed text-[var(--gosslan-text-2)]">
                 {{ t(s.hintKey) }}
               </p>
-              <ul class="space-y-1">
+              <ul class="overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)]">
                 <li
-                  v-for="item in s.items"
+                  v-for="(item, idx) in s.items"
                   :key="`${item.convId}:${item.todoId}`"
-                  class="flex items-center gap-2 rounded-[var(--gosslan-radius-md)] px-1.5 py-1.5 transition hover:bg-[var(--gosslan-hover)]"
+                  class="relative flex min-h-11 items-center gap-2 px-3 transition hover:bg-[var(--gosslan-hover)]"
                 >
+                  <div v-if="idx > 0" class="pointer-events-none absolute inset-x-3 top-0 h-px bg-[var(--gosslan-divider)]"></div>
                   <!-- 标题第一行（主信息），群名/阶段/角色/截止放第二行：跨群列表里
                        先扫到“要做什么”，再看“在哪个群/谁负责/何时到期”。 -->
                   <button
                     type="button"
-                    class="tap-safe min-w-0 flex-1 text-left"
+                    class="tap-safe flex min-h-11 min-w-0 flex-1 items-center gap-2 py-2 text-left"
                     :aria-label="rowAriaLabel(item, { role: true, due: true })"
                     @click="openItem(item)"
                   >
-                    <div class="min-w-0">
+                    <span class="min-w-0 flex-1">
                       <span
                         class="block truncate text-body font-medium text-[var(--gosslan-text)]"
                         :title="item.title || t('todo.untitled')"
                       >
                         {{ item.title || t("todo.untitled") }}
                       </span>
-                    </div>
-                    <div class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-[var(--gosslan-text-2)]">
-                      <span class="max-w-[45%] truncate" :title="groupName(item)">{{ groupName(item) }}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{{ stageText(item) }}</span>
-                      <template v-if="roleText(item)">
+                      <span class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-[var(--gosslan-text-2)]">
+                        <span class="max-w-[45%] truncate" :title="groupName(item)">{{ groupName(item) }}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{{ roleText(item) }}</span>
-                      </template>
-                      <template v-if="item.dueAt">
-                        <span aria-hidden="true">·</span>
-                        <span
-                          :class="overdue(item)
-                            ? 'font-medium text-[var(--gosslan-danger-ink)]'
-                            : item.dueAt === localToday()
-                              ? 'text-[var(--gosslan-warning-text-ink)]'
-                              : ''"
-                        >
-                          {{ dueLabel(item) }}
-                        </span>
-                      </template>
-                    </div>
+                        <span>{{ stageText(item) }}</span>
+                        <template v-if="roleText(item)">
+                          <span aria-hidden="true">·</span>
+                          <span>{{ roleText(item) }}</span>
+                        </template>
+                        <template v-if="item.dueAt">
+                          <span aria-hidden="true">·</span>
+                          <span
+                            :class="overdue(item)
+                              ? 'font-medium text-[var(--gosslan-danger-ink)]'
+                              : item.dueAt === localToday()
+                                ? 'text-[var(--gosslan-warning-text-ink)]'
+                                : ''"
+                          >
+                            {{ dueLabel(item) }}
+                          </span>
+                        </template>
+                      </span>
+                    </span>
                   </button>
                   <PrimaryBtn
                     v-if="s.key === 'takeover'"
@@ -288,7 +291,7 @@ async function take(item: PersonalTodoItem) {
                   >
                     {{ takingId === item.todoId ? t("todo.myTasks.taking") : t("todo.myTasks.take") }}
                   </PrimaryBtn>
-                  <Icon name="chevron-right" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)] opacity-60" />
+                  <Icon name="chevron-right" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)] opacity-45" />
                 </li>
               </ul>
             </section>
@@ -297,53 +300,60 @@ async function take(item: PersonalTodoItem) {
             <section v-if="participating.length > 0">
               <button
                 type="button"
-                class="tap-safe flex w-full items-center gap-1.5 rounded-[var(--gosslan-radius-md)] px-1 py-1.5 text-left text-meta font-medium text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
+                class="tap-safe flex min-h-11 w-full items-center justify-between gap-2 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] px-3 py-2 text-left transition hover:bg-[var(--gosslan-hover)]"
                 :aria-expanded="showParticipating"
                 @click="showParticipating = !showParticipating"
               >
-                <Icon :name="showParticipating ? 'chevron-down' : 'chevron-right'" class="h-3.5 w-3.5 shrink-0" />
-                <span>{{ t("todo.myTasks.participating") }}</span>
-                <span class="text-caption tabular-nums text-[var(--gosslan-text-2)]">
+                <span class="text-meta font-medium text-[var(--gosslan-text)]">{{ t("todo.myTasks.participating") }}</span>
+                <span class="flex items-center gap-1.5 text-caption tabular-nums text-[var(--gosslan-text-2)]">
                   {{ participating.length }}
+                  <Icon
+                    :name="showParticipating ? 'chevron-down' : 'chevron-right'"
+                    class="h-3.5 w-3.5 shrink-0"
+                  />
                 </span>
               </button>
-              <ul v-if="showParticipating" class="mt-1 space-y-1">
+              <ul
+                v-if="showParticipating"
+                class="mt-1.5 overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)]"
+              >
                 <li
-                  v-for="item in participating"
+                  v-for="(item, idx) in participating"
                   :key="`${item.convId}:${item.todoId}`"
-                  class="flex items-center gap-2 rounded-[var(--gosslan-radius-md)] px-1.5 py-1.5 transition hover:bg-[var(--gosslan-hover)]"
+                  class="relative flex min-h-11 items-center gap-2 px-3 transition hover:bg-[var(--gosslan-hover)]"
                 >
+                  <div v-if="idx > 0" class="pointer-events-none absolute inset-x-3 top-0 h-px bg-[var(--gosslan-divider)]"></div>
                   <button
                     type="button"
-                    class="tap-safe min-w-0 flex-1 text-left"
+                    class="tap-safe flex min-h-11 min-w-0 flex-1 items-center gap-2 py-2 text-left"
                     :aria-label="rowAriaLabel(item, { role: true, due: true })"
                     @click="openItem(item)"
                   >
-                    <div class="min-w-0">
+                    <span class="min-w-0 flex-1">
                       <span
                         class="block truncate text-body text-[var(--gosslan-text)]"
                         :title="item.title || t('todo.untitled')"
                       >
                         {{ item.title || t("todo.untitled") }}
                       </span>
-                    </div>
-                    <div class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-[var(--gosslan-text-2)]">
-                      <span class="max-w-[45%] truncate" :title="groupName(item)">{{ groupName(item) }}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{{ stageText(item) }}</span>
-                      <template v-if="roleText(item)">
+                      <span class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-[var(--gosslan-text-2)]">
+                        <span class="max-w-[45%] truncate" :title="groupName(item)">{{ groupName(item) }}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{{ roleText(item) }}</span>
-                      </template>
-                      <template v-if="item.dueAt">
-                        <span aria-hidden="true">·</span>
-                        <span :class="overdue(item) ? 'font-medium text-[var(--gosslan-danger-ink)]' : ''">
-                          {{ dueLabel(item) }}
-                        </span>
-                      </template>
-                    </div>
+                        <span>{{ stageText(item) }}</span>
+                        <template v-if="roleText(item)">
+                          <span aria-hidden="true">·</span>
+                          <span>{{ roleText(item) }}</span>
+                        </template>
+                        <template v-if="item.dueAt">
+                          <span aria-hidden="true">·</span>
+                          <span :class="overdue(item) ? 'font-medium text-[var(--gosslan-danger-ink)]' : ''">
+                            {{ dueLabel(item) }}
+                          </span>
+                        </template>
+                      </span>
+                    </span>
+                    <Icon name="chevron-right" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)] opacity-45" />
                   </button>
-                  <Icon name="chevron-right" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)] opacity-60" />
                 </li>
               </ul>
             </section>
@@ -351,43 +361,47 @@ async function take(item: PersonalTodoItem) {
             <section v-if="completed.length > 0">
               <button
                 type="button"
-                class="tap-safe flex w-full items-center gap-1.5 rounded-[var(--gosslan-radius-md)] px-1 py-1.5 text-left text-meta font-medium text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)]"
+                class="tap-safe flex min-h-11 w-full items-center justify-between gap-2 rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] px-3 py-2 text-left transition hover:bg-[var(--gosslan-hover)]"
                 :aria-expanded="showCompleted"
                 @click="showCompleted = !showCompleted"
               >
-                <Icon :name="showCompleted ? 'chevron-down' : 'chevron-right'" class="h-3.5 w-3.5 shrink-0" />
-                <span>{{ t("todo.myTasks.completed") }}</span>
-                <span class="text-caption tabular-nums text-[var(--gosslan-text-2)]">
+                <span class="text-meta font-medium text-[var(--gosslan-text)]">{{ t("todo.myTasks.completed") }}</span>
+                <span class="flex items-center gap-1.5 text-caption tabular-nums text-[var(--gosslan-text-2)]">
                   {{ t("todo.myTasks.completedCount", { n: completed.length }) }}
+                  <Icon :name="showCompleted ? 'chevron-down' : 'chevron-right'" class="h-3.5 w-3.5 shrink-0" />
                 </span>
               </button>
-              <ul v-if="showCompleted" class="mt-1 space-y-1">
+              <ul
+                v-if="showCompleted"
+                class="mt-1.5 overflow-hidden rounded-[var(--gosslan-radius-lg)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)]"
+              >
                 <li
-                  v-for="item in completed"
+                  v-for="(item, idx) in completed"
                   :key="`${item.convId}:${item.todoId}`"
-                  class="flex items-center gap-2 rounded-[var(--gosslan-radius-md)] px-1.5 py-1.5 transition hover:bg-[var(--gosslan-hover)]"
+                  class="relative flex min-h-11 items-center gap-2 px-3 transition hover:bg-[var(--gosslan-hover)]"
                 >
+                  <div v-if="idx > 0" class="pointer-events-none absolute inset-x-3 top-0 h-px bg-[var(--gosslan-divider)]"></div>
                   <button
                     type="button"
-                    class="tap-safe min-w-0 flex-1 text-left"
+                    class="tap-safe flex min-h-11 min-w-0 flex-1 items-center gap-2 py-2 text-left"
                     :aria-label="rowAriaLabel(item)"
                     @click="openItem(item)"
                   >
-                    <div class="min-w-0">
+                    <span class="min-w-0 flex-1">
                       <span
                         class="block truncate text-body text-[var(--gosslan-text-2)]"
                         :title="item.title || t('todo.untitled')"
                       >
                         {{ item.title || t("todo.untitled") }}
                       </span>
-                    </div>
-                    <div class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-[var(--gosslan-text-2)]">
-                      <span class="max-w-[45%] truncate" :title="groupName(item)">{{ groupName(item) }}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{{ stageText(item) }}</span>
-                    </div>
+                      <span class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-[var(--gosslan-text-2)]">
+                        <span class="max-w-[45%] truncate" :title="groupName(item)">{{ groupName(item) }}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{{ stageText(item) }}</span>
+                      </span>
+                    </span>
+                    <Icon name="chevron-right" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)] opacity-45" />
                   </button>
-                  <Icon name="chevron-right" class="h-3.5 w-3.5 shrink-0 text-[var(--gosslan-text-2)] opacity-60" />
                 </li>
               </ul>
             </section>

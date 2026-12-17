@@ -602,10 +602,35 @@ pub(crate) fn link_menu_labels(zh: bool) -> [(&'static str, &'static str); 5] {
     }
 }
 
+/// 导航菜单项的键盘快捷键（Apple HIG：菜单栏命令应配标准快捷键）。
+///
+/// 与浏览器/系统惯例对齐：后退 `⌘/Ctrl+[`、前进 `⌘/Ctrl+]`、刷新 `⌘/Ctrl+R`、
+/// 复制地址 `⌘/Ctrl+Shift+C`、在系统浏览器打开 `⌘/Ctrl+Shift+O`。
+pub fn link_menu_accelerator(id: &str) -> Option<&'static str> {
+    match id {
+        LINK_MENU_BACK => Some("CmdOrCtrl+["),
+        LINK_MENU_FORWARD => Some("CmdOrCtrl+]"),
+        LINK_MENU_RELOAD => Some("CmdOrCtrl+R"),
+        LINK_MENU_COPY_ADDRESS => Some("CmdOrCtrl+Shift+C"),
+        LINK_MENU_OPEN_BROWSER => Some("CmdOrCtrl+Shift+O"),
+        _ => None,
+    }
+}
+
+/// 单条导航菜单项（Windows/Linux 窗口菜单与 macOS 应用菜单共用，带标准快捷键）。
+pub fn link_menu_item(
+    app: &AppHandle,
+    id: &str,
+    label: &str,
+) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
+    tauri::menu::MenuItem::with_id(app, id, label, true, link_menu_accelerator(id))
+}
+
 pub fn build_menu(app: &AppHandle, zh: bool) -> tauri::Result<Menu<tauri::Wry>> {
     let mut builder = SubmenuBuilder::new(app, if zh { "导航" } else { "Navigation" });
     for (id, label) in link_menu_labels(zh) {
-        builder = builder.text(id, label);
+        let item = link_menu_item(app, id, label)?;
+        builder = builder.item(&item);
     }
     let navigation = builder.build()?;
     Menu::with_items(app, &[&navigation])
@@ -1002,7 +1027,7 @@ mod tests {
         }
         let menu = include_str!("menu.rs");
         assert!(menu.contains("link_menu_labels(matches!(lang, UiLang::Zh))"));
-        assert!(menu.contains("window_menu.text(id, label)"));
+        assert!(menu.contains("link_menu_item(app, id, label)"));
         assert!(menu.contains("handle_menu_action(app, event.id().as_ref())"));
         let fixture = include_str!("../tests/fixtures/external-link-window.html");
         for anchor in [

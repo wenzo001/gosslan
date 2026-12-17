@@ -234,14 +234,14 @@ const allFriends = computed(() =>
  * 「通讯录界面的搜索…应该是优先只搜索通讯录里面的人名的过滤，
  *   它应该就是一个下拉，不应该回车弹窗。」
  * ⇒ 这一处搜索**只**在通讯录里找人（好友 + 群成员），结果以**下拉**呈现，
- *   点一条直接进那个会话；**回车不弹任何窗**（弹窗是「消息」页搜索的语义）。
+ *   点一条打开这个人的资料页；**回车不弹任何窗**（弹窗是「消息」页搜索的语义）。
  *
  * 数据源与 `filteredFriends` 同源（好友 + 自己），另加群成员 —— 群里的人
  * 也算"通讯录里的人"，而全库消息检索归搜索结果页管。
  */
 interface ContactHit {
-  /** 点开的目标会话 id：好友/自己 = device_id，群成员 = group:<gid>。 */
-  convId: string;
+  /** 这个人是谁：好友/自己 = device_id，群成员 = 成员 device_id。 */
+  deviceId: string;
   /** 显示名（好友昵称 / 群成员昵称）。 */
   name: string;
   /** 副标题：群成员标出所属群，好友没有。 */
@@ -261,7 +261,7 @@ const contactHits = computed<ContactHit[]>(() => {
   const out: ContactHit[] = [];
   // 1) 好友（含"自己"）
   for (const f of allFriends.value) {
-    if (pinyinMatch(f.nickname, kw)) out.push({ convId: f.device_id, name: f.nickname, kind: "friend" });
+    if (pinyinMatch(f.nickname, kw)) out.push({ deviceId: f.device_id, name: f.nickname, kind: "friend" });
     if (out.length >= MAX_CONTACT_HITS) return out;
   }
   // 2) 群成员（群名本身由群聊会话承担，这里只列人）
@@ -272,7 +272,7 @@ const contactHits = computed<ContactHit[]>(() => {
       // 跳过"未知成员 xxxx"兜底：那不是真人名（与搜索结果页同一口径）。
       if (name.startsWith(unknownPrefix)) continue;
       if (pinyinMatch(name, kw)) {
-        out.push({ convId: `group:${g.id}`, name, sub: g.name, kind: "member" });
+        out.push({ deviceId: mid, name, sub: g.name, kind: "member" });
         if (out.length >= MAX_CONTACT_HITS) return out;
       }
     }
@@ -379,7 +379,7 @@ function onSearchEnter(e: KeyboardEvent) {
 
 /**
  * 打开下拉里指定的那一条（缺省 = 键盘当前高亮，再缺省 = 第一条）。
- * 命中 = 通讯录里的某个人 ⇒ 直接进**那个会话**，不等回车弹窗。
+ * 命中 = 通讯录里的某个人 ⇒ 打开他的资料页（与左列点击同一条链）。
  *
  * ⚠️ 行号必须由调用点显式传入：鼠标点击路径过去不传行号，`contactActiveIdx`
  * 只有 ↑↓ 键盘走位才写 ⇒ 恒为 -1 ⇒ `hits[-1]` 回落第一条 —— 点第 3 行开的是第 1 行
@@ -396,12 +396,16 @@ function openContactHit(idx?: number) {
   const hit = hits[idx ?? contactActiveIdx.value] ?? hits[0];
   if (!hit) return;
   closeContactDrop();
-  // 群成员点开是进那个群（对端 id = group:<gid>），好友点开是进单聊。
-  // 走与「联系人右键 → 发起聊天」同一条链（chat.openConversation + 路由）。
-  const opening = chat.openConversation(hit.convId);
-  void pushRoute(router, { name: "conversation", params: { convId: hit.convId } });
-  void opening;
-  if (app.isMobile) app.setMobileView("chat");
+  // 资料页只按 device_id 解析真实身份；群成员不是好友，按搜索结果快照构造最小 Friend。
+  const friend: Friend =
+    allFriends.value.find((f) => f.device_id === hit.deviceId) ?? {
+      device_id: hit.deviceId,
+      nickname: hit.name,
+      avatar: null,
+      device_type: "unknown",
+      online: false,
+    };
+  emit("open-friend", friend);
 }
 
 /** 下拉里的 ↑↓ 键盘走位。 */
@@ -561,19 +565,14 @@ async function openConv(conv: Conversation) {
   void opening;
 }
 /**
- * 通讯录点击好友 → **直达会话**（J1-5，用户 2026-11-20 拍板）：
- * 原来点行只开资料页，发消息要多一跳。会话 id = 对端 device_id
- * （不要求先有历史会话，`openConversation` 会新建）。
- * 资料页入口收拢到右键/长按菜单的「查看资料」（`openFriendProfileFromMenu`）。
+ * 通讯录点击好友 → **查看资料**（Apple HIG：列表行先预览资料，发消息由资料页的
+ * 主按钮发起，避免误触直接进入聊天）。资料页链路仍走父级的 `open-friend`。
  */
 function openFriend(f: Friend) {
-  const opening = chat.openConversation(f.device_id);
-  void pushRoute(router, { name: "conversation", params: { convId: f.device_id } });
-  void opening;
-  if (app.isMobile) app.setMobileView("chat");
+  emit("open-friend", f);
 }
 
-/** 右键/长按菜单的「查看资料」：资料页打开链路不变（仍走父级的 open-friend）。 */
+/** 右键/长按菜单的「查看资料」：与左键点击同一落点（资料页）。 */
 function openFriendProfileFromMenu() {
   const f = friendMenu.value?.friend;
   closeFriendMenu();
@@ -591,8 +590,10 @@ function startChatWithFriend() {
   const f = friendMenu.value?.friend;
   closeFriendMenu();
   if (!f) return;
-  // 与通讯录点击（openFriend，J1-5）同一条链 —— 打开会话只有这一份实现。
-  openFriend(f);
+  const opening = chat.openConversation(f.device_id);
+  void pushRoute(router, { name: "conversation", params: { convId: f.device_id } });
+  void opening;
+  if (app.isMobile) app.setMobileView("chat");
 }
 
 // 新 B：activeConv 被外部（通讯录点人、通知点击、搜索跳转等）改掉时，把选中的会话行
@@ -938,7 +939,7 @@ useEventListener(document, "click", closeFriendMenu);
           >
             <button
               v-for="(h, hi) in contactHits"
-              :key="`${h.kind}-${h.convId}-${hi}`"
+              :key="`${h.kind}-${h.deviceId}-${hi}`"
               type="button"
               :data-contact-hit="hi"
               class="flex w-full items-center gap-2.5 rounded-[var(--gosslan-radius-xs)] px-2 py-1.5 text-left transition"
@@ -947,7 +948,7 @@ useEventListener(document, "click", closeFriendMenu);
                 : 'hover:bg-[var(--gosslan-list-hover)]'"
               @click="openContactHit(hi)"
             >
-              <AvatarBox :id="h.convId" :src="null" class="h-7 w-7" />
+              <AvatarBox :id="h.deviceId" :src="null" class="h-7 w-7" />
               <span class="min-w-0 flex-1">
                 <span class="block truncate text-body" :class="'text-[var(--gosslan-text)]'" :title="h.name">{{ h.name }}</span>
                 <span v-if="h.sub" class="block truncate text-caption" :class="'text-[var(--gosslan-text-2)]'" :title="h.sub">{{ h.sub }}</span>
@@ -1257,7 +1258,6 @@ useEventListener(document, "click", closeFriendMenu);
             </span>
           </template>
           <span class="flex-1"></span>
-          <Icon name="chevron-right" class="h-3.5 w-3.5 shrink-0 opacity-60" />
         </button>
         <!-- 版本号：11px 最小一档 + 第二档灰（`--gosslan-text-3` 从来没定义过，见
              docs/architecture/refactor-5.0-report.md；要更浅就得新造色档并过对比度账）。

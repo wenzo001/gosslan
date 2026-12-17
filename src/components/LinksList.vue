@@ -387,41 +387,38 @@ function sourceText(l: ExternalLink): string {
       </button>
     </template>
 
-    <!-- 三个入口同一行、同一档样式（用户 2026-10-23：一个大蓝按钮在上、一个描边按钮在下，
-         既突兀又不像一组）。图标只作辅助，文案才是主标识；「添加」保留主色描边表达层级，
-         不再用整块实底按钮 —— 左栏最窄只有 200px，实底大按钮会把标题挤没。 -->
+    <!-- 工具栏：Apple 按钮层级 —— 主操作「添加」实底、次要「导入 / 备份」走 outline 档，
+         三个入口同一行紧凑排布（左栏最窄 200px 也不挤标题）。 -->
     <div class="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--gosslan-divider)] px-3 py-1.5">
-      <button
-        type="button"
-        class="tap-safe inline-flex h-8 items-center gap-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-primary)] px-2 text-meta text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)]"
-        @click="startAdd"
-      >
-        <Icon name="plus" class="h-4 w-4" />
+      <PrimaryBtn size="xs" shrink @click="startAdd">
+        <Icon name="plus" class="h-3.5 w-3.5" aria-hidden="true" />
         {{ t("links.add") }}
-      </button>
-      <button
-        type="button"
-        class="tap-safe inline-flex h-8 items-center gap-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2 text-meta text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+      </PrimaryBtn>
+      <SecondaryBtn
+        size="xs"
+        shrink
+        variant="outline"
         :title="t('links.importHint')"
         :disabled="!!transferBusy"
         @click="openImport"
       >
-        <Icon name="upload" class="h-4 w-4" />
+        <Icon name="upload" class="h-3.5 w-3.5" aria-hidden="true" />
         {{ t("links.import") }}
-      </button>
-      <button
+      </SecondaryBtn>
+      <SecondaryBtn
         v-if="links.length > 0"
-        type="button"
-        class="tap-safe inline-flex h-8 items-center gap-1 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-2 text-meta text-[var(--gosslan-text)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
+        size="xs"
+        shrink
+        variant="outline"
         :title="t('links.exportHint')"
         :disabled="!!transferBusy"
         :aria-busy="transferBusy === 'export' || undefined"
         @click="exportLinks"
       >
-        <Spinner v-if="transferBusy === 'export'" size-class="h-4 w-4" decorative />
-        <Icon name="download" v-else class="h-4 w-4" />
+        <Spinner v-if="transferBusy === 'export'" size-class="h-3.5 w-3.5" decorative />
+        <Icon v-else name="download" class="h-3.5 w-3.5" aria-hidden="true" />
         {{ t("links.export") }}
-      </button>
+      </SecondaryBtn>
     </div>
 
     <!-- 固定来源条：导入后一直留在这里（重启/切页都在），完整网址可复制、可悬停查看。 -->
@@ -678,20 +675,22 @@ function sourceText(l: ExternalLink): string {
         class="relative flex items-center gap-0.5 px-3 py-1.5 transition hover:bg-[var(--gosslan-list-hover)]"
       >
         <button
-          class="tap-safe flex min-w-0 flex-1 items-center gap-2 rounded-[var(--gosslan-radius-sm)] px-1.5 py-1.5 text-left"
+          class="tap-safe flex min-w-0 flex-1 items-center gap-2.5 rounded-[var(--gosslan-radius-sm)] px-1 py-1.5 text-left"
           :class="opening ? 'opacity-60' : ''"
           :aria-busy="opening"
           :title="l.url"
           @click="emit('open', l)"
         >
-          <Icon name="external-link" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
+          <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-panel)] text-[var(--gosslan-text-2)]">
+            <Icon name="external-link" class="h-4 w-4" aria-hidden="true" />
+          </span>
           <span class="min-w-0 flex-1">
-            <span class="block truncate text-body text-[var(--gosslan-text)]" :title="l.name">
+            <span class="block truncate text-body font-medium text-[var(--gosslan-text)]" :title="l.name">
               {{ l.name }}
             </span>
             <span
               data-probe="links-row-source"
-              class="block truncate text-caption text-[var(--gosslan-text-2)]"
+              class="mt-0.5 block truncate text-caption text-[var(--gosslan-text-2)]"
               :title="sourceText(l)"
             >
               {{ sourceText(l) }}
@@ -699,23 +698,23 @@ function sourceText(l: ExternalLink): string {
           </span>
         </button>
         <button
-          class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+          class="tap-safe flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
           :title="t('links.edit')"
           :aria-label="t('links.edit')"
           @click="startEdit(l)"
         >
-          <Icon name="pencil" class="h-3.5 w-3.5" />
+          <Icon name="pencil" class="h-3.5 w-3.5" aria-hidden="true" />
         </button>
         <button
-          class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-danger-soft)] hover:text-[var(--gosslan-danger-ink)]"
+          class="tap-safe flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-danger-soft)] hover:text-[var(--gosslan-danger-ink)]"
           :title="t('links.remove')"
           :aria-label="t('links.remove')"
           @click="remove(l)"
         >
-          <Icon name="trash2" class="h-3.5 w-3.5" />
+          <Icon name="trash2" class="h-3.5 w-3.5" aria-hidden="true" />
         </button>
-        <!-- 行间内缩分隔线：从文本列起（px-3 + 按钮 px-1.5 + 16 图标 + gap-2 = 42px） -->
-        <div class="pointer-events-none absolute bottom-0 left-[42px] right-0 h-px bg-[var(--gosslan-divider)]"></div>
+        <!-- 行间内缩分隔线：从文本列起（px-3 + 按钮 px-1 + 32 图标瓦片 + gap-2.5 = 58px） -->
+        <div class="pointer-events-none absolute bottom-0 left-[58px] right-0 h-px bg-[var(--gosslan-divider)]"></div>
       </div>
     </OverlayScroll>
   </MobilePageFrame>

@@ -3781,6 +3781,28 @@ test("㊶ 真实树：实底危险按钮只剩 DangerBtn（分母现算）", () 
   console.log(`· ㊶ 分母：扫 ${files.length} 份 .vue（排除 DangerBtn 自身），手写实底危险按钮 0 处`);
 });
 
+test("通讯录点击好友必须打开资料页（不是直达会话）；右键「发起聊天」仍直接开会话", () => {
+  const src = readFileSync(
+    join(import.meta.dirname, "..", "components", "ConversationList.vue"),
+    "utf8",
+  );
+  const openBody = /function openFriend\(f: Friend\) \{([\s\S]*?)\n\}/.exec(src)?.[1] ?? "";
+  assert.ok(openBody.length > 0, "找不到 openFriend 的函数体 ⇒ 这条判据失去分母");
+  assert.match(openBody, /emit\("open-friend", f\)/, "通讯录点击好友必须打开资料页");
+  assert.doesNotMatch(
+    openBody,
+    /openConversation|pushRoute/,
+    "通讯录点击好友又直接开会话了（用户要求先展示用户详情）",
+  );
+  const chatBody = /function startChatWithFriend\(\) \{([\s\S]*?)\n\}/.exec(src)?.[1] ?? "";
+  assert.ok(chatBody.length > 0, "找不到 startChatWithFriend 的函数体 ⇒ 这条判据失去分母");
+  assert.match(chatBody, /openConversation\(f\.device_id\)/, "右键「发起聊天」没开会话");
+  const hitBody = /function openContactHit\(idx\?: number\) \{([\s\S]*?)\n\}/.exec(src)?.[1] ?? "";
+  assert.ok(hitBody.length > 0, "找不到 openContactHit 的函数体 ⇒ 这条判据失去分母");
+  assert.match(hitBody, /emit\("open-friend", friend\)/, "通讯录搜索下拉命中后没打开资料页");
+  assert.doesNotMatch(hitBody, /openConversation|pushRoute/, "通讯录搜索下拉又直接进聊天了");
+});
+
 test("通讯录空态必须有专属文案与可执行动作（不能复用聊天空态的『发起聊天』）", () => {
   const src = readFileSync(join(import.meta.dirname, "..", "layouts", "ResponsiveLayout.vue"), "utf8");
   assert.match(src, /layout\.selectContact/, "通讯录空态没有专属标题");
