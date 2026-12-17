@@ -6,6 +6,14 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.23.0] - 2026-12-17
+
+### Improvement: My Tasks, Contacts, Favorites and External Links redesigned to Apple HIG standards
+- **My Tasks**: the dialog now uses grouped list cards with section titles and counts, 44pt rows, inset dividers and trailing disclosure arrows; it opens full-screen on mobile. The unused chevron after the Transfer queue entry in the conversation list footer was removed.
+- **Contacts**: clicking a friend (including friend and group-member hits in the contacts search dropdown) now opens the profile page instead of entering the chat; “Start chat” from the context menu still opens the conversation directly. The profile page uses a centered large avatar, name, online status and connection summary, a grouped info card with inset dividers and a separate destructive Delete Friend row; list avatars are now 36pt.
+- **Favorites**: the search field gained a search icon and clear button, the type filter now looks like a segmented control, list rows use a two-line title + time/summary layout, the detail body is card-based, and the bottom action bar uses 44pt toolbar rows; the empty detail pane has an icon and hint.
+- **External Links**: the toolbar now uses the shared primary/secondary buttons, rows have icon tiles and two-line text, and edit/delete targets are larger. The built-in link window keeps its native system title bar, and its navigation menu now has standard shortcuts (Back/Forward \`⌘/Ctrl+[\` \`]\`, Reload \`⌘/Ctrl+R\`, Copy Address \`⌘/Ctrl+Shift+C\`, Open in System Browser \`⌘/Ctrl+Shift+O\`).
+
 ## [7.22.1] - 2026-12-17
 
 ### Fixes
