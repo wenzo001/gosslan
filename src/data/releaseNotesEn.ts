@@ -6,6 +6,12 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.22.1] - 2026-12-17
+
+### Fixes
+- **Image preview on desktop always uses the standalone preview window**: narrow desktop windows (≤767px, mobile layout) were misclassified as mobile, falling back to the in-app overlay; maximizing and restoring the window then flipped the host to the standalone window. It now branches on platform identity, so desktop keeps using the single standalone preview window at any window width.
+- **Group task help is now a dialog**: opening the “?” help (or the first-run help) shows a modal dialog (full-screen on mobile) instead of an inline card that took space from the task list, so the list stays fully usable in short or narrow windows. The close button, Esc, overlay clicks and focus return are handled by the shared dialog shell.
+
 ## [7.22.0] - 2026-12-16
 
 This release also includes the shared-directory archive download fixes and the Apple-standard redesign of the shared files dialog added after v7.21.4.
