@@ -2670,7 +2670,6 @@ export const enUS: MessageDict = {
 
   "todo.help.title": "How group tasks work",
   "todo.help.subtitle": "Who owns it · how it moves · who reviews",
-  "todo.help.close": "Close help",
   "todo.help.know": "Got it",
   "todo.help.flowAria": "Task flow",
   "todo.help.flow.create": "New / waiting for owner",

@@ -2721,7 +2721,6 @@ export const zhCN: MessageDict = {
 
   "todo.help.title": "群任务怎么用",
   "todo.help.subtitle": "谁负责 · 怎么推进 · 谁验收",
-  "todo.help.close": "关闭帮助",
   "todo.help.know": "知道了",
   "todo.help.flowAria": "任务流程",
   "todo.help.flow.create": "新建 / 待接手",

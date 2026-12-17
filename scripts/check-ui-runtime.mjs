@@ -32695,7 +32695,7 @@ async function runA1A3(cdp, url) {
       && !!otherTabSeen && otherTabSeen.ok === true && otherTabSeen.val === "7.19.0",
     "localStorage 新标签读到 7.19.0", JSON.stringify({ wroteSeen, otherTabSeen }));
 
-  // ---------- A3：群任务帮助卡片（首次自动展开/不抢焦点/Esc 仅焦点在卡内关闭/短屏滚动/seen 跨标签） ----------
+  // ---------- A3：群任务帮助弹窗（首次自动弹出/短屏不溢出/Esc 直接关闭/seen 跨标签） ----------
   await cdp.eval("localStorage.removeItem('gosslan.todoHelp.seen.v1'); true");
   await cdp.send("Page.bringToFront").catch(() => {});
   await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
@@ -32736,20 +32736,27 @@ async function runA1A3(cdp, url) {
   check("a1a3·A3 GroupTasksBoard 挂得起来（短屏 360px）", !!boardMount && boardMount.ok === true, "install ok", JSON.stringify(boardMount));
   await sleep(900);
   const helpState = await cdp.eval(`(() => {
+    const dialog = document.querySelector('[role="dialog"]');
     const card = document.querySelector('#group-tasks-help-card');
-    if (!card) return { found: false, activeId: document.activeElement ? document.activeElement.id : '', activeTag: document.activeElement ? document.activeElement.tagName : '' };
-    const r = card.getBoundingClientRect();
-    const body = card.querySelector('.overflow-y-auto');
-    const know = [...card.querySelectorAll('button')].find((b) => (b.textContent || '').includes('知道了') || (b.textContent || '').includes('Got it'));
-    const cs = body ? getComputedStyle(body) : null;
+    const inDialog = !!(dialog && card && dialog.contains(card));
+    if (!dialog || !card) {
+      return {
+        dialogFound: !!dialog, cardFound: !!card, inDialog,
+        activeId: document.activeElement ? document.activeElement.id : '',
+        activeTag: document.activeElement ? document.activeElement.tagName : '',
+      };
+    }
+    const dr = dialog.getBoundingClientRect();
+    const body = dialog.querySelector('.gosslan-scroll, .overflow-y-auto') || dialog;
+    const know = [...dialog.querySelectorAll('button')].find((b) => (b.textContent || '').includes('知道了') || (b.textContent || '').includes('Got it'));
     return {
-      found: true,
-      cardTop: +r.top.toFixed(1), cardBottom: +r.bottom.toFixed(1), cardH: +r.height.toFixed(1),
+      dialogFound: true,
+      cardFound: true,
+      inDialog,
+      dialogTop: +dr.top.toFixed(1), dialogBottom: +dr.bottom.toFixed(1), dialogH: +dr.height.toFixed(1),
       vh: innerHeight,
-      bodyClient: body ? body.clientHeight : null,
-      bodyScroll: body ? body.scrollHeight : null,
-      bodyMaxH: cs ? cs.maxHeight : null,
-      bodyOverflowY: cs ? cs.overflowY : null,
+      bodyClient: body.clientHeight,
+      bodyScroll: body.scrollHeight,
       knowBottom: know ? +know.getBoundingClientRect().bottom.toFixed(1) : null,
       knowVisible: know ? know.getBoundingClientRect().bottom <= innerHeight + 1 : false,
       activeId: document.activeElement ? document.activeElement.id : '',
@@ -32757,13 +32764,13 @@ async function runA1A3(cdp, url) {
       seen: localStorage.getItem('gosslan.todoHelp.seen.v1'),
     };
   })()`);
-  check("a1a3·A3 首次打开自动展开帮助卡片（不抢焦点：activeElement 不是卡片标题）",
-    !!helpState && helpState.found === true && helpState.activeId !== "group-tasks-help-title",
-    "卡片存在且 activeId != group-tasks-help-title", JSON.stringify(helpState));
-  check("a1a3·A3 短屏(360px)帮助正文受 40vh 限制并可内部滚动，知道了按钮在视口内",
-    !!helpState && helpState.found === true && helpState.bodyOverflowY === "auto"
-      && helpState.bodyScroll > helpState.bodyClient && helpState.knowVisible === true,
-    "body overflow-y:auto, scrollHeight>clientHeight, know 按钮可见", JSON.stringify(helpState));
+  check("a1a3·A3 首次打开自动弹出帮助弹窗（role=dialog，卡片在弹窗内，不占列表内容）",
+    !!helpState && helpState.dialogFound === true && helpState.cardFound === true && helpState.inDialog === true,
+    "dialog 存在且 #group-tasks-help-card 在其中", JSON.stringify(helpState));
+  check("a1a3·A3 短屏(360px)帮助弹窗不溢出视口，内容可滚/知道了按钮可见",
+    !!helpState && helpState.dialogFound === true && helpState.dialogTop >= -1 && helpState.dialogBottom <= helpState.vh + 1
+      && (helpState.bodyScroll > helpState.bodyClient || helpState.knowVisible === true),
+    "dialog 在视口内 + 内容可滚或 know 按钮可见", JSON.stringify(helpState));
   check("a1a3·A3 展开即记 seen（localStorage 写入 1）",
     !!helpState && helpState.seen === "1", "seen=1", JSON.stringify(helpState));
 
@@ -32772,22 +32779,12 @@ async function runA1A3(cdp, url) {
     !!helpOtherTab && helpOtherTab.ok === true && helpOtherTab.val === "1",
     "新标签读到 1", JSON.stringify(helpOtherTab));
 
-  // Esc 仅在焦点位于卡片内时收起：焦点在外部时不关，焦点移入标题后 Esc 关闭
-  await cdp.eval("document.body.focus && document.body.focus(); true");
-  const cardBeforeEsc = await cdp.eval("!!document.querySelector('#group-tasks-help-card')");
+  // 弹窗形态：Esc 直接关闭（焦点在弹窗内；旧内联卡片"焦点在外不关"的行为不再适用）
   await cdp.key("Escape", "Escape", "", 27);
   await sleep(350);
-  const cardAfterOutsideEsc = await cdp.eval("!!document.querySelector('#group-tasks-help-card')");
-  check("a1a3·A3 Esc（焦点在卡片外）不收起帮助卡片",
-    cardBeforeEsc === true && cardAfterOutsideEsc === true,
-    "卡片仍在", JSON.stringify({ cardBeforeEsc, cardAfterOutsideEsc }));
-  await cdp.eval("(() => { const h = document.getElementById('group-tasks-help-title'); if (h) h.focus(); return document.activeElement && document.activeElement.id; })()");
-  await sleep(120);
-  await cdp.key("Escape", "Escape", "", 27);
-  await sleep(350);
-  const cardAfterInsideEsc = await cdp.eval("!!document.querySelector('#group-tasks-help-card')");
-  check("a1a3·A3 Esc（焦点在卡片标题内）收起帮助卡片",
-    cardAfterInsideEsc === false, "卡片消失", JSON.stringify({ cardAfterInsideEsc }));
+  const dialogAfterEsc = await cdp.eval("!!document.querySelector('[role=\"dialog\"]')");
+  check("a1a3·A3 Esc 关闭帮助弹窗",
+    dialogAfterEsc === false, "dialog 消失", JSON.stringify({ dialogAfterEsc }));
 
   await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
   await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});

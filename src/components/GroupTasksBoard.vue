@@ -2435,19 +2435,16 @@ watch(
   },
 );
 
-// ---------------- 群任务帮助（? + 首次自动展开 + 展开即记） ----------------
+// ---------------- 群任务帮助（? / 首次自动弹出 + 展开即记） ----------------
 const todoHelpStorage = { get: storageGet, set: storageSet, remove: storageRemove };
 const helpOpen = ref(false);
-const helpFocusOnOpen = ref(false);
 const helpSeen = ref(readTodoHelpSeen(todoHelpStorage));
-const helpBtnRef = ref<HTMLElement | null>(null);
 const helpFocusRequested = ref(false);
 const helpPageVisible = ref(typeof document === "undefined" ? true : document.visibilityState === "visible");
 const helpPageFocused = ref(typeof document === "undefined" ? true : document.hasFocus());
 const helpHasFocusTarget = computed(() => !!props.focus?.seq || helpFocusRequested.value);
 
-function openHelp(focusHeading = false) {
-  helpFocusOnOpen.value = focusHeading;
+function openHelp() {
   helpOpen.value = true;
   // 展开即记：自动展开与手动点 ? 展开都立即写 seen。
   if (!helpSeen.value) {
@@ -2456,19 +2453,13 @@ function openHelp(focusHeading = false) {
   }
 }
 
-function closeHelp(returnFocus = true) {
-  if (!helpOpen.value) return;
-  const card = typeof document !== "undefined" ? document.getElementById("group-tasks-help-card") : null;
-  // 只有焦点原本在卡片内时才把焦点还给 ? 按钮；自动展开未抢焦点则保持原焦点不动。
-  const hadFocusInside = !!card && typeof document !== "undefined" && card.contains(document.activeElement);
+function closeHelp() {
   helpOpen.value = false;
-  helpFocusOnOpen.value = false;
-  if (returnFocus && hadFocusInside) void nextTick(() => helpBtnRef.value?.focus());
 }
 
 function toggleHelp() {
   if (helpOpen.value) closeHelp();
-  else openHelp(true);
+  else openHelp();
 }
 
 function maybeAutoOpenHelp() {
@@ -2565,12 +2556,12 @@ onBeforeUnmount(() => {
       </div>
       <div class="flex shrink-0 items-center gap-1">
         <button
-          ref="helpBtnRef"
           type="button"
           class="tap-safe tap-safe-own coarse:h-11 coarse:w-11 flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
           :title="t('todo.help.title')"
           :aria-label="t('todo.help.title')"
           :aria-expanded="helpOpen"
+          aria-haspopup="dialog"
           aria-controls="group-tasks-help-card"
           @click="toggleHelp()"
         >
@@ -2587,8 +2578,8 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 群任务帮助：左列头部与页签之间（滚动区外），首次自动展开；不进入 onListKeydown 作用域。 -->
-    <GroupTasksHelp v-if="helpOpen" :auto-focus="helpFocusOnOpen" @close="closeHelp()" />
+    <!-- 群任务帮助：弹窗形态（BaseModal），不占群任务列表内容区；首次仍自动弹出一次。 -->
+    <GroupTasksHelp :open="helpOpen" @close="closeHelp()" />
 
     <!-- 工具行：主视图（待我处理 / 全部任务 / 已归档）macOS 分段控件观感（2026-12-16 按 Apple 标准重做层级）。
          旧形态是"底边下划线 + 满宽 hairline"，紧贴下一条筛选线 ⇒ 两行层级读不出来、右侧大片空荡。
@@ -2682,10 +2673,8 @@ onBeforeUnmount(() => {
     <!-- 内容区：弹窗形态由 BaseModal 自己滚；窗口形态撑满剩余空间。
          2026-12-16：用户指出列表顶部与上面模块零间隙 ⇒ 内容区补 pt-3（12px）与底部 pb-4 呼吸；
          层级由间距 + 独立面板卡承担，不再靠紧贴的 hairline。
-         同轮：窄屏/短窗下帮助卡片会把列表挤到几乎 0 高（Windows 生产烟测实测 clientH=34 → 归零）。
-         修法是让**帮助卡片按看板高度占比封顶并可收缩**（见 GroupTasksHelp），
-         列表本身仍用 `min-h-0 flex-1` 弹性占满剩余空间 —— 不给列表加硬保底高度，
-         否则短窗里会把内容顶出容器、行内控件读不到。 -->
+         2026-12-17：群任务帮助改为 BaseModal 弹窗后不再占用列表内容区（此前内联卡片在短窗
+         会把列表挤到几乎 0 高），列表保持 `min-h-0 flex-1` 弹性占满全部剩余空间。 -->
     <OverlayScroll class="gosslan-scroll pt-3 pb-4" :class="standalone || fill ? 'min-h-0 flex-1' : ''" @keydown="onListKeydown">
       <!-- 首屏还在路上：**必须**是"正在加载"而不是空态。窗口现在先挂载、数据后台取
            （用户 2026-09-24 报"弹窗弹出很慢"），没有这一档的话首帧会理直气壮地显示

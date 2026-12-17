@@ -1,35 +1,60 @@
 import { describe, expect, it } from "vitest";
 import { mount } from "@vue/test-utils";
+import { defineComponent, h } from "vue";
+import { createPinia } from "pinia";
 import GroupTasksHelp from "./GroupTasksHelp.vue";
+import BaseModal from "@/components/BaseModal.vue";
 
-describe("GroupTasksHelp（T2/T4 行为测试）", () => {
-  it("自动展开（autoFocus=false）不抢焦点；手动展开（autoFocus=true）聚焦标题", async () => {
-    const host = document.createElement("div");
-    document.body.appendChild(host);
-    const auto = mount(GroupTasksHelp, { attachTo: host, props: { autoFocus: false } });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(document.activeElement?.id).not.toBe("group-tasks-help-title");
-    auto.unmount();
+const BaseModalStub = defineComponent({
+  name: "BaseModal",
+  props: { open: Boolean, title: String, width: String, fullscreen: Boolean },
+  emits: ["close"],
+  setup(props, { slots }) {
+    return () =>
+      props.open
+        ? h("div", { role: "dialog", "data-modal": "" }, [
+            h("h3", {}, props.title ?? ""),
+            slots.default?.(),
+            slots.footer?.(),
+          ])
+        : null;
+  },
+});
 
-    const host2 = document.createElement("div");
-    document.body.appendChild(host2);
-    const manual = mount(GroupTasksHelp, { attachTo: host2, props: { autoFocus: true } });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(document.activeElement?.id).toBe("group-tasks-help-title");
-    manual.unmount();
-    host.remove();
-    host2.remove();
+function mountHelp(open: boolean) {
+  return mount(GroupTasksHelp, {
+    props: { open },
+    global: {
+      plugins: [createPinia()],
+      stubs: { BaseModal: BaseModalStub },
+    },
+  });
+}
+
+describe("GroupTasksHelp（弹窗形态）", () => {
+  it("以 BaseModal 弹窗呈现标题与正文，不再是行内卡片", () => {
+    const w = mountHelp(true);
+    const modal = w.findComponent(BaseModal);
+    expect(modal.props("open")).toBe(true);
+    expect(modal.props("title")).toBeTruthy();
+    expect(w.find('[role="dialog"]').exists()).toBe(true);
+    expect(w.find('[role="dialog"] #group-tasks-help-card').exists()).toBe(true);
+    expect(w.find('[role="group"]').attributes("aria-label")).toBeTruthy();
+    w.unmount();
   });
 
-  it("关闭按钮 / 知道了 / 卡片内 Esc 都 emit close；region 带 aria-labelledby", async () => {
-    const w = mount(GroupTasksHelp);
-    expect(w.find("[role=region]").attributes("aria-labelledby")).toBe("group-tasks-help-title");
-    await w.find("button[aria-label]").trigger("click");
+  it("知道了按钮 emit close", async () => {
+    const w = mountHelp(true);
     const buttons = w.findAll("button");
     await buttons[buttons.length - 1].trigger("click");
-    await w.find("[role=region]").trigger("keydown.esc");
-    expect(w.emitted("close")?.length).toBe(3);
+    expect(w.emitted("close")?.length).toBe(1);
+    w.unmount();
+  });
+
+  it("open=false 不渲染弹窗内容", () => {
+    const w = mountHelp(false);
+    expect(w.find('[role="dialog"]').exists()).toBe(false);
+    expect(w.find("#group-tasks-help-card").exists()).toBe(false);
+    w.unmount();
   });
 });
