@@ -844,7 +844,7 @@ async function confirmDelete() {
                 <!-- Apple 列表两行式：标题 + 一行元信息（时间 · 大小/摘要），不再堆三行。 -->
                 <span
                   class="mt-0.5 flex min-w-0 items-center gap-1.5 truncate text-caption text-[var(--gosslan-text-2)]"
-                  :title="row.subtitle ? `${fmtConversationTime(row.f.favorited_at, t)} · ${row.subtitle}` : undefined"
+                  :title="row.subtitle ? row.subtitle : undefined"
                 >
                   <span class="shrink-0 tabular-nums">{{ fmtConversationTime(row.f.favorited_at, t) }}</span>
                   <template v-if="row.subtitle">
