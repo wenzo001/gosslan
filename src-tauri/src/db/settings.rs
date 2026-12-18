@@ -122,6 +122,30 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// 读取某个对端的 v2 成员能力证明（`settings` 键 `v2att:{device_id}`）。
+///
+/// 键不存在、读库失败、或存储的 JSON 缺失/损坏/形状不符一律返回 `None`，不 panic。
+pub fn get_peer_v2_attestation(
+    conn: &Connection,
+    device_id: &str,
+) -> Option<crate::e2ee_v2::MemberV2Attestation> {
+    let raw = get_setting(conn, &format!("v2att:{device_id}"))?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 持久化某个对端的 v2 成员能力证明；只写 `settings` KV，不改 schema。
+///
+/// JSON 序列化失败时映射为 `rusqlite::Error::ToSqlConversionFailure`，不 panic。
+pub fn set_peer_v2_attestation(
+    conn: &Connection,
+    device_id: &str,
+    attestation: &crate::e2ee_v2::MemberV2Attestation,
+) -> Result<()> {
+    let value = serde_json::to_string(attestation)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    set_setting(conn, &format!("v2att:{device_id}"), &value)
+}
+
 // ★ 模块名不叫 `tests`：这份文件是被 `include!` 进 `db` 模块的，`mod tests` 会和同作用域里已有的那个撞名。
 #[cfg(test)]
 mod config_bool_tests {
@@ -218,5 +242,102 @@ mod config_bool_tests {
             !get_config_bool(&conn, "bt_enabled", false),
             "默认关 ⇒ 非法值不能变成开"
         );
+    }
+}
+
+// ★ 模块名不叫 `tests`：这份文件是被 `include!` 进 `db` 模块的，`mod tests` 会和同作用域里已有的那个撞名。
+#[cfg(test)]
+mod peer_v2_attestation_tests {
+    use super::*;
+    use crate::crypto::Identity;
+    use crate::e2ee_v2::{sign_member_v2, MemberV2Attestation, MEMBER_V2_VERSION};
+    use rusqlite::Connection;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+    fn conn_with_settings() -> Connection {
+        let conn = Connection::open_in_memory().expect("内存库");
+        conn.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+        )
+        .expect("建表");
+        conn
+    }
+
+    fn attestation_for(device_id: &str) -> MemberV2Attestation {
+        sign_member_v2(&Identity::generate(), device_id, MEMBER_V2_VERSION, 0b101)
+    }
+
+    fn temp_db_path() -> std::path::PathBuf {
+        let unique = NEXT_DB.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "gosslan-v2att-test-{}-{}.db",
+            std::process::id(),
+            unique
+        ))
+    }
+
+    fn remove_db_files(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut extra = path.as_os_str().to_os_string();
+            extra.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(extra));
+        }
+    }
+
+    #[test]
+    fn peer_v2_attestation_round_trips_under_settings_key() {
+        let conn = conn_with_settings();
+        let att = attestation_for("peer-a");
+        set_peer_v2_attestation(&conn, "peer-a", &att).unwrap();
+        assert_eq!(get_peer_v2_attestation(&conn, "peer-a"), Some(att.clone()));
+        assert_eq!(get_peer_v2_attestation(&conn, "peer-b"), None);
+        assert!(get_setting(&conn, "v2att:peer-a").is_some());
+        let raw = get_setting(&conn, "v2att:peer-a").expect("settings key v2att:peer-a");
+        assert_eq!(
+            serde_json::from_str::<MemberV2Attestation>(&raw).unwrap(),
+            att
+        );
+
+        let replacement = attestation_for("peer-a");
+        set_peer_v2_attestation(&conn, "peer-a", &replacement).unwrap();
+        assert_eq!(
+            get_peer_v2_attestation(&conn, "peer-a"),
+            Some(replacement)
+        );
+    }
+
+    #[test]
+    fn peer_v2_attestation_survives_db_reopen() {
+        let path = temp_db_path();
+        remove_db_files(&path);
+        let att = attestation_for("peer-reopen");
+        {
+            let conn = Connection::open(&path).expect("建库");
+            conn.execute_batch(
+                "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+            )
+            .expect("建表");
+            set_peer_v2_attestation(&conn, "peer-reopen", &att).unwrap();
+        }
+        {
+            let conn = Connection::open(&path).expect("重开库");
+            assert_eq!(get_peer_v2_attestation(&conn, "peer-reopen"), Some(att));
+        }
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn peer_v2_attestation_corrupt_or_missing_json_returns_none() {
+        let conn = conn_with_settings();
+        assert_eq!(get_peer_v2_attestation(&conn, "missing"), None);
+        set_setting(&conn, "v2att:bad-json", "{not-json").unwrap();
+        assert_eq!(get_peer_v2_attestation(&conn, "bad-json"), None);
+        set_setting(&conn, "v2att:wrong-shape", "{}").unwrap();
+        assert_eq!(get_peer_v2_attestation(&conn, "wrong-shape"), None);
+        set_setting(&conn, "v2att:null-json", "null").unwrap();
+        assert_eq!(get_peer_v2_attestation(&conn, "null-json"), None);
     }
 }

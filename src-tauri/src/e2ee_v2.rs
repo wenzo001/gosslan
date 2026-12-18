@@ -22,6 +22,8 @@ use crate::crypto::{verify_signature, Identity};
 pub const GROUP_STATE_V2_DOMAIN: &[u8] = b"gosslan-e2ee-v2-group-state";
 /// 成员 v2 能力证明签名材料的固定域前缀。
 pub const MEMBER_V2_DOMAIN: &[u8] = b"gosslan-e2ee-v2-member";
+/// 当前成员 v2 能力证明的版本号。
+pub const MEMBER_V2_VERSION: u32 = 1;
 
 /// 成员自己签发的 v2 能力证明；`sig` 覆盖其余四个字段。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +124,21 @@ pub fn sign_member_v2(
 pub fn verify_member_v2_attestation(a: &MemberV2Attestation) -> bool {
     let bytes = member_v2_signing_bytes(&a.device_id, &a.ed25519_pubkey, a.version, a.features);
     verify_signature(&a.ed25519_pubkey, &bytes, &a.sig)
+}
+
+/// 判断成员能力证明是否同时绑定到指定设备 id 与 Ed25519 公钥，且自签名有效。
+///
+/// 只有 `a.device_id`、`a.ed25519_pubkey` 与期望值严格相等，并且
+/// [`verify_member_v2_attestation`] 通过时才返回 `true`；任一不匹配或签名非法都返回
+/// `false`，不 panic。
+pub fn v2_attestation_matches_identity(
+    a: &MemberV2Attestation,
+    device_id: &str,
+    ed25519_pubkey_b64: &str,
+) -> bool {
+    a.device_id == device_id
+        && a.ed25519_pubkey == ed25519_pubkey_b64
+        && verify_member_v2_attestation(a)
 }
 
 /// 用 `identity` 签发群状态（`issuer_ed25519` 取自 `identity`）。
@@ -505,6 +522,45 @@ mod tests {
         assert!(
             !verify_member_v2_attestation(&features),
             "features must be signed"
+        );
+    }
+
+    #[test]
+    fn v2_attestation_matches_identity_only_when_device_key_and_signature_agree() {
+        let member = Identity::generate();
+        let member_key = member.ed25519_public_b64();
+        let a = sign_member_v2(&member, MEMBER, MEMBER_V2_VERSION, 0);
+        assert_eq!(MEMBER_V2_VERSION, 1);
+        assert!(
+            v2_attestation_matches_identity(&a, MEMBER, &member_key),
+            "matching device id, public key and self-signature must be accepted"
+        );
+
+        let other_device = sign_member_v2(&member, ADMIN, MEMBER_V2_VERSION, 0);
+        assert!(
+            !v2_attestation_matches_identity(&other_device, MEMBER, &member_key),
+            "attestation signed for another device id must be rejected"
+        );
+
+        let other_key = Identity::generate();
+        let other_key_attestation = sign_member_v2(&other_key, MEMBER, MEMBER_V2_VERSION, 0);
+        assert!(
+            !v2_attestation_matches_identity(&other_key_attestation, MEMBER, &member_key),
+            "attestation signed by another key must be rejected"
+        );
+
+        let mut moved = a.clone();
+        moved.device_id = ADMIN.into();
+        assert!(
+            !v2_attestation_matches_identity(&moved, ADMIN, &member_key),
+            "moving a signed attestation to another device id must be rejected"
+        );
+
+        let mut tampered = a.clone();
+        tampered.sig = Identity::generate().sign_b64(b"another message");
+        assert!(
+            !v2_attestation_matches_identity(&tampered, MEMBER, &member_key),
+            "tampered signature must be rejected even when ids and keys match"
         );
     }
 
