@@ -1,6 +1,6 @@
 # Gosslan E2EE v2 群状态模型 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Add a tested, pure Rust model for an owner-signed, monotonic group state in the E2EE v2 protocol. It defines state versions, key epochs and transferable v2 member capability proofs; it does not wire the model into network, database or UI yet.
 
@@ -52,17 +52,17 @@
 - `#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] pub struct GroupStateV2 { pub group_id: String, pub state_version: u64, pub key_epoch: u64, pub name: String, pub creator: String, pub admins: Vec<String>, pub members: Vec<String>, pub v2_members: Vec<MemberV2Attestation>, pub key_wraps: Vec<GroupKeyWrapV2>, pub clock: i64 }`
 - `#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] pub struct GroupStateEnvelopeV2 { pub state: GroupStateV2, pub issuer: String, pub issuer_ed25519: String, pub sig: String }`
 
-- [ ] **Step 1: Write failing tests** in `e2ee_v2.rs` for:
+- [x] **Step 1: Write failing tests** in `e2ee_v2.rs` for:
   - owner signs a state; `verify_group_state_envelope` accepts;
   - tampering each of `state.name`, `members`, `state_version`, `key_epoch`, `key_wraps` makes verification fail;
   - `sign_member_v2` + `verify_member_v2_attestation` round-trip; changing `device_id`, key, version or features invalidates it.
-- [ ] **Step 2: Run the tests (compile fails before module exists) and record RED**
-- [ ] **Step 3: Implement the types and domain-separated signing/verification**
+- [x] **Step 2: Run the tests (compile fails before module exists) and record RED**
+- [x] **Step 3: Implement the types and domain-separated signing/verification**
   - signing bytes must include a fixed prefix and every state field, e.g. canonical `serde_json` tuple with `GROUP_STATE_V2_DOMAIN`; attestation bytes include `MEMBER_V2_DOMAIN` and all four fields.
   - `sign_group_state(identity: &Identity, issuer: &str, state: GroupStateV2) -> GroupStateEnvelopeV2`; issuer_ed25519 from identity.
   - `verify_group_state_envelope(env: &GroupStateEnvelopeV2) -> bool` must recompute with `env.issuer`/`issuer_ed25519` and verify the Ed25519 signature. It is cryptographic verification, not authority acceptance.
-- [ ] **Step 4: Add `pub mod e2ee_v2;` in `lib.rs` and run the tests GREEN**
-- [ ] **Step 5: Commit** (`feat: add signed v2 group state model`)
+- [x] **Step 4: Add `pub mod e2ee_v2;` in `lib.rs` and run the tests GREEN**
+- [x] **Step 5: Commit** (`feat: add signed v2 group state model`)
 
 ---
 
@@ -76,19 +76,19 @@
 - `pub fn validate_group_state_v2(env: &GroupStateEnvelopeV2) -> Result<(), &'static str>` — structural/v2 membership rules.
 - `pub fn accept_group_state_after(local: Option<&GroupStateEnvelopeV2>, candidate: &GroupStateEnvelopeV2) -> Result<(), &'static str>`
 
-- [ ] **Step 1: Write failing tests** (inside module) for the Review Focus cases:
+- [x] **Step 1: Write failing tests** (inside module) for the Review Focus cases:
   - non-creator signature rejected;
   - local v5 followed by candidate v5 or v4 rejected;
   - key epoch lower rejected; same epoch with higher state_version allowed for non-key metadata updates;
   - duplicate/missing/extra attestation, attestation for non-member, duplicate member, admin not member, creator not member, owner in admins inconsistent, empty ids rejected;
   - existing member public key changed between states rejected;
   - candidate issuer not equal to local creator rejected; old creator can sign a transfer state that names a new creator; afterward the new creator can sign state_version+1, old creator cannot.
-- [ ] **Step 2: Run tests RED**
-- [ ] **Step 3: Implement `validate_group_state_v2` and `accept_group_state_after`**
+- [x] **Step 2: Run tests RED**
+- [x] **Step 3: Implement `validate_group_state_v2` and `accept_group_state_after`**
   - `validate_group_state_v2`: envelope signature valid; nonempty unique members; creator in members; admins all in members and not creator; every member has exactly one matching, signature-valid attestation; no attestation for non-member; member IDs unique; `key_wraps` member ids unique and only current members. Do not require wraps for every member in this pure plan (wiring plan handles key availability).
   - `accept_group_state_after`: `local None` allowed only after structural validation (caller owns bootstrap trust); with local: validate candidate; require `candidate.issuer == local.state.creator`; require `candidate.issuer_ed25519 == creator_ed25519_from_state(local.state, local.state.creator)`; require `candidate.state.state_version > local.state.state_version`; require `candidate.state.key_epoch >= local.state.key_epoch`; existing member ed25519 keys equal prior attestations; ownership change is allowed only by this issuer rule (new creator gets future authority).
-- [ ] **Step 4: Run tests GREEN**
-- [ ] **Step 5: Commit** (`feat: validate v2 group state authority and epochs`)
+- [x] **Step 4: Run tests GREEN**
+- [x] **Step 5: Commit** (`feat: validate v2 group state authority and epochs`)
 
 ---
 
@@ -97,9 +97,9 @@
 **Files:**
 - Modify: `src-tauri/test-baseline.windows.txt`, `src-tauri/test-baseline.macos.txt`
 
-- [ ] **Step 1: Run `node scripts/check-test-manifest.mjs --update` then `--sync-baselines` in this worktree** (only if both baselines need the new test names)
-- [ ] **Step 2: Run `cargo test --features bluetooth --release --lib e2ee_v2::tests` and `cargo clippy --features bluetooth --all-targets -- -D warnings` (or the repo's verify group)**
-- [ ] **Step 3: Commit baseline updates** (if changed)
+- [x] **Step 1: Run `node scripts/check-test-manifest.mjs --update` then `--sync-baselines` in this worktree** (only if both baselines need the new test names)
+- [x] **Step 2: Run `cargo test --features bluetooth --release --lib e2ee_v2::tests` and `cargo clippy --features bluetooth --all-targets -- -D warnings` (or the repo's verify group)**
+- [x] **Step 3: Commit baseline updates** (if changed)
 
 This plan stops after the pure model. It does not add:
 - GroupKey wire fields or dispatch;
