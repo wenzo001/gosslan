@@ -27,7 +27,8 @@ const app = useAppStore();
   >
     <div
       id="group-tasks-help-card"
-      class="space-y-2 px-[var(--gosslan-scroll-inset)] text-meta text-[var(--gosslan-text)]"
+      class="space-y-2 text-meta text-[var(--gosslan-text)]"
+      :class="app.isMobile ? 'px-[var(--gosslan-scroll-inset)]' : ''"
     >
       <p class="text-caption text-[var(--gosslan-text-2)]">{{ t("todo.help.subtitle") }}</p>
 

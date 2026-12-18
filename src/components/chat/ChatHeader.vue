@@ -13,6 +13,8 @@ import Spinner from "@/components/ui/Spinner.vue";
 const props = defineProps<{
   conv: Conversation | null;
   isGroup: boolean;
+  /** 与自己的会话（会话 id = 本机 device_id）：没有对端，不显示共享目录入口。 */
+  isSelf?: boolean;
   online: boolean;
   memberCount: number;
   /** 单聊对方的设备类型（"desktop" / "mobile"，空串 = 未知/不显示）。 */
@@ -217,7 +219,7 @@ function linkIcon(path: string, hop: number): { icon: LinkIconName; label: strin
            而那个弹窗里本来就有改名输入框 + 保存按钮 ⇒ 同一件事两个入口、还多一枚图标。
            改名能力没有消失，只是不再在这里重复一次。 -->
       <button
-        v-if="!isGroup && !isBot"
+        v-if="!isGroup && !isBot && !isSelf"
         class="tap-safe flex h-8 w-8 items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
         :title="t('chat.header.share')" :aria-label="t('chat.header.share')"
         @click="emit('open-share')"

@@ -89,6 +89,57 @@ test("50k 上限保持 FIFO 淘汰，不随消息数量无限增长", () => {
   assert.equal(bubbleCacheEntryCount(), BUBBLE_CACHE_MAX);
 });
 
+test("纯表情估高：1~3 枚按 3em 放大且不挂气泡，4 枚/混排/引用/机器人回落原文本高度", async () => {
+  const { textBubbleHeight } = await import("./previewMetrics.ts");
+  const { fontPx } = await import("./chatStyle.ts");
+  const one = textBubbleHeight("[微笑]", "md");
+  const three = textBubbleHeight("[微笑][微笑][微笑]", "md");
+  const four = textBubbleHeight("[微笑][微笑][微笑][微笑]", "md");
+  const mixed = textBubbleHeight("[微笑]你好", "md");
+  const quotedEmoji = textBubbleHeight("「引用 [微笑]」\n[微笑]", "md");
+  const quotedText = textBubbleHeight("「引用 [微笑]」\n哈哈", "md");
+  const wrappedEmoji = "[微笑]\n\n\n\n\n[微笑]";
+  assert.equal(one, three, "1 枚和 3 枚都是同一档放大高度（单行）");
+  assert.equal(one, fontPx("md") * 3, "放大且无气泡：整条高度就是 3em 表情本体（不含内边距/描边）");
+  assert.ok(one > four, `放大表情本体应高于 4 枚行内文本：one=${one}, four=${four}`);
+  assert.ok(one > mixed, `放大应高于混排文本：one=${one}, mixed=${mixed}`);
+  assert.equal(quotedEmoji, quotedText, "带引用头文字算混排，不放大（与普通单行文本同高）");
+  assert.equal(
+    textBubbleHeight(wrappedEmoji, "md"),
+    textBubbleHeight(wrappedEmoji, "md", undefined, undefined, false),
+    "超过预览行数被截断的纯表情必须与渲染端一样回落到普通截断气泡高度",
+  );
+
+  const ctx = { messages: [], isGroup: true, selfId: "me", fontSize: "md" as const };
+  const emojiM = message({ msg_id: "emoji-only-1", content: "[微笑]", conv_id: "c1", sender_id: "peer" });
+  const botM = message({ msg_id: "bot-emoji-1", content: "[微笑]", conv_id: "bot:x", sender_id: "bot:x" });
+  const emojiH = estimateMessageHeight(emojiM, undefined, ctx);
+  const botH = estimateMessageHeight(botM, undefined, ctx);
+  assert.ok(emojiH > botH, `机器人消息不参与放大估高：emoji=${emojiH}, bot=${botH}`);
+  assert.ok(Math.abs((emojiH - botH) - (one - four)) <= 0.01, "放大与行内文本的估高差应正好等于气泡高度差");
+});
+
+test("bot 标记原地变化必须换缓存键（local_id 后来带上 bot: 标记时不能沿用旧的放大高度）", async () => {
+  const { bubbleCacheKey } = await import("./messageHeight.ts");
+  const m = message({ msg_id: "emoji-bot-cache", local_id: "plain", conv_id: "c1", sender_id: "me", content: "[微笑]" });
+  const before = bubbleCacheKey(m, "md");
+  const h = estimateMessageHeight(m, undefined, { messages: [], isGroup: false, fontSize: "md" });
+  m.local_id = "bot:abc#evt";
+  const after = bubbleCacheKey(m, "md");
+  assert.notEqual(after, before, "同一对象仅 local_id 变为 bot 标记时，缓存键也必须变化");
+  const hBot = estimateMessageHeight(m, undefined, { messages: [], isGroup: false, fontSize: "md" });
+  assert.ok(hBot < h, `判成机器人后不再按大表情估高：before=${h}, after=${hBot}`);
+});
+
+test("估高对运行期缺 conv_id/sender_id 的夹具不抛错（bot 判定按普通消息回落）", async () => {
+  const m = message({
+    msg_id: "missing-identity-fields", local_id: null, content: "[微笑]",
+    conv_id: undefined as unknown as string, sender_id: undefined as unknown as string,
+  });
+  assert.doesNotThrow(() => bubbleCacheKey(m, "md"));
+  assert.doesNotThrow(() => estimateMessageHeight(m, undefined, { messages: [], isGroup: false, fontSize: "md" }));
+});
+
 test("生产缓存确实调用公共键与 trimOldest（删接线会红）", () => {
   const src = readFileSync(join(import.meta.dirname, "messageHeight.ts"), "utf8");
   assert.match(src, /const key = bubbleCacheKey\(m, fontSize, live, textColumns, textPx\);/);

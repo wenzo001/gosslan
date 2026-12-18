@@ -1522,16 +1522,20 @@ async function onPaste(e: ClipboardEvent) {
 <template>
   <div class="flex flex-col gap-2">
     <!-- 微信 4.0 输入卡：白底圆角；文本域在上，图标行在卡内底部，发送键靠右下。
-         `px-4`（不是 px-3）与工具栏的 `-mx-1` 成对：编辑器的文字左边缘与工具栏第一个
-         图标的**点击热区**左边缘取同一个 16px 起点（图标墨迹在其 28px 热区内再内缩 6px，
-         与文字字形的光学起点对齐）—— 这是用户反馈「左右两边视觉上不在同一条线上」的修法。 -->
+         2026-12-18 按 Apple HIG 的 alignment / concentricity 统一内距：
+         · 卡片四边统一 p-3（12px）+ 1px 描边 ⇒ 工具条/发送键到外框 13px，圆角同心 22−13=9；
+         · 编辑区横向 px-1.5（6px）⇒ 文字左缘 = 12+6 = 18px，正好与左侧图标墨迹
+           （32px 热区内 20px 图标居中内缩 6px）落在同一条光学竖线上；竖向 py-0.5（2px）
+           补偿行高半行距，视觉上下留白与左右 6px 一致；
+         · 离线条 / 引用条 / 待发送图片 / 代码条统一 mx-1.5，与文字同一条 18px 光学列；
+         · 不再用 `-mx-1` 把工具条拽出内容缩进 —— 那会让四边内距变成 8/12/16/16 四套数。 -->
     <!-- `gosslan-composer` 只是个钩子：焦点提示由 style.css 的 `.gosslan-composer:focus-within`
          挂在**这张卡片自己的边框**上。编辑区（下面那个 contenteditable div）是卡片里一块
          透明矩形，不能给它画外框 —— 那会在卡片内部套一个方框（用户 2026-09-16 报的
          「输入框焦点态有个主题色方框」在消息输入框上就是这个形态）。 -->
-    <!-- 容器 padding：上 8dp（基线）+ 下 12dp（2026-11-10 用户：底边与左右两侧的
-         视觉距离要相等；底边原本 9px、左右 13px，看起来"贴着底"）。WebView 中 1dp ≈ 1px。 -->
-    <div ref="composerCard" class="gosslan-composer relative rounded-[var(--gosslan-radius-2xl)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-panel)] px-4 pb-3 pt-2">
+    <!-- 容器 padding：四边统一 12px（p-3）。此前上 8 / 下 12 / 左右 16 三套并存的
+         不对称内距，多行文字顶部比左右少 8px、距工具条又只剩 4px，看起来挤在角上。 -->
+    <div ref="composerCard" class="gosslan-composer relative rounded-[var(--gosslan-radius-2xl)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-panel)] p-3">
       <!-- 群聊 @ 成员选择：输入 @ 后浮出，↑↓ 导航 / Enter 或点击选中 -->
       <OverlayScroll
         v-if="mention && mentionFiltered.length > 0"
@@ -1573,7 +1577,7 @@ async function onPaste(e: ClipboardEvent) {
            与共享目录横幅同一套 warning 令牌；群聊/机器人/自聊（peerOnlineOf=null）不显示。 -->
       <div
         v-if="peerOffline"
-        class="mb-1.5 flex items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-warning-soft)] px-2 py-1 text-caption text-[var(--gosslan-warning-text-ink)]"
+        class="mx-1.5 mb-1.5 mt-1.5 flex items-center gap-1.5 rounded-[var(--gosslan-radius-sm)] bg-[var(--gosslan-warning-soft)] px-2 py-1 text-caption text-[var(--gosslan-warning-text-ink)]"
         role="status"
       >
         <Icon name="clock3" class="h-3 w-3 shrink-0" />
@@ -1582,7 +1586,7 @@ async function onPaste(e: ClipboardEvent) {
       <!-- 引用预览条：右键"引用"后出现在输入框上方，可取消 -->
       <div
         v-if="quote"
-        class="mb-1.5 flex items-center gap-2 rounded-[var(--gosslan-radius-sm)] border-l-2 px-2 py-1 text-meta"
+        class="mx-1.5 mb-1.5 mt-1.5 flex items-center gap-2 rounded-[var(--gosslan-radius-sm)] border-l-2 px-2 py-1 text-meta"
         :style="{ borderColor: QUOTE_BORDER, background: QUOTE_BG, color: 'var(--gosslan-text)' }"
       >
         <span
@@ -1599,10 +1603,12 @@ async function onPaste(e: ClipboardEvent) {
         </button>
       </div>
       <!-- 待发送图片：粘贴进输入框后先出现在这里，可删、可继续打字，按发送键才真正发出。
-           缩略图用 object URL（发送/删除/切会话/卸载时 revoke）。 -->
+           缩略图用 object URL（发送/删除/切会话/卸载时 revoke）。
+           混合场景对齐（2026-12-18）：所有非工具条内容与编辑区文字共用 18px 光学列
+           （卡片 p-3 12 + mx-1.5 6）；缩略图底到首行行盒 8px = pb-0.5 2 + mb-1 4 + 编辑区 pt 2，扣掉行高半行距后视觉约 12px。 -->
       <div
         v-if="pendingImages.length > 0"
-        class="mb-1.5 flex gap-2 overflow-x-auto pb-0.5"
+        class="mx-1.5 mb-1 mt-1.5 flex gap-2 overflow-x-auto pb-0.5"
         :aria-label="t('chat.composer.pendingAttachments')"
       >
         <div
@@ -1644,7 +1650,7 @@ async function onPaste(e: ClipboardEvent) {
            取消 = 回到普通长文本，正文一个字都不动（换行与原样字符全部保留，不高亮）。 -->
       <div
         v-if="codeMode"
-        class="mb-1 flex items-center gap-2 text-meta text-[var(--gosslan-text-2)]"
+        class="mx-1.5 mb-2 mt-1.5 flex items-center gap-2 text-meta text-[var(--gosslan-text-2)]"
       >
         <span v-if="autoCode">{{ t("chat.composer.codeDetected", { lang: autoCodeLang || t("chat.composer.code") }) }}</span>
         <CodeLangMenu
@@ -1662,7 +1668,10 @@ async function onPaste(e: ClipboardEvent) {
       </div>
       <!-- 行容器承担 44px 触控档（lg 档）与**单行垂直居中**（2026-11-09 用户：输入框上下边距要匀、
            与边框同心）。编辑区自己不再写 min-h-11：它按内容高走，单行 21px 在 44px 行里居中；
-           多行时编辑区成为行内最高元素，居中自然退化成"顶到顶"，多行排版不受影响。 -->
+           多行时编辑区成为行内最高元素，居中自然退化成"顶到顶"，多行排版不受影响。
+           ⚠️ 文字有行高（leading-normal = 1.5em，14px 字号行盒 21px ⇒ 半行距 3.5px）：
+           水平 px-1.5 = 6px（对齐工具条图标墨迹在 18px 光学竖线），竖向只能给 2px——
+           2 + 3.5 ≈ 6，首/末行墨迹到卡片内缘的视觉留白才与左右一致（直接 p-1.5 会多出半行距）。 -->
       <div class="flex min-h-11 items-center">
         <div
           ref="editorRef"
@@ -1675,7 +1684,7 @@ async function onPaste(e: ClipboardEvent) {
           :autocorrect="codeMode ? 'off' : 'on'"
           :autocapitalize="codeMode ? 'off' : 'sentences'"
           data-focus-ring-ok
-          class="gosslan-composer-editor tap-safe min-h-7 w-full overflow-y-auto bg-transparent px-0.5 py-0.5 leading-normal whitespace-pre-wrap break-words outline-none"
+          class="gosslan-composer-editor tap-safe min-h-7 w-full overflow-y-auto bg-transparent px-1.5 py-0.5 leading-normal whitespace-pre-wrap break-words outline-none"
           :class="[codeMode ? 'font-mono text-body' : '', { 'is-empty': !hasDraft }]"
           :style="{ fontSize: 'var(--gosslan-msg-size, 14px)', overflowWrap: 'anywhere', wordBreak: 'break-word' }"
           @keydown="onKeydown"
@@ -1686,25 +1695,20 @@ async function onPaste(e: ClipboardEvent) {
           @paste="onPaste"
         ></div>
       </div>
-      <!-- 工具栏行（2026-09-12 按用户反馈重做：对齐 + 统一规格 + 去掉"网页感"）。
+      <!-- 工具栏行（2026-09-12 按用户反馈重做；2026-12-18 按四边等距复核）。
            三条硬性约定，改这一行时必须同时满足：
-           ① **对齐**：行用 `items-center`，左右两组**同高（h-7 = 28px）**。原先右侧发送键
-              是 `h-7 + px-4 + text-body`，而左侧图标按钮 28px 见方、图标 18px ——
-              两者行盒不同（图标按钮的 flex 行盒 vs 文本基线），`items-center` 居中的
-              是两个不同高度的行盒 ⇒ 视觉上看不出在同一条中线上。
-           ② **两侧留白一致**：卡片是 `px-4`（16px），编辑器滚到左边缘 ⇒ 工具栏左右各加
-              `-mx-1`（4px）+ 按钮自身 4px 内缩 = 4px 光学内缩，左侧第一个图标与右侧发送键
-              的边距对称；`-mx-1` 同时让 28px 按钮的点击热区不越出卡片。
-           ③ **统一规格**（2026-09-12 晚按微信参考图二次校准）：
-              图标按钮 **32×32**（`h-8 w-8`）/ 图标 **20px**（`h-5 w-5`）/ 线宽 1.75 /
-              圆角 **9px**（= 外框 22 − 到底边 13；底边 = pb-3 12 + 1px 描边；
-              2026-11-10 用户要求底边与左右同距后由 13 改来）——
-              口径是"内圆角 = 外框 22 − 到底边(12 + 1px 描边)"：工具条按钮与发送键、输入卡、
-              焦点外框落在同一族弧度里，hover 底色块也包在同一个圆角家族内；
-              按钮间距 8px、与文本间距 4px、卡片底距 12px、左右到按钮 13px。
+           ① **对齐**：行用 `items-center`，左右两组**同高（h-8 = 32px）**，行盒一致才能
+              共用同一条中线（此前 28px 图标 vs h-7 文本按钮行盒不同、`items-center` 居不齐）。
+           ② **四边等距**：卡片 p-3（12px）+ 1px 描边 ⇒ 左/右/底到工具条按钮外沿都是 13px，
+              不再写 `-mx-1` 负外边距（那会让左右 13、上下不等）。
+           ③ **统一规格**：图标按钮 **32×32**（`h-8 w-8`）/ 图标 **20px**（`h-5 w-5`）/ 线宽 1.75 /
+              圆角 **9px**（= 外框 22 − 到外框 13；2026-11-10 底边与左右同距后定档）——
+              工具条按钮与发送键、输入卡、焦点外框落在同一族同心弧度里；
+              按钮间距 8px、工具条距文字行盒 8px（编辑区 pb-0.5 2 + mt-1.5 6，8pt 网格）、
+              四边到外框 13px。
            发送键改为**实心主按钮**（有草稿才点亮）：微信 4.0 的观感，
            无草稿时是低对比的占位态，不抢视觉。 -->
-      <div class="-mx-1 mt-1 flex h-8 items-center gap-2">
+      <div class="mt-1.5 flex h-8 items-center gap-2">
         <PopoverRoot :open="emojiOpen" @update:open="onEmojiOpenChange">
           <PopoverTrigger as-child>
             <button

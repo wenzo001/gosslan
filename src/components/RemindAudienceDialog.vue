@@ -93,18 +93,20 @@ function confirm() {
         <span v-else class="h-5 w-5 rounded-full border border-[var(--gosslan-divider)]" />
       </button>
     </OverlayScroll>
-    <div class="mt-5 flex items-center justify-between gap-2">
-      <span class="text-meta text-[var(--gosslan-text-2)]">
-        {{ t("remind.audienceCount", { n: selected.size }) }}
-      </span>
-      <div class="flex gap-2">
-        <SecondaryBtn size="large" @click="emit('close')">
-          {{ t("common.cancel") }}
-        </SecondaryBtn>
-        <PrimaryBtn size="large" :disabled="selected.size === 0" @click="confirm">
-          {{ t("remind.audienceConfirm") }}
-        </PrimaryBtn>
+    <template #footer>
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-meta text-[var(--gosslan-text-2)]">
+          {{ t("remind.audienceCount", { n: selected.size }) }}
+        </span>
+        <div class="flex gap-2">
+          <SecondaryBtn size="large" @click="emit('close')">
+            {{ t("common.cancel") }}
+          </SecondaryBtn>
+          <PrimaryBtn size="large" :disabled="selected.size === 0" @click="confirm">
+            {{ t("remind.audienceConfirm") }}
+          </PrimaryBtn>
+        </div>
       </div>
-    </div>
+    </template>
   </BaseModal>
 </template>

@@ -354,13 +354,21 @@ function stateText(state: GroupFileEntry["local_state"]): string {
         :title="t('group.files.empty')"
       />
 
-      <!-- 列表间距：原来 0.5（2px）挤成一坨（用户 2026-11-16）⇒ 放宽到 1（4px），
-           行内留白也松一格，扫起来一眼能分清哪一行。 -->
-      <OverlayScroll v-else class="gosslan-scroll max-h-80 space-y-1">
+      <!-- 列表间距与对齐：
+           · 外层 BaseModal 的 `.gosslan-scroll` 已经给了 16px 内容缩进，内层这层局部滚动
+             用 `gosslan-scroll--flush` 归零横向缩进（否则清单会比标题/摘要多缩进 16px）；
+           · 行用 `-mx-2.5` + `gosslan-scroll--bleed-x`（宽度 +20px）向左右**对称**外扩：
+             图标左缘与标题/摘要同在 16px 基线上，hover 圆角块两侧各留 10px 呼吸边
+             （只写 -mx 会让 OverlayScroll 根 width:100% 把右侧缩进去 10px）；
+           · 右内距 `pr-1`（4px）不是笔误：尾部按钮 28px 热区里 16px 图标居中再内缩 6px，
+             只有把热区右边再让出 6px，图标的**视觉**右缘才落在同一条 16px 基线上
+             （左缘是 36px 实底图标块，右缘是 16px 线性图标，对齐的是墨迹不是热区）；
+           · 行高 52px（py-2 + 36px 图标）对齐列表标准；行间距 4px（用户 2026-11-16 拍板）。 -->
+      <OverlayScroll v-else class="gosslan-scroll gosslan-scroll--flush gosslan-scroll--bleed-x -mx-2.5 max-h-80 space-y-1 py-1">
         <div
           v-for="f in files"
           :key="f.transfer_id"
-          class="flex items-center gap-3 rounded-[var(--gosslan-radius-md)] px-2.5 py-2.5 transition"
+          class="flex items-center gap-3 rounded-[var(--gosslan-radius-md)] py-2 pl-2.5 pr-1 transition"
           :class="f.local_path ? 'cursor-pointer hover:bg-[var(--gosslan-hover)]' : ''"
           :role="f.local_path ? 'button' : undefined"
           :tabindex="f.local_path ? 0 : undefined"
@@ -446,7 +454,7 @@ function stateText(state: GroupFileEntry["local_state"]): string {
             <Icon name="ban" class="h-3.5 w-3.5" />
           </button>
         </div>
-        <p v-if="truncated" class="px-2 py-2 text-caption text-[var(--gosslan-text-2)]">
+        <p v-if="truncated" class="px-2.5 py-2 text-caption text-[var(--gosslan-text-2)]">
           {{ t("group.files.truncated") }}
         </p>
       </OverlayScroll>

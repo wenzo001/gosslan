@@ -6,6 +6,14 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.26.0] - 2026-12-18
+
+### New & improved: large emoji, dialog/splitter polish and stability
+- **Large emoji messages**: a message containing only 1–3 emoji tokens and no text now renders as 3em emoji without a bubble; four or more, mixed text, quoted content and bot messages stay unchanged. Height estimation shares the renderer's rules; narrow layouts with the largest font shrink proportionally instead of wrapping, and large emoji no longer pollute the shared text-column measurements.
+- **Dialogs and profiles**: desktop dialog cards now share padding, title line-height and footer spacing, with confirm/edit/import/remind actions pinned to the footer. Mobile fullscreen dialogs now render their footer, restoring Share, Help and Release Notes actions and aligning content with the back button. The self profile keeps Send Message, exposes selectable IP/device ID values, and no longer draws a duplicate divider for self/non-friend profiles.
+- **Splitters and keyboard access**: the main and task-board splitters now have full hit areas, arrow/Home/End resizing, double-click reset and live \`aria-valuenow\`, with a layer above the composer. \`Alt+←\` no longer both resizes and navigates, and interrupted drags or unmounts clear global cursor/selection styles.
+- **Input and list alignment**: the chat composer uses consistent card padding, with the toolbar, quote, image and code bars aligned to the text's optical column; the group files list restores the dialog's inset and symmetric hover spacing.
+
 ## [7.25.0] - 2026-12-18
 
 ### New & improved: long-text folding, search highlighting and interaction polish

@@ -13,6 +13,7 @@ import { clampImageBox, type ImageBox } from "@/utils/imageAspect";
 import { columnWidth } from "@/utils/previewTruncate";
 // 连续消息合并的时间窗与时间分割线同值：超过它一定有一条分割行，组自然断开（唯一家在这里）。
 import { GROUP_GAP_MS } from "@/utils/messageKinds";
+import { isLargeEmojiMessage, LARGE_EMOJI_SIZE_EM } from "./emojiOnly.ts";
 
 /** 消息流内**文本**预览行数上限，超出部分只能在 Modal 里看。
  *  ⚠️ 代码块不再共用这个数：用户 2026-11-06 要求代码块「固定几行、余下截断、展开才滚」，
@@ -163,10 +164,16 @@ export function textBubbleHeight(
   fontSize: FontSizeKey,
   measured?: number,
   px?: TextPixelMetrics,
+  /** 纯表情放大（1~3 枚、无文字）与 `MessageTextBubble` 共用同一判定；机器人消息传 false。 */
+  allowLargeEmoji = true,
 ): number {
   const { header, body } = parseQuote(content);
-  const lineH = fontPx(fontSize) * TEXT_LINE_RATIO;
   const needsClamp = textNeedsClamp(content, fontSize, measured);
+  if (allowLargeEmoji && !header && !needsClamp && isLargeEmojiMessage(content)) {
+    // 纯表情不挂气泡（用户 2026-12-18）：无内边距/描边/底色，整条高度就是 3em 表情本体（flex 单行）。
+    return fontPx(fontSize) * LARGE_EMOJI_SIZE_EM;
+  }
+  const lineH = fontPx(fontSize) * TEXT_LINE_RATIO;
   let bodyLines: number;
   if (needsClamp) {
     bodyLines = PREVIEW_LINES;

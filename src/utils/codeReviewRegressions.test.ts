@@ -25,6 +25,56 @@ test("FriendProfile：切换好友时旧安全码/链路响应不得覆盖新好
   assert.throws(() => assert.match(gutted, safetyGuard), "去掉安全码竞态保护后判据必须失败");
 });
 
+test("FriendProfile：设备 IP 地址与设备 ID 支持选中复制（全局禁选下显式开回）", () => {
+  const src = read("src/components/FriendProfile.vue");
+  assert.match(
+    src,
+    /<span class="truncate font-mono text-meta gosslan-selectable cursor-text" :title="addressLine">\{\{ addressLine \}\}<\/span>/,
+    "IP 地址值必须可选中复制",
+  );
+  assert.match(
+    src,
+    /<span class="break-all text-right font-mono text-meta gosslan-selectable cursor-text">\{\{ friend\.device_id \}\}<\/span>/,
+    "设备 ID 值必须可选中复制",
+  );
+  // 反例自证：把 IP 值的 selectable 类摘掉必须让同一条判据失败。
+  const broken = src.replace("truncate font-mono text-meta gosslan-selectable cursor-text", "truncate font-mono text-meta");
+  assert.notEqual(broken, src, "反例锚点没命中：IP 值 class 变了");
+  assert.doesNotMatch(broken, /<span class="truncate font-mono text-meta gosslan-selectable cursor-text" :title="addressLine">/);
+});
+
+test("FriendProfile：昵称行分隔线按行归属渲染，自己/非好友不得叠成 2px 双线", () => {
+  const src = read("src/components/FriendProfile.vue");
+  const divider = '<div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>';
+  const countDividers = (block: string) => block.split(divider).length - 1;
+  const check = (source: string) => {
+    const start = source.indexOf('{{ t("friend.profile.nickname") }}');
+    const end = source.indexOf('{{ t("friend.profile.deviceType") }}');
+    assert.ok(start > 0 && end > start, "昵称/设备类型锚点缺失");
+    const block = source.slice(start, end);
+    const safetyOpen = block.indexOf('<template v-if="isFriend && !isSelf">');
+    const safetyClose = block.indexOf("\n            </template>", safetyOpen);
+    assert.ok(safetyOpen > 0 && safetyClose > safetyOpen, "安全码条件区块锚点缺失");
+    assert.equal(countDividers(block), 2, "昵称到设备类型之间应恰好两条分隔线（昵称后 1 + 安全码后 1）");
+    const first = block.indexOf(divider);
+    const second = block.indexOf(divider, first + divider.length);
+    assert.ok(first < safetyOpen, "昵称后的分隔线必须无条件渲染（任何身份都要有）");
+    assert.ok(second > safetyOpen && second < safetyClose, "安全码行的分隔线必须留在安全码条件内");
+    assert.ok(
+      !block.slice(safetyClose).includes(divider),
+      "安全码条件之后又出现分隔线 ⇒ 自己/非好友资料页昵称下会叠成 2px",
+    );
+  };
+  check(src);
+  // 反例自证：把安全码行的分隔线挪回 template 外（原先的 bug）必须被判据抓住。
+  const buggy = src.replace(
+    '            <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>\n            </template>',
+    '            </template>\n            <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>',
+  );
+  assert.notEqual(buggy, src, "反例锚点没命中：安全码行分隔线位置变了");
+  assert.throws(() => check(buggy), "分隔线挪出条件外必须失败");
+});
+
 test("TodoImageThumb：卸载后在途加载不得再排重试或继续拉对端", () => {
   const src = read("src/components/TodoImageThumb.vue");
   assert.match(src, /let disposed = false;/);
@@ -64,6 +114,66 @@ test("ShareDirectory：历史搜索必须防抖后再发起 IPC", () => {
   assert.match(src, /deferredHistoryQuery\.value \|\| undefined/);
   assert.match(src, /watch\(deferredHistoryQuery, \(\) => \{ void loadHistory\(\); \}\);/);
   assert.doesNotMatch(src, /watch\(historyQuery, \(\) => \{ void loadHistory\(\); \}\);/);
+});
+
+test("GroupFilesPanel：内层列表不得再吃 BaseModal 的 16px 横向缩进，行内容与标题同基线", () => {
+  const src = read("src/components/GroupFilesPanel.vue");
+  const css = read("src/style.css");
+  const check = (source: string, style: string) => {
+    const issues: string[] = [];
+    const scroll = source.match(
+      /<OverlayScroll[^>]*class="([^"]*\bgosslan-scroll\b[^"]*)"/g)?.find((m) => m.includes("max-h-80")) ?? "";
+    if (!scroll) issues.push("找不到群文件列表的局部滚动容器");
+    if (!scroll.includes("gosslan-scroll--flush")) {
+      issues.push("内层列表缺 gosslan-scroll--flush（会叠加第二份 16px 缩进，与标题错位）");
+    }
+    if (!scroll.includes("gosslan-scroll--bleed-x")) {
+      issues.push("内层列表缺 gosslan-scroll--bleed-x（-mx 被 width:100% 抵消，右侧会内缩 10px）");
+    }
+    if (!scroll.includes("-mx-2.5")) {
+      issues.push("内层列表缺 -mx-2.5（行 hover 底色无法在 16px 基线外保留呼吸边）");
+    }
+    if (
+      !/\.gosslan-os\.n-scrollbar\.gosslan-scroll--bleed-x\s*\{[^}]*width:\s*calc\(100% \+ 1\.25rem\)\s*;/.test(style)
+    ) {
+      issues.push("style.css 缺 bleed-x 宽度补偿（OverlayScroll 根 width:100% 会让左右外扩不对称）");
+    }
+    const row = source.match(
+      /v-for="f in files"[\s\S]{0,300}?class="([^"]*)"/,
+    )?.[1] ?? "";
+    if (!/\bpl-2\.5\b/.test(row)) issues.push("文件行必须 pl-2.5，图标左缘才落在 16px 基线");
+    if (!/\bpr-1\b/.test(row)) {
+      issues.push("文件行必须 pr-1：尾部 28px 按钮内的 16px 图标再内缩 6px，右缘墨迹才对得齐 16px 基线");
+    }
+    if (/\bpx-2\.5\b/.test(row)) issues.push("文件行又回到左右同值 px-2.5（右侧图标墨迹会比左侧多缩 6px）");
+    if (!/\.gosslan-scroll--flush\s*\{[^}]*padding-inline:\s*0\s*;/.test(style)) {
+      issues.push("style.css 缺 .gosslan-scroll--flush 的 padding-inline: 0 覆盖");
+    }
+    if (
+      !/\.gosslan-os\.gosslan-scroll--flush\s+\.n-scrollbar-content\s*\{[^}]*padding-inline:\s*0\s*;/.test(style)
+    ) {
+      issues.push("style.css 缺 content 盒的 flush 兜底（未挂载路径仍会多缩进 16px）");
+    }
+    return issues;
+  };
+  assert.deepEqual(check(src, css), [], check(src, css).join("\n"));
+
+  // 反例自证 ①：把 flush 类摘掉（恢复叠双份 16px 缩进）必须被抓住。
+  const doubleInset = src.replace("gosslan-scroll gosslan-scroll--flush gosslan-scroll--bleed-x -mx-2.5", "gosslan-scroll gosslan-scroll--bleed-x -mx-2.5");
+  assert.notEqual(doubleInset, src, "反例锚点没命中：列表滚动容器 class 变了");
+  assert.ok(check(doubleInset, css).length > 0, "内层再次叠加缩进必须失败");
+  // 反例自证 ①b：去掉 bleed-x（只留 -mx，右侧会内缩 10px）必须被抓住。
+  const lopsided = src.replace(" gosslan-scroll--bleed-x -mx-2.5", " -mx-2.5");
+  assert.notEqual(lopsided, src, "反例锚点没命中：列表滚动容器 bleed-x 变了");
+  assert.ok(check(lopsided, css).length > 0, "左右外扩不对称必须失败");
+  // 反例自证 ②：CSS 里的 flush 覆盖被删掉也必须失败（否则类名在、缩进仍在）。
+  const noFlushCss = css.replace(".gosslan-scroll--flush {\n  padding-inline: 0;\n}", ".gosslan-scroll--flush {\n}");
+  assert.notEqual(noFlushCss, css, "反例锚点没命中：flush CSS 块变了");
+  assert.ok(check(src, noFlushCss).length > 0, "flush 覆盖失效必须失败");
+  // 反例自证 ③：右内距回到 px-2.5，右缘墨迹会比左缘多缩 6px，必须失败。
+  const symmetricPad = src.replace("py-2 pl-2.5 pr-1 transition", "px-2.5 py-2 transition");
+  assert.notEqual(symmetricPad, src, "反例锚点没命中：文件行内距 class 变了");
+  assert.ok(check(symmetricPad, css).length > 0, "左右同值内距（忽略图标内缩）必须失败");
 });
 
 test("CSP：HEIC 转换与 data URL 图片复制不得调用 fetch(data:...)", () => {

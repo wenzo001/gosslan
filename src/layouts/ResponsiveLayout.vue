@@ -981,6 +981,12 @@ const resizing = ref(false);
  */
 const resizeGrabDX = ref(0);
 
+const LIST_RESIZE_KEY_STEP = 8;
+const LIST_RESIZE_KEY_STEP_LARGE = 32;
+function setListWidth(next: number, persist = false) {
+  listW.value = Math.min(LIST_W_MAX, Math.max(LIST_W_MIN, Math.round(next)));
+  if (persist) storageSet(LIST_W_KEY, String(listW.value));
+}
 function onResizeStart(e: PointerEvent) {
   // 只认鼠标左键：中键/右键拖拽不该改变列表宽度（右键还会弹系统菜单）
   if (e.button !== 0) return;
@@ -992,10 +998,7 @@ function onResizeStart(e: PointerEvent) {
 }
 function onResizeMove(e: PointerEvent) {
   if (!resizing.value) return;
-  listW.value = Math.min(
-    LIST_W_MAX,
-    Math.max(LIST_W_MIN, e.clientX - RAIL_W - resizeGrabDX.value),
-  );
+  setListWidth(e.clientX - RAIL_W - resizeGrabDX.value);
 }
 /**
  * 结束拖拽。除了正常抬手，还要覆盖：指针被系统抢走（`lostpointercapture`）、
@@ -1009,6 +1012,31 @@ function onResizeEnd() {
   document.body.style.userSelect = "";
   storageSet(LIST_W_KEY, String(listW.value));
 }
+/** 双击分隔条复位默认宽（与任务看板分栏同一直觉，Apple 分栏「重置」惯例）。 */
+function resetListWidth() {
+  setListWidth(LIST_W_DEFAULT, true);
+}
+/** 键盘可达：聚焦分隔条后左右箭头微调（Shift 大步）、Home/End 到两端。 */
+function onResizeKeydown(e: KeyboardEvent) {
+  // Alt/Meta/Ctrl 组合键属于全局快捷键（Alt+← 是返回上层）：不能在分隔条上
+  // 既改了栏宽又顺手导航。Shift 是文档约定的大步进，仍放行。
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  const step = e.shiftKey ? LIST_RESIZE_KEY_STEP_LARGE : LIST_RESIZE_KEY_STEP;
+  if (e.key === "ArrowLeft") setListWidth(listW.value - step, true);
+  else if (e.key === "ArrowRight") setListWidth(listW.value + step, true);
+  else if (e.key === "Home") setListWidth(LIST_W_MIN, true);
+  else if (e.key === "End") setListWidth(LIST_W_MAX, true);
+  else return;
+  e.preventDefault();
+}
+// 拖拽中布局切到移动端/组件卸载会移除被捕获的节点；lostpointercapture 不保证
+// 还能送到已摘掉的元素上 ⇒ 这里兜底清掉全局 body 样式，避免光标/选区永久卡住。
+onUnmounted(() => {
+  if (!resizing.value) return;
+  resizing.value = false;
+  document.body.style.cursor = "";
+  document.body.style.userSelect = "";
+});
 
 /**
  * 移动布局下整页覆盖层（MobilePageFrame overlay）的顶部让位：
@@ -1174,14 +1202,29 @@ const mobileOverlayTop = computed(() =>
          （收藏页另有下面那条，见下）。 -->
     <div
       v-if="!app.isMobile && !favoritesOpen"
-      class="relative z-10 hidden w-2 cursor-col-resize transition-colors hover:bg-[var(--gosslan-divider)] desktop:md:block"
-      :class="resizing ? '-mr-2 bg-[var(--gosslan-divider)]' : '-mr-2'"
+      role="separator"
+      aria-orientation="vertical"
+      tabindex="0"
+      :aria-valuenow="listW"
+      :aria-valuemin="LIST_W_MIN"
+      :aria-valuemax="LIST_W_MAX"
+      :aria-label="t('layout.listResize')"
+      :title="t('layout.listResize')"
+      class="group relative z-30 hidden w-2 shrink-0 cursor-col-resize touch-none select-none outline-none before:absolute before:inset-y-0 before:left-0 before:-right-2 before:content-[''] focus-visible:bg-[var(--gosslan-primary-light)] desktop:md:block"
+      :class="resizing ? '-mr-2 bg-[var(--gosslan-primary-light)]' : '-mr-2 hover:bg-[var(--gosslan-hover)]'"
       @pointerdown="onResizeStart"
       @pointermove="onResizeMove"
       @pointerup="onResizeEnd"
       @pointercancel="onResizeEnd"
       @lostpointercapture="onResizeEnd"
-    ></div>
+      @dblclick="resetListWidth"
+      @keydown="onResizeKeydown"
+    >
+      <span
+        class="pointer-events-none absolute inset-y-0 left-0 w-px transition-colors"
+        :class="resizing ? 'bg-[var(--gosslan-primary)]' : 'bg-[var(--gosslan-divider)] group-hover:bg-[var(--gosslan-primary)]'"
+      ></span>
+    </div>
 
     <!-- 收藏页（整页态）的拖拽条：它的左列渲染在 `FavoritePanel` 里（不是上面的 `<aside>`），
          所以要单独挂一条 —— 绝对定位到「rail + listW」处（main 的左缘就是 rail 右缘），
@@ -1191,15 +1234,30 @@ const mobileOverlayTop = computed(() =>
          否则会盖住收藏左列的滚动条带（同日实测的同一根因）。 -->
     <div
       v-if="!app.isMobile && favoritesOpen"
-      class="absolute inset-y-0 z-10 w-2 cursor-col-resize transition-colors hover:bg-[var(--gosslan-divider)]"
-      :class="resizing ? 'bg-[var(--gosslan-divider)]' : ''"
+      role="separator"
+      aria-orientation="vertical"
+      tabindex="0"
+      :aria-valuenow="listW"
+      :aria-valuemin="LIST_W_MIN"
+      :aria-valuemax="LIST_W_MAX"
+      :aria-label="t('layout.listResize')"
+      :title="t('layout.listResize')"
+      class="group absolute inset-y-0 z-30 w-2 cursor-col-resize touch-none select-none outline-none before:absolute before:inset-y-0 before:left-0 before:-right-2 before:content-[''] focus-visible:bg-[var(--gosslan-primary-light)]"
+      :class="resizing ? 'bg-[var(--gosslan-primary-light)]' : 'hover:bg-[var(--gosslan-hover)]'"
       :style="{ left: `${RAIL_W + listW}px` }"
       @pointerdown="onResizeStart"
       @pointermove="onResizeMove"
       @pointerup="onResizeEnd"
       @pointercancel="onResizeEnd"
       @lostpointercapture="onResizeEnd"
-    ></div>
+      @dblclick="resetListWidth"
+      @keydown="onResizeKeydown"
+    >
+      <span
+        class="pointer-events-none absolute inset-y-0 left-0 w-px transition-colors"
+        :class="resizing ? 'bg-[var(--gosslan-primary)]' : 'bg-[var(--gosslan-divider)] group-hover:bg-[var(--gosslan-primary)]'"
+      ></span>
+    </div>
 
     <!-- 右侧聊天区：面板色差替代分割线；移动端聊天区与列表**一起**平移（iOS push/pop 观感），
          用 transform 而非 hidden。详情在上层（z-20）：列表→详情时从右滑入、列表在下层左移 30%；

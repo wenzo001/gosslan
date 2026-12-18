@@ -234,8 +234,8 @@ async function onClose() {
         保证整张卡片恒 ≤ 视口 ⇒ **外层永远没有滚动条**。移动端整屏（h-full）。
          内部：上部信息全 `shrink-0`（紧凑、固定），列表 `flex-1 min-h-0` **独占滚动**。 -->
     <div
-      class="flex min-h-0 flex-col gap-2 px-1"
-      :class="app.isMobile ? 'h-full' : 'h-[min(560px,calc(100vh-200px))]'"
+      class="flex min-h-0 flex-col gap-2"
+      :class="app.isMobile ? 'h-full px-[var(--gosslan-scroll-inset)]' : 'h-[min(560px,calc(100vh-200px))]'"
     >
       <!-- 顶部第 1 行（固定、单行）：来源 + 链接 + 字数。原来链接独占一行、编辑提示独占
            一行、计数独占一行 —— 三行压缩成一行，信息一条不少、高度省两行。 -->

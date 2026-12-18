@@ -59,7 +59,10 @@ function onEnterConfirm() {
         </ul>
         <p v-if="note" class="text-meta text-[var(--gosslan-text-2)]">{{ note }}</p>
       </slot>
-      <div class="flex justify-end gap-2 pt-2">
+    </div>
+    <!-- 操作按钮统一走 BaseModal footer（固定底部、与标题/内容同一 16px 基线） -->
+    <template #footer>
+      <div class="flex justify-end gap-2">
         <SecondaryBtn size="large" :disabled="busy" @click="onCancel">
           {{ t("common.cancel") }}
         </SecondaryBtn>
@@ -76,6 +79,6 @@ function onEnterConfirm() {
           </span>
         </PrimaryBtn>
       </div>
-    </div>
+    </template>
   </BaseModal>
 </template>

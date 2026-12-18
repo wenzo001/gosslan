@@ -2330,6 +2330,7 @@ export const zhCN: MessageDict = {
   "layout.chipPureP2p": "纯 P2P",
   "layout.shortcutHintMac": "按 ⌘K 搜索，按 ⌘, 打开设置",
   "layout.shortcutHint": "按 Ctrl+K 搜索，按 Ctrl+, 打开设置",
+  "layout.listResize": "拖动调整列表宽度（双击复位，方向键微调）",
   // 主窗口标题栏右侧功能组（画板 DesktopChats）。
   "titlebar.search": "全局搜索",
   "titlebar.personalize": "个性化设置",

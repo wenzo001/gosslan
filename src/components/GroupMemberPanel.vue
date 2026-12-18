@@ -1085,7 +1085,7 @@ async function confirmAction() {
     @close="showAdd = false"
   >
     <div v-if="group" data-add-member-list>
-      <p class="mb-2 px-1 text-caption text-[var(--gosslan-text-2)]">{{ t("group.selectFriends") }}</p>
+      <p class="mb-2 text-caption text-[var(--gosslan-text-2)]">{{ t("group.selectFriends") }}</p>
       <SearchField
         v-if="showAddSearch"
         v-model="addFriendQuery"

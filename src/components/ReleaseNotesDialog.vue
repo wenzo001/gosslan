@@ -139,14 +139,6 @@ function pickVersion(version: string) {
           </OverlayScroll>
         </div>
       </template>
-      <div
-        v-if="app.isMobile"
-        class="mt-3 flex shrink-0 justify-end pb-1 pt-2"
-      >
-        <PrimaryBtn @click="emit('close')">
-          {{ installs.length > 1 || autoMode ? t("releaseNotes.know") : t("releaseNotes.close") }}
-        </PrimaryBtn>
-      </div>
     </div>
     <template #footer>
       <div class="flex justify-end">

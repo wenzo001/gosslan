@@ -8746,6 +8746,34 @@ test("SP-01 反例自证：把手改回 -mx-1 / 收藏页 left 改回 -4 必须�
   assert.ok(findSplitterIssues(oldLeft).length > 0, "收藏页 left 改回 -4 必须命中");
 });
 
+/** SP-02：分栏把手按 Apple HIG 统一 —— 层级高于聊天输入区、命中区扩到 main 侧、键盘/双击可达。 */
+function findSplitterUxIssues(layout: string, chat: string): string[] {
+  const bad: string[] = [];
+  const seps = (layout.match(/role="separator"/g) ?? []).length;
+  if (seps < 2) bad.push(`分栏把手只有 ${seps} 条带 role=separator（应为 2：会话列表 / 收藏页）`);
+  if ((layout.match(/aria-valuenow="listW"/g) ?? []).length < 2) bad.push("分栏把手缺 aria-valuenow 实时读数");
+  if ((layout.match(/@keydown="onResizeKeydown"/g) ?? []).length < 2) bad.push("分栏把手缺方向键键盘微调");
+  if ((layout.match(/@dblclick="resetListWidth"/g) ?? []).length < 2) bad.push("分栏把手缺双击复位");
+  if ((layout.match(/before:-right-2/g) ?? []).length < 2) bad.push("分栏把手命中区未向 main 侧扩 8px");
+  if ((layout.match(/\bz-30\b/g) ?? []).length < 2) bad.push("分栏把手层级不是 z-30（会被聊天输入层 z-20 盖住）");
+  if (!/\bz-20\b/.test(chat)) bad.push("聊天输入层 composerShell 的 z-20 锚点不在了（层级对账失去分母）");
+  return bad;
+}
+
+test("SP-02：分栏把手按 Apple 标准统一（层级压在输入层之上、命中区够大、键盘/双击可达）", () => {
+  const layout = readFileSync(new URL("../layouts/ResponsiveLayout.vue", import.meta.url), "utf8");
+  const chat = readFileSync(new URL("../components/ChatWindow.vue", import.meta.url), "utf8");
+  assert.deepEqual(findSplitterUxIssues(layout, chat), [], findSplitterUxIssues(layout, chat).join("\n"));
+  // 反例自证：把层级降回 z-10 必须被同一条判据抓到。
+  const low = layout.replaceAll("z-30", "z-10");
+  assert.notEqual(low, layout, "反例自证：z-30 锚点已漂");
+  assert.ok(findSplitterUxIssues(low, chat).length > 0, "降回 z-10 必须命中");
+  // 反例自证：摘掉双击复位/键盘微调必须命中。
+  const noKeys = layout.replaceAll('@keydown="onResizeKeydown"', "");
+  assert.notEqual(noKeys, layout, "反例自证：键盘微调锚点已漂");
+  assert.ok(findSplitterUxIssues(noKeys, chat).length > 0, "缺键盘微调必须命中");
+});
+
 // ---------------- SC-03 设置窗口「常驻滚动轨道」（2026-11-07 第三次，按像素） ----------------
 //
 // 用户第三次报同一个症状：「关于」页边距比上面带滚动条的分区小。
@@ -9621,6 +9649,9 @@ function modalGapProblems(modal: string, css: string): string[] {
   if (!/--gosslan-modal-gap:\s*1rem;/.test(css)) {
     bad.push("`--gosslan-modal-gap` 必须定义成 1rem（16px）");
   }
+  if (!/--gosslan-modal-pad:\s*var\(--gosslan-scroll-inset\);/.test(css)) {
+    bad.push("`--gosslan-modal-pad` 必须与 `--gosslan-scroll-inset` 同档（上/右/左边距相等）");
+  }
   const needs = [
     ["mb-[var(--gosslan-modal-gap)] flex shrink-0 items-start", "标题"],
     ["mb-[var(--gosslan-modal-gap)] shrink-0 px-[var(--gosslan-scroll-inset)]", "header 插槽"],
@@ -9629,11 +9660,19 @@ function modalGapProblems(modal: string, css: string): string[] {
       "border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-panel)] px-[var(--gosslan-scroll-inset)]",
       "fullscreen 头部",
     ],
+    ["py-[var(--gosslan-modal-pad)]", "卡片四周外边距"],
   ];
   for (const [snippet, name] of needs) {
     if (!modal.includes(snippet)) {
-      bad.push(`弹窗${name}没有落在 --gosslan-modal-gap / --gosslan-scroll-inset 上`);
+      bad.push(`弹窗${name}没有落在 --gosslan-modal-gap / --gosslan-modal-pad / --gosslan-scroll-inset 上`);
     }
+  }
+  // 2026-12-18 用户截图：右上角关闭钮离上边 20、右边 16 不等；标题行与关闭钮（h-7=28）也不同高。
+  if (!/class="line-clamp-2 min-w-0 flex-1 break-words text-title font-semibold leading-7"/.test(modal)) {
+    bad.push("弹窗标题行高必须是 leading-7（与关闭钮 h-7 同高，首行与关闭钮垂直居中对齐）");
+  }
+  if (/\bsurface-modal[^"]*\bpy-5\b/.test(modal)) {
+    bad.push("弹窗卡片不许再写死 py-5（会与横向 16px 基线不等；统一走 --gosslan-modal-pad）");
   }
   return bad;
 }
@@ -9653,6 +9692,17 @@ test("PG-01 反例自证：header 插槽退回 mb-3 / 去掉横向 token 必须�
   );
   assert.notEqual(broken, modal, "fixture 没替换成功 ⇒ 这条在测空气");
   assert.match(modalGapProblems(broken, css).join("\n"), /header 插槽/, "旧写法必须被抓到");
+});
+
+test("PG-01 反例自证：卡片退回 py-5 / 标题行高退回 leading-6 必须红（标题栏四边距标准）", () => {
+  const css = readFileSync(join(PG_SRC, "style.css"), "utf8");
+  const modal = readFileSync(join(PG_SRC, "components", "BaseModal.vue"), "utf8");
+  const wrongPad = modal.replace("py-[var(--gosslan-modal-pad)]", "py-5");
+  assert.notEqual(wrongPad, modal, "fixture 没替换成功 ⇒ 卡片 pad 锚点漂了");
+  assert.match(modalGapProblems(wrongPad, css).join("\n"), /py-5|卡片四周/, "py-5 必须被抓到");
+  const wrongLeading = modal.replace("font-semibold leading-7", "font-semibold leading-6");
+  assert.notEqual(wrongLeading, modal, "fixture 没替换成功 ⇒ 标题行高锚点漂了");
+  assert.match(modalGapProblems(wrongLeading, css).join("\n"), /标题行高/, "leading-6 必须被抓到");
 });
 
 /** 内容基线：页头、看板头部、工具行、列表内容都必须在 `--gosslan-scroll-inset` 上。 */

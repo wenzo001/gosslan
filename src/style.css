@@ -442,9 +442,10 @@
      单独成档而不是复用 md/xl：外壳比气泡再大一圈，才能和内部 8px 内距保持视觉同心；
      CS-02 同时校验"用的是这档"和"这档就是 22px"，两半都红才算守住。 */
   --gosslan-radius-2xl: 22px;
-  /* 输入卡工具条/发送键：与外框 22 同心 = 22 − 到底边 13（pb-3 12 + 描边 1）。
-     2026-11-10 用户要求「底边与左右同距」：左右到按钮 = 1 + px-4 16 − 行 -mx-1 4 = 13，
-     底边同步从 9 加到 13，因此内圆角由 13 收到 9。 */
+  /* 输入卡工具条/发送键：与外框 22 同心 = 22 − 到外框内距 13（卡片 p-3 12 + 描边 1）。
+     2026-12-18 统一四边内距：左/右/底到按钮均为 13px，不再用 -mx-1 抵消横向 padding；
+     文字经编辑区 px-1.5 再内缩 6px，与左侧图标墨迹同落在 18px 光学竖线上（竖向 py-0.5
+     补偿行高半行距，视觉留白与横向一致）。 */
   --gosslan-composer-control-radius: calc(var(--gosslan-radius-2xl) - 13px);
   --gosslan-radius-pill: 9999px;
 
@@ -512,6 +513,10 @@
   --gosslan-scroll-track: 8px;
   --gosslan-scroll-gap: var(--gosslan-gutter);
   --gosslan-scroll-inset: calc(var(--gosslan-scroll-track) + var(--gosslan-scroll-gap));
+  /* 弹窗卡片四周的统一外边距（2026-12-18 用户截图：右上角关闭钮到上边 20px、右边 16px 不等）：
+     与标题/header/footer/滚动内容的横向基线 `--gosslan-scroll-inset` 同一档（16px），
+     上/右/左/下必须相等。守卫：designGuards PG-01 + 运行时 winsafe「弹窗标题栏」判据。 */
+  --gosslan-modal-pad: var(--gosslan-scroll-inset);
   /* 弹窗「标题/固定头部 → 内容」的纵向间距只此一档（2026-11-07 用户：
      「弹窗 header 与内容间距定档」）。标题、header 插槽、footer 三处必须同值 ——
      此前标题/页脚 16px、header 插槽 12px，同一张弹窗里出现两种节奏。
@@ -876,6 +881,22 @@ html.is-mobile #app {
    16px 缩进不依赖挂载时机；正常路径下内容盒是内联 padding（同值），不会翻倍。 */
 .gosslan-os.gosslan-scroll .n-scrollbar-content {
   padding-inline: var(--gosslan-scroll-inset);
+}
+/* 弹窗内部的第二层局部滚动（外层 BaseModal 已是 `.gosslan-scroll`，自带 16px 内容缩进）：
+   内层再吃一份 padding-inline 会把整张清单多缩进 16px，与标题/摘要不在同一条竖线上。
+   `--flush` 只保留纵向滚动，横向缩进归零；行内容用 `-mx-*` + 自身 `px-*` 对齐外层基线。 */
+.gosslan-scroll--flush {
+  padding-inline: 0;
+}
+.gosslan-os.gosslan-scroll--flush .n-scrollbar-content {
+  padding-inline: 0;
+}
+/* 需要把 hover 圆角块向左右各外扩 10px（列表内容仍对齐外层 16px 基线）：
+   ⚠️ 只写 `-mx-2.5` 不够 —— `.gosslan-os.n-scrollbar { width: 100% }` 会把宽度钉回
+   容器宽，结果只向左外扩、右边反而内缩 10px（2026-12-18 用户截图：左右间隙不等）。
+   宽度必须同步 +2*10px，左右外扩量才对称。 */
+.gosslan-os.n-scrollbar.gosslan-scroll--bleed-x {
+  width: calc(100% + 1.25rem);
 }
 /* 旧口径退役：`scrollbar-gutter`（both-edges / 单侧）不再用于任何容器 ——
    统一滚动容器是 overlay，轨道不占位，留 gutter 反而会让内容与标题错开 8px。
@@ -2417,6 +2438,25 @@ img {
     ⚠️ 只禁拖拽，不要加 user-select:none —— 那会让"复制选区"时丢掉表情
     （`<img alt="[名字]">` 的 alt 是用户可见文本的一部分）。 */
   -webkit-user-drag: none;
+}
+
+/* 纯表情消息（1~3 枚、无文字，用户 2026-12-18）：放大成大表情。
+   ⚠️ 布局盒直接就是 3em（不走 transform），与 `previewMetrics` 的
+   `LARGE_EMOJI_SIZE_EM` / `textBubbleHeight` 成对：改尺寸必须两边同步，
+   否则虚拟列表估高与真实气泡高度会岔开（相邻消息互相遮挡）。
+   跟随气泡正文字号（--gosslan-msg-size）一起缩放，字号档位改了也保持比例。 */
+.emoji-img--large {
+  display: block;
+  width: 3em;
+  height: 3em;
+  /* 极窄气泡（桌面 768 + 列表 400 + 最大字号 + 多选）里允许横向收缩，
+     但不折行：图高仍是 3em，与高度估算恒等；object-fit 保证图形等比缩放。 */
+  min-width: 0;
+  flex: 0 1 auto;
+  margin: 0;
+  transform: none;
+  vertical-align: middle;
+  object-fit: contain;
 }
 
 /* 表情回应条并入气泡（2026-10-24）：底栏与气泡是**同一块**。

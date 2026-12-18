@@ -2318,6 +2318,7 @@ window.__probe = (() => {
     // 它的最近 div 就是标题行那一格 —— 锚点取自被断言的东西自己，不取自我的记忆。
     const closeBtn = panel.querySelector('button[aria-label]');
     const titleRow = closeBtn ? closeBtn.closest('div') : null;
+    const titleEl = titleRow ? titleRow.querySelector('h3') : null;
     // ⚠️ 2026-11-20 起 BaseModal 的内容区走 OverlayScroll（gosslan-scroll min-h-0 flex-1）：
     // 挂滚动类的是宿主（自己不滚），真正滚的是内部 .n-scrollbar-container。
     // 继续按旧类名找 overflow-y-auto 会扑空（2026-11-22 全量实测 scrollerFound:false，
@@ -2334,6 +2335,8 @@ window.__probe = (() => {
     const sr = scroller ? scroller.getBoundingClientRect() : null;
     const br = body ? body.getBoundingClientRect() : null;
     const fr = footer ? footer.getBoundingClientRect() : null;
+    const cr = closeBtn ? closeBtn.getBoundingClientRect() : null;
+    const hr = titleEl ? titleEl.getBoundingClientRect() : null;
     const maxH = getComputedStyle(panel).maxHeight;
     const titleBoxH = tr ? +tr.height.toFixed(1) : -1;
     // 标题行里最高的那个孩子：判"被压扁"要跟**孩子**比，不跟 scrollHeight 比 ——
@@ -2372,6 +2375,15 @@ window.__probe = (() => {
       // 扣掉滚动条占的宽度才是"净留白" —— 判左右对称只能拿它比，见下面那条判据的口径边界
       netRightInset: +(rightInset - sbW).toFixed(1),
       srH: sr ? Math.round(sr.height) : -1,
+      // 2026-12-18 标题栏统一标准：关闭钮到卡片上边/右边距相等，标题首行与关闭钮同高居中。
+      closeTop: cr ? +(cr.top - pr.top).toFixed(1) : -1,
+      closeRight: cr ? +(pr.right - cr.right).toFixed(1) : -1,
+      closeH: cr ? +cr.height.toFixed(1) : -1,
+      titleTop: hr ? +(hr.top - pr.top).toFixed(1) : -1,
+      titleLeft: hr ? +(hr.left - pr.left).toFixed(1) : -1,
+      titleCenterOffset: hr && cr
+        ? +(((hr.top + hr.height / 2) - (cr.top + cr.height / 2))).toFixed(1)
+        : null,
     };
   };
   /**
@@ -4844,6 +4856,8 @@ async function main() {
     const taskpaste = want("taskpaste");
     const tododraft = want("tododraft");
     const emojiscroll = want("emojiscroll");
+    const emojilarge = want("emojilarge");
+    const fullscreenmodal = want("fullscreenmodal");
     const modaltitle = want("modaltitle");
     const codeblock = want("codeblock");
     const codefold = want("codefold");
@@ -5123,6 +5137,8 @@ async function main() {
     await runSegment("taskpaste", taskpaste, () => runTaskPaste(cdp, url));
     await runSegment("tododraft", tododraft, () => runTodoDraft(cdp, url));
     await runSegment("emojiscroll", emojiscroll, () => runEmojiScroll(cdp, url));
+    await runSegment("emojilarge", emojilarge, () => runEmojiLarge(cdp, url));
+    await runSegment("fullscreenmodal", fullscreenmodal, () => runFullscreenModal(cdp, url));
     await runSegment("modaltitle", modaltitle, () => runModalTitle(cdp, url));
     await runSegment("codeblock", codeblock, () => runCodeBlock(cdp, url));
     await runSegment("codefold", codefold, () => runCodeFold(cdp, url));
@@ -10209,6 +10225,16 @@ async function runWindowSafe(cdp, url) {
     L.titleSquashed === false && L.titleInside === true,
     "boxH >= maxChildH 且整行在卡片内",
     JSON.stringify({ boxH: L.titleBoxH, maxChildH: L.titleMaxChildH, inside: L.titleInside }));
+  check("弹窗标题栏统一标准：关闭钮到上边/右边距相等，标题与关闭钮同高居中对齐（顶部/左侧同一 16px 基线）",
+    L.closeTop >= 0 && Math.abs(L.closeTop - L.closeRight) <= 1
+      && Math.abs(L.titleTop - L.closeTop) <= 1
+      && Math.abs(L.titleLeft - L.closeRight) <= 1
+      && Math.abs(L.titleCenterOffset) <= 1,
+    "closeTop=closeRight=titleTop=titleLeft≈16 且标题/关闭钮中心差≤1",
+    JSON.stringify({
+      closeTop: L.closeTop, closeRight: L.closeRight, closeH: L.closeH,
+      titleTop: L.titleTop, titleLeft: L.titleLeft, titleCenterOffset: L.titleCenterOffset,
+    }));
   check("只有内容区在滚：标题行与操作条都在滚动区**之外**（用户「可滚动区域不该包含下面的操作按钮」）",
     L.titleInScroller === false && L.footerInScroller === false,
     "两者都不在 scroller 内",
@@ -17777,6 +17803,65 @@ async function runGroupFiles(cdp, url) {
   check("打开面板：按群拉一次清单并渲染文件行",
     s.dialog && s.calls.join(",") === "g1" && s.files.includes("g1.bin"),
     "calls=[g1] / g1.bin", JSON.stringify({ calls: s.calls, files: s.files }));
+  // 2026-12-18 用户：群文件弹窗内部列表边距不和谐。根因是内层 `.gosslan-scroll` 又吃了一份
+  // BaseModal 的 16px 内容缩进。这里量真实矩形：文件图标左缘必须与标题左缘同基线，内容盒横向内距 0。
+  const listAlign = await cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    if (!dlg) return null;
+    const title = dlg.querySelector('h3');
+    const name = [...dlg.querySelectorAll('[title$=".bin"]')][0];
+    const icon = name && name.parentElement && name.parentElement.parentElement
+      ? name.parentElement.parentElement.firstElementChild : null;
+    const list = dlg.querySelector('.gosslan-scroll--flush');
+    const content = list ? list.querySelector('.n-scrollbar-content') : null;
+    if (!title || !icon || !content) return { ok: false, title: !!title, icon: !!icon, list: !!list };
+    const t = title.getBoundingClientRect();
+    const i = icon.getBoundingClientRect();
+    return {
+      ok: true,
+      titleLeft: +t.left.toFixed(1),
+      iconLeft: +i.left.toFixed(1),
+      contentPadLeft: getComputedStyle(content).paddingLeft,
+    };
+  })()`);
+  check("群文件列表左缘与弹窗标题同一条基线（内层不再叠第二份 16px 缩进）",
+    !!listAlign && listAlign.ok === true
+      && Math.abs(listAlign.iconLeft - listAlign.titleLeft) <= 1
+      && listAlign.contentPadLeft === "0px",
+    "|图标左缘 − 标题左缘| ≤1 且内容盒 padding-left=0px",
+    JSON.stringify(listAlign));
+  // 2026-12-18 第二轮：视觉左右留白要相等（左 36px 实底图标块 vs 右 28px 热区内的 16px 图标，
+  // 对齐的是墨迹）；图标在行内上下居中（topGap ≈ bottomGap）。
+  const listVisual = await cdp.eval(`(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    const card = dlg ? dlg.querySelector('.surface-modal') : null;
+    const name = dlg ? [...dlg.querySelectorAll('[title$=".bin"]')][0] : null;
+    const row = name && name.parentElement && name.parentElement.parentElement
+      ? name.parentElement.parentElement : null;
+    if (!card || !row) return { ok: false, card: !!card, row: !!row };
+    const tile = row.firstElementChild;
+    const buttons = [...row.querySelectorAll('button')];
+    const last = buttons[buttons.length - 1];
+    const glyph = last ? last.querySelector('svg') : null;
+    if (!tile || !last || !glyph) return { ok: false, tile: !!tile, button: !!last, glyph: !!glyph };
+    const cr = card.getBoundingClientRect();
+    const tr = tile.getBoundingClientRect();
+    const rr = row.getBoundingClientRect();
+    const gr = glyph.getBoundingClientRect();
+    return {
+      ok: true,
+      leftGap: +(tr.left - cr.left).toFixed(1),
+      rightGap: +(cr.right - gr.right).toFixed(1),
+      topGap: +(tr.top - rr.top).toFixed(1),
+      bottomGap: +(rr.bottom - tr.bottom).toFixed(1),
+    };
+  })()`);
+  check("群文件行视觉左右留白相等、图标在行内上下居中",
+    !!listVisual && listVisual.ok === true
+      && Math.abs(listVisual.leftGap - listVisual.rightGap) <= 1
+      && Math.abs(listVisual.topGap - listVisual.bottomGap) <= 1,
+    "|左留白(图标块左缘) − 右留白(图标墨迹右缘)| ≤1 且 |上 − 下| ≤1",
+    JSON.stringify(listVisual));
   // B6（2026-11-06）：夹具这条文件的 created_at=0 ⇒ `fmtConversationTime` 返回空串。
   // 判「分隔点跟着内容一起消失」，同时正控「有内容的字段仍在」—— 否则把整行删空也能绿。
   const meta = () => cdp.eval(`(() => {
@@ -18736,6 +18821,391 @@ async function runContactFilter(cdp, url) {
     afterFriend.found === true && afterFriend.hits === 0 && afterFriend.input === "",
     "hits=0 且 input 空",
     JSON.stringify({ hits: afterFriend.hits, input: afterFriend.input }));
+}
+
+/**
+ * 纯表情消息放大（--only=emojilarge，2026-12-18 用户）。
+ *
+ * 规则：普通表情（[名字] token，不是表情包）整条消息只有 1~3 枚且没有文字 ⇒ 放大成 3em 大表情；
+ * 4 枚以上 / 混文字 / 引用头 / 机器人 ⇒ 保持原来的行内文本尺寸。这里直接挂真实 MessageTextBubble，
+ * 量图片与气泡矩形，同时用同一份 previewMetrics 校验估高一致（虚拟列表不会错位）。
+ */
+async function runEmojiLarge(cdp, url) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 760, deviceScaleFactor: 1, mobile: false });
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(2200);
+  await cdp.eval(PAGE_FIXTURE);
+  const boot = await cdp.eval("window.__probe.install('/src/components/UnreadBadge.vue', '', '{\"count\":1}')");
+  check("纯表情放大段入口：页面 vue/pinia 已就绪", !!boot && boot.ok === true, "install ok", JSON.stringify(boot));
+  const mounted = await cdp.eval(`(async () => {
+    const V = window.__probe.vue;
+    if (!V) return { ok: false, why: 'no-vue' };
+    const Text = (await import('/src/components/message/MessageTextBubble.vue')).default;
+    const Store = await import('/src/stores/useAppStore.ts');
+    if (window.__pinia) Store.useAppStore(window.__pinia).setAppearance('light');
+    if (window.__probe.app) { try { window.__probe.app.unmount(); } catch { /* 已卸载 */ } }
+    document.body.innerHTML = '';
+    const host = document.createElement('div');
+    host.id = 'emojilarge-host';
+    document.body.appendChild(host);
+    const cases = [
+      { id: 'one', content: '[微笑]' },
+      { id: 'three', content: '[微笑][色][发呆]' },
+      { id: 'four', content: '[微笑][色][发呆][酷拽]' },
+      { id: 'mixed', content: '[微笑]你好' },
+      { id: 'quote', content: '「引用 [微笑]」\\n[微笑]' },
+      // 最窄桌面 + 最大字号 + 多选/回执挤压后的最坏可用宽（约 158px）：
+      // 三枚 3em 表情必须等比收缩在同排，不能折行抬高实际盒高。
+      { id: 'narrowThree', content: '[微笑][色][发呆]', width: 158, font: 18 },
+    ];
+    const app = V.createApp({
+      setup() {
+        return function () {
+          return V.h('div', {
+            style: { padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px', background: '#fafafa' },
+          }, cases.map((c) => V.h('div', {
+            'data-emoji-case': c.id,
+            style: {
+              display: 'flex',
+              width: (c.width || 320) + 'px',
+              ...(c.font ? { '--gosslan-msg-size': c.font + 'px' } : {}),
+            },
+          }, [
+            V.h(Text, {
+              content: c.content,
+              bubbleStyle: { border: '1px solid transparent', backgroundColor: '#fff', color: '#000' },
+              cardStyle: {}, clamped: false, copied: false, mine: false, tail: true,
+              onExpand() {}, onCopy() {}, onLocate() {},
+            }),
+          ])));
+        };
+      },
+    });
+    if (window.__pinia) app.use(window.__pinia);
+    app.mount(host);
+    window.__probe.app = app;
+    await V.nextTick(); await V.nextTick();
+    await new Promise((r) => setTimeout(r, 450));
+    return { ok: true };
+  })()`);
+  check("纯表情夹具挂载成功", !!mounted && mounted.ok === true, "mount ok", JSON.stringify(mounted));
+  const m = await cdp.eval(`(() => {
+    const read = (id) => {
+      const root = document.querySelector('[data-emoji-case="' + id + '"] .gosslan-bubble-text');
+      if (!root) return null;
+      const body = root.querySelector('[data-msg-body]');
+      const imgs = [...root.querySelectorAll('img.emoji-img')].map((im) => {
+        const r = im.getBoundingClientRect();
+        const cs = getComputedStyle(im);
+        return {
+          w: +r.width.toFixed(1), h: +r.height.toFixed(1),
+          top: Math.round(r.top), fs: parseFloat(cs.fontSize),
+          large: im.classList.contains('emoji-img--large'),
+        };
+      });
+      const br = root.getBoundingClientRect();
+      const cs = getComputedStyle(root);
+      return {
+        largeAttr: !!root.querySelector('[data-large-emoji]'),
+        imgs,
+        bodyH: body ? +body.getBoundingClientRect().height.toFixed(1) : -1,
+        bubbleH: +br.height.toFixed(1),
+        bubbleW: +br.width.toFixed(1),
+        bg: cs.backgroundColor,
+        paddingTop: parseFloat(cs.paddingTop),
+        paddingLeft: parseFloat(cs.paddingLeft),
+        borderTop: parseFloat(cs.borderTopWidth),
+        radius: parseFloat(cs.borderTopLeftRadius),
+        tailCount: root.querySelectorAll('.bubble-tail').length,
+      };
+    };
+    const out = {};
+    ['one', 'three', 'four', 'mixed', 'quote', 'narrowThree'].forEach((id) => { out[id] = read(id); });
+    return out;
+  })()`);
+  const est = await cdp.eval(`(async () => {
+    const M = await import('/src/utils/previewMetrics.ts');
+    return {
+      one: M.textBubbleHeight('[微笑]', 'md'),
+      three: M.textBubbleHeight('[微笑][色][发呆]', 'md'),
+      four: M.textBubbleHeight('[微笑][色][发呆][酷拽]', 'md'),
+      narrowThree: M.textBubbleHeight('[微笑][色][发呆]', 'xl'),
+    };
+  })()`);
+  const m1 = m && m.one;
+  const m3 = m && m.three;
+  const m4 = m && m.four;
+  const mmix = m && m.mixed;
+  const mq = m && m.quote;
+  const mn = m && m.narrowThree;
+  const bigOk = (c, n) => !!c && c.largeAttr === true && c.imgs.length === n
+    && c.imgs.every((im) => im.large && im.w >= im.fs * 2.5 && Math.abs(im.w - im.h) <= 1);
+  check("纯表情 1 枚 / 3 枚：全部放大成约 3em 的大表情，3 枚同排不折行",
+    bigOk(m1, 1) && bigOk(m3, 3) && new Set(m3.imgs.map((im) => im.top)).size === 1
+      && Math.abs(m3.imgs[0].w - m3.imgs[0].fs * 3) <= 1.5,
+    "largeAttr + 每个 img 继承 emoji-img--large + 宽高≈3×字号 + 3 枚同一行",
+    JSON.stringify({ one: m1, three: m3 }));
+  check("窄容器 + 最大字号：三枚大表情等比收缩保持同排，实际高度仍等于 3em 估高",
+    !!mn && mn.largeAttr === true && mn.imgs.length === 3
+      && new Set(mn.imgs.map((im) => im.top)).size === 1
+      && mn.imgs.every((im) => im.large && im.w < im.fs * 3 && im.w >= im.fs * 2.5 && Math.abs(im.h - im.fs * 3) <= 1)
+      && Math.abs(mn.bubbleH - est.narrowThree) <= 1,
+    "三枚 top 相同、宽∈[2.5em,3em)、高=3em，真实高度==textBubbleHeight(...,'xl')",
+    JSON.stringify({ narrowThree: mn, est: est.narrowThree }));
+  const inlineOk = (c, n) => !!c && c.largeAttr === false && c.imgs.length === n
+    && c.imgs.every((im) => !im.large && im.w < im.fs * 2);
+  check("4 枚 / 混文字 / 引用头：保持原文本行内渲染，不放大",
+    inlineOk(m4, 4) && inlineOk(mmix, 1) && inlineOk(mq, 1),
+    "无 data-large-emoji、img 无 emoji-img--large 且视觉尺寸 < 2em",
+    JSON.stringify({ four: m4, mixed: mmix, quote: mq }));
+  const isBare = (c) => !!c && c.bg === "rgba(0, 0, 0, 0)" && c.paddingTop === 0 && c.paddingLeft === 0
+    && c.borderTop === 0 && c.radius === 0 && c.tailCount === 0;
+  check("纯表情放大不挂气泡：透明底/无内边距/无描边/无圆角/无尖角（直接贴表情）",
+    isBare(m1) && isBare(m3)
+      && !!m1 && Math.abs(m1.bubbleW - m1.imgs[0].w) <= 2
+      && !!m4 && m4.bg !== "rgba(0, 0, 0, 0)" && m4.paddingTop > 0 && m4.tailCount === 1,
+    "1/3 枚气泡样式全裸且宽=表情宽；4 枚仍保留常规气泡",
+    JSON.stringify({ one: m1, three: m3, four: m4 && { bg: m4.bg, pt: m4.paddingTop, tail: m4.tailCount } }));
+  check("估高同源：放大后的真实高度 == textBubbleHeight（无气泡，虚拟列表不会遮挡相邻消息）",
+    !!m1 && !!m3 && !!m4 && Math.abs(m1.bubbleH - est.one) <= 1 && Math.abs(m3.bubbleH - est.three) <= 1
+      && Math.abs(m4.bubbleH - est.four) <= 1 && m1.bubbleH > m4.bubbleH,
+    "真高与估高差 ≤1px；1/3 枚 = 3em 表情本体，4 枚 = 原文本气泡",
+    JSON.stringify({ actual: { one: m1 && m1.bubbleH, three: m3 && m3.bubbleH, four: m4 && m4.bubbleH }, est }));
+
+  // 真消息行（MessageItem）：确认尾巴/皮肤/底栏也被摘掉，而不只是 TextBubble 自己。
+  await cdp.eval("if (window.__probe.app) { try { window.__probe.app.unmount(); } catch {} }");
+  // 先挂一条普通文本真实行，记下它写入的会话级列宽；随后挂纯表情行，读数必须原封不动。
+  // 纯表情没有气泡内边距与描边，若它也参量，会把「可用文本宽」多写一截、列数变大，
+  // 虚拟列表就会在纯表情/普通文本交替挂载时给普通文本少估一行。
+  const normalRowProps = {
+    message: {
+      msg_id: "emoji-width-baseline", sender_id: "peer-a", kind: "text",
+      content: "普通文本列宽基准，不应被纯表情覆盖。",
+      ts: 1_700_000_000_000, conv_id: "c1", seq: 1, status: "sent",
+    },
+    prev: null, canReact: false, isGroup: false, senderName: "对方", groupSide: "single",
+  };
+  const normalRowMounted = await cdp.eval(
+    "window.__probe.install('/src/components/MessageItem.vue', '', " + JSON.stringify(JSON.stringify(normalRowProps)) + ")",
+  );
+  await sleep(450);
+  const sharedBeforeEmoji = await cdp.eval(`(async () => {
+    const P = await import('/src/composables/usePreviewColumns.ts');
+    return { width: P.sharedPreviewWidth.value, columns: P.sharedPreviewColumns.value };
+  })()`);
+  const rowProps = {
+    message: {
+      msg_id: "emoji-row-1", sender_id: "peer-a", kind: "text", content: "[微笑]",
+      ts: 1_700_000_000_000, conv_id: "c1", seq: 1, status: "sent",
+    },
+    prev: null, canReact: false, isGroup: false, senderName: "对方", groupSide: "single",
+  };
+  const rowMounted = await cdp.eval(
+    "window.__probe.install('/src/components/MessageItem.vue', '', " + JSON.stringify(JSON.stringify(rowProps)) + ")",
+  );
+  await sleep(500);
+  const row = await cdp.eval(`(() => {
+    const root = document.querySelector('.gosslan-bubble-text');
+    const shell = document.querySelector('[data-msg-bubble-shell]');
+    const img = root ? root.querySelector('img.emoji-img--large') : null;
+    const cs = root ? getComputedStyle(root) : null;
+    const r = img ? img.getBoundingClientRect() : null;
+    return {
+      found: !!root,
+      tailCount: document.querySelectorAll('.bubble-tail').length,
+      skin: shell ? shell.getAttribute('data-bubble-skin') : null,
+      tailSide: shell ? shell.getAttribute('data-tail-side') : null,
+      bg: cs ? cs.backgroundColor : null,
+      paddingTop: cs ? parseFloat(cs.paddingTop) : -1,
+      borderTop: cs ? parseFloat(cs.borderTopWidth) : -1,
+      radius: cs ? parseFloat(cs.borderTopLeftRadius) : -1,
+      imgW: r ? +r.width.toFixed(1) : -1,
+      large: !!img,
+    };
+  })()`);
+  check("真实消息行：纯表情放大后无气泡、无尖角、无皮肤（单聊也不画尾巴）",
+    !!rowMounted && rowMounted.ok === true && row.found === true && row.large === true
+      && row.tailCount === 0 && row.skin === null && row.tailSide === null
+      && row.bg === "rgba(0, 0, 0, 0)" && row.paddingTop === 0 && row.borderTop === 0 && row.radius === 0,
+    "tailCount=0 / 无 skin / 透明底 / 0 内边距与描边",
+    JSON.stringify({ rowMounted, row }));
+  const sharedAfterEmoji = await cdp.eval(`(async () => {
+    const P = await import('/src/composables/usePreviewColumns.ts');
+    return { width: P.sharedPreviewWidth.value, columns: P.sharedPreviewColumns.value };
+  })()`);
+  check("纯表情消息不污染普通文本的会话级列宽读数（虚拟列表估高不随纯表情挂载摆动）",
+    !!normalRowMounted && normalRowMounted.ok === true && sharedBeforeEmoji.width > 0
+      && sharedAfterEmoji.width === sharedBeforeEmoji.width
+      && sharedAfterEmoji.columns === sharedBeforeEmoji.columns,
+    "纯表情行挂载前后 sharedPreviewWidth / sharedPreviewColumns 完全一致",
+    JSON.stringify({ sharedBeforeEmoji, sharedAfterEmoji }));
+
+  // 2026-12-18：大表情下方的表情回复排布（单聊/群聊、自己/对方）要跟大表情贴合、同侧对齐。
+  const readReactRow = () => cdp.eval(`(() => {
+    const shell = document.querySelector('[data-msg-bubble-shell]');
+    const root = document.querySelector('.gosslan-bubble-text');
+    const img = root ? root.querySelector('img.emoji-img--large') : null;
+    const strip = document.querySelector('[data-reaction-strip]');
+    const chip = document.querySelector('[data-reaction-chip]');
+    if (!shell || !img || !strip || !chip) {
+      return { ok: false, why: 'missing', shell: !!shell, img: !!img, strip: !!strip, chip: !!chip };
+    }
+    const sr = shell.getBoundingClientRect();
+    const ir = img.getBoundingClientRect();
+    const cr = chip.getBoundingClientRect();
+    const scs = getComputedStyle(strip);
+    return {
+      ok: true,
+      bare: shell.getAttribute('data-bare-emoji'),
+      shell: { left: +sr.left.toFixed(1), right: +sr.right.toFixed(1), bottom: +sr.bottom.toFixed(1) },
+      img: { left: +ir.left.toFixed(1), right: +ir.right.toFixed(1), bottom: +ir.bottom.toFixed(1), w: +ir.width.toFixed(1) },
+      chip: { left: +cr.left.toFixed(1), right: +cr.right.toFixed(1), top: +cr.top.toFixed(1), w: +cr.width.toFixed(1) },
+      padLeft: parseFloat(scs.paddingLeft), padRight: parseFloat(scs.paddingRight),
+      padTop: parseFloat(scs.paddingTop), padBottom: parseFloat(scs.paddingBottom),
+      gapY: +(cr.top - ir.bottom).toFixed(1),
+      stripW: +strip.getBoundingClientRect().width.toFixed(1),
+    };
+  })()`);
+  const mountReactRow = async (senderId, isGroup, extraProps = {}) => {
+    await cdp.eval("if (window.__probe.app) { try { window.__probe.app.unmount(); } catch {} }");
+    const props = {
+      message: {
+        msg_id: "emoji-react-" + senderId, sender_id: senderId, kind: "text", content: "[微笑]",
+        ts: 1_700_000_000_000, conv_id: isGroup ? "group:g1" : "c1", seq: 1, status: "sent",
+      },
+      prev: null, canReact: true, isGroup: !!isGroup, senderName: "对方", groupSide: "single",
+      reactions: [{ emoji: "[赞]", count: 1, mine: senderId === "me", actors: [senderId], latest: senderId }],
+      ...extraProps,
+    };
+    const mounted = await cdp.eval(
+      "window.__probe.install('/src/components/MessageItem.vue', '', " + JSON.stringify(JSON.stringify(props)) + ")",
+    );
+    if (senderId === "me") await cdp.eval("window.__probe.seedDevice('me')");
+    await sleep(500);
+    return mounted;
+  };
+  const otherMounted = await mountReactRow("peer-a", true);
+  const otherReact = await readReactRow();
+  const mineMounted = await mountReactRow("me", false);
+  const mineReact = await readReactRow();
+  const reactBaseOk = (r, mounted) => !!mounted && mounted.ok === true && r && r.ok === true
+    && r.bare === "1" && r.padLeft === 0 && r.padRight === 0 && r.padTop === 4 && r.padBottom === 0
+    && r.gapY >= 2 && r.gapY <= 6;
+  check("大表情回应条 · 对方（群聊）：无横向内边距/底部不悬空，胶囊与大表情左侧齐平",
+    reactBaseOk(otherReact, otherMounted)
+      && Math.abs(otherReact.shell.left - otherReact.img.left) <= 1
+      && Math.abs(otherReact.chip.left - otherReact.img.left) <= 1,
+    "padLeft=padRight=padBottom=0, gapY≈4, img.left == chip.left == shell.left",
+    JSON.stringify({ otherMounted, otherReact }));
+  check("大表情回应条 · 自己（单聊）：胶囊与大表情右侧齐平（不再被 12px 内边距挤偏）",
+    reactBaseOk(mineReact, mineMounted)
+      && Math.abs(mineReact.shell.right - mineReact.img.right) <= 1
+      && Math.abs(mineReact.chip.right - mineReact.img.right) <= 1,
+    "img.right == chip.right == shell.right",
+    JSON.stringify({ mineMounted, mineReact }));
+}
+
+/**
+ * 移动端整页弹窗（--only=fullscreenmodal）：返回键、正文、底部主按钮都得能看见，且
+ * 正文与返回键共享同一条左基线。帮助弹窗是直接消费者，用它量真实 BaseModal 的
+ * fullscreen 分支，而不是靠源码里有没有写某个 class。
+ */
+async function runFullscreenModal(cdp, url) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await cdp.send("Page.navigate", { url });
+  await cdp.settled();
+  await sleep(2200);
+  await cdp.eval(PAGE_FIXTURE);
+  const boot = await cdp.eval("window.__probe.install('/src/components/UnreadBadge.vue', '', '{\"count\":1}')");
+  check("整页弹窗段入口：页面 vue/pinia 已就绪", !!boot && boot.ok === true, "install ok", JSON.stringify(boot));
+  const mounted = await cdp.eval(
+    "window.__probe.install('/src/components/GroupTasksHelp.vue', '', " + JSON.stringify(JSON.stringify({ open: true })) + ")",
+  );
+  await sleep(700);
+  const g = await cdp.eval(`(async () => {
+    const I = await import('/src/i18n/index.ts');
+    const dlg = document.querySelector('[role="dialog"]');
+    const card = document.querySelector('#group-tasks-help-card');
+    if (!dlg || !card) return { dialog: !!dlg, card: !!card };
+    const title = dlg.querySelector('header h2') || dlg.querySelector('header title');
+    const back = dlg.querySelector('header button');
+    const knowText = I.t('todo.help.know');
+    const btn = [...dlg.querySelectorAll('button')]
+      .find((b) => (b.textContent || '').includes(knowText));
+    const r = (el) => el ? el.getBoundingClientRect() : null;
+    const tr = r(title), br = r(btn), cr = r(card), dr = r(dlg), bk = r(back);
+    const ccs = getComputedStyle(card), dcs = getComputedStyle(dlg);
+    return {
+      vw: innerWidth, vh: innerHeight,
+      mobile: document.documentElement.classList.contains('is-mobile'),
+      dlg: dr ? { l: +dr.left.toFixed(1), r: +dr.right.toFixed(1), w: +dr.width.toFixed(1), padL: parseFloat(dcs.paddingLeft), padR: parseFloat(dcs.paddingRight) } : null,
+      card: { l: +cr.left.toFixed(1), r: +cr.right.toFixed(1), padL: parseFloat(ccs.paddingLeft), padR: parseFloat(ccs.paddingRight) },
+      title: tr ? { l: +tr.left.toFixed(1), r: +tr.right.toFixed(1) } : null,
+      backLeft: bk ? +bk.left.toFixed(1) : null,
+      titleLeft: tr ? +(tr.left).toFixed(1) : null,
+      cardTextLeft: +(cr.left + parseFloat(ccs.paddingLeft) + parseFloat(ccs.borderLeftWidth)).toFixed(1),
+      know: btn && br ? { text: knowText, l: +br.left.toFixed(1), r: +br.right.toFixed(1), t: +br.top.toFixed(1), b: +br.bottom.toFixed(1), visible: br.width > 0 && br.height > 0 && br.bottom <= innerHeight + 1 } : null,
+    };
+  })()`);
+  check("移动端整页帮助弹窗：正文与返回键同基线，底部「知道了」真实可见",
+    !!mounted && mounted.ok === true && g.dialog !== false
+      && g.title && g.card && g.know && g.backLeft !== null
+      && Math.abs(g.backLeft - g.cardTextLeft) <= 1
+      && g.know.visible === true,
+    "backLeft == cardTextLeft（±1px）且 know 按钮可见（整页 footer 已渲染）",
+    JSON.stringify(g));
+
+  // 外部分享面板是整页页脚缺失的另一个直接受害者：手机端必须有「发送 / 取消」。
+  const shareMounted = await cdp.eval(
+    "window.__probe.install('/src/components/SharePanel.vue', '', " + JSON.stringify(JSON.stringify({ isolated: true })) + ")",
+  );
+  await cdp.eval(`(async () => {
+    const { useShareStore } = await import('/src/stores/useShareStore.ts');
+    useShareStore().setPending({
+      shareId: 'probe-share-mobile',
+      payload: {
+        url: 'https://example.com/article', title: '移动端分享验收',
+        text: '分享正文内容', claimedOrigin: 'https://example.com', to: null, toKind: null,
+      },
+      receivedAtMs: Date.now(),
+      expiresAtMs: Date.now() + 600000,
+    });
+    return true;
+  })()`);
+  await sleep(600);
+  const sh = await cdp.eval(`(async () => {
+    const I = await import('/src/i18n/index.ts');
+    const dlg = document.querySelector('[role="dialog"]');
+    const ta = dlg ? dlg.querySelector('textarea') : null;
+    const root = ta ? ta.parentElement : null;
+    const back = dlg ? dlg.querySelector('header button') : null;
+    if (!dlg || !root || !back) return { dialog: !!dlg, root: !!root, back: !!back };
+    const btn = (label) => [...dlg.querySelectorAll('button')]
+      .find((b) => (b.textContent || '').trim() === label) || null;
+    const send = btn(I.t('shareToChat.send'));
+    const cancel = btn(I.t('common.cancel'));
+    const vis = (b) => {
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return { t: +r.top.toFixed(1), b: +r.bottom.toFixed(1), l: +r.left.toFixed(1), r: +r.right.toFixed(1), visible: r.width > 0 && r.height > 0 && r.bottom <= innerHeight + 1 && r.right <= innerWidth + 1 };
+    };
+    const rr = root.getBoundingClientRect(), br = back.getBoundingClientRect(), cs = getComputedStyle(root);
+    return {
+      dialog: true,
+      backLeft: +br.left.toFixed(1),
+      rootLeft: +rr.left.toFixed(1),
+      rootPadL: parseFloat(cs.paddingLeft),
+      contentLeft: +(rr.left + parseFloat(cs.paddingLeft)).toFixed(1),
+      send: vis(send), cancel: vis(cancel),
+    };
+  })()`);
+  check("移动端外部分享面板：内容与返回键同基线，「发送 / 取消」固定在底部且可见",
+    !!shareMounted && shareMounted.ok === true && sh.dialog === true
+      && Math.abs(sh.backLeft - sh.contentLeft) <= 1
+      && sh.send && sh.cancel && sh.send.visible === true && sh.cancel.visible === true,
+    "contentLeft==backLeft、send/cancel 均在视口内",
+    JSON.stringify({ shareMounted, sh }));
 }
 
 /**
@@ -20841,12 +21311,28 @@ async function runListMetrics(cdp, url) {
       };
     };
     const midY = scR ? (scR.t + scR.b) / 2 : 0;
+    // 2026-12-18：分栏把手在输入区高度会被 composerShell(z-20) 盖住 ⇒ 拖不到输入框左边。
+    // 这里量面板底部（输入框左侧高度）命中的到底是不是把手。
+    const bottomHit = (() => {
+      if (!hd) return null;
+      const r = hd.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const y = r.bottom - 30;
+      const e = document.elementFromPoint(x, y);
+      return {
+        x: Math.round(x), y: Math.round(y),
+        tag: e ? e.tagName : null,
+        cls: e ? String(e.className || '').slice(0, 60) : '',
+        isHandle: !!e && (e === hd || hd.contains(e)),
+      };
+    })();
     return {
       aside: rect(aside), scroller: scR, sbw,
       band, handle: hR, thumb: thumbR,
       overlapX: ov(hR, band), overlapY: ovY(hR, band),
       hitBandCenter: band ? at(band.l + sbw / 2, midY) : null,
       hitBandEdge: band ? at(band.r - 1, midY) : null,
+      bottomHit,
       listW: aside ? Math.round(aside.getBoundingClientRect().width) : 0,
       scrollTop: sc ? Math.round(sc.scrollTop) : 0,
       scrollHeight: sc ? sc.scrollHeight : 0,
@@ -21063,6 +21549,83 @@ async function runListMetrics(cdp, url) {
       during.listW >= b.listW + 30 && bodyCursor === "col-resize",
       "listW 至少 +30 且 body.style.cursor=col-resize",
       JSON.stringify(out.drag));
+
+    // 用户 2026-12-18：把手在输入框左侧（面板底部）拖不动，像是被输入框层级盖住。
+    check("分栏把手层级高于输入区：在输入框左侧高度（面板底部）命中的仍是把手，不是 composerShell",
+      !!b.bottomHit && b.bottomHit.isHandle === true,
+      "elementFromPoint(把手中心，距底 30px) 命中把手",
+      JSON.stringify({ bottomHit: b.bottomHit }));
+    const dragBottom = async () => {
+      const pt = await cdp.eval(`(() => {
+        const hd = [...document.querySelectorAll('#probe-host div')]
+          .find((d) => getComputedStyle(d).cursor === 'col-resize' && d.offsetParent !== null);
+        if (!hd) return null;
+        const r = hd.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.bottom - 30) };
+      })()`);
+      if (!pt) return null;
+      const before = await page(MEASURE_SPLIT);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+      const cursor = await cdp.eval("document.body.style.cursor");
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x - 30, y: pt.y, button: "left", buttons: 1 });
+      await sleep(100);
+      const after = await page(MEASURE_SPLIT);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x - 30, y: pt.y, button: "left", clickCount: 1 });
+      await sleep(150);
+      return { before: before.listW, after: after.listW, cursor, pt };
+    };
+    const bottomDrag = await dragBottom();
+    out.bottomDrag = bottomDrag;
+    check("从输入框左侧高度拖动分栏把手也生效（不被输入区层级遮挡）",
+      !!bottomDrag && bottomDrag.after <= bottomDrag.before - 20 && bottomDrag.cursor === "col-resize",
+      "listW 减少≥20 且拖动中 body.style.cursor=col-resize",
+      JSON.stringify(bottomDrag));
+
+    // 键盘可达（新加 tabindex/aria-valuenow/onResizeKeydown）：真按键，不是只查源码锚点。
+    const sepFocused = await cdp.eval(`(() => {
+      const hd = [...document.querySelectorAll('#probe-host div')]
+        .find((d) => getComputedStyle(d).cursor === 'col-resize' && d.offsetParent !== null);
+      if (!hd) return false;
+      hd.focus();
+      return document.activeElement === hd;
+    })()`);
+    const sendSepKey = async (key, code, vk, modifiers = 0) => {
+      const base = { key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers };
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", ...base });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+      await sleep(100);
+      return page(MEASURE_SPLIT);
+    };
+    const kb0 = await page(MEASURE_SPLIT);
+    const kb1 = await sendSepKey("ArrowRight", "ArrowRight", 39);
+    const kb2 = await sendSepKey("ArrowRight", "ArrowRight", 39, 8);
+    const kb3 = await sendSepKey("Home", "Home", 36);
+    const kb4 = await sendSepKey("End", "End", 35);
+    const kbMeta = await cdp.eval(`(() => {
+      const hd = [...document.querySelectorAll('#probe-host div')]
+        .find((d) => getComputedStyle(d).cursor === 'col-resize' && d.offsetParent !== null);
+      if (!hd) return null;
+      const ev = new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, cancelable: true, bubbles: false });
+      hd.dispatchEvent(ev);
+      return {
+        prevented: ev.defaultPrevented,
+        now: Number(hd.getAttribute('aria-valuenow')),
+        stored: Number(localStorage.getItem('gosslan-list-w')),
+      };
+    })()`);
+    check("分栏键盘可达：→ +8 / Shift+→ +32 / Home 280 / End 400，aria-valuenow 与持久化同步",
+      sepFocused === true
+        && kb1.listW - kb0.listW === 8
+        && kb2.listW - kb1.listW === 32
+        && kb3.listW === 280 && kb4.listW === 400
+        && kbMeta && kbMeta.now === 400 && kbMeta.stored === 400,
+      "方向键/Shift+方向键/Home/End 改宽精确命中；aria-valuenow=400、localStorage=400",
+      JSON.stringify({ sepFocused, widths: [kb0.listW, kb1.listW, kb2.listW, kb3.listW, kb4.listW], kbMeta }));
+    check("分栏不吞全局 Alt+← 返回快捷键（带 Alt 的箭头不改宽、不 preventDefault）",
+      !!kbMeta && kbMeta.prevented === false && kbMeta.now === 400,
+      "Alt+ArrowLeft: defaultPrevented=false 且栏宽保持 400",
+      JSON.stringify(kbMeta));
 
     // 反例自证：把把手内联改回旧 `-mx-1`（左 -4 / 右 +4）⇒ 同一点位命中把手
     await page(`
@@ -22703,6 +23266,29 @@ async function runComposerMobile(cdp, url) {
         rowPadTop: +(er.top - editor.parentElement.getBoundingClientRect().top).toFixed(1),
         rowPadBottom: +(editor.parentElement.getBoundingClientRect().bottom - er.bottom).toFixed(1),
         cardRadius: parseFloat(getComputedStyle(card).borderTopLeftRadius) || 0,
+        // 2026-12-18 用户：文字四周 / 工具条与边框的边距不和谐。量四边内距与控件到外框的等距。
+        cardPad: (() => {
+          const cs = getComputedStyle(card);
+          return [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft];
+        })(),
+        editorPad: (() => {
+          const cs = getComputedStyle(editor);
+          return [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft];
+        })(),
+        editorFont: getComputedStyle(editor).fontSize,
+        editorLineHeight: getComputedStyle(editor).lineHeight,
+        controlInsets: (() => {
+          const cr = card.getBoundingClientRect();
+          const emoji = buttons.find((b) => (b.getAttribute('aria-label') || '').includes('表情'));
+          if (!emoji || !send) return null;
+          const e = emoji.getBoundingClientRect();
+          const sr = send.getBoundingClientRect();
+          return {
+            left: +(e.left - cr.left).toFixed(1),
+            right: +(cr.right - sr.right).toFixed(1),
+            bottom: +(cr.bottom - sr.bottom).toFixed(1),
+          };
+        })(),
         // 每个工具条按钮：圆角 vs「外框圆角 − 它到底边的内距」（同心弧度的定义）。
         buttonRings: buttons.map((b) => {
           const br = b.getBoundingClientRect();
@@ -22734,6 +23320,23 @@ async function runComposerMobile(cdp, url) {
       m.ok === true && (m.buttonRings || []).length >= 4 && offRings.length === 0,
       "每个按钮 r ≈ cardRadius − inset",
       `card=${m.cardRadius} 不符=${JSON.stringify(offRings)} 全部=${JSON.stringify(m.buttonRings)}`);
+    const uniform = (arr, expected) => Array.isArray(arr) && arr.length === 4 && arr.every((v) => v === expected);
+    const editorPad = Array.isArray(m.editorPad) ? m.editorPad.map((v) => parseFloat(v)) : [];
+    const halfLeading = (parseFloat(m.editorLineHeight) - parseFloat(m.editorFont)) / 2;
+    check("移动端输入框：文字四边视觉留白一致（卡片 p-3=12；编辑区横向 6、纵向 2+半行距 3.5≈6）",
+      m.ok === true && uniform(m.cardPad, "12px")
+        && editorPad.length === 4 && editorPad[0] === 2 && editorPad[2] === 2
+        && editorPad[1] === 6 && editorPad[3] === 6
+        && Number.isFinite(halfLeading) && halfLeading > 0
+        && Math.abs(editorPad[0] + halfLeading - editorPad[3]) <= 1,
+      "卡片四边 12px / 编辑区 [2,6,2,6] 且 2+半行距≈6",
+      `cardPad=${JSON.stringify(m.cardPad)} editorPad=${JSON.stringify(m.editorPad)} font=${m.editorFont} line=${m.editorLineHeight}`);
+    const ci = m.controlInsets;
+    check("移动端输入框：表情/发送按钮到外框左/右/底三边等距（13px，与 22−13=9 同心）",
+      m.ok === true && !!ci
+        && Math.abs(ci.left - 13) <= 0.5 && Math.abs(ci.right - 13) <= 0.5 && Math.abs(ci.bottom - 13) <= 0.5,
+      "left=right=bottom=13px",
+      JSON.stringify(ci));
     if (SHOT_PATH) {
       // 取证时塞一行真文字并切浅色（用户那张截图就是浅色+一行字）：只影响取证，不动判据。
       await cdp.eval(`(() => {
@@ -30946,6 +31549,25 @@ async function runTaskPane(cdp, url) {
       "右栏 = 列表首条 + 0 dialog",
       JSON.stringify({ d: wide1000.dialogs, first: wide1000.titles[0] }));
     await shot("taskpane-1000");
+    const dividerHit = await cdp.eval(`(() => {
+      const d = document.querySelector('#probe-host [data-pane-divider]');
+      if (!d) return null;
+      const r = d.getBoundingClientRect();
+      const cs = getComputedStyle(d, '::before');
+      const x = Math.round(r.right + 8);
+      const y = Math.round(r.top + r.height / 2);
+      const e = document.elementFromPoint(x, y);
+      return {
+        x, y, pseudoWidth: +parseFloat(cs.width).toFixed(1),
+        hitHandle: !!e && (e === d || d.contains(e)),
+        hitTag: e ? e.tagName : null,
+        hitCls: e ? String(e.className || '').slice(0, 80) : '',
+      };
+    })()`);
+    check("群任务分栏把手向右扩展的 16px 命中区真实生效（不是只写了 before:-right-4）",
+      !!dividerHit && dividerHit.pseudoWidth > 16 && dividerHit.hitHandle === true,
+      "::before 计算宽度 > 16 且分隔条右侧 8px 的 elementFromPoint 命中把手",
+      JSON.stringify(dividerHit));
 
     // ---------------- 分栏拖拽（2026-11-11：左列宽可拖 + 夹取 + 持久化 + 双击复位） ----------------
     const paneCenter = () => cdp.eval(`(() => {

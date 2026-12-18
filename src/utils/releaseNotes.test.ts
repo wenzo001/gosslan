@@ -153,10 +153,11 @@ test("parseReleaseNotes 与 scripts/updater-manifest.mjs::notesForRelease 一致
     assert.ok(hit, `缺 ${version} 节`);
     assert.equal(hit.body, notesForRelease(CHANGELOG, version), `${version} 单节不一致`);
   }
-  const range = selectUpgradeSections(sections, "7.16.7", "7.19.0");
+  // 7.26.0 发版压缩掉 7.17.0 的全文后，取仍保留全文的一段连续版本验证聚合口径。
+  const range = selectUpgradeSections(sections, "7.17.0", "7.20.0");
   assert.ok(range.length >= 3);
   const joined = range.map((s) => s.body).filter(Boolean).join("\n\n");
-  assert.equal(joined, notesForRelease(CHANGELOG, "7.19.0", "7.16.7"));
+  assert.equal(joined, notesForRelease(CHANGELOG, "7.20.0", "7.17.0"));
   const last = sections[sections.length - 1];
   assert.ok(!last.body.includes("历史版本摘要"), "最后一节吸入了历史摘要");
 });
@@ -290,6 +291,9 @@ test("ReleaseNotesDialog：定高窗口 + 正文独立滚动 + 切版本回顶�
     if (/class="flex min-h-0 flex-col gap-3 px-\[var\(--gosslan-scroll-inset\)\]"/.test(s)) {
       out.push("桌面端重复叠了 scroll-inset 内边距（BaseModal 已提供）");
     }
+    if (/v-if="app\.isMobile"[\s\S]{0,180}<PrimaryBtn/.test(s)) {
+      out.push("移动端关闭按钮又写回了默认插槽（整页 BaseModal 现在会渲染 #footer，会重复）");
+    }
     return out;
   };
   assert.deepEqual(problems(src), []);
@@ -301,4 +305,8 @@ test("ReleaseNotesDialog：定高窗口 + 正文独立滚动 + 切版本回顶�
     "摘掉正文滚动区必须红",
   );
   assert.ok(problems(src.replace("void nextTick(() => bodyScroll.value?.scrollToTop());", "")).length > 0, "去掉回顶必须红");
+  assert.ok(
+    problems(src.replace('    <template #footer>', '      <div v-if="app.isMobile"><PrimaryBtn>close</PrimaryBtn></div>\n    </template>\n    <template #footer>')).length > 0,
+    "移动端重复按钮必须红",
+  );
 });

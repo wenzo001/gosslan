@@ -161,6 +161,66 @@ test("回到最新按钮纯圆无文字且水平居中（回退成文字胶囊�
   assert.equal(textOnly.trim(), "", "按钮内不允许出现文字节点");
 });
 
+test("输入卡四边内距与工具条同心圆角统一（卡片 p-3 / 编辑区横向 6 纵向扣半行距 / 无 -mx-1）", () => {
+  const styleCss = readFileSync(join(srcDir, "style.css"), "utf8");
+  const check = (composer: string, css: string) => {
+    const issues: string[] = [];
+    const card = composer.match(/<div[^>]*\bclass="([^"]*\bgosslan-composer\b[^"]*)"/)?.[1] ?? "";
+    if (!card) issues.push("找不到输入卡 .gosslan-composer");
+    if (!/\bp-3\b/.test(card)) issues.push("输入卡四边内距必须统一为 p-3（12px）");
+    if (/\b(?:px-4|pb-3|pt-2)\b/.test(card)) issues.push("输入卡又出现 8/12/16 混合内距");
+    const editor = composer.match(/class="([^"]*\bgosslan-composer-editor\b[^"]*)"/)?.[1] ?? "";
+    if (!editor) issues.push("找不到编辑区 .gosslan-composer-editor");
+    if (!/\bpx-1\.5\b/.test(editor) || !/\bpy-0\.5\b/.test(editor)) {
+      issues.push("编辑区必须分开写 px-1.5（对齐 18px 光学列）与 py-0.5（补偿 leading-normal 的半行距）");
+    }
+    if (/\bp-1\.5\b/.test(editor) || /\bpx-0\.5\b/.test(editor)) {
+      issues.push("编辑区又退回四边同值或 2px 横向内距（行高会多叠 3.5px）");
+    }
+    if (!composer.includes('class="mt-1.5 flex h-8 items-center gap-2"')) {
+      issues.push("工具条必须 mt-1.5（行盒到工具条 8px），且不再用 -mx-1 负外边距");
+    }
+    if (/\bclass="-mx-1\b/.test(composer)) issues.push("工具条又出现了 -mx-1 负边距（破坏四边等距）");
+    for (const needle of [
+      "mx-1.5 mb-1.5 mt-1.5 flex items-center gap-1.5 rounded",
+      "mx-1.5 mb-1.5 mt-1.5 flex items-center gap-2 rounded",
+      "mx-1.5 mb-1 mt-1.5 flex gap-2 overflow-x-auto pb-0.5",
+      "mx-1.5 mb-2 mt-1.5 flex items-center gap-2 text-meta",
+    ]) {
+      if (!composer.includes(needle)) {
+        issues.push(`混合条带缺统一 18px 光学列/间距：找不到 ${needle}`);
+      }
+    }
+    if (!css.includes("--gosslan-composer-control-radius: calc(var(--gosslan-radius-2xl) - 13px);")) {
+      issues.push("工具条/发送键圆角必须保持与外框同心（22 − 13 = 9）");
+    }
+    if (COMPOSER_VERTICAL_PADDING_PX !== 4) {
+      issues.push(`COMPOSER_VERTICAL_PADDING_PX=${COMPOSER_VERTICAL_PADDING_PX}，必须与编辑区 py-0.5 的 2+2=4 同步`);
+    }
+    return issues;
+  };
+  assert.deepEqual(check(composerSrc, styleCss), [], check(composerSrc, styleCss).join("\n"));
+
+  // 反例自证 ①：把卡片改回 8/12/16 的不对称内距，必须报红。
+  const oldCard = composerSrc.replace(
+    "rounded-[var(--gosslan-radius-2xl)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-panel)] p-3",
+    "rounded-[var(--gosslan-radius-2xl)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-panel)] px-4 pb-3 pt-2",
+  );
+  assert.notEqual(oldCard, composerSrc, "反例锚点没命中：输入卡 class 变了");
+  assert.ok(check(oldCard, styleCss).length > 0, "不对称内距必须被抓住");
+  // 反例自证 ②：把工具条圆角改成不同心，必须报红。
+  const badRadius = styleCss.replace(
+    "--gosslan-composer-control-radius: calc(var(--gosslan-radius-2xl) - 13px);",
+    "--gosslan-composer-control-radius: calc(var(--gosslan-radius-2xl) - 8px);",
+  );
+  assert.notEqual(badRadius, styleCss, "反例锚点没命中：圆角 token 变了");
+  assert.ok(check(composerSrc, badRadius).length > 0, "不同心的工具条圆角必须被抓住");
+  // 反例自证 ③：编辑区改回 p-1.5（不扣半行距）必须报红。
+  const oldEditor = composerSrc.replace("bg-transparent px-1.5 py-0.5 leading-normal", "bg-transparent p-1.5 leading-normal");
+  assert.notEqual(oldEditor, composerSrc, "反例锚点没命中：编辑区 class 变了");
+  assert.ok(check(oldEditor, styleCss).length > 0, "不扣行高半行距必须被抓住");
+});
+
 test("输入框高度收敛为三档（单行 36/40、多行 44；出现 h-7/h-8 会红）", () => {
   // 高度归外壳/工具条行所有的输入，逐条登记理由；不登记就会因"没有档位"判红。
   const heightOwnedByShell = new Set([

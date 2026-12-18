@@ -363,7 +363,7 @@ test("机器人会话是只读通知流：头像下 tag、无输入框/共享目
   // 单向通知流：整块输入框（含「不是好友」提示）不渲染；共享目录也不渲染
   assert.ok(chat.includes('v-if="!isBotChat"'), "机器人会话还渲染输入框外壳");
   assert.ok(chat.includes('chat.activeConv?.startsWith("bot:")'), "没识别机器人会话");
-  assert.ok(header.includes('v-if="!isGroup && !isBot"'), "机器人会话还有共享目录入口");
+  assert.ok(header.includes('v-if="!isGroup && !isBot && !isSelf"'), "机器人/自聊会话还有共享目录入口");
   // 空态兜底
   assert.ok(chat.includes("isBotChat ? t('bot.emptyChat')"), "机器人空消息没有专用兜底文案");
   // 资料编辑含地址（bot_id 创建后不可变）

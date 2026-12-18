@@ -244,8 +244,13 @@ test("面板：内容根是 flex 列且高度由定高类接管（不再依赖�
   const panel = read("src/components/SharePanel.vue");
   assert.match(
     panel,
-    /class="flex min-h-0 flex-col gap-2 px-1"/,
+    /class="flex min-h-0 flex-col gap-2"/,
     "内容根必须是 flex 列 + min-h-0（滚动契约见上面「定高根」那条）",
+  );
+  assert.match(
+    panel,
+    /app\.isMobile \? 'h-full px-\[var\(--gosslan-scroll-inset\)\]' : 'h-\[min\(560px,calc\(100vh-200px\)\)\]'/,
+    "卡片态横向留白由 BaseModal 统一；整页态没有卡片滚动层，必须自己恢复 16px 内边距",
   );
   assert.ok(
     !/class="[^"]*\bh-full\b[^"]*"/.test(panel.split(":class=")[0] ?? ""),

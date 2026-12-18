@@ -493,7 +493,9 @@ function sourceText(l: ExternalLink): string {
             @compositionstart="ime.onStart"
             @compositionend="ime.onEnd"
           />
-          <div class="flex justify-end gap-2 pt-1">
+        </div>
+        <template #footer>
+          <div v-if="draft" class="flex justify-end gap-2">
             <SecondaryBtn @click="closeDialog">
               {{ t("common.cancel") }}
             </SecondaryBtn>
@@ -501,7 +503,7 @@ function sourceText(l: ExternalLink): string {
               {{ t("common.save") }}
             </PrimaryBtn>
           </div>
-        </div>
+        </template>
       </BaseModal>
 
       <!-- 导入：只负责导入，文件与网址两种来源都在这一个弹窗里。 -->
@@ -557,12 +559,14 @@ function sourceText(l: ExternalLink): string {
           <p class="text-caption leading-relaxed text-[var(--gosslan-text-2)]">
             {{ t("links.importMergeHint") }}
           </p>
+        </div>
+        <template #footer>
           <div class="flex justify-end">
             <SecondaryBtn @click="closeImport">
               {{ t("common.cancel") }}
             </SecondaryBtn>
           </div>
-        </div>
+        </template>
       </BaseModal>
 
       <!-- JSON 导入预览确认：先看「将新增 / 更新 / 删除」清单，确认后才写库。 -->
@@ -637,7 +641,9 @@ function sourceText(l: ExternalLink): string {
           <p class="text-caption leading-relaxed text-[var(--gosslan-text-2)]">
             {{ t("links.previewProtected") }}
           </p>
-          <div class="flex justify-end gap-2 pt-1">
+        </div>
+        <template #footer>
+          <div v-if="previewData" class="flex justify-end gap-2">
             <SecondaryBtn @click="closePreview">
               {{ t("common.cancel") }}
             </SecondaryBtn>
@@ -649,7 +655,7 @@ function sourceText(l: ExternalLink): string {
               {{ t("links.previewConfirm") }}
             </PrimaryBtn>
           </div>
-        </div>
+        </template>
       </BaseModal>
 
       <StateBlock v-if="loading" kind="loading" compact :title="t('links.loading')" />

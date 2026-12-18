@@ -180,8 +180,18 @@ export function bubbleCacheEntryCount(): number {
   return bubbleCache.size;
 }
 
+/** 这一条是否走机器人渲染分支（不参与纯表情放大；与 MessageItem/isBot 同口径）。 */
+function isBotLikeRecord(m: MessageRecord): boolean {
+  // 估算入口也服务测试/历史夹具，运行期字段未必齐全：缺省按普通消息处理，不能抛错。
+  const conv = m.conv_id ?? "";
+  const sender = m.sender_id ?? "";
+  if (conv.startsWith("bot:") || sender.startsWith("bot:")) return true;
+  const lid = m.local_id ?? "";
+  return lid.startsWith("bot:") || lid.startsWith("bot-md:");
+}
+
 /** 同一 content 字符串只解析/哈希一次；对象内容被原地替换时仍能发现并重建指纹。 */
-type ContentLayoutInput = { kind: string; content: string; fingerprint: string; media: string };
+type ContentLayoutInput = { kind: string; content: string; fingerprint: string; media: string; bot: number };
 const contentLayoutInputs = new WeakMap<MessageRecord, ContentLayoutInput>();
 const measureGenerations = new WeakMap<(s: string) => number, number>();
 let nextMeasureGeneration = 1;
@@ -199,14 +209,16 @@ function hashContent(content: string): string {
 }
 
 function contentLayoutInput(m: MessageRecord): ContentLayoutInput {
+  const bot = isBotLikeRecord(m) ? 1 : 0;
   const hit = contentLayoutInputs.get(m);
-  if (hit && hit.kind === m.kind && hit.content === m.content) return hit;
+  if (hit && hit.kind === m.kind && hit.content === m.content && hit.bot === bot) return hit;
   const meta = m.kind === "image" || m.kind === "file" ? parseFileMeta(m.content) : null;
   const value: ContentLayoutInput = {
     kind: m.kind,
     content: m.content,
     fingerprint: hashContent(m.content),
     media: meta ? `${meta.sticker ? 1 : 0}:${meta.subtype ?? ""}:${meta.w ?? 0}:${meta.h ?? 0}:${meta.path ? 1 : 0}` : "",
+    bot,
   };
   contentLayoutInputs.set(m, value);
   return value;
@@ -232,7 +244,7 @@ export function bubbleCacheKey(
   return JSON.stringify([
     fontSize, bubbleCacheGeneration, textColumns ?? 0,
     textPx?.width ?? 0, measureGeneration,
-    m.msg_id, input.kind, input.fingerprint, input.media,
+    m.msg_id, input.kind, input.fingerprint, input.media, input.bot,
     live ? `${live.images}:${live.hasDescription ? 1 : 0}` : "",
   ]);
 }
@@ -309,7 +321,9 @@ function computeBubbleHeight(
     }    // 本机不认识的 kind（对端版本比本机新）⇒ 渲染占位气泡，高度与载荷长度无关
     // （详见 `UNSUPPORTED_BUBBLE` 的说明：按文本估会留出一大片空白）。
     default:
-      return isKnownKind(m.kind) ? textBubbleHeight(m.content, fontSize, textColumns, textPx) : UNSUPPORTED_BUBBLE;
+      return isKnownKind(m.kind)
+        ? textBubbleHeight(m.content, fontSize, textColumns, textPx, !isBotLikeRecord(m))
+        : UNSUPPORTED_BUBBLE;
   }
 }
 

@@ -8,7 +8,8 @@ import { useAppStore } from "@/stores/useAppStore";
 import { PREVIEW_LINES, textColumns } from "@/utils/previewMetrics";
 import { clampPreview } from "@/utils/previewTruncate";
 import { usePreviewColumns } from "@/composables/usePreviewColumns";
-import { useMessageSegments } from "@/composables/useMessageSegments";
+import { useMessageSegments, type MessageSegment } from "@/composables/useMessageSegments";
+import { pureEmojiTokens } from "@/utils/emojiOnly";
 import MessageLinkText from "@/components/message/MessageLinkText.vue";
 import MentionToken from "@/components/message/MentionToken.vue";
 import { mentionHighlightBg, mentionHighlightColor } from "@/utils/chatStyle";
@@ -111,13 +112,25 @@ const parsed = computed(() => {
   const q = parseQuote(props.content);
   return { quote: q.header, body: q.body, msgId: q.msgId };
 });
+/**
+ * 纯表情候选（用户 2026-12-18）：机器人/截断/引用不参与。纯表情没有气泡内边距与描边，
+ * 不能交给普通文本的列宽量具 —— 否则会把「可用文本宽」多写一截（px-3 两侧 + 描边），
+ * 虚拟列表给普通文本少估一行。真正渲染前还会用 `largeEmoji` 与实际切段核对一次。
+ */
+const largeEmojiTokens = computed(() => {
+  if (props.isBot || props.clamped || parsed.value.quote) return null;
+  return pureEmojiTokens(props.content);
+});
 
 /**
  * 截断预算的列数：首帧用 `textColumns(fontSize)` 的估算值，挂载后换成这一格的**实测**列数
  * （窄窗 / 宽窗 / 用户改了正文字号都能自动跟上）。量的是正文 div 自己。
  */
 const bodyEl = ref<HTMLElement | null>(null);
-const columns = usePreviewColumns(() => bodyEl.value, textColumns(app.chatStyle.fontSize));
+const columns = usePreviewColumns(
+  () => (largeEmojiTokens.value ? null : bodyEl.value),
+  textColumns(app.chatStyle.fontSize),
+);
 
 /**
  * 进 DOM 的正文：只有 `clamped` 才切，装得下就一个字符都不动。
@@ -141,6 +154,29 @@ const segments = useMessageSegments(
   () => preview.value.text,
   () => props,
 );
+
+/**
+ * 纯表情放大（用户 2026-12-18）：整条消息只有 1~3 枚普通表情（[名字]）且没有文字，
+ * 放大成大表情；超过 3 枚或混了文字（含引用头）保持原来的行内文本渲染。
+ * 机器人消息走各自的 Markdown/纯文本分支，不参与。
+ */
+const largeEmoji = computed(() => {
+  const tokens = largeEmojiTokens.value;
+  if (!tokens) return null;
+  const list = segments.value.filter(
+    (s): s is Extract<MessageSegment, { kind: "emoji" }> => s.kind === "emoji",
+  );
+  return list.length === tokens.length ? list : null;
+});
+
+/** 纯表情放大不挂气泡（用户 2026-12-18）：去掉底色/描边/圆角/内边距/阴影，只留表情本体。 */
+const bareEmojiStyle: CSSProperties = {
+  background: "transparent",
+  border: "0 none",
+  borderRadius: "0",
+  padding: "0",
+  boxShadow: "none",
+};
 
 /**
  * @提及 高亮文字色（微信式蓝字）：按主题色派生，并以当前气泡的实际底色
@@ -205,8 +241,8 @@ async function openLink(href: string) {
        标记，标到气泡根上会让长按再也弹不出操作面板（气泡正是长按的主落点）。 -->
   <div
     class="group gosslan-bubble-text select-text relative min-w-0 px-3 py-2 font-medium leading-[1.4286]"
-    :class="selectMode ? 'gosslan-selecting' : ''"
-    :style="finalStyle"
+    :class="[selectMode ? 'gosslan-selecting' : '', largeEmoji ? 'p-0' : '']"
+    :style="largeEmoji ? [finalStyle, bareEmojiStyle] : finalStyle"
   >
     <!-- ⚠️ 这一层只为了框住「引用块 + 正文」，让「选择文字」的全选范围=
          用户在这个气泡里看得见的内容。引用块与正文是兄弟节点，ref 挂在正文上时
@@ -230,38 +266,60 @@ async function openLink(href: string) {
         class="gosslan-selectable whitespace-pre-wrap break-words"
         :style="{ wordBreak: 'break-word', ...clampStyle }"
       >{{ content }}</div>
-      <div
-        v-else
-        ref="bodyEl"
-        data-msg-body=""
-        class="gosslan-selectable whitespace-pre-wrap break-words"
-        :style="{ wordBreak: 'break-word', ...clampStyle }"
-      >
-        <template v-for="(seg, i) in segments" :key="i">
-          <MessageLinkText
-            v-if="seg.kind === 'link'"
-            :href="seg.href"
-            :label="seg.value"
-            @open="openLink"
-          />
+      <template v-else>
+        <!-- 纯表情（1~3 枚、无文字）：放大成大表情，按 flex 排一行；alt 保留 [名字] 供复制/读屏。 -->
+        <div
+          v-if="largeEmoji"
+          ref="bodyEl"
+          data-msg-body=""
+          data-large-emoji=""
+          class="gosslan-selectable flex flex-nowrap items-center gap-x-1.5"
+          :class="mine ? 'justify-end' : 'justify-start'"
+        >
           <img
+            v-for="(seg, i) in largeEmoji"
+            :key="i"
             loading="lazy" decoding="async"
-            v-else-if="seg.kind === 'emoji'"
             :src="seg.url"
             :alt="seg.value"
             :title="seg.value"
             draggable="false"
-            class="emoji-img"
+            class="emoji-img emoji-img--large"
           />
-          <MentionToken
-            v-else-if="seg.kind === 'mention' || seg.kind === 'mention-self'"
-            :self="seg.kind === 'mention-self'"
-            :foreground="mentionFg"
-            :background="mentionBg"
-          >{{ seg.value }}</MentionToken>
-          <span v-else>{{ seg.value }}</span>
-        </template>
-      </div>
+        </div>
+        <div
+          v-else
+          ref="bodyEl"
+          data-msg-body=""
+          class="gosslan-selectable whitespace-pre-wrap break-words"
+          :style="{ wordBreak: 'break-word', ...clampStyle }"
+        >
+          <template v-for="(seg, i) in segments" :key="i">
+            <MessageLinkText
+              v-if="seg.kind === 'link'"
+              :href="seg.href"
+              :label="seg.value"
+              @open="openLink"
+            />
+            <img
+              loading="lazy" decoding="async"
+              v-else-if="seg.kind === 'emoji'"
+              :src="seg.url"
+              :alt="seg.value"
+              :title="seg.value"
+              draggable="false"
+              class="emoji-img"
+            />
+            <MentionToken
+              v-else-if="seg.kind === 'mention' || seg.kind === 'mention-self'"
+              :self="seg.kind === 'mention-self'"
+              :foreground="mentionFg"
+              :background="mentionBg"
+            >{{ seg.value }}</MentionToken>
+            <span v-else>{{ seg.value }}</span>
+          </template>
+        </div>
+      </template>
     </div>
     <!-- 引用块不再画在气泡里：按用户 2026-09-21 的微信口径，它挂在**气泡外的正文下方**
          （见 MessageItem 的说明：点击=直接查看被引用内容，跳转在消息菜单里）。 -->
@@ -285,6 +343,8 @@ async function openLink(href: string) {
       </button>
     </div>
     <!-- 普通文本：不显示悬停复制气泡（复制走右键菜单），避免干扰 -->
-    <BubbleTail v-if="tail" :mine="mine" />
+    <template v-if="!largeEmoji">
+      <BubbleTail v-if="tail" :mine="mine" />
+    </template>
   </div>
 </template>

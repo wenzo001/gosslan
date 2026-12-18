@@ -7,8 +7,8 @@
  * 那个 `128` 不会跟着变，于是「5 行封顶」在不同字号下时多时少。
  *
  * ⚠️ 三个常量必须与 `MessageComposer.vue` 编辑区的实际样式同步：
- * - `leading-normal` ⇒ 行高 1.5em；
- * - `py-0.5` ⇒ 上下各 2px（`scrollHeight` 含内边距，所以封顶值也要加）；
+ * - `leading-normal` ⇒ 行高 1.5em（14px 字号 = 21px，半行距 3.5px）；
+ * - `py-0.5` ⇒ 上下各 2px（2 + 半行距 3.5 ≈ 横向 px-1.5 的 6px 视觉留白）；
  * - 最大可见行数 5（用户 2026-11-04 的硬要求）。
  */
 
@@ -18,7 +18,7 @@ export const COMPOSER_MAX_LINES = 5;
 /** 编辑区行高倍数，对应 Tailwind `leading-normal`（1.5）。 */
 export const COMPOSER_LINE_HEIGHT = 1.5;
 
-/** 编辑区上下内边距之和（`py-0.5` = 2px + 2px）。 */
+/** 编辑区上下内边距之和（`py-0.5` = 2px + 2px；已按行高半行距补偿）。 */
 export const COMPOSER_VERTICAL_PADDING_PX = 4;
 
 /** 给定字号，算出「5 行内容 + 上下内边距」的封顶高度（px）。 */

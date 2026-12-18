@@ -2294,6 +2294,7 @@ export const enUS: MessageDict = {
   "layout.chipPureP2p": "Pure P2P",
   "layout.shortcutHintMac": "Press ⌘K to search, ⌘, for settings",
   "layout.shortcutHint": "Press Ctrl+K to search, Ctrl+, for settings",
+  "layout.listResize": "Drag to resize the list (double-click to reset, arrow keys to nudge)",
   "titlebar.search": "Global search",
   "titlebar.personalize": "Personalize",
   /** English display name stays "Gosslan" (the zh side is 「小院儿」). */

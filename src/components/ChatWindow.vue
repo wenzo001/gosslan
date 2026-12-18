@@ -2222,6 +2222,7 @@ function retryHistory() {
     <ChatHeader
       :conv="conv"
       :is-group="isGroup"
+      :is-self="isSelfChat"
       :online="online"
       :device-type="deviceType"
       :peer-version-newer="peerVersionNewer"

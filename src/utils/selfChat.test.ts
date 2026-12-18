@@ -115,6 +115,40 @@ test("自聊删除语义：文案不出现「对方」，右键/长按直接有�
   assert.ok(!/t\(isSelfChat\.value \? "multi\.deletedSelf" : "multi\.deleted", \{ n \}\)/.test(broken));
 });
 
+test("自聊资料页保留「发消息」入口：自己也要能跟自己聊", () => {
+  const root = join(import.meta.dirname, "..");
+  const profile = readFileSync(join(root, "components", "FriendProfile.vue"), "utf8");
+  assert.match(
+    profile,
+    /<PrimaryBtn\s+v-if="isFriend \|\| isSelf"[\s\S]{0,220}@click="emit\('send-message', friend\.device_id\)"/,
+    "自聊资料页必须有「发消息」主按钮（isSelf 时 resolveProfileTarget 的 isFriend 为 false）",
+  );
+  // 反例自证：退回只认 isFriend 必须被同一条判据抓到（用户 2026-12-18 截图：自己资料页没有发起聊天）。
+  const broken = profile.replace('v-if="isFriend || isSelf"', 'v-if="isFriend"');
+  assert.notEqual(broken, profile, "反例锚点没命中：发消息按钮条件变了");
+  assert.ok(
+    !/<PrimaryBtn\s+v-if="isFriend \|\| isSelf"[\s\S]{0,220}@click="emit\('send-message', friend\.device_id\)"/.test(broken),
+    "退回只认 isFriend 后判据仍绿 ⇒ 锚点空转",
+  );
+});
+
+test("自聊不显示共享目录入口：没有对端，不存在看自己共享文件夹这回事", () => {
+  const root = join(import.meta.dirname, "..");
+  const header = readFileSync(join(root, "components", "chat", "ChatHeader.vue"), "utf8");
+  const win = readFileSync(join(root, "components", "ChatWindow.vue"), "utf8");
+  assert.match(header, /isSelf\?: boolean/, "ChatHeader 必须接收自聊标记");
+  assert.match(
+    header,
+    /v-if="!isGroup && !isBot && !isSelf"/,
+    "共享目录入口必须对群聊/机器人/自聊都隐藏",
+  );
+  assert.match(win, /:is-self="isSelfChat"/, "ChatWindow 必须把自聊判据传给 ChatHeader");
+  // 反例自证：去掉 !isSelf 后判据必须红
+  const broken = header.replace('v-if="!isGroup && !isBot && !isSelf"', 'v-if="!isGroup && !isBot"');
+  assert.notEqual(broken, header, "反例锚点没命中：共享目录条件变了");
+  assert.ok(!/v-if="!isGroup && !isBot && !isSelf"/.test(broken), "去掉自聊判断后判据仍绿 ⇒ 锚点空转");
+});
+
 test("自聊允许发图片/文件：输入框、粘贴、附件、拖入都不许再按 selfChat 拦", () => {
   const root = join(import.meta.dirname, "..");
   const composer = readFileSync(join(root, "components", "chat", "MessageComposer.vue"), "utf8");

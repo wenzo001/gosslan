@@ -1342,6 +1342,8 @@ function onPanePointerDown(e: PointerEvent) {
   paneDragStartW = paneLeftPx.value;
   // 指针捕获：拖出分隔条外（甚至快过渲染）事件仍回到这条，跟手不丢。
   (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  document.body.style.cursor = "col-resize";
+  document.body.style.userSelect = "none";
 }
 function onPanePointerMove(e: PointerEvent) {
   if (!paneDragging.value) return;
@@ -1355,8 +1357,24 @@ function onPanePointerUp(e: PointerEvent) {
   } catch {
     /* 已自动释放 */
   }
+  document.body.style.cursor = "";
+  document.body.style.userSelect = "";
   persistPaneWidth();
 }
+// 拖拽中 Esc 关弹窗 / 容器变窄退出两栏时，分隔条节点会被摘掉，浏览器不一定再把
+// lostpointercapture 送到已卸载的节点 ⇒ 自己兜底清掉全局 body 样式。
+onBeforeUnmount(() => {
+  if (!paneDragging.value) return;
+  paneDragging.value = false;
+  document.body.style.cursor = "";
+  document.body.style.userSelect = "";
+});
+watch(twoPaneMode, (on) => {
+  if (on || !paneDragging.value) return;
+  paneDragging.value = false;
+  document.body.style.cursor = "";
+  document.body.style.userSelect = "";
+});
 /** 双击分隔条复位默认宽（与图片窗"双击还原"同一直觉）。 */
 function resetPaneWidth() {
   paneLeftWidth.value = PANE_DEFAULT_LEFT;
@@ -1364,6 +1382,8 @@ function resetPaneWidth() {
 }
 /** 键盘可达：聚焦分隔条后左右箭头微调（Shift 大步），Home/End 到两端。 */
 function onPaneKeydown(e: KeyboardEvent) {
+  // 与主窗口分栏同口径：Alt+← 是全局返回，不能既改宽度又离开当前页。
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
   const step = e.shiftKey ? 64 : 16;
   if (e.key === "ArrowLeft") paneLeftWidth.value = clampPaneWidth(paneLeftWidth.value - step);
   else if (e.key === "ArrowRight") paneLeftWidth.value = clampPaneWidth(paneLeftWidth.value + step);
@@ -3167,12 +3187,13 @@ onBeforeUnmount(() => {
       :aria-valuemax="paneMaxLeft"
       :aria-label="t('todo.paneResize')"
       :title="t('todo.paneResize')"
-      class="group relative z-[1] w-[7px] shrink-0 cursor-col-resize touch-none select-none outline-none before:absolute before:inset-y-0 before:-right-4 before:content-[''] focus-visible:bg-[var(--gosslan-primary-light)]"
+      class="group relative z-20 w-[7px] shrink-0 cursor-col-resize touch-none select-none outline-none before:absolute before:inset-y-0 before:left-0 before:-right-4 before:content-[''] focus-visible:bg-[var(--gosslan-primary-light)]"
       :class="paneDragging ? 'bg-[var(--gosslan-primary-light)]' : 'hover:bg-[var(--gosslan-hover)]'"
       @pointerdown="onPanePointerDown"
       @pointermove="onPanePointerMove"
       @pointerup="onPanePointerUp"
       @pointercancel="onPanePointerUp"
+      @lostpointercapture="onPanePointerUp"
       @dblclick="resetPaneWidth"
       @keydown="onPaneKeydown"
     >
@@ -3577,14 +3598,16 @@ onBeforeUnmount(() => {
     <p v-if="pendingDelete" class="text-body leading-relaxed text-[var(--gosslan-text)]">
       {{ t("todo.removeConfirm", { title: pendingDelete.title }) }}
     </p>
-    <div class="mt-5 flex justify-end gap-2">
-      <SecondaryBtn @click="pendingDelete = null">
-        {{ t("common.cancel") }}
-      </SecondaryBtn>
-      <DangerBtn @click="confirmDelete">
-        {{ t("common.delete") }}
-      </DangerBtn>
-    </div>
+    <template #footer>
+      <div v-if="pendingDelete" class="flex justify-end gap-2">
+        <SecondaryBtn @click="pendingDelete = null">
+          {{ t("common.cancel") }}
+        </SecondaryBtn>
+        <DangerBtn @click="confirmDelete">
+          {{ t("common.delete") }}
+        </DangerBtn>
+      </div>
+    </template>
     </BaseModal>
 
   <!-- 责任模型动作的原因输入（阻塞 / 退回 / 关闭必须写清原因，ADR-0026 §5）。
@@ -3645,7 +3668,9 @@ onBeforeUnmount(() => {
           <CharCounter :text="actionPrompt.note" :max="MAX_TODO_NOTE_CHARS" />
         </div>
       </div>
-      <div class="flex justify-end gap-2">
+    </div>
+    <template #footer>
+      <div v-if="actionPrompt" class="flex justify-end gap-2">
         <SecondaryBtn :disabled="actionBusy" @click="closeActionPrompt">
           {{ t("common.cancel") }}
         </SecondaryBtn>
@@ -3662,7 +3687,7 @@ onBeforeUnmount(() => {
           {{ t(actionConfirmKey) }}
         </PrimaryBtn>
       </div>
-    </div>
+    </template>
   </BaseModal>
 
   <!-- 行内状态菜单：虚拟锚点由入口右缘/下缘给出，Reka 负责 Portal、翻转与点外部。

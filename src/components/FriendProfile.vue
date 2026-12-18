@@ -367,7 +367,7 @@ const confirmRemove = ref(false);
             </span>
           </div>
           <PrimaryBtn
-            v-if="isFriend"
+            v-if="isFriend || isSelf"
             size="large"
             shrink
             class="mt-4"
@@ -451,8 +451,10 @@ const confirmRemove = ref(false);
                 </div>
               </div>
             </div>
-            </template>
+            <!-- 分隔线属于安全码行：只有安全码真的渲染了才画它。
+                 放到 template 外会让「自己/非好友」在昵称分隔线下再叠一条 h-px，视觉变 2px。 -->
             <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
+            </template>
             <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
               <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceType") }}</span>
               <span>{{ t(deviceTypeKey(deviceType)) }}</span>
@@ -479,7 +481,7 @@ const confirmRemove = ref(false);
               <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
               <div class="flex items-center justify-between gap-4 px-4 py-2.5 text-body">
                 <span class="shrink-0 text-[var(--gosslan-text-2)]">{{ t("friend.profile.ip") }}</span>
-                <span class="truncate font-mono text-meta" :title="addressLine">{{ addressLine }}</span>
+                <span class="truncate font-mono text-meta gosslan-selectable cursor-text" :title="addressLine">{{ addressLine }}</span>
               </div>
             </template>
             <template v-if="linkInfo.tcp_port">
@@ -491,7 +493,8 @@ const confirmRemove = ref(false);
             </template>
             <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
             <div class="flex items-start justify-between gap-4 px-4 py-2.5 text-body">
-              <span class="shrink-0 pt-0.5 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceId") }}</span>              <span class="break-all text-right font-mono text-meta">{{ friend.device_id }}</span>
+              <span class="shrink-0 pt-0.5 text-[var(--gosslan-text-2)]">{{ t("friend.profile.deviceId") }}</span>
+              <span class="break-all text-right font-mono text-meta gosslan-selectable cursor-text">{{ friend.device_id }}</span>
             </div>
             <template v-if="isFriend">
             <div class="mx-4 h-px bg-[var(--gosslan-divider)]"></div>
@@ -569,7 +572,9 @@ const confirmRemove = ref(false);
           <li>· {{ t("friend.remove.item1") }}</li>
           <li>· {{ t("friend.remove.item2") }}</li>
         </ul>
-        <div class="flex justify-end gap-2 pt-2">
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-2">
           <SecondaryBtn size="large" @click="confirmRemove = false">
             {{ t("common.cancel") }}
           </SecondaryBtn>
@@ -577,7 +582,7 @@ const confirmRemove = ref(false);
             {{ t("common.delete") }}
           </DangerBtn>
         </div>
-      </div>
+      </template>
     </BaseModal>
   </div>
 </template>

@@ -43,6 +43,7 @@ import { t } from "@/i18n";
 import MessageAvatar from "@/components/message/MessageAvatar.vue";
 import MemberCardPopover from "@/components/MemberCardPopover.vue";
 import { useStableValue } from "@/composables/useStableValue";
+import { isLargeEmojiMessage } from "@/utils/emojiOnly";
 import MessageTextBubble from "@/components/message/MessageTextBubble.vue";
 import MessageCodeBubble from "@/components/message/MessageCodeBubble.vue";
 import MergeCard from "@/components/message/MergeCard.vue";import MessageFileBubble from "@/components/message/MessageFileBubble.vue";
@@ -1113,6 +1114,18 @@ const textUsesCardSurface = computed(
   () => props.message.kind === "text" && isLongText.value,
 );
 /**
+ * 纯表情消息（1~3 枚无文字，用户 2026-12-18）：放大并把气泡整个去掉（无底色/描边/皮肤/尾巴/底栏底色）。
+ * 判定与 `MessageTextBubble` 同一份 `isLargeEmojiMessage`；机器人/长文/引用不参与。
+ */
+const isLargeEmojiText = computed(
+  () =>
+    props.message.kind === "text" &&
+    !isBotMessage.value &&
+    !props.botSender &&
+    !isLongText.value &&
+    isLargeEmojiMessage(displayContent.value),
+);
+/**
  * 这一条最终画出来的气泡**有没有 1px 描边**（决定底栏要不要补边框）。
  *
  * 气泡的边框来源只有两处：文本/兜底/未知 = `bubbleStyle.border`（自己的消息是透明边）、
@@ -1123,6 +1136,7 @@ const textUsesCardSurface = computed(
  * 看起来就是"凭空多出一条边框"。
  */
 const bubbleHasBorder = computed(() => {
+  if (isLargeEmojiText.value) return false;
   const k = props.message.kind;
   if (k === "code" || k === "image") return false;
   if (k === "file" && attachmentUrl.value) return false;
@@ -1137,7 +1151,7 @@ const stripBorderColor = computed(() => {
   return mine.value ? "transparent" : "var(--gosslan-border)";
 });
 const reactionSurface = computed(() => {
-  if (isSticker.value) return "transparent";
+  if (isSticker.value || isLargeEmojiText.value) return "transparent";
   if (props.message.kind === "code") return app.dark ? CODE_SURFACE.dark : CODE_SURFACE.light;
   if (cardLikeBubble.value || textUsesCardSurface.value) {
     return String(cardStyle.value["--bubble-bg"] ?? "var(--gosslan-card)");
@@ -1151,7 +1165,7 @@ const reactionSurface = computed(() => {
  * 分开算就会出现"尾巴在左、圆角却按右拉平"这种一眼能看出的错位。
  */
 const tailSide = computed<"left" | "right" | null>(() => {
-  if (props.isGroup || isTip.value) return null;
+  if (props.isGroup || isTip.value || isLargeEmojiText.value) return null;
   const k = props.message.kind;
   const hasBody =
     k === "text" ||
@@ -2121,6 +2135,7 @@ async function copyFileToClipboard() {
             :class="mine ? 'items-end' : 'items-start'"
             :style="shellStyle"
             :data-has-reactions="hasReactions ? 'true' : undefined"
+            :data-bare-emoji="isLargeEmojiText ? '1' : undefined"
             :data-tail-side="tailSide ?? undefined"
             :data-bubble-skin="skinTail ? '1' : undefined"
           >
@@ -2327,8 +2342,12 @@ async function copyFileToClipboard() {
               v-if="!isTip && hasReactions"
               ref="stripEl"
               data-reaction-strip
-              class="w-full px-3"
-              :class="cardLikeBubble ? 'pb-1.5 pt-0.5' : 'pb-1.5 pt-1'"
+              class="w-full"
+              :class="
+                isLargeEmojiText
+                  ? 'pb-0 pt-1'
+                  : ['px-3', cardLikeBubble ? 'pb-1.5 pt-0.5' : 'pb-1.5 pt-1']
+              "
               :style="reactionStripStyle"
               @contextmenu.stop
               @touchstart.stop

@@ -233,13 +233,25 @@ function onOpenChange(value: boolean) {
                  内容贴着屏幕底边 ⇒ iOS 上最后一行落在 Home Indicator 底下。写成 max() 是为了
                  **不丢原有的 p-4**（桌面 env()=0 时结果仍是 1rem，视觉零变化）；
                  同一个写法在 `ActionSheet.vue:53` 已经在用，不另立第三种。 -->
-            <div class="flex min-h-0 flex-1 flex-col py-4 pb-[max(var(--gosslan-inset-bottom),1rem)]">
+            <div
+              class="flex min-h-0 flex-1 flex-col pt-4"
+              :class="$slots.footer ? 'pb-0' : 'pb-[max(var(--gosslan-inset-bottom),1rem)]'"
+            >
               <slot />
+            </div>
+            <!-- 整页形态同样必须渲染固定页脚：分享面板的「发送」、帮助弹窗的「知道了」、
+                 更新说明的「关闭」都放在这里；此前整页分支只画默认插槽，手机端直接没有
+                 操作按钮。底部安全区由页脚负责，内容区不再重复加一份 pb。 -->
+            <div
+              v-if="$slots.footer"
+              class="mt-[var(--gosslan-modal-gap)] shrink-0 px-[var(--gosslan-scroll-inset)] pb-[max(var(--gosslan-inset-bottom),1rem)]"
+            >
+              <slot name="footer" />
             </div>
           </div>
           <div
             v-else
-            class="surface-modal pointer-events-auto my-auto flex max-h-[calc(100vh-var(--gosslan-safe-top)-2rem)] w-full flex-col rounded-[var(--gosslan-radius-xl)] py-5 text-left align-middle text-[var(--gosslan-text)]"
+            class="surface-modal pointer-events-auto my-auto flex max-h-[calc(100vh-var(--gosslan-safe-top)-2rem)] w-full flex-col rounded-[var(--gosslan-radius-xl)] py-[var(--gosslan-modal-pad)] text-left align-middle text-[var(--gosslan-text)]"
             :class="width"
             :style="app.isMobile && app.keyboardInset > 0
               ? { maxHeight: `calc(100vh - var(--gosslan-safe-top) - ${app.keyboardInset + 12}px - 2rem)` }
@@ -259,7 +271,7 @@ function onOpenChange(value: boolean) {
                    `title` 里仍能看到。 -->
               <DialogTitle
                 as="h3"
-                class="line-clamp-2 min-w-0 flex-1 break-words text-title font-semibold leading-6"
+                class="line-clamp-2 min-w-0 flex-1 break-words text-title font-semibold leading-7"
                 :class="titleSelectable ? 'gosslan-selectable' : ''"
                 :title="title"
                 @dblclick="onTitleDblclick"
