@@ -2827,6 +2827,13 @@ pub enum Message {
         /// Ed25519 签名（base64），覆盖 `hello_signing_bytes()` 的全部字段。
         #[serde(default)]
         sig: String,
+        /// v2 成员能力证明（可选；见 `crate::e2ee_v2::MemberV2Attestation`）。
+        ///
+        /// **不参与签名**（`hello_signing_bytes` 保持五元组不变）：老端忽略未知字段，
+        /// 新端缺省 `None`；`None` 时不序列化，旧 Hello 的线格式逐字不变。
+        /// 字段存在 ≠ 可信：接收方须在 Hello 身份验签通过后另行校验证明。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v2_attestation: Option<crate::e2ee_v2::MemberV2Attestation>,
     },
     /// 心跳
     Heartbeat {

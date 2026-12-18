@@ -1449,6 +1449,12 @@ pub fn build_signed_hello(state: &AppState, conv_clock: i64) -> Message {
         &x25519_pubkey,
         &ed25519_pubkey,
     ));
+    let v2_attestation = crate::e2ee_v2::sign_member_v2(
+        &state.identity,
+        &device_id,
+        crate::e2ee_v2::MEMBER_V2_VERSION,
+        0,
+    );
     Message::Hello {
         device_id,
         nickname: state
@@ -1467,6 +1473,7 @@ pub fn build_signed_hello(state: &AppState, conv_clock: i64) -> Message {
         conv_clock,
         nonce,
         sig,
+        v2_attestation: Some(v2_attestation),
     }
 }
 

@@ -773,6 +773,7 @@ mod tests {
             conv_clock: 0,
             nonce: "n1".into(),
             sig: "sig".into(),
+            v2_attestation: None,
         };
         assert_eq!(hello.wire_kind(), "hello");
         // 与真实序列化结果的 `type` 字段逐字一致（不是"看起来差不多"）
@@ -835,6 +836,18 @@ mod tests {
         );
     }
 
+    /// **已上线 Hello 的签名材料一个字节都不能变**：v2 能力证明只能是可选线字段，
+    /// 绝不能塞进旧签名材料（否则老端验签失败）。固定元组把域前缀与五个字段的顺序/数量
+    /// 钉死：改前缀、增删字段或调整顺序都会让这条立刻红。
+    #[test]
+    fn hello_signing_bytes_legacy_tuple_is_frozen() {
+        assert_eq!(
+            hello_signing_bytes("dev-a", 59992, "n1", "xk", "ek"),
+            br#"["gosslan-hello-v1","dev-a",59992,"n1","xk","ek"]"#.to_vec(),
+            "hello_signing_bytes 是旧端/新端共用的验签材料，不能因加可选 v2 字段而变化"
+        );
+    }
+
     #[test]
     fn hello_carries_nonce_and_sig_roundtrip() {
         let hello = Message::Hello {
@@ -851,6 +864,7 @@ mod tests {
             conv_clock: 7,
             nonce: "n1".into(),
             sig: "sig".into(),
+            v2_attestation: None,
         };
         let json = serde_json::to_string(&hello).unwrap();
         match serde_json::from_str::<Message>(&json).unwrap() {
@@ -887,6 +901,7 @@ mod tests {
             conv_clock: 0,
             nonce: "n".into(),
             sig: "s".into(),
+            v2_attestation: None,
         };
         let json = serde_json::to_string(&hello).unwrap();
         match serde_json::from_str::<Message>(&json).unwrap() {
@@ -923,6 +938,7 @@ mod tests {
             conv_clock: 0,
             nonce: "n".into(),
             sig: "s".into(),
+            v2_attestation: None,
         };
         let json = serde_json::to_string(&hello).unwrap();
         match serde_json::from_str::<Message>(&json).unwrap() {
@@ -956,6 +972,138 @@ mod tests {
             serde_json::from_str::<Message>(newer).is_ok(),
             "Hello 遇到未知字段必须照单收下，否则加字段就等于破坏性变更"
         );
+    }
+
+    /// v2 成员能力证明是**可选**线字段：`Some` 原样往返且证明自签名有效；
+    /// `None` 时整个字段不出现（老端看到的 JSON 与加字段前一致）；
+    /// 缺字段的老 Hello 仍按 `serde(default)` 解析成 `None`。
+    ///
+    /// 同时钉住旧签名路径：签名只覆盖 `hello_signing_bytes` 的五元组，带着 `Some` 证明
+    /// 往返后原签名仍须验过（证明不参与、也不破坏旧验签）。
+    #[test]
+    fn hello_v2_attestation_roundtrip_some_and_none() {
+        let identity = Identity::generate();
+        let attestation = crate::e2ee_v2::sign_member_v2(
+            &identity,
+            "dev-a",
+            crate::e2ee_v2::MEMBER_V2_VERSION,
+            0,
+        );
+        assert_eq!(attestation.device_id, "dev-a");
+        assert_eq!(attestation.ed25519_pubkey, identity.ed25519_public_b64());
+        assert_eq!(attestation.version, crate::e2ee_v2::MEMBER_V2_VERSION);
+        assert_eq!(attestation.features, 0);
+        assert!(
+            crate::e2ee_v2::verify_member_v2_attestation(&attestation),
+            "本机生成的 v2 能力证明必须通过校验"
+        );
+        assert!(crate::e2ee_v2::v2_attestation_matches_identity(
+            &attestation,
+            "dev-a",
+            &identity.ed25519_public_b64()
+        ));
+
+        let x25519_pubkey = identity.x25519_public_b64();
+        let ed25519_pubkey = identity.ed25519_public_b64();
+        let sig = identity.sign_b64(&hello_signing_bytes(
+            "dev-a",
+            59992,
+            "n1",
+            &x25519_pubkey,
+            &ed25519_pubkey,
+        ));
+        let make_hello = |v2_attestation: Option<crate::e2ee_v2::MemberV2Attestation>| {
+            Message::Hello {
+                device_id: "dev-a".into(),
+                nickname: "A".into(),
+                avatar: None,
+                device_type: "desktop".into(),
+                content_features: super::content_features(),
+                protocol_version: Some(super::PROTOCOL_VERSION),
+                app_version: Some(super::current_app_version().to_string()),
+                tcp_port: 59992,
+                x25519_pubkey: x25519_pubkey.clone(),
+                ed25519_pubkey: ed25519_pubkey.clone(),
+                conv_clock: 7,
+                nonce: "n1".into(),
+                sig: sig.clone(),
+                v2_attestation,
+            }
+        };
+        let with_attestation = serde_json::to_value(make_hello(Some(attestation.clone()))).unwrap();
+        assert_eq!(
+            with_attestation["v2_attestation"],
+            serde_json::to_value(&attestation).unwrap(),
+            "Some(证明) 必须原样序列化进 Hello"
+        );
+        match serde_json::from_value::<Message>(with_attestation).unwrap() {
+            Message::Hello {
+                v2_attestation: Some(back),
+                device_id,
+                tcp_port,
+                nonce,
+                x25519_pubkey,
+                ed25519_pubkey,
+                sig,
+                ..
+            } => {
+                assert_eq!(back, attestation);
+                assert!(
+                    crate::e2ee_v2::verify_member_v2_attestation(&back),
+                    "反序列化回来的 v2 证明仍须通过校验"
+                );
+                assert!(
+                    crate::crypto::verify_signature(
+                        &ed25519_pubkey,
+                        &hello_signing_bytes(
+                            &device_id,
+                            tcp_port,
+                            &nonce,
+                            &x25519_pubkey,
+                            &ed25519_pubkey,
+                        ),
+                        &sig,
+                    ),
+                    "携带可选 v2 证明不得影响旧 Hello 签名的验证"
+                );
+            }
+            _ => panic!("expect hello with v2_attestation"),
+        }
+
+        let without_attestation = serde_json::to_value(make_hello(None)).unwrap();
+        assert!(
+            without_attestation.get("v2_attestation").is_none(),
+            "None 必须被 skip_serializing_if 省略：老端收到的 JSON 应与加字段前一致"
+        );
+        match serde_json::from_value::<Message>(without_attestation).unwrap() {
+            Message::Hello {
+                v2_attestation,
+                nonce,
+                sig: roundtrip_sig,
+                ..
+            } => {
+                assert_eq!(v2_attestation, None);
+                assert_eq!(nonce, "n1");
+                assert_eq!(roundtrip_sig, sig, "旧字段必须原样往返");
+            }
+            _ => panic!("expect hello"),
+        }
+
+        // 旧端（或加字段之前的已持久帧）没有 v2_attestation：serde(default) ⇒ None。
+        let legacy = r#"{"type":"hello","device_id":"a","nickname":"A","avatar":null,"tcp_port":1,"x25519_pubkey":"x","ed25519_pubkey":"e","conv_clock":0,"nonce":"n","sig":"s"}"#;
+        match serde_json::from_str::<Message>(legacy).unwrap() {
+            Message::Hello {
+                v2_attestation,
+                nonce,
+                sig,
+                ..
+            } => {
+                assert_eq!(v2_attestation, None);
+                assert_eq!(nonce, "n");
+                assert_eq!(sig, "s");
+            }
+            _ => panic!("expect hello"),
+        }
     }
 
     /// **未知 kind 不得把整条 `chat_message` 带崩**（INV-P24 第 2 条）。

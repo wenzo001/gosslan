@@ -744,6 +744,7 @@ mod tests {
             conv_clock: 0,
             nonce: "n1".into(),
             sig: "sig".into(),
+            v2_attestation: None,
         };
         let bytes = serde_json::to_vec(&hello).unwrap();
         assert!(

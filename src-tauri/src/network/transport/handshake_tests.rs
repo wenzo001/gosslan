@@ -52,6 +52,35 @@
         );
     }
 
+    /// `build_signed_hello` 吃 `AppState`（单测造不出），所以沿用上面同一条源码视图钉住装配：
+    /// 本机 Hello 必须携带用**本机 identity + device_id** 签发的 v2 成员能力证明
+    /// （`MEMBER_V2_VERSION`、features 0）。只测字段往返会漏掉"发的时候根本没带"。
+    #[test]
+    fn signed_hello_carries_generated_v2_attestation() {
+        let src = crate::network::transport_src_for_guards();
+        let at = src
+            .find("pub fn build_signed_hello(state: &AppState")
+            .expect("必须还有 build_signed_hello（本护栏锚点）");
+        let end = src[at..]
+            .find("\n}\n")
+            .map(|i| at + i + 3)
+            .unwrap_or(src.len());
+        let body: String = src[at..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            body.contains("v2_attestation:Some("),
+            "`build_signed_hello` 的 Hello 字面量必须填上可选的 v2 能力证明字段"
+        );
+        let call = "crate::e2ee_v2::sign_member_v2(&state.identity,&device_id,crate::e2ee_v2::MEMBER_V2_VERSION,0";
+        assert!(
+            body.contains(&format!("{call})")) || body.contains(&format!("{call},)")),
+            "`build_signed_hello` 必须携带本机签发的 v2 能力证明（identity + device_id, \
+             MEMBER_V2_VERSION, features=0），否则对端永远看不到我们的 v2 能力"
+        );
+    }
+
     /// **Presence 不得内联大头像**（与 Hello 同族，且更危险：每 10s 广播一次、走优先通道）。
     ///
     /// 这张源码断言盯住"闸门是否还在"：一旦有人把 state.avatar 原样塞回 Presence，
