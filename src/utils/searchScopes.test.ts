@@ -297,6 +297,31 @@ test("搜索框能快速清除（清除按钮 + 焦点回到输入框）", () =>
   assert.ok(!/function clear\(\) \{[^{}]*inputRef\.value\?\.focus\(\);/.test(noFocus), "摘掉 focus 后判据仍绿 ⇒ 锚点空转");
 });
 
+test("标题栏左上角搜索按钮：直接弹出全局搜索弹窗（不再去聚焦页面内联搜索框）", () => {
+  assert.match(
+    layoutSrc,
+    /:title="t\('titlebar\.search'\)" :aria-label="t\('titlebar\.search'\)"\s*\n?\s*@click="openGlobalSearch"/,
+    "标题栏搜索按钮必须绑 openGlobalSearch（不能回到 focusSearch 去聚焦左栏输入框）",
+  );
+  const fnAt = layoutSrc.indexOf("function openGlobalSearch()");
+  assert.ok(fnAt > 0, "缺 openGlobalSearch 函数");
+  const fnEnd = layoutSrc.indexOf("\n}", fnAt);
+  const fn = layoutSrc.slice(fnAt, fnEnd > fnAt ? fnEnd : fnAt + 300);
+  assert.match(fn, /pushRoute\(router, \{ name: "search" \}\)/, "点击后必须直接进 /search 全局搜索弹窗");
+  assert.doesNotMatch(fn, /listSearchVisible|focusSearch|emitAction/, "全局搜索按钮不得再分流去聚焦内联搜索框");
+  // 反例自证：绑回 focusSearch 必须被上面的锚点抓住。
+  const old = layoutSrc.replace(
+    /(@click=")openGlobalSearch(")/,
+    '$1focusSearch$2',
+  );
+  assert.notEqual(old, layoutSrc, "反例锚点没命中：标题栏搜索按钮的点击绑定变了");
+  assert.doesNotMatch(
+    old,
+    /:title="t\('titlebar\.search'\)" :aria-label="t\('titlebar\.search'\)"\s*\n?\s*@click="openGlobalSearch"/,
+    "反例自证：绑回 focusSearch 后判据仍绿 ⇒ 空转",
+  );
+});
+
 test("全局搜索入口兜底：收藏页 / 链接视图 / 移动端聊天页也能打开搜索页", () => {
   assert.match(
     layoutSrc,
@@ -304,7 +329,7 @@ test("全局搜索入口兜底：收藏页 / 链接视图 / 移动端聊天页�
     "focusSearch 在左栏搜索框不可用时必须回退到 /search（否则收藏页/链接页/移动端聊天页按 ⌘K 无反应）",
   );
   assert.match(layoutSrc, /const listSearchVisible =/, "是否聚焦列表搜索框要有显式判据");
-  const stripped = layoutSrc.replace(
+  const stripped = layoutSrc.replaceAll(
     'if (route.name !== "search") void pushRoute(router, { name: "search" });',
     "",
   );

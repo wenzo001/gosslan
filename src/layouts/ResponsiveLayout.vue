@@ -324,7 +324,8 @@ function openAppearanceSettings() {
 }
 
 /**
- * 左栏搜索框是否真的可见可聚焦（标题栏按钮 / ⌘K / 原生菜单搜索共用同一判据）。
+ * 左栏搜索框是否真的可见可聚焦（⌘K / 原生菜单搜索共用同一判据；
+ * 标题栏左上角搜索按钮已改为直接弹全局搜索弹窗，不走这里）。
  */
 const listSearchVisible = computed(() =>
   app.isMobile
@@ -332,11 +333,15 @@ const listSearchVisible = computed(() =>
     : !favoritesOpen.value && !isLinksView.value,
 );
 
+/** 标题栏左上角「全局搜索」按钮（2026-12-18 用户）：直接弹出全局搜索弹窗，不聚焦内联搜索框。 */
+function openGlobalSearch() {
+  if (route.name !== "search") void pushRoute(router, { name: "search" });
+}
+
 /**
- * 标题栏「全局搜索」/ ⌘K / 原生菜单搜索（入口与 ⌘K 同一实现）：
- *   · 左栏搜索框可见时聚焦它（复用自己的列表搜索）；
- *   · 收藏页、链接视图、移动端聊天页等左栏搜索框不存在/被 inert 的页面，
- *     直接打开 /search 全局搜索页 —— 以前这里广播事件没人接，按了没反应。
+ * ⌘K / 原生菜单「搜索」：左栏搜索框可见时聚焦它（复用自己的列表搜索）；
+ * 收藏页、链接视图、移动端聊天页等左栏搜索框不存在/被 inert 的页面，直接打开 /search
+ * —— 以前这里广播事件没人接，按了没反应。
  */
 let focusSearchInAction = false;
 function focusSearch() {
@@ -1097,7 +1102,7 @@ const mobileOverlayTop = computed(() =>
           type="button"
           class="tap-safe flex h-[30px] w-[30px] items-center justify-center rounded-[var(--gosslan-radius-sm)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]"
           :title="t('titlebar.search')" :aria-label="t('titlebar.search')"
-          @click="focusSearch"
+          @click="openGlobalSearch"
         >
           <Icon name="search" class="h-[19px] w-[19px]" />
         </button>
