@@ -1,6 +1,6 @@
 # Gosslan E2EE v2 群状态存储与接收 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Add a fail-closed, settings-KV-backed store for accepted owner-signed group states and a DB-level function that accepts a candidate only after the pure model validates it against the stored state (or, for the first v2 state, against the existing legacy group roster).
 
@@ -41,20 +41,20 @@
 - `pub fn set_group_state_v2(conn: &rusqlite::Connection, envelope: &crate::e2ee_v2::GroupStateEnvelopeV2) -> rusqlite::Result<()>` — writes JSON under settings `gsv2:{group_id}`; caller validates.
 - `pub fn accept_group_state_v2(conn: &rusqlite::Connection, candidate: &crate::e2ee_v2::GroupStateEnvelopeV2) -> Result<(), String>` — full validation and write.
 
-- [ ] Write failing tests for the Review Focus list in inline `#[cfg(test)]` (using in-memory DB init helper as other db tests; inspect existing tests for `SCHEMA`/init).
-- [ ] Run RED.
-- [ ] Implement strict load, setter, and acceptance:
+- [x] Write failing tests for the Review Focus list in inline `#[cfg(test)]` (using in-memory DB init helper as other db tests; inspect existing tests for `SCHEMA`/init).
+- [x] Run RED.
+- [x] Implement strict load, setter, and acceptance:
   - `get`: `get_setting`? Need distinguish missing vs read error; use `get_setting_checked` if available or direct query checked. Parse JSON then `validate_group_state_v2`.
   - `accept`: `validate_group_state_v2(candidate)`; load local via strict get. If Some → `accept_group_state_after(Some(&local), candidate)`. If None → require `db::get_group_checked(conn, gid)` Ok(Some(group)); group.creator == candidate.state.creator; sorted group.members == sorted candidate.state.members; sorted group.admins == sorted candidate.state.admins; candidate.issuer == candidate.state.creator; then accept bootstrap with `accept_group_state_after(None, candidate)` plus these checks. Write only after all checks pass.
   - sorted comparisons to be order-insensitive.
-- [ ] Run GREEN.
-- [ ] Commit with hook tag.
+- [x] Run GREEN.
+- [x] Commit with hook tag.
 
 ### Task 2: Regression + baselines
 
-- [ ] Run focused tests and `node scripts/verify.mjs --group rust` (or at least fmt/clippy/all new tests).
-- [ ] Update Windows/macOS baselines for any new test names.
-- [ ] Commit baseline updates.
+- [x] Run focused tests and `node scripts/verify.mjs --group rust` (or at least fmt/clippy/all new tests).
+- [x] Update Windows/macOS baselines for any new test names.
+- [x] Commit baseline updates.
 
 This plan does not:
 - wire Message/GroupKey or send/receive states over network;
