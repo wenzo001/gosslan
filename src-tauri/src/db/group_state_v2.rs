@@ -5,10 +5,12 @@
 use crate::e2ee_v2::{accept_group_state_after, validate_group_state_v2, GroupStateEnvelopeV2};
 
 /// settings 里一份已接受 v2 群状态的存储键。按群 id 隔离，一个群一份。
+#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
 fn group_state_v2_key(group_id: &str) -> String {
     format!("gsv2:{group_id}")
 }
 
+#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
 fn sorted_ids(mut ids: Vec<String>) -> Vec<String> {
     ids.sort();
     ids
@@ -23,6 +25,7 @@ fn sorted_ids(mut ids: Vec<String>) -> Vec<String> {
 /// 只做结构与名册校验，不要求 `issuer == state.creator`：群主转让后的状态由旧群主签发，
 /// 却写着新 `creator`，必须能正常读回；签发权限由 [`accept_group_state_after`] 结合
 /// 本地已接受状态判断。
+#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
 pub fn get_group_state_v2(
     conn: &Connection,
     group_id: &str,
@@ -53,6 +56,7 @@ pub fn get_group_state_v2(
 /// **调用方必须先校验**（正常入口是 [`accept_group_state_v2`]）：本函数不重复
 /// `validate_group_state_v2`，也不碰 `groups` 表。单条 UPSERT 原子生效；JSON 序列化
 /// 失败映射为 `rusqlite::Error::ToSqlConversionFailure`，不 panic。
+#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
 pub fn set_group_state_v2(
     conn: &Connection,
     envelope: &GroupStateEnvelopeV2,
@@ -72,6 +76,7 @@ pub fn set_group_state_v2(
 ///   `state.creator`；再走 [`accept_group_state_after`] 的 `None` 分支做结构校验。
 /// - 本地存储损坏/读失败、legacy 群读取失败都直接报错，**不会被当成"首次状态"**；
 ///   任何拒绝都在写入之前返回，因此不会留下半份状态。
+#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
 pub fn accept_group_state_v2(
     conn: &Connection,
     candidate: &GroupStateEnvelopeV2,
