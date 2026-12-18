@@ -116,6 +116,54 @@ pub(crate) fn verify_hello(
     Ok(())
 }
 
+/// 记录对端在**已验签 Hello** 里携带的可选 v2 成员能力证明。
+///
+/// 调用方必须先完成 Hello 身份认证（`verify_hello`，或已认证链路上的 `handle_identity`）；
+/// 这里只校验证明自身：`v2_attestation_matches_identity` 已同时检查 `device_id`、Ed25519
+/// 公钥绑定与自签名（内部调用 `verify_member_v2_attestation`，不再重复验）。
+/// 不合法/不匹配 ⇒ 记一条 `code=V2_ATTESTATION_REJECTED` 警告后忽略，**不拒绝 Hello、不写库**；
+/// 合法 ⇒ 先读旧值，相同则跳过写入，不同才落库；落库失败只记
+/// `code=V2_ATTESTATION_WRITE_FAILED`，同样不影响链路。
+///
+/// 本函数是同步的：DB 锁只在这个小函数内部持有，不跨 `await`。
+fn remember_peer_v2_attestation(
+    state: &AppState,
+    device_id: &str,
+    ed25519_pubkey: &str,
+    att: Option<&crate::e2ee_v2::MemberV2Attestation>,
+) {
+    // 旧端/未携带是正常情况（可选字段），静默跳过。
+    let Some(att) = att else {
+        return;
+    };
+    if !crate::e2ee_v2::v2_attestation_matches_identity(att, device_id, ed25519_pubkey) {
+        state.logger.warn(
+            "transport",
+            format!(
+                "code=V2_ATTESTATION_REJECTED peer={device_id} —— v2 成员能力证明与 Hello 身份不符或自签名无效，忽略（不影响链路）"
+            ),
+        );
+        return;
+    }
+    let write_result = {
+        // 仅在同步块内持锁；先读后写，同一份证明重复到达时不重复写 JSON。
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if db::get_peer_v2_attestation(&dbc, device_id).as_ref() == Some(att) {
+            Ok(())
+        } else {
+            db::set_peer_v2_attestation(&dbc, device_id, att)
+        }
+    };
+    if let Err(e) = write_result {
+        state.logger.warn(
+            "transport",
+            format!(
+                "code=V2_ATTESTATION_WRITE_FAILED peer={device_id} err={e} —— v2 成员能力证明未落库，忽略（不影响链路）"
+            ),
+        );
+    }
+}
+
 /// 在线节点表里的公钥**能否作为 Hello 的身份绑定** —— 唯一判定点。
 ///
 /// 只有 `keys_verified`（Hello 验签通过后由 `mark_peer_keys_verified` 置位）的条目才算数。

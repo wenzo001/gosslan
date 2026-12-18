@@ -737,6 +737,7 @@ async fn handle_incoming(
             sig,
             x25519_pubkey,
             ed25519_pubkey,
+            v2_attestation,
             ..
         } => {
             if let Err(reason) = verify_hello(
@@ -759,6 +760,13 @@ async fn handle_incoming(
             // 到此才允许它们参与身份绑定与持久化 —— 这是「已验证」与「只是广播来的」
             // 之间唯一的升级点。
             mark_peer_keys_verified(&state, device_id, x25519_pubkey, ed25519_pubkey);
+            // v2 成员能力证明：只在 Hello 验签通过之后才校验/落库；无效只记日志忽略，不拒绝链路。
+            remember_peer_v2_attestation(
+                &state,
+                device_id,
+                ed25519_pubkey,
+                v2_attestation.as_ref(),
+            );
             device_id.clone()
         }
         _ => return, // 首帧必须是 Hello

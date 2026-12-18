@@ -24,6 +24,7 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
             x25519_pubkey,
             ed25519_pubkey,
             conv_clock,
+            v2_attestation,
             ..
         } => {
             if device_id != peer_id {
@@ -77,6 +78,14 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
             // `keys_verified: false` ⇒ 只靠握手处打标，第一次连上的好友整个会话都绑不上
             // 身份锚点（表现为安全码算不出、公网中继永不准入 —— 且没有任何报错）。
             mark_peer_keys_verified(state, &device_id, &hello_x, &hello_e);
+            // v2 成员能力证明：Hello 已认证（TCP 入站/出站拨号、BLE 建链均先验签），
+            // 这里只做证明自身的绑定与自签名校验；无效只记日志忽略，不拒绝链路。
+            remember_peer_v2_attestation(
+                state,
+                &device_id,
+                &hello_e,
+                v2_attestation.as_ref(),
+            );
             // 对齐单聊逻辑时钟：避免离线期间的时钟落差让后续新消息序号偏小。
             {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
