@@ -1,6 +1,6 @@
 # Gosslan E2EE v2 群状态发送与接收 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Wire the validated signed group-state model into the real group-message channel: add a v2 state message, an owner-side builder from the local group + persisted member attestations, and a receiver that verifies via `accept_group_state_v2` and reports acceptance.
 
