@@ -13,6 +13,11 @@
  * 键盘弹起（会让 TabBar 收起）。本应用 `screenOrientation="portrait"`，分屏下系统按
  * letterbox/禁用处理；而拿「焦点是否在编辑器」当判据并不可靠（系统面板/硬件键盘也能
  * 触发高度变化），所以先按现状记录，不引入 focus 分支。
+ *
+ * 桌面（2026-12-18 用户实报）：Windows 拖窗口底边把高度拖矮时，布局高度同样会缩 >120px，
+ * 但桌面根本没有软键盘 —— 不能把「拖窗口」判成「键盘弹起」，否则输入卡底部留白会在
+ * 16px 与 8px 之间来回跳（窗口高时 16、拖矮到阈值以下变 8）。因此调用方必须传平台身份，
+ * 非移动平台（`mobilePlatform=false`）恒返回「未弹起、不补量」，底部留白固定 16px。
  */
 export interface KeyboardSample {
   innerHeight: number;
@@ -47,7 +52,17 @@ export function resolveKeyboardState(
   sample: KeyboardSample,
   prev: KeyboardBaseline,
   android: boolean,
+  mobilePlatform: boolean,
 ): KeyboardState {
+  if (!mobilePlatform) {
+    // 桌面窗口缩放不是软键盘：不补量、不判开，基线只跟当前窗口高度对齐。
+    return {
+      inset: 0,
+      open: false,
+      base: sample.innerHeight,
+      baseWidth: sample.innerWidth,
+    };
+  }
   let base = prev.base;
   let baseWidth = prev.baseWidth;
   if (!base || sample.innerWidth !== baseWidth) {

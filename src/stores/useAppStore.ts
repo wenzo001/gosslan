@@ -8,7 +8,7 @@ import { raceWithFallback } from "@/utils/raceWithFallback";
 import { toastErrorText } from "@/composables/useErrorText";
 import { useDebounceFn } from "@vueuse/core";
 import { createInitScope, type InitScope } from "@/utils/initScope";
-import { NARROW_LAYOUT_QUERY, isAndroid, isIOS, resolveMobileLayout } from "@/utils/platform";
+import { NARROW_LAYOUT_QUERY, isAndroid, isIOS, isMobilePlatform, resolveMobileLayout } from "@/utils/platform";
 import { resolveKeyboardState, type KeyboardBaseline } from "@/utils/keyboardInsets";
 import {
   APPEARANCE_STORAGE_KEY,
@@ -441,6 +441,9 @@ export const useAppStore = defineStore("app", () => {
         },
         baseline,
         isAndroid,
+        // 桌面拖窗口也会让布局高度缩 >120px，但桌面没有软键盘：
+        // 传平台身份让 `resolveKeyboardState` 直接返回「未弹起」（2026-12-18 用户实报底距跳变）。
+        isMobilePlatform,
       );
       baseline = { base: next.base, baseWidth: next.baseWidth };
       keyboardInset.value = next.inset;
