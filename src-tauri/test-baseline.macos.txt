@@ -553,6 +553,9 @@ db::offline_queue_tests::list_expired_outbox_returns_peer_and_age_for_classifica
 db::offline_queue_tests::list_outbox_batch_bounds_a_reconnect_flood
 db::offline_queue_tests::offline_peer_is_held_while_reachable_peer_fails_at_deadline
 db::offline_queue_tests::removing_a_friend_fails_only_the_messages_still_in_the_outbox
+db::peer_v2_attestation_tests::peer_v2_attestation_corrupt_or_missing_json_returns_none
+db::peer_v2_attestation_tests::peer_v2_attestation_round_trips_under_settings_key
+db::peer_v2_attestation_tests::peer_v2_attestation_survives_db_reopen
 db::pending_recall_tests::pending_recall_backoff_grows_exponentially_and_caps
 db::pending_recall_tests::pending_recall_before_target_creates_the_tombstone
 db::pending_recall_tests::pending_recall_capacity_enforces_group_and_sender_limits
@@ -796,6 +799,7 @@ e2ee_v2::tests::owner_signed_state_verifies
 e2ee_v2::tests::signing_bytes_are_domain_separated_and_cover_all_fields
 e2ee_v2::tests::tampering_any_state_field_invalidates_state_signature
 e2ee_v2::tests::tampering_envelope_issuer_or_key_invalidates_state_signature
+e2ee_v2::tests::v2_attestation_matches_identity_only_when_device_key_and_signature_agree
 e2ee_v2::tests::validate_accepts_well_formed_state_and_wraps_are_optional
 e2ee_v2::tests::validate_rejects_duplicate_or_foreign_key_wraps
 e2ee_v2::tests::validate_rejects_empty_duplicate_and_inconsistent_membership
@@ -1527,6 +1531,7 @@ network::transport::tests::should_dial_larger_id_dials_when_not_connected
 network::transport::tests::should_dial_skips_when_same_path_already_connected
 network::transport::tests::should_dial_smaller_id_backups_after_threshold
 network::transport::tests::should_dial_smaller_id_waits_within_threshold
+network::transport::tests::signed_hello_carries_generated_v2_attestation
 network::transport::tests::socket_write_failure_is_classified_as_socket
 network::transport::tests::stale_generation_is_rejected
 network::transport::tests::start_stop_start_accept_loop_keeps_serving
@@ -1618,7 +1623,9 @@ protocol::tests::group_file_resume_frame_and_attempt_compat
 protocol::tests::group_lifecycle_messages_roundtrip
 protocol::tests::hello_carries_nonce_and_sig_roundtrip
 protocol::tests::hello_device_type_roundtrip_and_legacy_default
+protocol::tests::hello_signing_bytes_legacy_tuple_is_frozen
 protocol::tests::hello_signing_bytes_sensitive_to_every_field
+protocol::tests::hello_v2_attestation_roundtrip_some_and_none
 protocol::tests::hello_version_fields_roundtrip_and_old_peer_declares_nothing
 protocol::tests::malformed_mention_targets_degrade_to_none_not_partial
 protocol::tests::message_json_roundtrip
