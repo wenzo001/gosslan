@@ -1279,6 +1279,12 @@ pub async fn handle_message(state: &Arc<AppState>, peer_id: &str, msg: Message) 
                 );
             }
         }
+        // E2EE v2 群状态帧：Task 1 只落协议与优先级分类，接收校验/落库在后续任务接入。
+        // 这里先按与 `Unknown` 相同的安全口径忽略这一帧：不改群状态、不落库、不 Ack、
+        // 不断链。保留为独立臂（而不是塞进群族）是因为群族分发臂与 `handle_group_messages`
+        // 的处理臂必须逐一对应（见 dispatch_arms_and_volume_arms_agree）；等接收臂落地后
+        // 再把它归入群族，避免出现「分发/分册臂表不一致」的静默丢弃。
+        Message::GroupStateV2 { .. } => {}
         // ADR-0019 Phase 3：按 cid 拉取。**拥有即授权**，无需人工确认 —— 但只服务
         // "确实是我的好友、且 from 就是这条链路的对端（防冒名）"。回发复用既有
         // FileOffer→Chunk→Done→CompleteAck 流程（send_file_from_path）。

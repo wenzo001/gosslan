@@ -79,6 +79,10 @@ pub fn message_priority(msg: &Message) -> MessagePriority {
         | Message::ReadReceipt { .. }
         | Message::ContentRequest { .. }
         | Message::GroupKey { .. }
+        // v2 群状态封套与 GroupKey 同属群控制/元数据（小帧、要尽快被校验/应用）；
+        // 明确留在 Normal，绝不降为 Low bulk —— 与 GroupKey 同档，排在聊天/控制之后、
+        // 分片流之前；本帧不是文件分片，不能因为携带封套就落进 bulk 队列。
+        | Message::GroupStateV2 { .. }
         // 完成回执是「接收方向发送方」的确认，与本机上行分片流无顺序耦合；
         // 走 Low 会被别人占满的分片队列压住（旧两级语义是 priority），留在 Normal。
         | Message::FileCompleteAck { .. }
@@ -219,6 +223,57 @@ mod tests {
             share_event_id: None,
         };
         assert_eq!(message_priority(&msg), MessagePriority::Normal);
+    }
+
+    /// E2EE v2 群状态帧必须与 `GroupKey` 同档（Normal 控制/元数据），绝不能落进 Low bulk。
+    ///
+    /// 它是一份要尽快校验/应用的群状态封套，不是文件分片；误分到 Low 就会被正在跑的
+    /// 分片流压在后面，状态更新要等整批文件字节发完才生效。
+    #[test]
+    fn group_state_v2_is_normal_control_like_group_key() {
+        let state_msg = Message::GroupStateV2 {
+            envelope: crate::e2ee_v2::GroupStateEnvelopeV2 {
+                state: crate::e2ee_v2::GroupStateV2 {
+                    group_id: "g1".into(),
+                    state_version: 1,
+                    key_epoch: 1,
+                    name: "G".into(),
+                    creator: "owner-dev".into(),
+                    admins: vec![],
+                    members: vec!["owner-dev".into()],
+                    v2_members: vec![],
+                    key_wraps: vec![],
+                    clock: 0,
+                },
+                issuer: "owner-dev".into(),
+                issuer_ed25519: "ed".into(),
+                sig: "sig".into(),
+            },
+        };
+        let group_key = Message::GroupKey {
+            group_id: "g1".into(),
+            from: "owner-dev".into(),
+            to: "member-dev".into(),
+            key: "k".into(),
+            group_name: "G".into(),
+            members: vec!["owner-dev".into(), "member-dev".into()],
+            admins: vec![],
+            clock: 0,
+        };
+        assert_eq!(
+            message_priority(&state_msg),
+            MessagePriority::Normal,
+            "v2 群状态帧是群控制/元数据，必须走 Normal 控制档"
+        );
+        assert_eq!(
+            message_priority(&state_msg),
+            message_priority(&group_key),
+            "分类必须跟随 GroupKey 同档（Normal）—— 不要出现第二套优先级口径"
+        );
+        assert!(
+            message_priority(&state_msg) < MessagePriority::Low,
+            "群状态封套绝不能被归为 Low bulk（分片流会把状态更新压住）"
+        );
     }
 
     #[test]

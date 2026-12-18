@@ -1484,6 +1484,107 @@ mod tests {
         }
     }
 
+    /// E2EE v2 群状态帧的线格式与签名封套往返：`type`、`envelope` 包装字段与签名原样保留。
+    ///
+    /// 用真实的 `sign_member_v2` + `sign_group_state` 构造封套（不是手填假字段），
+    /// 往返后必须仍能 `verify_group_state_envelope` / `validate_group_state_v2`。
+    #[test]
+    fn group_state_v2_signed_envelope_roundtrips_on_the_wire() {
+        use crate::crypto::Identity;
+        use crate::e2ee_v2::{
+            sign_group_state, sign_member_v2, validate_group_state_v2,
+            verify_group_state_envelope, GroupKeyWrapV2, GroupStateV2, MEMBER_V2_VERSION,
+        };
+        let owner = Identity::generate();
+        let member = Identity::generate();
+        let state = GroupStateV2 {
+            group_id: "group-state-wire-1".into(),
+            state_version: 1,
+            key_epoch: 1,
+            name: "Engineering".into(),
+            creator: "owner-dev".into(),
+            admins: vec![],
+            members: vec!["owner-dev".into(), "member-dev".into()],
+            v2_members: vec![
+                sign_member_v2(&owner, "owner-dev", MEMBER_V2_VERSION, 0),
+                sign_member_v2(&member, "member-dev", MEMBER_V2_VERSION, 0),
+            ],
+            key_wraps: vec![GroupKeyWrapV2 {
+                member_id: "owner-dev".into(),
+                sealed_key: "sealed-owner".into(),
+            }],
+            clock: 1_700_000_000_000,
+        };
+        let envelope = sign_group_state(&owner, "owner-dev", state);
+        assert!(verify_group_state_envelope(&envelope));
+        assert_eq!(validate_group_state_v2(&envelope), Ok(()));
+        let msg = Message::GroupStateV2 {
+            envelope: envelope.clone(),
+        };
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["type"], serde_json::json!("group_state_v2"));
+        assert_eq!(
+            value["envelope"],
+            serde_json::to_value(&envelope).unwrap(),
+            "封套必须原样放在 `envelope` 包装字段下"
+        );
+        assert!(
+            value.get("state").is_none(),
+            "群状态只在 envelope.state 里，别摊平到帧顶层"
+        );
+        assert_eq!(msg.wire_kind(), "group_state_v2");
+
+        let wire = serde_json::to_vec(&msg).unwrap();
+        // 走真实帧解码入口（不是裸 serde）：已知的新类型不得被误降级成 Unknown。
+        let decoded = crate::network::transport::decode_frame(&wire).unwrap();
+        match decoded {
+            Message::GroupStateV2 { envelope: back } => {
+                assert_eq!(back, envelope, "全部封套字段必须逐字往返");
+                assert!(verify_group_state_envelope(&back), "往返后签名仍须有效");
+                assert_eq!(validate_group_state_v2(&back), Ok(()));
+            }
+            other => panic!("应还原为 GroupStateV2，实得 {other:?}"),
+        }
+    }
+
+    /// 新增已知类型的同时，未来类型仍必须降级为 `Unknown`（不是把全部帧都吞成 Unknown 的假绿）。
+    #[test]
+    fn group_state_v2_is_known_but_future_wire_types_still_degrade_to_unknown() {
+        use crate::crypto::Identity;
+        use crate::e2ee_v2::{
+            sign_group_state, sign_member_v2, GroupStateV2, MEMBER_V2_VERSION,
+        };
+        let future = br#"{"type":"group_state_v3","envelope":{}}"#;
+        match crate::network::transport::decode_frame(future) {
+            Ok(Message::Unknown { wire_type }) => assert_eq!(wire_type, "group_state_v3"),
+            other => panic!("未来类型仍须降级为 Message::Unknown，实得 {other:?}"),
+        }
+        // 对照：本任务新增的已知类型，经过同一个 decode_frame 必须正常解析。
+        let owner = Identity::generate();
+        let member = Identity::generate();
+        let state = GroupStateV2 {
+            group_id: "g1".into(),
+            state_version: 1,
+            key_epoch: 1,
+            name: "G".into(),
+            creator: "owner-dev".into(),
+            admins: vec![],
+            members: vec!["owner-dev".into(), "member-dev".into()],
+            v2_members: vec![
+                sign_member_v2(&owner, "owner-dev", MEMBER_V2_VERSION, 0),
+                sign_member_v2(&member, "member-dev", MEMBER_V2_VERSION, 0),
+            ],
+            key_wraps: vec![],
+            clock: 0,
+        };
+        let envelope = sign_group_state(&owner, "owner-dev", state);
+        let wire = serde_json::to_vec(&Message::GroupStateV2 { envelope }).unwrap();
+        match crate::network::transport::decode_frame(&wire) {
+            Ok(Message::GroupStateV2 { .. }) => {}
+            other => panic!("已知的 group_state_v2 必须被认出，实得 {other:?}"),
+        }
+    }
+
     /// `attempt` 必须是**双向都不破坏**的可选字段（2026-09-23 attempt epoch）。
     ///
     /// 两个方向分开钉，因为它们的失效模式完全不同：

@@ -3154,6 +3154,17 @@ pub enum Message {
         #[serde(default)]
         clock: i64,
     },
+    /// E2EE v2 群状态封套（见 `crate::e2ee_v2::GroupStateEnvelopeV2`）。
+    ///
+    /// 加法扩展：老端不认识 `type = "group_state_v2"` ⇒ 整帧降级成 `Message::Unknown`
+    /// （忽略这一条、不断链、不重投）。`envelope` 自带签发者、签发者 Ed25519 公钥与签名，
+    /// 接收方必须先用 `validate_group_state_v2` / `accept_group_state_v2` 校验通过，才可
+    /// 改变任何本地群状态；仅收到本帧不代表接受。本计划只定协议与分发口径，接收处理在
+    /// 后续任务接入。
+    GroupStateV2 {
+        /// 已签名、待接收方校验的 v2 群状态封套（模型定义与 `e2ee_v2` 共用一份）。
+        envelope: crate::e2ee_v2::GroupStateEnvelopeV2,
+    },
     /// 群文件发起（不含文件内容）。`sealed_file_key`：发送方为本 transfer
     /// 生成的随机 32B 文件会话密钥，用**群密钥** AEAD 封装（seal_symmetric）——
     /// 群内成员用本地 GroupKey 解封，群外与中继无法解开。
