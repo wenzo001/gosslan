@@ -7,8 +7,12 @@
 //! 分隔符也不会造成字段边界歧义。
 //!
 //! [`verify_group_state_envelope`] **只做密码学校验**（签名是否由 `issuer_ed25519`
-//! 对这份内容签发），不判断签发者是否当前群主、版本是否单调或成员名册是否完整；
-//! 那些接受规则由后续任务在本模块上实现。
+//! 对这份内容签发），不判断签发者是否当前群主、版本是否单调或成员名册是否完整。
+//! 权限、单调性与成员名册的接受规则由 [`validate_group_state_v2`] 与
+//! [`accept_group_state_after`] 实现：只有本地已接受状态的 `creator` 能签发下一状态，
+//! `state_version` 必须严格递增、`key_epoch` 不得回退，既有成员公钥不可更换。
+
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -145,6 +149,190 @@ pub fn verify_group_state_envelope(env: &GroupStateEnvelopeV2) -> bool {
     verify_signature(&env.issuer_ed25519, &bytes, &env.sig)
 }
 
+/// 在 `state.v2_members` 中找 `member_id` 的唯一一条自签证明并校验其签名。
+///
+/// 缺失、重复（有歧义）或签名无效一律返回 `None`；不会 panic。
+fn member_ed25519_from_state(state: &GroupStateV2, member_id: &str) -> Option<String> {
+    let mut found: Option<&MemberV2Attestation> = None;
+    for attestation in &state.v2_members {
+        if attestation.device_id == member_id {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(attestation);
+        }
+    }
+    let attestation = found?;
+    if verify_member_v2_attestation(attestation) {
+        Some(attestation.ed25519_pubkey.clone())
+    } else {
+        None
+    }
+}
+
+/// 从状态里取 `creator` 的 Ed25519 公钥。
+///
+/// `creator` 必须是当前成员，且 `v2_members` 中恰有一条匹配的、签名有效的自签证明；
+/// 缺失、重复（歧义）或无效一律返回 `None`。这里只看成员名册与证明，不校验状态封套
+/// 本身的签发者（群主转让后 `state.creator` 可能已不是封套的 `issuer`）。
+pub fn creator_ed25519_from_state(state: &GroupStateV2, creator: &str) -> Option<String> {
+    if creator.is_empty() || !state.members.iter().any(|m| m.as_str() == creator) {
+        return None;
+    }
+    member_ed25519_from_state(state, creator)
+}
+
+/// 校验 v2 群状态的**结构与成员名册**（逐项规则见 brief）。
+///
+/// 这里只回答「这份状态本身是否是一份自洽的 v2 名册」，**不判断签发者权限或版本单调性**：
+/// 群主转让状态由旧群主签发却写着新 `creator`，必须能通过本函数；权限与新旧由
+/// [`accept_group_state_after`] 结合本地已接受状态判断。错误串是稳定的静态诊断。
+///
+/// 检查项：封套签名有效；`issuer`/`group_id`/成员/创建者/管理员/证明/封装里的 id 非空；成员非空且
+/// 不重复；`creator` 是成员；`admins` 都是成员、不是 `creator` 且不重复；每名成员恰有一条
+/// 匹配且签名有效的自签证明、不允许非成员证明；`key_wraps` 的 `member_id` 不重复且仅指向
+/// 当前成员。**不要求每名成员都有 key_wrap**（密钥可用性由接线计划负责）。
+pub fn validate_group_state_v2(env: &GroupStateEnvelopeV2) -> Result<(), &'static str> {
+    if !verify_group_state_envelope(env) {
+        return Err("invalid group state signature");
+    }
+    let state = &env.state;
+    if env.issuer.is_empty() {
+        return Err("empty issuer id");
+    }
+    if state.group_id.is_empty() {
+        return Err("empty group id");
+    }
+    if state.members.is_empty() {
+        return Err("group has no members");
+    }
+    let mut members: HashSet<&str> = HashSet::with_capacity(state.members.len());
+    for member in &state.members {
+        if member.is_empty() {
+            return Err("empty member id");
+        }
+        if !members.insert(member.as_str()) {
+            return Err("duplicate member id");
+        }
+    }
+    if state.creator.is_empty() {
+        return Err("empty creator id");
+    }
+    if !members.contains(state.creator.as_str()) {
+        return Err("creator is not a member");
+    }
+    let mut admins: HashSet<&str> = HashSet::with_capacity(state.admins.len());
+    for admin in &state.admins {
+        if admin.is_empty() {
+            return Err("empty admin id");
+        }
+        if admin == &state.creator {
+            return Err("creator must not be an admin");
+        }
+        if !members.contains(admin.as_str()) {
+            return Err("admin is not a member");
+        }
+        if !admins.insert(admin.as_str()) {
+            return Err("duplicate admin id");
+        }
+    }
+    let mut attestations: HashMap<&str, &MemberV2Attestation> =
+        HashMap::with_capacity(state.v2_members.len());
+    for attestation in &state.v2_members {
+        if attestation.device_id.is_empty() {
+            return Err("empty attestation device id");
+        }
+        if !members.contains(attestation.device_id.as_str()) {
+            return Err("attestation is for a non-member");
+        }
+        if attestations
+            .insert(attestation.device_id.as_str(), attestation)
+            .is_some()
+        {
+            return Err("duplicate member attestation");
+        }
+        if !verify_member_v2_attestation(attestation) {
+            return Err("invalid member attestation signature");
+        }
+    }
+    for member in &state.members {
+        if !attestations.contains_key(member.as_str()) {
+            return Err("missing member attestation");
+        }
+    }
+    let mut wrapped: HashSet<&str> = HashSet::with_capacity(state.key_wraps.len());
+    for wrap in &state.key_wraps {
+        if wrap.member_id.is_empty() {
+            return Err("empty key wrap member id");
+        }
+        if !members.contains(wrap.member_id.as_str()) {
+            return Err("key wrap is for a non-member");
+        }
+        if !wrapped.insert(wrap.member_id.as_str()) {
+            return Err("duplicate key wrap for member");
+        }
+    }
+    Ok(())
+}
+
+/// 判断候选状态能否接在本地已接受状态之后。
+///
+/// - `local == None`：只做 [`validate_group_state_v2`] 的结构与成员校验——首次锚点/入群
+///   的真实性由调用方负责（必须来自已认证的直接状态）。
+/// - `local == Some`：先校验候选结构，再要求：
+///   - 与本地状态同属一个 `group_id`；
+///   - 候选签发者（`issuer` 与 `issuer_ed25519`）正是本地已接受状态的 `creator` 及其
+///     有效自签证明里的公钥。管理员与普通成员无权签发；旧群主在转让后也无权再签；
+///   - `state_version` 严格大于本地，`key_epoch` 不低于本地（`clock` 不参与判断）；
+///   - 本地与候选都是成员的既有成员，其 Ed25519 公钥必须一致（不能借更新换钥）。
+///
+/// 群主转让只能由旧群主签发一份改名 `creator` 的更高版本状态；接受后，下一份状态必须由
+/// 新群主签发。所有非法输入都返回稳定的静态错误串，不 panic。
+pub fn accept_group_state_after(
+    local: Option<&GroupStateEnvelopeV2>,
+    candidate: &GroupStateEnvelopeV2,
+) -> Result<(), &'static str> {
+    validate_group_state_v2(candidate)?;
+    let Some(local) = local else {
+        return Ok(());
+    };
+    if candidate.state.group_id != local.state.group_id {
+        return Err("candidate group id differs from local state");
+    }
+    if candidate.issuer != local.state.creator {
+        return Err("candidate issuer is not the local creator");
+    }
+    let creator_key = creator_ed25519_from_state(&local.state, &local.state.creator)
+        .ok_or("local creator attestation is invalid")?;
+    if candidate.issuer_ed25519 != creator_key {
+        return Err("candidate issuer key does not match the local creator key");
+    }
+    if candidate.state.state_version <= local.state.state_version {
+        return Err("state version must strictly increase");
+    }
+    if candidate.state.key_epoch < local.state.key_epoch {
+        return Err("key epoch must not decrease");
+    }
+    for member in &candidate.state.members {
+        if !local
+            .state
+            .members
+            .iter()
+            .any(|existing| existing.as_str() == member.as_str())
+        {
+            continue;
+        }
+        let previous_key = member_ed25519_from_state(&local.state, member.as_str())
+            .ok_or("local member attestation is invalid")?;
+        let candidate_key = member_ed25519_from_state(&candidate.state, member.as_str())
+            .ok_or("candidate member attestation is invalid")?;
+        if candidate_key != previous_key {
+            return Err("existing member public key changed");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,36 +342,67 @@ mod tests {
     const MEMBER: &str = "member-device";
     const GROUP: &str = "group-1";
 
+    struct GroupActors {
+        owner: Identity,
+        admin: Identity,
+        member: Identity,
+    }
+
+    impl GroupActors {
+        fn generate() -> Self {
+            Self {
+                owner: Identity::generate(),
+                admin: Identity::generate(),
+                member: Identity::generate(),
+            }
+        }
+
+        fn state(&self) -> GroupStateV2 {
+            GroupStateV2 {
+                group_id: GROUP.to_string(),
+                state_version: 3,
+                key_epoch: 2,
+                name: "Engineering".to_string(),
+                creator: OWNER.to_string(),
+                admins: vec![ADMIN.to_string()],
+                members: vec![OWNER.to_string(), ADMIN.to_string(), MEMBER.to_string()],
+                v2_members: vec![
+                    sign_member_v2(&self.owner, OWNER, 2, 3),
+                    sign_member_v2(&self.admin, ADMIN, 2, 3),
+                    sign_member_v2(&self.member, MEMBER, 2, 3),
+                ],
+                key_wraps: vec![
+                    GroupKeyWrapV2 {
+                        member_id: OWNER.to_string(),
+                        sealed_key: "sealed-owner".to_string(),
+                    },
+                    GroupKeyWrapV2 {
+                        member_id: ADMIN.to_string(),
+                        sealed_key: "sealed-admin".to_string(),
+                    },
+                ],
+                clock: 1_700_000_000_000,
+            }
+        }
+
+        fn owner_signed(&self) -> GroupStateEnvelopeV2 {
+            sign_group_state(&self.owner, OWNER, self.state())
+        }
+
+        fn owner_signed_with(
+            &self,
+            mutate: impl FnOnce(&mut GroupStateV2),
+        ) -> GroupStateEnvelopeV2 {
+            let mut state = self.state();
+            mutate(&mut state);
+            sign_group_state(&self.owner, OWNER, state)
+        }
+    }
+
     fn sample_state() -> (Identity, GroupStateV2) {
-        let owner = Identity::generate();
-        let admin = Identity::generate();
-        let member = Identity::generate();
-        let state = GroupStateV2 {
-            group_id: GROUP.to_string(),
-            state_version: 3,
-            key_epoch: 2,
-            name: "Engineering".to_string(),
-            creator: OWNER.to_string(),
-            admins: vec![ADMIN.to_string()],
-            members: vec![OWNER.to_string(), ADMIN.to_string(), MEMBER.to_string()],
-            v2_members: vec![
-                sign_member_v2(&owner, OWNER, 2, 3),
-                sign_member_v2(&admin, ADMIN, 2, 3),
-                sign_member_v2(&member, MEMBER, 2, 3),
-            ],
-            key_wraps: vec![
-                GroupKeyWrapV2 {
-                    member_id: OWNER.to_string(),
-                    sealed_key: "sealed-owner".to_string(),
-                },
-                GroupKeyWrapV2 {
-                    member_id: ADMIN.to_string(),
-                    sealed_key: "sealed-admin".to_string(),
-                },
-            ],
-            clock: 1_700_000_000_000,
-        };
-        (owner, state)
+        let actors = GroupActors::generate();
+        let state = actors.state();
+        (actors.owner, state)
     }
 
     fn signed_state() -> (Identity, GroupStateEnvelopeV2) {
@@ -338,5 +557,658 @@ mod tests {
         assert_eq!(state_json[2], owner.ed25519_public_b64());
         assert_eq!(state_json[3], serde_json::to_value(&env.state).unwrap());
         assert_ne!(GROUP_STATE_V2_DOMAIN, MEMBER_V2_DOMAIN);
+    }
+
+    fn owner_signed_at(actors: &GroupActors, version: u64, epoch: u64) -> GroupStateEnvelopeV2 {
+        let mut state = actors.state();
+        state.state_version = version;
+        state.key_epoch = epoch;
+        sign_group_state(&actors.owner, OWNER, state)
+    }
+
+    fn assert_validate_err(
+        actors: &GroupActors,
+        label: &str,
+        mutate: impl FnOnce(&mut GroupStateV2),
+        expected: &'static str,
+    ) {
+        let env = actors.owner_signed_with(mutate);
+        assert_eq!(
+            validate_group_state_v2(&env),
+            Err(expected),
+            "validate must reject: {label}"
+        );
+    }
+
+    fn assert_validate_ok(
+        actors: &GroupActors,
+        label: &str,
+        mutate: impl FnOnce(&mut GroupStateV2),
+    ) {
+        let env = actors.owner_signed_with(mutate);
+        assert_eq!(
+            validate_group_state_v2(&env),
+            Ok(()),
+            "validate must accept: {label}"
+        );
+    }
+
+    fn member_attestation(state: &GroupStateV2, device_id: &str) -> MemberV2Attestation {
+        state
+            .v2_members
+            .iter()
+            .find(|a| a.device_id == device_id)
+            .expect("fixture must contain the member attestation")
+            .clone()
+    }
+
+    #[test]
+    fn validate_accepts_well_formed_state_and_wraps_are_optional() {
+        let actors = GroupActors::generate();
+        let env = actors.owner_signed();
+        assert_eq!(validate_group_state_v2(&env), Ok(()));
+        assert!(
+            env.state.key_wraps.iter().all(|w| w.member_id != MEMBER),
+            "baseline fixture intentionally omits the plain member's wrap"
+        );
+
+        // 本纯模型不要求每名成员都有 key_wrap，甚至允许完全没有 wrap。
+        assert_validate_ok(&actors, "no key wraps at all", |s| s.key_wraps.clear());
+    }
+
+    #[test]
+    fn creator_ed25519_from_state_requires_unique_verified_member_attestation() {
+        let actors = GroupActors::generate();
+        let state = actors.state();
+        let owner_key = actors.owner.ed25519_public_b64();
+        assert_eq!(creator_ed25519_from_state(&state, OWNER), Some(owner_key));
+        assert_eq!(
+            creator_ed25519_from_state(&state, ADMIN),
+            Some(actors.admin.ed25519_public_b64())
+        );
+
+        // 缺失证明
+        let mut missing = state.clone();
+        missing.v2_members.retain(|a| a.device_id != OWNER);
+        assert_eq!(creator_ed25519_from_state(&missing, OWNER), None);
+
+        // 重复证明（同一份证明出现两次）：有歧义，必须失败关闭
+        let mut duplicate = state.clone();
+        let owner_proof = member_attestation(&state, OWNER);
+        duplicate.v2_members.push(owner_proof);
+        assert_eq!(creator_ed25519_from_state(&duplicate, OWNER), None);
+
+        // 同一 device_id 的两份都自洽但公钥不同的证明：同样有歧义
+        let mut conflicting = state.clone();
+        let other_owner = Identity::generate();
+        conflicting
+            .v2_members
+            .push(sign_member_v2(&other_owner, OWNER, 9, 9));
+        assert_eq!(creator_ed25519_from_state(&conflicting, OWNER), None);
+
+        // 证明签名无效
+        let mut invalid = state.clone();
+        let mut tampered = member_attestation(&state, OWNER);
+        tampered.version += 1;
+        invalid.v2_members.retain(|a| a.device_id != OWNER);
+        invalid.v2_members.push(tampered);
+        assert_eq!(creator_ed25519_from_state(&invalid, OWNER), None);
+
+        // 非成员即使带着有效自签证明也不能充当 creator；未知/空 id 同样失败
+        let outsider = Identity::generate();
+        let mut stray = state.clone();
+        stray
+            .v2_members
+            .push(sign_member_v2(&outsider, "outsider", 1, 0));
+        assert_eq!(creator_ed25519_from_state(&stray, "outsider"), None);
+        assert_eq!(creator_ed25519_from_state(&state, "nobody"), None);
+        assert_eq!(creator_ed25519_from_state(&state, ""), None);
+    }
+
+    #[test]
+    fn validate_rejects_empty_duplicate_and_inconsistent_membership() {
+        let actors = GroupActors::generate();
+        let empty_member = Identity::generate();
+
+        let empty_issuer = sign_group_state(&actors.owner, "", actors.state());
+        assert_eq!(
+            validate_group_state_v2(&empty_issuer),
+            Err("empty issuer id")
+        );
+        assert_validate_err(
+            &actors,
+            "empty group id",
+            |s| s.group_id.clear(),
+            "empty group id",
+        );
+        assert_validate_err(
+            &actors,
+            "no members",
+            |s| {
+                s.members.clear();
+                s.admins.clear();
+                s.v2_members.clear();
+                s.key_wraps.clear();
+            },
+            "group has no members",
+        );
+        assert_validate_err(
+            &actors,
+            "empty member id",
+            move |s| {
+                s.members.push(String::new());
+                s.v2_members.push(sign_member_v2(&empty_member, "", 1, 0));
+            },
+            "empty member id",
+        );
+        assert_validate_err(
+            &actors,
+            "duplicate member id",
+            |s| s.members.push(ADMIN.to_string()),
+            "duplicate member id",
+        );
+        assert_validate_err(
+            &actors,
+            "empty creator id",
+            |s| s.creator.clear(),
+            "empty creator id",
+        );
+        assert_validate_err(
+            &actors,
+            "creator not a member",
+            |s| {
+                s.members.retain(|m| m != OWNER);
+                s.v2_members.retain(|a| a.device_id != OWNER);
+                s.key_wraps.retain(|w| w.member_id != OWNER);
+            },
+            "creator is not a member",
+        );
+        assert_validate_err(
+            &actors,
+            "empty admin id",
+            |s| s.admins.push(String::new()),
+            "empty admin id",
+        );
+        assert_validate_err(
+            &actors,
+            "admin not a member",
+            |s| s.admins.push("outsider-device".to_string()),
+            "admin is not a member",
+        );
+        assert_validate_err(
+            &actors,
+            "owner listed as admin",
+            |s| s.admins.push(OWNER.to_string()),
+            "creator must not be an admin",
+        );
+        assert_validate_err(
+            &actors,
+            "owner as the only admin",
+            |s| s.admins = vec![OWNER.to_string()],
+            "creator must not be an admin",
+        );
+        assert_validate_err(
+            &actors,
+            "duplicate admin id",
+            |s| s.admins.push(ADMIN.to_string()),
+            "duplicate admin id",
+        );
+    }
+
+    #[test]
+    fn validate_rejects_missing_duplicate_extra_and_invalid_attestations() {
+        let actors = GroupActors::generate();
+        let outsider = Identity::generate();
+        let empty_id = Identity::generate();
+
+        assert_validate_err(
+            &actors,
+            "missing member attestation",
+            |s| s.v2_members.retain(|a| a.device_id != MEMBER),
+            "missing member attestation",
+        );
+        assert_validate_err(
+            &actors,
+            "duplicate member attestation",
+            |s| {
+                let duplicate = member_attestation(s, OWNER);
+                s.v2_members.push(duplicate);
+            },
+            "duplicate member attestation",
+        );
+        assert_validate_err(
+            &actors,
+            "extra attestation for non-member",
+            move |s| {
+                s.v2_members
+                    .push(sign_member_v2(&outsider, "outsider", 1, 0));
+            },
+            "attestation is for a non-member",
+        );
+        assert_validate_err(
+            &actors,
+            "empty attestation device id",
+            move |s| {
+                s.v2_members.push(sign_member_v2(&empty_id, "", 1, 0));
+            },
+            "empty attestation device id",
+        );
+        assert_validate_err(
+            &actors,
+            "tampered member attestation",
+            |s| {
+                let target = s
+                    .v2_members
+                    .iter_mut()
+                    .find(|a| a.device_id == MEMBER)
+                    .expect("member attestation");
+                target.version += 1;
+            },
+            "invalid member attestation signature",
+        );
+        assert_validate_err(
+            &actors,
+            "attestation copied to a non-member device id",
+            |s| {
+                let target = s
+                    .v2_members
+                    .iter_mut()
+                    .find(|a| a.device_id == MEMBER)
+                    .expect("member attestation");
+                target.device_id = "outsider-device".to_string();
+            },
+            "attestation is for a non-member",
+        );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_or_foreign_key_wraps() {
+        let actors = GroupActors::generate();
+
+        assert_validate_err(
+            &actors,
+            "duplicate key wrap",
+            |s| {
+                let duplicate = s.key_wraps[0].clone();
+                s.key_wraps.push(duplicate);
+            },
+            "duplicate key wrap for member",
+        );
+        assert_validate_err(
+            &actors,
+            "key wrap for non-member",
+            |s| {
+                s.key_wraps.push(GroupKeyWrapV2 {
+                    member_id: "outsider-device".to_string(),
+                    sealed_key: "sealed-outsider".to_string(),
+                });
+            },
+            "key wrap is for a non-member",
+        );
+        assert_validate_err(
+            &actors,
+            "empty key wrap member id",
+            |s| {
+                s.key_wraps.push(GroupKeyWrapV2 {
+                    member_id: String::new(),
+                    sealed_key: "sealed-empty".to_string(),
+                });
+            },
+            "empty key wrap member id",
+        );
+        assert_validate_ok(&actors, "wrap for every current member", |s| {
+            s.key_wraps.push(GroupKeyWrapV2 {
+                member_id: MEMBER.to_string(),
+                sealed_key: "sealed-member".to_string(),
+            });
+        });
+    }
+
+    #[test]
+    fn accept_rejects_states_signed_by_non_creators() {
+        let actors = GroupActors::generate();
+        let local = actors.owner_signed();
+
+        let mut candidate_state = actors.state();
+        candidate_state.state_version = 4;
+        candidate_state.key_epoch = 3;
+        candidate_state.name = "Signed by a non-creator".to_string();
+
+        // 管理员公开以自己为 issuer 签发更高版本：结构合法，但无权签发
+        let admin_issuer = sign_group_state(&actors.admin, ADMIN, candidate_state.clone());
+        assert_eq!(validate_group_state_v2(&admin_issuer), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&local), &admin_issuer),
+            Err("candidate issuer is not the local creator")
+        );
+
+        // 普通成员同样不能签发
+        let member_issuer = sign_group_state(&actors.member, MEMBER, candidate_state.clone());
+        assert_eq!(validate_group_state_v2(&member_issuer), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&local), &member_issuer),
+            Err("candidate issuer is not the local creator")
+        );
+
+        // issuer 字段冒充 creator，但实际由管理员的密钥签名
+        let spoofed = sign_group_state(&actors.admin, OWNER, candidate_state);
+        assert_eq!(validate_group_state_v2(&spoofed), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&local), &spoofed),
+            Err("candidate issuer key does not match the local creator key")
+        );
+
+        // 管理员自封新群主：即使状态结构自洽，local creator 仍是 OWNER
+        let mut takeover_state = actors.state();
+        takeover_state.state_version = 4;
+        takeover_state.key_epoch = 3;
+        takeover_state.creator = ADMIN.to_string();
+        takeover_state.admins = vec![MEMBER.to_string()];
+        let takeover = sign_group_state(&actors.admin, ADMIN, takeover_state);
+        assert_eq!(validate_group_state_v2(&takeover), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&local), &takeover),
+            Err("candidate issuer is not the local creator")
+        );
+    }
+
+    #[test]
+    fn accept_requires_strictly_higher_version_and_non_decreasing_key_epoch() {
+        let actors = GroupActors::generate();
+        let local = owner_signed_at(&actors, 5, 2);
+
+        // 同版本、更低版本都拒绝
+        let same_version = owner_signed_at(&actors, 5, 2);
+        assert_eq!(
+            accept_group_state_after(Some(&local), &same_version),
+            Err("state version must strictly increase")
+        );
+        let lower_version = owner_signed_at(&actors, 4, 2);
+        assert_eq!(
+            accept_group_state_after(Some(&local), &lower_version),
+            Err("state version must strictly increase")
+        );
+
+        // 版本更高但 epoch 回退：拒绝
+        let lower_epoch = owner_signed_at(&actors, 6, 1);
+        assert_eq!(
+            accept_group_state_after(Some(&local), &lower_epoch),
+            Err("key epoch must not decrease")
+        );
+
+        // 同 epoch + 更高版本：非换钥的元数据更新允许；clock 回退不影响判定
+        let mut metadata_state = actors.state();
+        metadata_state.state_version = 6;
+        metadata_state.key_epoch = 2;
+        metadata_state.name = "Renamed without rotation".to_string();
+        metadata_state.clock = local.state.clock - 5_000;
+        let metadata_update = sign_group_state(&actors.owner, OWNER, metadata_state);
+        assert_eq!(validate_group_state_v2(&metadata_update), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&local), &metadata_update),
+            Ok(())
+        );
+
+        // 更高 epoch + 更高版本允许
+        let higher_epoch = owner_signed_at(&actors, 6, 3);
+        assert_eq!(
+            accept_group_state_after(Some(&local), &higher_epoch),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn accept_rejects_changed_existing_member_keys() {
+        let actors = GroupActors::generate();
+        let local = actors.owner_signed();
+
+        let new_admin = Identity::generate();
+        let mut admin_key_change = actors.state();
+        admin_key_change.state_version = 4;
+        admin_key_change.key_epoch = 3;
+        admin_key_change.v2_members.retain(|a| a.device_id != ADMIN);
+        admin_key_change
+            .v2_members
+            .push(sign_member_v2(&new_admin, ADMIN, 2, 3));
+        let admin_key_change = sign_group_state(&actors.owner, OWNER, admin_key_change);
+        assert_eq!(validate_group_state_v2(&admin_key_change), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&local), &admin_key_change),
+            Err("existing member public key changed")
+        );
+
+        let new_member = Identity::generate();
+        let mut member_key_change = actors.state();
+        member_key_change.state_version = 4;
+        member_key_change.key_epoch = 3;
+        member_key_change
+            .v2_members
+            .retain(|a| a.device_id != MEMBER);
+        member_key_change
+            .v2_members
+            .push(sign_member_v2(&new_member, MEMBER, 2, 3));
+        let member_key_change = sign_group_state(&actors.owner, OWNER, member_key_change);
+        assert_eq!(validate_group_state_v2(&member_key_change), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&local), &member_key_change),
+            Err("existing member public key changed")
+        );
+
+        // 连 creator 自己的旧成员密钥也不能在状态里换掉（换群主只能走转让）
+        let new_owner = Identity::generate();
+        let mut owner_key_change = actors.state();
+        owner_key_change.state_version = 4;
+        owner_key_change.key_epoch = 3;
+        owner_key_change.v2_members.retain(|a| a.device_id != OWNER);
+        owner_key_change
+            .v2_members
+            .push(sign_member_v2(&new_owner, OWNER, 2, 3));
+        let owner_key_change = sign_group_state(&actors.owner, OWNER, owner_key_change);
+        assert_eq!(validate_group_state_v2(&owner_key_change), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&local), &owner_key_change),
+            Err("existing member public key changed")
+        );
+    }
+
+    #[test]
+    fn accept_allows_reattestation_member_add_and_member_remove() {
+        let actors = GroupActors::generate();
+        let local = actors.owner_signed();
+
+        // 既有成员用同一公钥重新自签（version/features 变化）允许
+        let mut reattest = actors.state();
+        reattest.state_version = 4;
+        reattest.key_epoch = 2;
+        reattest.v2_members.retain(|a| a.device_id != ADMIN);
+        reattest
+            .v2_members
+            .push(sign_member_v2(&actors.admin, ADMIN, 3, 0b1111));
+        let reattest = sign_group_state(&actors.owner, OWNER, reattest);
+        assert_eq!(validate_group_state_v2(&reattest), Ok(()));
+        assert_eq!(accept_group_state_after(Some(&local), &reattest), Ok(()));
+
+        // 新成员带来全新密钥不受“既有成员密钥不变”约束
+        let newcomer = Identity::generate();
+        let mut added = actors.state();
+        added.state_version = 4;
+        added.key_epoch = 3;
+        added.members.push("newcomer-device".to_string());
+        added
+            .v2_members
+            .push(sign_member_v2(&newcomer, "newcomer-device", 1, 1));
+        let added = sign_group_state(&actors.owner, OWNER, added);
+        assert_eq!(validate_group_state_v2(&added), Ok(()));
+        assert_eq!(accept_group_state_after(Some(&local), &added), Ok(()));
+
+        // 移除成员（其 wrap 可缺席）允许
+        let mut removed = actors.state();
+        removed.state_version = 4;
+        removed.key_epoch = 3;
+        removed.members.retain(|m| m != MEMBER);
+        removed.v2_members.retain(|a| a.device_id != MEMBER);
+        let removed = sign_group_state(&actors.owner, OWNER, removed);
+        assert_eq!(validate_group_state_v2(&removed), Ok(()));
+        assert_eq!(accept_group_state_after(Some(&local), &removed), Ok(()));
+    }
+
+    #[test]
+    fn creator_transfer_is_signed_by_old_creator_and_only_new_creator_continues() {
+        let actors = GroupActors::generate();
+        let local = actors.owner_signed();
+
+        // 旧群主签发转让：state.creator 改为 ADMIN
+        let mut transfer_state = actors.state();
+        transfer_state.state_version = 4;
+        transfer_state.key_epoch = 3;
+        transfer_state.creator = ADMIN.to_string();
+        transfer_state.admins = vec![MEMBER.to_string()];
+        let transfer = sign_group_state(&actors.owner, OWNER, transfer_state);
+        assert_eq!(validate_group_state_v2(&transfer), Ok(()));
+        assert_eq!(
+            creator_ed25519_from_state(&transfer.state, ADMIN),
+            Some(actors.admin.ed25519_public_b64())
+        );
+        assert_eq!(accept_group_state_after(Some(&local), &transfer), Ok(()));
+
+        let mut next_state = actors.state();
+        next_state.state_version = 5;
+        next_state.key_epoch = 3;
+        next_state.creator = ADMIN.to_string();
+        next_state.admins = vec![MEMBER.to_string()];
+        next_state.name = "After transfer".to_string();
+
+        // 新群主签发 state_version+1：接受
+        let next = sign_group_state(&actors.admin, ADMIN, next_state.clone());
+        assert_eq!(validate_group_state_v2(&next), Ok(()));
+        assert_eq!(accept_group_state_after(Some(&transfer), &next), Ok(()));
+
+        // 旧群主继续签（即使状态字段仍写着新群主）：拒绝
+        let old_creator_continues = sign_group_state(&actors.owner, OWNER, next_state);
+        assert_eq!(validate_group_state_v2(&old_creator_continues), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&transfer), &old_creator_continues),
+            Err("candidate issuer is not the local creator")
+        );
+
+        // 旧群主试图把 creator 改回自己：同样拒绝
+        let mut reclaim_state = actors.state();
+        reclaim_state.state_version = 5;
+        reclaim_state.key_epoch = 3;
+        reclaim_state.creator = OWNER.to_string();
+        reclaim_state.admins = vec![ADMIN.to_string()];
+        let reclaim = sign_group_state(&actors.owner, OWNER, reclaim_state);
+        assert_eq!(validate_group_state_v2(&reclaim), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&transfer), &reclaim),
+            Err("candidate issuer is not the local creator")
+        );
+
+        // 新群主可以再签发一次转让，把 owner 交回旧群主
+        let mut return_state = actors.state();
+        return_state.state_version = 5;
+        return_state.key_epoch = 3;
+        return_state.creator = OWNER.to_string();
+        return_state.admins = vec![MEMBER.to_string()];
+        let returned = sign_group_state(&actors.admin, ADMIN, return_state);
+        assert_eq!(validate_group_state_v2(&returned), Ok(()));
+        assert_eq!(accept_group_state_after(Some(&transfer), &returned), Ok(()));
+    }
+
+    #[test]
+    fn accept_rejects_a_candidate_for_another_group() {
+        let actors = GroupActors::generate();
+        let local = actors.owner_signed();
+
+        let mut other_group_state = actors.state();
+        other_group_state.group_id = "group-2".to_string();
+        other_group_state.state_version = 4;
+        other_group_state.key_epoch = 3;
+        let other_group = sign_group_state(&actors.owner, OWNER, other_group_state);
+        assert_eq!(validate_group_state_v2(&other_group), Ok(()));
+        assert_eq!(
+            accept_group_state_after(Some(&local), &other_group),
+            Err("candidate group id differs from local state")
+        );
+    }
+
+    #[test]
+    fn bootstrap_accepts_only_structurally_valid_states() {
+        let actors = GroupActors::generate();
+        let valid = actors.owner_signed();
+        assert_eq!(accept_group_state_after(None, &valid), Ok(()));
+
+        let mut missing_attestation = actors.state();
+        missing_attestation
+            .v2_members
+            .retain(|a| a.device_id != MEMBER);
+        let missing_attestation = sign_group_state(&actors.owner, OWNER, missing_attestation);
+        assert_eq!(
+            accept_group_state_after(None, &missing_attestation),
+            Err("missing member attestation")
+        );
+
+        let mut bad_signature = valid.clone();
+        bad_signature.sig = "not base64!".to_string();
+        assert_eq!(
+            accept_group_state_after(None, &bad_signature),
+            Err("invalid group state signature")
+        );
+    }
+
+    #[test]
+    fn acceptance_validation_rejects_malformed_inputs_without_panicking() {
+        let actors = GroupActors::generate();
+        let valid = actors.owner_signed();
+        let long_b64 = "A".repeat(64);
+        for bad in ["", "not base64!", "AAAA", long_b64.as_str()] {
+            let mut env = valid.clone();
+            env.sig = bad.to_string();
+            assert_eq!(
+                validate_group_state_v2(&env),
+                Err("invalid group state signature"),
+                "bad state sig must be rejected: {bad}"
+            );
+            assert!(
+                accept_group_state_after(None, &env).is_err(),
+                "bootstrap must reject bad state sig: {bad}"
+            );
+        }
+
+        let mut bad_issuer_key = valid.clone();
+        bad_issuer_key.issuer_ed25519 = "not base64!".to_string();
+        assert_eq!(
+            validate_group_state_v2(&bad_issuer_key),
+            Err("invalid group state signature")
+        );
+
+        let mut bad_member_key = actors.state();
+        let target = bad_member_key
+            .v2_members
+            .iter_mut()
+            .find(|a| a.device_id == MEMBER)
+            .expect("member attestation");
+        target.ed25519_pubkey = "not base64!".to_string();
+        let bad_member_key = sign_group_state(&actors.owner, OWNER, bad_member_key);
+        assert_eq!(
+            validate_group_state_v2(&bad_member_key),
+            Err("invalid member attestation signature")
+        );
+
+        // 损坏的 local creator 证明必须失败关闭，不能 panic
+        let mut bad_local_state = actors.state();
+        let owner_target = bad_local_state
+            .v2_members
+            .iter_mut()
+            .find(|a| a.device_id == OWNER)
+            .expect("owner attestation");
+        owner_target.sig = "not base64!".to_string();
+        let bad_local = sign_group_state(&actors.owner, OWNER, bad_local_state);
+        let candidate = owner_signed_at(&actors, 4, 3);
+        assert_eq!(
+            accept_group_state_after(Some(&bad_local), &candidate),
+            Err("local creator attestation is invalid")
+        );
+        assert_eq!(creator_ed25519_from_state(&bad_local.state, OWNER), None);
     }
 }
