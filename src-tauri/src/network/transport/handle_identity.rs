@@ -78,8 +78,9 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
             // `keys_verified: false` ⇒ 只靠握手处打标，第一次连上的好友整个会话都绑不上
             // 身份锚点（表现为安全码算不出、公网中继永不准入 —— 且没有任何报错）。
             mark_peer_keys_verified(state, &device_id, &hello_x, &hello_e);
-            // v2 成员能力证明：Hello 已认证（TCP 入站/出站拨号、BLE 建链均先验签），
-            // 这里只做证明自身的绑定与自签名校验；无效只记日志忽略，不拒绝链路。
+            // v2 成员能力证明：Hello 已认证（TCP 入站/出站拨号、BLE 建链均先验签），且本分支
+            // 已先 upsert_peer + mark 把本地 peer 条目置为已验签；helper 还要求 ed25519 与
+            // 已验签条目一致。任何不合法/未验签/冲突都只记日志忽略，不拒绝链路。
             remember_peer_v2_attestation(
                 state,
                 &device_id,

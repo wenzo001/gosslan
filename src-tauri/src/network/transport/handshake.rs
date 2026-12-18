@@ -119,9 +119,12 @@ pub(crate) fn verify_hello(
 /// 记录对端在**已验签 Hello** 里携带的可选 v2 成员能力证明。
 ///
 /// 调用方必须先完成 Hello 身份认证（`verify_hello`，或已认证链路上的 `handle_identity`）；
-/// 这里只校验证明自身：`v2_attestation_matches_identity` 已同时检查 `device_id`、Ed25519
-/// 公钥绑定与自签名（内部调用 `verify_member_v2_attestation`，不再重复验）。
-/// 不合法/不匹配 ⇒ 记一条 `code=V2_ATTESTATION_REJECTED` 警告后忽略，**不拒绝 Hello、不写库**；
+/// 并在 `upsert_peer` + `mark_peer_keys_verified` 之后调用。这里校验证明自身：
+/// `v2_attestation_matches_identity` 已同时检查 `device_id`、Ed25519 公钥绑定与自签名
+/// （内部调用 `verify_member_v2_attestation`，不再重复验）。落库前还要求本地 `peers` 条目
+/// 存在、`keys_verified == true` 且 ed25519 与本次 Hello 一致（[`v2_attestation_peer_binding_ok`]）。
+/// 证明不合法/不匹配 ⇒ `code=V2_ATTESTATION_REJECTED`；本地身份未验签/公钥冲突 ⇒
+/// `code=V2_ATTESTATION_PEER_UNVERIFIED`；两者都只记警告并忽略，**不拒绝 Hello、不写库**。
 /// 合法 ⇒ 先读旧值，相同则跳过写入，不同才落库；落库失败只记
 /// `code=V2_ATTESTATION_WRITE_FAILED`，同样不影响链路。
 ///
@@ -141,6 +144,22 @@ fn remember_peer_v2_attestation(
             "transport",
             format!(
                 "code=V2_ATTESTATION_REJECTED peer={device_id} —— v2 成员能力证明与 Hello 身份不符或自签名无效，忽略（不影响链路）"
+            ),
+        );
+        return;
+    }
+    // 本地 peer 条目必须已验签且 ed25519 与本次 Hello 一致（与 verify_hello 同一把尺子）。
+    // 已认证链路上的后续 Hello 若携带冲突公钥，`upsert_peer` 会保留旧条目且
+    // `mark_peer_keys_verified` 不会升级 ⇒ 这里拒绝把证明绑到冲突密钥上。
+    let peer_binding_ok = {
+        let peers = state.peers.lock().unwrap_or_else(|e| e.into_inner());
+        v2_attestation_peer_binding_ok(peers.get(device_id), ed25519_pubkey)
+    };
+    if !peer_binding_ok {
+        state.logger.warn(
+            "transport",
+            format!(
+                "code=V2_ATTESTATION_PEER_UNVERIFIED peer={device_id} —— 本地 peer 条目缺失/未验签或 ed25519 与已验签身份不符，不落库（不影响链路）"
             ),
         );
         return;
@@ -176,6 +195,14 @@ fn remember_peer_v2_attestation(
 fn bound_ed25519_from_peer(peer: Option<&Peer>) -> Option<String> {
     peer.filter(|p| p.keys_verified)
         .and_then(|p| p.ed25519_pubkey.clone())
+}
+
+/// v2 成员能力证明的落库前置：本地 `peers` 条目必须已验签，且其 ed25519 与本次 Hello 一致。
+///
+/// 复用 [`bound_ed25519_from_peer`]（与 `verify_hello` 同一把尺子）：未验签的 announce 条目、
+/// 缺失条目，以及后续 Hello 携带的冲突公钥都不算已验签身份。
+fn v2_attestation_peer_binding_ok(peer: Option<&Peer>, hello_ed25519_pubkey: &str) -> bool {
+    bound_ed25519_from_peer(peer).as_deref() == Some(hello_ed25519_pubkey)
 }
 
 /// Gossip 锚点：与 [`bound_ed25519_from_peer`] **同一把尺子** —— 只认验签过的条目。

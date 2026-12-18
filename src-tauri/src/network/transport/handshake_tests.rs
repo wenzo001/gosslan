@@ -344,6 +344,32 @@
         assert_eq!(bound_ed25519_from_peer(None), None);
     }
 
+    /// v2 成员能力证明的落库前置：本地 peer 条目必须已验签，且其 ed25519 与本次 Hello 一致。
+    ///
+    /// 后续 Hello 在已认证链路上携带冲突公钥时，`upsert_peer` 会保留旧条目、
+    /// `mark_peer_keys_verified` 不会升级；这道闸保证证明不会绑到冲突密钥上。
+    #[test]
+    fn v2_attestation_requires_verified_peer_entry_with_matching_ed25519() {
+        let hello_key = "ed-hello";
+        let conflicting_key = "ed-conflicting";
+        assert!(
+            v2_attestation_peer_binding_ok(Some(&peer_with(hello_key, true)), hello_key),
+            "已验签且 ed25519 与本次 Hello 一致的 peer 条目必须允许落库"
+        );
+        assert!(
+            !v2_attestation_peer_binding_ok(Some(&peer_with(hello_key, false)), hello_key),
+            "未验签的 peer 条目（只来自 announce 广播）不得作为已验签身份落库"
+        );
+        assert!(
+            !v2_attestation_peer_binding_ok(Some(&peer_with(conflicting_key, true)), hello_key),
+            "已验签条目但 ed25519 与本次 Hello 不一致（冲突公钥）不得落库"
+        );
+        assert!(
+            !v2_attestation_peer_binding_ok(None, hello_key),
+            "本地没有 peer 条目（upsert 未登记/被拒）不得落库"
+        );
+    }
+
     /// Gossip 侧信任锚回归（2026-09-19 审计 P0#3）：
     /// peers 是内存态，重启后为空 —— 已在 friends 册的 id 不允许任何 kind 的 TOFU。
     #[test]
