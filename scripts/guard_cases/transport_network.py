@@ -459,8 +459,8 @@ CASES: list[Case] = [
             ),
             (
                 "            mark_peer_keys_verified(state, &device_id, &hello_x, &hello_e);\n"
-                "            // 对齐单聊逻辑时钟",
-                "            // 对齐单聊逻辑时钟",
+                "            // v2 成员能力证明：Hello 已认证（TCP 入站/出站拨号、BLE 建链均先验签），且本分支\n",
+                "            // v2 成员能力证明：Hello 已认证（TCP 入站/出站拨号、BLE 建链均先验签），且本分支\n",
             ),
         ],
         cmd=cargo("test", "--lib", "friend_identity_anchor_has_one_binding_rule"),

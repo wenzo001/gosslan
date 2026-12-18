@@ -486,6 +486,67 @@
         );
     }
 
+    /// **v2 成员能力证明的接线与次序**（2026-12-18 Task 3 review）：
+    /// ① `handle_identity` 的 Hello 臂必须 `upsert_peer` → `mark_peer_keys_verified` →
+    ///    `remember_peer_v2_attestation(..., &hello_e, v2_attestation.as_ref())`，且只调一次；
+    /// ② helper 必须先过 `v2_attestation_matches_identity` 与 `v2_attestation_peer_binding_ok`，
+    ///    再把 `set_peer_v2_attestation` 落到库。
+    ///
+    /// 为什么钉源码：顺序/传参是纯接线语义，而 `AppState` 单测造不出来 ⇒ 删掉 helper 调用或把
+    /// 落库挪到闸之前，行为测试仍可能全绿（写库只是静默不发生），但 v2 证明会绕过身份或未验签
+    /// peer 被持久化。每条 `.expect` 都是非空转锚点：锚点消失就 panic，而不是静默通过。
+    #[test]
+    fn v2_attestation_wiring_and_ordering_are_pinned() {
+        let src = crate::network::transport_src_for_guards();
+
+        // ① handle_identity 的 Hello 臂：先 upsert + 打标，再带着已验签的 &hello_e 调 helper。
+        let hello = rust_fn_body(&src, "async fn handle_identity_and_friend_messages(");
+        let hello_flat = code_flat(&hello);
+        let upsert_at = hello_flat
+            .find("upsert_peer(state,&device_id,")
+            .expect("Hello 臂的 upsert_peer 锚点不见了 ⇒ 接线守卫要跟着改");
+        let mark_at = hello_flat
+            .find("mark_peer_keys_verified(state,&device_id,&hello_x,&hello_e)")
+            .expect("Hello 臂的 mark_peer_keys_verified 锚点不见了 ⇒ 接线守卫要跟着改");
+        let remember_at = hello_flat
+            .find("remember_peer_v2_attestation(state,&device_id,&hello_e,v2_attestation.as_ref(),)")
+            .expect("Hello 臂必须用 &hello_e 与 v2_attestation.as_ref() 调 remember_peer_v2_attestation ⇒ 锚点不见了");
+        assert!(
+            upsert_at < mark_at,
+            "打标必须排在 upsert_peer 之后（否则条目不存在时 mark 是空操作）"
+        );
+        assert!(
+            mark_at < remember_at,
+            "v2 证明落库必须排在 mark_peer_keys_verified 之后：证明只能绑定到刚验签的身份"
+        );
+        assert_eq!(
+            hello_flat.matches("remember_peer_v2_attestation(").count(),
+            1,
+            "Hello 臂只许有一个 v2 证明落库调用点（重复调用会绕过单一入口）"
+        );
+
+        // ② helper 内部：身份/自签闸 + 已验签 peer 绑定闸都必须在写库之前。
+        let helper = rust_fn_body(&src, "fn remember_peer_v2_attestation(");
+        let helper_flat = code_flat(&helper);
+        let identity_at = helper_flat
+            .find("v2_attestation_matches_identity(")
+            .expect("helper 必须调用 v2_attestation_matches_identity（锚点不见了）");
+        let peer_at = helper_flat
+            .find("v2_attestation_peer_binding_ok(")
+            .expect("helper 必须调用 v2_attestation_peer_binding_ok（锚点不见了）");
+        let set_at = helper_flat
+            .find("set_peer_v2_attestation(")
+            .expect("helper 必须调用 set_peer_v2_attestation（锚点不见了）");
+        assert!(
+            identity_at < set_at,
+            "v2_attestation_matches_identity 必须排在 set_peer_v2_attestation 之前"
+        );
+        assert!(
+            peer_at < set_at,
+            "v2_attestation_peer_binding_ok 必须排在 set_peer_v2_attestation 之前（未验签/冲突 key 不得落库）"
+        );
+    }
+
     /// 真机链路：对方重装后公钥变了 → 我们的身份表只补空、不覆盖（INV-P11）→
     /// 用户按提示删好友重新加，`friends` 表那行没了，但 `verify_hello` 还会回落到
     /// **内存 `peers` 表**里广播学来的旧公钥 ⇒ Hello 一直被硬拒 ⇒ 消息与好友申请都进不来，
