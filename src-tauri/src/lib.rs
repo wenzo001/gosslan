@@ -40,6 +40,8 @@ mod device_auth;
 /// 用户可导出的脱敏诊断包（`logs/` 里那三份文件 → 纯文本），见该文件模块注释。
 mod diagnostics;
 pub mod discovery;
+/// E2EE v2 群状态模型：纯协议类型与域分离签名/校验（尚未接线网络、数据库或 UI）。
+pub mod e2ee_v2;
 /// 跨 FFI 的错误码（INV-P16 窄口）：与前端 `utils/errors.ts` 的 CODE_RULES 双向对账。
 pub mod error_codes;
 /// 启动时只读采集**系统级**异常窗口（Windows 事件日志 / macOS 崩溃报告），写独立有界文件。
