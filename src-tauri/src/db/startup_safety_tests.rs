@@ -686,6 +686,45 @@ fn gossip_first_membership_keeps_the_declared_creator() {
     assert_eq!(group.name, "群名");
 }
 
+/// 非管理员不能把陌生人加进已知群的成员表。
+///
+/// 已知群 + 发送者不是管理者时，Gossip 快照仍算合法消息（`applied` 只表示消息继续处理），
+/// 但不得写成员表 —— 旧实现即便 `authoritative_members=false` 也会走 `INSERT OR IGNORE`
+/// 把 `stranger` 加进来。
+#[test]
+fn gossip_non_manager_cannot_grow_a_known_groups_member_list() {
+    let conn = db();
+    let members = vec!["owner".to_string(), "me".to_string(), "member".to_string()];
+    create_group(&conn, "g1", "群名", "owner", &members).unwrap();
+    let before = get_group(&conn, "g1").unwrap();
+    let outcome = apply_group_gossip_snapshot(
+        &conn,
+        "g1",
+        "member",
+        "owner",
+        "群名",
+        &[
+            "owner".into(),
+            "me".into(),
+            "member".into(),
+            "stranger".into(),
+        ],
+        false,
+    )
+    .unwrap();
+    assert!(outcome.applied, "合法 Gossip 消息仍要继续处理");
+    let after = get_group(&conn, "g1").unwrap();
+    assert_eq!(
+        after.members, before.members,
+        "非管理员不得改变已知群的成员表"
+    );
+    assert!(
+        !after.members.iter().any(|m| m == "stranger"),
+        "陌生人不许被加进已知群：{:?}",
+        after.members
+    );
+}
+
 #[test]
 fn gossip_group_snapshot_is_atomic_for_members_and_group_row() {
     let conn = db();

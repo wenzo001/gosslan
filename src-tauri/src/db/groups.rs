@@ -503,6 +503,14 @@ pub fn apply_group_gossip_snapshot(
             first_membership,
         });
     }
+    // 已知群里的非管理者：`applied: true` 只表示这是合法消息、继续后续处理，
+    // 不是允许改动成员表；这里直接返回、不落任何写。未知群首发现与管理者路径不受影响。
+    if known.is_some() && !is_manager {
+        return Ok(GroupSnapshotOutcome {
+            applied: true,
+            first_membership: false,
+        });
+    }
     let is_owner = known
         .as_ref()
         .map_or(sender_id == declared_creator, |group| {
