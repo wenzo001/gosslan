@@ -112,6 +112,9 @@ mod tests {
             "\n",
             include_str!("db/groups.rs"),
             "\n",
+            // 2026-12-18：v2 群状态存储分册由 db.rs include!，这里必须同步登记。
+            include_str!("db/group_state_v2.rs"),
+            "\n",
             include_str!("db/message_lifecycle.rs"),
             "\n",
             include_str!("db/messages.rs"),
