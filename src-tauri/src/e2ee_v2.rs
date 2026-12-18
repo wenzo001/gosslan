@@ -356,16 +356,19 @@ pub fn accept_group_state_after(
 
 /// 群主侧纯构建器：由当前 [`Group`] 与成员 v2 自签证明构造下一份群状态封套。
 ///
-/// - 只有群主能构建：`group.creator` 必须等于 `issuer`；
+/// - 只有群主能构建：`group.creator` 必须等于 `issuer`，且 `identity` 的 Ed25519 公钥必须
+///   等于 creator 成员那条已验签证明里的 `ed25519_pubkey`（仅自称 `issuer` 不够）；
 /// - 版本：本地无已接受状态时 `state_version = 1`、`key_epoch = 0`；否则版本严格 +1、
 ///   `key_epoch` 沿用本地已接受状态。本计划不换钥，因此 `key_wraps` 恒为空；
 /// - 名册：`name` / `creator` / `admins` / `members` 全部克隆自当前 `Group`，不自行增删；
 /// - 证明：`attestations` 必须对当前每个成员**恰有一条**、且仅包含成员、无重复、每条都经
 ///   [`verify_member_v2_attestation`] 验签；缺失/多余/重复/伪造一律返回 `Err`；
 /// - 最终封套还必须通过 [`validate_group_state_v2`]（如空成员、空群 id、群主被列为管理员
-///   等结构问题同样返回 `Err`）。
+///   等结构问题同样返回 `Err`）；若给了 `local`，还必须能接在它后面
+///   （[`accept_group_state_after`] 校验通过），否则返回 `Err`。
 ///
-/// `identity` 只用于签名；本函数不读写数据库、不发网络帧，也不修改入参，不 panic。
+/// `identity` 用于签名，且必须与 creator 成员的有效自签证明公钥一致；本函数不读写数据库、
+/// 不发网络帧，也不修改入参，不 panic。
 pub fn build_owner_group_state_v2(
     identity: &Identity,
     issuer: &str,
@@ -406,6 +409,21 @@ pub fn build_owner_group_state_v2(
             return Err("missing member attestation");
         }
     }
+    if group.members.is_empty() {
+        return Err("group has no members");
+    }
+    if !group.members.iter().any(|member| member == &group.creator) {
+        return Err("creator is not a member");
+    }
+    // 只有 issuer 标签自称群主不够：签名身份必须就是 creator 那条已验签证明里的公钥。
+    // `attestations` 已确认每个 device_id 恰一条且验签通过，所以这里拿到的是唯一可信的那条。
+    let creator_attestation = attestations
+        .iter()
+        .find(|attestation| attestation.device_id == group.creator)
+        .ok_or("missing creator attestation")?;
+    if identity.ed25519_public_b64() != creator_attestation.ed25519_pubkey {
+        return Err("identity key does not match the creator attestation key");
+    }
 
     let state_version = match local {
         Some(local) => local
@@ -430,6 +448,9 @@ pub fn build_owner_group_state_v2(
     };
     let envelope = sign_group_state(identity, issuer, state);
     validate_group_state_v2(&envelope)?;
+    if let Some(local) = local {
+        accept_group_state_after(Some(local), &envelope)?;
+    }
     Ok(envelope)
 }
 
@@ -1514,6 +1535,103 @@ mod tests {
                 .unwrap_err(),
             "issuer is not the group creator"
         );
+    }
+
+    #[test]
+    fn build_owner_group_state_v2_rejects_non_creator_identity_even_with_owner_issuer_label() {
+        let (actors, group, attestations) = builder_fixture();
+        let local = actors.owner_signed();
+        let wrong_key_message = "identity key does not match the creator attestation key";
+
+        // 仅把 issuer 写成 OWNER 不够：管理员/普通成员的身份不能签出群主状态。
+        assert_eq!(
+            build_owner_group_state_v2(&actors.admin, OWNER, &group, None, &attestations, 1)
+                .unwrap_err(),
+            wrong_key_message
+        );
+        assert_eq!(
+            build_owner_group_state_v2(
+                &actors.admin,
+                OWNER,
+                &group,
+                Some(&local),
+                &attestations,
+                1,
+            )
+            .unwrap_err(),
+            wrong_key_message
+        );
+        assert_eq!(
+            build_owner_group_state_v2(&actors.member, OWNER, &group, None, &attestations, 1)
+                .unwrap_err(),
+            wrong_key_message
+        );
+
+        // 阳性对照：真正的群主身份 + 同一组输入在无/有 local 时都仍然成功。
+        let valid_first =
+            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, &attestations, 1)
+                .expect("real creator identity must still build without local state");
+        assert_eq!(
+            valid_first.issuer_ed25519,
+            actors.owner.ed25519_public_b64()
+        );
+        assert_eq!(validate_group_state_v2(&valid_first), Ok(()));
+        let valid_next = build_owner_group_state_v2(
+            &actors.owner,
+            OWNER,
+            &group,
+            Some(&local),
+            &attestations,
+            1,
+        )
+        .expect("real creator identity must still build the next state");
+        assert_eq!(valid_next.issuer_ed25519, actors.owner.ed25519_public_b64());
+        assert_eq!(validate_group_state_v2(&valid_next), Ok(()));
+        assert_eq!(accept_group_state_after(Some(&local), &valid_next), Ok(()));
+    }
+
+    #[test]
+    fn build_owner_group_state_v2_rejects_next_state_that_local_acceptance_would_reject() {
+        let (actors, group, attestations) = builder_fixture();
+        let local = actors.owner_signed();
+
+        // 同一成员被重新用另一把密钥自签（证明本身有效、名册不变）：结构校验过得去，
+        // 但本地已接受状态记得旧公钥 ⇒ `accept_group_state_after` 必须拒绝，构建器不能签出它。
+        let rotated_identity = Identity::generate();
+        let mut rotated_attestations = attestations.clone();
+        let target = rotated_attestations
+            .iter_mut()
+            .find(|a| a.device_id == MEMBER)
+            .expect("member attestation");
+        *target = sign_member_v2(&rotated_identity, MEMBER, MEMBER_V2_VERSION, 0);
+        assert!(verify_member_v2_attestation(target));
+        assert_ne!(target.ed25519_pubkey, actors.member.ed25519_public_b64());
+
+        assert_eq!(
+            build_owner_group_state_v2(
+                &actors.owner,
+                OWNER,
+                &group,
+                Some(&local),
+                &rotated_attestations,
+                1,
+            )
+            .unwrap_err(),
+            "existing member public key changed"
+        );
+
+        // 阳性对照：没有本地状态时这只是结构自洽的首次锚点，构建器可以签（拒绝来自
+        // `accept_group_state_after` 的本地续接检查，而不是成员证明验签失败）。
+        let first = build_owner_group_state_v2(
+            &actors.owner,
+            OWNER,
+            &group,
+            None,
+            &rotated_attestations,
+            1,
+        )
+        .expect("structurally valid first state with re-attested member key");
+        assert_eq!(validate_group_state_v2(&first), Ok(()));
     }
 
     #[test]

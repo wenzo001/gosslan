@@ -1138,22 +1138,25 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
 /// 群主侧构建器是纯函数：只签名与校验，不落库/不发送；本计划也**不自动调用**它。
 ///
 /// 守卫两半：函数体内无 IO/发送/await（且版本递增走 `checked_add` 不 panic），
-/// 同时 `commands/groups.rs` 与 transport 生产码里没有调用点 —— 计划明确「发送留到下一计划」，
+/// 同时全部 commands 分册、db 分册与 transport 生产码里没有调用点 —— 计划明确「发送留到下一计划」，
 /// 防止顺手把它接进用户动作或收包路径。下一计划接线时需同时更新本条（这是有意的）。
 #[test]
 fn group_state_v2_builder_is_pure_and_not_yet_invoked_by_commands_or_transport() {
     let e2ee = include_str!("e2ee_v2.rs");
     let body = rust_fn_body(e2ee, "pub fn build_owner_group_state_v2(");
+    let body_flat = code_flat(&body);
     for required in [
         "verify_member_v2_attestation(",
         "sign_group_state(",
         "validate_group_state_v2(&envelope)",
+        "accept_group_state_after(Some(local),&envelope)",
+        "identity.ed25519_public_b64()!=creator_attestation.ed25519_pubkey",
         "checked_add(1)",
-        "key_wraps: Vec::new()",
+        "key_wraps:Vec::new()",
     ] {
         assert!(
-            body.contains(required),
-            "build_owner_group_state_v2 缺少必需步骤 `{required}` ⇒ 构建器可能跳过验签/校验/版本/空封装约束"
+            body_flat.contains(required),
+            "build_owner_group_state_v2 缺少必需步骤 `{required}` ⇒ 构建器可能跳过验签/群主公钥绑定/本地续接/版本/空封装约束"
         );
     }
     for forbidden in [
@@ -1172,15 +1175,20 @@ fn group_state_v2_builder_is_pure_and_not_yet_invoked_by_commands_or_transport()
         );
     }
 
-    let commands = code_flat(include_str!("commands/groups.rs"));
+    let commands = code_flat(all_commands_src());
     assert!(
         !commands.contains("build_owner_group_state_v2("),
-        "本计划不把构建器接进群命令/用户动作（发送是下一计划）"
+        "本计划不把构建器接进任何命令/用户动作（发送是下一计划；扫描 all_commands_src）"
+    );
+    let db = code_flat(all_db_src());
+    assert!(
+        !db.contains("build_owner_group_state_v2("),
+        "本计划不让 db 分册自动调用构建器（发送是下一计划；扫描 all_db_src）"
     );
     let transport = code_flat(&crate::network::transport_src_for_guards());
     assert!(
         !transport.contains("build_owner_group_state_v2("),
-        "本计划不自动构建或发送群状态（发送是下一计划）"
+        "本计划不自动构建或发送群状态（发送是下一计划；扫描 transport 全集）"
     );
 }
 

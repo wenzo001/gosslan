@@ -3159,8 +3159,9 @@ pub enum Message {
     /// 加法扩展：老端不认识 `type = "group_state_v2"` ⇒ 整帧降级成 `Message::Unknown`
     /// （忽略这一条、不断链、不重投）。`envelope` 自带签发者、签发者 Ed25519 公钥与签名，
     /// 接收方必须先用 `validate_group_state_v2` / `accept_group_state_v2` 校验通过，才可
-    /// 改变任何本地群状态；仅收到本帧不代表接受。本计划只定协议与分发口径，接收处理在
-    /// 后续任务接入。
+    /// 改变任何本地群状态；仅收到本帧不代表接受。接收端在群族处理臂 `handle_group_messages`
+    /// 中先要求直接发送方 `peer_id == envelope.issuer`，再交 `db::accept_group_state_v2`
+    /// 校验并接受（本阶段不中继、不换钥、也不改 `groups` 表）。
     GroupStateV2 {
         /// 已签名、待接收方校验的 v2 群状态封套（模型定义与 `e2ee_v2` 共用一份）。
         envelope: crate::e2ee_v2::GroupStateEnvelopeV2,
