@@ -419,6 +419,60 @@ async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], k
     }
 }
 
+/// 为群轮换出一把新群密钥，并只发给**当前成员表**里的剩余成员。
+///
+/// 这条路径由「移人」（`group_remove_member`）与「管理者收到退群通知」
+/// （`handle_group_member_left`）共用：两处各留一份换钥逻辑时，只修一条就会漏另一条，
+/// 漏掉的那条路上旧密钥还能解开换钥后的群消息。
+/// 调用方**必须先完成成员移除**：这里读到的 `group.members` 就是收新钥的人，
+/// 离开者还在名单里的话等于把新钥也发给了他。
+///
+/// 既有的处置口径保持不变：写库失败仍留痕后继续更新内存并重发、读成员表失败仍留痕后
+/// 按空名单继续（`group_remove_member` 不因此把整次移除判失败）。返回 `Err` 只用于让
+/// 调用方补一条具名日志，`group_remove_member` 忽略它即与抽取前的外部可见行为一致。
+pub(crate) async fn rotate_group_key_for_remaining(
+    s: &AppState,
+    group_id: &str,
+) -> Result<(), String> {
+    // 轮换群密钥：离开者失去解密能力
+    let key = crypto::random_key();
+    let mut rotate_error: Option<String> = None;
+    {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = db::set_setting(&dbc, &format!("gk:{group_id}"), &STANDARD.encode(key)) {
+            rotate_error = Some(e.to_string());
+            crate::logging::log_write_failure(&s.logger, "set_setting", e);
+        }
+        s.group_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(group_id.to_string(), key);
+    }
+    let remaining = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        // 同上加人那一处（只留痕）：折成空 ⇒ 移除之后**留在群里的成员**收不到这一次重发的密钥，
+        // 而离开的人已经收到 `GroupMemberRemoved` / 已退出 ⇒ 两边都不动，只有日志能说明为什么。
+        match db::get_group_checked(&dbc, group_id) {
+            Ok(Some(g)) => g.members,
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                if crate::logging::log_throttled("gk_after_remove_read_failed", 300_000) {
+                    s.logger.warn(
+                        "group",
+                        format!("code=GROUP_MEMBERS_AFTER_REMOVE_READ_FAILED group={group_id} 成员表读不出来 ⇒ 剩余成员没收到重发密钥：{e}"),
+                    );
+                }
+                if rotate_error.is_none() {
+                    rotate_error = Some(format!("读取剩余成员失败：{e}"));
+                }
+                Vec::new()
+            }
+        }
+    };
+    resend_group_key_to(s, group_id, &remaining, key).await;
+    rotate_error.map_or(Ok(()), Err)
+}
+
 /// 加人入群：仅创建者。本地落成员后，用**当前**群密钥重发给全体成员（含新成员）。
 ///
 /// ⚠️ 这里刻意**不轮换**群密钥：
@@ -426,7 +480,7 @@ async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], k
 /// - `handle_group_key` 只接受**群主**分发的密钥（防止成员伪造密钥劫持群聊），
 ///   所以一旦轮换，新密钥就只存在于群主本机。群主一旦离线，其他成员永远拿不到，
 ///   整群消息都无法解密。不轮换则密钥始终是全体成员都持有的那一个，与群主是否在线无关。
-/// - 轮换只在「移除成员」时做（撤销被移除者的解密能力），那个时机群主必然在线。
+/// - 轮换只在「移除成员」或管理者收到退群通知时做（撤销离开者的解密能力）。
 #[tauri::command(async)]
 pub async fn group_add_member(
     state: State<'_, Arc<AppState>>,
@@ -553,18 +607,11 @@ pub async fn group_remove_member(
             );
         }
     }
-    // 轮换群密钥：被移除者失去解密能力
-    let key = crypto::random_key();
-    {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = db::set_setting(&dbc, &format!("gk:{group_id}"), &STANDARD.encode(key)) {
-            crate::logging::log_write_failure(&s.logger, "set_setting", e);
-        }
-        s.group_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(group_id.clone(), key);
-    }
+    // 轮换群密钥：被移除者失去解密能力。与管理者收到退群通知共用同一条路径；
+    // 失败时 helper 已留过具体日志，这里沿用原来的处置：不把整次移除判失败。
+    let _ = rotate_group_key_for_remaining(s, &group_id).await;
+    // 下面是 ② 通知其余成员要用的「移除之后」成员表：换钥重发由 helper 自己再读一次，
+    // 这里沿用原代码的读法与处置（读失败只留痕、按空名单继续），不改变移人命令的行为。
     let remaining = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         // 同上加人那一处（只留痕）：折成空 ⇒ 移除之后**留在群里的成员**收不到这一次重发的密钥，
@@ -583,7 +630,6 @@ pub async fn group_remove_member(
             }
         }
     };
-    resend_group_key_to(s, &group_id, &remaining, key).await;
     let removed_msg = Message::GroupMemberRemoved {
         group_id: group_id.clone(),
         from: s.device_id.clone(),

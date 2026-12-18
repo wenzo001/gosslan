@@ -899,6 +899,77 @@ fn pending_recall_replay_is_wired_to_rejection_transfer_target_and_startup() {
     );
 }
 
+/// 退群换钥必须和「移人换钥」走**同一条路径**（E2EE v2 群权限 Plan 1 / Task 2）。
+///
+/// 两条入口各留一份换钥逻辑时，只修其中一条是最容易出现的形状：`group_remove_member`（踢人）
+/// 与 `handle_group_member_left`（主动退群）漏掉任何一条，那条路径上的人还拿着旧密钥，
+/// 换钥后的群消息照样能解开。这里钉**接线**（行为半边是纯函数真值表
+/// `member_left_rotates_only_when_changed_and_local_is_manager`）：
+/// - 退群处理必须先经 `member_left_should_rotate` 门控，再调共用助手 `rotate_group_key_for_remaining`；
+/// - 换钥必须发生在把离开者从成员表移除**之后**（否则他仍在收钥名单里，换钥等于白换）；
+/// - 移人命令也必须走同一个助手，不是自己再留一份换钥代码。
+/// 两处调用各自断言，`assert` 不会因为「两个都没写」而通过。
+#[test]
+fn member_left_and_member_removed_share_one_rotation_path() {
+    let membership = include_str!("network/transport/group_membership.rs");
+    let left = rust_fn_body(membership, "async fn handle_group_member_left(");
+    let left_flat = code_flat(&left);
+    let predicate = left.find("member_left_should_rotate(").unwrap_or_else(|| {
+        panic!(
+            "handle_group_member_left 没有调用 member_left_should_rotate ⇒ 普通成员收到退群通知也会换钥 / 管理者收到通知后不换钥"
+        )
+    });
+    let left_rotate = left.find("rotate_group_key_for_remaining(").unwrap_or_else(|| {
+        panic!(
+            "handle_group_member_left 没有调用 rotate_group_key_for_remaining ⇒ 管理者收到退群通知后群密钥仍是旧的，退群者还能解开新消息"
+        )
+    });
+    let left_remove = left
+        .find("db::remove_group_member(")
+        .expect("handle_group_member_left 不再移除成员表 ⇒ 本判据的成员变更锚点要跟着改");
+    assert!(
+        left_remove < left_rotate,
+        "handle_group_member_left 先换钥后移除成员（移除 {left_remove} / 换钥 {left_rotate}）⇒ 退群者还在收钥名单里"
+    );
+    assert!(
+        predicate < left_rotate,
+        "handle_group_member_left 先把钥匙换了再判 member_left_should_rotate（判定 {predicate} / 换钥 {left_rotate}）⇒ 门控形同虚设"
+    );
+    let gate = left_flat
+        .find("ifmember_left_should_rotate(changed,local_is_manager){")
+        .expect("换钥必须由 `if member_left_should_rotate(changed, local_is_manager)` 直接门控");
+    let rotate_flat = left_flat
+        .find("rotate_group_key_for_remaining(")
+        .expect("handle_group_member_left 缺 rotate_group_key_for_remaining 调用");
+    let depth: i32 = left_flat[gate..rotate_flat]
+        .chars()
+        .map(|c| match c {
+            '{' => 1,
+            '}' => -1,
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        depth >= 1,
+        "rotate_group_key_for_remaining 必须落在 member_left_should_rotate 的 if 块里（当前括号深度 {depth}）⇒ 判定结果没门控换钥"
+    );
+
+    let commands = include_str!("commands/groups.rs");
+    let removed = rust_fn_body(commands, "pub async fn group_remove_member(");
+    let removed_rotate = removed.find("rotate_group_key_for_remaining(").unwrap_or_else(|| {
+        panic!(
+            "group_remove_member 没有走共用换钥助手 ⇒ 移人与退群各有一份换钥逻辑（只修一条路会漏另一条）"
+        )
+    });
+    let removed_member = removed
+        .find("db::remove_group_member(")
+        .expect("group_remove_member 不再移除成员表 ⇒ 本判据的成员变更锚点要跟着改");
+    assert!(
+        removed_member < removed_rotate,
+        "group_remove_member 先换钥后移除目标（移除 {removed_member} / 换钥 {removed_rotate}）⇒ 被移除者也收到新钥"
+    );
+}
+
 #[test]
 fn group_snapshots_use_one_transaction_and_emit_only_after_success() {
     let src = crate::network::transport_src_for_guards();
