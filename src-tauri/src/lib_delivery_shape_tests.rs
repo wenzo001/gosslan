@@ -908,6 +908,7 @@ fn pending_recall_replay_is_wired_to_rejection_transfer_target_and_startup() {
 /// - 退群处理必须先经 `member_left_should_rotate` 门控，再调共用助手 `rotate_group_key_for_remaining`；
 /// - 换钥必须发生在把离开者从成员表移除**之后**（否则他仍在收钥名单里，换钥等于白换）；
 /// - 移人命令也必须走同一个助手，不是自己再留一份换钥代码。
+///
 /// 两处调用各自断言，`assert` 不会因为「两个都没写」而通过。
 #[test]
 fn member_left_and_member_removed_share_one_rotation_path() {

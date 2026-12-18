@@ -199,6 +199,7 @@ mod member_left_tests {
     /// 主动退群后是否换钥只看两件事：成员表**真的变了**，且**本机是管理者**。
     /// - 普通成员收到通知只同步成员表，不能换钥（否则把只属于它的新钥发给全群）；
     /// - 幂等重投 / 伪造通知（`changed == false`）不换钥，避免同一次退群反复轮换。
+    ///
     /// 退群者本人不会走到这里：入口处 `from == state.device_id` 已早退（本地群已删）。
     #[test]
     fn member_left_rotates_only_when_changed_and_local_is_manager() {
