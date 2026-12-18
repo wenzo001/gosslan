@@ -725,38 +725,81 @@ mod tests {
         );
     }
 
-    /// `frame_is_hello` 必须**真的认得出 Hello**，且不把大分片当 Hello 去解析。
+    /// `frame_is_hello` 必须**真的认得出真实 Hello**（含最大预算头像与本机签发的 v2 能力证明），
+    /// 且不把大分片当 Hello 去解析。
+    ///
+    /// 回归背景：旧上限 1024 低于"满头像 + v2 能力证明"的真实 Hello（约 2.8 KiB）——
+    /// 带普通预设头像的重连 Hello 会被判成非 Hello、投给旧链路，重连永远握手不成。
     /// 门控同 `reconnect_hello_must_not_go_to_the_stale_route`（仅外设角色平台有该函数）。
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]
     #[test]
     fn frame_is_hello_peeks_only_small_hello_frames() {
+        let identity = crate::crypto::Identity::generate();
+        let device_id = "12345678-1234-1234-1234-123456789012";
+        let avatar_prefix = "data:image/png;base64,";
+        let avatar = format!(
+            "{avatar_prefix}{}",
+            "A".repeat(crate::network::transport::HELLO_AVATAR_MAX_BYTES - avatar_prefix.len())
+        );
+        assert_eq!(
+            avatar.len(),
+            crate::network::transport::HELLO_AVATAR_MAX_BYTES,
+            "头像必须正好用满 `build_signed_hello` 允许的字节预算"
+        );
+        let x25519_pubkey = identity.x25519_public_b64();
+        let ed25519_pubkey = identity.ed25519_public_b64();
+        let nonce = "n".repeat(44); // 与 STANDARD.encode(random_key()) 的 32 字节 nonce 同长度
+        let sig = identity.sign_b64(&crate::protocol::hello_signing_bytes(
+            device_id,
+            59992,
+            &nonce,
+            &x25519_pubkey,
+            &ed25519_pubkey,
+        ));
+        let attestation = crate::e2ee_v2::sign_member_v2(
+            &identity,
+            device_id,
+            crate::e2ee_v2::MEMBER_V2_VERSION,
+            0,
+        );
+        assert!(
+            crate::e2ee_v2::verify_member_v2_attestation(&attestation),
+            "用例必须带真实的 v2 能力证明，而不是占位字符串"
+        );
         let hello = Message::Hello {
-            device_id: "dev-a".into(),
-            nickname: "A".into(),
-            avatar: None,
+            device_id: device_id.into(),
+            nickname: "preset-avatar-peer".into(),
+            avatar: Some(avatar),
             device_type: "desktop".into(),
             content_features: crate::protocol::content_features(),
             protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
             app_version: Some(crate::protocol::current_app_version().to_string()),
             tcp_port: 59992,
-            x25519_pubkey: "xk".into(),
-            ed25519_pubkey: "ek".into(),
-            conv_clock: 0,
-            nonce: "n1".into(),
-            sig: "sig".into(),
-            v2_attestation: None,
+            x25519_pubkey,
+            ed25519_pubkey,
+            conv_clock: 7,
+            nonce,
+            sig,
+            v2_attestation: Some(attestation),
         };
         let bytes = serde_json::to_vec(&hello).unwrap();
+        // 这条用例必须真的超过旧上限，否则测不到"带 v2 证明的大 Hello 被误判"的回归。
         assert!(
-            bytes.len() < HELLO_PEEK_MAX_BYTES,
-            "真实 Hello（{} 字节）必须在上限内，否则重连判据会失效",
+            bytes.len() > 1024,
+            "最大头像 + 真实 v2 证明的 Hello 只有 {} 字节，用例已退化（旧上限 1024）",
             bytes.len()
         );
-        assert!(frame_is_hello(&bytes), "Hello 必须被认出来");
+        assert!(
+            bytes.len() <= HELLO_PEEK_MAX_BYTES,
+            "真实 Hello（{} 字节）必须在上限 {} 内，否则重连判据会失效",
+            bytes.len(),
+            HELLO_PEEK_MAX_BYTES
+        );
+        assert!(frame_is_hello(&bytes), "真实 Hello 必须被认出来");
 
         // 非 Hello 的小帧：认成 false，而不是 panic
         let hb = serde_json::to_vec(&Message::Heartbeat {
-            device_id: "dev-a".into(),
+            device_id: device_id.into(),
         })
         .unwrap();
         assert!(!frame_is_hello(&hb));

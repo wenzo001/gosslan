@@ -492,6 +492,8 @@ async fn main() {
             conv_clock: 0,
             nonce,
             sig,
+            // 模拟旧端帧：老实例不发送可选的 v2 能力证明。
+            v2_attestation: None,
         }
     })
     .await

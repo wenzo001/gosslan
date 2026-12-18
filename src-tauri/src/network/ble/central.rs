@@ -628,14 +628,19 @@ fn rssi_allows(rssi: Option<i16>) -> bool {
     }
 }
 
-/// 判断一帧**是不是 Hello** 的成本上限（字节）：Hello 只有设备 id + 两个公钥 + 签名，
-/// 几百字节量级；超过这个长度的帧不可能是握手首帧，直接跳过解析。
+/// 判断一帧**是不是 Hello** 的成本上限（字节）：Hello 由设备信息、两把公钥、签名、
+/// 可选 v2 能力证明（约 256 字节）以及**最大 2 KiB 头像**组成；超过这个长度的帧不可能是
+/// 握手首帧，直接跳过解析。
+///
+/// 上限必须 ≥ `HELLO_AVATAR_MAX_BYTES` + 固定开销：旧值 1024 连带普通 preset 头像的
+/// 合法 Hello 都装不下，加上 v2 证明后更会被误判成非 Hello、投给旧链路 ⇒ 重连握手超时。
+/// 固定开销按 2 KiB 预留（device_id / 昵称 / 公钥 / nonce / 签名 / 可选 v2 证明及 JSON 包装）。
 ///
 /// 为什么要设上限：外设侧会对**每一个**到达的帧做这个判断（见
 /// `peripheral_accept_loop`），而大文件分片是 256 KiB —— 对它们做一次
 /// `serde_json::from_slice::<Message>` 就是白烧一倍解析成本。
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]
-const HELLO_PEEK_MAX_BYTES: usize = 1024;
+const HELLO_PEEK_MAX_BYTES: usize = crate::network::transport::HELLO_AVATAR_MAX_BYTES + 2048;
 
 /// 轻量判断：这帧是不是 `Message::Hello`（用于上面的重连判据）。
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]
