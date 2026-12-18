@@ -360,6 +360,39 @@ test("拖拽覆盖：不存在/本机/天文数字/坏 JSON 全部丢弃，不�
   assert.deepEqual(parseLayoutOverride('{"a":{"x":12,"y":-8}}'), { a: { x: 12, y: -8 } });
 });
 
+test("我的网络：顶栏按钮组不随图/列表切换挪位（恢复默认布局移出工具组）", () => {
+  const root = join(import.meta.dirname, "..", "..");
+  const read = (p: string) => readFileSync(join(root, p), "utf8");
+  const page = read("src/components/NetworkTopology.vue");
+  const headerStart = page.indexOf("<header");
+  const headerEnd = page.indexOf("</header>", headerStart);
+  assert.ok(headerStart > 0 && headerEnd > headerStart, "找不到顶栏源码块");
+  const header = page.slice(headerStart, headerEnd + "</header>".length);
+  assert.match(header, /<SegmentedControl/, "顶栏必须有图/列表切换");
+  assert.match(header, /@click="refreshAll"/, "顶栏必须有刷新键");
+  const toolsAt = header.indexOf("data-topo-tools");
+  assert.ok(toolsAt > 0, "工具组缺少 data-topo-tools 锚点");
+  // 工具组是 header 的最后一个子块：从锚点到 </header> 就是整组内容（不依赖缩进/换行符）。
+  const tools = header.slice(toolsAt);
+  assert.ok(
+    !tools.includes("resetLayout"),
+    "恢复默认布局是图专属操作，不能放在顶栏工具组里用 v-if 条件渲染 —— 切换图/列表时会把图/列表与刷新键整体推歪",
+  );
+  assert.match(
+    header,
+    /<SecondaryBtn\s+v-if="view === 'graph'"[^>]*data-topo-reset[\s\S]{0,500}@click="resetLayout"/,
+    "恢复布局按钮必须放在工具组之外（带 data-topo-reset 钩子），仍只在图视图出现",
+  );
+  // 反例自证：把恢复按钮塞回工具组，上面「tools 不许含 resetLayout」必须报红。
+  const regressed = header.replace(
+    "<SegmentedControl",
+    `<SecondaryBtn v-if="view === 'graph'" @click="resetLayout" /><SegmentedControl`,
+  );
+  assert.notEqual(regressed, header, "反例锚点没命中：工具组模板变了");
+  const badTools = regressed.slice(regressed.indexOf("data-topo-tools"));
+  assert.ok(badTools.includes("resetLayout"), "反例自证：塞回工具组后判据仍绿 ⇒ 空转");
+});
+
 test("阶段 2 接线：拖拽位置能落 settings 表、能恢复默认（不进网络协议）", () => {
   const root = join(import.meta.dirname, "..", "..");
   const read = (p: string) => readFileSync(join(root, p), "utf8");

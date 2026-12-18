@@ -23114,6 +23114,54 @@ async function runTopology(cdp, url) {
     `老节点 kept=${kept} / 候选 ${candBefore && candBefore.length} → ${candAfter && candAfter.length}`,
     JSON.stringify({ kept, before: candBefore && candBefore.length, after: candAfter && candAfter.length }));
 
+  // 2026-12-18 用户：图/列表切换时顶栏按钮块位置变了（恢复默认布局按钮原来在工具组里按视图条件渲染）。
+  // 现在它移到标题与工具组之间（data-topo-reset，不在 data-topo-tools 内）；
+  // 顶栏图/列表 + 刷新键在 graph↔list↔graph 三次读数必须完全一致。
+  const headerGeom = async () => cdp.eval(`(async () => {
+    const I = await import('/src/i18n/index.ts');
+    const header = document.querySelector('#probe-host header');
+    const seg = header ? header.querySelector('[role="radiogroup"]') : null;
+    const refresh = header ? [...header.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || '') === I.t('topology.refresh')) : null;
+    const reset = document.querySelector('#probe-host [data-topo-reset]');
+    const tools = header ? header.querySelector('[data-topo-tools]') : null;
+    const rect = (el) => { const b = el.getBoundingClientRect(); return { x: +b.left.toFixed(1), y: +b.top.toFixed(1), w: +b.width.toFixed(1), h: +b.height.toFixed(1) }; };
+    return {
+      ok: !!(header && seg && refresh),
+      seg: seg ? rect(seg) : null,
+      refresh: refresh ? rect(refresh) : null,
+      reset: reset ? { inTools: !!tools && tools.contains(reset), ...rect(reset) } : null,
+    };
+  })()`);
+  const switchTopoView = async (which) => {
+    const key = which === "list" ? "topology.view.list" : "topology.view.graph";
+    await cdp.eval(`(async () => {
+      const I = await import('/src/i18n/index.ts');
+      const label = I.t('${key}');
+      const header = document.querySelector('#probe-host header');
+      const btn = header ? [...header.querySelectorAll('[role="radio"]')].find((b) => (b.textContent || '').trim() === label) : null;
+      if (btn) btn.click();
+      return !!btn;
+    })()`);
+    await sleep(350);
+  };
+  const gGraph = await headerGeom();
+  await switchTopoView("list");
+  const gList = await headerGeom();
+  await switchTopoView("graph");
+  const gBack = await headerGeom();
+  const sameBox = (a, b) => !!a && !!b
+    && Math.abs(a.x - b.x) <= 1 && Math.abs(a.y - b.y) <= 1
+    && Math.abs(a.w - b.w) <= 1 && Math.abs(a.h - b.h) <= 1;
+  check("网络拓扑：图/列表切换时顶栏「图/列表」与刷新按钮位置完全不挪（恢复布局不在工具组内条件渲染）",
+    gGraph.ok === true && gList.ok === true && gBack.ok === true
+      && sameBox(gGraph.seg, gList.seg) && sameBox(gGraph.refresh, gList.refresh)
+      && sameBox(gList.seg, gBack.seg) && sameBox(gList.refresh, gBack.refresh)
+      && !!gGraph.reset && gGraph.reset.inTools === false
+      && gList.reset === null
+      && !!gBack.reset && gBack.reset.inTools === false,
+    "seg/refresh 矩形 graph↔list↔graph 一致（≤1px）；reset 只在图视图且不在工具组内",
+    JSON.stringify({ gGraph, gList, gBack }));
+
   // 空态与顶栏（2026-11-11 用户）：
   // ① 只剩自己时，提示文字不许盖住居中的 self 节点（提示在 center+64px 起）；
   // ② 桌面顶栏只让刘海（--gosslan-inset-top），返回键上方不许再有 caption 第二遍的死间距。

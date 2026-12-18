@@ -844,8 +844,28 @@ const selectedRole = computed(() => {
           <span class="shrink-0">{{ stale ? t("topology.stale") : updatedAtText() }}</span>
         </div>
       </div>
-      <div class="flex w-full shrink-0 items-center justify-end gap-2 sm:w-auto">
-        <!-- 图 / 列表：等价入口（方案 §交互：小屏、键盘与读屏用户走列表）。 -->
+      <!-- 恢复默认布局（阶段 2）：只清本机偏好，不动任何数据/协议。
+           这是**图视图专属**操作：放在标题与右侧工具组之间、**不放进工具组**
+           （工具组里的条件渲染会让「图/列表」与刷新键在切换视图时整体左右挪位——
+           2026-12-18 用户实报；标题是 flex-1，吸收它的出现/消失，工具组坐标不变）。 -->
+      <SecondaryBtn
+        v-if="view === 'graph'"
+        variant="outline"
+        size="xs"
+        shrink
+        data-topo-reset
+        class="shrink-0"
+        :title="t('topology.layoutResetHint')"
+        :aria-label="t('topology.layoutResetHint')"
+        @click="resetLayout"
+      >
+        <Icon name="rotate-ccw" class="h-3.5 w-3.5" aria-hidden="true" />
+        <span class="hidden sm:inline">{{ t("topology.layoutReset") }}</span>
+      </SecondaryBtn>
+      <div data-topo-tools class="flex w-full shrink-0 items-center justify-end gap-2 sm:w-auto">
+        <!-- 图 / 列表：等价入口（方案 §交互：小屏、键盘与读屏用户走列表）。
+             ⚠️ 顶栏工具组里只放**两种视图都存在**的按钮：任何 `v-if="view === ..."` 的按钮
+             塞在这里都会让「图/列表」与刷新键在切换时左右挪位（2026-12-18 用户实报）。 -->
         <SegmentedControl
           :model-value="view"
           :options="viewOptions"
@@ -854,19 +874,6 @@ const selectedRole = computed(() => {
           class="shrink-0"
           @update:model-value="setView"
         />
-        <!-- 恢复默认布局（阶段 2）：只清本机偏好，不动任何数据/协议。 -->
-        <SecondaryBtn
-          v-if="view === 'graph'"
-          variant="outline"
-          size="xs"
-          shrink
-          :title="t('topology.layoutResetHint')"
-          :aria-label="t('topology.layoutResetHint')"
-          @click="resetLayout"
-        >
-          <Icon name="rotate-ccw" class="h-3.5 w-3.5" aria-hidden="true" />
-          <span class="hidden sm:inline">{{ t("topology.layoutReset") }}</span>
-        </SecondaryBtn>
         <button
           class="tap-safe flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-50"
           :aria-label="t('topology.refresh')"
