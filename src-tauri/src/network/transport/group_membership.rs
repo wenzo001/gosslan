@@ -140,33 +140,34 @@ async fn handle_group_creator_changed(
 
 /// 收到 `GroupMemberLeft` 后，本机是否应该轮换群密钥。
 ///
-/// 只有**本机是群主/管理员**且成员表**真的**因这条通知变了才换钥：
+/// 只有**本机是群主（创建者）**且成员表**真的**因这条通知变了才换钥：
+/// - 退群后**只有群主（创建者）**换钥；管理员收到通知不换钥（多个管理者各生成一把随机密钥会互相覆盖，把成员拆散）；
 /// - 普通成员收到通知只同步成员表（不能换钥，否则把只属于它的新钥发给全群）；
 /// - 幂等重投 / 伪造通知（`changed == false`）不换钥，避免同一次退群反复轮换；
 /// - 退群者本人不会走到这里：入口 `from == state.device_id` 已早退（本地群已删）。
-pub(crate) fn member_left_should_rotate(changed: bool, local_is_manager: bool) -> bool {
-    changed && local_is_manager
+pub(crate) fn member_left_should_rotate(changed: bool, local_is_creator: bool) -> bool {
+    changed && local_is_creator
 }
 
 /// 处理「成员主动退群」：把 `from` 从本地成员表移除（幂等）。
 /// 群主不允许直接退群（须先转让），因此忽略「群主退出」这类异常/伪造消息。
 async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from: String) {
     if from == state.device_id {
-        return; // 本机发起的退群，本地已处理（本地群已删，换钥由其他管理者做）
+        return; // 本机发起的退群，本地已处理（本地群已删，换钥由群主做）
     }
-    let (changed, local_is_manager) = {
+    let (changed, local_is_creator) = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
         match db::get_group(&dbc, &group_id) {
             Some(g) if g.creator != from && g.members.contains(&from) => {
-                // 是否管理者在移除前取：被移除的是 `from`，本机身份不受这次移除影响。
-                let local_is_manager = g.is_manager(&state.device_id);
+                // 是否群主（创建者）在移除前取：退群通知只有创建者换钥（见 member_left_should_rotate）。
+                let local_is_creator = g.creator == state.device_id;
                 // 他已经退了：指向他的待补发群消息不该再投递
                 if let Err(e) = db::delete_group_outbox_for_peer_in_group(&dbc, &group_id, &from) {
                     crate::logging::log_write_failure(&state.logger, "delete_group_outbox_for_peer_in_group", e);
                 }
                 (
                     db::remove_group_member(&dbc, &group_id, &from).is_ok(),
-                    local_is_manager,
+                    local_is_creator,
                 )
             }
             _ => (false, false),
@@ -178,9 +179,9 @@ async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from:
         insert_group_system_message(state, &group_id, &group_member_left_text(state, &name));
         let _ = state.app.emit("groups-updated", &group_id);
     }
-    // 群主/管理员收到退群通知且成员表真的变了：与「移人」共用同一条换钥路径，只发给剩余成员。
-    // 普通成员收到通知只同步成员表（不能换钥）；退群者本人入口已早退（本地群已删）。
-    if member_left_should_rotate(changed, local_is_manager) {
+    // 群主（创建者）收到退群通知且成员表真的变了：与「移人」共用同一条换钥路径，只发给剩余成员。
+    // 管理员/普通成员收到通知只同步成员表（不换钥，避免多把随机钥互相覆盖）；退群者本人入口已早退。
+    if member_left_should_rotate(changed, local_is_creator) {
         if let Err(e) = crate::commands::rotate_group_key_for_remaining(state, &group_id).await {
             state.logger.error(
                 "group",
@@ -196,15 +197,18 @@ async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from:
 mod member_left_tests {
     use super::*;
 
-    /// 主动退群后是否换钥只看两件事：成员表**真的变了**，且**本机是管理者**。
-    /// - 普通成员收到通知只同步成员表，不能换钥（否则把只属于它的新钥发给全群）；
+    /// 主动退群后是否换钥只看两件事：成员表**真的变了**，且**本机是群主（创建者）**。
+    /// - 管理员、普通成员收到通知不换钥（多个管理者各换各的会互相覆盖、把成员拆散）；
     /// - 幂等重投 / 伪造通知（`changed == false`）不换钥，避免同一次退群反复轮换。
     ///
     /// 退群者本人不会走到这里：入口处 `from == state.device_id` 已早退（本地群已删）。
     #[test]
-    fn member_left_rotates_only_when_changed_and_local_is_manager() {
+    fn member_left_rotates_only_when_changed_and_local_is_creator() {
+        // 成员表变了 + 本机是群主（创建者）⇒ 换钥。
         assert!(member_left_should_rotate(true, true));
+        // 成员表没变（幂等重投 / 伪造）⇒ 创建者也不换。
         assert!(!member_left_should_rotate(false, true));
+        // 成员表变了但本机不是创建者（管理员或普通成员）⇒ 不换。
         assert!(!member_left_should_rotate(true, false));
     }
 }

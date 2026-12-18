@@ -899,15 +899,17 @@ fn pending_recall_replay_is_wired_to_rejection_transfer_target_and_startup() {
     );
 }
 
-/// 退群换钥必须和「移人换钥」走**同一条路径**（E2EE v2 群权限 Plan 1 / Task 2）。
+/// 退群换钥必须和「移人换钥」走**同一条路径**，但退群后**只有群主（创建者）**换钥
+/// （E2EE v2 群权限 Plan 1 / Task 2）。
 ///
 /// 两条入口各留一份换钥逻辑时，只修其中一条是最容易出现的形状：`group_remove_member`（踢人）
 /// 与 `handle_group_member_left`（主动退群）漏掉任何一条，那条路径上的人还拿着旧密钥，
 /// 换钥后的群消息照样能解开。这里钉**接线**（行为半边是纯函数真值表
-/// `member_left_rotates_only_when_changed_and_local_is_manager`）：
+/// `member_left_rotates_only_when_changed_and_local_is_creator`）：
 /// - 退群处理必须先经 `member_left_should_rotate` 门控，再调共用助手 `rotate_group_key_for_remaining`；
+/// - 退群换钥只认**创建者**：`g.creator == state.device_id` 的捕获必须在移除成员之前，且不得用 `is_manager`（管理员/普通成员收到通知不换钥，否则多把随机钥互相覆盖、拆散成员）；
 /// - 换钥必须发生在把离开者从成员表移除**之后**（否则他仍在收钥名单里，换钥等于白换）；
-/// - 移人命令也必须走同一个助手，不是自己再留一份换钥代码。
+/// - 移人命令也必须走同一个助手，不是自己再留一份换钥代码（显式移人仍允许管理员发起）。
 ///
 /// 两处调用各自断言，`assert` 不会因为「两个都没写」而通过。
 #[test]
@@ -917,17 +919,30 @@ fn member_left_and_member_removed_share_one_rotation_path() {
     let left_flat = code_flat(&left);
     let predicate = left.find("member_left_should_rotate(").unwrap_or_else(|| {
         panic!(
-            "handle_group_member_left 没有调用 member_left_should_rotate ⇒ 普通成员收到退群通知也会换钥 / 管理者收到通知后不换钥"
+            "handle_group_member_left 没有调用 member_left_should_rotate ⇒ 退群换钥的门控没了（管理员也会换钥 / 群主不换钥）"
         )
     });
     let left_rotate = left.find("rotate_group_key_for_remaining(").unwrap_or_else(|| {
         panic!(
-            "handle_group_member_left 没有调用 rotate_group_key_for_remaining ⇒ 管理者收到退群通知后群密钥仍是旧的，退群者还能解开新消息"
+            "handle_group_member_left 没有调用 rotate_group_key_for_remaining ⇒ 群主收到退群通知后群密钥仍是旧的，退群者还能解开新消息"
         )
     });
     let left_remove = left
         .find("db::remove_group_member(")
         .expect("handle_group_member_left 不再移除成员表 ⇒ 本判据的成员变更锚点要跟着改");
+    let creator_capture = left.find("g.creator == state.device_id").unwrap_or_else(|| {
+        panic!(
+            "handle_group_member_left 没有捕获 g.creator == state.device_id ⇒ 管理员收到退群通知也会换钥（各生成一把随机钥互相覆盖，把成员拆散）"
+        )
+    });
+    assert!(
+        creator_capture < left_remove,
+        "handle_group_member_left 在移除成员之后才判定是否创建者（捕获 {creator_capture} / 移除 {left_remove}）⇒ 判据不可信"
+    );
+    assert!(
+        !left.contains("is_manager("),
+        "handle_group_member_left 又用 is_manager 决定退群换钥 ⇒ 管理员也会换钥；退群通知只许创建者换（显式移人命令才允许管理员）"
+    );
     assert!(
         left_remove < left_rotate,
         "handle_group_member_left 先换钥后移除成员（移除 {left_remove} / 换钥 {left_rotate}）⇒ 退群者还在收钥名单里"
@@ -937,8 +952,8 @@ fn member_left_and_member_removed_share_one_rotation_path() {
         "handle_group_member_left 先把钥匙换了再判 member_left_should_rotate（判定 {predicate} / 换钥 {left_rotate}）⇒ 门控形同虚设"
     );
     let gate = left_flat
-        .find("ifmember_left_should_rotate(changed,local_is_manager){")
-        .expect("换钥必须由 `if member_left_should_rotate(changed, local_is_manager)` 直接门控");
+        .find("ifmember_left_should_rotate(changed,local_is_creator){")
+        .expect("换钥必须由 `if member_left_should_rotate(changed, local_is_creator)` 直接门控");
     let rotate_flat = left_flat
         .find("rotate_group_key_for_remaining(")
         .expect("handle_group_member_left 缺 rotate_group_key_for_remaining 调用");

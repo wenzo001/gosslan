@@ -421,7 +421,7 @@ async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], k
 
 /// 为群轮换出一把新群密钥，并只发给**当前成员表**里的剩余成员。
 ///
-/// 这条路径由「移人」（`group_remove_member`）与「管理者收到退群通知」
+/// 这条路径由「移人」（`group_remove_member`）与「群主收到退群通知」
 /// （`handle_group_member_left`）共用：两处各留一份换钥逻辑时，只修一条就会漏另一条，
 /// 漏掉的那条路上旧密钥还能解开换钥后的群消息。
 /// 调用方**必须先完成成员移除**：这里读到的 `group.members` 就是收新钥的人，
@@ -480,7 +480,7 @@ pub(crate) async fn rotate_group_key_for_remaining(
 /// - `handle_group_key` 只接受**群主**分发的密钥（防止成员伪造密钥劫持群聊），
 ///   所以一旦轮换，新密钥就只存在于群主本机。群主一旦离线，其他成员永远拿不到，
 ///   整群消息都无法解密。不轮换则密钥始终是全体成员都持有的那一个，与群主是否在线无关。
-/// - 轮换只在「移除成员」或管理者收到退群通知时做（撤销离开者的解密能力）。
+/// - 轮换只在「移除成员」或群主收到退群通知时做（撤销离开者的解密能力）。
 #[tauri::command(async)]
 pub async fn group_add_member(
     state: State<'_, Arc<AppState>>,
@@ -607,7 +607,7 @@ pub async fn group_remove_member(
             );
         }
     }
-    // 轮换群密钥：被移除者失去解密能力。与管理者收到退群通知共用同一条路径；
+    // 轮换群密钥：被移除者失去解密能力。与群主收到退群通知共用同一条路径；
     // 失败时 helper 已留过具体日志，这里沿用原来的处置：不把整次移除判失败。
     let _ = rotate_group_key_for_remaining(s, &group_id).await;
     // 下面是 ② 通知其余成员要用的「移除之后」成员表：换钥重发由 helper 自己再读一次，
