@@ -1279,12 +1279,6 @@ pub async fn handle_message(state: &Arc<AppState>, peer_id: &str, msg: Message) 
                 );
             }
         }
-        // E2EE v2 群状态帧：Task 1 只落协议与优先级分类，接收校验/落库在后续任务接入。
-        // 这里先按与 `Unknown` 相同的安全口径忽略这一帧：不改群状态、不落库、不 Ack、
-        // 不断链。保留为独立臂（而不是塞进群族）是因为群族分发臂与 `handle_group_messages`
-        // 的处理臂必须逐一对应（见 dispatch_arms_and_volume_arms_agree）；等接收臂落地后
-        // 再把它归入群族，避免出现「分发/分册臂表不一致」的静默丢弃。
-        Message::GroupStateV2 { .. } => {}
         // ADR-0019 Phase 3：按 cid 拉取。**拥有即授权**，无需人工确认 —— 但只服务
         // "确实是我的好友、且 from 就是这条链路的对端（防冒名）"。回发复用既有
         // FileOffer→Chunk→Done→CompleteAck 流程（send_file_from_path）。
@@ -1407,7 +1401,10 @@ pub async fn handle_message(state: &Arc<AppState>, peer_id: &str, msg: Message) 
         // 群历史同步两帧（2026-10-16 需求）：同属"群"这一族 —— 受众按群算、正文用群密钥密封、
         // 前提同样是密钥已经先到（`GroupKey` 排在前面）。处理体在 `group_history` 引擎那册。
         | Message::GroupHistoryRequest { .. }
-        | Message::GroupHistoryReply { .. }) => handle_group_messages(state, peer_id, m).await,
+        | Message::GroupHistoryReply { .. }
+        // E2EE v2 群状态封套（2026-12-18）：与 `GroupKey` 同属群控制/元数据，走群族；
+        // 直接发送方绑定与接受校验（含不换钥/不改 groups 表）都在 `handle_group_messages` 里。
+        | Message::GroupStateV2 { .. }) => handle_group_messages(state, peer_id, m).await,
         m @ (Message::FileOffer { .. }
         | Message::FileAccept { .. }
         | Message::FileReject { .. }

@@ -1,10 +1,10 @@
-// 职责边界：`handle_message` 的「群聊与群文件」分支组 —— 只处理 `GroupReadReceipt`、`GroupAck`、`GroupKey`、`GroupRename`、`GroupMemberRemoved`、`GroupCreatorChanged`、`GroupMemberLeft`、`GroupFileOffer`、`GroupFileChunk`、`GroupFileDone`、`GroupFileCompleteAck`、`GroupHistoryRequest`、`GroupHistoryReply` 这些变体；不做路由、不起新连接，落库/发送都在各自臂体里（与原函数逐字相同）。
+// 职责边界：`handle_message` 的「群聊与群文件」分支组 —— 只处理 `GroupReadReceipt`、`GroupAck`、`GroupKey`、`GroupRename`、`GroupMemberRemoved`、`GroupCreatorChanged`、`GroupMemberLeft`、`GroupFileOffer`、`GroupFileChunk`、`GroupFileDone`、`GroupFileCompleteAck`、`GroupHistoryRequest`、`GroupHistoryReply`、`GroupStateV2` 这些变体；不做路由、不起新连接，落库/发送都在各自臂体里（与原函数逐字相同）。
 // 为什么单独一册：`handle_message` 原来 1,540 行 / 38 个臂挤在一个函数里。已用 AST 现量过
 //   **match 之前没有裸 let 绑定、分支之间不共享局部量** ⇒ 按消息族拆出去是机械搬家而不是改控制流，
 //   依据与量法见 docs/large-file-split-plan.md §5.1。
 // 恒等判据（每族都跑同一套）：`cargo test --features bluetooth --lib -- --list` 用例名差集 0 行、
 //   `verify-guards.py --list` 每条锚点仍恰好命中一次、clippy `-D warnings`、`cargo fmt --check`。
-// 为什么并成一族：这 13 个变体共用同一套群前提——密钥必须先到（GroupKey 排在消息之前，2026-09-27 #77 补递轮钉的就是这条次序）、
+// 为什么并成一族：这 16 个变体共用同一套群前提——密钥必须先到（GroupKey 排在消息之前，2026-09-27 #77 补递轮钉的就是这条次序）、
 //   受众按群算（GroupAck/GroupReadReceipt 是 G-Set 语义，群历史两帧同样只服务本群成员）、群文件走另一条 outbox（每人一行）。
 //   留在 handle_message 里时这些前提散在 11 个臂中间，读一处看不到另一处。
 
@@ -280,6 +280,40 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
             from,
         } => {
             handle_group_file_cancel(state, peer_id, transfer_id, group_id, recipient, from).await;
+        }
+        // E2EE v2 群状态封套：直接发送方必须是签发者本人（本阶段不做中继），
+        // 权限/版本/名册/成员证明全部由 `db::accept_group_state_v2` 裁决。
+        // 这一臂不换钥、不改 `groups` 表、不回 Ack、不发帧；DB 锁只包住一次接受调用，
+        // 广播发生在锁释放之后（中间没有任何 `await`）。
+        Message::GroupStateV2 { envelope } => {
+            if envelope.issuer != peer_id {
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_STATE_V2_SENDER_MISMATCH group={} issuer={} sender={peer_id}",
+                        envelope.state.group_id, envelope.issuer
+                    ),
+                );
+                return;
+            }
+            let accepted = {
+                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                db::accept_group_state_v2(&dbc, &envelope)
+            };
+            match accepted {
+                Ok(()) => {
+                    let _ = state.app.emit("groups-updated", &envelope.state.group_id);
+                }
+                Err(reason) => {
+                    state.logger.warn(
+                        "group",
+                        format!(
+                            "code=GROUP_STATE_V2_REJECTED group={} sender={peer_id} reason={reason}",
+                            envelope.state.group_id
+                        ),
+                    );
+                }
+            }
         }
         _ => {}
     }

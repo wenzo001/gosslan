@@ -11,12 +11,16 @@
 //! 权限、单调性与成员名册的接受规则由 [`validate_group_state_v2`] 与
 //! [`accept_group_state_after`] 实现：只有本地已接受状态的 `creator` 能签发下一状态，
 //! `state_version` 必须严格递增、`key_epoch` 不得回退，既有成员公钥不可更换。
+//!
+//! [`build_owner_group_state_v2`] 是群主侧的纯构建助手：从当前 [`Group`] 与成员自签证明
+//! 组装下一份状态并签名校验，但不落库、不发送，也不改变密钥/封装。
 
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{verify_signature, Identity};
+use crate::state::Group;
 
 /// 群状态签名材料的固定域前缀（与成员证明及其它签名用途隔离）。
 pub const GROUP_STATE_V2_DOMAIN: &[u8] = b"gosslan-e2ee-v2-group-state";
@@ -348,6 +352,85 @@ pub fn accept_group_state_after(
         }
     }
     Ok(())
+}
+
+/// 群主侧纯构建器：由当前 [`Group`] 与成员 v2 自签证明构造下一份群状态封套。
+///
+/// - 只有群主能构建：`group.creator` 必须等于 `issuer`；
+/// - 版本：本地无已接受状态时 `state_version = 1`、`key_epoch = 0`；否则版本严格 +1、
+///   `key_epoch` 沿用本地已接受状态。本计划不换钥，因此 `key_wraps` 恒为空；
+/// - 名册：`name` / `creator` / `admins` / `members` 全部克隆自当前 `Group`，不自行增删；
+/// - 证明：`attestations` 必须对当前每个成员**恰有一条**、且仅包含成员、无重复、每条都经
+///   [`verify_member_v2_attestation`] 验签；缺失/多余/重复/伪造一律返回 `Err`；
+/// - 最终封套还必须通过 [`validate_group_state_v2`]（如空成员、空群 id、群主被列为管理员
+///   等结构问题同样返回 `Err`）。
+///
+/// `identity` 只用于签名；本函数不读写数据库、不发网络帧，也不修改入参，不 panic。
+pub fn build_owner_group_state_v2(
+    identity: &Identity,
+    issuer: &str,
+    group: &Group,
+    local: Option<&GroupStateEnvelopeV2>,
+    attestations: &[MemberV2Attestation],
+    clock: i64,
+) -> Result<GroupStateEnvelopeV2, &'static str> {
+    if group.creator != issuer {
+        return Err("issuer is not the group creator");
+    }
+    if let Some(local) = local {
+        if local.state.group_id != group.id {
+            return Err("local state belongs to a different group");
+        }
+        if local.state.creator != group.creator {
+            return Err("local state creator does not match the group creator");
+        }
+    }
+
+    let mut proven: HashSet<&str> = HashSet::with_capacity(attestations.len());
+    for attestation in attestations {
+        if attestation.device_id.is_empty() {
+            return Err("empty attestation device id");
+        }
+        if !group.members.iter().any(|m| m == &attestation.device_id) {
+            return Err("attestation is for a non-member");
+        }
+        if !proven.insert(attestation.device_id.as_str()) {
+            return Err("duplicate member attestation");
+        }
+        if !verify_member_v2_attestation(attestation) {
+            return Err("invalid member attestation signature");
+        }
+    }
+    for member in &group.members {
+        if !proven.contains(member.as_str()) {
+            return Err("missing member attestation");
+        }
+    }
+
+    let state_version = match local {
+        Some(local) => local
+            .state
+            .state_version
+            .checked_add(1)
+            .ok_or("state version overflow")?,
+        None => 1,
+    };
+    let key_epoch = local.map(|local| local.state.key_epoch).unwrap_or(0);
+    let state = GroupStateV2 {
+        group_id: group.id.clone(),
+        state_version,
+        key_epoch,
+        name: group.name.clone(),
+        creator: group.creator.clone(),
+        admins: group.admins.clone(),
+        members: group.members.clone(),
+        v2_members: attestations.to_vec(),
+        key_wraps: Vec::new(),
+        clock,
+    };
+    let envelope = sign_group_state(identity, issuer, state);
+    validate_group_state_v2(&envelope)?;
+    Ok(envelope)
 }
 
 #[cfg(test)]
@@ -1266,5 +1349,329 @@ mod tests {
             Err("local creator attestation is invalid")
         );
         assert_eq!(creator_ed25519_from_state(&bad_local.state, OWNER), None);
+    }
+
+    // ------------------------------------------------------------------
+    // `build_owner_group_state_v2`：群主侧纯构建器（不落库、不发送）
+    // ------------------------------------------------------------------
+
+    /// 用 `actors.state()` 的当前名册/群名/管理员造一份合成 `Group`。
+    fn builder_group(actors: &GroupActors) -> crate::state::Group {
+        let state = actors.state();
+        crate::state::Group {
+            id: state.group_id,
+            name: state.name,
+            creator: state.creator,
+            members: state.members,
+            admins: state.admins,
+            history_status: None,
+        }
+    }
+
+    fn builder_fixture() -> (GroupActors, crate::state::Group, Vec<MemberV2Attestation>) {
+        let actors = GroupActors::generate();
+        let group = builder_group(&actors);
+        let attestations = vec![
+            sign_member_v2(&actors.owner, OWNER, MEMBER_V2_VERSION, 0),
+            sign_member_v2(&actors.admin, ADMIN, MEMBER_V2_VERSION, 0),
+            sign_member_v2(&actors.member, MEMBER, MEMBER_V2_VERSION, 0),
+        ];
+        (actors, group, attestations)
+    }
+
+    #[test]
+    fn build_owner_group_state_v2_first_state_is_version_one_and_validly_signed() {
+        let (actors, group, attestations) = builder_fixture();
+        let clock = 1_700_000_123_456;
+        let env =
+            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, &attestations, clock)
+                .expect("owner with complete attestations must build the first state");
+
+        assert_eq!(env.issuer, OWNER);
+        assert_eq!(env.issuer_ed25519, actors.owner.ed25519_public_b64());
+        assert_eq!(env.state.group_id, GROUP);
+        assert_eq!(
+            env.state.state_version, 1,
+            "first state must start at version 1"
+        );
+        assert_eq!(
+            env.state.key_epoch, 0,
+            "first state must not invent a key epoch"
+        );
+        assert_eq!(env.state.name, group.name);
+        assert_eq!(env.state.creator, group.creator);
+        assert_eq!(env.state.admins, group.admins);
+        assert_eq!(env.state.members, group.members);
+        assert_eq!(env.state.v2_members, attestations);
+        assert!(
+            env.state.key_wraps.is_empty(),
+            "builder must not invent key wraps"
+        );
+        assert_eq!(env.state.clock, clock);
+        assert!(verify_group_state_envelope(&env));
+        assert_eq!(validate_group_state_v2(&env), Ok(()));
+        assert_eq!(accept_group_state_after(None, &env), Ok(()));
+    }
+
+    #[test]
+    fn build_owner_group_state_v2_increments_version_and_preserves_active_key_epoch() {
+        let (actors, group, attestations) = builder_fixture();
+        let first =
+            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, &attestations, 10)
+                .expect("first state");
+        let second = build_owner_group_state_v2(
+            &actors.owner,
+            OWNER,
+            &group,
+            Some(&first),
+            &attestations,
+            20,
+        )
+        .expect("second state");
+        assert_eq!(
+            second.state.state_version, 2,
+            "next state must increment by one"
+        );
+        assert_eq!(second.state.key_epoch, 0);
+        assert!(second.state.key_wraps.is_empty());
+
+        // 本地已接受状态带更高版本、active epoch 与既有封装：只继承版本号与 epoch，
+        // 不照抄旧封装（本计划不换钥，也不伪造新封装）。
+        let local = actors.owner_signed();
+        assert_eq!(local.state.state_version, 3);
+        assert_eq!(local.state.key_epoch, 2);
+        assert!(
+            !local.state.key_wraps.is_empty(),
+            "positive control: the local state actually carries wraps"
+        );
+        let next = build_owner_group_state_v2(
+            &actors.owner,
+            OWNER,
+            &group,
+            Some(&local),
+            &attestations,
+            30,
+        )
+        .expect("next state");
+        assert_eq!(next.state.state_version, 4);
+        assert_eq!(
+            next.state.key_epoch, 2,
+            "active key_epoch must be preserved when not changing keys"
+        );
+        assert!(
+            next.state.key_wraps.is_empty(),
+            "this plan does not add or carry key wraps"
+        );
+        assert_eq!(next.state.clock, 30);
+        assert!(verify_group_state_envelope(&next));
+        assert_eq!(validate_group_state_v2(&next), Ok(()));
+        assert_eq!(accept_group_state_after(Some(&local), &next), Ok(()));
+    }
+
+    #[test]
+    fn build_owner_group_state_v2_uses_current_group_roster_name_and_admins_over_local_state() {
+        let (actors, mut group, attestations) = builder_fixture();
+        group.name = "Renamed Engineering".to_string();
+        group.admins = vec![MEMBER.to_string()];
+        let local = actors.owner_signed();
+        assert_eq!(local.state.name, "Engineering");
+        assert_eq!(local.state.admins, vec![ADMIN.to_string()]);
+
+        let env = build_owner_group_state_v2(
+            &actors.owner,
+            OWNER,
+            &group,
+            Some(&local),
+            &attestations,
+            40,
+        )
+        .expect("current group roster must be signable over the local state");
+        assert_eq!(env.state.name, "Renamed Engineering");
+        assert_eq!(env.state.admins, vec![MEMBER.to_string()]);
+        assert_eq!(env.state.members, group.members);
+        assert_eq!(env.state.creator, OWNER);
+        assert_eq!(env.state.state_version, 4);
+        assert_eq!(validate_group_state_v2(&env), Ok(()));
+        assert_eq!(accept_group_state_after(Some(&local), &env), Ok(()));
+    }
+
+    #[test]
+    fn build_owner_group_state_v2_rejects_non_owner_issuer() {
+        let (actors, group, attestations) = builder_fixture();
+        assert_eq!(
+            build_owner_group_state_v2(&actors.admin, ADMIN, &group, None, &attestations, 1)
+                .unwrap_err(),
+            "issuer is not the group creator"
+        );
+        assert_eq!(
+            build_owner_group_state_v2(&actors.owner, "", &group, None, &attestations, 1)
+                .unwrap_err(),
+            "issuer is not the group creator"
+        );
+        // 即使拿着真群主的身份，issuer 标签不是群主也必须拒绝。
+        assert_eq!(
+            build_owner_group_state_v2(&actors.owner, ADMIN, &group, None, &attestations, 1)
+                .unwrap_err(),
+            "issuer is not the group creator"
+        );
+    }
+
+    #[test]
+    fn build_owner_group_state_v2_rejects_missing_duplicate_nonmember_and_invalid_proofs() {
+        let (actors, group, attestations) = builder_fixture();
+        let build = |proofs: &[MemberV2Attestation]| {
+            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, proofs, 1)
+        };
+
+        let mut missing = attestations.clone();
+        missing.retain(|a| a.device_id != MEMBER);
+        assert_eq!(build(&missing).unwrap_err(), "missing member attestation");
+
+        let mut duplicate = attestations.clone();
+        duplicate.push(attestations[0].clone());
+        assert_eq!(
+            build(&duplicate).unwrap_err(),
+            "duplicate member attestation"
+        );
+
+        let stranger = Identity::generate();
+        let mut extra = attestations.clone();
+        extra.push(sign_member_v2(
+            &stranger,
+            "stranger-device",
+            MEMBER_V2_VERSION,
+            0,
+        ));
+        assert_eq!(
+            build(&extra).unwrap_err(),
+            "attestation is for a non-member"
+        );
+
+        // 证明里的 device_id 与名册对不上（改成非成员；或清空）都必须拒绝。
+        let mut foreign_device = attestations.clone();
+        foreign_device
+            .iter_mut()
+            .find(|a| a.device_id == MEMBER)
+            .expect("member attestation")
+            .device_id = "someone-else".to_string();
+        assert_eq!(
+            build(&foreign_device).unwrap_err(),
+            "attestation is for a non-member"
+        );
+
+        let mut empty_device = attestations.clone();
+        empty_device
+            .iter_mut()
+            .find(|a| a.device_id == MEMBER)
+            .expect("member attestation")
+            .device_id
+            .clear();
+        assert_eq!(
+            build(&empty_device).unwrap_err(),
+            "empty attestation device id"
+        );
+
+        // 公钥被换 / 签名字节被改：都必须经 e2ee_v2 验签拒绝，而不是直接信输入。
+        let mut wrong_key = attestations.clone();
+        wrong_key
+            .iter_mut()
+            .find(|a| a.device_id == MEMBER)
+            .expect("member attestation")
+            .ed25519_pubkey = actors.admin.ed25519_public_b64();
+        assert_eq!(
+            build(&wrong_key).unwrap_err(),
+            "invalid member attestation signature"
+        );
+
+        let mut forged = attestations.clone();
+        forged
+            .iter_mut()
+            .find(|a| a.device_id == MEMBER)
+            .expect("member attestation")
+            .sig = "not base64!".to_string();
+        assert_eq!(
+            build(&forged).unwrap_err(),
+            "invalid member attestation signature"
+        );
+    }
+
+    #[test]
+    fn build_owner_group_state_v2_rejects_invalid_group_shapes_foreign_local_and_overflow() {
+        let (actors, group, attestations) = builder_fixture();
+
+        let mut creator_in_admins = group.clone();
+        creator_in_admins.admins.push(OWNER.to_string());
+        assert_eq!(
+            build_owner_group_state_v2(
+                &actors.owner,
+                OWNER,
+                &creator_in_admins,
+                None,
+                &attestations,
+                1,
+            )
+            .unwrap_err(),
+            "creator must not be an admin"
+        );
+
+        let mut empty = group.clone();
+        empty.members.clear();
+        assert_eq!(
+            build_owner_group_state_v2(&actors.owner, OWNER, &empty, None, &[], 1).unwrap_err(),
+            "group has no members"
+        );
+
+        let mut no_id = group.clone();
+        no_id.id.clear();
+        assert_eq!(
+            build_owner_group_state_v2(&actors.owner, OWNER, &no_id, None, &attestations, 1)
+                .unwrap_err(),
+            "empty group id"
+        );
+
+        let mut foreign_local = actors.owner_signed();
+        foreign_local.state.group_id = "other-group".to_string();
+        assert_eq!(
+            build_owner_group_state_v2(
+                &actors.owner,
+                OWNER,
+                &group,
+                Some(&foreign_local),
+                &attestations,
+                1,
+            )
+            .unwrap_err(),
+            "local state belongs to a different group"
+        );
+
+        let mut mismatched_local_creator = actors.owner_signed();
+        mismatched_local_creator.state.creator = ADMIN.to_string();
+        assert_eq!(
+            build_owner_group_state_v2(
+                &actors.owner,
+                OWNER,
+                &group,
+                Some(&mismatched_local_creator),
+                &attestations,
+                1,
+            )
+            .unwrap_err(),
+            "local state creator does not match the group creator"
+        );
+
+        let mut max_version = actors.owner_signed();
+        max_version.state.state_version = u64::MAX;
+        assert_eq!(
+            build_owner_group_state_v2(
+                &actors.owner,
+                OWNER,
+                &group,
+                Some(&max_version),
+                &attestations,
+                1,
+            )
+            .unwrap_err(),
+            "state version overflow"
+        );
     }
 }

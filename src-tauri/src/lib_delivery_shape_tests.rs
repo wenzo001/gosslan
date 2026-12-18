@@ -1020,6 +1020,170 @@ fn group_snapshots_use_one_transaction_and_emit_only_after_success() {
     assert!(gossip.contains("Ok(outcome) if outcome.applied"));
 }
 
+/// E2EE v2 群状态帧（2026-12-18 接线）：路由归群族、先绑直接发送方、只经存储接受助手落库、
+/// 成功后且在锁外才广播；这一臂不换钥、不改 `groups` 表、不回 Ack、不发帧。
+///
+/// 钉的是**顺序与形状**（行为半边是 `db::group_state_v2` 的现有接受/拒绝真值表 +
+/// `dispatch_arms_and_volume_arms_agree` 的族臂逐一对应）。下面每条都有正控：能找到锚点
+/// 才断言，找不到直接 panic，绝不让判据在空文本上恒绿。
+#[test]
+fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_after_accept() {
+    let view = crate::network::transport_src_for_guards();
+    let transport = rust_fn_body(&view, "pub async fn handle_message(");
+    let transport_flat = code_flat(&transport);
+    assert!(
+        !transport_flat.contains("Message::GroupStateV2{..}=>{}"),
+        "顶层 transport 不许再安全忽略 GroupStateV2：那会把签名状态帧静默丢掉"
+    );
+    assert!(
+        transport_flat.contains("|Message::GroupStateV2{..})=>handle_group_messages("),
+        "GroupStateV2 必须归入 `handle_group_messages` 的群族分发臂（不是独立丢帧臂）"
+    );
+
+    let arms = include_str!("network/transport/handle_group.rs");
+    let body = rust_fn_body(arms, "async fn handle_group_messages(");
+    let arm_at = body
+        .find("Message::GroupStateV2 {")
+        .expect("handle_group 里没有 GroupStateV2 的处理臂 ⇒ 这一帧今天没人接");
+    let catch_at = body.rfind("_ => {}").expect("catch-all 不见了 ⇒ 锚点失效");
+    assert!(
+        arm_at < catch_at,
+        "处理臂排在 catch-all 之后就是死代码：症状与漏路由一样（状态更新静默失效）"
+    );
+    let arm = &body[arm_at..catch_at];
+
+    // 直接发送方绑定：`envelope.issuer == peer_id` 必须先于 DB 锁与接受调用，且不匹配就返回。
+    let mismatch_at = arm
+        .find("envelope.issuer != peer_id")
+        .expect("GroupStateV2 接收臂没有 `envelope.issuer != peer_id` ⇒ 任何中继者都能代群主推状态");
+    let mismatch_code_at = arm
+        .find("code=GROUP_STATE_V2_SENDER_MISMATCH")
+        .expect("发送方不匹配必须留具名码 GROUP_STATE_V2_SENDER_MISMATCH");
+    let lock_at = arm
+        .find("let dbc = state.db.lock")
+        .expect("GroupStateV2 接收臂必须显式持 DB 锁把接受调用包住");
+    let accept_at = arm
+        .find("db::accept_group_state_v2(&dbc, &envelope)")
+        .expect("GroupStateV2 接收臂必须调用 `db::accept_group_state_v2(&dbc, &envelope)`");
+    assert!(
+        mismatch_at < lock_at && mismatch_at < accept_at,
+        "发送方绑定必须排在 DB 锁 / accept 之前（当前 mismatch {mismatch_at}、lock {lock_at}、accept {accept_at}）"
+    );
+    assert!(
+        mismatch_code_at < accept_at,
+        "发送方不匹配必须在 accept 之前留痕并返回"
+    );
+    assert!(
+        arm[..lock_at].contains("return;"),
+        "发送方绑定失败那一支必须当场返回，不许落到 accept"
+    );
+    assert!(
+        lock_at < accept_at,
+        "accept 必须在 DB 锁块里执行，不能先调用再补锁"
+    );
+
+    // 成功后才广播；拒绝走具名 warn，且日志带群 / 发送方 / 原因。
+    let emit_at = arm
+        .find("state.app.emit(\"groups-updated\"")
+        .expect("接受成功后必须广播 groups-updated");
+    assert!(
+        accept_at < emit_at,
+        "groups-updated 必须在 accept 成功之后才广播（accept {accept_at} / emit {emit_at}）"
+    );
+    assert!(
+        arm[accept_at..emit_at].contains("Ok(())"),
+        "广播必须挂在 `Ok(())` 成功分支下，不能失败也刷新界面"
+    );
+    let rejected_at = arm
+        .find("code=GROUP_STATE_V2_REJECTED")
+        .expect("拒绝路径必须留具名码 GROUP_STATE_V2_REJECTED");
+    assert!(
+        accept_at < rejected_at,
+        "拒绝日志必须来自 accept 的失败分支"
+    );
+    for field in ["group={}", "sender={peer_id}", "reason={reason}"] {
+        assert!(
+            arm.contains(field),
+            "GROUP_STATE_V2_REJECTED 日志缺字段 `{field}` ⇒ 事后无法定位群/发送方/拒绝原因"
+        );
+    }
+
+    // 这一臂是同步的（没有 await）⇒ 不存在“持着 DB 锁跨 await”的形状；
+    // 不换钥、不改 legacy 群表、不绕过 accept 直接写 KV、不 Ack、不回发任何帧。
+    assert!(
+        !arm.contains(".await"),
+        "GroupStateV2 接收臂里出现了 await ⇒ DB 锁可能跨 await，且接收路径不应再发起异步副作用"
+    );
+    for forbidden in [
+        "handle_group_key(",
+        "db::set_group_state_v2(",
+        "db::set_setting(",
+        "db::upsert_group(",
+        "db::replace_group_members(",
+        "db::replace_group_admins(",
+        "db::rename_group(",
+        "db::delete_group(",
+        "db::create_group(",
+        ".group_keys",
+        "Message::Ack",
+        "try_send(",
+    ] {
+        assert!(
+            !arm.contains(forbidden),
+            "GroupStateV2 接收臂不许出现 `{forbidden}`：本计划只接受 v2 状态，不换钥/不改群表/不 Ack/不发帧"
+        );
+    }
+}
+
+/// 群主侧构建器是纯函数：只签名与校验，不落库/不发送；本计划也**不自动调用**它。
+///
+/// 守卫两半：函数体内无 IO/发送/await（且版本递增走 `checked_add` 不 panic），
+/// 同时 `commands/groups.rs` 与 transport 生产码里没有调用点 —— 计划明确「发送留到下一计划」，
+/// 防止顺手把它接进用户动作或收包路径。下一计划接线时需同时更新本条（这是有意的）。
+#[test]
+fn group_state_v2_builder_is_pure_and_not_yet_invoked_by_commands_or_transport() {
+    let e2ee = include_str!("e2ee_v2.rs");
+    let body = rust_fn_body(e2ee, "pub fn build_owner_group_state_v2(");
+    for required in [
+        "verify_member_v2_attestation(",
+        "sign_group_state(",
+        "validate_group_state_v2(&envelope)",
+        "checked_add(1)",
+        "key_wraps: Vec::new()",
+    ] {
+        assert!(
+            body.contains(required),
+            "build_owner_group_state_v2 缺少必需步骤 `{required}` ⇒ 构建器可能跳过验签/校验/版本/空封装约束"
+        );
+    }
+    for forbidden in [
+        ".await",
+        "db::",
+        "try_send(",
+        ".emit(",
+        "state.db",
+        "state.app",
+        "state.logger",
+        "state.group_keys",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "build_owner_group_state_v2 必须是纯构建器，不许含 `{forbidden}`（不落库、不发送、不碰运行时状态）"
+        );
+    }
+
+    let commands = code_flat(include_str!("commands/groups.rs"));
+    assert!(
+        !commands.contains("build_owner_group_state_v2("),
+        "本计划不把构建器接进群命令/用户动作（发送是下一计划）"
+    );
+    let transport = code_flat(&crate::network::transport_src_for_guards());
+    assert!(
+        !transport.contains("build_owner_group_state_v2("),
+        "本计划不自动构建或发送群状态（发送是下一计划）"
+    );
+}
+
 #[test]
 fn group_key_fanout_never_skips_a_member_silently() {
     let src = include_str!("commands/groups.rs");
