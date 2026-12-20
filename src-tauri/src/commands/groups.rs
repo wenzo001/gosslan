@@ -200,6 +200,7 @@ pub async fn distribute_group_key(
             mark_pending_group_key(&mut pending, m, &group_id);
         }
     }
+    crate::network::transport::publish_group_state_v2(s, &group_id, None).await;
     Ok(())
 }
 
@@ -318,6 +319,7 @@ pub async fn rename_group(
         };
         let _ = try_send(s, m, &msg).await;
     }
+    crate::network::transport::publish_group_state_v2(s, &group_id, None).await;
     let _ = s.app.emit("groups-updated", &group_id);
     Ok(())
 }
@@ -417,6 +419,7 @@ async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], k
             mark_pending_group_key(&mut pending, m, group_id);
         }
     }
+    crate::network::transport::publish_group_state_v2(s, group_id, None).await;
 }
 
 /// 为群轮换出一把新群密钥，并只发给**当前成员表**里的剩余成员。
@@ -693,7 +696,10 @@ pub async fn transfer_group_creator(
     }
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::set_group_creator(&dbc, &group_id, &new_creator).map_err(|e| e.to_string())?;
+        let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
+        db::sign_group_transfer_v2(&tx, &group_id, &s.device_id, &s.identity, &new_creator)?;
+        db::set_group_creator(&tx, &group_id, &new_creator).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
     }
     for m in &group.members {
         if m == &s.device_id {
@@ -706,6 +712,7 @@ pub async fn transfer_group_creator(
         };
         let _ = try_send(s, m, &msg).await;
     }
+    crate::network::transport::publish_group_state_v2(s, &group_id, None).await;
     // 群内提示：其余成员各自在 `handle_group_creator_changed` 里插一条，发起方（原群主）
     // 走的是 `from == 自己 ⇒ 直接 return` 那条早退，所以必须在这里补上，否则只有发起方
     // 看不到这次转让 —— 与「踢人」的 ③ 是同一个坑。

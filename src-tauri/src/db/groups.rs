@@ -601,6 +601,7 @@ pub fn delete_group(conn: &Connection, group_id: &str) -> Result<()> {
         "DELETE FROM settings WHERE key = ?1",
         params![crate::db::group_history_state_key(group_id)],
     )?;
+    forget_group_state_v2(&tx, group_id)?;
     tx.execute("DELETE FROM groups WHERE id = ?1", params![group_id])?;
     tx.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
     tx.commit()?;

@@ -1,19 +1,18 @@
 # Gosslan E2EE v2 — 交接（2026-12-20）
 
-## 状态一句话
+## 当前进度
 
-**只完成安全基础的前五个小计划，不是完整 E2EE 升级，不能验收为“全部完成”。**
-Plan 1–5 已实现/审查/验证；网络自动发送、群表与密钥应用、保护级别 UI、v2 握手/AEAD、离线重封、PFS 都尚未做。
+目标仍为 active。Plan 6 已接通签名群资料同步，见 [计划及边界](plans/2026-12-20-e2ee-v2-group-state-sync.md)。群钥仍走旧版路径，不能据此显示 v2 保护。下一步是群密钥 epoch、分发和离线重封，随后处理会话认证、防降级及保护级别 UI。
 
 ## 工作区
 
 - **继续在这里：** `D:\fwd\code\gosslan-e2ee-v2`
 - 分支：`feat/e2ee-v2-clean`
-- 交接 HEAD：`5b50dae039d5a8877919c49d5716186a6952067c`（本交接文档会新增一个 docs 提交）
+- Plan 6 起点为 `05991e16`，接手时先核对当前分支、HEAD 和本地改动。
 - 该 worktree 干净，只含本任务提交（从基线 55e5dde9 重放）。
 - **不要在主 checkout `D:\fwd\code\gosslan` 上继续/提交/还原**：它的分支为 `feat/e2ee-v2-group-authority`，HEAD 已到 `811f551f`，含其他会话提交和约 21 个未提交修改（前端、文件、protocol 等）。不要把那些脏文件带进本任务，也不要回滚它们。
 - 旧验证 worktree `D:\fwd\code\gosslan-verify-e2ee` 停在旧提交 `45bcf157`，只作历史验证参考。
-- worktree 的 `node_modules`/`dist` junction 指向主 checkout。Rust 验证设置 `CARGO_TARGET_DIR=D:\fwd\code\gosslan\src-tauri\target`，在 worktree 运行 `node scripts/verify.mjs --group rust` 可复现。
+- worktree 的 `node_modules`/`dist` junction 指向主 checkout，不要通过这些链接写入。Rust 验证设置 `CARGO_TARGET_DIR=D:\fwd\code\gosslan-e2ee-v2\src-tauri\target`，在 worktree 运行 `node scripts/verify.mjs --group rust`。
 
 ## 已批准的产品决定（用户确认）
 
@@ -31,6 +30,7 @@ Plan 1–5 已实现/审查/验证；网络自动发送、群表与密钥应用�
 - Plan 3：`docs/superpowers/plans/2026-12-18-e2ee-v2-member-attestation-exchange.md`
 - Plan 4：`docs/superpowers/plans/2026-12-18-e2ee-v2-group-state-store.md`
 - Plan 5：`docs/superpowers/plans/2026-12-18-e2ee-v2-group-state-wire.md`
+- Plan 6：`docs/superpowers/plans/2026-12-20-e2ee-v2-group-state-sync.md`
 - SDD ledgers：worktree 的 `.superpowers/sdd/<plan-slug>/progress.md`（ignored）
 - 旧报告只覆盖 Plan 1，已过时：`D:\fwd\code\gosslan\test-results\e2ee-v2-review-2026-12-18\implementation-report.md`；**本交接最重要**。
 
@@ -83,7 +83,26 @@ Plan 1–5 已实现/审查/验证；网络自动发送、群表与密钥应用�
   - 可能未来 caller 要把 `local` 从 `get_group_state_v2` 取，不能信随便给的值。
 - 测试：builder/guards/协议/DB 等，最终完整 Rust verify 全绿。
 
-## 最终验证证据
+### Plan 6 — 群主直连同步与原子应用
+
+- 前面 Plan 4–5 的说明记录当时行为。现在由 `prepare_owner_group_state_v2` 调用纯构建器，要求全员有匹配身份的自证。建群发钥、改名、名单或管理员变更、转让和重连会触发投递。心跳重试按成员和群隔离。
+- `apply_direct_group_state_v2` 只接受本机仍在群中的 epoch 0、空封装资料。只从直连签发者接收，绑定已验证 Hello 和本机身份。落库时群资料、已有会话标题、离群者待发清理、快照和转让记录一起提交。旧版邀请仍是增员前提。
+- 原群主签署转让。已有锚点的离线成员可验证新群主附带的最多 8 份连续转让证明。无锚点、缺链或新成员未参加旧转让时不依靠附件建立信任。没有远端持久化回执，不能保证所有离线成员已收敛。
+- 已针对独立复审提出的旧自证、退群后迟到快照和离线交接问题补充校验。尚无跨设备、BLE 或中继实测，Plan 5 的审查结论不覆盖这些改动。
+
+### Plan 6 复验
+
+- 在本工作树运行 `node scripts/verify.mjs --group rust`，fmt、Clippy、Release 单测与测试清单 4/4 通过，`2080 passed; 0 failed; 3 ignored`。Windows 清单 2083 条，macOS 按源码门控推导为 2110 条。跨平台清单核对不能代替在 macOS 上运行。
+- 重点看 `offline_member_requires_a_continuous_signed_transfer_chain`、`direct_sync_roundtrips_and_rejects_unknown_keys_epochs_or_departed_members`、`signed_snapshot_updates_members_admins_creator_and_title_atomically` 和 `group_state_v2_builder_is_pure_and_wired_to_owner_sync`。
+- `python scripts/verify-guards.py --list` 命中 300/300 个唯一锚点。带 Windows 测试清单，在隔离副本运行 `python scripts/verify-guards.py --only '心跳路径退回'`，1/1 条故障注入命中预期报错并恢复原字节。
+
+### AOCI 阻塞记录（2026-12-20）
+
+按用户决定，旧索引单独处理，本提交不更新正式索引或 Baseline。工作树内的 `aoci_maintain` 返回 `status=stopped`、`result=blocked`、`included=0`、`remaining=95`，含 81 个过期对象与 14 个缺项。另有孤儿候选 `code:skills-lock.json`，无未决事务、恢复或第三方字节冲突。
+
+用 `aoci index agent guide --agent codex --json` 可复查 `observed_pending`，用 `aoci scope status --json` 查看 3 个新增和 17 个变化的观察项。20 项均为前端测试，17 个原文件的基线 SHA-256 与 `0e6cd6d2` 一致，另外 3 个当时尚不存在。与任务起点 `55e5dde9` 比较这 20 项无差异。此处只核实来源，未确认观察项、移除孤儿或提交语义批次。后续单独维护时应重新读取实时 Guide。
+
+## Plan 1–5 历史验证证据
 
 - 最近一次（`2bb95cf7`）在 worktree 运行 `CARGO_TARGET_DIR=D:\fwd\code\gosslan\src-tauri\target node scripts/verify.mjs --group rust`：
   - fmt ✅，clippy `-D warnings --features bluetooth --all-targets` ✅；
@@ -96,11 +115,9 @@ Plan 1–5 已实现/审查/验证；网络自动发送、群表与密钥应用�
 
 ## 下一步（尚未做）
 
-1. **自动发送与接收应用**
-   - 接上 `build_owner_group_state_v2` 调用点（仅群主；只从已保存、Hello 验证过的 `db::get_peer_v2_attestation` 取每个成员证明；缺一不得造状态）。
-   - 发送 `Message::GroupStateV2`；处理离线/重连/重试；当前接收要求直连且 issuer==peer_id，未实现任何成员转发。
-   - 接收成功后把状态应用到 `groups` 表 name/admins/creator/members — 现在只写 `gsv2:` KV，**不改 groups 表、不改 GroupKey/epoch**。
-   - UI/保护级别完全未做。
+1. **多端验证与收敛**
+   - 真实双端验证首份状态、混合群、离线成员恢复、旧群主离线、跨多次转让和退群。考虑持久化回执，并明确超过转让链上限时的恢复流程。
+   - 旧版控制帧仍可改写群表。启用 v2 保护前必须同时限制旧入口，不能只信一份已收到的签名快照。
 2. **群密钥 epoch 与旧路径**
    - `key_epoch` 未用于选 key；`get_group_key` 仍只有 old single `gk:{gid}`。
    - 需要新旧 `GroupKey`/`GroupStateV2` 分流，按保护级别切换；旧 v1/混合群不能显示 v2。
@@ -121,9 +138,9 @@ Plan 1–5 已实现/审查/验证；网络自动发送、群表与密钥应用�
 - 新 Rust 测试名要加进 `src-tauri/test-baseline.windows.txt` 和 `test-baseline.macos.txt`。`node scripts/check-test-manifest.mjs --update` 只更新本机，`--sync-baselines` 同步 macOS，在 worktree 做。新增 `include!` 分册要登记 `all_db_src()` 等 source-view。
 - 改了源码锚点后跑 `python scripts/verify-guards.py --list`；Plan 3 曾因插入代码破坏旧 guard 锚点。
 - Windows 测试环境：
-  - `CARGO_TARGET_DIR=D:\fwd\code\gosslan\src-tauri\target`
+  - `CARGO_TARGET_DIR=D:\fwd\code\gosslan-e2ee-v2\src-tauri\target`
   - `RUSTFLAGS="-C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:D:\fwd\code\gosslan-e2ee-v2\src-tauri\windows-test.manifest"`
   - PATH 加 Windows Kits 的 mt.exe 目录（如 `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64`）
-- `build_owner_group_state_v2` 没生产调用；`Message::GroupStateV2` 接收臂也没人发起。`#[allow(dead_code)]` 是过渡。
+- 构建器的生产接线由 `group_state_v2_builder_is_pure_and_wired_to_owner_sync` 守卫。
 - 旧 `test-results/.../implementation-report.md` 只写 Plan 1，已过时；以本交接为准。
 - 目标仍 active，不应标 complete；真正完成要等剩余项实现、独立复审和完整验收。

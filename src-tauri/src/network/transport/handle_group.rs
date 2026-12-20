@@ -282,10 +282,8 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
             handle_group_file_cancel(state, peer_id, transfer_id, group_id, recipient, from).await;
         }
         // E2EE v2 群状态封套：直接发送方必须是签发者本人（本阶段不做中继），
-        // 权限/版本/名册/成员证明全部由 `db::accept_group_state_v2` 裁决。
-        // 这一臂不换钥、不改 `groups` 表、不回 Ack、不发帧；DB 锁只包住一次接受调用，
-        // 广播发生在锁释放之后（中间没有任何 `await`）。
-        Message::GroupStateV2 { envelope } => {
+        // 已验签 Hello、封套和群主自证必须使用同一把钥匙。资料与快照提交后才发事件。
+        Message::GroupStateV2 { envelope, transfers } => {
             if envelope.issuer != peer_id {
                 state.logger.warn(
                     "group",
@@ -296,14 +294,21 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                 );
                 return;
             }
+            if group_state_peer_key(state, peer_id).as_deref() != Some(&envelope.issuer_ed25519) {
+                state.logger.warn("group", format!("code=GROUP_STATE_V2_UNBOUND_ISSUER sender={peer_id}"));
+                return;
+            }
             let accepted = {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                db::accept_group_state_v2(&dbc, &envelope)
+                db::apply_direct_group_state_v2(
+                    &dbc, &envelope, &transfers, &state.device_id, &state.identity.ed25519_public_b64(),
+                )
             };
             match accepted {
-                Ok(()) => {
+                Ok(true) => {
                     let _ = state.app.emit("groups-updated", &envelope.state.group_id);
                 }
+                Ok(false) => {}
                 Err(reason) => {
                     state.logger.warn(
                         "group",

@@ -700,18 +700,19 @@ CASES: list[Case] = [
         why="三处补发点（拨号建链 / Hello / 心跳）的先后是这条链唯一的保护：\n"
         "     `handle_gossip` 在解密**之前**就把 msg_id 登进去重表，密钥后到时那一条\n"
         "     已经被「见过」挡掉 ⇒ 之后 group_outbox 重发多少次都没有消费者。\n"
-        "     注入用带注释锚点的完整块（同一形状在 Hello 与心跳两处都出现，\n"
-        "     短锚点会命中 2 次被脚本拒掉 —— 这本身就是「锚点必须唯一」那条纪律）。",
+        "     注入保留签名群资料重试，只把群消息挪到密钥前，确保确实命中心跳分支。",
         file=TAURI / "src" / "network" / "transport.rs",
         injections=[(
             """            // 心跳也是一次"链路确实活着"的重发机会（见 `requeue_group_keys_for_peer` 的注释）。
             requeue_group_keys_for_peer(state, &device_id);
             flush_pending_group_keys(state, &device_id).await;
+            retry_group_states_v2(state, &device_id).await;
             flush_group_outbox(state, &device_id).await;""",
             """            // 心跳也是一次"链路确实活着"的重发机会（见 `requeue_group_keys_for_peer` 的注释）。
             flush_group_outbox(state, &device_id).await;
             requeue_group_keys_for_peer(state, &device_id);
-            flush_pending_group_keys(state, &device_id).await;""",
+            flush_pending_group_keys(state, &device_id).await;
+            retry_group_states_v2(state, &device_id).await;""",
         )],
         cmd=cargo("test", "--lib", "group_keys_always_precede_group_messages"),
         cwd=TAURI,

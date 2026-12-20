@@ -431,6 +431,16 @@ pub fn delete_group_outbox_for_peer_in_group(
     peer_id: &str,
 ) -> Result<usize> {
     let tx = conn.unchecked_transaction()?;
+    let settled = delete_group_outbox_for_peer_in_tx(&tx, group_id, peer_id)?;
+    tx.commit()?;
+    Ok(settled)
+}
+
+fn delete_group_outbox_for_peer_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    group_id: &str,
+    peer_id: &str,
+) -> Result<usize> {
     // 先记下会被这次删除影响到的 msg_id，删完再按它们判"是否还有剩余行"。
     // 反过来做（先删再按 msg_id 反查）就拿不到被影响集合了。
     let ids: Vec<String> = {
@@ -457,7 +467,6 @@ pub fn delete_group_outbox_for_peer_in_group(
             params![msg_id, crate::error_codes::SEND_GROUP_MEMBER_GONE],
         )?;
     }
-    tx.commit()?;
     Ok(settled)
 }
 

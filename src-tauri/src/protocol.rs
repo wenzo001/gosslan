@@ -3160,11 +3160,14 @@ pub enum Message {
     /// （忽略这一条、不断链、不重投）。`envelope` 自带签发者、签发者 Ed25519 公钥与签名，
     /// 接收方必须先用 `validate_group_state_v2` / `accept_group_state_v2` 校验通过，才可
     /// 改变任何本地群状态；仅收到本帧不代表接受。接收端在群族处理臂 `handle_group_messages`
-    /// 中先要求直接发送方 `peer_id == envelope.issuer`，再交 `db::accept_group_state_v2`
-    /// 校验并接受（本阶段不中继、不换钥、也不改 `groups` 表）。
+    /// 中先校验直连发送方及 Hello 身份，再交 `db::apply_direct_group_state_v2`
+    /// 原子更新群资料与签名快照。本阶段不中继、不换钥。
     GroupStateV2 {
         /// 已签名、待接收方校验的 v2 群状态封套（模型定义与 `e2ee_v2` 共用一份）。
         envelope: crate::e2ee_v2::GroupStateEnvelopeV2,
+        /// 仅供已有锚点的离线成员验证历次群主移交，每份独立验签，不单独应用中间名册。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        transfers: Vec<crate::e2ee_v2::GroupStateEnvelopeV2>,
     },
     /// 群文件发起（不含文件内容）。`sealed_file_key`：发送方为本 transfer
     /// 生成的随机 32B 文件会话密钥，用**群密钥** AEAD 封装（seal_symmetric）——

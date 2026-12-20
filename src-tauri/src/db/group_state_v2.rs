@@ -1,16 +1,62 @@
 // 职责边界：
 // - settings KV（`gsv2:{group_id}`）中已接受的 v2 群状态：严格读取、写入与接受判定
-// - 只写 settings KV；不改 `groups` 表、不建表/不迁移、不接网络、GroupKey 或 UI
+// - 签名群资料、成员关系和已有会话标题的原子应用；不接管密钥或保护级别
 
 use crate::e2ee_v2::{accept_group_state_after, validate_group_state_v2, GroupStateEnvelopeV2};
 
 /// settings 里一份已接受 v2 群状态的存储键。按群 id 隔离，一个群一份。
-#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
 fn group_state_v2_key(group_id: &str) -> String {
     format!("gsv2:{group_id}")
 }
 
-#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
+/// 删除成员资料，只保留已接受的版本下限，防止旧群行重现后重放历史状态。
+fn forget_group_state_v2(conn: &Connection, group_id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        [format!("gsv2-xfer:{group_id}")],
+    )?;
+    let key = group_state_v2_key(group_id);
+    if let Some(raw) = get_setting_checked(conn, &key)? {
+        if let Ok(saved) = serde_json::from_str::<GroupStateEnvelopeV2>(&raw) {
+            set_setting(
+                conn,
+                &format!("gsv2-floor:{group_id}"),
+                &saved.state.state_version.to_string(),
+            )?;
+        }
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    }
+    Ok(())
+}
+
+// 只保留最近的交接证明，限制重连帧与一次验签的开销。缺链时拒绝，绝不重置为首次入群。
+const MAX_TRANSFER_PROOFS: usize = 8;
+
+pub(crate) fn group_transfers_v2(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Vec<GroupStateEnvelopeV2>, String> {
+    let raw =
+        get_setting_checked(conn, &format!("gsv2-xfer:{group_id}")).map_err(|e| e.to_string())?;
+    match raw {
+        Some(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn remember_transfer_v2(conn: &Connection, transfer: &GroupStateEnvelopeV2) -> Result<(), String> {
+    let group_id = &transfer.state.group_id;
+    let mut history = group_transfers_v2(conn, group_id)?;
+    history.push(transfer.clone());
+    history.drain(..history.len().saturating_sub(MAX_TRANSFER_PROOFS));
+    set_setting(
+        conn,
+        &format!("gsv2-xfer:{group_id}"),
+        &serde_json::to_string(&history).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn sorted_ids(mut ids: Vec<String>) -> Vec<String> {
     ids.sort();
     ids
@@ -25,7 +71,6 @@ fn sorted_ids(mut ids: Vec<String>) -> Vec<String> {
 /// 只做结构与名册校验，不要求 `issuer == state.creator`：群主转让后的状态由旧群主签发，
 /// 却写着新 `creator`，必须能正常读回；签发权限由 [`accept_group_state_after`] 结合
 /// 本地已接受状态判断。
-#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
 pub fn get_group_state_v2(
     conn: &Connection,
     group_id: &str,
@@ -56,17 +101,90 @@ pub fn get_group_state_v2(
 /// **调用方必须先校验**（正常入口是 [`accept_group_state_v2`]）：本函数不重复
 /// `validate_group_state_v2`，也不碰 `groups` 表。单条 UPSERT 原子生效；JSON 序列化
 /// 失败映射为 `rusqlite::Error::ToSqlConversionFailure`，不 panic。
-#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
-pub fn set_group_state_v2(
-    conn: &Connection,
-    envelope: &GroupStateEnvelopeV2,
-) -> rusqlite::Result<()> {
+fn set_group_state_v2(conn: &Connection, envelope: &GroupStateEnvelopeV2) -> rusqlite::Result<()> {
     let value = serde_json::to_string(envelope)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     set_setting(conn, &group_state_v2_key(&envelope.state.group_id), &value)
 }
 
-/// 校验并接受一份 v2 群状态；只有全部检查通过才写入 `gsv2:{group_id}`。
+/// 接收直连群资料。传输层已比对本次 Hello 的签发者身份。
+/// 这里只支持无密钥的资料同步，不能在未安装密钥时推进 epoch。
+/// 同一份已提交封套重送不重复落库，不发 UI 事件。
+pub(crate) fn apply_direct_group_state_v2(
+    conn: &Connection,
+    candidate: &GroupStateEnvelopeV2,
+    transfers: &[GroupStateEnvelopeV2],
+    me: &str,
+    my_key: &str,
+) -> Result<bool, String> {
+    let state = &candidate.state;
+    if state.key_epoch != 0 || !state.key_wraps.is_empty() || state.state_version == 0 {
+        return Err("unsupported group state version or key material".into());
+    }
+    if state.name.trim().is_empty()
+        || state.name.chars().count() > crate::commands::MAX_GROUP_NAME_LEN
+        || state.admins.len() > crate::state::MAX_GROUP_ADMINS
+    {
+        return Err("invalid group name or administrator count".into());
+    }
+    if !state
+        .v2_members
+        .iter()
+        .any(|a| a.device_id == me && a.ed25519_pubkey == my_key)
+    {
+        return Err("missing local member identity".into());
+    }
+    if !state
+        .v2_members
+        .iter()
+        .any(|a| a.device_id == candidate.issuer && a.ed25519_pubkey == candidate.issuer_ed25519)
+    {
+        return Err("issuer key does not match member proof".into());
+    }
+    let current = get_group_checked(conn, &state.group_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("missing group")?;
+    if !current.members.iter().any(|id| id == me) || transfers.len() > MAX_TRANSFER_PROOFS {
+        return Err("local membership or creator mismatch".into());
+    }
+    // 过渡期仍由 GroupKey 处理入群。迟到的签名快照不能单独把刚退群的人加回来。
+    if state.v2_members.len() != state.members.len()
+        || state.members.len() > current.members.len()
+        || state.members.iter().any(|m| !current.members.contains(m))
+    {
+        return Err("group membership requires a current invitation".into());
+    }
+    if get_setting_checked(conn, &group_state_v2_key(&state.group_id)).map_err(|e| e.to_string())?
+        == Some(serde_json::to_string(candidate).map_err(|e| e.to_string())?)
+    {
+        return Ok(false);
+    }
+    for proof in &state.v2_members {
+        if !group_proof_matches_binding(conn, proof)?
+            || get_peer_v2_attestation(conn, &proof.device_id)
+                .is_some_and(|p| p.ed25519_pubkey != proof.ed25519_pubkey)
+        {
+            return Err("unsupported or conflicting member identity".into());
+        }
+    }
+    accept_group_state_v2(conn, candidate, transfers)?;
+    Ok(true)
+}
+
+fn group_proof_matches_binding(
+    conn: &Connection,
+    proof: &crate::e2ee_v2::MemberV2Attestation,
+) -> Result<bool, String> {
+    if proof.version != crate::e2ee_v2::MEMBER_V2_VERSION {
+        return Ok(false);
+    }
+    let pinned = get_friend_pubkeys_checked(conn, &proof.device_id)
+        .map_err(|e| e.to_string())?
+        .and_then(|(_, ed)| ed);
+    Ok(!pinned.is_some_and(|key| key != proof.ed25519_pubkey))
+}
+
+/// 校验并接受一份 v2 群状态；群资料和 `gsv2:{group_id}` 同事务生效。
 ///
 /// - 候选自身先过 [`validate_group_state_v2`]（签名、名册、成员证明、密钥封装）。
 /// - 本地已有状态：严格读回后交给 [`accept_group_state_after`] 判断（同群、由本地
@@ -76,34 +194,68 @@ pub fn set_group_state_v2(
 ///   `state.creator`；再走 [`accept_group_state_after`] 的 `None` 分支做结构校验。
 /// - 本地存储损坏/读失败、legacy 群读取失败都直接报错，**不会被当成"首次状态"**；
 ///   任何拒绝都在写入之前返回，因此不会留下半份状态。
-#[allow(dead_code)] // 由 GroupKey v2 接线计划使用（本计划只落存储/接受助手）。
-pub fn accept_group_state_v2(
+fn accept_group_state_v2(
     conn: &Connection,
     candidate: &GroupStateEnvelopeV2,
+    transfers: &[GroupStateEnvelopeV2],
 ) -> Result<(), String> {
     let group_id = candidate.state.group_id.as_str();
-    validate_group_state_v2(candidate)
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let local = get_group_state_v2(&tx, group_id)?;
+    // 转让证明只推进验签锚点。无锚点时不能用附件自举，旧名册也不能覆盖当前表。
+    let mut anchor = local.as_ref();
+    if let Some(saved) = local.as_ref() {
+        for step in transfers
+            .iter()
+            .filter(|e| e.state.state_version > saved.state.state_version)
+        {
+            if step.state.creator == step.issuer
+                || step.state.key_epoch != 0
+                || !step.state.key_wraps.is_empty()
+                || step
+                    .state
+                    .v2_members
+                    .iter()
+                    .any(|a| a.version != crate::e2ee_v2::MEMBER_V2_VERSION)
+            {
+                return Err("invalid transfer proof".into());
+            }
+            accept_group_state_after(anchor, step)?;
+            remember_transfer_v2(&tx, step)?;
+            anchor = Some(step);
+        }
+    }
+    accept_group_state_after(anchor, candidate)
         .map_err(|e| format!("rejected v2 group state for group {group_id:?}: {e}"))?;
-
-    let local = get_group_state_v2(conn, group_id)?;
-    if let Some(local) = local.as_ref() {
-        accept_group_state_after(Some(local), candidate)
-            .map_err(|e| format!("rejected v2 group state for group {group_id:?}: {e}"))?;
+    let legacy = get_group_checked(&tx, group_id)
+        .map_err(|e| format!("failed to read legacy group {group_id:?}: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "rejected initial v2 group state for group {group_id:?}: legacy group not found"
+            )
+        })?;
+    if let Some(saved) = &local {
+        if legacy.creator != saved.state.creator
+            && legacy.creator != candidate.state.creator
+            && legacy.creator != candidate.issuer
+        {
+            return Err("signed state conflicts with local creator".into());
+        }
     } else {
-        let legacy = get_group_checked(conn, group_id)
-            .map_err(|e| format!("failed to read legacy group {group_id:?}: {e}"))?
-            .ok_or_else(|| {
-                format!(
-                    "rejected initial v2 group state for group {group_id:?}: legacy group not found"
-                )
-            })?;
+        if let Some(floor) = get_setting_checked(&tx, &format!("gsv2-floor:{group_id}"))
+            .map_err(|e| e.to_string())?
+        {
+            if candidate.state.state_version <= floor.parse::<u64>().map_err(|e| e.to_string())? {
+                return Err("state version predates group deletion".into());
+            }
+        }
         if legacy.creator != candidate.state.creator {
             return Err(format!(
                 "rejected initial v2 group state for group {group_id:?}: legacy creator {:?} differs from candidate creator {:?}",
                 legacy.creator, candidate.state.creator
             ));
         }
-        if sorted_ids(legacy.members) != sorted_ids(candidate.state.members.clone()) {
+        if sorted_ids(legacy.members.clone()) != sorted_ids(candidate.state.members.clone()) {
             return Err(format!(
                 "rejected initial v2 group state for group {group_id:?}: legacy members differ from candidate members"
             ));
@@ -113,25 +265,164 @@ pub fn accept_group_state_v2(
                 "rejected initial v2 group state for group {group_id:?}: legacy admins differ from candidate admins"
             ));
         }
-        if candidate.issuer != candidate.state.creator {
+        if candidate.issuer != candidate.state.creator
+            || !candidate.state.v2_members.iter().any(|a| {
+                a.device_id == candidate.issuer && a.ed25519_pubkey == candidate.issuer_ed25519
+            })
+        {
             return Err(format!(
-                "rejected initial v2 group state for group {group_id:?}: issuer {:?} is not candidate creator {:?}",
+                    "rejected initial v2 group state for group {group_id:?}: issuer {:?} does not match creator identity {:?}",
                 candidate.issuer, candidate.state.creator
             ));
         }
-        accept_group_state_after(None, candidate)
-            .map_err(|e| format!("rejected initial v2 group state for group {group_id:?}: {e}"))?;
     }
+    let next = &candidate.state;
+    // 旧 GroupKey 可能先更新了成员表，同时检查上一份签名名册，防止漏清离群者的队列。
+    let removed = legacy
+        .members
+        .iter()
+        .chain(local.iter().flat_map(|e| &e.state.members))
+        .filter(|id| !next.members.contains(id))
+        .collect::<std::collections::HashSet<_>>();
+    for peer in removed {
+        delete_group_outbox_for_peer_in_tx(&tx, group_id, peer).map_err(|e| e.to_string())?;
+    }
+    rename_group_in_tx(&tx, group_id, &next.name).map_err(|e| e.to_string())?;
+    set_group_creator(&tx, group_id, &next.creator).map_err(|e| e.to_string())?;
+    replace_group_members_in_tx(&tx, group_id, &next.members).map_err(|e| e.to_string())?;
+    replace_group_admins_in_tx(&tx, group_id, &next.admins).map_err(|e| e.to_string())?;
+    if candidate.issuer != next.creator {
+        remember_transfer_v2(&tx, candidate)?;
+    }
+    set_group_state_v2(&tx, candidate)
+        .map_err(|e| format!("failed to persist v2 group state for group {group_id:?}: {e}"))?;
+    tx.commit().map_err(|e| e.to_string())
+}
 
-    set_group_state_v2(conn, candidate)
-        .map_err(|e| format!("failed to persist v2 group state for group {group_id:?}: {e}"))
+/// 只在本机群主签发或重投自己签过的转让时返回封套。调用者持 DB 锁。
+/// changed 表示本轮首次提交该版本，最后一份自证到齐时需通知全群。
+pub(crate) fn prepare_owner_group_state_v2(
+    conn: &Connection,
+    group_id: &str,
+    me: &str,
+    identity: &crate::crypto::Identity,
+) -> Result<Option<(GroupStateEnvelopeV2, bool)>, String> {
+    use crate::e2ee_v2::{build_owner_group_state_v2, sign_member_v2, MEMBER_V2_VERSION};
+    let Some(mut group) = get_group_checked(conn, group_id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if !group.members.iter().any(|m| m == me) {
+        return Ok(None);
+    }
+    let local = get_group_state_v2(conn, group_id)?;
+    if local
+        .as_ref()
+        .is_some_and(|e| e.state.key_epoch != 0 || !e.state.key_wraps.is_empty())
+    {
+        return Err("cannot replace group key material with metadata".into());
+    }
+    // 相同集合在不同端的 SQLite 返回顺序可能不同；时钟变化本身不产生新版本。
+    group.members.sort();
+    group.admins.sort();
+    if group.creator != me {
+        // 旧群主只可重发自己签过、且仍与当前名册相符的转让。绝不代新群主签下一版。
+        return Ok(local
+            .filter(|e| {
+                e.issuer == me
+                    && e.issuer_ed25519 == identity.ed25519_public_b64()
+                    && e.state.creator == group.creator
+                    && e.state.members == group.members
+                    && e.state.admins == group.admins
+                    && e.state.name == group.name
+            })
+            .map(|e| (e, false)));
+    }
+    let mut proofs = Vec::with_capacity(group.members.len());
+    for member in &group.members {
+        let proof = if member == me {
+            sign_member_v2(identity, me, MEMBER_V2_VERSION, 0)
+        } else {
+            let Some(proof) = get_peer_v2_attestation(conn, member) else {
+                return Ok(None);
+            };
+            if proof.device_id != *member || !group_proof_matches_binding(conn, &proof)? {
+                return Ok(None);
+            }
+            proof
+        };
+        proofs.push(proof);
+    }
+    if let Some(saved) = &local {
+        let s = &saved.state;
+        if saved.issuer == me
+            && saved.issuer_ed25519 == identity.ed25519_public_b64()
+            && s.creator == me
+            && s.members == group.members
+            && s.admins == group.admins
+            && s.name == group.name
+            && s.v2_members == proofs
+        {
+            return Ok(Some((saved.clone(), false)));
+        }
+    }
+    let envelope = build_owner_group_state_v2(
+        identity,
+        me,
+        &group,
+        local.as_ref(),
+        &proofs,
+        get_clock(conn, &format!("group:{group_id}")),
+    )?;
+    set_group_state_v2(conn, &envelope).map_err(|e| e.to_string())?;
+    Ok(Some((envelope, true)))
+}
+
+/// 和 set_group_creator 共用调用方事务。混合群继续使用旧转让，不伪造缺失的成员证明。
+pub(crate) fn sign_group_transfer_v2(
+    tx: &rusqlite::Transaction<'_>,
+    group_id: &str,
+    me: &str,
+    identity: &crate::crypto::Identity,
+    successor: &str,
+) -> Result<(), String> {
+    let group = get_group_checked(tx, group_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("missing group")?;
+    if group.creator != me || successor == me || !group.members.iter().any(|m| m == successor) {
+        return Err("invalid group transfer".into());
+    }
+    let Some((current, _)) = prepare_owner_group_state_v2(tx, group_id, me, identity)? else {
+        return Ok(());
+    };
+    let mut next = current.state.clone();
+    next.state_version = next
+        .state_version
+        .checked_add(1)
+        .ok_or("state version overflow")?;
+    next.creator = successor.to_owned();
+    next.admins.retain(|a| a != successor);
+    let transfer = crate::e2ee_v2::sign_group_state(identity, me, next);
+    accept_group_state_after(Some(&current), &transfer)?;
+    remove_group_admin(tx, group_id, successor).map_err(|e| e.to_string())?;
+    remember_transfer_v2(tx, &transfer)?;
+    set_group_state_v2(tx, &transfer).map_err(|e| e.to_string())
+}
+
+/// 建链只查与该成员共同参与的群，包含本机曾经转让、仍需向离线成员重发的群。
+pub(crate) fn shared_group_ids_v2(conn: &Connection, me: &str, peer: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.group_id FROM group_members m JOIN group_members p ON p.group_id = m.group_id
+         WHERE m.device_id = ?1 AND p.device_id = ?2",
+    )?;
+    let rows = stmt.query_map(params![me, peer], |row| row.get(0))?;
+    rows.collect()
 }
 
 #[cfg(test)]
 mod group_state_v2_tests {
     use super::{
-        accept_group_state_v2, create_group, get_group_checked, get_group_state_v2, get_setting,
-        replace_group_admins, set_group_state_v2, set_setting,
+        create_group, get_group_checked, get_group_state_v2, get_setting, replace_group_admins,
+        set_group_state_v2, set_setting,
     };
     use crate::crypto::Identity;
     use crate::db::SCHEMA;
@@ -147,6 +438,13 @@ mod group_state_v2_tests {
     const ADMIN_B: &str = "admin-b-device";
     const MEMBER: &str = "member-device";
     const NEWCOMER: &str = "newcomer-device";
+
+    fn accept_group_state_v2(
+        conn: &Connection,
+        candidate: &GroupStateEnvelopeV2,
+    ) -> Result<(), String> {
+        super::accept_group_state_v2(conn, candidate, &[])
+    }
 
     struct GroupActors {
         owner: Identity,
@@ -249,6 +547,313 @@ mod group_state_v2_tests {
 
     fn stored_raw(conn: &Connection) -> Option<String> {
         get_setting(conn, &format!("gsv2:{GROUP}"))
+    }
+
+    fn remember_members(conn: &Connection, actors: &GroupActors) {
+        for proof in actors.state().v2_members {
+            super::set_peer_v2_attestation(conn, &proof.device_id, &proof).unwrap();
+        }
+    }
+
+    #[test]
+    fn owner_sync_requires_all_proofs_and_persists_before_reusing_a_version() {
+        let actors = GroupActors::generate();
+        let conn = conn_with_legacy_group(&actors);
+        let prepare = || super::prepare_owner_group_state_v2(&conn, GROUP, OWNER, &actors.owner);
+        assert_eq!(prepare().unwrap(), None);
+        remember_members(&conn, &actors);
+        assert_eq!(
+            super::prepare_owner_group_state_v2(&conn, GROUP, ADMIN_A, &actors.admin_a).unwrap(),
+            None
+        );
+        let wrong = sign_member_v2(&actors.member, MEMBER, MEMBER_V2_VERSION + 1, 0);
+        super::set_peer_v2_attestation(&conn, MEMBER, &wrong).unwrap();
+        assert_eq!(prepare().unwrap(), None);
+        let mut broken = sign_member_v2(&actors.member, MEMBER, MEMBER_V2_VERSION, 0);
+        broken.sig.clear();
+        super::set_peer_v2_attestation(&conn, MEMBER, &broken).unwrap();
+        assert!(prepare().is_err());
+        assert_eq!(stored_raw(&conn), None);
+        remember_members(&conn, &actors);
+        conn.execute_batch(
+            "CREATE TRIGGER fail_state BEFORE INSERT ON settings
+            WHEN NEW.key='gsv2:group-v2' BEGIN SELECT RAISE(ABORT, 'disk failure'); END;",
+        )
+        .unwrap();
+        assert!(prepare().is_err());
+        assert_eq!(stored_raw(&conn), None);
+        conn.execute_batch("DROP TRIGGER fail_state").unwrap();
+        let (first, changed) = prepare().unwrap().unwrap();
+        assert!(changed);
+        assert_eq!(first.state.state_version, 1);
+        assert_eq!(
+            get_group_state_v2(&conn, GROUP).unwrap(),
+            Some(first.clone())
+        );
+        super::observe_clock(&conn, &format!("group:{GROUP}"), 42).unwrap();
+        assert_eq!(prepare().unwrap(), Some((first, false)));
+        super::rename_group(&conn, GROUP, "Second").unwrap();
+        let (next, changed) = prepare().unwrap().unwrap();
+        assert!(changed);
+        assert_eq!(next.state.state_version, 2);
+        assert_eq!(next.state.name, "Second");
+        assert_eq!(next.state.key_epoch, 0);
+        assert!(next.state.key_wraps.is_empty());
+        assert_eq!(
+            super::shared_group_ids_v2(&conn, OWNER, MEMBER).unwrap(),
+            [GROUP]
+        );
+        assert!(super::shared_group_ids_v2(&conn, OWNER, NEWCOMER)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn direct_sync_roundtrips_and_rejects_unknown_keys_epochs_or_departed_members() {
+        let actors = GroupActors::generate();
+        let sender = conn_with_legacy_group(&actors);
+        let receiver = conn_with_legacy_group(&actors);
+        remember_members(&sender, &actors);
+        let prepare = || {
+            super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        let wire = serde_json::to_vec(&crate::protocol::Message::GroupStateV2 {
+            envelope: prepare(),
+            transfers: vec![],
+        })
+        .unwrap();
+        let crate::protocol::Message::GroupStateV2 { envelope, .. } =
+            serde_json::from_slice(&wire).unwrap()
+        else {
+            panic!("wrong frame")
+        };
+        let accept = |e: &GroupStateEnvelopeV2| {
+            super::apply_direct_group_state_v2(
+                &receiver,
+                e,
+                &[],
+                MEMBER,
+                &actors.member.ed25519_public_b64(),
+            )
+        };
+        assert!(super::apply_direct_group_state_v2(
+            &receiver,
+            &envelope,
+            &[],
+            MEMBER,
+            &actors.admin_a.ed25519_public_b64()
+        )
+        .is_err());
+        assert!(accept(&actors.initial()).is_err());
+        assert_eq!(stored_raw(&receiver), None);
+        assert_eq!(accept(&envelope), Ok(true));
+        assert_eq!(accept(&envelope), Ok(false));
+        // 已收到该成员主动退群，不能让更早签出的改名快照重新加人。
+        super::remove_group_member(&receiver, GROUP, ADMIN_B).unwrap();
+        super::rename_group(&sender, GROUP, "Delayed").unwrap();
+        let delayed = prepare();
+        assert!(accept(&delayed).is_err());
+        assert_eq!(
+            get_group_state_v2(&receiver, GROUP).unwrap(),
+            Some(envelope.clone())
+        );
+        super::remove_group_member(&sender, GROUP, ADMIN_B).unwrap();
+        let mut unsupported = envelope.state.clone();
+        unsupported.state_version += 1;
+        unsupported.key_epoch = 1;
+        assert!(accept(&sign_group_state(&actors.owner, OWNER, unsupported)).is_err());
+        super::insert_group_outbox(&receiver, "m", GROUP, ADMIN_A, "old").unwrap();
+        super::remove_group_member(&sender, GROUP, ADMIN_A).unwrap();
+        let next = prepare();
+        assert_eq!(accept(&next), Ok(true));
+        assert!(super::list_group_outbox(&receiver, ADMIN_A)
+            .unwrap()
+            .is_empty());
+        assert!(accept(&envelope).is_err());
+        super::delete_group(&receiver, GROUP).unwrap();
+        assert_eq!(stored_raw(&receiver), None);
+        assert!(accept(&next).is_err());
+        assert_eq!(get_group_state_v2(&receiver, GROUP), Ok(None));
+        // 即使同 id 的旧群行又出现，也不能把版本水位清零。
+        super::create_group(&receiver, GROUP, "Rejoined", OWNER, &next.state.members).unwrap();
+        assert!(accept(&next).is_err());
+        assert_eq!(get_group_state_v2(&receiver, GROUP), Ok(None));
+        super::rename_group(&sender, GROUP, "Rejoined").unwrap();
+        assert_eq!(accept(&prepare()), Ok(true));
+    }
+
+    #[test]
+    fn transfer_is_signed_by_previous_owner_and_reconnect_cannot_mint_another_version() {
+        let actors = GroupActors::generate();
+        let sender = conn_with_legacy_group(&actors);
+        let receiver = conn_with_legacy_group(&actors);
+        remember_members(&sender, &actors);
+        let prepare = || {
+            super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+                .unwrap()
+                .unwrap()
+        };
+        let accept = |e: &GroupStateEnvelopeV2| {
+            super::apply_direct_group_state_v2(
+                &receiver,
+                e,
+                &[],
+                MEMBER,
+                &actors.member.ed25519_public_b64(),
+            )
+        };
+        assert_eq!(accept(&prepare().0), Ok(true));
+        let tx = sender.unchecked_transaction().unwrap();
+        super::sign_group_transfer_v2(&tx, GROUP, OWNER, &actors.owner, ADMIN_A).unwrap();
+        super::set_group_creator(&tx, GROUP, ADMIN_A).unwrap();
+        tx.commit().unwrap();
+        let (transfer, changed) = prepare();
+        assert!(!changed);
+        assert_eq!(transfer.issuer, OWNER);
+        assert_eq!(transfer.state.creator, ADMIN_A);
+        assert_eq!(transfer.state.admins, [ADMIN_B]);
+        // 旧版转让通知先到，已锚定旧主的签名仍要能完成转让。
+        super::set_group_creator(&receiver, GROUP, ADMIN_A).unwrap();
+        assert_eq!(accept(&transfer), Ok(true));
+        assert_eq!(
+            get_group_checked(&receiver, GROUP)
+                .unwrap()
+                .unwrap()
+                .creator,
+            ADMIN_A
+        );
+        let (next, _) =
+            super::prepare_owner_group_state_v2(&sender, GROUP, ADMIN_A, &actors.admin_a)
+                .unwrap()
+                .unwrap();
+        assert_eq!(next.issuer, ADMIN_A);
+        assert_eq!(accept(&next), Ok(true));
+        assert!(accept(&transfer).is_err());
+    }
+
+    #[test]
+    fn offline_member_requires_a_continuous_signed_transfer_chain() {
+        let actors = GroupActors::generate();
+        let sender = conn_with_legacy_group(&actors);
+        let receiver = conn_with_legacy_group(&actors);
+        remember_members(&sender, &actors);
+        let me = actors.member.ed25519_public_b64();
+        let accept = |candidate: &GroupStateEnvelopeV2, transfers: &[GroupStateEnvelopeV2]| {
+            super::apply_direct_group_state_v2(&receiver, candidate, transfers, MEMBER, &me)
+        };
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(accept(&first, &[]), Ok(true));
+        for (issuer, identity, successor) in [
+            (OWNER, &actors.owner, ADMIN_A),
+            (ADMIN_A, &actors.admin_a, ADMIN_B),
+        ] {
+            let tx = sender.unchecked_transaction().unwrap();
+            super::sign_group_transfer_v2(&tx, GROUP, issuer, identity, successor).unwrap();
+            super::set_group_creator(&tx, GROUP, successor).unwrap();
+            tx.commit().unwrap();
+        }
+        super::rename_group(&sender, GROUP, "After transfers").unwrap();
+        let latest = super::prepare_owner_group_state_v2(&sender, GROUP, ADMIN_B, &actors.admin_b)
+            .unwrap()
+            .unwrap()
+            .0;
+        let transfers = super::group_transfers_v2(&sender, GROUP).unwrap();
+        assert_eq!(transfers.len(), 2);
+        assert!(accept(&latest, &[]).is_err());
+        assert!(accept(&latest, &transfers[1..]).is_err());
+        let mut tampered = transfers.clone();
+        tampered[0].state.name = "tampered".into();
+        assert!(accept(&latest, &tampered).is_err());
+        assert_eq!(get_group_state_v2(&receiver, GROUP).unwrap(), Some(first));
+        assert!(super::group_transfers_v2(&receiver, GROUP)
+            .unwrap()
+            .is_empty());
+        let wire = serde_json::to_vec(&crate::protocol::Message::GroupStateV2 {
+            envelope: latest,
+            transfers: transfers.clone(),
+        })
+        .unwrap();
+        let crate::protocol::Message::GroupStateV2 {
+            envelope,
+            transfers: chain,
+        } = serde_json::from_slice(&wire).unwrap()
+        else {
+            panic!("wrong frame")
+        };
+        assert_eq!(accept(&envelope, &chain), Ok(true));
+        let group = get_group_checked(&receiver, GROUP).unwrap().unwrap();
+        assert_eq!(group.creator, ADMIN_B);
+        assert_eq!(group.name, "After transfers");
+        assert_eq!(
+            super::group_transfers_v2(&receiver, GROUP).unwrap(),
+            transfers
+        );
+    }
+
+    #[test]
+    fn bootstrap_rejects_an_issuer_key_outside_the_creator_proof() {
+        let actors = GroupActors::generate();
+        let conn = conn_with_legacy_group(&actors);
+        let wrong = sign_group_state(&actors.member, OWNER, actors.state());
+        assert!(accept_group_state_v2(&conn, &wrong).is_err());
+        assert_eq!(stored_raw(&conn), None);
+    }
+
+    #[test]
+    fn signed_snapshot_updates_members_admins_creator_and_title_atomically() {
+        let actors = GroupActors::generate();
+        let conn = conn_with_legacy_group(&actors);
+        let first = actors.initial();
+        accept_group_state_v2(&conn, &first).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO conversations(id, kind, name, unread, updated_at)
+             VALUES (?1, 'group', 'Engineering', 7, 10)",
+            [format!("group:{GROUP}")],
+        )
+        .unwrap();
+        let title = || {
+            conn.query_row(
+                "SELECT name, unread FROM conversations WHERE id=?1",
+                [format!("group:{GROUP}")],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        let next = actors.owner_signed(|s| {
+            s.state_version += 1;
+            s.name = "Design".into();
+            s.creator = ADMIN_A.into();
+            s.admins = vec![ADMIN_B.into()];
+            s.members.retain(|id| id != MEMBER);
+            s.v2_members.retain(|a| a.device_id != MEMBER);
+        });
+        conn.execute_batch(
+            "CREATE TRIGGER fail_state BEFORE UPDATE ON settings
+            WHEN NEW.key='gsv2:group-v2' BEGIN SELECT RAISE(ABORT, 'disk failure'); END;",
+        )
+        .unwrap();
+        assert!(accept_group_state_v2(&conn, &next).is_err());
+        assert_eq!(get_group_state_v2(&conn, GROUP).unwrap(), Some(first));
+        let before = get_group_checked(&conn, GROUP).unwrap().unwrap();
+        assert_eq!(before.creator, OWNER);
+        assert!(before.members.iter().any(|m| m == MEMBER));
+        assert_eq!(before.admins.len(), 2);
+        assert_eq!(title(), ("Engineering".into(), 7));
+        conn.execute_batch("DROP TRIGGER fail_state").unwrap();
+        accept_group_state_v2(&conn, &next).unwrap();
+        let after = get_group_checked(&conn, GROUP).unwrap().unwrap();
+        assert_eq!(after.creator, ADMIN_A);
+        assert_eq!(after.admins, [ADMIN_B]);
+        assert!(!after.members.iter().any(|m| m == MEMBER));
+        assert_eq!(after.name, "Design");
+        assert_eq!(title(), ("Design".into(), 7));
+        assert_eq!(get_group_state_v2(&conn, GROUP).unwrap(), Some(next));
     }
 
     #[test]

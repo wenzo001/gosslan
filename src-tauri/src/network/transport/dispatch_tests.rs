@@ -205,7 +205,7 @@ fn dispatch_arms_and_volume_arms_agree() {
         // + `GroupFileResume`（2026-10-21 P1-03 真续传：接收端 → 发送端的偏移回执）
         // + `GroupFileCancel`（2026-10-23 B3b：按成员取消，发送方 ↔ 接收方两个方向）
         // + `GroupStateV2`（2026-12-18 E2EE v2 群状态接线：直接发送方须为签发者，
-        //   接收臂把接受判定交给 `db::accept_group_state_v2`）
+        //   接收臂把接受判定交给 `db::apply_direct_group_state_v2`）
         ("handle_group_messages", 16),
         ("handle_identity_and_friend_messages", 8),
         ("handle_messaging_arm", 4),

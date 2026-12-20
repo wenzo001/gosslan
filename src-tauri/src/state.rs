@@ -297,6 +297,12 @@ pub struct PeerVersion {
     pub protocol_version: Option<u32>,
     /// 对端应用版本串，**只给人看**（不参与兼容判断）
     pub app_version: Option<String>,
+    /// 仅由本次已验签且成功落库的成员证明设置，独立于未签名的版本号。
+    #[serde(skip)]
+    pub(crate) group_state_key: Option<String>,
+    /// 发送队列拒收的群。断线后的新 Hello 始终重新检查共同群。
+    #[serde(skip)]
+    pub(crate) pending_group_states: std::collections::HashSet<String>,
 }
 
 /// 一条已建立的 TCP 连接。

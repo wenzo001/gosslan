@@ -1021,7 +1021,7 @@ fn group_snapshots_use_one_transaction_and_emit_only_after_success() {
 }
 
 /// E2EE v2 群状态帧（2026-12-18 接线）：路由归群族、先绑直接发送方、只经存储接受助手落库、
-/// 成功后且在锁外才广播；这一臂不换钥、不改 `groups` 表、不回 Ack、不发帧。
+/// 先核对本次 Hello 密钥；群表与快照由 DB 同事务更新，成功后在锁外广播。
 ///
 /// 钉的是**顺序与形状**（行为半边是 `db::group_state_v2` 的现有接受/拒绝真值表 +
 /// `dispatch_arms_and_volume_arms_agree` 的族臂逐一对应）。下面每条都有正控：能找到锚点
@@ -1062,9 +1062,12 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
     let lock_at = arm
         .find("let dbc = state.db.lock")
         .expect("GroupStateV2 接收臂必须显式持 DB 锁把接受调用包住");
+    let key_at = arm.find("group_state_peer_key(state, peer_id)")
+        .expect("必须比对当前已验签 Hello 的公钥");
+    assert!(key_at < lock_at && arm[key_at..lock_at].contains("envelope.issuer_ed25519"));
     let accept_at = arm
-        .find("db::accept_group_state_v2(&dbc, &envelope)")
-        .expect("GroupStateV2 接收臂必须调用 `db::accept_group_state_v2(&dbc, &envelope)`");
+        .find("db::apply_direct_group_state_v2(")
+        .expect("GroupStateV2 必须经直连身份与原子落库入口");
     assert!(
         mismatch_at < lock_at && mismatch_at < accept_at,
         "发送方绑定必须排在 DB 锁 / accept 之前（当前 mismatch {mismatch_at}、lock {lock_at}、accept {accept_at}）"
@@ -1091,8 +1094,8 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
         "groups-updated 必须在 accept 成功之后才广播（accept {accept_at} / emit {emit_at}）"
     );
     assert!(
-        arm[accept_at..emit_at].contains("Ok(())"),
-        "广播必须挂在 `Ok(())` 成功分支下，不能失败也刷新界面"
+        arm[accept_at..emit_at].contains("Ok(true)"),
+        "只有提交新状态才能发事件，重复帧与拒绝均不刷新"
     );
     let rejected_at = arm
         .find("code=GROUP_STATE_V2_REJECTED")
@@ -1109,7 +1112,7 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
     }
 
     // 这一臂是同步的（没有 await）⇒ 不存在“持着 DB 锁跨 await”的形状；
-    // 不换钥、不改 legacy 群表、不绕过 accept 直接写 KV、不 Ack、不回发任何帧。
+    // 不换钥、不绕过原子接受入口直接写群表或 KV、不 Ack、不回发任何帧。
     assert!(
         !arm.contains(".await"),
         "GroupStateV2 接收臂里出现了 await ⇒ DB 锁可能跨 await，且接收路径不应再发起异步副作用"
@@ -1130,18 +1133,14 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
     ] {
         assert!(
             !arm.contains(forbidden),
-            "GroupStateV2 接收臂不许出现 `{forbidden}`：本计划只接受 v2 状态，不换钥/不改群表/不 Ack/不发帧"
+            "GroupStateV2 接收臂不许出现 `{forbidden}`：禁止绕过原子接受入口或产生额外副作用"
         );
     }
 }
 
-/// 群主侧构建器是纯函数：只签名与校验，不落库/不发送；本计划也**不自动调用**它。
-///
-/// 守卫两半：函数体内无 IO/发送/await（且版本递增走 `checked_add` 不 panic），
-/// 同时全部 commands 分册、db 分册与 transport 生产码里没有调用点 —— 计划明确「发送留到下一计划」，
-/// 防止顺手把它接进用户动作或收包路径。下一计划接线时需同时更新本条（这是有意的）。
+/// 构建器保持纯函数；签名由 DB 内的群主入口统一执行，命令和重连都须真正使用它。
 #[test]
-fn group_state_v2_builder_is_pure_and_not_yet_invoked_by_commands_or_transport() {
+fn group_state_v2_builder_is_pure_and_wired_to_owner_sync() {
     let e2ee = include_str!("e2ee_v2.rs");
     let body = rust_fn_body(e2ee, "pub fn build_owner_group_state_v2(");
     let body_flat = code_flat(&body);
@@ -1175,21 +1174,29 @@ fn group_state_v2_builder_is_pure_and_not_yet_invoked_by_commands_or_transport()
         );
     }
 
-    let commands = code_flat(all_commands_src());
-    assert!(
-        !commands.contains("build_owner_group_state_v2("),
-        "本计划不把构建器接进任何命令/用户动作（发送是下一计划；扫描 all_commands_src）"
-    );
-    let db = code_flat(all_db_src());
-    assert!(
-        !db.contains("build_owner_group_state_v2("),
-        "本计划不让 db 分册自动调用构建器（发送是下一计划；扫描 all_db_src）"
-    );
-    let transport = code_flat(&crate::network::transport_src_for_guards());
-    assert!(
-        !transport.contains("build_owner_group_state_v2("),
-        "本计划不自动构建或发送群状态（发送是下一计划；扫描 transport 全集）"
-    );
+    let db = rust_fn_body(all_db_src(), "pub(crate) fn prepare_owner_group_state_v2(");
+    for step in ["get_peer_v2_attestation(", "build_owner_group_state_v2(", "set_group_state_v2("] {
+        assert!(code_flat(&db).contains(step), "群主同步缺少 {step}");
+    }
+    let view = crate::network::transport_src_for_guards();
+    let publish = rust_fn_body(&view, "pub(crate) async fn publish_group_state_v2(");
+    assert!(publish.contains("db::prepare_owner_group_state_v2("));
+    assert!(publish.contains("Message::GroupStateV2"));
+    let key_check = publish.find("pending_group_keys").expect("先判定该成员的群钥是否仍在待发");
+    let send = publish.find("try_send(").unwrap();
+    assert!(key_check < send && code_flat(&publish[key_check..send]).contains(".get(&id)"));
+    assert!(code_flat(&publish[key_check..send]).contains(".contains(group_id)"));
+    assert!(code_flat(&publish).contains("key_pending||try_send("), "待发群钥必须阻止提前投递快照");
+    assert!(publish[send..].contains("pending_group_states.insert("), "钥匙待发或投递失败都必须登记快照重试");
+    let identity = rust_fn_body(&view, "async fn handle_identity_and_friend_messages(");
+    let (hello, heartbeat) = identity.split_once("Message::Heartbeat {").unwrap();
+    assert!(hello.find("flush_pending_group_keys(").unwrap() < hello.find("sync_group_states_after_hello(").unwrap());
+    assert!(heartbeat.contains("retry_group_states_v2("));
+    assert!(!heartbeat.contains("sync_group_states_after_hello("));
+    for function in ["pub async fn distribute_group_key(", "pub async fn rename_group(", "async fn resend_group_key_to(", "pub async fn transfer_group_creator("] {
+        let command = rust_fn_body(all_commands_src(), function);
+        assert!(command.contains("publish_group_state_v2("), "{function} 未接通签名群状态发送");
+    }
 }
 
 #[test]

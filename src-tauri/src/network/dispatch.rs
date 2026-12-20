@@ -232,6 +232,7 @@ mod tests {
     #[test]
     fn group_state_v2_is_normal_control_like_group_key() {
         let state_msg = Message::GroupStateV2 {
+            transfers: vec![],
             envelope: crate::e2ee_v2::GroupStateEnvelopeV2 {
                 state: crate::e2ee_v2::GroupStateV2 {
                     group_id: "g1".into(),

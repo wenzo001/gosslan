@@ -134,19 +134,20 @@ fn remember_peer_v2_attestation(
     device_id: &str,
     ed25519_pubkey: &str,
     att: Option<&crate::e2ee_v2::MemberV2Attestation>,
-) {
+) -> bool {
     // 旧端/未携带是正常情况（可选字段），静默跳过。
     let Some(att) = att else {
-        return;
+        return false;
     };
-    if !crate::e2ee_v2::v2_attestation_matches_identity(att, device_id, ed25519_pubkey) {
+    if att.version != crate::e2ee_v2::MEMBER_V2_VERSION
+        || !crate::e2ee_v2::v2_attestation_matches_identity(att, device_id, ed25519_pubkey) {
         state.logger.warn(
             "transport",
             format!(
                 "code=V2_ATTESTATION_REJECTED peer={device_id} —— v2 成员能力证明与 Hello 身份不符或自签名无效，忽略（不影响链路）"
             ),
         );
-        return;
+        return false;
     }
     // 本地 peer 条目必须已验签且 ed25519 与本次 Hello 一致（与 verify_hello 同一把尺子）。
     // 已认证链路上的后续 Hello 若携带冲突公钥，`upsert_peer` 会保留旧条目且
@@ -162,7 +163,7 @@ fn remember_peer_v2_attestation(
                 "code=V2_ATTESTATION_PEER_UNVERIFIED peer={device_id} —— 本地 peer 条目缺失/未验签或 ed25519 与已验签身份不符，不落库（不影响链路）"
             ),
         );
-        return;
+        return false;
     }
     let write_result = {
         // 仅在同步块内持锁；先读后写，同一份证明重复到达时不重复写 JSON。
@@ -180,7 +181,9 @@ fn remember_peer_v2_attestation(
                 "code=V2_ATTESTATION_WRITE_FAILED peer={device_id} err={e} —— v2 成员能力证明未落库，忽略（不影响链路）"
             ),
         );
+        return false;
     }
+    true
 }
 
 /// 在线节点表里的公钥**能否作为 Hello 的身份绑定** —— 唯一判定点。

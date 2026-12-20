@@ -1,5 +1,148 @@
-// 待发群密钥登记表：登记 / 判留 / 清理 / 重发（以纯逻辑为主，便于单测）。
+// 群密钥待发和独立的签名群资料同步；两条路径不共享成功标记。
 // 从 transport.rs 搬出：`include!` 回同一模块 ⇒ 模块路径、可见性、测试全名一字不变。
+
+/// 只认最新 Hello 成功保存的自证，且当前 peer 身份仍与它一致。无签名版本位不参与。
+fn group_state_peer_key(state: &AppState, peer: &str) -> Option<String> {
+    let key = state
+        .peer_versions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(peer)?
+        .group_state_key
+        .clone()?;
+    let peers = state.peers.lock().unwrap_or_else(|e| e.into_inner());
+    v2_attestation_peer_binding_ok(peers.get(peer), &key).then_some(key)
+}
+
+fn group_state_targets(
+    proofs: &[crate::e2ee_v2::MemberV2Attestation],
+    me: &str,
+    known: &HashMap<String, crate::state::PeerVersion>,
+    only: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut recipients = Vec::new();
+    for proof in proofs {
+        if proof.device_id == me {
+            continue;
+        }
+        let Some(hello) = known.get(&proof.device_id) else {
+            continue;
+        };
+        // 任何在线成员退回旧版或换了身份，暂停整群签名资料同步。
+        if hello.group_state_key.as_deref() != Some(proof.ed25519_pubkey.as_str()) {
+            return Vec::new();
+        }
+        if only.is_none() || only == Some(proof.device_id.as_str()) {
+            recipients.push((proof.device_id.clone(), proof.ed25519_pubkey.clone()));
+        }
+    }
+    recipients
+}
+
+/// 资料改变时扇出，单个成员重连且资料未变时仅向该成员重投。数据落库后才允许入队。
+pub(crate) async fn publish_group_state_v2(state: &AppState, group_id: &str, peer: Option<&str>) {
+    let prepared = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::prepare_owner_group_state_v2(&dbc, group_id, &state.device_id, &state.identity)
+            .and_then(|result| match result {
+                Some((env, changed)) => Ok(Some((
+                    env,
+                    changed,
+                    db::group_transfers_v2(&dbc, group_id)?,
+                ))),
+                None => Ok(None),
+            })
+    };
+    let (envelope, changed, transfers) = match prepared {
+        Ok(Some(result)) => result,
+        Ok(None) => return,
+        Err(e) => {
+            state.logger.warn(
+                "group",
+                format!("code=GROUP_STATE_V2_PREPARE_FAILED group={group_id} err={e}"),
+            );
+            return;
+        }
+    };
+    let recipients = {
+        let known = state
+            .peer_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        group_state_targets(&envelope.state.v2_members, &state.device_id, &known,
+            if changed { None } else { peer })
+    };
+    for (id, key) in recipients {
+        if group_state_peer_key(state, &id).as_deref() != Some(key.as_str()) {
+            continue;
+        }
+        // 新成员不应看到自己加入前的群资料。交接帧本身不再作为附件重复发送。
+        let history = transfers
+            .iter()
+            .filter(|e| {
+                e.state.state_version < envelope.state.state_version
+                    && e.state
+                        .v2_members
+                        .iter()
+                        .any(|a| a.device_id == id && a.ed25519_pubkey == key)
+            })
+            .cloned()
+            .collect();
+        let msg = Message::GroupStateV2 {
+            envelope: envelope.clone(),
+            transfers: history,
+        };
+        // 新成员必须先收到建群用的 GroupKey。若它仍待发，快照也等到下一次冲刷。
+        let key_pending = state
+            .pending_group_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .is_some_and(|groups| groups.contains(group_id));
+        if key_pending || try_send(state, &id, &msg).await.is_err() {
+            if let Some(hello) = state
+                .peer_versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&id)
+            {
+                hello.pending_group_states.insert(group_id.to_owned());
+            }
+        }
+    }
+}
+
+async fn sync_group_states_after_hello(state: &AppState, peer: &str) {
+    let ids = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::shared_group_ids_v2(&dbc, &state.device_id, peer)
+    };
+    match ids {
+        Ok(ids) => {
+            for id in ids {
+                publish_group_state_v2(state, &id, Some(peer)).await;
+            }
+        }
+        Err(e) => state.logger.warn(
+            "group",
+            format!("code=GROUP_STATE_V2_LIST_FAILED peer={peer} err={e}"),
+        ),
+    }
+}
+
+/// 先取走失败集合，投递再次失败会重新登记。重读当前名册，绝不缓存并重发旧封套。
+async fn retry_group_states_v2(state: &AppState, peer: &str) {
+    let pending = state
+        .peer_versions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(peer)
+        .map(|v| std::mem::take(&mut v.pending_group_states))
+        .unwrap_or_default();
+    for group_id in pending {
+        publish_group_state_v2(state, &group_id, Some(peer)).await;
+    }
+}
 
 /// 登记一个待发群密钥（幂等）。
 pub(crate) fn mark_pending_group_key(

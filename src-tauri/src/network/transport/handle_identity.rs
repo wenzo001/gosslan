@@ -36,19 +36,6 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(device_id.clone(), content_features);
-            // 记录对端声明的版本（同样不签名）。TCP 与 BLE 都走这一个写入点：
-            // 两条 transport 建链后都会把这个已验签的 Hello 交回 `handle_message`。
-            state
-                .peer_versions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    device_id.clone(),
-                    crate::state::PeerVersion {
-                        protocol_version,
-                        app_version,
-                    },
-                );
             let ip = state
                 .peers
                 .lock()
@@ -81,11 +68,33 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
             // v2 成员能力证明：Hello 已认证（TCP 入站/出站拨号、BLE 建链均先验签），且本分支
             // 已先 upsert_peer + mark 把本地 peer 条目置为已验签；helper 还要求 ed25519 与
             // 已验签条目一致。任何不合法/未验签/冲突都只记日志忽略，不拒绝链路。
-            remember_peer_v2_attestation(
+            let proven = remember_peer_v2_attestation(
                 state,
                 &device_id,
                 &hello_e,
                 v2_attestation.as_ref(),
+            );
+            // 声明版本只供显示。群资料同步只依据已验签并成功持久化的独立成员证明。
+            if !proven {
+                let bound = {
+                    let peers = state.peers.lock().unwrap_or_else(|e| e.into_inner());
+                    v2_attestation_peer_binding_ok(peers.get(&device_id), &hello_e)
+                };
+                if bound {
+                    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = db::clear_peer_v2_attestation(&dbc, &device_id) {
+                        crate::logging::log_write_failure(&state.logger, "clear_peer_v2_attestation", e);
+                    }
+                }
+            }
+            state.peer_versions.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                device_id.clone(),
+                crate::state::PeerVersion {
+                    protocol_version,
+                    app_version,
+                    group_state_key: proven.then_some(hello_e),
+                    pending_group_states: Default::default(),
+                },
             );
             // 对齐单聊逻辑时钟：避免离线期间的时钟落差让后续新消息序号偏小。
             {
@@ -99,6 +108,9 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
             // 同建链路径：群密钥先于群消息，且每次 Hello 都重新登记一遍（幂等、帧很小）。
             requeue_group_keys_for_peer(state, &device_id);
             flush_pending_group_keys(state, &device_id).await;
+            if proven {
+                sync_group_states_after_hello(state, &device_id).await;
+            }
             flush_group_outbox(state, &device_id).await;
             // 重连补拉（用户 2026-10-27）：A 发任务时 C 离线、随后 A 也下线 ⇒ C 再上线时
             // 没有任何人会主动推给它。这里向刚连上的 peer 问一份**摘要**，真落后才写 pending，
@@ -137,6 +149,7 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
             // 心跳也是一次"链路确实活着"的重发机会（见 `requeue_group_keys_for_peer` 的注释）。
             requeue_group_keys_for_peer(state, &device_id);
             flush_pending_group_keys(state, &device_id).await;
+            retry_group_states_v2(state, &device_id).await;
             flush_group_outbox(state, &device_id).await;
             flush_pending_reads(state, &device_id).await;
             flush_pending_group_reads(state, &device_id).await;

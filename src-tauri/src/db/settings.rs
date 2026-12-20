@@ -133,6 +133,12 @@ pub fn get_peer_v2_attestation(
     serde_json::from_str(&raw).ok()
 }
 
+/// 已认证的对端退回旧版或不再提供可用证明，后续重启也不能再用旧自证签发状态。
+pub(crate) fn clear_peer_v2_attestation(conn: &Connection, device_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", [format!("v2att:{device_id}")])?;
+    Ok(())
+}
+
 /// 持久化某个对端的 v2 成员能力证明；只写 `settings` KV，不改 schema。
 ///
 /// JSON 序列化失败时映射为 `rusqlite::Error::ToSqlConversionFailure`，不 panic。
@@ -285,6 +291,18 @@ mod peer_v2_attestation_tests {
             extra.push(suffix);
             let _ = std::fs::remove_file(std::path::PathBuf::from(extra));
         }
+    }
+
+    #[test]
+    fn legacy_hello_invalidation_removes_only_the_previous_peer_proof() {
+        let conn = conn_with_settings();
+        for id in ["a", "b"] {
+            set_peer_v2_attestation(&conn, id, &attestation_for(id)).unwrap();
+        }
+        clear_peer_v2_attestation(&conn, "a").unwrap();
+        clear_peer_v2_attestation(&conn, "a").unwrap();
+        assert_eq!(get_peer_v2_attestation(&conn, "a"), None);
+        assert!(get_peer_v2_attestation(&conn, "b").is_some());
     }
 
     #[test]

@@ -1520,8 +1520,10 @@ mod tests {
         assert_eq!(validate_group_state_v2(&envelope), Ok(()));
         let msg = Message::GroupStateV2 {
             envelope: envelope.clone(),
+            transfers: vec![],
         };
         let value = serde_json::to_value(&msg).unwrap();
+        assert!(value.get("transfers").is_none());
         assert_eq!(value["type"], serde_json::json!("group_state_v2"));
         assert_eq!(
             value["envelope"],
@@ -1538,7 +1540,8 @@ mod tests {
         // 走真实帧解码入口（不是裸 serde）：已知的新类型不得被误降级成 Unknown。
         let decoded = crate::network::transport::decode_frame(&wire).unwrap();
         match decoded {
-            Message::GroupStateV2 { envelope: back } => {
+            Message::GroupStateV2 { envelope: back, transfers } => {
+                assert!(transfers.is_empty());
                 assert_eq!(back, envelope, "全部封套字段必须逐字往返");
                 assert!(verify_group_state_envelope(&back), "往返后签名仍须有效");
                 assert_eq!(validate_group_state_v2(&back), Ok(()));
@@ -1578,7 +1581,7 @@ mod tests {
             clock: 0,
         };
         let envelope = sign_group_state(&owner, "owner-dev", state);
-        let wire = serde_json::to_vec(&Message::GroupStateV2 { envelope }).unwrap();
+        let wire = serde_json::to_vec(&Message::GroupStateV2 { envelope, transfers: vec![] }).unwrap();
         match crate::network::transport::decode_frame(&wire) {
             Ok(Message::GroupStateV2 { .. }) => {}
             other => panic!("已知的 group_state_v2 必须被认出，实得 {other:?}"),

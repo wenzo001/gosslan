@@ -7,6 +7,30 @@
 // ⚠️ 本册**不进** `network::transport_src_for_guards()` 那份"生产码全集"视图：视图掺测试字面量会把
 // 按窗口取段的守卫飘到测试文本上（2026-10-06 实测 4 条假红）。`lib_tests.rs` 里那条登记对账守卫
 // 按 `_tests.rs` 结尾豁免本册 —— 别为了消红把测试文本并进去（那正是假绿的形状）。
+    #[test]
+    fn group_state_v2_retry_is_peer_scoped_and_mixed_hello_suppresses_fanout() {
+        let proof = |id| crate::e2ee_v2::sign_member_v2(
+            &crypto::Identity::generate(), id, crate::e2ee_v2::MEMBER_V2_VERSION, 0,
+        );
+        let members = [proof("me"), proof("one"), proof("two"), proof("offline")];
+        let mut known = HashMap::new();
+        for member in &members[1..3] {
+            known.insert(member.device_id.clone(), crate::state::PeerVersion {
+                group_state_key: Some(member.ed25519_pubkey.clone()),
+                ..Default::default()
+            });
+        }
+        let targets = |known: &HashMap<String, crate::state::PeerVersion>, peer: Option<&str>| group_state_targets(&members, "me", known, peer)
+            .into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(targets(&known, None), ["one", "two"]);
+        assert_eq!(targets(&known, Some("two")), ["two"]);
+        assert!(targets(&known, Some("outsider")).is_empty());
+        known.get_mut("two").unwrap().group_state_key = None;
+        assert!(targets(&known, Some("one")).is_empty());
+        known.get_mut("two").unwrap().group_state_key = Some("wrong-key".into());
+        assert!(targets(&known, None).is_empty());
+    }
+
     /// 「该给谁重发群密钥」的判据（2026-09-24 RC2：链路抖动后 GroupKey 永不重发）。
     #[test]
     fn group_ids_containing_picks_only_actual_members() {
