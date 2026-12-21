@@ -50,6 +50,12 @@ const G1 = "g-e2e-v2-multi";
 const G1_NAME = "E2E-V2-Multi";
 const G2 = "g-e2e-v2-rot";
 const G2_NAME = "E2E-V2-Rot";
+const G3 = "g-e2e-v2-xfer";
+const G3_NAME = "E2E-V2-Xfer";
+const G3_NAME_NEW = "E2E-V2-Xfer-Renamed";
+const G5 = "g-e2e-v2-mixed";
+const G5_NAME = "E2E-V2-Mixed";
+const G5_NAME_NEW = "E2E-V2-Mixed-Upgraded";
 const RUN_TAG = randomBytes(3).toString("hex");
 const LIE = process.argv.includes("--lie");
 const SCENARIO_ARG = process.argv.find((a) => a.startsWith("--scenario="));
@@ -90,6 +96,10 @@ function outboxOf(inst, msgId, peerId) {
 }
 function outboxGroup(inst, gid) {
   return dbAll(inst, "SELECT msg_id,peer_id,status FROM group_outbox WHERE group_id=?1", [gid]);
+}
+function xferOf(inst, gid) {
+  const raw = setting(inst, `gsv2-xfer:${gid}`);
+  try { return raw ? JSON.parse(raw) : []; } catch { return `UNPARSEABLE:${raw}`; }
 }
 
 /// 某一端关于某个群的**只读现场**：名册/creator/管理员/已接受状态/群钥/epoch/下限/v2 自证/消息。
@@ -248,6 +258,22 @@ function makeEnvelope({ gid, name, ownerLabel = "A", adminLabels, memberLabels, 
   });
 }
 
+/// 转让证明封套：签名者/密钥封装 AAD 绑定**旧群主**（fromLabel），`state.creator` 是新群主。
+/// 与 Rust `sign_group_transfer_v2` 的落库形状一致（version = 上一版 + 1、epoch 不变、
+/// 新群主从 admins 移除、key_wraps 覆盖全部成员）。
+function makeTransferEnvelope({ gid, name, fromLabel, toLabel, adminLabels, memberLabels, version, epoch, keyRaw, clock }) {
+  const from = ctx.crypto[fromLabel];
+  const fromNode = { ...from, memberNodes: ctx.nodeByRuntime };
+  return buildOwnerGroupState({
+    groupId: gid, name, creator: ctx.crypto[toLabel].deviceId,
+    admins: adminLabels.map((l) => ctx.crypto[l].deviceId),
+    members: memberLabels.map((l) => ctx.crypto[l].deviceId),
+    stateVersion: version, keyEpoch: epoch, groupKey: keyRaw,
+    owner: fromNode, issuerNode: fromNode,
+    attestations: Object.values(ctx.attsById), clock,
+  });
+}
+
 /// 写一个群的基础行（groups/group_members/group_admins/conversations/gk/gk-epoch），可带首份 v2 状态。
 function seedGroup(inst, { gid, name, ownerLabel = "A", adminLabels, memberLabels, keyRaw, epoch, env = null, resetClock = false }) {
   const creator = ctx.crypto[ownerLabel].deviceId;
@@ -290,6 +316,63 @@ async function setSetting(inst, key, value) {
   await seedRetry(inst, (db) => {
     if (value === null) db.prepare("DELETE FROM settings WHERE key=?1").run(key);
     else db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(key, value);
+  });
+}
+
+/// 停机复刻 `sign_group_transfer_v2` + `set_group_creator` + 发起方本地系统消息之外的持久化结果：
+/// `groups.creator` 改新主、新主从管理员表移除、`gsv2:` 落转让封套、`gsv2-xfer:` 追加该证明。
+/// 命令本事（IPC）不可进程外驱动；接收端验签/接链/改名提示仍由真实进程完成。
+function seedOwnerTransferOn(inst, gid, env, toLabel) {
+  const to = ctx.crypto[toLabel].deviceId;
+  seed(inst.db, (db) => {
+    db.prepare("UPDATE groups SET creator=?1 WHERE id=?2").run(to, gid);
+    db.prepare("DELETE FROM group_admins WHERE group_id=?1 AND device_id=?2").run(gid, to);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gsv2:${gid}`, JSON.stringify(env));
+    const key = `gsv2-xfer:${gid}`;
+    const raw = db.prepare("SELECT value FROM settings WHERE key=?1").get(key)?.value ?? null;
+    const list = raw ? JSON.parse(raw) : [];
+    list.push(env);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(key, JSON.stringify(list));
+  });
+}
+
+/// 停机复刻 `group_add_member` 的已提交结果：成员表加回 D，仅显式加人推进 `gk-invite`。
+/// 随后 `resend_group_key_to` 的签名 GroupKey（带 invitation）与 `publish_group_state_v2`
+/// 都由真实进程在 Hello 臂上完成。
+function seedReinviteD() {
+  const did = ctx.crypto.D.deviceId;
+  const invKey = `gk-invite:${Buffer.byteLength(G2, "utf8")}:${G2}${did}`;
+  seed(NODES.A.db, (db) => {
+    db.prepare("INSERT OR IGNORE INTO group_members(group_id,device_id) VALUES(?1,?2)").run(G2, did);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'1')").run(invKey);
+    // 显式重邀是群主动作；fixture 只改落库态，不写任何签名状态（版本由真实进程推进）。
+  });
+}
+
+/// 只改群名两处落库（groups + conversations）——菜单/命令本体是 IPC；签名状态由真实群主
+/// 进程在下一次 prepare/publish 时按新群名生成下一版。
+function seedGroupRename(inst, gid, name) {
+  seed(inst.db, (db) => {
+    db.prepare("UPDATE groups SET name=?1 WHERE id=?2").run(name, gid);
+    db.prepare("UPDATE conversations SET name=?1 WHERE id=?2").run(name, `group:${gid}`);
+  });
+}
+
+/// 模拟 C 是**未升级旧端**（本机没有 v2att / 没有已接受签名状态），同时 A/B/D 也不再持有
+/// C 的 v2 自证：真实旧端根本不会在 Hello 里带 `v2_attestation`，也不可能已接受 `gsv2:`。
+/// 只删证明/状态键，保留群行、群钥、历史消息；之后 C 升级重连时由真实 Hello 重新交换自证。
+function seedOldClientC() {
+  const cid = ctx.crypto.C.deviceId;
+  for (const l of ["A", "B", "D"]) {
+    seed(NODES[l].db, (db) => {
+      db.prepare("DELETE FROM settings WHERE key=?1").run(`v2att:${cid}`);
+    });
+  }
+  seed(NODES.C.db, (db) => {
+    for (const l of ["A", "B", "D"]) {
+      db.prepare("DELETE FROM settings WHERE key=?1").run(`v2att:${ctx.crypto[l].deviceId}`);
+    }
+    db.prepare("DELETE FROM settings WHERE key=?1").run(`gsv2:${G5}`);
   });
 }
 function retiredMarker(inst, gid, keyRaw) {
@@ -543,6 +626,29 @@ async function bringUpG1() {
     const s = snap(inst, G1);
     return s.state?.state?.state_version === 1 && v2Mirror(inst, G1, s).active;
   }), 90_000, "四端接受 A 签名的 v1 群状态且 v2 active");
+}
+
+/// 新开一个群 gid：四端基础行先落盘、只有 A 带签名 v1；B/C/D 必须经真实 Hello 收到并接受它。
+/// 这样 C/D 在后续场景里离线前已持有全部对端 v2att/好友锚点（真实握手所得，不靠夹具预填）。
+async function bringUpFreshGroup({ gid, name, keyRaw, env, prefix }) {
+  await stopAll();
+  for (const inst of ALL) {
+    seedGroup(inst, {
+      gid, name, adminLabels: ["B"], memberLabels: ORDER, keyRaw, epoch: 1,
+      env: inst.label === "A" ? env : null, resetClock: true,
+    });
+  }
+  seedOwnerProofs();
+  for (const l of ["B", "C", "D", "A"]) launch(NODES[l]);
+  for (const inst of ALL) await bootWait(inst, prefix);
+  await waitFor(() => ALL.every((inst) => {
+    const s = snap(inst, gid);
+    return s.state?.state?.state_version === 1 && v2Mirror(inst, gid, s).active;
+  }), 90_000, `${prefix}四端经真实 Hello 接受 v1 并 active`);
+}
+
+function snapshotAll(gid) {
+  return Object.fromEntries(ALL.map((i) => [i.label, snap(i, gid)]));
 }
 
 async function scenario01() {
@@ -1010,6 +1116,623 @@ async function scenario04() {
     JSON.stringify({ bad: allActive(G2, ["A", "B", "C"]), counts: ["A", "B", "C"].map((l) => [l, rowsOf(NODES[l], m6.msgId).length]) }));
 }
 
+async function scenario05() {
+  await stopAll();
+  const pre = snapshotAll(G2);
+  const aPre = pre.A; const dPre = pre.D;
+  check("05 重邀前落点：D 仍是删除态（无群/无 K4/floor=2/gk-left=A），A 的 gsv2-left-pending:D 仍在；A/B/C 在 G2 active v2（K4/epoch2）",
+    dPre.group === null && dPre.conv === null && dPre.gk === null && dPre.state === null
+      && dPre.floor === "2" && dPre.left === ctx.crypto.A.deviceId
+      && JSON.stringify(aPre.pendingByPeer.D) === JSON.stringify([G2])
+      && ["A", "B", "C"].every((l) => {
+        const s = pre[l];
+        return v2Mirror(NODES[l], G2, s).active && s.state?.state?.state_version === 2 && s.epoch === 2;
+      }),
+    "D 删除态 + A pending[D]=[g2] + A/B/C active v2/epoch2",
+    JSON.stringify({ D: brief(dPre), pendingA: aPre.pendingByPeer.D, bad: allActive(G2, ["A", "B", "C"]) }));
+
+  // 夹具：群主 A 重新邀请 D —— 只写 group_add_member 的落库结果：名册加回 D、显式加人推进
+  // gk-invite（grant 的 invitation 必须严格大于 D 已记录的 gk-seen=0）；状态版本/签名仍由真进程推进。
+  seedReinviteD();
+  const invKey = `gk-invite:${Buffer.byteLength(G2, "utf8")}:${G2}${ctx.crypto.D.deviceId}`;
+  const inv = setting(NODES.A, invKey);
+  const aInv = snap(NODES.A, G2);
+  check("05 重邀夹具落点：A 名册恢复 A/B/C/D、管理员仍 B、邀请序号 gk-invite:D=1；D 仍离线删除态（未偷跑）",
+    inv === "1" && memberLabelsFromNames(aInv.members).join(",") === "A,B,C,D"
+      && memberLabelsFromNames(aInv.admins).join(",") === "B"
+      && !procs.has(NODES.D.n) && snap(NODES.D, G2).group === null,
+    "gk-invite:D=1 / A 名册 A,B,C,D / D 离线无群",
+    JSON.stringify({ inv, invKey, A: brief(aInv), D: brief(snap(NODES.D, G2)) }));
+
+  // 先起 B/C（管理员/成员）与 D（等待群主）；最后起 A：D 的首次入群密钥必须来自 A 的签名 grant。
+  for (const l of ["B", "C", "D"]) launch(NODES[l]);
+  for (const l of ["B", "C", "D"]) await bootWait(NODES[l], "05 起 ");
+  await sleep(1000);
+  launch(NODES.A);
+  await bootWait(NODES.A, "05 群主回来 ");
+  await waitFor(() => ORDER.every((l) => {
+    const s = snap(NODES[l], G2);
+    return s.group !== null && s.state?.state?.state_version === 3
+      && memberLabelsFromNames(s.members).join(",") === "A,B,C,D"
+      && s.epoch === 2 && s.gk === ctx.keys.g2k2.toString("base64")
+      && v2Mirror(NODES[l], G2, s).active;
+  }), 120_000, "05 群主重邀后四端收敛：state_version=3 / epoch2 / K4 / 名册 A,B,C,D / active");
+  await sleep(1200); // 给历史同步/重复帧一个暴露窗口
+
+  const a = snap(NODES.A, G2); const b = snap(NODES.B, G2); const c = snap(NODES.C, G2); const d = snap(NODES.D, G2);
+  const envelopes = new Set(ORDER.map((l) => JSON.stringify(snap(NODES[l], G2).state)));
+  check("05 重邀生效：A 重新签发 state_version=3（issuer=A、creator=A、管理员=B、名册 A/B/C/D、epoch 2、同一把 K4、wraps 覆盖四人），四端同一封套且 v2 active",
+    envelopes.size === 1
+      && ["A", "B", "C", "D"].every((l) => {
+        const s = snap(NODES[l], G2); const st = s.state?.state;
+        return s.state?.issuer === ctx.crypto.A.deviceId
+          && st?.creator === ctx.crypto.A.deviceId && st?.key_epoch === 2
+          && JSON.stringify(memberLabelsFromNames(st?.admins ?? [])) === JSON.stringify(["B"])
+          && JSON.stringify(memberLabelsFromNames(st?.members ?? [])) === JSON.stringify(["A", "B", "C", "D"])
+          && JSON.stringify((st?.v2_members ?? []).map((x) => ctx.labelByRuntime[x.device_id]).sort()) === JSON.stringify(["A", "B", "C", "D"])
+          && JSON.stringify((st?.key_wraps ?? []).map((w) => ctx.labelByRuntime[w.member_id]).sort()) === JSON.stringify(["A", "B", "C", "D"])
+          && s.gk === ctx.keys.g2k2.toString("base64") && s.epoch === 2 && v2Mirror(NODES[l], G2, s).active;
+      }),
+    "四端同一 A 签名 v3 封套：creator A/admin B/members ABCD/epoch2/K4/4 wraps/active",
+    JSON.stringify({ same: envelopes.size, A: brief(a), B: brief(b), C: brief(c), D: brief(d), bad: allActive(G2) }));
+  check("05 重邀走的是新邀请而非旧通知：A 的 gk-invite:D=1、D 的 gk-seen=1 落库；D 无 gk-left/gk-allow，持有 K4，K3 仍退役；D 的 gsv2-floor 保留 2 且 3>2",
+    setting(NODES.A, invKey) === "1"
+      && setting(NODES.D, `gk-seen:${Buffer.byteLength(G2, "utf8")}:${G2}${ctx.crypto.A.deviceId}`) === "1"
+      && d.left === null && setting(NODES.D, `gk-allow:${G2}`) === null
+      && d.gk === ctx.keys.g2k2.toString("base64") && retiredMarker(NODES.D, G2, ctx.keys.g2k1)
+      && d.floor === "2" && d.state?.state?.state_version === 3,
+    "invite=1/seen=1/gk-left null/K4/K3 retired/floor=2<v3",
+    JSON.stringify({ invite: setting(NODES.A, invKey), seen: setting(NODES.D, `gk-seen:${Buffer.byteLength(G2, "utf8")}:${G2}${ctx.crypto.A.deviceId}`), left: d.left, allow: setting(NODES.D, `gk-allow:${G2}`), gk: d.gk === ctx.keys.g2k2.toString("base64") ? "K4" : d.gk, k3Retired: retiredMarker(NODES.D, G2, ctx.keys.g2k1), floor: d.floor }));
+  const obsolete = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_PENDING_OBSOLETE", { group: G2, peer: ctx.crypto.D.deviceId, reason: "rejoined" });
+  const outboxToD = ALL.map((i) => [i.label, outboxGroup(i, G2).filter((x) => x.peer_id === ctx.crypto.D.deviceId).length]);
+  check("05 A 的旧移除通知已被判定作废（pending 清空 + 日志 PENDING_OBSOLETE reason=rejoined）；四端没有面向 D 的旧待发行，D 无 outbox 残留",
+    a.pendingByPeer.D === null && obsolete >= 1 && outboxToD.every(([, n]) => n === 0) && d.outbox.length === 0,
+    "pending[D]=null / PENDING_OBSOLETE≥1 / outbox→D 全 0 / D outbox 0",
+    JSON.stringify({ pending: a.pendingByPeer.D, obsolete, outboxToD, dOutbox: d.outbox }));
+
+  // 旧消息/历史：m6 是 D 被移除期间（04）的 K4 消息；D 重邀回来（首次入群标记触发）必须经
+  // 群历史同步补回恰一行（与 delete_group 清掉历史状态后"被重新拉进群的人重新同步"的设计一致）。
+  const m6OnD = rowsOf(NODES.D, r.m6.msgId);
+  const m6Counts = ORDER.map((l) => [l, rowsOf(NODES[l], r.m6.msgId).length]);
+  const histLog = countLog(NODES.D.log, "群历史同步收口");
+  check("05 旧消息行为：移除期间发出的 m6 在 A/B/C 仍各恰一行；D 重邀后经群历史同步补回恰一行且明文/发送者正确（不丢不重），历史同步路径有真实日志",
+    m6Counts.every(([, n]) => n === 1)
+      && m6OnD.length === 1 && m6OnD[0].content === r.m6.content && m6OnD[0].sender_id === ctx.crypto.B.deviceId
+      && histLog >= 1,
+    "A/B/C/D m6 各 1 行且 D 明文正确；D 日志有历史同步收口",
+    JSON.stringify({ m6Counts, dM6: m6OnD.map((x) => x.content), histLog }));
+
+  // 重邀后新消息由 D 用 K4 发出：四端各恰一行 + Ack 回收 + sender delivered。
+  const m7 = await seedGroupMessage({
+    senderLabel: "D", gid: G2, name: G2_NAME, memberLabels: ORDER, keyRaw: ctx.keys.g2k2,
+    seq: 50, content: `e2ee-v2 05 D 重邀后 ${RUN_TAG}`,
+  });
+  r.m7 = m7;
+  for (const inst of ALL) await waitMsgOn(inst, m7.msgId, m7.content, 60_000, "05 D 重邀后发群消息");
+  for (const l of ["A", "B", "C"]) await waitOutboxClear(NODES.D, m7.msgId, ctx.crypto[l].deviceId);
+  await waitFor(() => rowsOf(NODES.D, m7.msgId)[0]?.status === "delivered", 30_000, "05 D 的 m7 被 GroupAck 推进到 delivered");
+  await sleep(800);
+  const m7Counts = ORDER.map((l) => [l, rowsOf(NODES[l], m7.msgId).length]);
+  check("05 重邀后 D 能正常参与：D 用 K4 发 m7 → 四端各恰一行、明文/sender=D/会话正确；D 的 outbox 被真实 GroupAck 清空、本地状态 delivered",
+    m7Counts.every(([, n]) => n === 1)
+      && ORDER.every((l) => {
+        const rows = rowsOf(NODES[l], m7.msgId);
+        return rows[0]?.content === m7.content && rows[0]?.sender_id === ctx.crypto.D.deviceId && rows[0]?.conv_id === `group:${G2}`;
+      })
+      && outboxGroup(NODES.D, G2).filter((x) => x.msg_id === m7.msgId).length === 0
+      && rowsOf(NODES.D, m7.msgId)[0]?.status === "delivered",
+    "四端 m7 各 1 行 / sender D / D outbox 0 / D:m7 delivered",
+    JSON.stringify({ m7Counts, outboxD: outboxGroup(NODES.D, G2), status: rowsOf(NODES.D, m7.msgId)[0]?.status }));
+  check("05 密钥边界：旧群钥 K3 解不开 m7 的密文，K4 解得开且明文一致；D 当前群钥=K4 且 K3 标记退役",
+    openGroupPayload(ctx.keys.g2k1, m7.payloadB64) === null
+      && JSON.parse(openGroupPayload(ctx.keys.g2k2, m7.payloadB64) ?? "null")?.content === m7.content
+      && d.gk === ctx.keys.g2k2.toString("base64") && retiredMarker(NODES.D, G2, ctx.keys.g2k1),
+    "K3→null；K4→明文；D:K4/K3 retired",
+    JSON.stringify({ k3: openGroupPayload(ctx.keys.g2k1, m7.payloadB64), k4: openGroupPayload(ctx.keys.g2k2, m7.payloadB64)?.slice(0, 16), dGk: d.gk, k3Retired: retiredMarker(NODES.D, G2, ctx.keys.g2k1) }));
+
+  // 无幽灵/无重复：每端群行 1、成员恰 4 无重复、会话行 1；m6 历史至多一行、m7 恰一行。
+  const counts = Object.fromEntries(ORDER.map((l) => [l, {
+    groups: dbOne(NODES[l], "SELECT COUNT(*) c FROM groups WHERE id=?1", [G2]).c,
+    members: dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G2]).c,
+    memberRows: dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G2]).c,
+    convs: dbOne(NODES[l], "SELECT COUNT(*) c FROM conversations WHERE id=?1", [`group:${G2}`]).c,
+    m6: rowsOf(NODES[l], r.m6.msgId).length, m7: rowsOf(NODES[l], m7.msgId).length,
+  }]));
+  check("05 四端无重复/幽灵：groups 每端恰 1 行、group_members 恰 4 行且 4 个不同 device_id、会话行恰 1；m6 与 m7 各恰 1 行（历史同步无重复）",
+    ORDER.every((l) => {
+      const x = counts[l];
+      return x.groups === 1 && x.members === 4 && x.memberRows === 4 && x.convs === 1 && x.m6 === 1 && x.m7 === 1;
+    }),
+    "每端 groups1/members4(去重)/conv1/m6=1/m7=1",
+    JSON.stringify(counts));
+
+  // 重启 D 做幂等复查：状态不回退、不重复入库、旧移除通知不复活。
+  const beforeRestart = snap(NODES.D, G2);
+  await stopOne(NODES.D);
+  launch(NODES.D);
+  await bootWait(NODES.D, "05 D 重启 ");
+  await sleep(1500);
+  const dAfter = snap(NODES.D, G2);
+  const sentRemovalV3 = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G2, peer: ctx.crypto.D.deviceId, version: "3" });
+  check("05 D 重启后保持重邀结果：仍 state_version=3/K4/active、m7 仍恰一行、gsv2-floor=2；A pending 不复活且从未发出 v3 移除通知",
+    dAfter.state?.state?.state_version === 3 && dAfter.gk === beforeRestart.gk
+      && dAfter.gk === ctx.keys.g2k2.toString("base64") && v2Mirror(NODES.D, G2, dAfter).active
+      && rowsOf(NODES.D, m7.msgId).length === 1 && rowsOf(NODES.D, r.m6.msgId).length === m6OnD.length
+      && dAfter.floor === "2" && snap(NODES.A, G2).pendingByPeer.D === null && sentRemovalV3 === 0,
+    "D: v3/K4/active/m7=1/m6 不变/floor=2；A pending null；removal v3=0",
+    JSON.stringify({ D: brief(dAfter), m6: rowsOf(NODES.D, r.m6.msgId).length, m7: rowsOf(NODES.D, m7.msgId).length, pending: snap(NODES.A, G2).pendingByPeer.D, sentRemovalV3 }));
+}
+
+async function scenario06() {
+  const env1 = makeEnvelope({
+    gid: G3, name: G3_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: ctx.keys.g3k1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G3, name: G3_NAME, keyRaw: ctx.keys.g3k1, env: env1, prefix: "06 " });
+  const init = snapshotAll(G3);
+  check("06 起点：四端经真实 Hello 接受 G3 v1（A 签名、creator=A、管理员=B、K3/epoch1、名册 A/B/C/D）且 active",
+    ORDER.every((l) => {
+      const s = init[l];
+      return s.state?.state?.state_version === 1 && s.state?.issuer === ctx.crypto.A.deviceId
+        && s.group?.creator === ctx.crypto.A.deviceId
+        && JSON.stringify(memberLabelsFromNames(s.admins)) === JSON.stringify(["B"])
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === ctx.keys.g3k1.toString("base64") && s.epoch === 1 && v2Mirror(NODES[l], G3, s).active;
+    }),
+    "四端 v1：issuer A/creator A/admin B/K3/epoch1/active",
+    JSON.stringify({ A: brief(init.A), bad: allActive(G3) }));
+
+  // 停机夹具：旧群主 A 已提交的转让结果（新主 B、B 移出管理员表、v2 转让封套、gsv2-xfer=[T1]）。
+  const t1 = makeTransferEnvelope({
+    gid: G3, name: G3_NAME, fromLabel: "A", toLabel: "B",
+    adminLabels: [], memberLabels: ORDER, version: 2, epoch: 1, keyRaw: ctx.keys.g3k1, clock: nowMs(),
+  });
+  ctx.keys.g3T1 = t1;
+  check("06 夹具自检：A→B 转让封套由旧群主 A 签名/封装（issuer=A、issuer_ed25519=A 公钥），state.creator=B、admins=[]、version=2、4 份 wraps 的 AAD 绑定 issuer=A",
+    verifyGroupStateEnvelope(t1) && t1.issuer === ctx.crypto.A.deviceId
+      && t1.issuer_ed25519 === ctx.crypto.A.ed25519Pub
+      && t1.state.creator === ctx.crypto.B.deviceId && t1.state.admins.length === 0
+      && t1.state.state_version === 2 && t1.state.key_epoch === 1
+      && t1.state.members.length === 4 && t1.state.v2_members.length === 4 && t1.state.key_wraps.length === 4,
+    "issuer=A/sig ok/creator=B/version2/epoch1/4 wraps",
+    JSON.stringify({ verify: verifyGroupStateEnvelope(t1), issuer: ctx.labelByRuntime[t1.issuer], creator: ctx.labelByRuntime[t1.state.creator], v: t1.state.state_version, wraps: t1.state.key_wraps.length }));
+
+  // C/D 离线；只停 A 写夹具，B 保持在线。A 重启后真实 Hello 把 T1 投给 B。
+  await stopOne(NODES.C);
+  await stopOne(NODES.D);
+  await stopOne(NODES.A);
+  seedOwnerTransferOn(NODES.A, G3, t1, "B");
+  const aFix = snap(NODES.A, G3); const bFix = snap(NODES.B, G3); const cFix = snap(NODES.C, G3); const dFix = snap(NODES.D, G3);
+  check("06 转让夹具落点：C/D 进程已停；A 本地 creator=B、管理员表无 B、gsv2 为 T1(v2)、gsv2-xfer=[T1]；在线的 B 仍停在 v1/creator=A，离线 C/D 仍 v1",
+    !procs.has(NODES.C.n) && !procs.has(NODES.D.n) && procs.has(NODES.B.n)
+      && aFix.group?.creator === ctx.crypto.B.deviceId && aFix.admins.length === 0
+      && aFix.state?.state?.state_version === 2 && aFix.state?.issuer === ctx.crypto.A.deviceId
+      && JSON.stringify((xferOf(NODES.A, G3) || []).map((e) => e.state.state_version)) === JSON.stringify([2])
+      && bFix.state?.state?.state_version === 1 && bFix.group?.creator === ctx.crypto.A.deviceId
+      && cFix.state?.state?.state_version === 1 && dFix.state?.state?.state_version === 1,
+    "C/D stopped / A:creator B,T1,xfer[2] / B:v1 / C,D:v1",
+    JSON.stringify({ procs: [...procs.keys()], A: brief(aFix), Axfer: (xferOf(NODES.A, G3) || []).map((e) => e.state.state_version), B: brief(bFix), C: brief(cFix), D: brief(dFix) }));
+
+  launch(NODES.A);
+  await bootWait(NODES.A, "06 旧群主 A 重启 ");
+  await waitFor(() => {
+    const sa = snap(NODES.A, G3); const sb = snap(NODES.B, G3);
+    return sb.group?.creator === ctx.crypto.B.deviceId
+      && sb.state?.state?.state_version >= 2
+      && [ctx.crypto.A.deviceId, ctx.crypto.B.deviceId].includes(sb.state?.issuer)
+      && sa.group?.creator === ctx.crypto.B.deviceId && sa.state?.state?.state_version === sb.state?.state?.state_version
+      && JSON.stringify(sa.state) === JSON.stringify(sb.state);
+  }, 60_000, "06 在线 B 接受 A 签名的 T1(v2) 并改 creator→B（A/B 收敛到同一封套）");
+  await sleep(1000);
+  const aT = snap(NODES.A, G3); const bT = snap(NODES.B, G3); const cT = snap(NODES.C, G3); const dT = snap(NODES.D, G3);
+  const bNotice = bT.msgs.filter((m) => m.kind === "system" && /新群主|group owner/.test(m.content));
+  const vAfterTransfer = bT.state?.state?.state_version;
+  check("06 群主转让在离线期生效：B 接受旧群主 A 签发的转让（state.creator=B、issuer∈{A,B}、version≥2、admins=[]、仍 K3/epoch1、名册 4 人）并 active；A/B 同一封套且本地 creator=B；B 落 1 条「新群主」系统消息；离线 C/D 仍 v1/creator=A",
+    bT.group?.creator === ctx.crypto.B.deviceId
+      && [ctx.crypto.A.deviceId, ctx.crypto.B.deviceId].includes(bT.state?.issuer)
+      && bT.state?.state?.state_version >= 2 && bT.state?.state?.creator === ctx.crypto.B.deviceId
+      && bT.admins.length === 0 && bT.gk === ctx.keys.g3k1.toString("base64") && bT.epoch === 1
+      && bNotice.length === 1 && v2Mirror(NODES.B, G3, bT).active
+      && aT.group?.creator === ctx.crypto.B.deviceId && aT.state?.state?.state_version === vAfterTransfer
+      && JSON.stringify(aT.state) === JSON.stringify(bT.state) && v2Mirror(NODES.A, G3, aT).active
+      && cT.state?.state?.state_version === 1 && cT.group?.creator === ctx.crypto.A.deviceId
+      && dT.state?.state?.state_version === 1 && dT.group?.creator === ctx.crypto.A.deviceId,
+    "B: version≥2/issuer∈{A,B}/creator B/admin []/notice1/active; A/B same; C,D:v1/A",
+    JSON.stringify({ A: brief(aT), B: brief(bT), Bnotice: bNotice.map((m) => m.content), C: brief(cT), D: brief(dT), badAB: allActive(G3, ["A", "B"]) }));
+
+  // 新群主 B 改名后重启：真实进程 prepare/publish 在当前版本上签发下一版（B 签名），旧群主 A 接受。
+  const vBeforeRename = vAfterTransfer;
+  await stopOne(NODES.B);
+  seedGroupRename(NODES.B, G3, G3_NAME_NEW);
+  launch(NODES.B);
+  await bootWait(NODES.B, "06 新群主 B 重启改名 ");
+  await waitFor(() => {
+    const sa = snap(NODES.A, G3); const sb = snap(NODES.B, G3);
+    return sa.state?.state?.state_version === vBeforeRename + 1 && sb.state?.state?.state_version === vBeforeRename + 1
+      && sa.state?.issuer === ctx.crypto.B.deviceId && sb.state?.issuer === ctx.crypto.B.deviceId
+      && sa.group?.name === G3_NAME_NEW && sb.group?.name === G3_NAME_NEW
+      && sa.conv?.name === G3_NAME_NEW && sb.conv?.name === G3_NAME_NEW
+      && v2Mirror(NODES.A, G3, sa).active && v2Mirror(NODES.B, G3, sb).active;
+  }, 90_000, `06 新群主 B 签发 state_version=${vBeforeRename + 1}（改名），旧群主 A 接受`);
+  const vRenamed = vBeforeRename + 1;
+  const aV3 = snap(NODES.A, G3); const bV3 = snap(NODES.B, G3);
+  check("06 新群主 B 实际行使管理权：B 在上一版上签名下一版（issuer=B、issuer_ed25519=B 公钥、creator=B、群名新值、K3/epoch1）经真实 GroupStateV2 被旧群主 A 接受，A/B 同一封套且 groups+conversations 标题同步改名、active",
+    aV3.state?.issuer === ctx.crypto.B.deviceId && bV3.state?.issuer === ctx.crypto.B.deviceId
+      && bV3.state?.issuer_ed25519 === ctx.crypto.B.ed25519Pub
+      && aV3.state?.state?.state_version === vRenamed && bV3.state?.state?.state_version === vRenamed
+      && aV3.state?.state?.creator === ctx.crypto.B.deviceId && aV3.state?.state?.name === G3_NAME_NEW
+      && aV3.group?.name === G3_NAME_NEW && bV3.group?.name === G3_NAME_NEW
+      && aV3.conv?.name === G3_NAME_NEW && bV3.conv?.name === G3_NAME_NEW
+      && aV3.gk === ctx.keys.g3k1.toString("base64") && aV3.epoch === 1
+      && JSON.stringify(aV3.state) === JSON.stringify(bV3.state)
+      && v2Mirror(NODES.A, G3, aV3).active && v2Mirror(NODES.B, G3, bV3).active,
+    `A/B state v${vRenamed} signed B/new name/conv renamed/K3/epoch1/same envelope/active`,
+    JSON.stringify({ A: brief(aV3), B: brief(bV3), Aconv: aV3.conv?.name, Bconv: bV3.conv?.name, same: JSON.stringify(aV3.state) === JSON.stringify(bV3.state), bad: allActive(G3, ["A", "B"]) }));
+
+  // 离线 C/D 重连：必须沿 T1 链接受 B 签名的 v3（改名后的当前状态）。
+  for (const l of ["C", "D"]) launch(NODES[l]);
+  for (const l of ["C", "D"]) await bootWait(NODES[l], "06 离线成员回来 ");
+  await waitFor(() => ORDER.every((l) => {
+    const s = snap(NODES[l], G3);
+    return s.state?.state?.state_version === vRenamed && s.state?.issuer === ctx.crypto.B.deviceId
+      && s.group?.creator === ctx.crypto.B.deviceId && s.group?.name === G3_NAME_NEW
+      && s.state?.state?.name === G3_NAME_NEW && s.state?.state?.creator === ctx.crypto.B.deviceId
+      && s.gk === ctx.keys.g3k1.toString("base64") && s.epoch === 1
+      && v2Mirror(NODES[l], G3, s).active;
+  }), 120_000, "06 C/D 重连后沿 T1 链接受 B 签名 v3，四端 active");
+  await sleep(1000);
+  const fin = snapshotAll(G3);
+  const finNoticeRows = Object.fromEntries(["B", "C", "D"].map((l) => [l, fin[l].msgs.filter((m) => m.kind === "system" && /新群主|group owner/.test(m.content)).map((m) => m.content)]));
+  // 观察（记录在报告，不作为 E2EE 权限通过条件）：离线恢复后群历史同步会把各端**各自落库**的
+  // 「新群主」系统消息互相搬运（每端 msg_id 是独立 uuid），实测 B/C/D 会看到 2~3 条提示，
+  // 且各端 locale 判定不同时会出现中英重复。这里只要求「必须存在指向新群主的提示」，不把
+  // 既有系统消息去重缺陷伪装成 E2EE 状态失败；精确重复读数写进 actual 与报告。
+  check("06 离线成员恢复：C/D 从 v1 沿 T1 链接受 B 签名的最新版（改名/creator=B/名册 A/B/C/D/管理员空），四端同一封套、K3/epoch1 不变且 active；B/C/D 均能收到指向新群主的系统提示（重复提示读数见 actual/报告）",
+    ORDER.every((l) => {
+      const s = fin[l];
+      return s.state?.state?.state_version === vRenamed && s.state?.issuer === ctx.crypto.B.deviceId
+        && s.state?.state?.creator === ctx.crypto.B.deviceId && s.state?.state?.name === G3_NAME_NEW
+        && s.group?.creator === ctx.crypto.B.deviceId && s.group?.name === G3_NAME_NEW
+        && s.conv?.name === G3_NAME_NEW && s.admins.length === 0 && s.epoch === 1
+        && s.gk === ctx.keys.g3k1.toString("base64") && v2Mirror(NODES[l], G3, s).active;
+    })
+      && new Set(ORDER.map((l) => JSON.stringify(fin[l].state))).size === 1
+      && ["B", "C", "D"].every((l) => finNoticeRows[l].length >= 1),
+    `四端 state=v${vRenamed} B 签名/新名/空 admin/K3/active；B/C/D 各 ≥1 条群主提示`,
+    JSON.stringify({ A: brief(fin.A), C: brief(fin.C), D: brief(fin.D), finNoticeRows, bad: allActive(G3) }));
+
+  const xfers = ORDER.map((l) => [l, xferOf(NODES[l], G3)]);
+  const xferOk = xfers.every(([l, xs]) => Array.isArray(xs) && xs.length === 1
+    && verifyGroupStateEnvelope(xs[0]) && xs[0].state.state_version === 2
+    && xs[0].issuer === ctx.crypto.A.deviceId && xs[0].state.creator === ctx.crypto.B.deviceId);
+  const sysCounts = Object.fromEntries(ORDER.map((l) => [l, fin[l].msgs.length]));
+  check("06 交接证明/行数一致：四端 gsv2-xfer 均恰为 [T1(v2, A→B)] 且验签通过；每端 groups=1、group_members=4（无重复）、当前状态唯一且严格大于 T1",
+    xferOk
+      && ORDER.every((l) => dbOne(NODES[l], "SELECT COUNT(*) c FROM groups WHERE id=?1", [G3]).c === 1
+        && dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G3]).c === 4
+        && dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G3]).c === 4),
+    `四端 xfer=[T1] 验签过；groups1/members4/v${vRenamed}>T1`,
+    JSON.stringify({ xfers: xfers.map(([l, xs]) => [l, Array.isArray(xs) ? xs.map((e) => ({ v: e.state.state_version, issuer: ctx.labelByRuntime[e.issuer], creator: ctx.labelByRuntime[e.state.creator], ok: verifyGroupStateEnvelope(e) })) : xs]), sysCounts }));
+}
+
+async function scenario07() {
+  // 接续 06：G3 当前为 B 签发、creator=B；A（旧群主）与 D（旧成员）将在第二跳期间离线。
+  const pre = snapshotAll(G3);
+  const v0 = pre.A.state?.state?.state_version;
+  const t1 = ctx.keys.g3T1;
+  check("07 连续转让前落点：G3 四端同处上一跳版本（B 签发、issuer=B、creator=B、群名改名、xfer=[T1]），A/B/C/D 进程在跑",
+    Number.isInteger(v0) && v0 >= 3
+      && ORDER.every((l) => {
+        const s = pre[l];
+        return s.state?.state?.state_version === v0 && s.state?.issuer === ctx.crypto.B.deviceId
+          && s.state?.issuer_ed25519 === ctx.crypto.B.ed25519Pub
+          && s.group?.creator === ctx.crypto.B.deviceId && s.group?.name === G3_NAME_NEW
+          && s.gk === ctx.keys.g3k1.toString("base64") && s.epoch === 1
+          && JSON.stringify((xferOf(NODES[l], G3) || []).map((e) => e.state.state_version)) === JSON.stringify([t1.state.state_version])
+          && v2Mirror(NODES[l], G3, s).active;
+      })
+      && ALL.every((i) => procs.has(i.n)),
+    `四端 v${v0} B 签发/creator B/xfer[T1]/active；进程全在`,
+    JSON.stringify({ v0, A: brief(pre.A), Axfer: (xferOf(NODES.A, G3) || []).map((e) => e.state.state_version), bad: allActive(G3) }));
+
+  // 第二跳：B→C。旧群主 A 与旧成员 D 离线；C 在线等 B 重启后投递。
+  await stopOne(NODES.A);
+  await stopOne(NODES.D);
+  await stopOne(NODES.B);
+  const t2 = makeTransferEnvelope({
+    gid: G3, name: G3_NAME_NEW, fromLabel: "B", toLabel: "C",
+    adminLabels: [], memberLabels: ORDER, version: v0 + 1, epoch: 1, keyRaw: ctx.keys.g3k1, clock: nowMs(),
+  });
+  ctx.keys.g3T2 = t2;
+  const t2Check = verifyGroupStateEnvelope(t2) && t2.issuer === ctx.crypto.B.deviceId
+    && t2.issuer_ed25519 === ctx.crypto.B.ed25519Pub && t2.state.creator === ctx.crypto.C.deviceId
+    && t2.state.state_version === v0 + 1 && t2.state.key_epoch === 1 && t2.state.admins.length === 0
+    && t2.state.members.length === 4 && t2.state.v2_members.length === 4 && t2.state.key_wraps.length === 4;
+  check("07 夹具自检：B→C 转让封套由 B 签名/封装（issuer=B、issuer_ed25519=B 公钥、AAD issuer=B），state.creator=C、version=上一跳+1、epoch1、4 份 wraps",
+    t2Check,
+    `issuer=B/sig ok/creator=C/version=${v0 + 1}/epoch1/4 wraps`,
+    JSON.stringify({ verify: verifyGroupStateEnvelope(t2), issuer: ctx.labelByRuntime[t2.issuer], creator: ctx.labelByRuntime[t2.state.creator], v: t2.state.state_version, wraps: t2.state.key_wraps.length }));
+
+  seedOwnerTransferOn(NODES.B, G3, t2, "C");
+  const bFix = snap(NODES.B, G3); const cFix = snap(NODES.C, G3);
+  const bXferFix = (xferOf(NODES.B, G3) || []).map((e) => e.state.state_version);
+  const cXferFix = (xferOf(NODES.C, G3) || []).map((e) => e.state.state_version);
+  check("07 B→C 夹具落点：B 本地 creator=C、管理员空、gsv2=T2(version 上一跳+1)、gsv2-xfer=[T1,T2]；C 仍停在上一跳、xfer=[T1]；A/D 进程离线且库仍上一跳",
+    bFix.group?.creator === ctx.crypto.C.deviceId && bFix.admins.length === 0
+      && bFix.state?.state?.state_version === v0 + 1 && bFix.state?.issuer === ctx.crypto.B.deviceId
+      && JSON.stringify(bXferFix) === JSON.stringify([t1.state.state_version, v0 + 1])
+      && cFix.state?.state?.state_version === v0 && JSON.stringify(cXferFix) === JSON.stringify([t1.state.state_version])
+      && !procs.has(NODES.A.n) && !procs.has(NODES.D.n) && procs.has(NODES.C.n)
+      && snap(NODES.A, G3).state?.state?.state_version === v0 && snap(NODES.D, G3).state?.state?.state_version === v0,
+    `B:T2(v${v0 + 1})/xfer[2,${v0 + 1}]; C:v${v0}/xfer[2]; A/D stopped v${v0}`,
+    JSON.stringify({ procs: [...procs.keys()], B: brief(bFix), Bxfer: bXferFix, C: brief(cFix), Cxfer: cXferFix, A: brief(snap(NODES.A, G3)), D: brief(snap(NODES.D, G3)) }));
+
+  // C 在线：B 重启后把 T2 投给它，C 必须沿 T1 链追平。Hello 次序可能让新群主 C 在收下 T2 后
+  // 的同一轮同步里立刻签出下一版（合法且更常见）；所以中段状态允许 issuer∈{B,C}，但版本与链必须自洽。
+  launch(NODES.B);
+  await bootWait(NODES.B, "07 上任群主 B 重启 ");
+  await waitFor(() => {
+    const sb = snap(NODES.B, G3); const sc = snap(NODES.C, G3);
+    return sc.group?.creator === ctx.crypto.C.deviceId
+      && sc.state?.state?.state_version >= v0 + 1
+      && [ctx.crypto.B.deviceId, ctx.crypto.C.deviceId].includes(sc.state?.issuer)
+      && JSON.stringify(sc.state) === JSON.stringify(sb.state)
+      && v2Mirror(NODES.C, G3, sc).active;
+  }, 60_000, `07 C 接受 B 签名的 T2(v${v0 + 1}) 并改 creator→C`);
+  await sleep(900);
+  const bMid = snap(NODES.B, G3); const cMid = snap(NODES.C, G3);
+  const vMid = cMid.state?.state?.state_version;
+  const midFromOldOwner = cMid.state?.issuer === ctx.crypto.B.deviceId;
+  const midVersionOk = midFromOldOwner ? vMid === v0 + 1 : (cMid.state?.issuer === ctx.crypto.C.deviceId && vMid === v0 + 2);
+  const bXferMid = (xferOf(NODES.B, G3) || []).map((e) => e.state.state_version);
+  const cXferMid = (xferOf(NODES.C, G3) || []).map((e) => e.state.state_version);
+  check("07 第二跳在 A/D 离线时被 C 接受：C 从上一跳沿 T1+T2 链收敛到 creator=C 的状态（T2 或由 C 立即续签的下一版，issuer∈{B,C} 且版本自洽）；B/C 同一封套、xfer=[T1,T2]；A/D 仍停在上一跳",
+    cMid.group?.creator === ctx.crypto.C.deviceId && midVersionOk
+      && cMid.state?.state?.creator === ctx.crypto.C.deviceId
+      && cMid.admins.length === 0 && cMid.gk === ctx.keys.g3k1.toString("base64") && cMid.epoch === 1
+      && JSON.stringify(cMid.state) === JSON.stringify(bMid.state) && v2Mirror(NODES.C, G3, cMid).active
+      && JSON.stringify(bXferMid) === JSON.stringify([t1.state.state_version, v0 + 1])
+      && JSON.stringify(cXferMid) === JSON.stringify([t1.state.state_version, v0 + 1])
+      && snap(NODES.A, G3).state?.state?.state_version === v0 && snap(NODES.D, G3).state?.state?.state_version === v0,
+    `C:v${vMid} creator=C/issuer∈{B(v${v0 + 1}),C(v${v0 + 2})}/xfer[2,${v0 + 1}]/active; A/D still v${v0}`,
+    JSON.stringify({ B: brief(bMid), C: brief(cMid), Bxfer: bXferMid, Cxfer: cXferMid, A: brief(snap(NODES.A, G3)), D: brief(snap(NODES.D, G3)) }));
+
+  // 旧群主 A 与旧成员 D 重连：新群主 C 必须签出至少 v0+2 的当前状态（C 签名），A/D 从 v0 追平。
+  launch(NODES.A);
+  launch(NODES.D);
+  await bootWait(NODES.A, "07 旧群主 A 重连 ");
+  await bootWait(NODES.D, "07 旧成员 D 重连 ");
+  await waitFor(() => {
+    const states = ORDER.map((l) => snap(NODES[l], G3));
+    const v = states[0].state?.state?.state_version;
+    return states.every((s) => s.state?.state?.state_version === v && s.state?.issuer === ctx.crypto.C.deviceId
+      && s.state?.issuer_ed25519 === ctx.crypto.C.ed25519Pub
+      && s.state?.state?.creator === ctx.crypto.C.deviceId && s.state?.state?.name === G3_NAME_NEW
+      && s.group?.creator === ctx.crypto.C.deviceId && s.group?.name === G3_NAME_NEW
+      && s.admins.length === 0 && s.gk === ctx.keys.g3k1.toString("base64") && s.epoch === 1
+      && v2Mirror(NODES[ORDER[states.indexOf(s)]], G3, s).active);
+  }, 120_000, "07 A/D 重连后四端收敛到 C 签名的最终版");
+  await sleep(1200);
+  const fin = snapshotAll(G3);
+  const vFinal = fin.C.state?.state?.state_version;
+  const cSignedNext = midFromOldOwner ? vFinal === v0 + 2 : vFinal === vMid;
+  check("07 连续两跳收敛：C 签发当前状态（issuer=C、issuer_ed25519=C 公钥、creator=C、version=上一跳+1、群名沿用 B 改名、管理员空、K3/epoch1 不变）；A/D 从上一跳直接追平，四端同一封套且 active",
+    ORDER.every((l) => {
+      const s = fin[l];
+      return s.state?.state?.state_version === vFinal && s.state?.issuer === ctx.crypto.C.deviceId
+        && s.state?.state?.creator === ctx.crypto.C.deviceId && s.state?.state?.name === G3_NAME_NEW
+        && s.group?.creator === ctx.crypto.C.deviceId;
+    })
+      && ORDER.every((l) => JSON.stringify(fin[l].state) === JSON.stringify(fin.B.state))
+      && cSignedNext && vFinal >= v0 + 2 && allActive(G3).length === 0,
+    `四端 v${vFinal} C 签发/creator C/same envelope/active`,
+    JSON.stringify({ v0, vMid, midFromOldOwner, vFinal, A: brief(fin.A), B: brief(fin.B), C: brief(fin.C), D: brief(fin.D), bad: allActive(G3) }));
+
+  // 交接证明链一致性：四端都保留 [T1(v2, A→B), T2(v0+1, B→C)]，逐跳验签 + issuer/creator 衔接 + 版本严格递增。
+  const chainRows = ORDER.map((l) => {
+    const xs = xferOf(NODES[l], G3);
+    const ok = Array.isArray(xs) && xs.length === 2
+      && xs.every((e) => verifyGroupStateEnvelope(e))
+      && xs[0].state.state_version === t1.state.state_version
+      && xs[0].state.state_version === 2
+      && xs[0].issuer === ctx.crypto.A.deviceId && xs[0].issuer_ed25519 === ctx.crypto.A.ed25519Pub
+      && xs[0].state.creator === ctx.crypto.B.deviceId
+      && xs[1].state.state_version === v0 + 1
+      && xs[1].issuer === ctx.crypto.B.deviceId && xs[1].issuer_ed25519 === ctx.crypto.B.ed25519Pub
+      && xs[1].state.creator === ctx.crypto.C.deviceId
+      && xs[0].issuer === ctx.crypto.A.deviceId
+      && xs[1].issuer === xs[0].state.creator
+      && fin[l].state?.issuer === xs[1].state.creator
+      && xs[0].state.state_version < xs[1].state.state_version
+      && xs[1].state.state_version < fin[l].state?.state?.state_version
+      && xs[0].state.key_epoch <= xs[1].state.key_epoch
+      && xs[1].state.key_epoch <= fin[l].state?.state?.key_epoch
+      && JSON.stringify(xs[0].state.members) === JSON.stringify(xs[1].state.members)
+      && JSON.stringify(xs[1].state.members) === JSON.stringify(fin[l].state?.state?.members);
+    return { l, ok, chain: Array.isArray(xs) ? xs.map((e) => ({ v: e.state.state_version, issuer: ctx.labelByRuntime[e.issuer], creator: ctx.labelByRuntime[e.state.creator], sig: verifyGroupStateEnvelope(e) })) : xs };
+  });
+  check("07 交接证明链一致：四端 gsv2-xfer 均恰为 [T1(v2, A→B), T2(上一跳+1, B→C)]；两跳验签通过、issuer 依次为 A/B 且等于前一状态 creator、version 严格递增 2<上一跳+1<最终版、epoch 不回退、当前状态由 C 签发",
+    chainRows.every((x) => x.ok),
+    `四端 chain=[T1 v2 A→B, T2 v${v0 + 1} B→C]，2<${v0 + 1}<${vFinal}，issuer 链 A→B→C`,
+    JSON.stringify({ v0, vFinal, chainRows }));
+
+  // 重启旧成员 D：证明交接链持久、状态不回退、不重复落库/不重复提示。
+  const beforeD = snap(NODES.D, G3);
+  const msgRowsBefore = beforeD.msgs.length;
+  await stopOne(NODES.D);
+  launch(NODES.D);
+  await bootWait(NODES.D, "07 旧成员 D 重启 ");
+  await sleep(1500);
+  const dAfter = snap(NODES.D, G3);
+  const after = snapshotAll(G3);
+  check("07 旧成员 D 重启后不回退：仍停在 C 签名的最终版、xfer=[T1,T2] 验签过、active；四端版本仍为最终版、groups=1/members=4、D 的消息行数未因重连重复增加",
+    dAfter.state?.state?.state_version === vFinal && dAfter.state?.issuer === ctx.crypto.C.deviceId
+      && v2Mirror(NODES.D, G3, dAfter).active
+      && JSON.stringify((xferOf(NODES.D, G3) || []).map((e) => e.state.state_version)) === JSON.stringify([2, v0 + 1])
+      && dAfter.msgs.length === msgRowsBefore
+      && ORDER.every((l) => after[l].state?.state?.state_version === vFinal && v2Mirror(NODES[l], G3, after[l]).active
+        && dbOne(NODES[l], "SELECT COUNT(*) c FROM groups WHERE id=?1", [G3]).c === 1
+        && dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G3]).c === 4
+        && dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G3]).c === 4),
+    `D:v${vFinal}/C 签发/xfer[2,${v0 + 1}]/active/msgs=${msgRowsBefore}; 四端 v${vFinal}/groups1/members4`,
+    JSON.stringify({ vFinal, D: brief(dAfter), Dxfer: (xferOf(NODES.D, G3) || []).map((e) => e.state.state_version), msgRowsBefore, msgRowsAfter: dAfter.msgs.length, bad: allActive(G3) }));
+}
+
+async function scenario10() {
+  const env1 = makeEnvelope({
+    gid: G5, name: G5_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: ctx.keys.g5k1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G5, name: G5_NAME, keyRaw: ctx.keys.g5k1, env: env1, prefix: "10 " });
+  const init = snapshotAll(G5);
+  check("10 起点：四端经真实 Hello 接受 G5 v1（A 签名、creator=A、管理员=B、K5/epoch1、名册 A/B/C/D）且 active",
+    ORDER.every((l) => {
+      const s = init[l];
+      return s.state?.state?.state_version === 1 && s.state?.issuer === ctx.crypto.A.deviceId
+        && s.state?.state?.creator === ctx.crypto.A.deviceId && s.group?.creator === ctx.crypto.A.deviceId
+        && s.group?.name === G5_NAME
+        && JSON.stringify(memberLabelsFromNames(s.admins)) === JSON.stringify(["B"])
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === ctx.keys.g5k1.toString("base64") && s.epoch === 1
+        && v2Mirror(NODES[l], G5, s).active;
+    }),
+    "四端 v1：issuer A/creator A/admin B/K5/epoch1/active",
+    JSON.stringify({ A: brief(init.A), bad: allActive(G5) }));
+
+  // ── (a) 旧版行为帧：C 发一条群 Gossip 信封，自报 group_creator=C、群名 HIJACKED、成员表照旧。
+  // active v2 下快照必须被整笔拒绝（管理权不被旧端信封夺走），但消息正文仍应按群钥落库一次。
+  const HIJACK_NAME = "HIJACKED-BY-OLD-CLIENT";
+  const hijack = await seedGroupMessage({
+    senderLabel: "C", gid: G5, name: HIJACK_NAME, ownerLabel: "C", memberLabels: ORDER,
+    keyRaw: ctx.keys.g5k1, seq: 50, content: `e2ee-v2 10 旧端越权信封 ${RUN_TAG}`,
+  });
+  r.m10 = hijack;
+  for (const l of ["A", "B", "C", "D"]) await waitMsgOn(NODES[l], hijack.msgId, hijack.content, 60_000, "10 旧端越权帧消息");
+  for (const l of ["A", "B", "D"]) await waitOutboxClear(NODES.C, hijack.msgId, ctx.crypto[l].deviceId);
+  await waitFor(() => rowsOf(NODES.C, hijack.msgId)[0]?.status === "delivered", 30_000, "10 旧端越权帧消息被 Ack 推进到 delivered");
+  await sleep(1000);
+  const afterH = snapshotAll(G5);
+  const rejected = Object.fromEntries(["A", "B", "D"].map((l) => [l,
+    countLogFields(NODES[l].log, "code=GROUP_SYNC_REJECTED", { group: G5, sender: ctx.crypto.C.deviceId })]));
+  check("10 旧版 Gossip 信封（C 自报 creator=C、群名 HIJACKED、照旧成员表）在 active v2 下不获任何管理权：A/B/D 仍 creator=A、群名 G5_NAME、名册 4 人、state v1 封套逐字不变且 active；接收端日志均命中 GROUP_SYNC_REJECTED(group,sender=C)",
+    ["A", "B", "D"].every((l) => rejected[l] >= 1
+      && afterH[l].group?.creator === ctx.crypto.A.deviceId
+      && afterH[l].group?.name === G5_NAME && afterH[l].conv?.name === G5_NAME
+      && JSON.stringify(memberLabelsFromNames(afterH[l].members)) === JSON.stringify(["A", "B", "C", "D"])
+      && afterH[l].state?.state?.state_version === 1 && afterH[l].state?.state?.creator === ctx.crypto.A.deviceId
+      && JSON.stringify(afterH[l].state) === JSON.stringify(init[l].state)
+      && v2Mirror(NODES[l], G5, afterH[l]).active)
+      && afterH.C.group?.creator === ctx.crypto.A.deviceId && afterH.C.group?.name === G5_NAME
+      && JSON.stringify(afterH.C.state) === JSON.stringify(init.C.state) && v2Mirror(NODES.C, G5, afterH.C).active,
+    "A/B/D reject≥1；四端 creator A/name 不变/同 v1 封套/active",
+    JSON.stringify({ rejected, A: brief(afterH.A), C: brief(afterH.C), bad: allActive(G5) }));
+  const hCounts = ORDER.map((l) => [l, rowsOf(NODES[l], hijack.msgId).length]);
+  check("10 旧版信封夹带的群消息仍按群钥正常落库恰一次（拒的是旧管理快照，不是消息）：四端各 1 行且明文/sender=C/会话正确；C 的出站行被真实 GroupAck 回收、本地状态 delivered",
+    hCounts.every(([, n]) => n === 1)
+      && ORDER.every((l) => {
+        const rows = rowsOf(NODES[l], hijack.msgId);
+        return rows[0]?.content === hijack.content && rows[0]?.sender_id === ctx.crypto.C.deviceId && rows[0]?.conv_id === `group:${G5}`;
+      })
+      && outboxGroup(NODES.C, G5).filter((x) => x.msg_id === hijack.msgId).length === 0
+      && rowsOf(NODES.C, hijack.msgId)[0]?.status === "delivered",
+    "四端 hijack 消息各 1 行 / sender C / C outbox 0 / delivered",
+    JSON.stringify({ hCounts, cOutbox: outboxGroup(NODES.C, G5), status: rowsOf(NODES.C, hijack.msgId)[0]?.status }));
+
+  // ── (b) 模拟 C 降级为未升级旧端（无 gsv2、无对端 v2att；其它端也没有 C 的 v2att），
+  // 同时群主 A 已本地改名 G5_NAME_NEW（待签名）。群此时不完整 v2 ⇒ legacy；v2 管理状态不得推进。
+  await stopAll();
+  seedOldClientC();
+  seedGroupRename(NODES.A, G5, G5_NAME_NEW);
+  const deg = snapshotAll(G5);
+  check("10 降级夹具落点：A 本地已改名 G5_NAME_NEW 但签名状态仍 v1/旧名；A/B/D 缺 v2att:C；C（模拟旧端）无 gsv2、无对端 v2att；四端 v2 自证均不完整",
+    deg.A.group?.name === G5_NAME_NEW && deg.A.conv?.name === G5_NAME_NEW
+      && deg.A.state?.state?.name === G5_NAME && deg.A.state?.state?.state_version === 1
+      && ["A", "B", "D"].every((l) => setting(NODES[l], `v2att:${ctx.crypto.C.deviceId}`) === null)
+      && deg.C.state === null && deg.C.group?.name === G5_NAME
+      && ["A", "B", "D"].every((l) => setting(NODES.C, `v2att:${ctx.crypto[l].deviceId}`) === null)
+      && allActive(G5).length === 4,
+    "A:group new/state v1 old；A/B/D 缺 v2att:C；C:无 gsv2/无对端 v2att；四端 mirror=false",
+    JSON.stringify({ A: brief(deg.A), C: brief(deg.C), cHasState: deg.C.state !== null, cPeersAtt: ["A", "B", "D"].map((l) => [l, setting(NODES.C, `v2att:${ctx.crypto[l].deviceId}`) !== null]), bad: allActive(G5) }));
+
+  // C 保持离线；A/B/D 起来后群应回退 legacy：A 的改名不能签成新 v2 状态（缺 C 证明），
+  // 但旧管理路径（owner 的 GroupKey 快照）仍会把群名同步到 B/D 的群行（v2 封套仍停旧名）。
+  for (const l of ["A", "B", "D"]) launch(NODES[l]);
+  for (const l of ["A", "B", "D"]) await bootWait(NODES[l], "10 混合态起 ");
+  await sleep(3000);
+  const mixed = snapshotAll(G5);
+  check("10 有成员缺 v2 自证时群回退 legacy 且不能推进 v2 管理状态：A/B/D 镜像均 false（C 离线无状态也 false）；A 的改名经 legacy GroupKey 路径同步到 B/D 群行（旧管理路径仍可用），但 v2 状态不推进（A/B/D state_version 仍 1、gsv2 仍写旧名 G5_NAME、issuer/creator=A）；C 仍离线旧名无状态",
+    !procs.has(NODES.C.n)
+      && ["A", "B", "D"].every((l) => !v2Mirror(NODES[l], G5, mixed[l]).active
+        && mixed[l].state?.state?.state_version === 1 && mixed[l].state?.issuer === ctx.crypto.A.deviceId
+        && mixed[l].state?.state?.creator === ctx.crypto.A.deviceId)
+      && mixed.A.state?.state?.name === G5_NAME && mixed.A.group?.name === G5_NAME_NEW
+      && mixed.B.group?.name === G5_NAME_NEW && mixed.D.group?.name === G5_NAME_NEW
+      && mixed.B.state?.state?.name === G5_NAME && mixed.D.state?.state?.name === G5_NAME
+      && mixed.C.group?.name === G5_NAME && mixed.C.state === null
+      && allActive(G5).length === 4,
+    "A/B/D mirror=false/state v1 旧名/群行新名(legacy 路径)；C 离线旧名无状态；allActive 4",
+    JSON.stringify({ A: brief(mixed.A), B: brief(mixed.B), D: brief(mixed.D), C: brief(mixed.C), bad: allActive(G5) }));
+
+  // C“升级”回来：真实 Hello 重新交换 v2 自证；A 才能签出 state_version=2（新群名），四端恢复 active。
+  launch(NODES.C);
+  await bootWait(NODES.C, "10 旧端升级回来 ");
+  await waitFor(() => ORDER.every((l) => {
+    const s = snap(NODES[l], G5);
+    return s.state?.state?.state_version === 2 && s.state?.issuer === ctx.crypto.A.deviceId
+      && s.state?.state?.name === G5_NAME_NEW && s.state?.state?.creator === ctx.crypto.A.deviceId
+      && s.group?.name === G5_NAME_NEW && s.conv?.name === G5_NAME_NEW
+      && s.gk === ctx.keys.g5k1.toString("base64") && s.epoch === 1
+      && v2Mirror(NODES[l], G5, s).active;
+  }), 120_000, "10 全员升级后 A 重新签发 state_version=2（新群名）并四端 active");
+  await sleep(1000);
+  const up = snapshotAll(G5);
+  const wrapsUp = (up.A.state?.state?.key_wraps ?? []).map((w) => ctx.labelByRuntime[w.member_id]).sort();
+  const envelopesSame = new Set(ORDER.map((l) => JSON.stringify(up[l].state))).size === 1;
+  check("10 全员升级后状态可重新签名并 active：C 的真实 Hello 让 v2att 在四端重新齐全，A 签发 state_version=2（新群名、issuer=A、creator=A、管理员=B、K5/epoch1、wraps 四人），四端同一封套且 groups+conversations 标题同步、active",
+    envelopesSame
+      && ORDER.every((l) => {
+        const s = up[l];
+        return s.state?.state?.state_version === 2 && s.state?.issuer === ctx.crypto.A.deviceId
+          && s.state?.state?.creator === ctx.crypto.A.deviceId && s.state?.state?.name === G5_NAME_NEW
+          && s.group?.name === G5_NAME_NEW && s.conv?.name === G5_NAME_NEW
+          && s.gk === ctx.keys.g5k1.toString("base64") && s.epoch === 1
+          && JSON.stringify(memberLabelsFromNames(s.admins)) === JSON.stringify(["B"])
+          && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+          && JSON.stringify(wrapsUp) === JSON.stringify(["A", "B", "C", "D"])
+          && v2Mirror(NODES[l], G5, s).active;
+      }),
+    "四端 v2 封套一致：creator A/新名/admin B/K5/epoch1/4 wraps/active",
+    JSON.stringify({ A: brief(up.A), C: brief(up.C), wraps: wrapsUp, same: envelopesSame, bad: allActive(G5) }));
+  const attOk = ORDER.every((l) => ORDER.filter((o) => o !== l)
+    .every((o) => up[l].v2att[o] && up[l].v2att[o].device_id === ctx.crypto[o].deviceId && up[l].v2att[o].version === 1));
+  check("10 UI/active 谓词与真实 DB 事实一致：混合时四端镜像全 false（legacy），升级后四端全 true（v2）；四端各自持有其余三人的 v2att；每端 groups=1/members=4 无幽灵、无重复",
+    attOk && allActive(G5).length === 0
+      && ORDER.every((l) => dbOne(NODES[l], "SELECT COUNT(*) c FROM groups WHERE id=?1", [G5]).c === 1
+        && dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G5]).c === 4
+        && dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G5]).c === 4
+        && dbOne(NODES[l], "SELECT COUNT(*) c FROM conversations WHERE id=?1", [`group:${G5}`]).c === 1),
+    "升级后四端 active、v2att 3/3、groups1/members4/conv1",
+    JSON.stringify({ attOk, attCounts: Object.fromEntries(ORDER.map((l) => [l, Object.values(up[l].v2att).filter(Boolean).length])), bad: allActive(G5), counts: Object.fromEntries(ORDER.map((l) => [l, { groups: dbOne(NODES[l], "SELECT COUNT(*) c FROM groups WHERE id=?1", [G5]).c, members: dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G5]).c }])) }));
+}
+
+/// 06/07 暴露的产品缺陷回归哨兵（**预期当前为红**）：群主转让时每个接收端各自
+/// `insert_system_message` 落一条「新群主」提示（独立 uuid），随后群历史同步（catch-up）
+/// 又把这些本地系统消息当普通历史互相搬运 ⇒ 同一事件在每端堆出多份（且无头 E2E 下各端
+/// locale 解析时机不同，出现中英双语副本）。这里保留强断言：两次转让后每端至多 2 条。
+/// 状态/权限断言不依赖它（06/07 核心已通过）；它不是 E2EE 协议问题，但属于真实 UX 缺陷。
+async function scenario11TransferNoticeUniqueness() {
+  const NOTE = /新群主|group owner/;
+  const rows = Object.fromEntries(ORDER.map((l) => [l,
+    dbAll(NODES[l], "SELECT msg_id,content,sender_id FROM messages WHERE conv_id=?1 AND kind='system' ORDER BY ts,rowid", [`group:${G3}`])
+      .filter((m) => NOTE.test(m.content))]));
+  const counts = Object.fromEntries(ORDER.map((l) => [l, rows[l].length]));
+  const uniqueIds = ORDER.every((l) => new Set(rows[l].map((m) => m.msg_id)).size === rows[l].length);
+  check("11 转让系统提示唯一性（06/07 暴露的产品缺陷）：A→B 与 B→C 两次转让后，每端「新群主」系统提示至多 2 条（每事件至多 1 条）；实际因群历史同步互相复制本地系统消息，每端堆出 4–6 条重复（含中英副本）",
+    ORDER.every((l) => counts[l] <= 2) && uniqueIds,
+    "每端「新群主」系统提示 ≤2 条（每事件 1 条；无重复副本）",
+    JSON.stringify({ counts, uniqueIds, sampleA: rows.A.map((m) => ({ id: m.msg_id.slice(0, 12), c: m.content, s: (m.sender_id || "").slice(-8) })) }));
+}
+
 // ── 主入口 ───────────────────────────────────────────────────────────────────
 export async function runE2eeV2MultiNode() {
   const selfcheck = selfCheckV2Fixtures();
@@ -1024,6 +1747,8 @@ export async function runE2eeV2MultiNode() {
     ctx.keys.g1v1 = randomBytes(32);
     ctx.keys.g2k1 = randomBytes(32);
     ctx.keys.g2k2 = randomBytes(32);
+    ctx.keys.g3k1 = randomBytes(32);
+    ctx.keys.g5k1 = randomBytes(32);
     ctx.keys.g2v1Env = makeEnvelope({
       gid: G2, name: G2_NAME, adminLabels: ["B"], memberLabels: ORDER,
       version: 1, epoch: 1, keyRaw: ctx.keys.g2k1, clock: nowMs(),
@@ -1058,6 +1783,21 @@ export async function runE2eeV2MultiNode() {
     });
     step("04 D 离线时被群主移除并轮换；D 回来收到签名移除状态被清库、读不到新消息；重启后幂等不复活", async () => {
       await scenario04();
+    });
+    step("05 群主用新邀请把已移除的 D 加回：真实 GroupKeyGrant/GroupStateV2 收敛到 v3、D 重获 K4、旧通知作废、旧消息历史不重复、无幽灵", async () => {
+      await scenario05();
+    });
+    step("06 群主 A→B 转让发生在 C/D 离线时：B 接受旧主签名状态，新群主 B 改名签发 v3，C/D 重连沿转让链接收", async () => {
+      await scenario06();
+    });
+    step("07 连续转让 A→B→C：旧群主 A 与旧成员 D 在第二跳时离线后重连，四端沿 [T1,T2] 链追平到 C 签发状态、版本严格递增", async () => {
+      await scenario07();
+    });
+    step("10 混合/旧端行为：旧版信封夺权被拒；C 缺 v2 自证时回退 legacy 且不能签新 v2 状态；C 升级重连后 A 重新签发 v2 并四端 active", async () => {
+      await scenario10();
+    });
+    step("11 转让系统提示唯一性哨兵（06/07 暴露的真实产品缺陷，预期当前报红）：群历史同步复制各端本地「新群主」提示导致重复", async () => {
+      await scenario11TransferNoticeUniqueness();
     });
     if (ONLY) {
       const filtered = steps.filter((s) => {

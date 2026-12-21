@@ -172,10 +172,15 @@ export function unwrapGroupKey({ localX25519Raw, groupId, epoch, issuer, recipie
 
 /// 产出一份群主签名的群状态。members/admins 一律排序（与 `prepare_owner_group_state_v2`
 /// 里 `group.members.sort()` 后的形状一致）；每个成员恰一条自证、每个成员一份群钥封装。
+///
+/// `issuerNode` 省略时签发者 = `creator`（正常群主状态）。转让证明的签发者是**旧群主**、
+/// 而 `state.creator` 已是新群主 ⇒ 传入 `issuerNode`（旧群主），密钥封装 AAD 与签名都用
+/// 旧群主身份，和 Rust `sign_group_transfer_v2` 的线格式一致。
 export function buildOwnerGroupState({
   groupId, name, creator, admins, members, stateVersion, keyEpoch, groupKey,
-  owner, attestations, clock, includeWraps = true,
+  owner, issuerNode = null, attestations, clock, includeWraps = true,
 }) {
+  const issuer = issuerNode ?? owner;
   const sortedMembers = [...members].sort();
   const sortedAdmins = [...admins].sort();
   const byId = new Map(attestations.map((a) => [a.device_id, a]));
@@ -191,7 +196,7 @@ export function buildOwnerGroupState({
       keyWraps.push({
         member_id: m,
         sealed_key: wrapGroupKey({
-          groupId, epoch: keyEpoch, issuer: creator, recipient: m,
+          groupId, epoch: keyEpoch, issuer: issuer.deviceId, recipient: m,
           recipientX25519Pub: node.x25519Pub, groupKey,
         }),
       });
@@ -210,7 +215,7 @@ export function buildOwnerGroupState({
     clock,
   };
   const envelope = signGroupState({
-    issuer: creator, edPriv: owner.edPriv, ed25519Pub: owner.ed25519Pub, state,
+    issuer: issuer.deviceId, edPriv: issuer.edPriv, ed25519Pub: issuer.ed25519Pub, state,
   });
   if (!verifyGroupStateEnvelope(envelope)) throw new Error("夹具自检失败：群状态签名验不过");
   for (const a of v2Members) {
@@ -220,7 +225,7 @@ export function buildOwnerGroupState({
     for (const w of keyWraps) {
       const node = owner.memberNodes[w.member_id];
       const raw = unwrapGroupKey({
-        localX25519Raw: node.x25519Raw, groupId, epoch: keyEpoch, issuer: creator,
+        localX25519Raw: node.x25519Raw, groupId, epoch: keyEpoch, issuer: issuer.deviceId,
         recipient: w.member_id, sealedKey: w.sealed_key,
       });
       if (!raw || !raw.equals(groupKey)) throw new Error(`夹具自检失败：群钥封装解不开 ${w.member_id}`);
