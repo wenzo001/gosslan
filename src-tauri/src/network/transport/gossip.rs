@@ -2201,6 +2201,49 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                     );
                 let (out_rec, inserted) = {
                     let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    // 群消息落库前的最终成员复核，必须与落库同处这一把 DB 锁内：
+                    // 上面的 `group_consumable` 与群钥读取都在锁外，被移除设备可能在旧名册
+                    // 仍有效时解开旧纪元帧，紧接着并发的签名移除提交并删群/删消息，之后这次
+                    // 落库又会把消息和会话投影写回去（2026-12-21 场景 13：D 在
+                    // `group/state=null, floor=4` 后仍残留一条 K81 的 m13b）。持有 db 锁时，
+                    // 移除的 `delete_group_with_floor` 与这里的「复核+落库」只能先后发生：
+                    // 删除在先 ⇒ 群行不在，本帧不落库、不建会话、不回 Ack；落库在先 ⇒ 随后
+                    // 的删除会把整群消息清空。合法成员离线期间的排队消息仍照常落库。
+                    if conv_kind == "group" {
+                        let gid = env.group_id.as_deref().unwrap_or_default();
+                        match db::group_message_members_current(
+                            &dbc,
+                            gid,
+                            &state.device_id,
+                            &env.sender_id,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                state.logger.warn(
+                                    "group",
+                                    format!(
+                                        "code=GROUP_MESSAGE_DROPPED_REMOVED msg={} group={gid} sender={} —— 本机已不在本群名册，旧消息不落库、不建会话、不回 Ack",
+                                        env.message_id, env.sender_id
+                                    ),
+                                );
+                                return;
+                            }
+                            Err(e) => {
+                                // 读失败 ≠ 已被移除：本次不写库、不确认；放锁后放行补发重入
+                                //（与 friend_read_failed 同口径），等库恢复后再消费。
+                                state.logger.warn(
+                                    "group",
+                                    format!(
+                                        "code=GROUP_MESSAGE_MEMBERSHIP_READ_FAILED msg={} group={gid} err={e} —— 本次不落库，放行补发重入",
+                                        env.message_id
+                                    ),
+                                );
+                                drop(dbc);
+                                allow_message_retry(state, &env.message_id, "membership_read_failed");
+                                return;
+                            }
+                        }
+                    }
                     // 展示时间用本地接收时间；排序用信封携带的逻辑序号 seq。
                     let ts = db::now_ms();
                     let seq = env.seq.max(1);
@@ -2423,4 +2466,3 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
         }
     }
 }
-

@@ -194,6 +194,10 @@ function convUnread(inst, gid) {
 function convClock(inst, gid) {
   return dbOne(inst, "SELECT seq FROM conversation_clocks WHERE conv_id=?1", [`group:${gid}`])?.seq ?? null;
 }
+/// 整行会话投影（摘要/未读/排序时间等）逐字快照：重复投递不得改写任何一列。
+function convRow(inst, gid) {
+  return dbOne(inst, "SELECT * FROM conversations WHERE id=?1", [`group:${gid}`]);
+}
 const isRemovalNotice = (m) => /移出群聊|removed from the group/.test(m.content);
 const isOwnerNotice = (m) => /新群主|group owner/.test(m.content);
 
@@ -2928,10 +2932,21 @@ async function scenario13() {
     "C Y 1 行明文；B Y outbox delivered；m13a/b/new/Q 各 1；K83 直接解 payload→null、K83 reseal→明文；v4/K83/active",
     JSON.stringify({ Cy: rowsOf(NODES.C, yEnv.messageId), bY: outboxRow(NODES.B, yEnv.messageId, ctx.crypto.C.deviceId)?.status, counts: [m13a, m13b, m13new].map((m) => rowsOf(NODES.C, m.msgId).length) }));
 
-  // ── 重复投递（C 存活：mesh 层 message_id 去重）────────────────────────────
+  // ── 重复投递（C 存活：把已落库帧重新入队重放）────────────────────────────
+  // ⚠️ 不能判「Duplicate 日志计数增加」：`GOSSIP_MESH_DROP reason=Duplicate` 与 `GOSSIP_DUPLICATE`
+  // 都是 `log_throttled(…, 5_000)`；重放发生在窗口内时计数不涨是正常产品行为（run-…13-10-53 实测
+  // dup=[3,3,12,12] 而 C 行/未读/时钟全不变）。这里只判**不节流的行为事实**：
+  //   ① 重放前 4 条出站行确实被改回 pending（否则「已收尾」是空集真空通过）；
+  //   ② 重启 B 后这 4 条 (msg_id, C) 行必须被收口：不再 pending（delivered 或 Ack 后墓碑删行）——
+  //      该行只能由 C 的 GroupAck 推进（`ack_group_delivered` 按 from=peer 命中），即 C 确已重新
+  //      Ack；同时不依赖任何会节流的日志；
+  //   ③ C 的全部消息行（msg_id/kind/content/sender/receiver/seq/status/ts）、未读数、会话时钟、
+  //      整行会话投影、v4/K83/名册/群钥逐字不变，每条仍恰 1 行 —— 重复帧没有再被消费/再计未读；
+  //   ④ B 的本地消息行逐字不变（重放只动了待发队列，没改消息状态/正文）。
   const cMsgsBeforeDup = allMsgRows(NODES.C, G8);
   const cUnreadBeforeDup = convUnread(NODES.C, G8);
   const cClockBeforeDup = convClock(NODES.C, G8);
+  const cConvBeforeDup = convRow(NODES.C, G8);
   const bMsgsBeforeDup = allMsgRows(NODES.B, G8);
   const dupBefore = countLogFields(NODES.C.log, "code=GOSSIP_MESH_DROP", { reason: "Duplicate" });
   const dupGossipBefore = countLogFields(NODES.C.log, "code=GOSSIP_DUPLICATE", {});
@@ -2940,25 +2955,36 @@ async function scenario13() {
   for (const [m, wire] of replayTargets) {
     await armOutboxRow(NODES.B, m.messageId ?? m.msgId, ctx.crypto.C.deviceId, wire, G8);
   }
+  const replayArmed = replayTargets.map(([m]) => outboxRow(NODES.B, m.messageId ?? m.msgId, ctx.crypto.C.deviceId)?.status ?? null);
   launch(NODES.B);
   await bootWait(NODES.B, "13 B 重放已送达帧 ");
-  await waitFor(() => replayTargets.every(([m]) => outboxOf(NODES.B, m.messageId ?? m.msgId, ctx.crypto.C.deviceId).every((x) => x.status === "delivered")),
-    90_000, "13 重放帧再次被 C Ack（B outbox 重新 delivered）");
+  await waitFor(() => replayTargets.every(([m]) => {
+    const s = outboxRow(NODES.B, m.messageId ?? m.msgId, ctx.crypto.C.deviceId)?.status;
+    return s === undefined || s === "delivered";
+  }), 90_000, "13 重放帧被 C 重新 Ack 收尾（pending 行全部收口：delivered 或墓碑删行）");
   await sleep(1200);
   const cMsgsAfterDup = allMsgRows(NODES.C, G8);
   const cUnreadAfterDup = convUnread(NODES.C, G8);
   const cClockAfterDup = convClock(NODES.C, G8);
+  const cConvAfterDup = convRow(NODES.C, G8);
+  const cSnapAfterDup = snap(NODES.C, G8);
   const bMsgsAfterDup = allMsgRows(NODES.B, G8);
+  const replaySettled = replayTargets.map(([m]) => outboxRow(NODES.B, m.messageId ?? m.msgId, ctx.crypto.C.deviceId)?.status ?? null);
   const dupAfter = countLogFields(NODES.C.log, "code=GOSSIP_MESH_DROP", { reason: "Duplicate" });
   const dupGossipAfter = countLogFields(NODES.C.log, "code=GOSSIP_DUPLICATE", {});
-  check("13 重复投递（C 存活，mesh 层去重）：把已 delivered 的 m13a/m13b/Q/Y 出站行 upsert 回 pending 重发 → C 的日志出现 Duplicate 丢弃/GOSSIP_DUPLICATE；C 的全部消息行（msg_id/content/ts/seq/status）、未读数、会话时钟逐字不变且无新增行；B 的本地消息行不变；重放帧的 outbox 重新 delivered（Ack 正常、未损坏消息状态）",
-    JSON.stringify(cMsgsAfterDup) === JSON.stringify(cMsgsBeforeDup)
+  check("13 重复投递（C 存活，重放已落库帧）：把已 delivered 的 m13a/m13b/Q/Y 出站行 upsert 回 pending 重发 → 4 条 (msg_id,C) 行重放前确为 pending、重启 B 后全部被收口（不再 pending / 已 delivered 或墓碑删行，只能由 C 的 GroupAck 推进 ⇒ C 重新 Ack 了重复帧，不依赖 5s 节流日志）；C 的全部消息行（msg_id/kind/content/sender/receiver/seq/status/ts）、未读数、会话时钟、整行会话投影逐字不变且无新增行、每条仍恰 1 行；C 仍 v4/K83/epoch3/active；B 的本地消息行逐字不变",
+    replayArmed.length === 4 && replayArmed.every((s) => s === "pending")
+      && replaySettled.every((s) => s === null || s === "delivered")
+      && JSON.stringify(cMsgsAfterDup) === JSON.stringify(cMsgsBeforeDup)
       && cUnreadAfterDup === cUnreadBeforeDup && cClockAfterDup === cClockBeforeDup
-      && [m13a, m13b, m13new].every((m) => rowsOf(NODES.B, m.msgId).length === 1)
-      && (dupAfter > dupBefore || dupGossipAfter > dupGossipBefore)
-      && replayTargets.every(([m]) => outboxOf(NODES.B, m.messageId ?? m.msgId, ctx.crypto.C.deviceId).every((x) => x.status === "delivered")),
-    "C 行/未读/时钟不变；Duplicate 日志增加；重放 outbox delivered",
-    JSON.stringify({ cMsgs: [cMsgsBeforeDup.length, cMsgsAfterDup.length], sameRows: JSON.stringify(cMsgsAfterDup) === JSON.stringify(cMsgsBeforeDup), unread: [cUnreadBeforeDup, cUnreadAfterDup], clock: [cClockBeforeDup, cClockAfterDup], dup: [dupBefore, dupAfter, dupGossipBefore, dupGossipAfter], bMsgs: [bMsgsBeforeDup.length, bMsgsAfterDup.length] }));
+      && JSON.stringify(cConvAfterDup) === JSON.stringify(cConvBeforeDup)
+      && replayTargets.every(([m]) => rowsOf(NODES.C, m.msgId ?? m.messageId).length === 1)
+      && cSnapAfterDup.state?.state?.state_version === 4 && cSnapAfterDup.epoch === 3
+      && cSnapAfterDup.gk === ctx.keys.g8k3.toString("base64") && v2Mirror(NODES.C, G8, cSnapAfterDup).active
+      && JSON.stringify(bMsgsAfterDup) === JSON.stringify(bMsgsBeforeDup)
+      && [m13a, m13b, m13new].every((m) => rowsOf(NODES.B, m.msgId).length === 1),
+    "4 条重放行 armed=pending → settled（非 pending，C Ack 收口）；C 行/未读/时钟/会话行逐字不变、每条 1 行、v4/K83/active；B 本地行不变；节流日志仅作诊断（不参与判据）",
+    JSON.stringify({ cMsgs: [cMsgsBeforeDup.length, cMsgsAfterDup.length], sameRows: JSON.stringify(cMsgsAfterDup) === JSON.stringify(cMsgsBeforeDup), unread: [cUnreadBeforeDup, cUnreadAfterDup], clock: [cClockBeforeDup, cClockAfterDup], sameConv: JSON.stringify(cConvAfterDup) === JSON.stringify(cConvBeforeDup), armed: replayArmed, settled: replaySettled, dupLogsDiagOnly: [dupBefore, dupAfter, dupGossipBefore, dupGossipAfter], bMsgs: [bMsgsBeforeDup.length, bMsgsAfterDup.length], sameBMsgs: JSON.stringify(bMsgsAfterDup) === JSON.stringify(bMsgsBeforeDup) }));
 
   // ── 重复投递（重启 C：内存去重清空，走落库 msg_id 幂等 + receipt_ok 再 Ack）──
   const cMsgsBeforeRestartReplay = allMsgRows(NODES.C, G8);

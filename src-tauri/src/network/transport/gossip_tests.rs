@@ -340,6 +340,97 @@ fn handle_gossip_does_not_bail_out_for_non_members() {
     );
 }
 
+/// 被移除的设备不能把「锁外已解开的旧纪元群消息」在移除提交之后落库
+/// （2026-12-21 场景 13 真缺陷：D 收 v4 移除后 `group/state=null, floor=4`，却残留一条 K81 的 m13b）。
+///
+/// 为什么必须是**同一把 DB 锁内、落库调用之前**的复核：`group_consumable` 与群钥读取都在锁外，
+/// 被移除设备在旧名册仍有效时解开迟到/补递帧，紧接着并发的签名移除提交并删群/删消息，之后那次
+/// 落库会把消息与会话投影（未读/摘要）写回；与移除共用 `state.db.lock()` 才能让删除与
+/// 「复核+落库」串行。否分支必须直接返回（不落库/不建会话/不回 Ack），读失败必须放行补发重入。
+/// 行为半边在 `group_message_membership_gate_reflects_removal_and_roster_changes`；这里钉接线与顺序，
+/// 并把「删掉守卫 / 把它挪出锁外 / 把它挪到落库之后」都变成红灯（防扫描型判据空转）。
+#[test]
+fn handle_gossip_rechecks_local_group_membership_under_db_lock_before_persist() {
+    let src = crate::network::transport_src_for_guards();
+    let start = src
+        .find("\nasync fn handle_gossip(")
+        .map(|i| i + 1)
+        .expect("必须还有 handle_gossip");
+    let body = &src[start..];
+    let end = body.find("\n}\n").unwrap_or(body.len());
+    // 本册在 `network::transport::tests` 作用域（不是 `lib::tests`），`code_flat` 不在这一册；
+    // 这里只需要「去空白」一半的语义（判据只搜调用/字符串，不搜索注释）。
+    let flat = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let flat = flat(&body[..end]);
+    let persist_at = flat
+        .find("db::persist_message_and_project_with_mention_receipt(")
+        .expect("消息落库入口不见了 ⇒ 判据锚点失效");
+    let gate_at = flat
+        .find("db::group_message_members_current(&dbc,gid,&state.device_id,&env.sender_id)")
+        .expect("群消息落库前缺少本机成员复核 ⇒ 被移除设备会在移除提交后残留旧纪元消息");
+    let lock_at = flat[..persist_at]
+        .rfind("letdbc=state.db.lock()")
+        .expect("落库前没有 db 锁 ⇒ 成员复核不可能与移除串行");
+    assert!(
+        lock_at < gate_at && gate_at < persist_at,
+        "成员复核必须位于**同一把 DB 锁内**、落库调用之前（lock {lock_at} / gate {gate_at} / persist {persist_at}）"
+    );
+    let gate_window = &flat[gate_at..persist_at];
+    assert!(
+        gate_window.contains("Ok(false)=>{state.logger.warn(")
+            && gate_window.contains("code=GROUP_MESSAGE_DROPPED_REMOVED"),
+        "复核否分支必须留具名码 GROUP_MESSAGE_DROPPED_REMOVED（否则静默丢帧无法归因）"
+    );
+    assert!(
+        gate_window.contains("return;"),
+        "复核否分支必须直接返回：不能继续走到落库/建会话/回 Ack"
+    );
+    assert!(
+        gate_window.contains("allow_message_retry(state,&env.message_id,\"membership_read_failed\")"),
+        "读库失败不得折成「已被移除」丢弃：必须放行补发重入，等库恢复后再消费"
+    );
+}
+
+/// `group_message_members_current` 的真值表（真实 schema）：合法成员通过；发送者/本机不在名册、
+/// 群不存在、或群行已随签名移除被删除后一律 false。这是 gossip 落库前复核的 DB 半边。
+#[test]
+fn group_message_membership_gate_reflects_removal_and_roster_changes() {
+    use rusqlite::Connection;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(crate::db::SCHEMA).unwrap();
+    crate::db::upsert_group(
+        &conn,
+        "g1",
+        "群一",
+        "dev-a",
+        &["dev-a".to_string(), "me".to_string()],
+    )
+    .unwrap();
+    assert!(
+        crate::db::group_message_members_current(&conn, "g1", "me", "dev-a").unwrap(),
+        "本机与发送者都在名册：合法成员（含离线期间排队重发的消息）必须照常通过"
+    );
+    assert!(
+        !crate::db::group_message_members_current(&conn, "g1", "me", "outsider").unwrap(),
+        "发送者不在名册：不得消费"
+    );
+    assert!(
+        !crate::db::group_message_members_current(&conn, "g1", "stranger", "dev-a").unwrap(),
+        "本机不在名册：不得消费"
+    );
+    assert!(
+        !crate::db::group_message_members_current(&conn, "g-missing", "me", "dev-a").unwrap(),
+        "群行不存在：不得消费"
+    );
+    // 真实移除/退群路径的删除（delete_group_with_floor 复用同一个 delete_group 收口）：
+    // 删除提交后同一把尺子必须判 false，旧纪元帧再也不能通过落库前复核。
+    crate::db::delete_group(&conn, "g1").unwrap();
+    assert!(
+        !crate::db::group_message_members_current(&conn, "g1", "me", "dev-a").unwrap(),
+        "移除删群后旧纪元消息不得再通过成员复核"
+    );
+}
+
 /// **结构护栏：入站会话归属只有 `inbound_conversation` 一个定义点。**
 ///
 /// 上面那三条真值表只证明"那个函数本身判得对"。一旦有人把归属逻辑重新内联回

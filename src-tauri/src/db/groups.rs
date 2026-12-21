@@ -484,6 +484,29 @@ pub(crate) fn group_delivery_current(
     Ok(Some(get_setting_checked(conn, &format!("gk:{group_id}"))? == Some(STANDARD.encode(key))))
 }
 
+/// 群消息落库前的最终成员复核：群行仍在、本机与发送者都还在当前名册里。
+///
+/// 为什么要在落库那一刻再查一次：`handle_gossip` 的 `group_consumable` 与群钥读取都在
+/// 拿 DB 锁之前；被移除设备在旧名册仍有效时解开了旧纪元消息，若同一时刻并发的签名移除
+/// （`apply_direct_group_state_v2_removal` → `delete_group_with_floor`）提交并删群/删消息，
+/// 随后那次落库仍会把消息与会话投影（未读/摘要）写回一个已被移除的设备。2026-12-21 实测
+/// 场景 13：D 收到 v4 移除后 `group/state=null, floor=4`，却因这条竞态残留一条 K81 的 m13b。
+///
+/// 调用方必须在**持有 `state.db.lock()` 的同一临界区**内调用它，再在锁内落库 —— 删除与
+/// 复核+落库因此串行：要么删除先提交（复核看到群行不在，不写），要么落库先提交（随后的
+/// 删除把整群消息清干净）。读失败返回 `Err`，不得折成「已被移除」；调用方据此不写且放行重试。
+/// 合法成员离线期间的排队消息不受影响：群行与自己的成员身份仍在，照常落库。
+pub(crate) fn group_message_members_current(
+    conn: &Connection,
+    group_id: &str,
+    me: &str,
+    sender: &str,
+) -> Result<bool> {
+    Ok(get_group_checked(conn, group_id)?.is_some_and(|g| {
+        g.members.iter().any(|m| m == me) && g.members.iter().any(|m| m == sender)
+    }))
+}
+
 fn retired_key_slot(group: &str, key: &str) -> String {
     format!("gk-retired:{group}:{}", crate::crypto::sha256_hex(key.as_bytes()))
 }
