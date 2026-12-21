@@ -2453,3 +2453,39 @@ fn discovery_probe_targets_routed_endpoints_and_relay_circuits() {
         "周期广播混进了定向探测 ⇒ 低频按需会退化成常态轮询"
     );
 }
+
+/// 保护级别展示的口径：只有 `group_v2_active` 确认为 true 才报 `"v2"`；false 报
+/// `"legacy"`（旧版 / 混合 / 降级）。读取或校验错误不得被折成任何确定级别 —— 命令体的
+/// `Err` 必须向上传播（真实库三态见 `db::startup_safety_tests` 的
+/// `group_protection_level_reports_legacy_v2_and_surfaces_read_errors`）。
+#[test]
+fn group_protection_level_label_reports_v2_only_when_active() {
+    assert_eq!(crate::commands::group_protection_level_label(false), "legacy");
+    assert_eq!(crate::commands::group_protection_level_label(true), "v2");
+
+    let groups = include_str!("commands/groups.rs");
+    let blocking = rust_fn_body(groups, "pub(crate) fn group_protection_level_blocking(");
+    let flat = code_flat(&blocking);
+    assert!(
+        flat.contains("db::group_v2_active(conn,group_id,me).map_err("),
+        "保护级别必须复用 db::group_v2_active 的严格判定（不能自己读 gsv2，或把读错当成 legacy）"
+    );
+    assert!(
+        flat.contains("})?;Ok(group_protection_level_label(v2_active).to_string())"),
+        "group_v2_active 的 Err 必须 `?` 原样向上，只有 Ok(false)/Ok(true) 才经过纯映射"
+    );
+    assert!(
+        flat.contains("GROUP_PROTECTION_LEVEL_READ_FAILED"),
+        "读取失败必须带错误码返回（前端才能识别为「未知」而不是某个级别）"
+    );
+    let cmd = rust_fn_body(groups, "pub async fn get_group_protection_level(");
+    assert!(
+        cmd.contains("db.lock()") && cmd.contains("group_protection_level_blocking("),
+        "命令体必须持锁走同一个阻塞体（判定逻辑只有一份，测试与命令同源）"
+    );
+    let lib = include_str!("lib.rs");
+    assert!(
+        lib.contains("commands::get_group_protection_level,"),
+        "命令没注册进 invoke_handler ⇒ 前端调用必然被拒"
+    );
+}

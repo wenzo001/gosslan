@@ -564,6 +564,9 @@ pub const STARTUP_DATA_DIR_READ_FAILED: &str = "STARTUP_DATA_DIR_READ_FAILED";
 pub const FRIENDS_LIST_READ_FAILED: &str = "FRIENDS_LIST_READ_FAILED";
 /// 群已读名单读不出来（human 带底层原因）。
 pub const GROUP_READS_LIST_READ_FAILED: &str = "GROUP_READS_LIST_READ_FAILED";
+/// 群保护级别读不出来（读库 / 解析 / 校验失败）。前端据此显示「保护级别未知」，
+/// 不得退回「旧版保护」或「新版保护（v2）」其中任何一个确定的结论。
+pub const GROUP_PROTECTION_LEVEL_READ_FAILED: &str = "GROUP_PROTECTION_LEVEL_READ_FAILED";
 /// 群待办：自定义类型名称超长。
 pub const GROUP_TODO_TYPE_NAME_TOO_LONG: &str = "GROUP_TODO_TYPE_NAME_TOO_LONG";
 /// 群待办：任务标题超长。

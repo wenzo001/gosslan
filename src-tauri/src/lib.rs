@@ -1109,6 +1109,7 @@ pub fn run() {
             commands::leave_group,
             commands::decide_legacy_reinvite,
             commands::get_groups,
+            commands::get_group_protection_level,
             commands::get_group_reads_batch,
             commands::sync_group_history_now,
             commands::cancel_group_history,

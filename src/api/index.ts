@@ -131,6 +131,14 @@ export const api = {
    * 清除只发生在设置窗口的 store 里，主窗口是另一个 WebView，它的会话列表一条都没变。
    */
   onDataCleared: (cb: () => void) => listen("data-cleared", () => cb()),
+  /**
+   * 群资料 / 群状态变更（载荷是群 id，旧事件可能为空）。
+   *
+   * 主窗口的群列表刷新由 `bindEvents` 的 `onGroupsUpdated` 负责；成员面板只需要按
+   * 当前群失效「保护级别」这一格（后端接受新签名状态、成员/群名变化都会发它）。
+   */
+  onGroupsUpdated: (cb: (groupId: string) => void) =>
+    listen<string>("groups-updated", (e) => cb(String(e.payload ?? ""))),
   // ---------------- 通知机器人（Webhook bot） ----------------
   botCreate: (args: {
     name: string;
@@ -415,6 +423,12 @@ export const api = {
   decideLegacyReinvite: (groupId: string, token: string, accept: boolean) =>
     invoke<void>("decide_legacy_reinvite", { groupId, token, accept }),
   getGroups: () => invoke<Group[]>("get_groups"),
+  /**
+   * 当前群的保护级别（只读）：`"v2"` = 新版保护，`"legacy"` = 旧版 / 混合。
+   * 读取或校验失败会 reject；展示层据此显示「保护级别未知」，绝不猜成 v2。
+   */
+  getGroupProtectionLevel: (groupId: string) =>
+    invoke<string>("get_group_protection_level", { groupId }),
   getGroupReadsBatch: (groupIds: string[]) => invoke<GroupReadsBatch>("get_group_reads_batch", { groupIds }),
   /**
    * 发群消息（文本 / 代码 / 合并）。

@@ -231,6 +231,59 @@ pub async fn get_groups(state: State<'_, Arc<AppState>>) -> Result<Vec<Group>, S
     .map_err(|e| format!("群列表读取被线程池中断: {e}"))?
 }
 
+/// 保护级别的线上取值（纯映射）：只有整群确认仍处于 v2（[`db::group_v2_active`]
+/// 为真）才是 `"v2"`；旧版、混合、降级一律 `"legacy"`。
+///
+/// 读库/解析/校验失败不能经过这个映射——调用方必须让 `Err` 原样向上，否则损坏的
+/// 状态会被说成某个确定的保护级别（前端因此显示「未知」，绝不显示 v2）。
+pub(crate) fn group_protection_level_label(v2_active: bool) -> &'static str {
+    if v2_active {
+        "v2"
+    } else {
+        "legacy"
+    }
+}
+
+/// `get_group_protection_level` 的阻塞体：不依赖 `AppState`，可直接用真实库验证三态
+/// （`Ok(true)` → v2、`Ok(false)` → legacy、`Err` 原样带码向上）。
+pub(crate) fn group_protection_level_blocking(
+    conn: &rusqlite::Connection,
+    group_id: &str,
+    me: &str,
+) -> Result<String, String> {
+    let v2_active = db::group_v2_active(conn, group_id, me).map_err(|e| {
+        crate::error_codes::coded(
+            crate::error_codes::GROUP_PROTECTION_LEVEL_READ_FAILED,
+            format!("群保护级别读取失败：{e}"),
+        )
+    })?;
+    Ok(group_protection_level_label(v2_active).to_string())
+}
+
+/// 只读当前群的保护级别：`"v2"` = 新版保护，`"legacy"` = 旧版 / 混合保护。
+///
+/// 供成员面板显示一个不阻塞任何操作的小徽标（不参与发送、管理或换钥门控）。
+/// 判定完全复用 [`db::group_v2_active`]：签名状态、名册、群钥 epoch 与全员自证
+/// 有任何不吻合都只是 `"legacy"`；读库/状态损坏则返回 `Err`，由前端显示「未知」。
+#[tauri::command(async)]
+pub async fn get_group_protection_level(
+    state: State<'_, Arc<AppState>>,
+    group_id: String,
+) -> Result<String, String> {
+    let s = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        group_protection_level_blocking(&dbc, &group_id, &s.device_id)
+    })
+    .await
+    .map_err(|e| {
+        crate::error_codes::coded(
+            crate::error_codes::GROUP_PROTECTION_LEVEL_READ_FAILED,
+            format!("群保护级别读取被线程池中断: {e}"),
+        )
+    })?
+}
+
 fn group_reads_batch_blocking(
     s: Arc<AppState>,
     group_ids: Vec<String>,

@@ -1,0 +1,53 @@
+/**
+ * 群保护级别徽标的展示口径（只读提示，不参与发送 / 管理 / 换钥门控）。
+ *
+ * 后端 `get_group_protection_level` 只有两种成功值：`"v2"`（整群确认处于新版保护）
+ * 与 `"legacy"`（旧版 / 混合 / 降级）；读取或校验失败返回 Err。这里再做一道展示层
+ * 收口：只有精确的 `"v2"` 才显示新版保护；读取失败显示「保护级别未知」——
+ * 不拿缓存里上一次的 v2 顶替，也不把未知说成旧版。
+ */
+import type { QueryClient } from "@tanstack/vue-query";
+import { invalidatePanels, panelKey } from "./panelQuery.ts";
+
+export const GROUP_PROTECTION_QUERY = "groupProtection";
+
+/** 后端成功值 + 前端展示用的未知档（仅由读取失败 / 非预期返回值产生）。 */
+export type GroupProtectionView = "v2" | "legacy" | "unknown";
+
+/** 与 `panelKey` 同源，按群分键；切群时 A 群的慢响应不会写进 B 群。 */
+export const groupProtectionKey = (groupId: string) => panelKey(GROUP_PROTECTION_QUERY, groupId);
+
+/** `groups-updated` 失效半径：只打当前打开的群；不传群时命中所有群。 */
+export function invalidateGroupProtection(client: QueryClient, groupId?: string | null) {
+  return invalidatePanels(client, GROUP_PROTECTION_QUERY, groupId);
+}
+
+/**
+ * `groups-updated` 载荷（群 id，旧事件可能为空）是否应触发当前群的保护级别重读。
+ * 别的群变了不重读本群；没有载荷时保守地按「可能是本群」处理。
+ */
+export function groupProtectionEventAffects(
+  eventGroupId: string,
+  openGroupId: string | null,
+): boolean {
+  return !!openGroupId && (!eventGroupId || eventGroupId === openGroupId);
+}
+
+/**
+ * 把一次查询结果映射成可见的保护级别：
+ * - 读取中（含重开 / `groups-updated` 失效后的重新读取）⇒ `null`：上次缓存里的 `"v2"`
+ *   不能顶替这次的结果，先不展示结论；
+ * - 读取失败（哪怕缓存里还留着上次的 `"v2"`）⇒ `"unknown"`：失败的刷新绝不能被当成新版；
+ * - 首次读取中（`data === undefined`）⇒ `null`：不抢跑、不下结论；
+ * - 只有精确的 `"v2"` 才是 v2；`"legacy"` 保持 legacy；其它未知形状 ⇒ `"unknown"`。
+ */
+export function groupProtectionView(state: {
+  fetching: boolean;
+  failed: boolean;
+  data: unknown;
+}): GroupProtectionView | null {
+  if (state.fetching) return null;
+  if (state.failed) return "unknown";
+  if (state.data === undefined) return null;
+  return state.data === "v2" ? "v2" : state.data === "legacy" ? "legacy" : "unknown";
+}

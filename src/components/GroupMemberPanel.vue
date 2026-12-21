@@ -4,7 +4,7 @@ import { t } from "@/i18n";
 import Spinner from "@/components/ui/Spinner.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { useQueryClient } from "@tanstack/vue-query";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { useBotsQuery } from "@/composables/useBotsQuery";
 import { invalidateBots } from "@/utils/botsQuery";
 import { useAppStore } from "@/stores/useAppStore";
@@ -35,7 +35,15 @@ import BotSetupWizard from "@/components/BotSetupWizard.vue";
 import BotDetailModal from "@/components/BotDetailModal.vue";
 import { api } from "@/api";
 import type { BotView } from "@/types";
-import { createInitScope } from "@/utils/initScope";
+import { createInitScope, type InitScope } from "@/utils/initScope";
+import {
+  groupProtectionEventAffects,
+  groupProtectionKey,
+  groupProtectionView,
+  invalidateGroupProtection,
+  type GroupProtectionView,
+} from "@/utils/groupProtection";
+import { PANEL_QUERY_POLICY } from "@/utils/panelQuery";
 import SettingsToggle from "@/components/settings/SettingsToggle.vue";
 import MemberCardPopover from "@/components/MemberCardPopover.vue";
 
@@ -90,6 +98,91 @@ onMounted(() => {
     .catch(() => {});
 });
 onUnmounted(() => { botScope.dispose(); });
+
+/**
+ * 当前群的保护级别（只读小徽标，不阻塞发送、管理或任何弹窗流程）。
+ *
+ * · 按群分键 + enabled 跟 open/groupId：打开、切群各拉一次；staleTime 0 让每次重开都按
+ *   当前库重读，A 群的慢响应只会写回 A 群的键；
+ * · 关面板 / 换群时清掉上一群缓存；读取中不显示结论（`isFetching` ⇒ null），避免重开或
+ *   失效重拉时先用旧的 v2 闪一下再改成 legacy；
+ * · 读失败（含已有旧缓存时的刷新失败）走 `groupProtectionView` ⇒ 「保护级别未知」，
+ *   绝不把上次的 v2 留在屏幕上；未知值也不冒充 v2；
+ * · 面板开着时订阅 `groups-updated`（后端接受新签名状态 / 群资料变化后发出，载荷是群 id），
+ *   只失效当前群这一格；关着时不订阅，非 Tauri 预览里 listen reject 静默跳过。
+ */
+const protectionQuery = useQuery(
+  computed(() => {
+    const gid = props.groupId;
+    return {
+      queryKey: groupProtectionKey(gid ?? ""),
+      queryFn: () => api.getGroupProtectionLevel(gid as string),
+      enabled: props.open && !!gid,
+      ...PANEL_QUERY_POLICY,
+      refetchOnWindowFocus: false,
+    };
+  }),
+);
+const protectionView = computed<GroupProtectionView | null>(() => {
+  if (!props.open || !props.groupId) return null;
+  return groupProtectionView({
+    fetching: protectionQuery.isFetching.value,
+    failed: protectionQuery.isError.value,
+    data: protectionQuery.data.value,
+  });
+});
+const protectionLabel = computed(() => {
+  switch (protectionView.value) {
+    case "v2":
+      return t("group.protection.v2");
+    case "legacy":
+      return t("group.protection.legacy");
+    case "unknown":
+      return t("group.protection.unknown");
+    default:
+      return "";
+  }
+});
+const protectionHint = computed(() => {
+  switch (protectionView.value) {
+    case "v2":
+      return t("group.protection.v2Hint");
+    case "legacy":
+      return t("group.protection.legacyHint");
+    case "unknown":
+      return t("group.protection.unknownHint");
+    default:
+      return "";
+  }
+});
+let protectionScope: InitScope | null = null;
+watch(
+  () => (props.open && props.groupId ? props.groupId : null),
+  (gid, prevGid) => {
+    protectionScope?.dispose();
+    protectionScope = null;
+    // 关闭面板 / 换群：丢掉上一群的缓存 ⇒ 重开时不会先拿旧缓存显示一次 v2 再重拉。
+    if (prevGid && prevGid !== gid) {
+      queryClient.removeQueries({ queryKey: groupProtectionKey(prevGid) });
+    }
+    if (!gid) return;
+    const scope = createInitScope();
+    protectionScope = scope;
+    void api
+      .onGroupsUpdated((changed) => {
+        if (groupProtectionEventAffects(changed, props.groupId)) {
+          void invalidateGroupProtection(queryClient, props.groupId);
+        }
+      })
+      .then((unlisten) => scope.onDispose(unlisten))
+      .catch(() => {
+        /* 非 Tauri 环境：面板重开仍会按 staleTime 0 重拉 */
+      });
+  },
+  { immediate: true },
+);
+onUnmounted(() => protectionScope?.dispose());
+
 const groupBots = computed(() =>
   (botsQuery.data.value ?? []).filter((b) => b.scope === "group" && b.target.groupId === props.groupId),
 );
@@ -656,8 +749,21 @@ async function confirmAction() {
       <!-- 群名称：群主可改（用户 2026-09-17：改名并入本弹窗）。
            非群主**只读文本** —— 没权限就不给一个灰掉的输入框（改不了还长得像能改）。 -->
       <div>
-        <div class="mb-1.5 flex items-baseline justify-between gap-2">
-          <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("group.rename.title") }}</span>
+        <div class="mb-1.5 flex items-center justify-between gap-2">
+          <div class="flex min-w-0 items-center gap-2">
+            <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("group.rename.title") }}</span>
+            <!-- 保护级别：只读小徽标（不阻塞发送/管理）；读失败显示「未知」，绝不冒充 v2。 -->
+            <span
+              v-if="protectionView"
+              data-group-protection
+              :data-protection-level="protectionView"
+              :title="protectionHint"
+              class="inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-micro leading-none"
+              :class="protectionView === 'v2'
+                ? 'border-[var(--gosslan-primary)] bg-[var(--gosslan-primary-light)] text-[var(--gosslan-accent-ink)]'
+                : 'border-[var(--gosslan-divider)] bg-[var(--gosslan-bg)] text-[var(--gosslan-text-2)]'"
+            >{{ protectionLabel }}</span>
+          </div>
           <!-- 只读那一档不给读数：非群主改不了，报"多少/上限"是凭空噪声。 -->
           <CharCounter v-if="canManage" :text="nameDraft" :max="MAX_GROUP_NAME_CHARS" />
         </div>

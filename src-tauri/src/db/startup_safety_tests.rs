@@ -2766,3 +2766,94 @@ fn durability_notice_follows_the_read_back_value() {
         );
     }
 }
+
+/// 保护级别命令的真实库三态（`commands::group_protection_level_blocking`）：
+/// 旧版 / 缺对端自证的混合群 ⇒ `"legacy"`；全员证明齐全的 v2 群 ⇒ `"v2"`；
+/// `gsv2:` 读坏 ⇒ `Err`（带 `GROUP_PROTECTION_LEVEL_READ_FAILED` 码），不能被说成 v2。
+///
+/// 用户可见的徽标（`GroupMemberPanel.vue`）拿到的就是这里的值；读失败时前端显示
+/// 「保护级别未知」，既不冒充 v2，也不断言旧版。
+#[test]
+fn group_protection_level_reports_legacy_v2_and_surfaces_read_errors() {
+    use crate::e2ee_v2::{sign_group_state, sign_member_v2, GroupStateV2, MEMBER_V2_VERSION};
+    use crate::error_codes::GROUP_PROTECTION_LEVEL_READ_FAILED;
+    let conn = db();
+    let owner = crate::crypto::Identity::generate();
+    let me = crate::crypto::Identity::generate();
+    let members: Vec<String> = ["owner", "me"].into_iter().map(str::to_string).collect();
+    create_group(&conn, "g", "group", "owner", &members).unwrap();
+    let level = || crate::commands::group_protection_level_blocking(&conn, "g", "me");
+
+    // ① 从未接受签名状态的旧版群：只能报 legacy。
+    assert_eq!(
+        level(),
+        Ok("legacy".to_string()),
+        "没有 gsv2 的旧版群必须是 legacy"
+    );
+    assert_eq!(
+        crate::commands::group_protection_level_blocking(&conn, "missing", "me"),
+        Ok("legacy".to_string()),
+        "未知群按 group_v2_active 的 Ok(false) 口径走 legacy（面板本身只在 group 存在时渲染）"
+    );
+
+    // ② 接受 epoch 0 的完整签名状态（不装群钥）。缺任一当前成员的对端自证 ⇒ 混合群 ⇒ legacy。
+    let owner_proof = sign_member_v2(&owner, "owner", MEMBER_V2_VERSION, 0);
+    let me_proof = sign_member_v2(&me, "me", MEMBER_V2_VERSION, 0);
+    let signed = sign_group_state(
+        &owner,
+        "owner",
+        GroupStateV2 {
+            group_id: "g".into(),
+            state_version: 1,
+            key_epoch: 0,
+            name: "group".into(),
+            creator: "owner".into(),
+            admins: vec![],
+            members: members.clone(),
+            v2_members: vec![owner_proof.clone(), me_proof],
+            key_wraps: Vec::new(),
+            clock: 10,
+        },
+    );
+    assert_eq!(
+        apply_direct_group_state_v2(&conn, &signed, &[], "me", &me, |_| {}),
+        Ok(true)
+    );
+    // epoch 0 不写 gk-epoch；`group_key_epoch` 缺省为 1，显式对齐成 0 才能让当前状态匹配。
+    set_setting(&conn, "gk-epoch:g", "0").unwrap();
+    assert_eq!(
+        level(),
+        Ok("legacy".to_string()),
+        "缺对端自证时整群仍按 legacy 处理，不得显示 v2"
+    );
+
+    // ③ 补齐当前其他成员的 v2 自证后，全群才确认 v2。
+    set_peer_v2_attestation(&conn, "owner", &owner_proof).unwrap();
+    assert_eq!(group_v2_active(&conn, "g", "me"), Ok(true));
+    assert_eq!(
+        level(),
+        Ok("v2".to_string()),
+        "全员证明、名册与 epoch 全吻合才报 v2"
+    );
+
+    // ④ 读坏已存状态必须返回带码的错误：前端显示「未知」，既不退回 legacy、更不能报 v2。
+    let good = get_setting(&conn, "gsv2:g").unwrap();
+    set_setting(&conn, "gsv2:g", "{").unwrap();
+    let err = level().expect_err("损坏的 gsv2 必须 Err（fail closed）");
+    assert!(
+        err.contains(&format!("code={GROUP_PROTECTION_LEVEL_READ_FAILED}")),
+        "读取失败必须带 GROUP_PROTECTION_LEVEL_READ_FAILED 码：{err}"
+    );
+    assert_ne!(err, "v2");
+    assert_ne!(err, "legacy");
+    set_setting(&conn, "gsv2:g", &good).unwrap();
+    assert_eq!(level(), Ok("v2".to_string()));
+
+    // ⑤ 活跃状态下缺失对端自证（降级/混合）必须回落 legacy，而不是继续显示上次的 v2。
+    clear_peer_v2_attestation(&conn, "owner").unwrap();
+    assert_eq!(
+        level(),
+        Ok("legacy".to_string()),
+        "成员证明失效后必须如实回落 legacy"
+    );
+}
