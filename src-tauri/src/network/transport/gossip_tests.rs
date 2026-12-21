@@ -366,7 +366,7 @@ fn handle_gossip_rechecks_local_group_membership_under_db_lock_before_persist() 
         .find("db::persist_message_and_project_with_mention_receipt(")
         .expect("消息落库入口不见了 ⇒ 判据锚点失效");
     let gate_at = flat
-        .find("db::group_message_members_current(&dbc,gid,&state.device_id,&env.sender_id)")
+        .find("db::group_message_members_current(&dbc,gid,&state.device_id,&env.sender_id,)")
         .expect("群消息落库前缺少本机成员复核 ⇒ 被移除设备会在移除提交后残留旧纪元消息");
     let lock_at = flat[..persist_at]
         .rfind("letdbc=state.db.lock()")
