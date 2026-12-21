@@ -11,7 +11,9 @@ ChatGPT 的 Codex Desktop 会话（thread `01a293a1-c777-7892-85cb-a206bddd70b6`
 - `f00b0ee3` — `fix: reject stale owner group key grants [impact]`：接手后修复一个 Critical（见下）。
 - `5752b6df` — `fix: stop legacy rename overwriting signed group state [plan] [impact]`：接手后修复 legacy 改名覆盖已接受签名状态的群名（见下）。
 - `dd98bb5d` — `fix: enforce owner-only group changes after v2 state [impact]`：有签名状态后，非 owner 的 legacy key grant 与管理员改名/加人/移人命令被拒绝；v2 管理员只保留数据。
-- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2096 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）；基线 2099 条。
+- `e75a48b9` — `fix: refuse legacy owner transfer after signed v2 state [impact]`：有 gsv2 状态但成员自证不全时，禁止静默退回旧转让（会把新群主锁死）；事务回滚保留原 creator。
+- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2097 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）；基线 2100 条。
+- 2026-12-21 深度进度/验收/死路审查：`test-results/e2ee-v2-review-2026-12-18/AUDIT-2026-12-21.md`（主目录临时报告目录）。结论：方向没偏，但距离用户验收仍远；保护级别/混合群降级、离线与多跳恢复、旧端治理收口是下一步。
 - 本仓库仍是 **active，不能合并/发布/验收为完整 E2EE v2**。没有 merge/push 授权。
 
 **工作目录：** `D:\fwd\code\gosslan-e2ee-v2`；分支 `feat/e2ee-v2-clean`。
