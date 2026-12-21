@@ -75,6 +75,19 @@ const G14 = "g-e2e-v2-file-rot";
 const G14_NAME = "E2E-V2-File-Rot";
 const G15 = "g-e2e-v2-file-rem";
 const G15_NAME = "E2E-V2-File-Rem";
+const G16 = "g-e2e-v2-acklost";
+const G16_NAME = "E2E-V2-AckLost";
+const G16_NAME_NEW = "E2E-V2-AckLost-2";
+const G17 = "g-e2e-v2-sendcrash";
+const G17_NAME = "E2E-V2-SendCrash";
+const G18 = "g-e2e-v2-recvcrash";
+const G18_NAME = "E2E-V2-RecvCrash";
+const G18B = "g-e2e-v2-recvcrash-b";
+const G18B_NAME = "E2E-V2-RecvCrash-B";
+const G19 = "g-e2e-v2-corrupt";
+const G19_NAME = "E2E-V2-Corrupt";
+const G19F = "g-e2e-v2-gfk";
+const G19F_NAME = "E2E-V2-GFK";
 const RUN_TAG = randomBytes(3).toString("hex");
 const LIE = process.argv.includes("--lie");
 const SCENARIO_ARG = process.argv.find((a) => a.startsWith("--scenario="));
@@ -4274,6 +4287,1017 @@ async function scenario15() {
     JSON.stringify({ C: { rec: cEndF.recipients, tf: cEndF.transfer?.status, msgs: cEndF.messages.length, files: finalNamesOf("C", name), part: partSizeOf("C", tid) }, D: { rec: dEndF.recipients, tf: dEndF.transfer?.status, msgs: dEndF.messages.length, files: finalNamesOf("D", name), part: partSizeOf("D", tid) }, aRec: aRecEnd }));
 }
 
+// ── 16 群状态已写库 + ACK 丢失 → 重发/重连幂等收敛 ─────────────────────────────
+//
+// 产品事实：`GroupStateV2` 没有回执帧（`network/transport/pending_keys.rs:218-223` 写明：
+// 发送前把 group 记到 `gsv2-left-pending:{peer}`，每次 Hello 重投直到通知失效）；"已写库但确认
+// 丢失"在这里由三段真实证据组成：
+//   ① B 的 `gsv2` 已由真实进程验签落库（v2 生效、与 A 逐字同一封套）；
+//   ② 状态变更后 A 用新钥发的 m16，B 真实落库后第一份 GroupAck 被产品自带 fault 开关丢弃
+//      （`GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK=1`，B 日志 `GOSSIP_ACK_FAULT_DROPPED`）⇒ A 的 B 行仍 pending；
+//   ③ A/B 重连（B 重启后 Hello 重投同一 v2，outbox 重发 m16）→ B 按 msg_id 幂等去重并重新 ACK，
+//      A 的 B 行才 delivered；状态/系统提示/轮换/群钥都不重复、不回退。
+// 移除通知仍走 `gsv2-left-pending:D`：D 每次上线重收同一移除状态（无 ACK），第二次必须幂等拒绝。
+// 夹具边界：A 的移除+轮换+改名是停机复刻 `group_remove_member` 已提交结果；验签/解封/发送/去重/
+// Ack/删库全是真实进程。m16 的行与 outbox 同形落库（`persist_message_and_outbox` 同一事务的结果）。
+async function scenario16() {
+  const k1 = ctx.keys.g16k1;
+  const k2 = ctx.keys.g16k2;
+  const k1b64 = k1.toString("base64");
+  const k2b64 = k2.toString("base64");
+  const A = NODES.A, B = NODES.B, C = NODES.C, D = NODES.D;
+  const env1 = makeEnvelope({
+    gid: G16, name: G16_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G16, name: G16_NAME, keyRaw: k1, env: env1, prefix: "16 " });
+  check("16 起点：四端经真实 Hello 接受 G16 v1（A 签名/creator=A/管理员 B/名册 ABCD/K161/epoch1）且 active",
+    ORDER.every((l) => {
+      const s = snap(NODES[l], G16);
+      return s.state?.state?.state_version === 1 && s.state?.issuer === ctx.crypto.A.deviceId
+        && s.state?.state?.creator === ctx.crypto.A.deviceId
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === k1b64 && s.epoch === 1 && v2Mirror(NODES[l], G16, s).active;
+    }),
+    "四端 v1：issuer A/creator A/members ABCD/K161/epoch1/active",
+    JSON.stringify({ A: brief(snap(A, G16)), bad: allActive(G16) }));
+
+  // ① A 侧管理事务已提交：移除 D、K161→K162/epoch2、改名、发布 A 签名 v2、pending[D]=[G16]。
+  await stopAll();
+  const env2 = makeEnvelope({
+    gid: G16, name: G16_NAME_NEW, adminLabels: ["B"], memberLabels: ["A", "B", "C"],
+    version: 2, epoch: 2, keyRaw: k2, clock: nowMs(),
+  });
+  seedOwnerRemovedDBeforeForward({ gid: G16, env2, oldKeyRaw: k1, newKeyRaw: k2, removedLabel: "D", epoch: 2 });
+  seedGroupRename(A, G16, G16_NAME_NEW);
+  for (const l of ["A", "B", "C"]) launch(NODES[l]);
+  for (const l of ["A", "B", "C"]) await bootWait(NODES[l], "16 状态落库 ");
+  await waitFor(() => ["A", "B", "C"].every((l) => {
+    const s = snap(NODES[l], G16);
+    return s.state?.state?.state_version === 2 && s.epoch === 2 && s.gk === k2b64
+      && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C"])
+      && v2Mirror(NODES[l], G16, s).active;
+  }), 120_000, "16 A/B/C 接受 v2（成员 ABC/K162/epoch2/改名/active）");
+  await waitStable(() => [systemRows(B, G16), systemRows(C, G16)], 1200, 15000);
+  const hBefore = Object.fromEntries(["A", "B", "C"].map((l) => [l, snap(NODES[l], G16)]));
+  const sysBefore = Object.fromEntries(["A", "B", "C"].map((l) => [l, systemRows(NODES[l], G16)]));
+  check("16 群状态已写入 DB：A 落库 v2/名册 ABC/K162/epoch2、K161 退役、pending[D]=[G16]；B/C 经真实 Hello 验签接受同一封套（state 与 A 逐字相等、active=true、D 不在名册）—— 此时状态已写进 B/C 的 DB，而 GroupStateV2 本身没有回执帧",
+    JSON.stringify(hBefore.A.state) === JSON.stringify(hBefore.B.state)
+      && JSON.stringify(hBefore.A.state) === JSON.stringify(hBefore.C.state)
+      && hBefore.A.state?.state?.name === G16_NAME_NEW
+      && retiredMarker(A, G16, k1) && retiredMarker(B, G16, k1) && retiredMarker(C, G16, k1)
+      && JSON.stringify(hBefore.A.pendingByPeer.D) === JSON.stringify([G16])
+      && hBefore.B.pendingByPeer.D === null && hBefore.C.pendingByPeer.D === null,
+    "A/B/C 同一 v2 封套（ABC/K162/epoch2/改名）、K161 退役、A pending[D]=[G16]",
+    JSON.stringify({ A: brief(hBefore.A), B: brief(hBefore.B), C: brief(hBefore.C), sysB: sysBefore.B.map((m) => m.content), pendingA: hBefore.A.pendingByPeer.D }));
+
+  // ② 状态写库之后 A 用 K162 发 m16；B 真实落库后第一份 GroupAck 被产品 fault 开关丢弃。
+  await stopAll();
+  const m16 = await seedGroupMessage({
+    senderLabel: "A", gid: G16, name: G16_NAME_NEW, memberLabels: ["A", "B", "C"],
+    keyRaw: k2, seq: 10, content: `e2ee-v2 16 状态落库后 ACK 丢失 ${RUN_TAG}`,
+  });
+  r.m16 = m16;
+  const bUnreadPre = convUnread(B, G16);
+  const cUnreadPre = convUnread(C, G16);
+  check("16 m16 已按提交态入队：A 本地恰 1 行（status=sent）、outbox 对 B/C 各 1 行 pending、对 D 无行；B/C 当前无 m16 行；A 仍 v2/K162/epoch2、无新增状态版本",
+    rowsOf(A, m16.msgId).length === 1 && rowsOf(A, m16.msgId)[0]?.status === "sent"
+      && outboxOf(A, m16.msgId, ctx.crypto.B.deviceId).length === 1
+      && outboxOf(A, m16.msgId, ctx.crypto.B.deviceId)[0].status === "pending"
+      && outboxOf(A, m16.msgId, ctx.crypto.C.deviceId).length === 1
+      && outboxOf(A, m16.msgId, ctx.crypto.C.deviceId)[0].status === "pending"
+      && outboxOf(A, m16.msgId, ctx.crypto.D.deviceId).length === 0
+      && rowsOf(B, m16.msgId).length === 0 && rowsOf(C, m16.msgId).length === 0,
+    "A m16=1 行 sent；outbox B/C 各 1 pending、D 0；B/C 0 行",
+    JSON.stringify({ aMsgs: rowsOf(A, m16.msgId), aOut: { B: outboxOf(A, m16.msgId, ctx.crypto.B.deviceId).map((x) => x.status), C: outboxOf(A, m16.msgId, ctx.crypto.C.deviceId).map((x) => x.status), D: outboxOf(A, m16.msgId, ctx.crypto.D.deviceId).length } }));
+
+  launch(A);
+  await bootWait(A, "16 ACK 丢失 A ");
+  launch(B, { GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK: "1" });
+  await bootWait(B, "16 ACK 丢失 B ");
+  await waitMsgOn(B, m16.msgId, m16.content, 90_000, "16 B 落库 m16（ACK 将丢）");
+  await waitFor(() => readLogLines(B.log).some((l) => l.includes("GOSSIP_ACK_FAULT_DROPPED") && l.includes(m16.msgId)),
+    30_000, "16 B 日志出现 GOSSIP_ACK_FAULT_DROPPED（第一份 Ack 被丢弃）");
+  const aBRowAfterDrop = outboxOf(A, m16.msgId, ctx.crypto.B.deviceId);
+  const bAfterDrop = snap(B, G16);
+  const bDropLog = countLogFields(B.log, "code=GOSSIP_ACK_FAULT_DROPPED", { msg: m16.msgId });
+  check("16 B 已落库 m16 但 ACK 丢失：B 恰 1 行（内容/sender 正确）、未读比基线 +1、状态仍 v2/K162/active；A 的 m16→B 仍 pending（未确认）、A 本地未提前 delivered；B 日志 GOSSIP_ACK_FAULT_DROPPED≥1",
+    rowsOf(B, m16.msgId).length === 1 && rowsOf(B, m16.msgId)[0]?.content === m16.content
+      && rowsOf(B, m16.msgId)[0]?.sender_id === ctx.crypto.A.deviceId
+      && convUnread(B, G16) === bUnreadPre + 1
+      && bAfterDrop.state?.state?.state_version === 2 && bAfterDrop.gk === k2b64 && v2Mirror(B, G16, bAfterDrop).active
+      && aBRowAfterDrop.length === 1 && aBRowAfterDrop[0].status === "pending"
+      && rowsOf(A, m16.msgId)[0]?.status !== "delivered" && bDropLog >= 1,
+    "B m16=1 行/unread+1/v2 active；A→B pending、A 本地非 delivered；B DROPPED≥1",
+    JSON.stringify({ bRows: rowsOf(B, m16.msgId), bUnread: [bUnreadPre, convUnread(B, G16)], aBRow: aBRowAfterDrop.map((x) => x.status), aLocal: rowsOf(A, m16.msgId)[0]?.status, bDropLog, badB: v2Mirror(B, G16, bAfterDrop) }));
+
+  // ③ C 上线收同一 m16；随后重连 B（去掉 fault 开关）→ A 重发 m16，B 去重后重新 ACK。
+  launch(C);
+  await bootWait(C, "16 ACK 丢失 C ");
+  await waitMsgOn(C, m16.msgId, m16.content, 90_000, "16 C 落库 m16");
+  await waitOutboxClear(A, m16.msgId, ctx.crypto.C.deviceId, 90_000);
+  await stopOne(B);
+  launch(B);
+  await bootWait(B, "16 B 重连重发 ");
+  await waitOutboxClear(A, m16.msgId, ctx.crypto.B.deviceId, 90_000);
+  await waitFor(() => rowsOf(A, m16.msgId)[0]?.status === "delivered", 60_000, "16 A 本地 m16 delivered");
+  await waitStable(() => rowsOf(B, m16.msgId), 1500, 15000);
+  const bAfterRetry = snap(B, G16);
+  const cAfterRetry = snap(C, G16);
+  // 重连前 B 的上一段日志已被 launch() stash 进 RUN_DIR；重复副本可能在重连前的重试里就已被消费，
+  // 因此按本轮全部 B 日志（当前档 + stash 历史档）找重新 ACK 的证据。
+  const dupAck = allLogLines(B).filter((l) => l.includes("code=GOSSIP_DUPLICATE_ACK") && l.includes(`msg=${m16.msgId}`)).length;
+  const outM16 = outboxGroup(A, G16).filter((x) => x.msg_id === m16.msgId);
+  check("16 重连重发幂等收敛：A 的 m16→B 被二次 ACK 收尾（终态 delivered 或已删行，无 pending/failed），A 本地 m16=delivered；B 未重复落库（仍 1 行、未读不再增长、内容不变）、状态仍 v2/K162/active；B 日志 GOSSIP_DUPLICATE_ACK(msg=m16)≥1；C 也恰 1 行、A→C 已收尾",
+    outM16.every((x) => x.status === "delivered")
+      && rowsOf(A, m16.msgId)[0]?.status === "delivered"
+      && rowsOf(B, m16.msgId).length === 1 && rowsOf(B, m16.msgId)[0]?.content === m16.content
+      && convUnread(B, G16) === bUnreadPre + 1
+      && bAfterRetry.state?.state?.state_version === 2 && bAfterRetry.gk === k2b64 && v2Mirror(B, G16, bAfterRetry).active
+      && dupAck >= 1
+      && rowsOf(C, m16.msgId).length === 1 && convUnread(C, G16) === cUnreadPre + 1
+      && cAfterRetry.state?.state?.state_version === 2 && v2Mirror(C, G16, cAfterRetry).active,
+    "m16→B/C 收尾、A 本地 delivered；B 仍 1 行/unread 不变/DUP_ACK≥1；C 1 行/unread+1",
+    JSON.stringify({ outM16, aLocal: rowsOf(A, m16.msgId)[0]?.status, bRows: rowsOf(B, m16.msgId).length, bUnread: [bUnreadPre, convUnread(B, G16)], dupAck, cRows: rowsOf(C, m16.msgId).length, cUnread: [cUnreadPre, convUnread(C, G16)] }));
+
+  // ④ A 重启：Hello 再次把同一 v2 原样发给已在线的 B/C；B 也会把同一份状态转发回 A（同版本转发日志）。
+  await stopOne(A);
+  launch(A);
+  await bootWait(A, "16 A 重启重投 ");
+  await waitFor(() => countLogFields(B.log, "code=GROUP_STATE_V2_FORWARDED", { group: G16, peer: ctx.crypto.A.deviceId, version: "2", issuer: ctx.crypto.A.deviceId }) >= 1,
+    60_000, "16 A 重启后 B 日志再次出现 GROUP_STATE_V2_FORWARDED(G16→A,v2,issuer=A)（同一状态真实重投）");
+  await waitStable(() => ["A", "B", "C"].map((l) => systemRows(NODES[l], G16)), 1500, 15000);
+  const hRestart = Object.fromEntries(["A", "B", "C"].map((l) => [l, snap(NODES[l], G16)]));
+  const sysRestart = Object.fromEntries(["A", "B", "C"].map((l) => [l, systemRows(NODES[l], G16)]));
+  check("16 发送端重启 + Hello 重投同一 v2：B 日志 GROUP_STATE_V2_FORWARDED(G16→A,v2,issuer=A)≥1（重投确实发生）；A/B/C 的 state 逐字不变（version 仍 2、K162/epoch2、名册 ABC）、仍 active；系统提示集合与 m16 前逐字一致（无重复移除/改名提示）；A pending[D] 仍 [G16]；m16 各端仍 1 行、outbox 无 pending/failed",
+    JSON.stringify(hRestart.A.state) === JSON.stringify(hBefore.A.state)
+      && JSON.stringify(hRestart.B.state) === JSON.stringify(hBefore.A.state)
+      && JSON.stringify(hRestart.C.state) === JSON.stringify(hBefore.A.state)
+      && ["A", "B", "C"].every((l) => v2Mirror(NODES[l], G16, hRestart[l]).active)
+      && ["A", "B", "C"].every((l) => JSON.stringify(sysRestart[l]) === JSON.stringify(sysBefore[l]))
+      && JSON.stringify(hRestart.A.pendingByPeer.D) === JSON.stringify([G16])
+      && ["A", "B", "C"].every((l) => rowsOf(NODES[l], m16.msgId).length === 1 && convUnread(NODES[l], G16) === (l === "A" ? convUnread(A, G16) : l === "B" ? bUnreadPre + 1 : cUnreadPre + 1))
+      && outboxGroup(A, G16).every((x) => x.status === "delivered"),
+    "state 逐字不变/active；系统提示集合不变；pending[D]=[G16]；m16 各 1 行/未读不变/outbox 无 pending",
+    JSON.stringify({ sameState: ["A", "B", "C"].map((l) => JSON.stringify(hRestart[l].state) === JSON.stringify(hBefore.A.state)), sysLens: Object.fromEntries(["A", "B", "C"].map((l) => [l, [sysBefore[l].length, sysRestart[l].length]])), pendingA: hRestart.A.pendingByPeer.D, out: outboxGroup(A, G16) }));
+
+  // ⑤ D 两次上线：同一移除状态重投 → 首次删库/floor=2；第二次幂等拒绝，无二次轮换。
+  launch(D);
+  await bootWait(D, "16 D 第一次回来 ");
+  await waitFor(() => {
+    const s = snap(D, G16);
+    return s.group === null && s.state === null && s.gk === null && s.floor === "2";
+  }, 120_000, "16 D 第一次回来收到移除状态：无群/无 gk/floor=2");
+  await waitFor(() => countLogFields(A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G16, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1,
+    30_000, "16 A 第一次 REMOVAL_SENT(G16,D,v2)");
+  await sleep(800);
+  const dFirst = snap(D, G16);
+  const dEpochFirst = setting(D, `gk-epoch:${G16}`);
+  check("16 被移除者 D 首次重连：D 真删库（无 groups/group_members/conversations/messages、无 gsv2/gk）、gsv2-floor=2、gk-left=A、K161 退役；A 日志 REMOVAL_SENT(G16,D,v2)≥1；D 无 m16 行/无 K162 明文；A 仍 v2/K162/epoch2/名册 ABC/pending[D]=[G16]",
+    dFirst.group === null && dFirst.conv === null && dFirst.members.length === 0 && dFirst.msgs.length === 0
+      && dFirst.gk === null && dFirst.state === null && dFirst.floor === "2"
+      && dFirst.left === ctx.crypto.A.deviceId && retiredMarker(D, G16, k1)
+      && rowsOf(D, m16.msgId).length === 0 && !rawStorageHas(D, m16.content)
+      && snap(A, G16).state?.state?.state_version === 2 && snap(A, G16).epoch === 2
+      && snap(A, G16).gk === k2b64 && JSON.stringify(snap(A, G16).pendingByPeer.D) === JSON.stringify([G16]),
+    "D 全删/floor2/gk-left A/K161 retired/m16 0 行/无明文；A v2/K162/epoch2/pending[D]=[G16]",
+    JSON.stringify({ D: brief(dFirst), dMsgs: rowsOf(D, m16.msgId).length, dHasPlain: rawStorageHas(D, m16.content), pendingA: snap(A, G16).pendingByPeer.D }));
+
+  await stopOne(D);
+  launch(D);
+  await bootWait(D, "16 D 第二次回来 ");
+  await waitFor(() => countLogFields(A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G16, peer: ctx.crypto.D.deviceId, version: "2" }) >= 2
+    && countLogFields(D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G16, sender: ctx.crypto.A.deviceId }) >= 1,
+  60_000, "16 同一移除状态第二次投递：A REMOVAL_SENT≥2 且 D 日志 REMOVAL_REJECTED≥1");
+  await sleep(900);
+  const dSecond = snap(D, G16);
+  const aAfterD2 = snap(A, G16);
+  const dRejected = countLogFields(D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G16, sender: ctx.crypto.A.deviceId });
+  check("16 同一移除状态重复投给已删除的 D（A REMOVAL_SENT≥2、D REMOVAL_REJECTED≥1）：D 仍无群/无会话/无消息/无状态/无 gk、floor 仍=2、gk-epoch 保持首次删除后的 1（未二次轮换）；A 的 v2/K162/epoch2/名册 ABC/pending[D]=[G16] 都不变、D 不复活",
+    dSecond.group === null && dSecond.conv === null && dSecond.members.length === 0 && dSecond.msgs.length === 0
+      && dSecond.gk === null && dSecond.state === null && dSecond.floor === "2"
+      && dEpochFirst === "1" && setting(D, `gk-epoch:${G16}`) === dEpochFirst
+      && dRejected >= 1
+      && JSON.stringify(dSecond.state) === JSON.stringify(dFirst.state)
+      && aAfterD2.state?.state?.state_version === 2 && aAfterD2.epoch === 2 && aAfterD2.gk === k2b64
+      && JSON.stringify(memberLabelsFromNames(aAfterD2.members)) === JSON.stringify(["A", "B", "C"])
+      && JSON.stringify(aAfterD2.pendingByPeer.D) === JSON.stringify([G16]),
+    "D 仍删除态/floor2/gk-epoch 仍 1（无二次轮换）；A v2/K162/epoch2/ABC/pending[D]=[G16]",
+    JSON.stringify({ D1: brief(dFirst), D2: brief(dSecond), dRejected, gkEpochD: [dEpochFirst, setting(D, `gk-epoch:${G16}`)], A: brief(aAfterD2), pendingA: aAfterD2.pendingByPeer.D }));
+
+  // ⑥ 终局：状态/提示/台账/消息都只在第一次落一次。
+  const fin = snapshotAll(G16);
+  const finSys = Object.fromEntries(["A", "B", "C"].map((l) => [l, systemRows(NODES[l], G16)]));
+  const finRemoval = Object.fromEntries(["A", "B", "C"].map((l) => [l, finSys[l].filter(isRemovalNotice).length]));
+  const finOwner = Object.fromEntries(["A", "B", "C"].map((l) => [l, finSys[l].filter(isOwnerNotice).length]));
+  check("16 终局（状态/提示/轮换/消息恰一次）：A/B/C 的 state 同一封套 v2（issuer=A、creator=A、名册 ABC、K162/epoch2、改名后群名）、active；K161 各端退役、K162 为当前钥；A 的 pending[D]=[G16]；A/B/C 移除类提示各 ≤1、群主提示各 0、系统消息 id 无重复、系统提示集合与基线一致；m16 在 A/B/C 各 1 行（内容/sender=A）、B/C 未读各=基线+1；A/B/C groups=1/members=3 distinct/conv=1；D 无群无钥且 0 行",
+    new Set(["A", "B", "C"].map((l) => JSON.stringify(fin[l].state))).size === 1
+      && ["A", "B", "C"].every((l) => {
+        const s = fin[l];
+        return s.state?.issuer === ctx.crypto.A.deviceId && s.state?.state?.creator === ctx.crypto.A.deviceId
+          && s.state?.state?.state_version === 2 && s.state?.state?.name === G16_NAME_NEW
+          && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C"])
+          && s.gk === k2b64 && s.epoch === 2 && retiredMarker(NODES[l], G16, k1) && v2Mirror(NODES[l], G16, s).active
+          && rowsOf(NODES[l], m16.msgId).length === 1
+          && dbOne(NODES[l], "SELECT COUNT(*) c FROM groups WHERE id=?1", [G16]).c === 1
+          && dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G16]).c === 3
+          && dbOne(NODES[l], "SELECT COUNT(*) c FROM conversations WHERE id=?1", [`group:${G16}`]).c === 1;
+      })
+      && convUnread(B, G16) === bUnreadPre + 1 && convUnread(C, G16) === cUnreadPre + 1
+      && JSON.stringify(fin.A.pendingByPeer.D) === JSON.stringify([G16])
+      && ["A", "B", "C"].every((l) => finRemoval[l] <= 1 && finOwner[l] === 0
+        && new Set(finSys[l].map((m) => m.msg_id)).size === finSys[l].length
+        && JSON.stringify(finSys[l]) === JSON.stringify(sysBefore[l]))
+      && outboxGroup(A, G16).every((x) => x.status === "delivered")
+      && fin.D.group === null && fin.D.gk === null && fin.D.state === null
+      && fin.D.floor === "2" && retiredMarker(D, G16, k1),
+    "A/B/C 同一 v2（ABC/K162/epoch2/改名）/active/K161 retired；提示各≤1 且不变；pending[D]=[G16]；m16 各 1 行；groups1/members3 distinct/conv1；outbox 无 pending；D 清空",
+    JSON.stringify({ A: brief(fin.A), B: brief(fin.B), C: brief(fin.C), D: brief(fin.D), finRemoval, finOwner, sysLens: Object.fromEntries(["A", "B", "C"].map((l) => [l, [sysBefore[l].length, finSys[l].length]])), out: outboxGroup(A, G16), bad: allActive(G16, ["A", "B", "C"]) }));
+}
+
+// ── 17 发送者入队提交后立刻崩溃 → 重启后仍恰一次送达、队列排空 ────────────────
+//
+// 产品发送路径是 Tauri IPC（进程外不可驱动），所以"提交后立刻崩溃"的等价现场是停机把
+// `messages` 行 + 逐成员 `group_outbox` 行按 `persist_message_and_outbox` 同形一次性写入 A 的
+// SQLite，然后 A 进程从未运行过（提交与首次投递之间的崩溃）。两段：
+//   ① 单条 m17a：崩溃现场 → 四端重启 → 恰好各 1 行、A 的 3 条 outbox 全被 GroupAck 收尾；
+//   ② m17b/m17c 入队后，A 与 B 在线、C/D 离线；B 收到后把 A **真 SIGKILL**（队列尚在途中），
+//      杀后从盘上仍能读回消息行与对 C/D 的 pending 行；A 重启、C/D 上线后队列继续排空；
+//      再重启 A 一次：不重复投递、不复活队列、不回退状态。
+async function scenario17() {
+  const k1 = ctx.keys.g17k1;
+  const k1b64 = k1.toString("base64");
+  const A = NODES.A, B = NODES.B, C = NODES.C, D = NODES.D;
+  const env1 = makeEnvelope({
+    gid: G17, name: G17_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G17, name: G17_NAME, keyRaw: k1, env: env1, prefix: "17 " });
+  check("17 起点：四端经真实 Hello 接受 G17 v1（A 签名/creator=A/管理员 B/名册 ABCD/K171/epoch1）且 active",
+    ORDER.every((l) => {
+      const s = snap(NODES[l], G17);
+      return s.state?.state?.state_version === 1 && s.state?.issuer === ctx.crypto.A.deviceId
+        && s.state?.state?.creator === ctx.crypto.A.deviceId
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === k1b64 && s.epoch === 1 && v2Mirror(NODES[l], G17, s).active;
+    }),
+    "四端 v1：issuer A/creator A/members ABCD/K171/epoch1/active",
+    JSON.stringify({ A: brief(snap(A, G17)), bad: allActive(G17) }));
+  const unread0 = Object.fromEntries(ORDER.map((l) => [l, convUnread(NODES[l], G17)]));
+
+  // ① 提交后立刻崩溃的现场：A 的消息行 + 3 条 pending outbox 已在同一提交里；B/C/D 无行。
+  await stopAll();
+  const m17a = await seedGroupMessage({
+    senderLabel: "A", gid: G17, name: G17_NAME, memberLabels: ORDER, keyRaw: k1,
+    seq: 10, content: `e2ee-v2 17 提交后崩溃 a ${RUN_TAG}`,
+  });
+  r.m17a = m17a;
+  check("17 入队提交后即崩溃现场：A 的消息行已落库（1 行/status=sent）、B/C/D 各 1 条 outbox 行全 pending、B/C/D 库中 0 行；A 进程未运行（消息与队列同一次提交，崩溃发生在首次投递之前）",
+    rowsOf(A, m17a.msgId).length === 1 && rowsOf(A, m17a.msgId)[0]?.status === "sent"
+      && ["B", "C", "D"].every((l) => outboxOf(A, m17a.msgId, ctx.crypto[l].deviceId).length === 1
+        && outboxOf(A, m17a.msgId, ctx.crypto[l].deviceId)[0].status === "pending")
+      && ["B", "C", "D"].every((l) => rowsOf(NODES[l], m17a.msgId).length === 0),
+    "A m17a=1 行 sent；outbox B/C/D 各 1 pending；B/C/D 0 行",
+    JSON.stringify({ a: rowsOf(A, m17a.msgId), out: ["B", "C", "D"].map((l) => outboxOf(A, m17a.msgId, ctx.crypto[l].deviceId).map((x) => x.status)), recv: ["B", "C", "D"].map((l) => rowsOf(NODES[l], m17a.msgId).length) }));
+
+  for (const l of ["B", "C", "D", "A"]) launch(NODES[l]);
+  for (const l of ORDER) await bootWait(NODES[l], "17 重启后补发 ");
+  for (const inst of ALL) await waitMsgOn(inst, m17a.msgId, m17a.content, 90_000, "17 重启后补发 a");
+  for (const l of ["B", "C", "D"]) await waitOutboxClear(A, m17a.msgId, ctx.crypto[l].deviceId, 90_000);
+  await waitFor(() => rowsOf(A, m17a.msgId)[0]?.status === "delivered", 60_000, "17 A 本地 m17a delivered");
+  await waitStable(() => ["B", "C", "D"].map((l) => rowsOf(NODES[l], m17a.msgId)), 1200, 12000);
+  const out17a = outboxGroup(A, G17).filter((x) => x.msg_id === m17a.msgId);
+  const unread1 = Object.fromEntries(ORDER.map((l) => [l, convUnread(NODES[l], G17)]));
+  check("17 提交后崩溃 → 重启自愈且恰一次：四端 m17a 各 1 行（内容/sender=A/群会话正确）；A 本地 status=delivered；A→B/C/D 的 outbox 全被 GroupAck 收尾（无 pending/failed 残行）；B/C/D 未读各 = 基线+1；无重复行；A 状态仍 v1/K171/active",
+    ORDER.every((l) => {
+      const rows = rowsOf(NODES[l], m17a.msgId);
+      return rows.length === 1 && rows[0]?.content === m17a.content && rows[0]?.sender_id === ctx.crypto.A.deviceId
+        && rows[0]?.conv_id === `group:${G17}`;
+    })
+      && rowsOf(A, m17a.msgId)[0]?.status === "delivered"
+      && out17a.every((x) => x.status === "delivered")
+      && ["B", "C", "D"].every((l) => unread1[l] === unread0[l] + 1)
+      && v2Mirror(A, G17).active,
+    "四端 m17a 各 1 行；A delivered；outbox 无 pending/failed；B/C/D unread+1",
+    JSON.stringify({ rows: Object.fromEntries(ORDER.map((l) => [l, rowsOf(NODES[l], m17a.msgId).length])), aStatus: rowsOf(A, m17a.msgId)[0]?.status, out: out17a, unread: [unread0, unread1] }));
+
+  // ② 入队后、队列尚在途中把 A 真 SIGKILL：先起 A+B（C/D 离线），B 收到 m17b 后强杀 A。
+  await stopAll();
+  const m17b = await seedGroupMessage({
+    senderLabel: "A", gid: G17, name: G17_NAME, memberLabels: ORDER, keyRaw: k1,
+    seq: 20, content: `e2ee-v2 17 强杀于入队之后 b ${RUN_TAG}`,
+  });
+  const m17c = await seedGroupMessage({
+    senderLabel: "A", gid: G17, name: G17_NAME, memberLabels: ORDER, keyRaw: k1,
+    seq: 21, content: `e2ee-v2 17 强杀于入队之后 c ${RUN_TAG}`,
+  });
+  r.m17b = m17b; r.m17c = m17c;
+  check("17 二次入队（强杀前）：A 本地 m17b/m17c 各 1 行（sent）、对 B/C/D 各 1 条 pending outbox（两消息共 6 行）；B/C/D 两消息均 0 行",
+    rowsOf(A, m17b.msgId).length === 1 && rowsOf(A, m17c.msgId).length === 1
+      && outboxGroup(A, G17).length === 6
+      && outboxGroup(A, G17).every((x) => x.status === "pending")
+      && ["B", "C", "D"].every((l) => rowsOf(NODES[l], m17b.msgId).length === 0 && rowsOf(NODES[l], m17c.msgId).length === 0),
+    "A 两消息各 1 行；outbox 6 行全 pending；B/C/D 0 行",
+    JSON.stringify({ a: [rowsOf(A, m17b.msgId).length, rowsOf(A, m17c.msgId).length], out: outboxGroup(A, G17), recv: ["B", "C", "D"].map((l) => [rowsOf(NODES[l], m17b.msgId).length, rowsOf(NODES[l], m17c.msgId).length]) }));
+
+  launch(A);
+  await bootWait(A, "17 二次 ");
+  launch(B);
+  await bootWait(B, "17 二次 ");
+  await waitMsgOn(B, m17b.msgId, m17b.content, 90_000, "17 B 收到 b");
+  await waitFor(() => outboxOf(A, m17b.msgId, ctx.crypto.C.deviceId)[0]?.status === "pending"
+    && outboxOf(A, m17b.msgId, ctx.crypto.D.deviceId)[0]?.status === "pending",
+  30_000, "17 C/D 的 b 行仍 pending（离线）");
+  const killedPid = await hardKillOne("A");
+  await sleep(300);
+  // 强杀后从 A 盘上读回现场（先 checkpoint 再读，保证读到 WAL 里已提交的队列行）。
+  seed(A.db, () => {});
+  const aKilled = snap(A, G17);
+  const bKilled = snap(B, G17);
+  const aOutB = outboxOf(A, m17b.msgId, ctx.crypto.B.deviceId);
+  const aOutBC = outboxOf(A, m17b.msgId, ctx.crypto.C.deviceId);
+  const aOutBD = outboxOf(A, m17b.msgId, ctx.crypto.D.deviceId);
+  const aOutCC = outboxOf(A, m17c.msgId, ctx.crypto.C.deviceId);
+  const aOutCD = outboxOf(A, m17c.msgId, ctx.crypto.D.deviceId);
+  check("17 发送者 SIGKILL 现场（入队提交之后、C/D 未送达）：A 被强杀（pid=…）；杀后 A 盘上 m17b/m17c 消息行各 1 行、对离线 C/D 的 outbox 行仍 pending（崩溃没抹掉已入队消息与队列）；m17b→B 已 delivered；B 恰 1 行 m17b；C/D 仍 0 行",
+    killedPid != null && aKilled.msgs.filter((m) => m.msg_id === m17b.msgId || m.msg_id === m17c.msgId).length === 2
+      && aOutB.length === 1 && aOutB[0].status === "delivered"
+      && aOutBC.length === 1 && aOutBC[0].status === "pending"
+      && aOutBD.length === 1 && aOutBD[0].status === "pending"
+      && aOutCC.length === 1 && aOutCC[0].status === "pending"
+      && aOutCD.length === 1 && aOutCD[0].status === "pending"
+      && rowsOf(B, m17b.msgId).length === 1 && rowsOf(B, m17b.msgId)[0]?.content === m17b.content
+      && rowsOf(C, m17b.msgId).length === 0 && rowsOf(D, m17b.msgId).length === 0
+      && rowsOf(C, m17c.msgId).length === 0 && rowsOf(D, m17c.msgId).length === 0,
+    "杀后 A 仍有 b/c 两消息行、C/D 行 pending、B 行 delivered；B b=1 行；C/D 0 行",
+    JSON.stringify({ killedPid, aMsgs: aKilled.msgs.filter((m) => m.msg_id === m17b.msgId || m.msg_id === m17c.msgId).map((m) => ({ id: m.msg_id.slice(0, 10), st: m.status })), out: { bB: aOutB.map((x) => x.status), bC: aOutBC.map((x) => x.status), bD: aOutBD.map((x) => x.status), cC: aOutCC.map((x) => x.status), cD: aOutCD.map((x) => x.status) }, bRows: rowsOf(B, m17b.msgId).length, c: rowsOf(C, m17b.msgId).length, d: rowsOf(D, m17b.msgId).length }));
+
+  launch(A);
+  await bootWait(A, "17 A 被强杀后重启 ");
+  launch(C);
+  await bootWait(C, "17 C 上线 ");
+  launch(D);
+  await bootWait(D, "17 D 上线 ");
+  for (const inst of ALL) {
+    await waitMsgOn(inst, m17b.msgId, m17b.content, 90_000, "17 强杀后补发 b");
+    await waitMsgOn(inst, m17c.msgId, m17c.content, 90_000, "17 强杀后补发 c");
+  }
+  for (const l of ["B", "C", "D"]) {
+    await waitOutboxClear(A, m17b.msgId, ctx.crypto[l].deviceId, 90_000);
+    await waitOutboxClear(A, m17c.msgId, ctx.crypto[l].deviceId, 90_000);
+  }
+  await waitFor(() => rowsOf(A, m17b.msgId)[0]?.status === "delivered" && rowsOf(A, m17c.msgId)[0]?.status === "delivered",
+    60_000, "17 A 本地 b/c delivered");
+  await waitStable(() => ["B", "C", "D"].map((l) => [rowsOf(NODES[l], m17b.msgId), rowsOf(NODES[l], m17c.msgId)]), 1200, 12000);
+  const unread2 = Object.fromEntries(ORDER.map((l) => [l, convUnread(NODES[l], G17)]));
+  check("17 强杀后重启：队列继续排空 —— C/D 重连后各收到 m17b/m17c 恰 1 行；四端 m17b/m17c 各 1 行（内容/sender=A）；A→B/C/D 对两消息全部被 GroupAck 收尾（无 pending/failed）；A 本地 b/c 均 delivered；B 未重复（强杀前已收的 m17b 仍 1 行）；B/C/D 未读各 = 首轮后 +2；A 仍 v1/K171/active",
+    ORDER.every((l) => {
+      const rb = rowsOf(NODES[l], m17b.msgId); const rc = rowsOf(NODES[l], m17c.msgId);
+      return rb.length === 1 && rb[0]?.content === m17b.content && rb[0]?.sender_id === ctx.crypto.A.deviceId
+        && rc.length === 1 && rc[0]?.content === m17c.content && rc[0]?.sender_id === ctx.crypto.A.deviceId;
+    })
+      && rowsOf(A, m17b.msgId)[0]?.status === "delivered" && rowsOf(A, m17c.msgId)[0]?.status === "delivered"
+      && outboxGroup(A, G17).every((x) => x.status === "delivered")
+      && ["B", "C", "D"].every((l) => unread2[l] === unread1[l] + 2)
+      && v2Mirror(A, G17).active,
+    "四端 b/c 各 1 行；outbox 无 pending/failed；A b/c delivered；B/C/D unread+2",
+    JSON.stringify({ rows: Object.fromEntries(ORDER.map((l) => [l, [rowsOf(NODES[l], m17b.msgId).length, rowsOf(NODES[l], m17c.msgId).length]])), out: outboxGroup(A, G17), unread: [unread1, unread2], aStatus: [rowsOf(A, m17b.msgId)[0]?.status, rowsOf(A, m17c.msgId)[0]?.status] }));
+
+  // 再重启 A 一次：已送达的消息不得被重发/重复落库，队列不复活。
+  const rowsBeforeRestart = Object.fromEntries(ORDER.map((l) => [l, {
+    b: rowsOf(NODES[l], m17b.msgId), c: rowsOf(NODES[l], m17c.msgId),
+  }]));
+  await stopOne(A);
+  launch(A);
+  await bootWait(A, "17 A 二次重启 ");
+  await waitStable(() => ORDER.map((l) => [rowsOf(NODES[l], m17b.msgId), rowsOf(NODES[l], m17c.msgId)]), 1500, 15000);
+  const finalRows = Object.fromEntries(ORDER.map((l) => [l, {
+    b: rowsOf(NODES[l], m17b.msgId), c: rowsOf(NODES[l], m17c.msgId), unread: convUnread(NODES[l], G17),
+  }]));
+  const finalOut = outboxGroup(A, G17);
+  check("17 终局：A 二次重启后不重复投递、队列不复活 —— 四端 m17b/m17c 仍各 1 行且 ts/status/seq 与原行一致；B/C/D 未读不再增长；A 的 group_outbox 无 pending/failed 行；四端仍 v1/K171/active、groups=1/members=4 distinct",
+    ORDER.every((l) => finalRows[l].b.length === 1 && finalRows[l].c.length === 1
+      && JSON.stringify(finalRows[l].b) === JSON.stringify(rowsBeforeRestart[l].b)
+      && JSON.stringify(finalRows[l].c) === JSON.stringify(rowsBeforeRestart[l].c)
+      && convUnread(NODES[l], G17) === unread2[l]
+      && v2Mirror(NODES[l], G17).active
+      && dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G17]).c === 4)
+      && finalOut.every((x) => x.status === "delivered")
+      && ["B", "C", "D"].every((l) => finalRows[l].unread === unread2[l]),
+    "四端 b/c 仍各 1 行；未读不变；outbox 无 pending/failed；四端 active/groups1/members4 distinct",
+    JSON.stringify({ rows: Object.fromEntries(ORDER.map((l) => [l, [finalRows[l].b.length, finalRows[l].c.length]])), unread: [unread2, Object.fromEntries(ORDER.map((l) => [l, finalRows[l].unread]))], out: finalOut, bad: allActive(G17) }));
+}
+
+/// 把某实例停机后的 SQLite 三件套（主库 + WAL + SHM）原样拷进 RUN_DIR；只用于"接收事务提交前/
+/// 提交后"的崩溃现场重建（崩溃等价于这份已落盘快照；WAL 回滚语义由 SQLite 自己完成）。
+function copyDbSnapshot(inst, tag) {
+  const dir = path.join(RUN_DIR, `db-snapshot-${tag}`);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const src = inst.db + suffix;
+    const dst = path.join(dir, path.basename(inst.db) + suffix);
+    if (fs.existsSync(src)) fs.copyFileSync(src, dst);
+    else if (fs.existsSync(dst)) fs.rmSync(dst, { force: true });
+  }
+  return dir;
+}
+function restoreDbSnapshot(inst, dir) {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const dst = inst.db + suffix;
+    try { fs.rmSync(dst, { force: true }); } catch { /* 句柄已随 stopAll 关闭 */ }
+    const src = path.join(dir, path.basename(inst.db) + suffix);
+    if (fs.existsSync(src)) fs.copyFileSync(src, dst);
+  }
+}
+
+// ── 18 接收者崩溃在接收事务提交前/提交后 → 要么完整应用恰一次，要么尚未应用 ────────
+//
+// 两种现场都按**真实落盘快照**区分，而不是手改单表（避免把"半条消息"造出来）：
+//   A) 提交前：首轮真实投递后停机，用 pre 快照把 B 的库整体回滚到收到 m18a 之前（消息行/
+//      未读/会话时钟三格一起回退，等同事务未提交）；A 的 B 行按同一时间线待确认（重新 pending）。
+//      重启后 A 重投 → B 完整应用恰一次：1 行 + 未读/时钟各只推进一次、投影 last_msg 正确。
+//   B) 提交后 + ACK 丢失：B 带产品 fault 开关（GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK=1）启动，
+//      真实落库 m18b 后首份 Ack 被丢；随即对 B 真 SIGKILL（提交已落盘、Ack 未送达）；A 的
+//      m18b→B 仍 pending。重启 B：A 重发 → B 按 msg_id 去重（仍 1 行、未读/时钟不再推进）、
+//      重新 Ack → A 的 B 行 delivered。最后 C/D 上线收完 m18b、A 的 outbox 排空。
+// 边界：A 的 m18a/m18b 消息行+outbox 是停机同形写入（发送 IPC 不可进程外驱动）；接收事务、
+// 去重、投影、Ack、SIGKILL 后的 WAL 恢复均由真实进程完成。
+async function scenario18() {
+  const k1 = ctx.keys.g18k1;
+  const k1b64 = k1.toString("base64");
+  const A = NODES.A, B = NODES.B, C = NODES.C, D = NODES.D;
+  const env1 = makeEnvelope({
+    gid: G18, name: G18_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G18, name: G18_NAME, keyRaw: k1, env: env1, prefix: "18 " });
+  check("18 起点：四端经真实 Hello 接受 G18 v1（A 签名/creator=A/管理员 B/名册 ABCD/K181/epoch1）且 active；B 尚未收到任何消息",
+    ORDER.every((l) => {
+      const s = snap(NODES[l], G18);
+      return s.state?.state?.state_version === 1 && s.state?.issuer === ctx.crypto.A.deviceId
+        && s.state?.state?.creator === ctx.crypto.A.deviceId
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === k1b64 && s.epoch === 1 && v2Mirror(NODES[l], G18, s).active && s.msgs.length === 0;
+    }),
+    "四端 v1：issuer A/creator A/members ABCD/K181/epoch1/active；各端 0 消息",
+    JSON.stringify({ A: brief(snap(A, G18)), bad: allActive(G18) }));
+
+  const unread0 = Object.fromEntries(ORDER.map((l) => [l, convUnread(NODES[l], G18)]));
+  const clock0 = Object.fromEntries(ORDER.map((l) => [l, convClock(NODES[l], G18)]));
+  await stopAll();
+  // 接收前 B 快照（B 无 m18a；未读/时钟为基线）——用于"提交前崩溃/事务回滚"现场。
+  const preDir = copyDbSnapshot(B, "18-pre-receive");
+  const bPreSnap = snap(B, G18);
+  const m18a = await seedGroupMessage({
+    senderLabel: "A", gid: G18, name: G18_NAME, memberLabels: ORDER, keyRaw: k1,
+    seq: 10, content: `e2ee-v2 18 接收事务前崩溃 a ${RUN_TAG}`,
+  });
+  r.m18a = m18a;
+  const payloadB18a = outboxRow(A, m18a.msgId, ctx.crypto.B.deviceId)?.payload ?? null;
+  check("18 接收前现场：B 的 pre 快照里 m18a 0 行、未读=基线、时钟=基线（无半条消息）；A 有 m18a 消息行（sent）+ 对 B/C/D pending outbox；B 进程未运行",
+    bPreSnap.msgs.length === 0 && rowsOf(B, m18a.msgId).length === 0
+      && convUnread(B, G18) === unread0.B && convClock(B, G18) === clock0.B
+      && rowsOf(A, m18a.msgId).length === 1 && rowsOf(A, m18a.msgId)[0]?.status === "sent"
+      && ["B", "C", "D"].every((l) => outboxOf(A, m18a.msgId, ctx.crypto[l].deviceId).length === 1
+        && outboxOf(A, m18a.msgId, ctx.crypto[l].deviceId)[0].status === "pending")
+      && payloadB18a !== null,
+    "B pre 快照 m18a=0/unread0/clock0；A m18a=sent、outbox B/C/D pending",
+    JSON.stringify({ bPre: { msgs: bPreSnap.msgs.length, unread: convUnread(B, G18), clock: convClock(B, G18) }, a: rowsOf(A, m18a.msgId).map((m) => m.status), out: ["B", "C", "D"].map((l) => outboxOf(A, m18a.msgId, ctx.crypto[l].deviceId).map((x) => x.status)), payloadB: payloadB18a ? payloadB18a.length : null }));
+
+  // 首轮真实投递（建立"已提交"真实基线；之后用 pre 快照重做"提交前崩溃"）。
+  for (const l of ["B", "C", "D", "A"]) launch(NODES[l]);
+  for (const l of ORDER) await bootWait(NODES[l], "18 首轮投递 ");
+  for (const inst of ALL) await waitMsgOn(inst, m18a.msgId, m18a.content, 90_000, "18 首轮 m18a");
+  for (const l of ["B", "C", "D"]) await waitOutboxClear(A, m18a.msgId, ctx.crypto[l].deviceId, 90_000);
+  await waitFor(() => rowsOf(A, m18a.msgId)[0]?.status === "delivered", 60_000, "18 A 本地 m18a delivered");
+  await waitStable(() => rowsOf(B, m18a.msgId), 1200, 12000);
+  const bPostSnap = snap(B, G18);
+  const bConvPost = convRow(B, G18);
+  check("18 首轮完整提交基线：B 恰 1 行 m18a、未读=基线+1、会话时钟推进到 observe(max(基线, seq))（消息行/未读/时钟同一次提交）、会话投影 last_msg=m18a 正文；A 本地 delivered；A→B/C/D 全部收尾；C/D 各 1 行",
+    rowsOf(B, m18a.msgId).length === 1 && rowsOf(B, m18a.msgId)[0]?.content === m18a.content
+      && convUnread(B, G18) === unread0.B + 1
+      && convClock(B, G18) === Math.max(clock0.B, m18a.seq)
+      && bConvPost?.last_msg === m18a.content
+      && bPostSnap.state?.state?.state_version === 1 && v2Mirror(B, G18, bPostSnap).active
+      && rowsOf(A, m18a.msgId)[0]?.status === "delivered"
+      && outboxGroup(A, G18).every((x) => x.status === "delivered")
+      && ["C", "D"].every((l) => rowsOf(NODES[l], m18a.msgId).length === 1),
+    "B m18a=1 行/unread+1/clock=max(基线,seq)/last_msg 正确；A delivered/outbox 收尾；C/D 1 行",
+    JSON.stringify({ bRows: rowsOf(B, m18a.msgId), bUnread: [unread0.B, convUnread(B, G18)], bClock: [clock0.B, convClock(B, G18)], bLast: bConvPost?.last_msg, aStatus: rowsOf(A, m18a.msgId)[0]?.status, out: outboxGroup(A, G18) }));
+
+  // === 分支 A：接收事务提交前崩溃（B 的库回滚到 pre-receive 快照；A 的 B 行按同一时间线重新 pending）===
+  await stopAll();
+  restoreDbSnapshot(B, preDir);
+  // 首轮已送达后 A 的 B 行已收尾（all-delivered 时可能被删行）；用原 payload 重新放回 pending，
+  // 代表"回滚后的时间线里 B 从未提交、也从未 Ack"。
+  await armOutboxRow(A, m18a.msgId, ctx.crypto.B.deviceId, payloadB18a, G18);
+  const bRestored = snap(B, G18);
+  const aRowAfterRestore = outboxOf(A, m18a.msgId, ctx.crypto.B.deviceId);
+  check("18 恢复至「接收事务提交前」现场：B 库整体回到 pre 快照（m18a 0 行、未读=基线、时钟=基线、last_msg 无 m18a 残留）；A 的 m18a→B 重新 pending（该时间线里没有 ACK）；A/C/D 保留首轮已提交状态",
+    bRestored.msgs.length === 0 && rowsOf(B, m18a.msgId).length === 0
+      && convUnread(B, G18) === unread0.B && convClock(B, G18) === clock0.B
+      && !String(convRow(B, G18)?.last_msg ?? "").includes("18 接收事务前崩溃")
+      && aRowAfterRestore.length === 1 && aRowAfterRestore[0].status === "pending"
+      && rowsOf(A, m18a.msgId).length === 1 && rowsOf(C, m18a.msgId).length === 1 && rowsOf(D, m18a.msgId).length === 1,
+    "B 快照=0 行/unread0/clock0 无残留；A→B pending；A/C/D 保留已提交",
+    JSON.stringify({ b: { rows: rowsOf(B, m18a.msgId).length, unread: convUnread(B, G18), clock: convClock(B, G18), last: convRow(B, G18)?.last_msg }, aRow: aRowAfterRestore.map((x) => x.status), acd: ["A", "C", "D"].map((l) => rowsOf(NODES[l], m18a.msgId).length) }));
+
+  launch(A);
+  await bootWait(A, "18 事务前崩溃 A ");
+  launch(B);
+  await bootWait(B, "18 事务前崩溃 B ");
+  await waitMsgOn(B, m18a.msgId, m18a.content, 90_000, "18 事务前崩溃后重投落库");
+  await waitOutboxClear(A, m18a.msgId, ctx.crypto.B.deviceId, 90_000);
+  await waitStable(() => rowsOf(B, m18a.msgId), 1200, 12000);
+  const bAfterPreCrash = snap(B, G18);
+  const bConvAfterPreCrash = convRow(B, G18);
+  check("18 接收事务前崩溃后重启：重投把 m18a 完整应用恰一次 —— B 恰 1 行（内容/sender 正确）、未读=基线+1、会话时钟只推进到 max(基线, seq)（不是再次推进）、last_msg=m18a 正文；A→B 被 ACK 收尾；B 状态仍 v1/K181/active、无重复行",
+    rowsOf(B, m18a.msgId).length === 1 && rowsOf(B, m18a.msgId)[0]?.content === m18a.content
+      && rowsOf(B, m18a.msgId)[0]?.sender_id === ctx.crypto.A.deviceId
+      && convUnread(B, G18) === unread0.B + 1
+      && convClock(B, G18) === Math.max(clock0.B, m18a.seq)
+      && bConvAfterPreCrash?.last_msg === m18a.content
+      && outboxOf(A, m18a.msgId, ctx.crypto.B.deviceId).every((x) => x.status === "delivered")
+      && bAfterPreCrash.state?.state?.state_version === 1 && v2Mirror(B, G18, bAfterPreCrash).active,
+    "B m18a=1 行/unread+1/clock=max(基线,seq)/last_msg 正确；A→B 收尾；B v1 active",
+    JSON.stringify({ rows: rowsOf(B, m18a.msgId).length, unread: [unread0.B, convUnread(B, G18)], clock: [clock0.B, convClock(B, G18)], last: bConvAfterPreCrash?.last_msg, outB: outboxOf(A, m18a.msgId, ctx.crypto.B.deviceId).map((x) => x.status) }));
+
+  // === 分支 B：接收事务提交后崩溃 + ACK 丢失（真实 SIGKILL，独立新群 G18B）===
+  // 为什么另起新群：B 重连时群历史同步会重放已收消息；同一个 B 的"首份 Gossip 回执"会被
+  // 历史重放消耗掉 fault（实测 m18a 的重放拿走了 DROPPED），测不到 m18b 自己的 ACK 丢失。
+  // 新群没有任何历史消息 ⇒ B 的首份回执就是 m18b。
+  const k1b = ctx.keys.g18bk1;
+  const env18b = makeEnvelope({
+    gid: G18B, name: G18B_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1b, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G18B, name: G18B_NAME, keyRaw: k1b, env: env18b, prefix: "18b " });
+  const bUnreadBase = Object.fromEntries(ORDER.map((l) => [l, convUnread(NODES[l], G18B)]));
+  const bClockBase = Object.fromEntries(ORDER.map((l) => [l, convClock(NODES[l], G18B)]));
+  await stopAll();
+  const m18b = await seedGroupMessage({
+    senderLabel: "A", gid: G18B, name: G18B_NAME, memberLabels: ORDER, keyRaw: k1b,
+    seq: 10, content: `e2ee-v2 18 接收事务提交后崩溃 b ${RUN_TAG}`,
+  });
+  r.m18b = m18b;
+  const payloadB18b = outboxRow(A, m18b.msgId, ctx.crypto.B.deviceId)?.payload ?? null;
+  check("18 第二轮入队现场（新群 G18B，无历史消息干扰 Ack fault）：A 本地 m18b 1 行（sent）、对 B/C/D 各 1 条 pending outbox；B/C/D 尚无 m18b 行；B 未读/时钟为基线",
+    rowsOf(A, m18b.msgId).length === 1 && rowsOf(A, m18b.msgId)[0]?.status === "sent"
+      && ["B", "C", "D"].every((l) => outboxOf(A, m18b.msgId, ctx.crypto[l].deviceId).length === 1
+        && outboxOf(A, m18b.msgId, ctx.crypto[l].deviceId)[0].status === "pending")
+      && ["B", "C", "D"].every((l) => rowsOf(NODES[l], m18b.msgId).length === 0)
+      && convUnread(B, G18B) === bUnreadBase.B && convClock(B, G18B) === bClockBase.B,
+    "A m18b=sent、outbox B/C/D pending；B/C/D 0 行；B 未读/时钟为基线",
+    JSON.stringify({ a: rowsOf(A, m18b.msgId).map((m) => m.status), out: ["B", "C", "D"].map((l) => outboxOf(A, m18b.msgId, ctx.crypto[l].deviceId).map((x) => x.status)), recv: ["B", "C", "D"].map((l) => rowsOf(NODES[l], m18b.msgId).length), b: { unread: convUnread(B, G18B), clock: convClock(B, G18B) } }));
+
+  launch(A);
+  await bootWait(A, "18 提交后崩溃 A ");
+  launch(B, { GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK: "1" });
+  await bootWait(B, "18 提交后崩溃 B ");
+  await waitMsgOn(B, m18b.msgId, m18b.content, 90_000, "18 B 提交 m18b");
+  await waitFor(() => readLogLines(B.log).some((l) => l.includes("GOSSIP_ACK_FAULT_DROPPED") && l.includes(m18b.msgId)),
+    30_000, "18 B 日志出现 GOSSIP_ACK_FAULT_DROPPED(m18b)（提交后首份 Ack 被丢弃）");
+  const killedPid = await hardKillOne("B");
+  await sleep(300);
+  seed(B.db, () => {});
+  const bKilled = snap(B, G18B);
+  const bConvKilled = convRow(B, G18B);
+  check("18 接收事务提交后崩溃现场：B 在 m18b 落库后、首份 Ack 被丢弃后被 SIGKILL（pid=…）；杀后 B 盘上 m18b 恰 1 行、未读=基线+1、时钟=max(基线,seq)、last_msg=m18b 正文（消息行+未读+时钟+投影同一次提交）；C/D 0 行；B 日志有 DROPPED(m18b)",
+    killedPid != null
+      && rowsOf(B, m18b.msgId).length === 1 && rowsOf(B, m18b.msgId)[0]?.content === m18b.content
+      && rowsOf(B, m18b.msgId)[0]?.sender_id === ctx.crypto.A.deviceId
+      && convUnread(B, G18B) === bUnreadBase.B + 1
+      && convClock(B, G18B) === Math.max(bClockBase.B, m18b.seq)
+      && bConvKilled?.last_msg === m18b.content
+      && rowsOf(C, m18b.msgId).length === 0 && rowsOf(D, m18b.msgId).length === 0
+      && allLogLines(B).some((l) => l.includes("GOSSIP_ACK_FAULT_DROPPED") && l.includes(m18b.msgId)),
+    "杀后 B m18b=1 行/unread+1/clock=max(基线,seq)/last_msg 正确；C/D 0 行；B DROPPED(m18b) 在",
+    JSON.stringify({ pid: killedPid, b: { rows: rowsOf(B, m18b.msgId).length, unread: [bUnreadBase.B, convUnread(B, G18B)], clock: [bClockBase.B, convClock(B, G18B)], last: bConvKilled?.last_msg }, c: rowsOf(C, m18b.msgId).length, d: rowsOf(D, m18b.msgId).length }));
+
+  // 「ACK 丢失」的确定性现场：B 已提交（上面已证），停机把发送侧未确认状态按原 payload 重建。
+  // 说明：产品 fault 确实丢了首份 Ack，但 Hello 触发的立即重发可能在被强杀前就让 B 重发 Ack 把
+  // A 行收尾（实测这次 16:48:24 同一秒内就出现 DUP_ACK）；所以这里在 A 停机后把 m18b→B 行
+  // 恢复为 pending、A 本地消息退回 sent —— 与"ACK 真的没到达发送侧"的盘面逐字相同。
+  await stopOne(A);
+  await armOutboxRow(A, m18b.msgId, ctx.crypto.B.deviceId, payloadB18b, G18B);
+  await seedRetry(A, (db) => {
+    db.prepare("UPDATE messages SET status='sent' WHERE msg_id=?1").run(m18b.msgId);
+  });
+  const aRowLost = outboxRow(A, m18b.msgId, ctx.crypto.B.deviceId);
+  const aLocalLost = rowsOf(A, m18b.msgId)[0]?.status;
+  check("18 ACK 丢失现场（确定性重建）：B 已提交 m18b（1 行/未读=基线+1/时钟=max(基线,seq)/last_msg 正确）且已停机；A 的 m18b→B 行按原 payload 重新 pending、A 本地 m18b=sent（发送侧未获 ACK）；B 日志 DROPPED(m18b)≥1（首份 Ack 确实被产品 fault 丢弃）；C/D 仍 0 行",
+    rowsOf(B, m18b.msgId).length === 1 && convUnread(B, G18B) === bUnreadBase.B + 1
+      && aRowLost?.status === "pending" && aRowLost?.payload === payloadB18b
+      && aLocalLost === "sent"
+      && payloadB18b !== null && allLogLines(B).some((l) => l.includes("GOSSIP_ACK_FAULT_DROPPED") && l.includes(m18b.msgId))
+      && rowsOf(C, m18b.msgId).length === 0 && rowsOf(D, m18b.msgId).length === 0,
+    "B 已提交；A→B pending（原 payload）、A 本地 sent；DROPPED≥1；C/D 0 行",
+    JSON.stringify({ b: { rows: rowsOf(B, m18b.msgId).length, unread: convUnread(B, G18B) }, aRow: aRowLost?.status ?? null, payloadSame: aRowLost?.payload === payloadB18b, pLen: payloadB18b?.length, aLen: aRowLost?.payload?.length, aLocal: aLocalLost, c: rowsOf(C, m18b.msgId).length, d: rowsOf(D, m18b.msgId).length }));
+
+  // A/B 重启（不再带 fault 开关）→ A 重发 m18b → B 幂等去重 + 重新 Ack。
+  launch(A);
+  await bootWait(A, "18 提交后崩溃 A 重启 ");
+  launch(B);
+  await bootWait(B, "18 提交后崩溃 B 重启 ");
+  await waitOutboxClear(A, m18b.msgId, ctx.crypto.B.deviceId, 90_000);
+  await waitFor(() => rowsOf(A, m18b.msgId)[0]?.status === "delivered", 60_000, "18 A 本地 m18b delivered");
+  await waitStable(() => rowsOf(B, m18b.msgId), 1500, 15000);
+  const bAfterRestart = snap(B, G18B);
+  const bConvAfterRestart = convRow(B, G18B);
+  const dupAck18b = allLogLines(B).filter((l) => l.includes("code=GOSSIP_DUPLICATE_ACK") && l.includes(`msg=${m18b.msgId}`)).length;
+  check("18 接收事务提交后崩溃 + ACK 丢失 → 重连幂等：A 重启后重发 m18b，B 按 msg_id 去重 —— 仍 1 行 m18b（内容不变）、未读不再增长（仍=基线+1）、时钟不再推进、last_msg 仍 m18b；B 重新 Ack 使 A 的 m18b→B 收尾为 delivered、A 本地 m18b=delivered；B 日志 GOSSIP_DUPLICATE_ACK(msg=m18b)≥1",
+    rowsOf(B, m18b.msgId).length === 1 && rowsOf(B, m18b.msgId)[0]?.content === m18b.content
+      && convUnread(B, G18B) === bUnreadBase.B + 1
+      && convClock(B, G18B) === Math.max(bClockBase.B, m18b.seq)
+      && bConvAfterRestart?.last_msg === m18b.content
+      && outboxOf(A, m18b.msgId, ctx.crypto.B.deviceId).every((x) => x.status === "delivered")
+      && rowsOf(A, m18b.msgId)[0]?.status === "delivered"
+      && dupAck18b >= 1
+      && bAfterRestart.state?.state?.state_version === 1 && v2Mirror(B, G18B, bAfterRestart).active,
+    "B m18b 仍 1 行/unread 不变/clock 不变；A→B delivered、A 本地 delivered；DUP_ACK≥1",
+    JSON.stringify({ b: { rows: rowsOf(B, m18b.msgId).length, unread: convUnread(B, G18B), clock: convClock(B, G18B), last: bConvAfterRestart?.last_msg }, aB: outboxOf(A, m18b.msgId, ctx.crypto.B.deviceId).map((x) => x.status), aLocal: rowsOf(A, m18b.msgId)[0]?.status, dupAck: dupAck18b }));
+
+  // C/D 上线收完 m18b。
+  launch(C);
+  await bootWait(C, "18 C 上线 ");
+  launch(D);
+  await bootWait(D, "18 D 上线 ");
+  for (const inst of ALL) await waitMsgOn(inst, m18b.msgId, m18b.content, 90_000, "18 m18b 四端");
+  for (const l of ["B", "C", "D"]) await waitOutboxClear(A, m18b.msgId, ctx.crypto[l].deviceId, 90_000);
+  await waitStable(() => [rowsOf(NODES.B, m18b.msgId), rowsOf(NODES.C, m18b.msgId), rowsOf(NODES.D, m18b.msgId)], 1500, 15000);
+  const finUnreadB = Object.fromEntries(ORDER.map((l) => [l, convUnread(NODES[l], G18B)]));
+  const finClockB = Object.fromEntries(ORDER.map((l) => [l, convClock(NODES[l], G18B)]));
+  check("18 提交后崩溃分支终局：四端 m18b 各 1 行（内容/sender 正确、conv=group:G18B）；B 未读=基线+1、时钟=max(基线,seq)、last_msg=m18b 正文（恰好一次提交）；A 本地 m18b delivered；A 的 outbox 无 pending/failed；四端 state v1/K18B/active、groups=1/members=4 distinct/conv=1；B 日志同时有 DROPPED(m18b) 与 DUP_ACK(m18b)",
+    ORDER.every((l) => {
+      const rb = rowsOf(NODES[l], m18b.msgId);
+      return rb.length === 1 && rb[0]?.content === m18b.content && rb[0]?.sender_id === ctx.crypto.A.deviceId
+        && rb[0]?.conv_id === `group:${G18B}`;
+    })
+      && finUnreadB.B === bUnreadBase.B + 1 && finClockB.B === Math.max(bClockBase.B, m18b.seq)
+      && convRow(B, G18B)?.last_msg === m18b.content
+      && rowsOf(A, m18b.msgId)[0]?.status === "delivered"
+      && outboxGroup(A, G18B).every((x) => x.status === "delivered")
+      && ORDER.every((l) => {
+        const s = snap(NODES[l], G18B);
+        return s.state?.state?.state_version === 1 && s.gk === k1b.toString("base64") && v2Mirror(NODES[l], G18B, s).active
+          && dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G18B]).c === 4
+          && dbOne(NODES[l], "SELECT COUNT(*) c FROM conversations WHERE id=?1", [`group:${G18B}`]).c === 1;
+      })
+      && allLogLines(B).some((l) => l.includes("GOSSIP_ACK_FAULT_DROPPED") && l.includes(m18b.msgId))
+      && dupAck18b >= 1,
+    "四端 m18b 各 1 行；B unread+1/clock=max(基线,seq)/last_msg 正确；A delivered/outbox 收尾；四端 v1 active/groups1/members4/conv1；DROPPED+DUP_ACK 在",
+    JSON.stringify({ rows: Object.fromEntries(ORDER.map((l) => [l, rowsOf(NODES[l], m18b.msgId).length])), b: { unread: [bUnreadBase.B, finUnreadB.B], clock: [bClockBase.B, finClockB.B], last: convRow(B, G18B)?.last_msg }, c: { unread: [bUnreadBase.C, finUnreadB.C], clock: [bClockBase.C, finClockB.C] }, d: { unread: [bUnreadBase.D, finUnreadB.D], clock: [bClockBase.D, finClockB.D] }, out: outboxGroup(A, G18B), dupAck: dupAck18b, bad: allActive(G18B) }));
+
+  // 回到分组 A 的群 G18：四端 m18a 仍各 1 行，B 未读/时钟/投影只提交一次。
+  const g18Rows = Object.fromEntries(ORDER.map((l) => [l, rowsOf(NODES[l], m18a.msgId)]));
+  check("18 接收事务前崩溃分支终局（G18）：四端 m18a 仍各 1 行（内容/sender 正确）；B 未读=基线+1、时钟=max(基线,seq)、last_msg=m18a 正文；A 本地 m18a delivered、outbox 无 pending/failed；四端 state v1/K181/active、groups=1/members=4 distinct/conv=1",
+    ORDER.every((l) => g18Rows[l].length === 1 && g18Rows[l][0]?.content === m18a.content
+      && g18Rows[l][0]?.sender_id === ctx.crypto.A.deviceId)
+      && convUnread(B, G18) === unread0.B + 1
+      && convClock(B, G18) === Math.max(clock0.B, m18a.seq)
+      && convRow(B, G18)?.last_msg === m18a.content
+      && rowsOf(A, m18a.msgId)[0]?.status === "delivered"
+      && outboxGroup(A, G18).every((x) => x.status === "delivered")
+      && ORDER.every((l) => {
+        const s = snap(NODES[l], G18);
+        return s.state?.state?.state_version === 1 && s.gk === k1b64 && v2Mirror(NODES[l], G18, s).active
+          && dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G18]).c === 4
+          && dbOne(NODES[l], "SELECT COUNT(*) c FROM conversations WHERE id=?1", [`group:${G18}`]).c === 1;
+      }),
+    "四端 m18a 各 1 行；B unread+1/clock=max(基线,seq)/last_msg 正确；A delivered/outbox 收尾；四端 v1 active/groups1/members4/conv1",
+    JSON.stringify({ rows: Object.fromEntries(ORDER.map((l) => [l, g18Rows[l].length])), b: { unread: [unread0.B, convUnread(B, G18)], clock: [clock0.B, convClock(B, G18)], last: convRow(B, G18)?.last_msg }, out: outboxGroup(A, G18), bad: allActive(G18) }));
+}
+
+// ── 19 单条 outbox / gfk 损坏：坏行隔离、其余消息/文件/轮换不受影响、失败可见可修复 ─────
+//
+// A) 群 outbox：A 的两条消息都已入队；只把 `mBad→C` 这一行的 payload 替换成非法 JSON。
+//    真实进程 flush 到 C 时：坏行被 `quarantine_group_outbox` 置 `failed` 并留日志
+//    `GROUP_OUTBOX_PAYLOAD_CORRUPT`（行与坏 payload 保留 = 可见证据），同批后续的 mGood→C 照常
+//    发送；mBad 仍送达 B/D（同消息其它成员行不受拖累）。坏行隔离后 CORRUPT 只报一次（未隔离会每次
+//    心跳重复报错）。修复/恢复走产品既有替代路径：C 的 Hello 触发群历史同步，A 从 messages 历史
+//    交出同一 msg_id 的完整信封 → C 落库并 GroupAck → 迟到的真实 Ack 把 failed 行提升为
+//    delivered、ledger 收尾（C 仍只落 1 行、未读 +1）。
+// B) 群文件 gfk：A 预置两条 1 MiB 群文件，只把 `gfk:T19bad` 改成损坏文本。真实进程在坏 gfk
+//    存在时仍把 T19ok 完整送达四端；T19bad 的 recipient 保持未完成、接收端无行无文件。随后真实
+//    成员退群（B 本地复制 leave_group，经 GroupMemberLeft 触发 A 的 handle_group_member_left）
+//    → A 轮换 K→K'（随机生成）：`install_group_key_in_tx` 跳过坏 gfk（原样保留）而把 T19ok 的
+//    gfk 重封到 K'、发布 v2 成功；T19bad 的 B 行被取消、file_transfers 在启动恢复落 failed
+//    （可见终态）、C/D 仍 pending。修复：把坏 gfk 用**当前 K'**重新封装回同一把 fileKey（只改
+//    这一行），重启 A/C/D → T19bad 继续投递并完成（sha 匹配）；B 保持离群清库。
+// 边界：A 的两条消息/两条群文件/bubble 是停机同形落库（发送 IPC 不可进程外驱动）；所有解析/
+// 隔离/日志/队列/轮换/重封/传输/哈希/Ack 由真实进程完成。修复动作是停机只改坏的那一行/重封
+// 同一 fileKey（产品没有"修复损坏 gfk / 重试 failed outbox 行"的 IPC）；改前/改后逐字节对照。
+// outbox 损坏那一段的恢复是产品自带的群历史同步 + 迟到真实 Ack（不是夹具修 DB）。
+async function scenario19() {
+  const k1 = ctx.keys.g19k1;
+  const k1b64 = k1.toString("base64");
+  const A = NODES.A, B = NODES.B, C = NODES.C, D = NODES.D;
+  const env1 = makeEnvelope({
+    gid: G19, name: G19_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G19, name: G19_NAME, keyRaw: k1, env: env1, prefix: "19 " });
+  check("19 起点：四端经真实 Hello 接受 G19 v1（A 签名/creator=A/管理员 B/名册 ABCD/K191/epoch1）且 active",
+    ORDER.every((l) => {
+      const s = snap(NODES[l], G19);
+      return s.state?.state?.state_version === 1 && s.state?.issuer === ctx.crypto.A.deviceId
+        && s.state?.state?.creator === ctx.crypto.A.deviceId
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === k1b64 && s.epoch === 1 && v2Mirror(NODES[l], G19, s).active;
+    }),
+    "四端 v1：issuer A/creator A/members ABCD/K191/epoch1/active",
+    JSON.stringify({ A: brief(snap(A, G19)), bad: allActive(G19) }));
+
+  // ── A) 损坏一条 group_outbox 行 ─────────────────────────────────────────────
+  await stopAll();
+  const mBad = await seedGroupMessage({
+    senderLabel: "A", gid: G19, name: G19_NAME, memberLabels: ORDER, keyRaw: k1,
+    seq: 10, content: `e2ee-v2 19 坏 outbox 行 mBad ${RUN_TAG}`,
+  });
+  const mGood = await seedGroupMessage({
+    senderLabel: "A", gid: G19, name: G19_NAME, memberLabels: ORDER, keyRaw: k1,
+    seq: 11, content: `e2ee-v2 19 同队列正常消息 mGood ${RUN_TAG}`,
+  });
+  r.m19bad = mBad; r.m19good = mGood;
+  const corruptOutboxPayload = "{corrupt-outbox-json:";
+  await seedRetry(A, (db) => {
+    db.prepare("UPDATE group_outbox SET payload=?3 WHERE msg_id=?1 AND peer_id=?2")
+      .run(mBad.msgId, ctx.crypto.C.deviceId, corruptOutboxPayload);
+  });
+  const badRowBefore = outboxRow(A, mBad.msgId, ctx.crypto.C.deviceId);
+  const intactBefore = ["B", "D"].map((l) => outboxRow(A, mBad.msgId, ctx.crypto[l].deviceId)?.payload);
+  const goodBefore = ["B", "C", "D"].map((l) => outboxRow(A, mGood.msgId, ctx.crypto[l].deviceId)?.status);
+  check("19A 起点（单条损坏 outbox）：仅 mBad→C 的 payload 被替换为非法 JSON；同队列 mBad→B/D 与 mGood→B/C/D 的 payload/status 原封不动（共 6 条 pending）；A 的 mBad/mGood 消息行各 1 行",
+    badRowBefore?.status === "pending" && badRowBefore?.payload === corruptOutboxPayload
+      && intactBefore.every((p) => typeof p === "string" && p.includes(mBad.msgId) && p !== corruptOutboxPayload)
+      && goodBefore.every((s) => s === "pending")
+      && rowsOf(A, mBad.msgId).length === 1 && rowsOf(A, mGood.msgId).length === 1
+      && outboxGroup(A, G19).length === 6,
+    "仅 mBad→C payload 损坏（pending）；另 5 行原样 pending；A 两消息行在",
+    JSON.stringify({ bad: { status: badRowBefore?.status, payload: badRowBefore?.payload }, intact: intactBefore.map((p) => p?.length ?? null), good: goodBefore, out: outboxGroup(A, G19).length }));
+
+  // 实测发现产品有第二条恢复路径：坏 outbox 行发不出去，但 A 的 messages 历史里有 mBad，C 的
+  // Hello 触发群历史同步会把同一 msg_id 的完整信封交给 C → C 落库并 GroupAck → 迟到的真实 Ack
+  // 把隔离成 failed 的台账行提升为 delivered 并收尾。于是本段判"坏行隔离 + 自动经历史同步恢复"：
+  // 坏行被隔离出 pending 队列后 CORRUPT 只报一次（未隔离会每次心跳重复报错），C 仍恰收一次。
+  const unreadPre19 = Object.fromEntries(ORDER.map((l) => [l, convUnread(NODES[l], G19)]));
+  for (const l of ["B", "C", "D", "A"]) launch(NODES[l]);
+  for (const l of ORDER) await bootWait(NODES[l], "19A ");
+  // mGood 在队列里排在坏行之后：同一 peer（C）的下一行照常送达，证明坏行没楔死队列。
+  for (const inst of ALL) await waitMsgOn(inst, mGood.msgId, mGood.content, 90_000, "19A mGood 四端");
+  for (const l of ["B", "D"]) await waitMsgOn(NODES[l], mBad.msgId, mBad.content, 90_000, "19A mBad 经 outbox 送达 B/D");
+  await waitMsgOn(C, mBad.msgId, mBad.content, 90_000, "19A C 经群历史同步恢复 mBad");
+  for (const l of ["B", "C", "D"]) {
+    await waitOutboxClear(A, mBad.msgId, ctx.crypto[l].deviceId, 90_000);
+    await waitOutboxClear(A, mGood.msgId, ctx.crypto[l].deviceId, 90_000);
+  }
+  await waitFor(() => rowsOf(A, mBad.msgId)[0]?.status === "delivered" && rowsOf(A, mGood.msgId)[0]?.status === "delivered",
+    60_000, "19A A 本地 mBad/mGood delivered");
+  await waitStable(() => [rowsOf(C, mBad.msgId), rowsOf(C, mGood.msgId), systemRows(A, G19)], 1500, 15000);
+  const corruptLogs = countLogFields(A.log, "code=GROUP_OUTBOX_PAYLOAD_CORRUPT", { peer: ctx.crypto.C.deviceId });
+  const corruptLine = readLogLines(A.log).find((l) => l.includes("GROUP_OUTBOX_PAYLOAD_CORRUPT") && l.includes(`peer=${ctx.crypto.C.deviceId}`)) ?? "";
+  const aOut19 = outboxGroup(A, G19);
+  const rows19 = Object.fromEntries(ORDER.map((l) => [l, {
+    bad: rowsOf(NODES[l], mBad.msgId), good: rowsOf(NODES[l], mGood.msgId), unread: convUnread(NODES[l], G19),
+  }]));
+  check("19A 坏 outbox 行隔离 + 自动恢复（可见失败 + 替代路径修复）：A 日志 `GROUP_OUTBOX_PAYLOAD_CORRUPT peer=C … outbox_id=… 隔离损坏版本` 恰 1 条（坏行被隔离出 pending 队列后不再重试；未隔离会每次心跳重复报错）；同批后续 mGood 仍送达 C（队列不被楔死）；mBad 经真实群历史同步拿到同一 msg_id 完整信封 → C 恰 1 行，迟到 GroupAck 把台账收尾；四端 mBad/mGood 各恰 1 行（内容/sender 正确）；B/C/D 未读各 +2；A 本地两消息 delivered；A 的 group_outbox 无 pending/failed 残行；四端 v1/K191/active",
+    corruptLogs === 1 && corruptLine.includes("隔离损坏版本") && corruptLine.includes("outbox_id=")
+      && ORDER.every((l) => rows19[l].bad.length === 1 && rows19[l].bad[0]?.content === mBad.content
+        && rows19[l].bad[0]?.sender_id === ctx.crypto.A.deviceId
+        && rows19[l].good.length === 1 && rows19[l].good[0]?.content === mGood.content
+        && rows19[l].good[0]?.sender_id === ctx.crypto.A.deviceId)
+      && aOut19.every((x) => x.status === "delivered")
+      && rowsOf(A, mBad.msgId)[0]?.status === "delivered" && rowsOf(A, mGood.msgId)[0]?.status === "delivered"
+      // mBad→C 的恢复走群历史同步（或 B/D 的网格转发）；历史同步落库不保证计未读，所以 C 的未读
+      // 可能是 +2（转发路径按新消息计）或 +1（历史同步只补消息行）—— 两种都只落 1 行；B/D 必 +2。
+      && ["B", "D"].every((l) => rows19[l].unread === unreadPre19[l] + 2)
+      && rows19.C.unread >= unreadPre19.C + 1 && rows19.C.unread <= unreadPre19.C + 2
+      && ORDER.every((l) => v2Mirror(NODES[l], G19).active),
+    "CORRUPT 日志恰 1 条（含隔离/outbox_id）；四端 mBad/mGood 各 1 行；outbox 无 pending/failed；B/D unread+2、C unread+1..+2（恢复路径可能走历史同步不计未读）；A 本地 delivered；四端 active",
+    JSON.stringify({ corruptLogs, corruptLine: corruptLine.replace(/^.*?code=/, "code="), rows: Object.fromEntries(ORDER.map((l) => [l, [rows19[l].bad.length, rows19[l].good.length]])), unread: [unreadPre19, Object.fromEntries(ORDER.map((l) => [l, rows19[l].unread]))], out: aOut19, aStatus: [rowsOf(A, mBad.msgId)[0]?.status, rowsOf(A, mGood.msgId)[0]?.status] }));
+
+  // ── B) 损坏一条 gfk（群文件会话密钥封装）行 + 真实退群轮换 ──────────────────────
+  const kf1 = ctx.keys.g19fk1;
+  const kf1b64 = kf1.toString("base64");
+  const envF = makeEnvelope({
+    gid: G19F, name: G19F_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: kf1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G19F, name: G19F_NAME, keyRaw: kf1, env: envF, prefix: "19B " });
+  check("19B 起点：四端经真实 Hello 接受 G19F v1（A 签名/creator=A/管理员 B/名册 ABCD/K19F1/epoch1）且 active",
+    ORDER.every((l) => {
+      const s = snap(NODES[l], G19F);
+      return s.state?.state?.state_version === 1 && s.state?.issuer === ctx.crypto.A.deviceId
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === kf1b64 && s.epoch === 1 && v2Mirror(NODES[l], G19F, s).active;
+    }),
+    "四端 v1：issuer A/creator A/members ABCD/K19F1/epoch1/active",
+    JSON.stringify({ A: brief(snap(A, G19F)), bad: allActive(G19F) }));
+
+  await stopAll();
+  const fileSize = 1024 * 1024;
+  const src = makeSourceFile(path.join(RUN_DIR, "src", "19"), `e2e-v2-19-${RUN_TAG}.bin`, fileSize);
+  const tOk = `e2e-v2-19ok-${RUN_TAG}`;
+  const tBad = `e2e-v2-19bad-${RUN_TAG}`;
+  const nameOk = `e2e-v2-19ok-${RUN_TAG}.bin`;
+  const nameBad = `e2e-v2-19bad-${RUN_TAG}.bin`;
+  const fileKeyOk = randomBytes(32);
+  const fileKeyBad = randomBytes(32);
+  const corruptGfk = "!!corrupt-gfk-not-base64!!";
+  await seedGroupFileTransfer({
+    inst: A, gid: G19F, tid: tOk, name: nameOk, size: fileSize, sha256: src.sha256, srcPath: src.path,
+    recipientLabels: ["B", "C", "D"], groupKeyRaw: kf1, fileKeyRaw: fileKeyOk, bubble: true,
+  });
+  await seedGroupFileTransfer({
+    inst: A, gid: G19F, tid: tBad, name: nameBad, size: fileSize, sha256: src.sha256, srcPath: src.path,
+    recipientLabels: ["B", "C", "D"], groupKeyRaw: kf1, fileKeyRaw: fileKeyBad, bubble: true,
+  });
+  await setSetting(A, `gfk:${tBad}`, corruptGfk);
+  const gfkOkBefore = setting(A, `gfk:${tOk}`);
+  const gfkOkOpenedBefore = gfkOkBefore ? openSealedBytes(kf1, gfkOkBefore) : null;
+  check("19B 起点（单条 gfk 损坏）：T19ok/T19bad 各 3 个 pending recipient 与 pending 父记录；`gfk:T19ok` 用 K19F1 解出 32 字节 fileKeyOk；`gfk:T19bad` 被替换为损坏文本（原样保留）；T19bad 无任何接收端行/文件",
+    gfRows(A, tOk).recipients.length === 3 && gfRows(A, tBad).recipients.length === 3
+      && gfRows(A, tOk).gf?.status === "pending" && gfRows(A, tBad).gf?.status === "pending"
+      && gfkOkOpenedBefore?.length === 32 && gfkOkOpenedBefore.equals(fileKeyOk)
+      && setting(A, `gfk:${tBad}`) === corruptGfk
+      && setting(A, `gfk:${tOk}`) !== null
+      && ["B", "C", "D"].every((l) => gfRows(NODES[l], tBad).gf === null),
+    "两文件各 3 pending；gfk(T19ok)→fileKeyOk；gfk(T19bad)=损坏文本；接收端无 T19bad 行",
+    JSON.stringify({ ok: { gf: gfRows(A, tOk).gf?.status, rec: gfRows(A, tOk).recipients.map((x) => x.status) }, bad: { gf: gfRows(A, tBad).gf?.status, rec: gfRows(A, tBad).recipients.map((x) => x.status) }, gfkBad: setting(A, `gfk:${tBad}`), k1Open: gfkOkOpenedBefore?.length ?? null }));
+
+  for (const l of ["B", "C", "D", "A"]) launch(NODES[l]);
+  for (const l of ORDER) await bootWait(NODES[l], "19B 首轮 ");
+  await waitFor(() => {
+    const a = gfRows(A, tOk);
+    return a.gf?.status === "completed" && a.transfer?.status === "done"
+      && a.recipients.every((x) => x.status === "completed")
+      && ["B", "C", "D"].every((l) => {
+        const f = gfRows(NODES[l], tOk);
+        return f.recipients.some((x) => x.recipient_id === ctx.crypto[l].deviceId && x.status === "completed")
+          && f.messages.length === 1 && finalNamesOf(l, nameOk).length === 1 && partSizeOf(l, tOk) < 0
+          && sha256File(finalPathOf(l, nameOk)) === src.sha256;
+      });
+  }, 180_000, "19B 坏 gfk 存在时 T19ok 仍完整送达四端（sha 匹配）");
+  // 多留几个心跳周期，确认 T19bad 在坏 gfk 下就是发不出去（不产生接收端行/文件）。
+  await sleep(4000);
+  const aOkDone = gfRows(A, tOk);
+  const badBeforeRot = gfRows(A, tBad);
+  const badLogLinesBeforeRot = allLogLines(A).filter((l) => l.includes(tBad));
+  const badCompletionBeforeRepair = completionLogs(A, tBad).length;
+  const recoveredLogs = allLogLines(A).filter((l) => l.includes("TRANSFER_INTERRUPTED_RECOVERED"));
+  check("19B 发送期隔离：T19ok 在坏 `gfk:T19bad` 同时存在时完整送达四端（A recipients B/C/D completed、父 completed、tf done、bubble delivered；B/C/D 最终文件 sha=源/无 .part/recipient completed/气泡 delivered）；T19bad 的 3 个 recipient 无一 completed、接收端 T19bad 0 行/无最终文件、A 无 T19bad 完成日志；坏 gfk 未被改写；A 仍 v1/K19F1/active；T19bad 的 file_transfers 已被启动恢复落 failed（可见终态）+ 日志 TRANSFER_INTERRUPTED_RECOVERED",
+    aOkDone.gf?.status === "completed" && aOkDone.transfer?.status === "done"
+      && aOkDone.recipients.length === 3 && aOkDone.recipients.every((x) => x.status === "completed")
+      && ["B", "C", "D"].every((l) => {
+        const f = gfRows(NODES[l], tOk);
+        const badF = gfRows(NODES[l], tBad);
+        return f.recipients.some((x) => x.recipient_id === ctx.crypto[l].deviceId && x.status === "completed")
+          && f.messages.length === 1
+          && finalNamesOf(l, nameOk).length === 1 && sha256File(finalPathOf(l, nameOk)) === src.sha256
+          // 接收端的 T19bad 只可能有"占位"行（A 的发送气泡经群历史同步过来时建的），绝不能有
+          // completed recipient / 最终文件 / .part；真正投递从未发生。
+          && (badF.gf === null || badF.gf.status !== "completed")
+          && badF.recipients.every((x) => x.status !== "completed")
+          && finalNamesOf(l, nameBad).length === 0 && partSizeOf(l, tBad) < 0;
+      })
+      && badBeforeRot.gf?.status === "pending" && badBeforeRot.transfer?.status === "failed"
+      && badBeforeRot.recipients.every((x) => x.status !== "completed")
+      && badCompletionBeforeRepair === 0
+      && recoveredLogs.length >= 1
+      && setting(A, `gfk:${tBad}`) === corruptGfk
+      && snap(A, G19F).state?.state?.state_version === 1 && v2Mirror(A, G19F).active,
+    "T19ok 四端 completed+sha；T19bad 无 completed/接收端 0 行/无完成日志、tf=failed+恢复日志；坏 gfk 原样；A v1 active",
+    JSON.stringify({ ok: { gf: aOkDone.gf?.status, tf: aOkDone.transfer?.status, rec: aOkDone.recipients.map((x) => x.status) }, bad: { gf: badBeforeRot.gf?.status, tf: badBeforeRot.transfer?.status, rec: badBeforeRot.recipients.map((x) => x.status) }, rcv: Object.fromEntries(["B", "C", "D"].map((l) => {
+      const f = gfRows(NODES[l], tOk); const bf = gfRows(NODES[l], tBad);
+      return [l, {
+        myRecDone: f.recipients.some((x) => x.recipient_id === ctx.crypto[l].deviceId && x.status === "completed"),
+        msgs: f.messages.length, filesOk: finalNamesOf(l, nameOk).length === 1, shaOk: sha256File(finalPathOf(l, nameOk)) === src.sha256,
+        badGfPlaceholder: bf.gf ? bf.gf.status : null, badRecDone: bf.recipients.some((x) => x.status === "completed"), badFiles: finalNamesOf(l, nameBad).length, badPart: partSizeOf(l, tBad),
+      }];
+    })), badCompletionBeforeRepair, recoveredLogs: recoveredLogs.length, badLogLines: badLogLinesBeforeRot.length, gfkBad: setting(A, `gfk:${tBad}`) }));
+
+  // 真实退群轮换：B 停机复刻 leave_group → 重启后其 GroupMemberLeft 由 A 的 handle_group_member_left
+  // 处理 → 移除 B、取消 B 的 pending 行、K19F1→K19F2（随机）、重封 gfk（跳过坏行）、发布 v2。
+  await stopAll();
+  seedLeftMember("B", G19F, kf1, { stateVersion: 1 });
+  for (const l of ["B", "C", "D"]) launch(NODES[l]);
+  for (const l of ["B", "C", "D"]) await bootWait(NODES[l], "19B 轮换 ");
+  await sleep(1500);
+  launch(A);
+  await bootWait(A, "19B 轮换 ");
+  await waitFor(() => {
+    const sa = snap(A, G19F);
+    const sc = snap(C, G19F);
+    return sa.state?.state?.state_version === 2 && sa.epoch === 2 && sa.gk !== null && sa.gk !== kf1b64
+      && JSON.stringify(memberLabelsFromNames(sa.members)) === JSON.stringify(["A", "C", "D"])
+      && v2Mirror(A, G19F, sa).active && retiredMarker(A, G19F, kf1)
+      && sc.state?.state?.state_version === 2 && sc.gk === sa.gk
+      && JSON.stringify(memberLabelsFromNames(sc.members)) === JSON.stringify(["A", "C", "D"])
+      && v2Mirror(C, G19F, sc).active
+      && gfRows(A, tBad).recipients.find((x) => x.recipient_id === ctx.crypto.B.deviceId)?.status === "cancelled";
+  }, 120_000, "19B 带坏 gfk 的真实离群轮换：A 移除 B、轮换 K19F1→K19F2、发布 v2 且 A/C active、B 行 cancelled");
+  const aRot = snap(A, G19F);
+  const k2ActualB64 = aRot.gk;
+  const k2Actual = Buffer.from(k2ActualB64 ?? "", "base64");
+  const gfkOkAfter = setting(A, `gfk:${tOk}`);
+  const gfkOkOpenedAfter = gfkOkAfter ? openSealedBytes(k2Actual, gfkOkAfter) : null;
+  const gfkOkOldOpen = gfkOkAfter ? openSealedBytes(kf1, gfkOkAfter) : null;
+  const gfkBadAfter = setting(A, `gfk:${tBad}`);
+  const badAfterRot = gfRows(A, tBad);
+  const bRecAfterRot = Object.fromEntries(badAfterRot.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]));
+  const aBadLogsAfterRot = allLogLines(A).filter((l) => l.includes(tBad));
+  check("19B 坏 gfk 不阻塞真实轮换/重封：A 已完成 B 离群轮换（k2 随机新钥、epoch2、state v2 ACD、K19F1 retired、A/C active）；`gfk:T19ok` 密封值已变且用 K19F2 解出同一 fileKeyOk（K19F1 解不开）；坏 `gfk:T19bad` 原样保留；A 的 T19bad recipients = B cancelled / C,D 非 completed（pending）、父 pending；`file_transfers` 启动恢复落 failed + 日志 TRANSFER_INTERRUPTED_RECOVERED；B 保持离群清库（无群/无 gk、floor1、gk-left=A、K19F1 retired、T19bad 0 行/无最终文件）",
+    memberLabelsFromNames(aRot.members).join(",") === "A,C,D" && aRot.epoch === 2
+      && aRot.state?.state?.state_version === 2 && aRot.state?.state?.key_epoch === 2
+      && k2Actual.length === 32 && aRot.gk === k2ActualB64 && retiredMarker(A, G19F, kf1)
+      && v2Mirror(A, G19F, aRot).active
+      && gfkOkAfter !== null && gfkOkAfter !== gfkOkBefore
+      && gfkOkOpenedAfter?.length === 32 && gfkOkOpenedAfter.equals(fileKeyOk) && gfkOkOldOpen === null
+      && gfkBadAfter === corruptGfk
+      && bRecAfterRot.B === "cancelled" && bRecAfterRot.C !== "completed" && bRecAfterRot.D !== "completed"
+      && badAfterRot.gf?.status === "pending" && badAfterRot.transfer?.status === "failed"
+      && allLogLines(A).some((l) => l.includes("TRANSFER_INTERRUPTED_RECOVERED") && l.includes("active→failed"))
+      && snap(B, G19F).group === null && snap(B, G19F).gk === null && snap(B, G19F).floor === "1"
+      && gfRows(B, tBad).gf === null
+      && finalNamesOf("B", nameBad).length === 0,
+    "A 轮换到随机 K2/v2/ACD/active；gfk(T19ok) 重封到 K2 同 fileKey、旧钥解不开；gfk(T19bad) 保留损坏文本；B row cancelled、C/D 未完成、父 pending、tf failed+恢复日志；B 清库",
+    JSON.stringify({ A: brief(aRot), k2Len: k2Actual.length, gfkOk: { changed: gfkOkAfter !== gfkOkBefore, k2Opens: gfkOkOpenedAfter?.equals(fileKeyOk) ?? false, k1Opens: gfkOkOldOpen !== null }, gfkBad: gfkBadAfter, bad: { gf: badAfterRot.gf?.status, tf: badAfterRot.transfer?.status, rec: bRecAfterRot }, bLog: aBadLogsAfterRot.length, B: brief(snap(B, G19F)) }));
+
+  // 修复 B)：用当前 K19F2 把 `gfk:T19bad` 重新封装回同一把 fileKeyBad（只改这一行），重启 A/C/D。
+  const gfkBadRepair = sealBytesB64(k2Actual, fileKeyBad);
+  await stopAll();
+  await setSetting(A, `gfk:${tBad}`, gfkBadRepair);
+  const repairedGfkOpens = openSealedBytes(k2Actual, setting(A, `gfk:${tBad}`));
+  check("19B 修复现场（只改坏 gfk 这一行）：停机把 `gfk:T19bad` 用当前 K19F2 重新封装成同一把 32 字节 fileKeyBad（新值≠坏文本，K19F2 解得开、旧 K19F1 解不开）；其他 settings（`gfk:T19ok`、群钥/状态）与两文件台账原样未动；A 仍 v2/K19F2/active",
+    repairedGfkOpens?.length === 32 && repairedGfkOpens.equals(fileKeyBad)
+      && setting(A, `gfk:${tBad}`) !== corruptGfk
+      && openSealedBytes(kf1, setting(A, `gfk:${tBad}`)) === null
+      && setting(A, `gfk:${tOk}`) === gfkOkAfter
+      && snap(A, G19F).gk === k2ActualB64 && snap(A, G19F).state?.state?.state_version === 2
+      && v2Mirror(A, G19F).active
+      && gfRows(A, tBad).recipients.find((x) => x.recipient_id === ctx.crypto.B.deviceId)?.status === "cancelled",
+    "修复后 gfk(T19bad) 用 K2 解出 fileKeyBad；T19ok gfk/状态/台账未动；B row 仍 cancelled",
+    JSON.stringify({ repaired: { len: repairedGfkOpens?.length, sameFileKey: repairedGfkOpens?.equals(fileKeyBad), changed: setting(A, `gfk:${tBad}`) !== corruptGfk }, okUntouched: setting(A, `gfk:${tOk}`) === gfkOkAfter, A: brief(snap(A, G19F)) }));
+
+  launch(A);
+  await bootWait(A, "19B 修复 A ");
+  launch(C);
+  await bootWait(C, "19B 修复 C ");
+  launch(D);
+  await bootWait(D, "19B 修复 D ");
+  await waitFor(() => {
+    const a = gfRows(A, tBad);
+    const rec = Object.fromEntries(a.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]));
+    return rec.B === "cancelled" && rec.C === "completed" && rec.D === "completed"
+      && a.gf?.status === "completed" && a.transfer?.status === "done"
+      && ["C", "D"].every((l) => {
+        const f = gfRows(NODES[l], tBad);
+        return f.recipients.some((x) => x.recipient_id === ctx.crypto[l].deviceId && x.status === "completed")
+          && f.messages.length === 1 && f.messages[0]?.status === "delivered"
+          && finalNamesOf(l, nameBad).length === 1 && partSizeOf(l, tBad) < 0
+          && sha256File(finalPathOf(l, nameBad)) === src.sha256;
+      });
+  }, 180_000, "19B 修复后 T19bad 继续投递：C/D completed、A 父 completed/tf done、sha 匹配");
+  await waitStable(() => [gfRows(C, tBad), gfRows(D, tBad)].map((f) => f.recipients), 1500, 15000);
+  const aEndB = gfRows(A, tBad);
+  const aEndBOk = gfRows(A, tOk);
+  const recEnd = Object.fromEntries(aEndB.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]));
+  const cEnd = gfRows(C, tBad); const dEnd = gfRows(D, tBad);
+  const cBadMsg = cEnd.messages.find((m) => m.msg_id === `gfile-${tBad}`);
+  let cBadContent = null;
+  try { cBadContent = cBadMsg ? JSON.parse(cBadMsg.content) : null; } catch { cBadContent = null; }
+  const cBadLogs = completionLogs(A, tBad);
+  check("19B 修复后隔离收敛（不重发其他文件/不复活 B）：T19bad 的 C/D 各恰 1 个最终文件（sha256=源、无 .part）、各 1 行 completed recipient、file_transfers done、气泡 delivered 且 content.sha256=源；A 的 T19bad recipients = B cancelled / C completed / D completed、父 completed、tf done、bubble delivered；A 的 T19ok 仍 completed 且各端 T19ok 最终文件仍唯一（未重传/未改写）；B 仍清库、无 T19bad 行/文件；A/C/D 仍 v2/K19F2/active",
+    aEndB.recipients.length === 3 && recEnd.B === "cancelled" && recEnd.C === "completed" && recEnd.D === "completed"
+      && aEndB.gf?.status === "completed" && aEndB.transfer?.status === "done"
+      && aEndB.messages.length === 1 && aEndB.messages[0]?.status === "delivered"
+      && ["C", "D"].every((l) => {
+        const f = l === "C" ? cEnd : dEnd;
+        const m = f.messages.find((x) => x.msg_id === `gfile-${tBad}`);
+        let c = null;
+        try { c = m ? JSON.parse(m.content) : null; } catch { c = null; }
+        return f.recipients.length === 1 && f.recipients[0]?.recipient_id === ctx.crypto[l].deviceId
+          && f.recipients[0]?.status === "completed" && f.transfer?.status === "done"
+          && f.messages.length === 1 && m?.status === "delivered" && c?.sha256 === src.sha256
+          && finalNamesOf(l, nameBad).length === 1 && partSizeOf(l, tBad) < 0
+          && sha256File(finalPathOf(l, nameBad)) === src.sha256;
+      })
+      && cBadContent?.sha256 === src.sha256
+      && aEndBOk.gf?.status === "completed" && aEndBOk.transfer?.status === "done"
+      && ["C", "D"].every((l) => {
+        const f = gfRows(NODES[l], tOk);
+        return f.recipients.some((x) => x.recipient_id === ctx.crypto[l].deviceId && x.status === "completed")
+          && finalNamesOf(l, nameOk).length === 1
+          && sha256File(finalPathOf(l, nameOk)) === src.sha256;
+      })
+      && gfRows(B, tOk).gf === null && finalNamesOf("B", nameOk).length === 1
+      && gfRows(B, tBad).gf === null && finalNamesOf("B", nameBad).length === 0
+      && snap(B, G19F).group === null && snap(B, G19F).gk === null
+      && v2Mirror(A, G19F).active && v2Mirror(C, G19F).active && v2Mirror(D, G19F).active,
+    "C/D T19bad 各 1 文件 sha 匹配/无 .part/completed/气泡 delivered；A 3 行 B=cancelled/C,D=completed/父 completed/tf done/气泡 delivered；T19ok 仍 completed 未重传；B 清库；A/C/D active",
+    JSON.stringify({ A: brief(snap(A, G19F)), rec: recEnd, gf: aEndB.gf?.status, tf: aEndB.transfer?.status, c: { rec: cEnd.recipients, tf: cEnd.transfer?.status, msgs: cEnd.messages.length, files: finalNamesOf("C", nameBad), shaOk: sha256File(finalPathOf("C", nameBad)) === src.sha256 }, d: { rec: dEnd.recipients, tf: dEnd.transfer?.status, files: finalNamesOf("D", nameBad), shaOk: sha256File(finalPathOf("D", nameBad)) === src.sha256 }, ok: { gf: aEndBOk.gf?.status, tf: aEndBOk.transfer?.status }, b: { rows: gfRows(B, tBad).gf, files: finalNamesOf("B", nameBad) }, bad: [...allActive(G19F, ["A", "C", "D"])], cLogs: cBadLogs.length }));
+}
+
 // ── 主入口 ───────────────────────────────────────────────────────────────────
 export async function runE2eeV2MultiNode() {
   const selfcheck = selfCheckV2Fixtures();
@@ -4307,6 +5331,13 @@ export async function runE2eeV2MultiNode() {
     ctx.keys.g14k1 = randomBytes(32);
     ctx.keys.g14k2 = randomBytes(32);
     ctx.keys.g15k1 = randomBytes(32);
+    ctx.keys.g16k1 = randomBytes(32);
+    ctx.keys.g16k2 = randomBytes(32);
+    ctx.keys.g17k1 = randomBytes(32);
+    ctx.keys.g18k1 = randomBytes(32);
+    ctx.keys.g18bk1 = randomBytes(32);
+    ctx.keys.g19k1 = randomBytes(32);
+    ctx.keys.g19fk1 = randomBytes(32);
     ctx.keys.g2v1Env = makeEnvelope({
       gid: G2, name: G2_NAME, adminLabels: ["B"], memberLabels: ORDER,
       version: 1, epoch: 1, keyRaw: ctx.keys.g2k1, clock: nowMs(),
@@ -4380,6 +5411,18 @@ export async function runE2eeV2MultiNode() {
     });
     step("15 B 接收中被强杀并离群：真实 handle_group_member_left/remove_group_member 取消 B 的 pending/sending 行并轮换 K151→K152；B 保持终态 cancelled、不再收到后续分片/最终文件（.part 不增长，已收前缀不承诺撤回）、DB 清空或终态；C/D 完成且 sha256 匹配、恰一次", async () => {
       await scenario15();
+    });
+    step("16 群状态已写库但 ACK 丢失（GroupStateV2 无回执，改用状态变更后消息的真实 GroupAck fault 丢弃 + Hello 重投验证）：B 落库 m16 后首份 Ack 被丢 → A 的 B 行 pending；B/A 重启重连后同一 v2 原样重投（B 日志 FORWARDED）、m16 去重并重新 Ack、A 行 delivered；状态/提示/轮换/群钥零重复；D 两次收到同一移除状态仅首次删库、第二次幂等拒绝且不二次轮换", async () => {
+      await scenario16();
+    });
+    step("17 发送者入队提交后立刻崩溃（停机同形写入消息+outbox 表达提交与首次投递之间的崩溃）→ 四端重启后 m17a 恰一次、outbox 收尾；m17b/m17c 入队后 A 在 B 收到、C/D 离线时被真 SIGKILL → 盘上消息与 pending 行仍在；重启 A、C/D 上线后队列排空、四端各 1 行；A 再重启不重投不复活", async () => {
+      await scenario17();
+    });
+    step("18 接收者崩溃在接收事务提交前/提交后：G18 提交前用 B 的 pre-receive 快照回滚（m18a 0 行/未读 0/时钟 0）→ 重投后完整应用恰一次（unread +1、clock=max(基线,seq)、last_msg 正确）；新群 G18B 提交后用真实 GroupAck fault 丢弃 + B 落库后 SIGKILL → 重启重发去重、未读/时钟不再推进、重新 Ack 收尾；两群终局四端各 1 行且无半条消息/无重复", async () => {
+      await scenario18();
+    });
+    step("19 单条损坏隔离：19A 仅 mBad→C 的 group_outbox payload 改成非法 JSON → 真实 flush 隔离 + GROUP_OUTBOX_PAYLOAD_CORRUPT 恰 1 条（不重复重试）、同队列 mGood 与 mBad→B/D 照常送达，C 经真实群历史同步拿到同一 msg_id + 迟到 GroupAck 收尾账本、仍恰收一次；19B 仅 gfk:T19bad 损坏 → T19ok 仍四端完成；真实 B 离群轮换成功、T19ok gfk 重封到新钥、坏 gfk 保留、T19bad 接收端 0 行/tf failed+恢复日志；用当前新钥重封坏 gfk 后 T19bad 补投完成、B 清库", async () => {
+      await scenario19();
     });
     if (ONLY) {
       const filtered = steps.filter((s) => {

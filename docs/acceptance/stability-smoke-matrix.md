@@ -172,12 +172,13 @@
   ⚠️ 边界两句：① 这一轮**依赖兄弟仓**在默认相对路径（`../gosslan-relay-server`，可
   `GOSSLAN_RELAY_SERVER_DIR` 覆盖），找不到就红、不静默跳过；② 它判的是**本机取件与落库**，
   群机器人「代发进群」那一半不在这里（那要两个真实进程 + 群密钥，属群文件/群聊那一族）。
-- E2EE v2 多节点轮 157 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 139；本册自带起机/预置、
-  不走双实例公共步骤，实跑一轮是 139 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
+- E2EE v2 多节点轮 193 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 175；本册自带起机/预置、
+  不走双实例公共步骤，实跑一轮是 175 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
   13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条 + 22 长离线旧状态 9 条 + 20 失钥 6 条 +
-  14 群文件轮换续传 10 条 + 15 群文件移除取消 9 条。其中 20 保留
+  14 群文件轮换续传 10 条 + 15 群文件移除取消 9 条 + 16 状态写库后 ACK 丢失 9 条 + 17 入队提交后发送者崩溃 7 条 +
+  18 接收事务提交前/后崩溃 11 条 + 19 单条 outbox/gfk 损坏隔离 9 条。其中 20 保留
   1 条**严格断言**（gsv2 在而当前 `gk:` 缺失时 `group_v2_active` 不得为 true ⇒ 保护级别只能是 `unknown`，
-  绝不假报 `v2`；同时管理权威仍在签名状态，见下），治理权威/保护能力拆分后该断言通过，实跑 139 PASS / 0 FAIL；
+ 绝不假报 `v2`；同时管理权威仍在签名状态，见下），治理权威/保护能力拆分后该断言通过，实跑 175 PASS / 0 FAIL；
   `scripts/e2e/rounds/e2ee-v2.mjs` +
   `scripts/e2e/e2ee-v2-fixtures.mjs`；`npm run test:e2e:e2ee-v2`，反向自证 `--round=e2ee-v2 --lie`
   只翻 01 的一条期望明文）。
@@ -267,6 +268,43 @@
   （≥2 心跳）后 B 的 `.part` 长度与强杀时相等、mtime 未变、A 全部历史日志无 B 的完成行——**只承诺不再给后续
   分片/不落最终文件，不承诺撤回已写入 B 盘的 `.part` 前缀**；C/D 各 1 个最终文件 sha256=源、无 `.part`、
   各 1 行 completed recipient、各 1 条 delivered 气泡、file_transfers done（恰一次）。
+  16 群状态已写库但 ACK 丢失（9 条；产品事实：`GroupStateV2` 没有回执帧，不能凭空造一个）：A 提交移除 D/K161→K162/
+  epoch2/改名/v2 且 B/C 真实 Hello 验签接受（B/C 的 gsv2 与 A 逐字同一封套）；B 落库 m16 后首份 GroupAck 被产品自带
+  fault `GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK=1` 丢弃（B 日志 `GOSSIP_ACK_FAULT_DROPPED`）→ A 的 m16→B 仍 pending、
+  A 本地未提前 delivered；B 重连后 A 重发、B 按 msg_id 去重并重新 Ack（`GOSSIP_DUPLICATE_ACK`）→ A 的 B 行收尾、
+  B 仍 1 行且未读不变；A 重启后 Hello 把同一 v2 原样重投（B 日志 `GROUP_STATE_V2_FORWARDED`），A/B/C 的
+  state 逐字不变、系统提示集合不变（无重复移除/改名提示）、K161 退役/K162 当前、pending[D] 不变；D 两次上线
+  收到同一移除状态仅首次删库/floor=2、第二次 `REMOVAL_REJECTED` 不二次轮换也不复活。边界：A 的移除/轮换/改名是停机
+  复刻已提交结果，m16 为同形停机写入；状态重投、验签、消息落库/去重/Ack/移除均由真实进程完成。**该场景未覆盖
+  "群状态本身带 ACK"（协议不存在该帧）**，ACK 丢的是状态变更后那条群消息的真实回执。
+  17 发送者入队提交后立刻崩溃（7 条）：停机同形写入消息行+逐成员 pending outbox（`persist_message_and_outbox` 的
+  提交结果）且 A 从未运行 ⇒ 四端重启后 m17a 各恰 1 行、A 本地 delivered、outbox 收尾、B/C/D 未读各 +1，A 再重启
+  不重复；随后再入队 m17b/m17c，A+B 在线、C/D 离线，B 收到 m17b 后把 A **真 SIGKILL**：杀后从盘上读回 m17b/m17c
+  消息行与对 C/D 的 pending 行、B 恰 1 行；A 重启、C/D 上线后两消息四端各恰 1 行、A→B/C/D 全部收尾、未读各 +2；
+  A 再重启后行/ts/status/seq 逐字不变、未读不变、outbox 无 pending/failed。边界：没有 IPC 发送入口，入队提交与
+  首次投递之间的崩溃用停机同形库表达；SIGKILL、WAL 恢复、补发/去重/Ack 是真进程。
+  18 接收者崩溃在接收事务提交前/后（11 条）：G18 首轮真实收完 m18a 后停机把 B 的库整体回滚到 pre-receive 快照
+  （m18a 0 行、未读/时钟回到基线、last_msg 无残留；A 的 B 行按同一时间线重置 pending）→ 重启重投后完整应用恰一次
+  （1 行、未读 +1、时钟推进到 max(基线,seq)、last_msg=m18a），无半条消息/重复；新群 G18B 上 B 带 Ack fault 启动，
+  真实落库 m18b 后首份 Ack 被丢、随即真 SIGKILL；停机把 A 的 m18b→B 行按原 payload 重建 pending（fault 后 Hello
+  触发的立即重发可能已抢先收尾，故确定性重建"发送侧未获 ACK"现场），A/B 重启重发 → B 去重（仍 1 行、未读/时钟
+  不再推进）、`GOSSIP_DUPLICATE_ACK` 重新 Ack → A 行 delivered；C/D 上线后两群终局四端各 1 行、B 未读各 +1、
+  G18B 的 B 未读 +1/时钟=max(基线,seq)。边界：首轮/第二轮的消息+outbox 是停机同形写入；接收事务、投影、去重、
+  Ack、SIGKILL/WAL 恢复由真实进程完成；"提交前崩溃"用 WAL/主库快照整体回滚表达（未做事务窗口内的真杀）。
+  19 单条 outbox/gfk 损坏隔离（9 条）：19A 只把 `mBad→C` 的 group_outbox payload 改成非法 JSON → 真实 flush 日志
+  `GROUP_OUTBOX_PAYLOAD_CORRUPT peer=C … outbox_id=… 隔离损坏版本` **恰 1 条**（隔离出 pending 队列后不再重试）、
+  同批排在坏行之后的 mGood 仍送达 C、mBad 仍送达 B/D；C 经真实群历史同步拿到同一 msg_id 完整信封并恰落 1 行 →
+  迟到 GroupAck 把台账收尾（A 的 mBad/mGood 无 pending/failed；四端各 1 行；B/D 未读 +2、C +1..+2——历史同步恢复
+  不保证计未读）。19B 只把 `gfk:T19bad` 改成损坏文本 → 坏 gfk 存在时 T19ok 仍四端完整送达（sha 匹配/无 .part/
+  completed/delivered/tf done）；T19bad 的 recipients 保持未完成、接收端只有历史同步来的占位行（无 completed
+  recipient/无最终文件/无 .part）、A 无 T19bad 完成日志、`file_transfers` 被启动恢复落 failed + `TRANSFER_INTERRUPTED_RECOVERED`；
+  随后 B 停机复刻 `leave_group` → 真实 `GroupMemberLeft` 触发 A 的 `handle_group_member_left` → 移除 B、取消 B 的
+  pending 行、随机轮换 K19F1→K19F2/epoch2/v2 ACD、`install_group_key_in_tx` 跳过坏 gfk 而把 `gfk:T19ok` 重封到新钥
+  （解出同一 fileKeyOk、旧钥解不开）、坏 gfk 原样保留；修复：停机把 `gfk:T19bad` 用当前新钥重新封装成同一把
+  fileKeyBad（只改这一行）→ 重启 A/C/D 后 T19bad 补投完成（C/D 最终文件 sha 匹配、recipient completed/tf done/
+  气泡 delivered；A 3 行 B cancelled/C,D completed），T19ok 不重传、B 保持清库。边界/未覆盖：两条消息与两条群文件是
+  停机同形落库；产品的"修复"只有历史同步自动恢复（outbox）与手改 gfk 这一行（无修复 IPC）；损坏 gfk 没有具名日志码、
+  recipient 不会落 failed 终态（仅 `file_transfers=failed` 可见），已作为残余缺口记录在报告里，未放宽任何断言。
 - 好友申请**真链路**（审计 A10，2026-10-31 深夜双实例实测；**与上面那一轮是两件事**，那一轮是数据库预置恢复）：
   两台隔离 HOME 各自真起（`/tmp/a10-a`=实例 97、`/tmp/a10-b`=实例 98），LAN 建链后**只走界面**——
   A：通讯录空态「添加好友」→ 模态自己扫到 B 那一行 → 按行内「加好友」（AX `hitCount=1 presses=1`）。
