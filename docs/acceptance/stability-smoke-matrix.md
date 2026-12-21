@@ -172,11 +172,12 @@
   ⚠️ 边界两句：① 这一轮**依赖兄弟仓**在默认相对路径（`../gosslan-relay-server`，可
   `GOSSLAN_RELAY_SERVER_DIR` 覆盖），找不到就红、不静默跳过；② 它判的是**本机取件与落库**，
   群机器人「代发进群」那一半不在这里（那要两个真实进程 + 群密钥，属群文件/群聊那一族）。
-- E2EE v2 多节点轮 138 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 120；本册自带起机/预置、
-  不走双实例公共步骤，实跑一轮是 120 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
-  13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条 + 22 长离线旧状态 9 条 + 20 失钥 6 条。其中 20 保留
+- E2EE v2 多节点轮 157 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 139；本册自带起机/预置、
+  不走双实例公共步骤，实跑一轮是 139 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
+  13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条 + 22 长离线旧状态 9 条 + 20 失钥 6 条 +
+  14 群文件轮换续传 10 条 + 15 群文件移除取消 9 条。其中 20 保留
   1 条**严格断言**（gsv2 在而当前 `gk:` 缺失时 `group_v2_active` 不得为 true ⇒ 保护级别只能是 `unknown`，
-  绝不假报 `v2`；同时管理权威仍在签名状态，见下），治理权威/保护能力拆分后该断言通过，实跑 120 PASS / 0 FAIL；
+  绝不假报 `v2`；同时管理权威仍在签名状态，见下），治理权威/保护能力拆分后该断言通过，实跑 139 PASS / 0 FAIL；
   `scripts/e2e/rounds/e2ee-v2.mjs` +
   `scripts/e2e/e2ee-v2-fixtures.mjs`；`npm run test:e2e:e2ee-v2`，反向自证 `--round=e2ee-v2 --lie`
   只翻 01 的一条期望明文）。
@@ -203,8 +204,8 @@
   ✅ 转让提示唯一性哨兵（11，已由 `7f8b4482` 修复，保留强断言）：群主转让时每个接收端各自落库「新群主」
   系统消息，群历史同步按确定性事件 id 去重；两次转让后每端「新群主」提示 ≤2 条（每事件至多 1 条）且
   id 互不重复。群创建/加人/踢人/退群/转让/改名的 Tauri IPC 命令本体仍不可进程外驱动（夹具写其结果，
-  与现有 harness 同边界）；群文件重封/撤销、管理员 UI 未覆盖；08 的成员转发走本机 TCP（BLE / 多跳
-  转发路径仍未实测）。
+  与现有 harness 同边界）；管理员 UI 未覆盖；群文件的换钥重封与移除取消由 14/15 的真实进程覆盖（见下）；
+  08 的成员转发走本机 TCP（BLE / 多跳转发路径仍未实测）。
   12 换钥时未发送群消息重封：A/C/D 离线、B 用 K61 把消息写进 outbox；A 移除 D 并 K61→K62 轮换后，
   在线 B 接受 v2 时由产品 `install_group_key_in_tx` 把自己的 pending outbox 重封到 K62（`group_reseal`）；
   A 用 K62 读到重封副本，C 重连后读同一条恰一次；D 拿不到 K62（K61 解不开新消息），重连后被签名移除
@@ -244,12 +245,28 @@
   完整保护能力，绝不报 `"v2"`）；同时 `db::group_v2_authority` 仍为 true，管理权不因缺钥/缺证明/
   名册漂移/群名漂移交还旧管理员，旧改名/旧快照/群消息信封仍被签名权威挡住。验收要求"缺当前群钥
   不得假报 v2"由该严格断言钉住，不放宽成 legacy 期望。
-  ⛔ 仍未覆盖（本切片未实现，非通过）：14 大文件多分片 + 换钥 + 传输中断线/重启续传（`开始偏移>0`、
-  不整份重加密）；15 成员接收中被移除（已收 `.part` 不承诺、后续 0 chunk/0 行、余下成员 completed
-  或显式 failed）。原因：本切片 9 分钟 release 重编 + 20/22 调试已用尽时间盒；14/15 的流程已读通
-  （群文件走 `gfk` 逐 transfer 文件钥 + `GroupFileResume` 续传；换钥由真实 `GroupMemberLeft` 触发
-  `install_group_key_in_tx` 重封 `gfk`/outbox；移除中成员由 `cancel_departed_file_recipients` 取消
-  pending/sending 行；`delete_group` 清 DB 但不清盘上 `.part`），但未写进本轮、未运行。
+  14 群文件多分片 + 中途强杀 + 真实退群轮换 + 前缀续传（10 条）：A 预置 32 MiB/128 片 T14（B/C/D 收件人，
+  已提交落库含 group_files/recipients/file_transfers/gfk/发送气泡）；C 收完整份；D 在 `.part` 中途（0<len<size）
+  被 SIGKILL 截断；停 B 并复刻 `leave_group` 本地删除（gk-left=A/K141 retired/floor=1）后重启，B 收到 A 的
+  真实 legacy GroupKey 回 `GroupMemberLeft`，A 的 `handle_group_member_left` → `remove_group_member` 取消 B 的
+  pending 收件人行、`rotate_group_key_for_remaining` 随机生成 K142（K141→K142/epoch2）、`install_group_key_in_tx`
+  把 `gfk:T14` 从 K141 重封到 K142（同把 32B fileKey），发布 v2（ACD）——A/C 收敛 active；轮换前/后分别用
+  K141/K142 解 `gfk` 得同一 fileKey（另一把解不开），密封值已变；D 重启后经真实 Hello 接受 v2/K142，带新轮次
+  Offer 用磁盘前缀回 `GroupFileResume(n)`，A 日志「群文件本轮发送完成 … from=n(>0) sent_this_round=size-n」恰 1 行
+  （D 的 from=0 完成行 0 条），D 落盘 sha256=源、无 `.part`、recipient completed/气泡 delivered 恰一次；
+  A 的 T14 收件人恰 3 行=B cancelled/C completed/D completed，父记录 completed、file_transfers done、
+  B 未收到最终文件且从未有完成行。边界：32 MiB 源文件与发送气泡/群文件行是停机落库（发送 IPC 不可进程外驱动）；
+  B 的退群本地删除是夹具，轮换/重封/续传/校验全由真实进程完成；强杀 D 用 SIGKILL（Windows TerminateProcess）。
+  15 接收中成员被移除（9 条）：T15（32 MiB，B/C/D）首轮 B 在 `.part` 中途被 SIGKILL；C/D 收完整份（sha 匹配）；
+  A 的 B 行断线后回 pending；停 B 并复刻 `leave_group/delete_group`（清群/成员/消息/群钥/gsv2/group_files/
+  recipients/gfk、floor=1、gk-left=A、K151 retired；**盘上 `.part` 保留**、file_transfers 镜像留给启动恢复）；
+  四端重启（B 主动连 A）后 B 的 `GroupMemberLeft` 真实走 `handle_group_member_left` → `remove_group_member`
+  → `cancel_departed_file_recipients`：A 的 B row 从 pending 落 cancelled 并保持、group_files 父记录 completed、
+  A→C/D completed、file_transfers done/气泡 delivered；B 重启后保持无群无钥/floor1、group_files/recipients/
+  气泡 0 行、file_transfers 落 failed（启动恢复 TRANSFER_INTERRUPTED_RECOVERED）、无最终文件；稳定 ≥10s
+  （≥2 心跳）后 B 的 `.part` 长度与强杀时相等、mtime 未变、A 全部历史日志无 B 的完成行——**只承诺不再给后续
+  分片/不落最终文件，不承诺撤回已写入 B 盘的 `.part` 前缀**；C/D 各 1 个最终文件 sha256=源、无 `.part`、
+  各 1 行 completed recipient、各 1 条 delivered 气泡、file_transfers done（恰一次）。
 - 好友申请**真链路**（审计 A10，2026-10-31 深夜双实例实测；**与上面那一轮是两件事**，那一轮是数据库预置恢复）：
   两台隔离 HOME 各自真起（`/tmp/a10-a`=实例 97、`/tmp/a10-b`=实例 98），LAN 建链后**只走界面**——
   A：通讯录空态「添加好友」→ 模态自己扫到 B 那一行 → 按行内「加好友」（AX `hitCount=1 presses=1`）。

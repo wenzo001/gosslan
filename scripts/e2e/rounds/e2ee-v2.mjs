@@ -71,6 +71,10 @@ const G20_NAME = "E2E-V2-NoKey";
 const G22 = "g-e2e-v2-stale";
 const G22_NAME = "E2E-V2-Stale";
 const G22_NAME_NEW = "E2E-V2-Stale-New";
+const G14 = "g-e2e-v2-file-rot";
+const G14_NAME = "E2E-V2-File-Rot";
+const G15 = "g-e2e-v2-file-rem";
+const G15_NAME = "E2E-V2-File-Rem";
 const RUN_TAG = randomBytes(3).toString("hex");
 const LIE = process.argv.includes("--lie");
 const SCENARIO_ARG = process.argv.find((a) => a.startsWith("--scenario="));
@@ -492,6 +496,16 @@ function sealBytesB64(keyRaw, plainRaw) {
   const sealed = Buffer.concat([c.update(plainRaw), c.final(), c.getAuthTag()]);
   return Buffer.concat([nonce, sealed]).toString("base64");
 }
+/// `crypto::open_symmetric` 的同形镜像：解 `sealBytesB64` 的线格式，失败（错钥/坏密文）= null。
+function openSealedBytes(keyRaw, sealedB64) {
+  try {
+    const data = Buffer.from(sealedB64, "base64");
+    if (data.length < 12 + 16) return null;
+    const d = createDecipheriv("chacha20-poly1305", keyRaw, data.subarray(0, 12), { authTagLength: 16 });
+    d.setAuthTag(data.subarray(data.length - 16));
+    return Buffer.concat([d.update(data.subarray(12, data.length - 16)), d.final()]);
+  } catch { return null; }
+}
 function recvDir(label) {
   return path.join(RUN_DIR, "recv", label);
 }
@@ -529,6 +543,7 @@ function makeSourceFile(dir, name, sizeBytes) {
 /// 发送、Offer→Chunk→Done、续传、轮换重封、Ack 全部由真实进程完成。
 async function seedGroupFileTransfer({
   inst, gid, tid, name, size, sha256, srcPath, recipientLabels, groupKeyRaw, fileKeyRaw,
+  bubble = false,
 }) {
   const ts = nowMs();
   const sealed = sealBytesB64(groupKeyRaw, fileKeyRaw);
@@ -552,6 +567,24 @@ async function seedGroupFileTransfer({
        VALUES(?1,?2,?3,?4,'send','active',?5,0,?6)`,
     ).run(tid, gid, name, size, srcPath, ts);
     db.prepare("INSERT INTO settings(key,value) VALUES(?1,?2)").run(`gfk:${tid}`, sealed);
+    if (bubble) {
+      // 与 `send_group_file_impl` 的已提交落库同形：发送端气泡（msg_id=gfile-{tid}，status=sending）。
+      // 接收端的两个气泡由真实进程在 Offer/续传时自己建（INSERT OR IGNORE），这里只预置发送方那一条。
+      const convId = `group:${gid}`;
+      const prev = db.prepare("SELECT seq FROM conversation_clocks WHERE conv_id=?1").get(convId)?.seq ?? 0;
+      const seq = Number(prev) + 1;
+      db.prepare(
+        "INSERT INTO conversation_clocks(conv_id,seq) VALUES(?1,?2) ON CONFLICT(conv_id) DO UPDATE SET seq=excluded.seq",
+      ).run(convId, seq);
+      db.prepare(
+        `INSERT INTO messages(msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status)
+         VALUES(?1,?2,?3,?4,'file',?5,?6,?7,'sending')`,
+      ).run(
+        `gfile-${tid}`, convId, ctx.crypto[inst.label].deviceId, gid,
+        JSON.stringify({ name, path: srcPath, size, sha256, subtype: "file", sticker: false }),
+        ts, seq,
+      );
+    }
   });
   return { sealed };
 }
@@ -566,6 +599,48 @@ function gfRows(inst, tid) {
 /// 读 `.part` 长度（不存在 = -1）。
 function partSizeOf(label, tid) {
   try { return fs.statSync(path.join(recvDir(label), `${tid}.part`)).size; } catch { return -1; }
+}
+/// 某端接收目录里与源同名（含 `unique_path` 追加的 ` (n)`）的**最终文件**列表；不含 `.part`。
+function finalNamesOf(label, baseName) {
+  try {
+    return fs.readdirSync(recvDir(label)).filter((f) =>
+      f === baseName || (f.startsWith(`${baseName} (`) && f.endsWith(")")));
+  } catch { return []; }
+}
+function finalPathOf(label, baseName) {
+  const names = finalNamesOf(label, baseName);
+  return names.length ? path.join(recvDir(label), names[0]) : null;
+}
+/// 某一端**本轮全部日志**（当前档 + 轮转旧档 + `launch()` 前 stash 进 run 目录的历史档）。
+/// 只读 `NODES[label].log` 会漏掉重启前写下的行（`launch` 每次都会把旧档移进 RUN_DIR）。
+function allLogLines(inst) {
+  const files = new Set();
+  for (const f of [inst.log, inst.log.replace(/\.log$/, ".old.log")]) {
+    if (fs.existsSync(f)) files.add(f);
+  }
+  try {
+    const prefix = `instance-${inst.label}-`;
+    for (const f of fs.readdirSync(RUN_DIR)) {
+      if (f.startsWith(prefix) && f.includes(".stashed-") && f.endsWith(".log")) {
+        files.add(path.join(RUN_DIR, f));
+      }
+    }
+  } catch { /* run 目录不可读时只用当前档 */ }
+  return [...files].flatMap((f) => { try { return fs.readFileSync(f, "utf8").split("\n"); } catch { return []; } });
+}
+/// A 端「群文件本轮发送完成」行（续传/不整份重发的证据），跨启动收集。
+function completionLogs(inst, tid) {
+  const out = [];
+  for (const line of allLogLines(inst)) {
+    if (!line.includes("群文件本轮发送完成") || !line.includes(`transfer=${tid}`)) continue;
+    const toks = Object.fromEntries(Array.from(line.matchAll(/([a-z_]+)=(\S+)/g), (m) => [m[1], m[2]]));
+    if (toks.transfer !== tid) continue;
+    out.push({
+      line, peer: toks.peer, from: Number(toks.from), sent: Number(toks.sent_this_round),
+      size: Number(toks.size),
+    });
+  }
+  return out;
 }
 
 /// 停机复刻 `group_remove_member` 在群主 A 本地已提交的结果（被移除者离线）：名册去掉 D、
@@ -583,6 +658,91 @@ function seedOwnerRemovedDBeforeForward({ gid, env2, oldKeyRaw, newKeyRaw, remov
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gsv2:${gid}`, JSON.stringify(env2));
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)")
       .run(`gsv2-left-pending:${removedId}`, JSON.stringify([gid]));
+  });
+}
+
+/// 仅强杀某一端（SIGKILL → Windows 上 TerminateProcess），不等优雅收尾；等 pid 真消失再返回。
+/// 与 `stopOne` 的 SIGTERM 区别正是本场景要的形状：盘上 `.part` 停在中途、WAL 留给 SQLite 自己恢复。
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+async function hardKillOne(label) {
+  const inst = NODES[label];
+  const pid = currentInstancePid(inst, procs.get(inst.n)?.pid ?? null);
+  if (pid == null) throw new Error(`hardKill(${label})：没有活着的 pid`);
+  try { process.kill(pid, "SIGKILL"); } catch (e) { if (pidAlive(pid)) throw e; }
+  let until = nowMs() + 10_000;
+  while (pidAlive(pid) && nowMs() < until) await sleep(20);
+  if (pidAlive(pid)) {
+    spawnSync("taskkill", ["/F", "/PID", String(pid)], { encoding: "utf8", timeout: 15_000 });
+    until = nowMs() + 5000;
+    while (pidAlive(pid) && nowMs() < until) await sleep(20);
+  }
+  if (pidAlive(pid)) throw new Error(`hardKill(${label})：pid ${pid} 在 SIGKILL 后仍活着`);
+  procs.delete(inst.n);
+  return pid;
+}
+/// 紧轮询 `.part`：一看到 `0 < len < size` 就强杀该端，返回杀后稳定的磁盘长度（续传起点）。
+/// 文件小到在轮询间隙里整份收完（出现最终文件）时立刻抛错，不把"没杀中"当通过。
+async function killMidReceive(label, { tid, size, name, timeoutMs = 120_000 }) {
+  const inst = NODES[label];
+  const t0 = nowMs();
+  while (nowMs() - t0 < timeoutMs) {
+    const len = partSizeOf(label, tid);
+    if (len >= size) throw new Error(`${label} 的 .part 在强杀前已到整份大小（${len}/${size}）`);
+    if (finalNamesOf(label, name).length > 0) {
+      throw new Error(`${label} 在强杀前已收完落盘（最终文件出现）⇒ 文件太小/太快，未形成中途截断现场`);
+    }
+    if (len > 0) {
+      const observed = len;
+      const pid = await hardKillOne(label);
+      const partAtKill = partSizeOf(label, tid);
+      if (partAtKill <= 0 || partAtKill >= size) {
+        throw new Error(`${label} 强杀后 .part 长度不在 (0,size)：observed=${observed} partAtKill=${partAtKill} size=${size}`);
+      }
+      return { pid, observed, partAtKill };
+    }
+    await sleep(2);
+  }
+  throw new Error(`等 ${label} 的 ${tid}.part 出现中途前缀超时（${timeoutMs}ms）；最后长度=${partSizeOf(label, tid)}`);
+}
+
+/// 停机复刻 `leave_group` 的已提交本地结果（`db::delete_group` 的同形 SQL；随后 C 的进程真的
+/// 在收到 A 的 legacy GroupKey 时回 `GroupMemberLeft`，A 的真实 `handle_group_member_left`
+/// 才轮换群钥/重封 `gfk`/取消该成员的待发文件行）。
+/// 只清本地群数据：**保留** friends / v2att / conversation_clocks / content_transfers /
+/// file_transfers（`delete_group` 的既定边界；重启用启动恢复把 active 的接收镜像落 failed）。
+function seedLeftMember(label, gid, oldKeyRaw, { stateVersion = 1 } = {}) {
+  const inst = NODES[label];
+  const creator = ctx.crypto.A.deviceId;
+  const oldFingerprint = sha256Hex(oldKeyRaw.toString("base64"));
+  seed(inst.db, (db) => {
+    // db::delete_group 的 settings / 群文件 / 成员 / 历史清理清单（逐表同形）。
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gk-left:${gid}`, creator);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'1')").run(`gk-retired:${gid}:${oldFingerprint}`);
+    db.prepare("DELETE FROM settings WHERE key=?1").run(`gk:${gid}`);
+    db.prepare(
+      "DELETE FROM settings WHERE key IN (SELECT 'gfk:' || transfer_id FROM group_files WHERE group_id=?1)",
+    ).run(gid);
+    db.prepare(
+      `DELETE FROM group_file_recipients WHERE transfer_id IN
+       (SELECT transfer_id FROM group_files WHERE group_id=?1)`,
+    ).run(gid);
+    db.prepare("DELETE FROM group_files WHERE group_id=?1").run(gid);
+    db.prepare("DELETE FROM group_members WHERE group_id=?1").run(gid);
+    db.prepare("DELETE FROM group_admins WHERE group_id=?1").run(gid);
+    db.prepare("DELETE FROM messages WHERE conv_id=?1").run(`group:${gid}`);
+    db.prepare("DELETE FROM group_outbox WHERE group_id=?1").run(gid);
+    db.prepare("DELETE FROM group_reads WHERE group_id=?1").run(gid);
+    db.prepare("DELETE FROM pending_group_reads WHERE group_id=?1").run(gid);
+    db.prepare("DELETE FROM group_recalled_messages WHERE conv_id=?1").run(`group:${gid}`);
+    db.prepare("DELETE FROM mention_receipts WHERE conv_id=?1").run(`group:${gid}`);
+    db.prepare("DELETE FROM pending_group_recalls WHERE conv_id=?1").run(`group:${gid}`);
+    db.prepare("DELETE FROM settings WHERE key=?1").run(`gsv2-xfer:${gid}`);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gsv2-floor:${gid}`, String(stateVersion));
+    db.prepare("DELETE FROM settings WHERE key=?1").run(`gsv2:${gid}`);
+    db.prepare("DELETE FROM groups WHERE id=?1").run(gid);
+    db.prepare("DELETE FROM conversations WHERE id=?1").run(`group:${gid}`);
   });
 }
 
@@ -3627,6 +3787,493 @@ async function scenario20() {
     JSON.stringify({ gk: aNoKey.gk, active: preRecoveryMirror.active, why: preRecoveryMirror.why, authority: preRecoveryAuthority, gsv2Version: aNoKey.state?.state?.state_version, gkEpoch: aNoKey.epoch, members: memberLabelsFromNames(aNoKey.members) }));
 }
 
+// ── 14 大文件多分片 + 中途强杀 + 离群换钥重封 gfk + 重启前缀续传 ─────────────
+//
+// 真实进程段：A 发送（Offer→Chunk→Done）、C/D 接收并写 `.part`/改名落盘、D 被 SIGKILL 截断、
+// B 作为已离群成员重启后向 A 回 GroupMemberLeft、A 走 `handle_group_member_left` 移除 B 并
+// 轮换 K141→K142/重封 gfk、D 重启后经真实 Hello 接受 v2/K2 并用 `GroupFileResume` 从磁盘前缀续传。
+// 夹具边界：群创建/踢人/退群 IPC 本体不可进程外驱动 ⇒ T14 的已提交落库（父行/收件人行/
+// file_transfers/gfk/发送气泡）与「B 已 leave_group 的本地删除结果」用停机 SQLite 表达；
+// 其余轮换、重封、续传、校验与落盘全部由本轮真实进程完成。
+async function scenario14() {
+  const k1 = ctx.keys.g14k1;
+  const k2 = ctx.keys.g14k2;
+  const k1b64 = k1.toString("base64");
+  const A = NODES.A, C = NODES.C, D = NODES.D;
+  const env1 = makeEnvelope({
+    gid: G14, name: G14_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G14, name: G14_NAME, keyRaw: k1, env: env1, prefix: "14 " });
+  const init = snapshotAll(G14);
+  check("14 起点：四端经真实 Hello 接受 G14 v1（A 签名/creator=A/管理员 B/名册 ABCD/K141/epoch1）且 active",
+    ORDER.every((l) => {
+      const s = init[l];
+      return s.state?.state?.state_version === 1 && s.state?.issuer === ctx.crypto.A.deviceId
+        && s.group?.creator === ctx.crypto.A.deviceId
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === k1b64 && s.epoch === 1 && v2Mirror(NODES[l], G14, s).active;
+    }),
+    "四端 v1：issuer A/creator A/members ABCD/K141/epoch1/active",
+    JSON.stringify({ A: brief(init.A), bad: allActive(G14) }));
+
+  await stopAll();
+  const tid = `e2e-v2-14-${RUN_TAG}`;
+  const name = `${tid}.bin`;
+  const size = 32 * 1024 * 1024; // 128 × 256 KiB 分片：足够大以稳定截断在接收中途
+  const src = makeSourceFile(path.join(RUN_DIR, "src", "14"), name, size);
+  const fileKey = randomBytes(32);
+  r.t14 = { tid, name, src: src.path, size, sha256: src.sha256, fileKey };
+  await seedGroupFileTransfer({
+    inst: A, gid: G14, tid, name, size, sha256: src.sha256, srcPath: src.path,
+    recipientLabels: ["B", "C", "D"], groupKeyRaw: k1, fileKeyRaw: fileKey, bubble: true,
+  });
+
+  // B 本轮不启动：先让 A 给 C/D 投 T14；D 的 `.part` 一出现中途前缀就 SIGKILL。
+  for (const l of ["A", "C", "D"]) launch(NODES[l]);
+  const boots = {
+    A: bootWait(A, "14 首轮 "), C: bootWait(C, "14 首轮 "), D: bootWait(D, "14 首轮 "),
+  };
+  boots.D.catch(() => { /* D 会在中途被强杀：boot 后的 TCP 检查可能不再成立 */ });
+  const killed = await killMidReceive("D", { tid, size, name, timeoutMs: 120_000 });
+  await boots.A;
+  await boots.C;
+
+  // 等 C 收完（首轮 from=0 完整投递），并等 A 察觉 D 断链把 D 行落回 pending（重启后离线补发的入口）。
+  await waitFor(() => {
+    const ra = gfRows(A, tid);
+    const rc = gfRows(C, tid);
+    return ra.recipients.find((x) => x.recipient_id === ctx.crypto.C.deviceId)?.status === "completed"
+      && ra.recipients.find((x) => x.recipient_id === ctx.crypto.D.deviceId)?.status === "pending"
+      && rc.recipients.some((x) => x.recipient_id === ctx.crypto.C.deviceId && x.status === "completed")
+      && finalNamesOf("C", name).length === 1 && partSizeOf("C", tid) < 0;
+  }, 120_000, "14 C 首轮收完且 A 把 D 的中断行落回 pending");
+
+  const dAtKill = gfRows(D, tid);
+  const dSnapAtKill = snap(D, G14);
+  check("14 D 被强杀时确在中途收片：`.part` 已写入部分前缀（0 < len < size，杀后长度稳定）；D 本地 group_files/收件人行/接收 file_transfers 均在、无最终文件；D 仍停 v1/K141（尚未见新状态）",
+    killed.partAtKill > 0 && killed.partAtKill < size
+      && partSizeOf("D", tid) === killed.partAtKill
+      && dAtKill.gf?.status === "sending"
+      && dAtKill.recipients.some((x) => x.recipient_id === ctx.crypto.D.deviceId && ["sending", "pending"].includes(x.status))
+      && dAtKill.transfer?.status === "active"
+      && finalNamesOf("D", name).length === 0 && partSizeOf("D", tid) >= 0
+      && dSnapAtKill.state?.state?.state_version === 1 && dSnapAtKill.gk === k1b64,
+    "D .part 满足 0 < len < 32MiB；group_files=sending / recipient=sending / file_transfers=active / 无最终文件；D 仍 v1/K141",
+    JSON.stringify({ killed, D: brief(dSnapAtKill), gf: dAtKill.gf?.status, rec: dAtKill.recipients, tf: dAtKill.transfer?.status, final: finalNamesOf("D", name) }));
+
+  const aFirst = gfRows(A, tid);
+  const cFirst = gfRows(C, tid);
+  const cLogsFirst = completionLogs(A, tid).filter((x) => x.peer === ctx.crypto.C.deviceId);
+  const aRecFirst = Object.fromEntries(aFirst.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]));
+  check("14 首轮多分片真实投递：C 收完且落盘（唯一最终文件 sha256=源、无 .part、recipient completed、file_transfers done、气泡 delivered）; A→C completed、A→D 断线后 pending、A→B（离线）pending；父记录仍 pending；A 日志 C 的「本轮发送完成」恰 1 行 from=0 sent_this_round=size",
+    cFirst.recipients.some((x) => x.recipient_id === ctx.crypto.C.deviceId && x.status === "completed")
+      && cFirst.transfer?.status === "done"
+      && cFirst.messages.length === 1 && cFirst.messages[0]?.status === "delivered"
+      && finalNamesOf("C", name).length === 1 && partSizeOf("C", tid) < 0
+      && sha256File(finalPathOf("C", name)) === src.sha256
+      && aRecFirst.C === "completed" && aRecFirst.D === "pending" && aRecFirst.B === "pending"
+      && aFirst.gf?.status === "pending"
+      && cLogsFirst.length === 1 && cLogsFirst[0].from === 0 && cLogsFirst[0].sent === size && cLogsFirst[0].size === size,
+    "C completed+sha 匹配+无 .part；A recipients C=completed/D=pending/B=pending；父 pending；C 日志 1 行 from=0 sent=32MiB",
+    JSON.stringify({ cRec: cFirst.recipients, cTf: cFirst.transfer?.status, cMsgs: cFirst.messages.length, cLogs: cLogsFirst.map((x) => ({ from: x.from, sent: x.sent, size: x.size })), aRec: aRecFirst, gf: aFirst.gf?.status, filesC: finalNamesOf("C", name), partC: partSizeOf("C", tid) }));
+
+  // 停机读轮换前的 gfk（K1 封装）：这是「K1 下能解出同一把 fileKey」的 before 基线。
+  await stopAll();
+  const gfkBefore = setting(A, `gfk:${tid}`);
+  const openedK1Before = gfkBefore ? openSealedBytes(k1, gfkBefore) : null;
+  const openedK2Before = gfkBefore ? openSealedBytes(k2, gfkBefore) : null;
+  const aPreRot = snap(A, G14);
+  check("14 轮换前 gfk 归 K1：A 仍持 K141/epoch1、state v1、名册 ABCD；`gfk:T14` 用 K141 解出 32 字节 fileKey（等于预置文件钥）、用 K142 解不开",
+    gfkBefore !== null && openedK1Before?.length === 32 && openedK1Before.equals(fileKey)
+      && openedK2Before === null
+      && aPreRot.gk === k1b64 && aPreRot.epoch === 1 && aPreRot.state?.state?.state_version === 1
+      && memberLabelsFromNames(aPreRot.members).join(",") === "A,B,C,D",
+    "gfk(K141)=fileKey；gfk(K142)=null；A 仍 K141/epoch1/v1/ABCD",
+    JSON.stringify({ gk: aPreRot.gk?.slice(0, 6), epoch: aPreRot.epoch, version: aPreRot.state?.state?.state_version, members: memberLabelsFromNames(aPreRot.members), gfkLen: gfkBefore?.length ?? null, k1Len: openedK1Before?.length ?? null, k1IsFileKey: openedK1Before?.equals(fileKey) ?? false, k2Decrypt: openedK2Before !== null }));
+
+  // 停机把 B 复刻成已 leave_group 的离群成员（本地群已删、gk-left=A、K141 retired、floor=1），
+  // 随后重启 A/B/C：B 收到 A 的 legacy GroupKey 后回 GroupMemberLeft，A 的真实进程完成
+  // `handle_group_member_left` → 移除 B、取消 B 的 pending 文件行、K141→K142 轮换并重封 gfk、发布 v2。
+  // 先起 B/C 并等它们就绪，1.5s 后再起 A（与场景 03 的退群收敛同形）：B 作为已离群成员，
+  // 收到 A 的 legacy GroupKey 后在同一链路回 GroupMemberLeft，A 才走 handle_group_member_left。
+  seedLeftMember("B", G14, k1, { stateVersion: 1 });
+  for (const l of ["B", "C"]) launch(NODES[l]);
+  for (const l of ["B", "C"]) await bootWait(NODES[l], "14 轮换 ");
+  await sleep(1500);
+  launch(A);
+  await bootWait(A, "14 轮换 ");
+  await waitFor(() => {
+    const sa = snap(A, G14);
+    const sc = snap(C, G14);
+    const ra = gfRows(A, tid);
+    return sa.state?.state?.state_version === 2 && sa.epoch === 2 && sa.gk !== null && sa.gk !== k1b64
+      && memberLabelsFromNames(sa.members).join(",") === "A,C,D"
+      && memberLabelsFromNames(sa.admins).length === 0
+      && v2Mirror(A, G14, sa).active && retiredMarker(A, G14, k1)
+      && ra.recipients.find((x) => x.recipient_id === ctx.crypto.B.deviceId)?.status === "cancelled"
+      && sc.state?.state?.state_version === 2 && sc.gk === sa.gk
+      && memberLabelsFromNames(sc.members).join(",") === "A,C,D" && v2Mirror(C, G14, sc).active;
+  }, 120_000, "14 B 离群→真实 handle_group_member_left 移除 B、取消其文件行、K141→K142、发布 v2，A/C 收敛 active");
+  const aRot = snap(A, G14);
+  const cRot = snap(C, G14);
+  // K142 由真实 `handle_group_member_left → rotate_group_key_for_remaining → crypto::random_key()`
+  // 生成（不是夹具预置值）：以 A 落库后读到的实际新钥为准，再验证 gfk 重封与所有端同一把。
+  const k2ActualB64 = aRot.gk;
+  const k2Actual = Buffer.from(k2ActualB64 ?? "", "base64");
+  check("14 真实退群轮换（不是夹具直接写 K142）：B 重启后其 GroupMemberLeft 被 A 的 handle_group_member_left 处理 —— A 名册/管理员去掉 B、C 同步；K141→K142、gk-epoch=2、发布 state_version=2 且 A/C active、K141 退役；A 落成员退出系统消息",
+    memberLabelsFromNames(aRot.members).join(",") === "A,C,D"
+      && memberLabelsFromNames(aRot.admins).length === 0
+      && aRot.gk === k2ActualB64 && aRot.gk !== k1b64 && k2Actual.length === 32
+      && aRot.epoch === 2 && aRot.state?.state?.state_version === 2
+      && aRot.state?.state?.key_epoch === 2 && aRot.state?.state?.creator === ctx.crypto.A.deviceId
+      && v2Mirror(A, G14, aRot).active && retiredMarker(A, G14, k1)
+      && aRot.msgs.some((m) => m.kind === "system")
+      && memberLabelsFromNames(cRot.members).join(",") === "A,C,D"
+      && cRot.gk === k2ActualB64 && cRot.epoch === 2 && cRot.state?.state?.state_version === 2
+      && v2Mirror(C, G14, cRot).active,
+    "A/C：名册 ACD、管理员空、state v2/key_epoch2、K142、K141 retired、active；A 有系统消息",
+    JSON.stringify({ A: brief(aRot), C: brief(cRot), sysA: aRot.msgs.filter((m) => m.kind === "system").map((m) => m.content), retiredK1: retiredMarker(A, G14, k1), bad: allActive(G14, ["A", "C"]) }));
+
+  const bRotF = gfRows(NODES.B, tid);
+  const bRot = snap(NODES.B, G14);
+  const aAfterLeave = gfRows(A, tid);
+  const aLeftRec = Object.fromEntries(aAfterLeave.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]));
+  const bLogsAll = completionLogs(A, tid).filter((x) => x.peer === ctx.crypto.B.deviceId);
+  check("14 B 的 pending 收件人行被真实移除事务取消（保持 cancelled；A 的 C=completed、D 仍 pending ⇒ 父记录仍 pending）；B 保持离群清库（无群/无 gk/无 gsv2、floor=1、gk-left=A、K141 retired、T14 本地 0 行、无最终文件）；A 日志从未出现 B 的「本轮发送完成」",
+    aAfterLeave.recipients.length === 3
+      && aLeftRec.B === "cancelled" && aLeftRec.C === "completed" && aLeftRec.D === "pending"
+      && aAfterLeave.gf?.status === "pending"
+      && bRot.group === null && bRot.gk === null && bRot.state === null
+      && bRot.floor === "1" && bRot.left === ctx.crypto.A.deviceId && retiredMarker(NODES.B, G14, k1)
+      && bRot.members.length === 0 && bRot.msgs.length === 0
+      && bRotF.gf === null && bRotF.recipients.length === 0 && bRotF.messages.length === 0
+      && finalNamesOf("B", name).length === 0 && partSizeOf("B", tid) < 0
+      && bLogsAll.length === 0,
+    "A recipients: B=cancelled/C=completed/D=pending，父 pending；B 清库(floor1/gk-left A/K1 retired)/T14 0 行/无文件；B 完成日志 0",
+    JSON.stringify({ aRec: aLeftRec, gf: aAfterLeave.gf?.status, B: brief(bRot), bRows: { gf: bRotF.gf ? 1 : 0, rec: bRotF.recipients.length, msgs: bRotF.messages.length }, bLogs: bLogsAll.length, filesB: finalNamesOf("B", name) }));
+
+  const gfkAfter = setting(A, `gfk:${tid}`);
+  const openedK2After = gfkAfter ? openSealedBytes(k2Actual, gfkAfter) : null;
+  const openedK1After = gfkAfter ? openSealedBytes(k1, gfkAfter) : null;
+  check("14 轮换后 gfk 重封到 K142 且文件钥不变：`gfk:T14` 密封值已变（非原 K141 密文）；用 K142 解出同一把 32 字节 fileKey，用已退役的 K141 解不开",
+    gfkAfter !== null && gfkAfter !== gfkBefore
+      && openedK2After?.length === 32 && openedK2After.equals(fileKey)
+      && openedK1After === null,
+    "gfk 值已变；gfk(K142)=同一 fileKey；gfk(K141)=null",
+    JSON.stringify({ changed: gfkAfter !== gfkBefore, k2IsFileKey: openedK2After?.equals(fileKey) ?? false, k2Len: openedK2After?.length ?? null, k1Decrypt: openedK1After !== null }));
+
+  // D 重启：先经 Hello 收 K142/签名 v2（名册 ACD），再收到 K142 封装的新 Offer（新轮次），
+  // 按磁盘 `.part` 前缀回 GroupFileResume(n>0)，A 从 n 续发、Done 校验后 D 落盘。
+  launch(D);
+  await bootWait(D, "14 D 重启 ");
+  await waitFor(() => {
+    const ra = gfRows(A, tid);
+    const rd = gfRows(D, tid);
+    const aRec = Object.fromEntries(ra.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]));
+    const dFinal = finalPathOf("D", name);
+    return aRec.B === "cancelled" && aRec.C === "completed" && aRec.D === "completed"
+      && ra.gf?.status === "completed" && ra.transfer?.status === "done"
+      && rd.recipients.some((x) => x.recipient_id === ctx.crypto.D.deviceId && x.status === "completed")
+      && rd.transfer?.status === "done"
+      && dFinal !== null && partSizeOf("D", tid) < 0
+      && completionLogs(A, tid).some((x) => x.peer === ctx.crypto.D.deviceId && x.from > 0);
+  }, 180_000, "14 D 重启后接受 v2/K142 并从 .part 前缀续传完成；A 的 B=cancelled/C/D=completed、父记录 completed");
+
+  const aEnd = snap(A, G14);
+  const cEnd = snap(C, G14);
+  const dEnd = snap(D, G14);
+  const bEnd = snap(NODES.B, G14);
+  const aEndF = gfRows(A, tid);
+  const cEndF = gfRows(C, tid);
+  const dEndF = gfRows(D, tid);
+  const bEndF = gfRows(NODES.B, tid);
+  const dMsg = dEndF.messages.find((m) => m.msg_id === `gfile-${tid}`);
+  let dContent = null;
+  try { dContent = dMsg ? JSON.parse(dMsg.content) : null; } catch { dContent = null; }
+  const dFinal = finalPathOf("D", name);
+  check("14 D 重启后接受 v2/K142：D 名册 ACD、state v2/key_epoch2、K142、active、K141 retired、B 不在名册；唯一最终文件 sha256=源 且无 .part；D recipient completed、file_transfers done、气泡 delivered 恰 1 行且 content.path=落盘文件/sha256=源；D 日志含启动恢复 TRANSFER_INTERRUPTED_RECOVERED",
+    dEnd.state?.state?.state_version === 2 && dEnd.state?.issuer === ctx.crypto.A.deviceId
+      && dEnd.state?.state?.key_epoch === 2
+      && memberLabelsFromNames(dEnd.members).join(",") === "A,C,D"
+      && dEnd.gk === k2ActualB64 && dEnd.epoch === 2
+      && v2Mirror(NODES.D, G14, dEnd).active && retiredMarker(NODES.D, G14, k1)
+      && finalNamesOf("D", name).length === 1 && dFinal !== null && partSizeOf("D", tid) < 0
+      && sha256File(dFinal) === src.sha256
+      && dEndF.recipients.length === 1 && dEndF.recipients[0]?.status === "completed"
+      && dEndF.transfer?.status === "done"
+      && dEndF.messages.length === 1 && dMsg?.status === "delivered"
+      && dContent?.sha256 === src.sha256 && dContent?.path === dFinal
+      && readLogLines(D.log).some((l) => l.includes("TRANSFER_INTERRUPTED_RECOVERED") && l.includes("active→failed")),
+    "D v2/ACD/K142/epoch2/active/K141 retired；最终文件唯一且 sha 匹配/无 .part；recipient completed/tf done/气泡 delivered 1 行 path+sha；日志有中断恢复",
+    JSON.stringify({ D: brief(dEnd), activeD: v2Mirror(NODES.D, G14, dEnd), filesD: finalNamesOf("D", name), partD: partSizeOf("D", tid), rec: dEndF.recipients, tf: dEndF.transfer?.status, msgs: dEndF.messages.length, dStatus: dMsg?.status, dSha: dContent?.sha256, dPath: dContent?.path, dFinal, recovered: readLogLines(D.log).some((l) => l.includes("TRANSFER_INTERRUPTED_RECOVERED")) }));
+
+  const dLogs = completionLogs(A, tid).filter((x) => x.peer === ctx.crypto.D.deviceId);
+  const dFromZero = dLogs.filter((x) => x.from === 0);
+  check("14 没有整份重加密/重传：A 日志中 D 的「群文件本轮发送完成」恰 1 行，from=强杀时 `.part` 长度（>0）、sent_this_round=size-from、size=源大小；D 的 from=0 完成行 0 条（续传从真实磁盘前缀起）",
+    dLogs.length === 1 && dLogs[0].from === killed.partAtKill && dLogs[0].from > 0
+      && dLogs[0].sent === size - dLogs[0].from && dLogs[0].size === size
+      && dFromZero.length === 0,
+    `D 恰 1 行：from=${killed.partAtKill}、sent_this_round=${size - killed.partAtKill}、size=${size}；from=0 行 0`,
+    JSON.stringify({ logs: dLogs.map((x) => ({ from: x.from, sent: x.sent, size: x.size })), partAtKill: killed.partAtKill, fromZero: dFromZero.length }));
+
+  const aMsg = aEndF.messages.find((m) => m.msg_id === `gfile-${tid}`);
+  const cMsg = cEndF.messages.find((m) => m.msg_id === `gfile-${tid}`);
+  let cContent = null;
+  try { cContent = cMsg ? JSON.parse(cMsg.content) : null; } catch { cContent = null; }
+  const aRecEnd = Object.fromEntries(aEndF.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]));
+  check("14 终局台账（恰一次/收件人/父记录/成员收敛）：A 的 T14 recipient 恰 3 行 = B cancelled / C completed / D completed，group_files 父记录 completed、file_transfers done、发送气泡 delivered；C/D 各恰 1 个最终文件（sha256=源、无 .part）、各 1 行 completed recipient、各 1 条 delivered 气泡（content.sha256=源）；B 0 行/无最终文件；A/C 均 active",
+    aEndF.recipients.length === 3
+      && aRecEnd.B === "cancelled" && aRecEnd.C === "completed" && aRecEnd.D === "completed"
+      && aEndF.gf?.status === "completed" && aEndF.transfer?.status === "done"
+      && aMsg?.status === "delivered"
+      && ["C", "D"].every((l) => {
+        const f = gfRows(NODES[l], tid);
+        const m = f.messages.find((x) => x.msg_id === `gfile-${tid}`);
+        let c = null;
+        try { c = m ? JSON.parse(m.content) : null; } catch { c = null; }
+        return f.recipients.length === 1 && f.recipients[0]?.status === "completed"
+          && f.messages.length === 1 && m?.status === "delivered" && c?.sha256 === src.sha256
+          && finalNamesOf(l, name).length === 1 && partSizeOf(l, tid) < 0
+          && sha256File(finalPathOf(l, name)) === src.sha256
+          && snap(NODES[l], G14).state?.state?.state_version === 2
+          && v2Mirror(NODES[l], G14).active;
+      })
+      && bEndF.gf === null && bEndF.recipients.length === 0 && bEndF.messages.length === 0
+      && finalNamesOf("B", name).length === 0
+      && v2Mirror(NODES.A, G14, aEnd).active && v2Mirror(NODES.C, G14, cEnd).active
+      && bEnd.group === null && bEnd.gk === null,
+    "A recipients 3 行 B=cancelled/C=completed/D=completed；父 completed、A tf done/气泡 delivered；C/D 各 1 文件 sha 匹配/无 .part/recipient completed/气泡 delivered；B 0 行无文件；A/C active",
+    JSON.stringify({ aRec: aRecEnd, gf: aEndF.gf?.status, tf: aEndF.transfer?.status, aMsg: aMsg?.status, cRec: cEndF.recipients, dRec: dEndF.recipients, cMsgs: cEndF.messages.length, dMsgs: dEndF.messages.length, cSha: cContent?.sha256, files: { C: finalNamesOf("C", name), D: finalNamesOf("D", name), B: finalNamesOf("B", name) }, bad: allActive(G14, ["A", "C", "D"]) }));
+}
+
+// ── 15 接收中成员被移除：取消其 pending/sending 行、不再给后续分片、余下成员完成 ──────
+//
+// 真实进程段：A 发送、B/C/D 接收；B 在 `.part` 中途被 SIGKILL；B 停机复刻 leave_group 本地
+// 删除后重启，其 GroupMemberLeft 由 A 的 `handle_group_member_left` → `remove_group_member`
+// → `cancel_departed_file_recipients` 取消 A 的 B 行并轮换 K151→K152；C/D 在移除前已完成
+// 首轮完整投递（哈希匹配）。边界：已写入 B 盘上的 `.part` 字节不承诺回收（`delete_group` 只清 DB）；
+// 断言只要求 B 之后不再增长/不再落盘/DB 清空或终态，不把"已交付前缀撤回"当承诺。
+async function scenario15() {
+  const k1 = ctx.keys.g15k1;
+  const k1b64 = k1.toString("base64");
+  const A = NODES.A, B = NODES.B, C = NODES.C, D = NODES.D;
+  const env1 = makeEnvelope({
+    gid: G15, name: G15_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G15, name: G15_NAME, keyRaw: k1, env: env1, prefix: "15 " });
+  const init = snapshotAll(G15);
+  check("15 起点：四端经真实 Hello 接受 G15 v1（A 签名/creator=A/管理员 B/名册 ABCD/K151/epoch1）且 active",
+    ORDER.every((l) => {
+      const s = init[l];
+      return s.state?.state?.state_version === 1 && s.state?.issuer === ctx.crypto.A.deviceId
+        && s.group?.creator === ctx.crypto.A.deviceId
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === k1b64 && s.epoch === 1 && v2Mirror(NODES[l], G15, s).active;
+    }),
+    "四端 v1：issuer A/creator A/members ABCD/K151/epoch1/active",
+    JSON.stringify({ A: brief(init.A), bad: allActive(G15) }));
+
+  await stopAll();
+  const tid = `e2e-v2-15-${RUN_TAG}`;
+  const name = `${tid}.bin`;
+  const size = 32 * 1024 * 1024;
+  const src = makeSourceFile(path.join(RUN_DIR, "src", "15"), name, size);
+  const fileKey = randomBytes(32);
+  r.t15 = { tid, name, src: src.path, size, sha256: src.sha256, fileKey };
+  await seedGroupFileTransfer({
+    inst: A, gid: G15, tid, name, size, sha256: src.sha256, srcPath: src.path,
+    recipientLabels: ["B", "C", "D"], groupKeyRaw: k1, fileKeyRaw: fileKey, bubble: true,
+  });
+
+  for (const l of ["A", "B", "C", "D"]) launch(NODES[l]);
+  const boots = {
+    A: bootWait(A, "15 首轮 "), B: bootWait(B, "15 首轮 "),
+    C: bootWait(C, "15 首轮 "), D: bootWait(D, "15 首轮 "),
+  };
+  boots.B.catch(() => { /* B 会在中途被强杀 */ });
+  const killed = await killMidReceive("B", { tid, size, name, timeoutMs: 120_000 });
+  await boots.A;
+  await boots.C;
+  await boots.D;
+
+  // 等 C/D 收完首轮（B 已被杀、A 已把 B 行落回 pending），再停机做 B 的 leave_group 夹具。
+  await waitFor(() => {
+    const ra = gfRows(A, tid);
+    const rc = gfRows(C, tid);
+    const rd = gfRows(D, tid);
+    return ra.recipients.find((x) => x.recipient_id === ctx.crypto.B.deviceId)?.status === "pending"
+      && ra.recipients.find((x) => x.recipient_id === ctx.crypto.C.deviceId)?.status === "completed"
+      && ra.recipients.find((x) => x.recipient_id === ctx.crypto.D.deviceId)?.status === "completed"
+      && rc.recipients.some((x) => x.recipient_id === ctx.crypto.C.deviceId && x.status === "completed")
+      && rd.recipients.some((x) => x.recipient_id === ctx.crypto.D.deviceId && x.status === "completed")
+      && finalNamesOf("C", name).length === 1 && finalNamesOf("D", name).length === 1
+      && sha256File(finalPathOf("C", name)) === src.sha256 && sha256File(finalPathOf("D", name)) === src.sha256
+      && partSizeOf("C", tid) < 0 && partSizeOf("D", tid) < 0;
+  }, 120_000, "15 C/D 首轮收完且 A 把 B 的中断行落回 pending");
+
+  const bAtKill = gfRows(B, tid);
+  const bSnapAtKill = snap(B, G15);
+  check("15 B 被强杀时确在中途收片：`.part` 已写入部分前缀（0 < len < size，杀后稳定）；B 本地 group_files/收件人行/接收 file_transfers 均在、无最终文件；B 仍停 v1/K151",
+    killed.partAtKill > 0 && killed.partAtKill < size
+      && partSizeOf("B", tid) === killed.partAtKill
+      && bAtKill.gf?.status === "sending"
+      && bAtKill.recipients.some((x) => x.recipient_id === ctx.crypto.B.deviceId && ["sending", "pending"].includes(x.status))
+      && bAtKill.transfer?.status === "active"
+      && finalNamesOf("B", name).length === 0
+      && bSnapAtKill.state?.state?.state_version === 1 && bSnapAtKill.gk === k1b64,
+    "B .part 满足 0 < len < 32MiB；group_files=sending / recipient=sending / file_transfers=active / 无最终文件；B 仍 v1/K151",
+    JSON.stringify({ killed, B: brief(bSnapAtKill), gf: bAtKill.gf?.status, rec: bAtKill.recipients, tf: bAtKill.transfer?.status, final: finalNamesOf("B", name) }));
+
+  const aFirst = gfRows(A, tid);
+  const cFirst = gfRows(C, tid);
+  const dFirst = gfRows(D, tid);
+  const aRecFirst = Object.fromEntries(aFirst.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]));
+  check("15 首轮多分片投递：C/D 均收完并落盘（各唯一最终文件 sha256=源、无 .part、recipient completed、file_transfers done、气泡 delivered）；A→C/D completed、A→B 断线后 pending；父记录仍 pending（B 未终态）；A 发送气泡已 delivered",
+    aRecFirst.B === "pending" && aRecFirst.C === "completed" && aRecFirst.D === "completed"
+      && aFirst.gf?.status === "pending"
+      && ["C", "D"].every((l) => {
+        const f = l === "C" ? cFirst : dFirst;
+        const msg = f.messages.find((m) => m.msg_id === `gfile-${tid}`);
+        return f.recipients.some((x) => x.recipient_id === ctx.crypto[l].deviceId && x.status === "completed")
+          && f.transfer?.status === "done" && f.messages.length === 1 && msg?.status === "delivered"
+          && finalNamesOf(l, name).length === 1 && partSizeOf(l, tid) < 0
+          && sha256File(finalPathOf(l, name)) === src.sha256;
+      })
+      && aFirst.messages.find((m) => m.msg_id === `gfile-${tid}`)?.status === "delivered",
+    "C/D 文件 sha 匹配/无 .part/completed/tf done/气泡 delivered；A 行 B=pending/C,D=completed、父 pending、A 气泡 delivered",
+    JSON.stringify({ aRec: aRecFirst, gf: aFirst.gf?.status, aMsg: aFirst.messages.find((m) => m.msg_id === `gfile-${tid}`)?.status, files: { C: finalNamesOf("C", name), D: finalNamesOf("D", name) } }));
+
+  // 停机复刻 B 的 leave_group（db::delete_group）：群/成员/消息/群钥/gsv2/群文件行全清，
+  // 盘上 `.part` 保留（产品边界）；B 的 file_transfers 接收镜像留给启动恢复落终态。
+  await stopAll();
+  seedLeftMember("B", G15, k1, { stateVersion: 1 });
+  const bLeft = snap(B, G15);
+  const bLeftF = gfRows(B, tid);
+  check("15 B 离群夹具落点（复刻 leave_group/db::delete_group）：B 本地群/成员/消息/群钥/gsv2 清空（floor=1、gk-left=A、K151 retired），group_files/recipients/gfk 清 0；盘上 `.part` 仍保留强杀时的中途前缀（delete_group 不删盘上文件）、无最终文件",
+    bLeft.group === null && bLeft.members.length === 0 && bLeft.msgs.length === 0
+      && bLeft.gk === null && bLeft.state === null && bLeft.left === ctx.crypto.A.deviceId
+      && bLeft.floor === "1" && retiredMarker(NODES.B, G15, k1)
+      && bLeftF.gf === null && bLeftF.recipients.length === 0 && bLeftF.messages.length === 0
+      && setting(NODES.B, `gfk:${tid}`) === null
+      && partSizeOf("B", tid) === killed.partAtKill
+      && finalNamesOf("B", name).length === 0,
+    "B 群/消息/gsv2/gk 空、floor1/gk-left A/K151 retired、T15 群文件行 0/无 gfk；.part 长度保持强杀值；无最终文件",
+    JSON.stringify({ B: brief(bLeft), rows: { gf: bLeftF.gf ? 1 : 0, rec: bLeftF.recipients.length, msgs: bLeftF.messages.length }, gfk: setting(NODES.B, `gfk:${tid}`) !== null, part: partSizeOf("B", tid), partAtKill: killed.partAtKill }));
+
+  // 四端重启：B（已离群）会向 A 回 GroupMemberLeft；A 走真实 remove_group_member →
+  // cancel_departed_file_recipients 取消 B 行、K151→K152、发布 v2（ACD）。C/D 已收完，只需收敛新状态。
+  // 同 14：先起 B/C/D 并等它们就绪，1.5s 后再起 A（已离群的 B 收到 A 的 legacy GroupKey 后回
+  // GroupMemberLeft，触发真实移除/轮换/取消）。
+  for (const l of ["B", "C", "D"]) launch(NODES[l]);
+  for (const l of ["B", "C", "D"]) await bootWait(NODES[l], "15 重启 ");
+  await sleep(1500);
+  launch(A);
+  await bootWait(A, "15 重启 ");
+  await waitFor(() => {
+    const sa = snap(A, G15);
+    const sc = snap(C, G15);
+    const sd = snap(D, G15);
+    const ra = gfRows(A, tid);
+    return sa.state?.state?.state_version === 2 && sa.epoch === 2 && sa.gk !== null && sa.gk !== k1b64
+      && memberLabelsFromNames(sa.members).join(",") === "A,C,D"
+      && v2Mirror(A, G15, sa).active && retiredMarker(A, G15, k1)
+      && ra.recipients.find((x) => x.recipient_id === ctx.crypto.B.deviceId)?.status === "cancelled"
+      && ra.recipients.find((x) => x.recipient_id === ctx.crypto.C.deviceId)?.status === "completed"
+      && ra.recipients.find((x) => x.recipient_id === ctx.crypto.D.deviceId)?.status === "completed"
+      && ra.gf?.status === "completed"
+      && sc.state?.state?.state_version === 2 && sc.gk === sa.gk && v2Mirror(C, G15, sc).active
+      && sd.state?.state?.state_version === 2 && sd.gk === sa.gk && v2Mirror(D, G15, sd).active;
+  }, 120_000, "15 B 重启→真实 handle_group_member_left 取消其文件行、K151→K152、发布 v2；C/D 收敛 active");
+  const aEnd = snap(A, G15);
+  const cEnd = snap(C, G15);
+  const dEnd = snap(D, G15);
+  const aEndF = gfRows(A, tid);
+  // K152 由真实轮换随机生成：以 A 落库读到的实际新钥为准。
+  const k2ActualB64 = aEnd.gk;
+  check("15 真实移除（B 重启后的 GroupMemberLeft 被 handle_group_member_left 处理）：A 名册/管理员去掉 B、K151→K152、gk-epoch=2、state_version=2、K151 retired、active，落成员退出系统消息；C/D 接受 v2/K152/名册 ACD 且 active",
+    memberLabelsFromNames(aEnd.members).join(",") === "A,C,D"
+      && memberLabelsFromNames(aEnd.admins).length === 0
+      && aEnd.gk === k2ActualB64 && aEnd.gk !== k1b64 && aEnd.epoch === 2 && aEnd.state?.state?.state_version === 2
+      && aEnd.state?.state?.key_epoch === 2 && aEnd.state?.state?.creator === ctx.crypto.A.deviceId
+      && v2Mirror(A, G15, aEnd).active && retiredMarker(A, G15, k1)
+      && aEnd.msgs.some((m) => m.kind === "system")
+      && ["C", "D"].every((l) => {
+        const s = l === "C" ? cEnd : dEnd;
+        return s.state?.state?.state_version === 2 && s.gk === k2ActualB64 && s.epoch === 2
+          && memberLabelsFromNames(s.members).join(",") === "A,C,D"
+          && v2Mirror(NODES[l], G15, s).active;
+      }),
+    "A/C/D：名册 ACD、state v2/key_epoch2、K152、K151 retired、active；A 管理员空+系统消息",
+    JSON.stringify({ A: brief(aEnd), C: brief(cEnd), D: brief(dEnd), sysA: aEnd.msgs.filter((m) => m.kind === "system").map((m) => m.content), bad: allActive(G15, ["A", "C", "D"]) }));
+
+  const aRecEnd = Object.fromEntries(aEndF.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]));
+  check("15 取消/收口（真实移除事务内 cancel_departed_file_recipients）：A 的 B row = cancelled（保持）、A→C/D 仍 completed；group_files 父记录 completed（B 不再算在途）、file_transfers done、发送气泡 delivered",
+    aEndF.recipients.length === 3
+      && aRecEnd.B === "cancelled" && aRecEnd.C === "completed" && aRecEnd.D === "completed"
+      && aEndF.gf?.status === "completed" && aEndF.transfer?.status === "done"
+      && aEndF.messages.find((m) => m.msg_id === `gfile-${tid}`)?.status === "delivered",
+    "A recipients: B=cancelled/C=completed/D=completed；父 completed；tf done；气泡 delivered",
+    JSON.stringify({ aRec: aRecEnd, gf: aEndF.gf?.status, tf: aEndF.transfer?.status, msg: aEndF.messages.find((m) => m.msg_id === `gfile-${tid}`)?.status }));
+
+  const bEnd = snap(B, G15);
+  const bEndF = gfRows(B, tid);
+  const bRecovered = readLogLines(B.log).some((l) => l.includes("TRANSFER_INTERRUPTED_RECOVERED") && l.includes("active→failed"));
+  check("15 B 重启后保持离群/清库且 DB 不复活：无群/无 gk/无 gsv2、floor=1、gk-left=A、K151 retired；group_files/recipients/gfile 气泡 0 行、gfk 无；file_transfers 接收镜像被启动恢复落 failed（终态，非 active）；日志有 TRANSFER_INTERRUPTED_RECOVERED",
+    bEnd.group === null && bEnd.gk === null && bEnd.state === null
+      && bEnd.floor === "1" && bEnd.left === ctx.crypto.A.deviceId && retiredMarker(NODES.B, G15, k1)
+      && bEnd.members.length === 0 && bEnd.msgs.length === 0
+      && bEndF.gf === null && bEndF.recipients.length === 0 && bEndF.messages.length === 0
+      && setting(NODES.B, `gfk:${tid}`) === null
+      && bEndF.transfer?.status === "failed" && bRecovered
+      && finalNamesOf("B", name).length === 0,
+    "B 清库保持、floor1/gk-left A/K151 retired、T15 群文件行 0/无 gfk/无最终文件；file_transfers=failed；启动恢复日志在",
+    JSON.stringify({ B: brief(bEnd), rows: { gf: bEndF.gf ? 1 : 0, rec: bEndF.recipients.length, msgs: bEndF.messages.length }, tf: bEndF.transfer?.status ?? null, recovered: bRecovered, filesB: finalNamesOf("B", name) }));
+
+  // 稳定窗口（≥2 个 5s 心跳）：B 的旧 `.part` 不得再增长/被重写；A 的 B 行保持 cancelled；
+  // A 全部历史日志里从没有 B 的「群文件本轮发送完成」行（B 从未整份完成、也不再拿到可落盘分片）。
+  const bPartPath = path.join(recvDir("B"), `${tid}.part`);
+  const partBeforeWindow = partSizeOf("B", tid);
+  const mtimeBeforeWindow = fs.existsSync(bPartPath) ? fs.statSync(bPartPath).mtimeMs : null;
+  await sleep(10_000);
+  const partAfterWindow = partSizeOf("B", tid);
+  const mtimeAfterWindow = fs.existsSync(bPartPath) ? fs.statSync(bPartPath).mtimeMs : null;
+  const aStable = gfRows(A, tid);
+  const bStable = gfRows(B, tid);
+  const bLogsAll = completionLogs(A, tid).filter((x) => x.peer === ctx.crypto.B.deviceId);
+  check("15 已收前缀不承诺撤回，但后续不再给 B：稳定 10s（≥2 个心跳）后 B 的 `.part` 长度与强杀时相等（未增长）、mtime 未变、仍无最终文件；B 的 group_files/recipients 仍 0 行；A 的 B row 仍 cancelled；A 全部历史日志中 B 的「群文件本轮发送完成」0 行",
+    partBeforeWindow === killed.partAtKill && partAfterWindow === killed.partAtKill
+      && mtimeBeforeWindow !== null && mtimeAfterWindow === mtimeBeforeWindow
+      && finalNamesOf("B", name).length === 0
+      && bStable.gf === null && bStable.recipients.length === 0 && bStable.messages.length === 0
+      && aStable.recipients.find((x) => x.recipient_id === ctx.crypto.B.deviceId)?.status === "cancelled"
+      && aStable.gf?.status === "completed"
+      && bLogsAll.length === 0,
+    `B .part 稳定在 ${killed.partAtKill}（mtime 不变）、无最终文件、T15 行 0；A 的 B row=cancelled；B 完成日志 0`,
+    JSON.stringify({ partBeforeWindow, partAfterWindow, partAtKill: killed.partAtKill, mtimeSame: mtimeBeforeWindow === mtimeAfterWindow, filesB: finalNamesOf("B", name), bRows: { gf: bStable.gf ? 1 : 0, rec: bStable.recipients.length, msgs: bStable.messages.length }, bRowA: aStable.recipients.find((x) => x.recipient_id === ctx.crypto.B.deviceId)?.status, gf: aStable.gf?.status, bLogs: bLogsAll.length }));
+
+  const cEndF = gfRows(C, tid);
+  const dEndF = gfRows(D, tid);
+  check("15 余下成员终局（哈希匹配、恰一次）：C/D 各恰 1 个最终文件（sha256=源、无 .part）、各 1 行 completed recipient、各 1 条 delivered 气泡（content.sha256=源）、file_transfers done；A recipients 恰 3 行 = B cancelled / C completed / D completed",
+    ["C", "D"].every((l) => {
+      const f = l === "C" ? cEndF : dEndF;
+      const m = f.messages.find((x) => x.msg_id === `gfile-${tid}`);
+      let c = null;
+      try { c = m ? JSON.parse(m.content) : null; } catch { c = null; }
+      return f.recipients.length === 1 && f.recipients[0]?.recipient_id === ctx.crypto[l].deviceId
+        && f.recipients[0]?.status === "completed"
+        && f.transfer?.status === "done"
+        && f.messages.length === 1 && m?.status === "delivered" && c?.sha256 === src.sha256
+        && finalNamesOf(l, name).length === 1 && partSizeOf(l, tid) < 0
+        && sha256File(finalPathOf(l, name)) === src.sha256;
+    })
+      && aEndF.recipients.length === 3
+      && aRecEnd.B === "cancelled" && aRecEnd.C === "completed" && aRecEnd.D === "completed",
+    "C/D 各 1 最终文件 sha 匹配/无 .part/1 completed recipient/tf done/1 delivered 气泡；A 3 行 B=cancelled/C,D=completed",
+    JSON.stringify({ C: { rec: cEndF.recipients, tf: cEndF.transfer?.status, msgs: cEndF.messages.length, files: finalNamesOf("C", name), part: partSizeOf("C", tid) }, D: { rec: dEndF.recipients, tf: dEndF.transfer?.status, msgs: dEndF.messages.length, files: finalNamesOf("D", name), part: partSizeOf("D", tid) }, aRec: aRecEnd }));
+}
+
 // ── 主入口 ───────────────────────────────────────────────────────────────────
 export async function runE2eeV2MultiNode() {
   const selfcheck = selfCheckV2Fixtures();
@@ -3657,6 +4304,9 @@ export async function runE2eeV2MultiNode() {
     ctx.keys.g22k1 = randomBytes(32);
     ctx.keys.g22k2 = randomBytes(32);
     ctx.keys.g22k3 = randomBytes(32);
+    ctx.keys.g14k1 = randomBytes(32);
+    ctx.keys.g14k2 = randomBytes(32);
+    ctx.keys.g15k1 = randomBytes(32);
     ctx.keys.g2v1Env = makeEnvelope({
       gid: G2, name: G2_NAME, adminLabels: ["B"], memberLabels: ORDER,
       version: 1, epoch: 1, keyRaw: ctx.keys.g2k1, clock: nowMs(),
@@ -3724,6 +4374,12 @@ export async function runE2eeV2MultiNode() {
     });
     step("20 gsv2 在但当前群钥 gk 缺失：非群主靠真实 Hello 的群主 GroupKeyGrant 安全自愈；群主侧发布/接收 legacy grant/待发群文件全部 fail closed（不降级、不写无钥状态）；群主经管理轮换事务（夹具边界）可恢复且不删库；缺 gk 时严格断言保护级别不得报 v2（active=false/unknown）且管理权威仍在签名状态（非群主/旧通道不得扩权）", async () => {
       await scenario20();
+    });
+    step("14 大文件多分片 + D 中途强杀 + B 离群真实轮换 K141→K142/重封 gfk + D 重启前缀续传：A 日志 from>0 且 sent_this_round=size-from（不整份重传）、gfk 换钥前后解出同一 file_key、B 行 cancelled、父记录 completed、C/D 各恰一次 sha256 匹配", async () => {
+      await scenario14();
+    });
+    step("15 B 接收中被强杀并离群：真实 handle_group_member_left/remove_group_member 取消 B 的 pending/sending 行并轮换 K151→K152；B 保持终态 cancelled、不再收到后续分片/最终文件（.part 不增长，已收前缀不承诺撤回）、DB 清空或终态；C/D 完成且 sha256 匹配、恰一次", async () => {
+      await scenario15();
     });
     if (ONLY) {
       const filtered = steps.filter((s) => {
