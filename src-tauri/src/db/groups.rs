@@ -157,6 +157,16 @@ pub(crate) fn rename_group_in_tx(conn: &Connection, id: &str, name: &str) -> Res
     Ok(())
 }
 
+/// 已接受签名 v2 群状态后，旧版改名通道（`GroupRename` 帧、legacy `GroupKey` 快照、
+/// legacy 群消息信封里的 `group_name`）是否还允许覆盖群名。
+///
+/// 签名状态是 v2 群群资料的唯一权威：一旦本群已有 `gsv2:` 状态，旧通道不得再把
+/// `groups.name` / 会话标题改回不同值。读库失败由调用方按 fail closed 处理
+/// （直接拒绝/回滚），不得折成 `false` 后当成「没有签名状态」放行。
+pub(crate) fn legacy_group_rename_allowed(has_signed_state: bool) -> bool {
+    !has_signed_state
+}
+
 /// 转让群主：把群创建者改为 `creator`（调用方负责校验权限与成员资格）。
 pub fn set_group_creator(conn: &Connection, group_id: &str, creator: &str) -> Result<()> {
     conn.execute(
@@ -662,12 +672,31 @@ pub fn apply_group_key_snapshot(
     let is_owner = known
         .as_ref()
         .map_or(true, |group| group.creator == sender_id);
-    upsert_group_in_tx(&tx, group_id, display_name, sender_id, members)?;
+    // 已接受签名 v2 状态后，legacy GroupKey 快照不得再改群名。注意 `upsert_group_in_tx`
+    // 对 owner 也会写 name（`groups.creator = excluded.creator`），所以必须在 upsert 之前
+    // 就决定要写入的群名，不能只在后面跳过 `rename_group_in_tx`。
+    // 读库/解析失败直接让事务报错回滚（fail closed），不得当成没有签名状态。
+    let signed_state = if got_group_name && is_owner {
+        get_group_state_v2(&tx, group_id).map_err(|_| rusqlite::Error::InvalidQuery)?
+    } else {
+        None
+    };
+    let allow_legacy_name = legacy_group_rename_allowed(signed_state.is_some());
+    let snapshot_name = if allow_legacy_name {
+        display_name
+    } else {
+        known
+            .as_ref()
+            .map(|group| group.name.as_str())
+            .or_else(|| signed_state.as_ref().map(|envelope| envelope.state.name.as_str()))
+            .unwrap_or(display_name)
+    };
+    upsert_group_in_tx(&tx, group_id, snapshot_name, sender_id, members)?;
     replace_group_members_in_tx(&tx, group_id, members)?;
     if is_owner {
         replace_group_admins_in_tx(&tx, group_id, admins)?;
     }
-    if got_group_name && is_owner {
+    if got_group_name && is_owner && allow_legacy_name {
         rename_group_in_tx(&tx, group_id, display_name)?;
     }
     if let Some(key_b64) = group_key_b64 {
@@ -727,10 +756,24 @@ pub fn apply_group_gossip_snapshot(
         .map_or(sender_id == declared_creator, |group| {
             group.creator == sender_id
         });
+    // 与 legacy GroupKey 快照同一口径：已有签名 v2 状态时，群消息信封里的 `group_name`
+    // 也不能借 `upsert_group_in_tx`（对 owner 会写 name）覆盖签名群名。只改群名来源，
+    // 成员表/创建者逻辑保持原样；名字本来就没变时不读库，避免每条群消息都验一遍状态。
+    let name_would_change = is_owner
+        && known
+            .as_ref()
+            .map_or(true, |group| group.name != display_name);
+    let signed_state = if name_would_change {
+        get_group_state_v2(&tx, group_id).map_err(|_| rusqlite::Error::InvalidQuery)?
+    } else {
+        None
+    };
+    let allow_legacy_name = legacy_group_rename_allowed(signed_state.is_some());
     let effective_name = known
         .as_ref()
-        .filter(|_| !is_owner)
+        .filter(|_| !is_owner || !allow_legacy_name)
         .map(|group| group.name.as_str())
+        .or_else(|| signed_state.as_ref().map(|envelope| envelope.state.name.as_str()))
         .unwrap_or(display_name);
     let effective_creator = if known.is_some() && !is_owner {
         sender_id

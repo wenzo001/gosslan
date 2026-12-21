@@ -8,6 +8,33 @@ async fn handle_group_rename(state: &Arc<AppState>, group_id: String, from: Stri
         return;
     }
     let name: String = name.chars().take(MAX_GROUP_NAME_LEN).collect();
+    // 已接受签名 v2 群状态后，旧版 GroupRename 不得再改群名：v2 群的群资料只由群主签名的
+    // GroupStateV2 驱动（管理员/旧端延迟帧都不能把本地群名改回旧值）。读库失败同样拒绝
+    // （fail closed），宁可不改，也不能绕过签名状态。
+    {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let has_signed_state = match db::get_group_state_v2(&dbc, &group_id) {
+            Ok(stored) => stored.is_some(),
+            Err(e) => {
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_LEGACY_RENAME_REJECTED group={group_id} sender={from} reason=state_read_error err={e}"
+                    ),
+                );
+                return;
+            }
+        };
+        if !db::legacy_group_rename_allowed(has_signed_state) {
+            state.logger.warn(
+                "group",
+                format!(
+                    "code=GROUP_LEGACY_RENAME_REJECTED group={group_id} sender={from} reason=signed_state_accepted"
+                ),
+            );
+            return;
+        }
+    }
     // 只接受群主或管理员的改名（凭本机管理员名单判定）
     let is_manager = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());

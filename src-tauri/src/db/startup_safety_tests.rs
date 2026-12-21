@@ -1085,6 +1085,190 @@ fn admin_group_snapshots_cannot_rename_the_group() {
     assert_eq!(get_group(&conn, "g1").unwrap().name, "旧名");
 }
 
+/// 一旦本群有已接受的签名 v2 状态，群名就由签名状态说了算：旧版 `GroupKey` 快照仍可
+/// 同步群钥/成员，但不得把 `groups.name` 与会话标题改回旧名（即使发送者是群主）。
+///
+/// 触发路径不止 `rename_group_in_tx`：`upsert_group_in_tx` 对 owner 也会写 name，
+/// 所以行为断言必须同时看 `groups.name` 与 `conversations.name`。
+#[test]
+fn legacy_group_key_snapshot_cannot_overwrite_a_signed_group_name() {
+    use crate::e2ee_v2::{
+        sign_group_state, sign_member_v2, GroupKeyWrapV2, GroupStateV2, MEMBER_V2_VERSION,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let conn = db();
+    let owner = crate::crypto::Identity::generate();
+    let me = crate::crypto::Identity::generate();
+    let members: Vec<String> = ["owner", "me"].into_iter().map(str::to_string).collect();
+    let name = |group_id: &str| get_group(&conn, group_id).unwrap().name;
+    let title = |group_id: &str| -> String {
+        conn.query_row(
+            "SELECT name FROM conversations WHERE id = ?1",
+            [format!("group:{group_id}")],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    // ① 先建 legacy 群并接受一份群主签名的 v2 状态（群名 = "签名群名"，K3/epoch3）。
+    create_group(&conn, "g", "旧名", "owner", &members).unwrap();
+    conn.execute(
+        "INSERT INTO conversations(id, kind, name, unread, updated_at) VALUES('group:g', 'group', '旧名', 0, 1)",
+        [],
+    )
+    .unwrap();
+    let k3 = [3u8; 32];
+    let wrap = |member: &str, public: &str| {
+        let aad =
+            serde_json::to_vec(&("gosslan/v2/group-key-wrap", "g", 3u64, "owner", member)).unwrap();
+        GroupKeyWrapV2 {
+            member_id: member.to_string(),
+            sealed_key: crate::crypto::wrap_group_v2(public, &aad, &k3).unwrap(),
+        }
+    };
+    let state = GroupStateV2 {
+        group_id: "g".into(),
+        state_version: 1,
+        key_epoch: 3,
+        name: "签名群名".into(),
+        creator: "owner".into(),
+        admins: vec![],
+        members: members.clone(),
+        v2_members: vec![
+            sign_member_v2(&owner, "owner", MEMBER_V2_VERSION, 0),
+            sign_member_v2(&me, "me", MEMBER_V2_VERSION, 0),
+        ],
+        key_wraps: vec![
+            wrap("owner", &owner.x25519_public_b64()),
+            wrap("me", &me.x25519_public_b64()),
+        ],
+        clock: 10,
+    };
+    let envelope = sign_group_state(&owner, "owner", state);
+    assert_eq!(
+        apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |_| {}),
+        Ok(true)
+    );
+    assert_eq!(name("g"), "签名群名");
+    assert_eq!(title("g"), "签名群名");
+    let valid_state = get_setting(&conn, "gsv2:g").unwrap();
+    let clock_before = get_clock(&conn, "group:g");
+
+    let legacy_snapshot = |display_name: &str, grant: Option<&crate::protocol::GroupKeyGrant>| {
+        apply_group_key_snapshot(
+            &conn,
+            "g",
+            "owner",
+            "me",
+            display_name,
+            &members,
+            &[],
+            11,
+            true,
+            Some(&STANDARD.encode(k3)),
+            grant,
+        )
+    };
+
+    // ② 签名状态损坏/读失败：整笔 legacy 快照按 fail closed 拒绝，不写群名也不动其他状态。
+    set_setting(&conn, "gsv2:g", "{").unwrap();
+    assert!(
+        legacy_snapshot("损坏后回退名", None).is_err(),
+        "gsv2 读失败必须报错（fail closed），不得当成「没有签名状态」继续改名"
+    );
+    assert_eq!(name("g"), "签名群名");
+    assert_eq!(title("g"), "签名群名");
+    assert_eq!(get_setting(&conn, "gk:g").unwrap(), STANDARD.encode(k3));
+    assert_eq!(
+        get_clock(&conn, "group:g"),
+        clock_before,
+        "失败的 legacy 快照不得推进群时钟"
+    );
+    set_setting(&conn, "gsv2:g", &valid_state).unwrap();
+
+    // ③ 延迟的群主 legacy GroupKey 快照：群钥更新照常生效，但群名/会话标题保持签名值。
+    let grant = crate::protocol::GroupKeyGrant {
+        invitation: 1,
+        key_epoch: 3,
+        creator: "owner".into(),
+        sig: String::new(),
+    };
+    let outcome = legacy_snapshot("旧版回退名", Some(&grant)).unwrap();
+    assert!(
+        outcome.applied,
+        "只拦群名覆盖：legacy 群钥/成员同步仍须照常应用"
+    );
+    assert_eq!(
+        name("g"),
+        "签名群名",
+        "已接受 v2 状态后，legacy 快照不得覆盖 groups.name"
+    );
+    assert_eq!(
+        title("g"),
+        "签名群名",
+        "会话标题也不得被 legacy 快照改回旧名"
+    );
+    assert_eq!(get_setting(&conn, "gk:g").unwrap(), STANDARD.encode(k3));
+    assert_eq!(get_clock(&conn, "group:g"), 11);
+
+    // ③b 延迟的 legacy 群消息信封（group_name）走 gossip 快照：成员表同步照常，但不得改名。
+    let gossip =
+        apply_group_gossip_snapshot(&conn, "g", "owner", "owner", "群消息旧名", &members, false)
+            .unwrap();
+    assert!(
+        gossip.applied,
+        "只拦群名覆盖：legacy 群消息快照仍须照常应用"
+    );
+    assert_eq!(
+        name("g"),
+        "签名群名",
+        "已接受 v2 状态后，legacy 群消息信封里的 group_name 不得覆盖 groups.name"
+    );
+    assert_eq!(
+        title("g"),
+        "签名群名",
+        "会话标题也不得被 legacy 群消息改回旧名"
+    );
+
+    // ④ 对照：没有签名 v2 状态的旧群，legacy 群主快照改名行为保持不变。
+    create_group(&conn, "legacy", "旧名", "owner", &members).unwrap();
+    conn.execute(
+        "INSERT INTO conversations(id, kind, name, unread, updated_at) VALUES('group:legacy', 'group', '旧名', 0, 1)",
+        [],
+    )
+    .unwrap();
+    let outcome = apply_group_key_snapshot(
+        &conn,
+        "legacy",
+        "owner",
+        "me",
+        "旧版新名",
+        &members,
+        &[],
+        12,
+        true,
+        Some(&STANDARD.encode([4u8; 32])),
+        None,
+    )
+    .unwrap();
+    assert!(outcome.applied, "无 v2 状态的群仍走 legacy 改名");
+    assert_eq!(name("legacy"), "旧版新名");
+    assert_eq!(title("legacy"), "旧版新名");
+}
+
+/// 旧版改名通道的纯门控真值表：只有尚未接受签名 v2 状态的群才允许 legacy 改名。
+#[test]
+fn legacy_group_rename_is_blocked_once_signed_state_is_accepted() {
+    assert!(
+        legacy_group_rename_allowed(false),
+        "没有签名 v2 状态的 v1 群必须保持原有 legacy 改名行为"
+    );
+    assert!(
+        !legacy_group_rename_allowed(true),
+        "已接受签名 v2 状态后，legacy 改名必须被拒（否则会与签名群名分叉）"
+    );
+}
+
 #[test]
 fn gossip_first_membership_keeps_the_declared_creator() {
     let conn = db();

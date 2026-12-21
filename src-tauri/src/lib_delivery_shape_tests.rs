@@ -1022,6 +1022,98 @@ fn group_snapshots_use_one_transaction_and_emit_only_after_success() {
     assert!(gossip.contains("Ok(outcome) if outcome.applied"));
 }
 
+/// 已接受签名 v2 状态后，旧版改名通道不得再覆盖群名（E2EE v2 群资料权威）。
+///
+/// 行为半边：`db::startup_safety_tests::legacy_group_key_snapshot_cannot_overwrite_a_signed_group_name`
+/// 真跑 legacy 快照；`legacy_group_rename_is_blocked_once_signed_state_is_accepted` 钉纯门控真值表。
+/// 这里钉接线与顺序（锚点缺失即 panic，防扫描型守卫空转）：
+/// - `handle_group_rename` 先严格读 `db::get_group_state_v2`（读失败 fail closed），
+///   经 `db::legacy_group_rename_allowed` 门控后才允许 `db::rename_group(` 与 UI 广播；
+/// - `apply_group_key_snapshot` 在 `got_group_name && is_owner` 时同样读签名状态，
+///   且门控必须早于 `upsert_group_in_tx` —— 它对 owner 也会写 name；
+/// - 拒绝分支留具名码 `GROUP_LEGACY_RENAME_REJECTED`，区分「已有签名状态」与「读失败」。
+#[test]
+fn legacy_rename_paths_are_gated_by_accepted_signed_group_state() {
+    let membership = include_str!("network/transport/group_membership.rs");
+    let rename = rust_fn_body(membership, "async fn handle_group_rename(");
+    let read_at = rename
+        .find("db::get_group_state_v2(&dbc, &group_id)")
+        .expect("handle_group_rename 没有严格读已接受的 v2 群状态 ⇒ 旧改名帧仍可覆盖签名群名");
+    let gate_at = rename
+        .find("db::legacy_group_rename_allowed(")
+        .expect("handle_group_rename 没有调用 legacy_group_rename_allowed 门控");
+    let write_at = rename
+        .find("db::rename_group(")
+        .expect("handle_group_rename 的改名锚点不见了 ⇒ 本判据需随实现更新");
+    let emit_at = rename
+        .find("state.app.emit(\"groups-updated\"")
+        .expect("handle_group_rename 的 UI 广播锚点不见了");
+    assert!(
+        read_at < gate_at && gate_at < write_at && gate_at < emit_at,
+        "v2 状态读取/门控必须先于 legacy 改名与广播（read {read_at} / gate {gate_at} / write {write_at} / emit {emit_at}）"
+    );
+    let before_write = &rename[..write_at];
+    assert!(
+        before_write.contains("code=GROUP_LEGACY_RENAME_REJECTED"),
+        "handle_group_rename 的拒绝分支必须留具名码 GROUP_LEGACY_RENAME_REJECTED"
+    );
+    assert!(
+        before_write.contains("reason=state_read_error")
+            && before_write.contains("reason=signed_state_accepted"),
+        "拒绝日志必须区分「已有签名状态」与「状态读取失败」两种原因"
+    );
+    let err_at = before_write
+        .find("Err(e) =>")
+        .expect("handle_group_rename 读 v2 状态失败那一臂不见了 ⇒ 状态损坏时可能继续改名");
+    assert!(
+        before_write[err_at..].contains("return;"),
+        "读 v2 状态失败必须 fail closed 直接返回，不得落到改名"
+    );
+
+    let db_groups = include_str!("db/groups.rs");
+    let snapshot = rust_fn_body(db_groups, "pub fn apply_group_key_snapshot(");
+    let snap_gate_at = snapshot
+        .find("legacy_group_rename_allowed(")
+        .expect("apply_group_key_snapshot 没有复用 legacy 改名门控 ⇒ 延迟 legacy 快照仍可改回群名");
+    let upsert_at = snapshot
+        .find("upsert_group_in_tx(")
+        .expect("apply_group_key_snapshot 的 upsert 锚点不见了");
+    assert!(
+        snap_gate_at < upsert_at,
+        "群名门控必须早于 upsert_group_in_tx（gate {snap_gate_at} / upsert {upsert_at}）：它会给 owner 写 name"
+    );
+    let snap_read_at = snapshot[..snap_gate_at]
+        .rfind("get_group_state_v2(&tx, group_id)")
+        .expect("apply_group_key_snapshot 必须在 upsert 前严格读已存 v2 状态");
+    assert!(
+        snapshot[snap_read_at..snap_gate_at].contains("map_err")
+            && snapshot[snap_read_at..snap_gate_at].contains('?'),
+        "v2 状态读出错必须让快照事务报错回滚（fail closed），不得当成 None"
+    );
+
+    // 同一不变量也在 legacy 群消息信封（`group_name`）路径上：它没有 got_group_name 字符，
+    // 但 owner 的群消息同样会经 `upsert_group_in_tx` 写 name，必须一并门控。
+    let gossip = rust_fn_body(db_groups, "pub fn apply_group_gossip_snapshot(");
+    let gossip_gate_at = gossip
+        .find("legacy_group_rename_allowed(")
+        .expect("apply_group_gossip_snapshot 没有复用 legacy 改名门控 ⇒ 延迟群消息仍可覆盖签名群名");
+    let gossip_upsert_at = gossip
+        .find("upsert_group_in_tx(")
+        .expect("apply_group_gossip_snapshot 的 upsert 锚点不见了");
+    assert!(
+        gossip_gate_at < gossip_upsert_at,
+        "legacy 群消息的群名门控必须早于 upsert_group_in_tx（gate {gossip_gate_at} / upsert {gossip_upsert_at}）"
+    );
+    let gossip_read_at = gossip[..gossip_gate_at]
+        .rfind("get_group_state_v2(&tx, group_id)")
+        .expect("apply_group_gossip_snapshot 必须在 upsert 前严格读已存 v2 状态");
+    assert!(
+        gossip[gossip_read_at..gossip_gate_at].contains("map_err")
+            && gossip[gossip_read_at..gossip_gate_at].contains('?'),
+        "legacy 群消息路径的 v2 状态读出错也必须让事务报错回滚（fail closed）"
+    );
+}
+
 /// E2EE v2 群状态帧（2026-12-18 接线）：路由归群族、先绑直接发送方、只经存储接受助手落库、
 /// 先核对本次 Hello 密钥；群表与快照由 DB 同事务更新，成功后在锁外广播。
 ///
