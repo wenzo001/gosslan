@@ -172,9 +172,11 @@
   ⚠️ 边界两句：① 这一轮**依赖兄弟仓**在默认相对路径（`../gosslan-relay-server`，可
   `GOSSLAN_RELAY_SERVER_DIR` 覆盖），找不到就红、不静默跳过；② 它判的是**本机取件与落库**，
   群机器人「代发进群」那一半不在这里（那要两个真实进程 + 群密钥，属群文件/群聊那一族）。
-- E2EE v2 多节点轮 123 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 105；本册自带起机/预置、
-  不走双实例公共步骤，实跑一轮是 105 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
-  13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条。`scripts/e2e/rounds/e2ee-v2.mjs` +
+- E2EE v2 多节点轮 138 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 120；本册自带起机/预置、
+  不走双实例公共步骤，实跑一轮是 120 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
+  13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条 + 22 长离线旧状态 9 条 + 20 失钥 6 条。其中 20 保留
+  1 条**严格失败**断言（gsv2 在而当前 `gk:` 缺失时 `group_v2_active` 仍为 true ⇒ 保护级别会报 `v2`，见下），
+  故实跑是 119 PASS / 1 FAIL；`scripts/e2e/rounds/e2ee-v2.mjs` +
   `scripts/e2e/e2ee-v2-fixtures.mjs`；`npm run test:e2e:e2ee-v2`，反向自证 `--round=e2ee-v2 --lie`
   只翻 01 的一条期望明文）。
   A=群主 / B=管理员 / C,D=普通成员，四个独立实例库/身份/队列：01 四端在线、A 签名的 v1 群状态经真实
@@ -216,6 +218,34 @@
   各恰一次。边界补充：12/13/23 的移除/轮换仍由夹具写 A 的落库结果（IPC 不可进程外驱动）；13 的 Q/Y
   是只有 `group_outbox` 行、无本机 messages 行的签名待发探针帧（由真实 B 进程 flush/重签 reseal，
   C 真实解密/去重/Ack）；历史同步是真实恢复路径，12/13 的断言不把历史同步恢复当作重复落库。
+  22 长离线成员收到多份旧状态：D 离线期间状态推进到 v4（AD/K223/epoch3/改名），B 停在被取代的 v2
+  （ABCD/K221）、C 停在 v3（ACD/K222）；D 回来后先只连 B 收到 v2、再只连 C 收到 v3（两份都已不是
+  当前），最后连 A 收到当前 v4（A/D 的 state 均逐字等于 v4 封套、K1/K2 退役、groups1/members2/
+  无 B/C 幽灵）。到 v4 后再让 B/C 重放 v2/v3：D 日志 `GROUP_STATE_V2_REJECTED` 各 ≥1，D 的
+  state/群钥/名册/系统提示/消息/未读与 v4 基线逐字不变；A 重连重投同一 v4 幂等；最后用 K223 发
+  m22 → A/D 各恰 1 行、outbox delivered、K222 解不开/K223 解得开。边界：v2/v3 是 A 签名的夹具
+  历史封套（B/C 只原样转发，不签发），v4 由真实 A 进程在 Hello 时发布；D 对旧状态是"严格递增
+  接受、当前之后重放才拒绝"（产品没有未来版本，不能要求 D 在 v4 到达前就丢弃 v2/v3）。
+  20 失钥（gsv2 在、当前 `gk:` 缺失）：非群主 B 删 `gk` 重启 → 真实 Hello 里 A 的 `GroupKeyGrant`
+  自动补回 K201（B 的 gsv2 仍 v1、active），A 用 K201 发 m20a 四端各 1 行；群主 A 删 `gk` 重启 →
+  日志 `GROUP_STATE_V2_PREPARE_FAILED … cannot roll back group epoch`、拒绝 B/C/D 的 legacy grant
+  （`GROUP_SYNC_REJECTED`），gsv2/gk-epoch/名册/群钥全部不变、不发布无钥状态、不降级；预置待发群
+  文件 T20 的 3 个 recipient 在 ≥6s 心跳重试后仍 pending、group_files 仍 pending、file_transfers
+  被启动恢复标 failed（`TRANSFER_INTERRUPTED_RECOVERED active→failed`），B/C/D 0 行/无 .part；
+  恢复：夹具复刻群主 `group_remove_member` 已提交事务（移除 D、K201→K202/epoch2、v2 ACD），真实
+  进程完成发布/验签/解封/移除通知，A/B/C 收敛 v2/K202/active、D 清库/floor2，A 用 K202 发 m20b
+  A/B/C 各 1 行（K201 解不开/K202 解得开）——不需要删库，但群主侧无就地恢复（需管理轮换/成员变更
+  或外部修 DB），且旧 `gfk` 用丢失的旧群钥封装，轮换后不可恢复（本场景未把旧 T20 当恢复目标）。
+  ⚠️ **严格失败断言**：`db::group_v2_active`（及 `v2Mirror`）不检查 `gk:` 是否存在；A 失钥现场
+  gsv2/名册/epoch/全员自证吻合、`gk=null`，判据仍 active=true ⇒ `get_group_protection_level` 会报
+  `"v2"`（不是 unknown/legacy）。验收要求"缺当前群钥不得假报 v2"，该断言保持失败以记录缺口，不
+  放宽成 legacy/unknown 期望。
+  ⛔ 仍未覆盖（本切片未实现，非通过）：14 大文件多分片 + 换钥 + 传输中断线/重启续传（`开始偏移>0`、
+  不整份重加密）；15 成员接收中被移除（已收 `.part` 不承诺、后续 0 chunk/0 行、余下成员 completed
+  或显式 failed）。原因：本切片 9 分钟 release 重编 + 20/22 调试已用尽时间盒；14/15 的流程已读通
+  （群文件走 `gfk` 逐 transfer 文件钥 + `GroupFileResume` 续传；换钥由真实 `GroupMemberLeft` 触发
+  `install_group_key_in_tx` 重封 `gfk`/outbox；移除中成员由 `cancel_departed_file_recipients` 取消
+  pending/sending 行；`delete_group` 清 DB 但不清盘上 `.part`），但未写进本轮、未运行。
 - 好友申请**真链路**（审计 A10，2026-10-31 深夜双实例实测；**与上面那一轮是两件事**，那一轮是数据库预置恢复）：
   两台隔离 HOME 各自真起（`/tmp/a10-a`=实例 97、`/tmp/a10-b`=实例 98），LAN 建链后**只走界面**——
   A：通讯录空态「添加好友」→ 模态自己扫到 B 那一行 → 按行内「加好友」（AX `hitCount=1 presses=1`）。
