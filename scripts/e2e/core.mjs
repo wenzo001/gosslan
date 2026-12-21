@@ -17,7 +17,10 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
-import { BOOT_LINE, bootBaseline, bootReady, countLog, readLogTail, selfcheckLogtail, stashLogs } from "../e2e-logtail.mjs";
+import {
+  BOOT_LINE, bootBaseline, bootLaunchPids, bootReady, countLog, crashLogOf, readLogTail,
+  selfcheckLogtail, stashLogs,
+} from "../e2e-logtail.mjs";
 import { captureShot, captureWindowShot, describeShotDir, screenBlockedReason, selfcheckShot } from "../e2e-shot.mjs";
 
 export const S = {
@@ -671,14 +674,57 @@ export function ed25519Priv(inst) {
 // ── 生命周期 ───────────────────────────────────────────────────────
 export const procs = new Map();
 export const bootBaseOf = new Map();
+/// 每个实例最近一次 launch 前 `gosslan-N-crash.log` 的字节基线：只认基线之后写下的
+/// `启动尝试 pid=`，用于发现「应用自己重启（看门狗/托盘 `restart::request_restart` 换 pid re-exec）」
+/// 后真正在跑的那个进程。没有它，stopOne/stopAll 只会杀 `procs` 里那个已经退出的旧 ChildProcess，
+/// 新进程变成孤儿；下一次 launch 撞 `PORT_IN_USE`，断言读到的还是旧进程/旧日志。
+/// 2026-12-21 run-…13-04-32 的 08 步实锤：B 在 05 步自重启成 pid 162664，stopOne 杀的是旧 pid，
+/// 新 B 起不来、转发日志不在当前 B 日志里 ⇒ fwdLogB=0（而 C 的 DB/日志都对，状态是真被旧 B 转发过去的）。
+const crashBaseOf = new Map();
+const launchedInsts = new Map();
 /// 本 harness **自己 spawn 过的** PID（退出即移除）。
 /// 残留检查只认这份名单，不再 `pgrep -f <BIN>`：那会与用户手开的同名实例混淆 ——
 /// 用户开着一个实例时，每轮 `stopAll()` 都会抛"清理后仍有实例活着"，把真正的泄漏淹掉。
 /// 口径同 e2e-dev.sh / t2 / t3 / t4：只收自己的 PID（闪退取证第 3 项）。
 const spawnedPids = new Set();
+const pidAlive = (pid) => {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+/// 本次 launch 之后该实例在 bootstrap 通道写过的 pid（首个是 harness spawn 的，后面是应用自重启的）。
+function pidsLaunchedSince(inst) {
+  return bootLaunchPids(inst.log, crashBaseOf.get(inst.n) ?? 0);
+}
+/// 该实例当前还活着的 pid：优先取 bootstrap 通道里最后写下的那个（应用可能已自重启），
+/// 并兼容"刚 spawn、还没写 `启动尝试`"的窗口（回退到 `procs` 里那个 ChildProcess 的 pid）。
+export function currentInstancePid(inst, fallbackPid = null) {
+  const pids = pidsLaunchedSince(inst);
+  for (let i = pids.length - 1; i >= 0; i--) if (pidAlive(pids[i])) return pids[i];
+  if (fallbackPid != null && pidAlive(fallbackPid)) return fallbackPid;
+  return null;
+}
+/// 杀掉「应用自重启后、`procs` 已经不掌握」的接替进程：来源只限本次 launch 基线之后的
+/// bootstrap `启动尝试 pid=`（不是旧档、不是别的实例）。等 pid 真消失才返回。
+async function reapRelaunched(inst, trackedPid = null) {
+  const extra = pidsLaunchedSince(inst).filter((pid) => pid !== trackedPid && pidAlive(pid));
+  for (const pid of extra) {
+    spawnedPids.add(pid);
+    try { process.kill(pid, "SIGTERM"); } catch { /* 刚退 */ }
+    for (let i = 0; i < 40 && pidAlive(pid); i++) await sleep(250);
+    if (pidAlive(pid)) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* 刚退 */ }
+      for (let i = 0; i < 40 && pidAlive(pid); i++) await sleep(250);
+    }
+    if (pidAlive(pid)) throw new Error(`实例 ${inst.label} 的应用自重启接替进程 pid=${pid} 杀不掉`);
+    spawnedPids.delete(pid);
+  }
+  return extra;
+}
 export function launch(inst, extraEnv = {}) {
   stashLogs(inst.log, RUN_DIR, `${inst.label}-${++S.stashSeq}`);
   bootBaseOf.set(inst.n, bootBaseline(inst.log, BOOT_LINE));
+  const crash = crashLogOf(inst.log);
+  crashBaseOf.set(inst.n, fs.existsSync(crash) ? fs.statSync(crash).size : 0);
+  launchedInsts.set(inst.n, inst);
   const out = fs.openSync(path.join(RUN_DIR, `instance-${inst.label}.stdout.log`), "a");
   let p;
   try {
@@ -716,6 +762,9 @@ export async function stopAll() {
     for (let i = 0; i < 40 && alive(); i++) await sleep(250);
     procs.delete(n);
   }
+  // 应用可能在两次 stop 之间自己重新拉起（re-exec）：`procs` 里那个 pid 已经退出时上面那圈
+  // 什么都不用做，真正在跑的是 bootstrap 通道里本次 launch 之后写下的新 pid —— 必须补杀。
+  for (const inst of launchedInsts.values()) await reapRelaunched(inst);
   // 残留必须是 0 —— 「没清理干净」本身就是失败，不许静默
   const left = procsLeft();
   if (left.length) throw new Error(`清理后仍有实例活着：${left.join(", ")}`);
@@ -729,18 +778,22 @@ export async function stopOne(inst) {
   const alive = () => {
     try { process.kill(p.pid, 0); return true; } catch { return false; }
   };
-  if (alive()) p.kill("SIGTERM");
-  await Promise.race([
-    new Promise((r) => p.once("exit", r)),
-    sleep(8000).then(() => { if (alive()) p.kill("SIGKILL"); }),
-  ]);
-  let gone = false;
-  for (let i = 0; i < 40 && !gone; i++) {
-    gone = !alive();
-    if (!gone) await sleep(250);
+  let gone = !alive();
+  if (!gone) {
+    p.kill("SIGTERM");
+    await Promise.race([
+      new Promise((r) => p.once("exit", r)),
+      sleep(8000).then(() => { if (alive()) p.kill("SIGKILL"); }),
+    ]);
+    for (let i = 0; i < 40 && !gone; i++) {
+      gone = !alive();
+      if (!gone) await sleep(250);
+    }
   }
   procs.delete(inst.n);
   if (!gone) throw new Error(`stopOne(${inst.label})：SIGTERM + SIGKILL 之后 pid ${p.pid} 还在`);
+  // 旧 ChildProcess 已退（应用自重启）时，补杀 bootstrap 通道里接替它的新 pid。
+  await reapRelaunched(inst, p.pid);
 }
 export function procsLeft() {
   const left = [];

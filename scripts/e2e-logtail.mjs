@@ -52,10 +52,14 @@ export function readLogTail(file, n = 400) {
   return `${tail(rolled)}\n${tail(cur)}`;
 }
 
+/** 某实例日志（当前档 + 轮转旧档，按时间顺序）的全部行。需要逐行归类（而不是数个数）的判据用这份全量。 */
+export function readLogLines(file) {
+  return `${readIfExists(rolledLog(file))}\n${readIfExists(file)}`.split("\n");
+}
+
 /** 数一条 needle 在「当前 + 旧档」里一共出现几次。两份档之间必须补换行，否则边界两行会黏成一行。 */
 export function countLog(file, needle) {
-  const all = `${readIfExists(rolledLog(file))}\n${readIfExists(file)}`;
-  return all.split("\n").filter((l) => l.includes(needle)).length;
+  return readLogLines(file).filter((l) => l.includes(needle)).length;
 }
 
 /**
@@ -71,10 +75,9 @@ export function countLog(file, needle) {
  * @param fields 必须**逐字相等**的 token 映射，如 `{ mentions: "1", targets: "none" }`
  */
 export function countLogFields(file, prefix, fields) {
-  const all = `${readIfExists(rolledLog(file))}\n${readIfExists(file)}`;
   const keys = Object.keys(fields);
   let n = 0;
-  for (const line of all.split("\n")) {
+  for (const line of readLogLines(file)) {
     if (!line.includes(prefix)) continue;
     const toks = new Map(
       Array.from(line.matchAll(/([a-z_]+)=(\S+)/g), (m) => [m[1], m[2]]),
@@ -181,6 +184,69 @@ export function bootReady(file, baseline, needle = BOOT_LINE) {
   return countLog(file, needle) > baseline;
 }
 
+/** bootstrap 的独立现场文件路径：`x.log` → `x-crash.log`（与 logging.rs 的 crash_file_in 同名同目录）。 */
+export function crashLogOf(file) {
+  return file.replace(/\.log$/, "-crash.log");
+}
+
+/**
+ * 本次进程（按 pid 归属）在 bootstrap 通道里已经走到的最后路标 —— 只用于等待时解释进度与超时归因。
+ *
+ * 为什么需要它：`BOOT_LINE` 在 `finish_boot` 里写，而它之前的 WebView2/主窗创建与
+ * `AppState::init` 都在同一启动段内；负载高的机器上这段实测能到 28s / 43s（2026-12-21 本轮现场，
+ * 见 `gosslan-N-crash.log` 的 `启动尝试`/`BOOT_WINDOW_BUILD_START`/`----- 启动`/`BOOT_WINDOW_READY`）。
+ * bootstrap 通道从 `Logger::new` 之前就开始落盘（`<stem>-crash.log`），所以等待方能在超时信息里
+ * 说清"卡在哪一步/是进程没了还是还在造窗口"，而不是只报一个超时。
+ *
+ * ⚠️ 这不是就绪判据：就绪仍只认 `bootReady`（`BOOT_LINE`）。这里只读来写诊断。
+ */
+export function bootPhase(file, pid = null) {
+  const lines = readIfExists(crashLogOf(file)).split("\n");
+  let start = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes("启动尝试")) continue;
+    if (pid == null || lines[i].includes(`pid=${pid}`)) { start = i; break; }
+  }
+  if (start < 0) return "bootstrap 无本次启动尝试";
+  let stage = "启动尝试已写（等事件循环）";
+  let at = "";
+  for (let i = start; i < lines.length; i++) {
+    const l = lines[i];
+    if (i > start && l.includes("启动尝试")) break; // 下一次启动的行不属于本 pid
+    const stamp = /@(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)/.exec(l)?.[1]
+      ?? /^----- 启动 (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)/.exec(l)?.[1] ?? "";
+    if (l.includes("BOOT_WINDOW_BUILD_START")) {
+      stage = "BOOT_WINDOW_BUILD_START（事件循环已起，等主窗/WebView2）"; at = stamp;
+    } else if (l.startsWith("----- 启动 ")) {
+      stage = "Logger 已建立（AppState::init 进行中）"; at = stamp;
+    } else if (l.includes("BOOT_WINDOW_READY")) {
+      stage = "BOOT_WINDOW_READY（等 boot 完成行）"; at = stamp;
+    }
+  }
+  return `${stage}${at ? ` @ ${at}` : ""}`;
+}
+
+/**
+ * 本次 launch 之后，该实例在 bootstrap 通道里写下的所有 `启动尝试 pid=`（按出现顺序去重）。
+ *
+ * 为什么收尾要读它：应用自己重启（`restart::request_restart` / 看门狗强制 re-exec）会
+ * spawn 一个新 pid 再退出旧 pid；harness `procs` 里那个 ChildProcess 随之失效，
+ * `stopOne/stopAll` 只知道旧 pid ⇒ 真正在跑的新进程杀不到、下一次 launch 撞 `PORT_IN_USE`。
+ * `baselineBytes` 是 launch 前 `crashLogOf(file)` 的字节数（文件不存在按 0）：
+ * 只认这份基线之后的行，避免把上一轮/上一次启动的 pid 当成本次。
+ */
+export function bootLaunchPids(file, baselineBytes = 0) {
+  let buf;
+  try { buf = fs.readFileSync(crashLogOf(file)); } catch { return []; }
+  const tail = buf.subarray(Math.max(0, Math.min(baselineBytes, buf.length))).toString("utf8");
+  const pids = [];
+  for (const m of tail.matchAll(/启动尝试[^\n]*?\bpid=(\d+)/g)) {
+    const pid = Number(m[1]);
+    if (!pids.includes(pid)) pids.push(pid);
+  }
+  return pids;
+}
+
 // ── 自证：判据本身必须能红，且反向不空转 ────────────────────────────
 // 夹具全在临时目录里造，不碰任何真实 appdata。
 const bootLine = () => `${BOOT_LINE}（设置/目录/局域网就绪）`;
@@ -279,6 +345,66 @@ export function selfcheckLogtail(tmpRoot = path.join(os.tmpdir(), `gosslan-logta
       fs.writeFileSync(cur, `${bootLine()}${bootLine()}\n`); // 同一行里塞两条（无换行分隔）
       ok("夹具⑤同一行内的两条只能算一条（按行判，不按 substring 判）",
         countLog(cur, BOOT_LINE) === 1, "1", String(countLog(cur, BOOT_LINE)));
+    }
+
+    // ⑥ bootstrap 进度归因（只写诊断，不替代 bootReady）：按 pid 找本次启动段；
+    //    跨过下一次 `启动尝试` 的行不能算到上一个 pid 头上；不存在的 pid 必须明说。
+    {
+      const dir = path.join(tmpRoot, "f");
+      fs.mkdirSync(dir, { recursive: true });
+      const cur = path.join(dir, "gosslan-1.log");
+      fs.writeFileSync(cur, "");
+      const crash = crashLogOf(cur);
+      const seg = (pid, extra = []) => [
+        `>>> 启动尝试：进程已起，logger 尚未建立（bootstrap 已绑定现场路径） pid=${pid}  @2026-01-01 00:00:01 版本 0`,
+        ...extra,
+      ].join("\n");
+      fs.writeFileSync(crash, `${seg(111, [">>> >>> code=BOOT_WINDOW_BUILD_START 事件循环启动  @2026-01-01 00:00:01"])}\n`);
+      ok("夹具⑥只到 BUILD_START 时必须说清在等主窗/WebView2",
+        bootPhase(cur, 111).includes("BOOT_WINDOW_BUILD_START"), "包含 BOOT_WINDOW_BUILD_START", bootPhase(cur, 111));
+      ok("夹具⑥bootstrap 行不是 boot 完成行（不能把诊断当就绪）",
+        bootReady(cur, 0, BOOT_LINE) === false, "false", String(bootReady(cur, 0, BOOT_LINE)));
+      fs.appendFileSync(crash, `${[
+        "----- 启动 2026-01-01 00:00:20 版本 0 · windows-x86_64 · release · 设备 [dev:test] · 运行 aa",
+        ">>> >>> code=BOOT_WINDOW_READY 主窗口与 WebView2 已创建  @2026-01-01 00:00:21 版本 0",
+      ].join("\n")}\n`);
+      ok("夹具⑥Logger/BOOT_WINDOW_READY 后进度必须前进到 READY",
+        bootPhase(cur, 111).includes("BOOT_WINDOW_READY"), "包含 BOOT_WINDOW_READY", bootPhase(cur, 111));
+      fs.appendFileSync(crash, `${seg(222, ["----- 启动 2026-01-01 00:00:30 版本 0 · 运行 bb"])}\n`);
+      ok("夹具⑥下一次启动的行不许算到上一个 pid 头上",
+        bootPhase(cur, 111).includes("BOOT_WINDOW_READY") && bootPhase(cur, 222).includes("Logger 已建立"),
+        "111=READY / 222=Logger 已建立", `111=${bootPhase(cur, 111)} / 222=${bootPhase(cur, 222)}`);
+      ok("夹具⑥未知 pid 必须明说没有本次启动尝试",
+        bootPhase(cur, 333).includes("无本次启动尝试"), "无本次启动尝试", bootPhase(cur, 333));
+    }
+
+    // ⑦ 应用自重启（看门狗 re-exec）后的 pid 归属：launch 基线之前的不算，之后的按顺序全收。
+    {
+      const dir = path.join(tmpRoot, "g");
+      fs.mkdirSync(dir, { recursive: true });
+      const cur = path.join(dir, "gosslan-2.log");
+      fs.writeFileSync(cur, "");
+      const crash = crashLogOf(cur);
+      const tryLine = (pid) => `>>> 启动尝试：进程已起，logger 尚未建立（bootstrap 已绑定现场路径） pid=${pid}  @2026-01-01 00:00:01 版本 0`;
+      fs.writeFileSync(crash, `${[
+        tryLine(111),
+        "----- 启动 2026-01-01 00:00:20 版本 0 · windows-x86_64 · release",
+      ].join("\n")}\n`);
+      const base = fs.statSync(crash).size;
+      fs.appendFileSync(crash, `${[
+        tryLine(222),
+        ">>> >>> code=RESTART_TIMEOUT 重启未在 3s 内完成（主线程可能卡住）⇒ 强制 re-exec",
+        tryLine(333),
+      ].join("\n")}\n`);
+      ok("夹具⑦launch 基线之前的 pid 不算本次",
+        JSON.stringify(bootLaunchPids(cur, base)) === JSON.stringify([222, 333]),
+        "[222,333]", JSON.stringify(bootLaunchPids(cur, base)));
+      ok("夹具⑦从文件头读时能看到全部启动 pid",
+        JSON.stringify(bootLaunchPids(cur, 0)) === JSON.stringify([111, 222, 333]),
+        "[111,222,333]", JSON.stringify(bootLaunchPids(cur, 0)));
+      ok("夹具⑦没有 bootstrap 文件时返回空、不抛错",
+        bootLaunchPids(path.join(dir, "nope.log"), 0).length === 0,
+        "[]", JSON.stringify(bootLaunchPids(path.join(dir, "nope.log"), 0)));
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

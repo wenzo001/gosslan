@@ -35,10 +35,12 @@ import { spawnSync } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import {
   APPDATA, BIN, ROOT, RUN_DIR, S, TCP_BASE, assertions, bootBaseOf, buildGroupEnvelope,
-  check, ed25519Priv, launch, moveFile, noteId, nowMs, openDb, procs, readIdentity, runStep,
+  check, currentInstancePid, ed25519Priv, launch, moveFile, noteId, nowMs, openDb, procs, readIdentity, runStep,
   seed, sleep, step, steps, stopAll, stopOne, tcpOpen, waitFor,
 } from "../core.mjs";
-import { BOOT_LINE, bootReady, countLog, countLogFields, readLogTail } from "../../e2e-logtail.mjs";
+import {
+  BOOT_LINE, bootPhase, bootReady, countLog, countLogFields, readLogLines, readLogTail,
+} from "../../e2e-logtail.mjs";
 import {
   buildOwnerGroupState, readNodeCrypto, signMemberAttestation, verifyGroupStateEnvelope,
   selfCheckV2Fixtures,
@@ -513,6 +515,53 @@ function sha256Hex(s) {
   return createHash("sha256").update(s, "utf8").digest("hex");
 }
 
+/// 某一端日志里“提到某条 msg”的每一行到底说明了什么 —— 行为判据用的逐行归类。
+///
+/// ⚠️ 为什么不能写 `reason=no_plaintext 的行数 === 提到该 msg 的行数`：
+///   · 拒绝类日志各自走 `log_throttled(…, 5_000)`（`network/transport/gossip.rs:239/935/978`），
+///     窗口内只落一行；
+///   · 负载下同一条消息会被重试多次：第一次解密失败留 1 条 no_plaintext，后续重试留下
+///     GOSSIP_DUPLICATE / GOSSIP_MESH_DROP（同样各自节流）+ 可能 1 条 duplicate_not_consumable；
+///   · 实测 run-…12-47-02 的 C 日志对 m5 共 4 行：no_plaintext=1、DUPLICATE=1、MESH_DROP=1、
+///     duplicate_not_consumable=1，而 C 的库 0 行 / 无 K2 / 无明文 —— 产品行为完全正确。
+/// ⇒ 判据只问行为：提到该 msg 的行只能是“本机不消费/放行补发重入”的拒绝痕迹；
+///   任何解密落库（`群消息@输入`）、持久化确认（`GOSSIP_DUPLICATE_ACK`）或没见过的行都要判红。
+///   提到几次、哪条被节流掉，都不影响这个结论。
+function refusalLogAudit(inst, msgId) {
+  const lines = readLogLines(inst.log).filter((l) => l.includes(msgId));
+  const refusalRe = [
+    /已放行补发重入 msg=\S+ reason=(?:no_plaintext|duplicate_not_consumable)\b/,
+    /code=GOSSIP_MESH_DROP\b.*msg=\S+.*本机不消费/,
+    /code=GOSSIP_DUPLICATE\b.*msg=\S+.*本机不消费/,
+  ];
+  const positiveRe = [
+    new RegExp(`群消息@输入 msg=${msgId}\\b`),
+    /code=GOSSIP_DUPLICATE_ACK\b/,
+  ];
+  const refusal = [];
+  const positive = [];
+  const other = [];
+  for (const line of lines) {
+    if (refusalRe.some((re) => re.test(line))) refusal.push(line);
+    else if (positiveRe.some((re) => re.test(line))) positive.push(line);
+    else other.push(line);
+  }
+  return { total: lines.length, refusal: refusal.length, positive, other };
+}
+
+/// 「这一端当前库 + WAL/SHM 里有没有出现过这段文本」的字节级检查。
+/// 证明“从未持有/落过”这类安全事实（新群钥 K2/K4、m5/m6 明文都是本轮新造的随机材料）：
+/// 只看逻辑行不够（删过的行还可能留在页/WAL 里）；字节里都没有，才谈得上没拿到过。
+function rawStorageHas(inst, text) {
+  const needle = Buffer.from(text, "utf8");
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try {
+      if (fs.readFileSync(inst.db + suffix).includes(needle)) return true;
+    } catch { /* 文件不存在 / -shm 尚未生成 */ }
+  }
+  return false;
+}
+
 /// 群 Gossip（legacy 线格式）载荷的对称解密：payload = base64(nonce12 || ct || tag16)，无 AAD。
 /// 仅用于验收里证明"旧群钥真的解不开轮换后的密文"，不是产品路径。
 function openGroupPayload(keyRaw, payloadB64) {
@@ -590,9 +639,41 @@ async function waitOutboxClear(inst, msgId, peerId, timeout = 60_000) {
   }, timeout, `${inst.label} 的 group_outbox msg=${msgId.slice(0, 12)}… peer=${peerId} 被 Ack 收尾`);
 }
 
+/// boot 完成行的等待上限（只等**这一次 launch 的进程**写出 `AppState::init 完成`）。
+///
+/// 证据（2026-12-21 本轮现场，`gosslan-N-crash.log` 的 bootstrap 通道）：
+///   · 03 步 A 重启：`启动尝试` 12:47:26 → `BOOT_WINDOW_READY`/boot 行 12:47:54 = 28s；
+///   · 02 步 A 重启（run-…12-45-28）：`启动尝试` 12:45:46 → `BOOT_WINDOW_READY` 12:46:29 = 43s；
+///   · 02 步 A 重启（run-…12-44-01）：pid=177428 12:44:17 起停在 `BOOT_WINDOW_BUILD_START`，
+///     旧预算（TCP 60s 之后再等 boot 行 30s）耗尽时它还没写出 boot 行；被先前报告当成
+///     “A 已有 boot 行”的那份 `instance-A-12.stashed-…log` 是它 launch 之前那次启动的 stash。
+/// 所以这里改成：**直接轮询本次启动的 boot 行**，不再把主窗/WebView2 创建（在 `finish_boot`
+/// 之前）塞进 30s；给了有界预算 120s ≈ 实测最慢完成值 43s 的 2.8 倍。进程若在写出 boot 行前
+/// 退出则立刻判红（不白等），超时/失败信息带上 bootstrap 最后路标与应用日志尾。
+const BOOT_MARKER_BUDGET_MS = 120_000;
+
 async function bootWait(inst, prefix = "") {
+  const initialPid = procs.get(inst.n)?.pid ?? null;
+  let noPidSince = 0;
+  try {
+    await waitFor(() => {
+      if (bootReady(inst.log, bootBaseOf.get(inst.n), BOOT_LINE)) return true;
+      // 看门狗自愈可能触发应用 re-exec（换 pid 继续启动，bootstrap 通道写新的 `启动尝试 pid=`）：
+      // 这里要认"接替 pid 还活着"，不能因为最初 spawn 的 pid 退出就误判；连续 2s 都没有活 pid 才判早退。
+      const livePid = currentInstancePid(inst, initialPid);
+      if (livePid != null) { noPidSince = 0; return false; }
+      if (!noPidSince) noPidSince = nowMs();
+      if (nowMs() - noPidSince >= 2000) {
+        throw new Error(`${prefix}${inst.label} 进程在打出 boot 完成行前已退出（launch pid=${initialPid}，2s 内无接替进程）`);
+      }
+      return false;
+    }, BOOT_MARKER_BUDGET_MS, `${prefix}${inst.label} 打出 boot 完成行（bounded ${BOOT_MARKER_BUDGET_MS}ms）`);
+  } catch (e) {
+    const livePid = currentInstancePid(inst, initialPid);
+    throw new Error(`${e.message}；pid=${livePid ?? initialPid}；bootstrap 最后路标：${bootPhase(inst.log, livePid)}；应用日志尾=${JSON.stringify(readLogTail(inst.log, 6))}`);
+  }
+  // 应用在 `finish_boot` 里先同步写 boot 行、再异步拉起网络（lib.rs:499 → 668），所以 boot 行本应在 TCP 之前。
   await waitFor(() => tcpOpen(inst.port), 60_000, `${prefix}${inst.label} TCP ${inst.port} 可连`);
-  await waitFor(() => bootReady(inst.log, bootBaseOf.get(inst.n), BOOT_LINE), 30_000, `${prefix}${inst.label} 打出 boot 完成行`);
 }
 
 // ── 备份/还原与诊断 ─────────────────────────────────────────────────────────
@@ -1064,15 +1145,21 @@ async function scenario03() {
   await waitMsgOn(NODES.D, m5.msgId, m5.content, 60_000, "03 轮换后 B→A/D");
   await sleep(1500);
   const cRowsM5 = rowsOf(NODES.C, m5.msgId);
-  const cLogTail = readLogTail(NODES.C.log, 4000);
-  const cSawNoPlain = countLogFields(NODES.C.log, `已放行补发重入 msg=${m5.msgId}`, { reason: "no_plaintext" });
-  const cSawAny = countLog(NODES.C.log, m5.msgId);
-  check("03 轮换后新消息（K2）在 A/B/D 各恰一行；C 即使经转发收到密文也解不开（日志 reason=no_plaintext）、库里无该行、无明文",
-    rowsOf(NODES.A, m5.msgId).length === 1 && rowsOf(NODES.D, m5.msgId).length === 1
-      && rowsOf(NODES.B, m5.msgId).length === 1 && rowsOf(NODES.A, m5.msgId)[0].content === m5.content
-      && cRowsM5.length === 0 && cSawNoPlain === cSawAny && !cLogTail.includes(m5.content),
-    "A/B/D 各 1 行；C 0 行 / 凡看到该 msg 必是 no_plaintext / 无明文",
-    JSON.stringify({ A: rowsOf(NODES.A, m5.msgId).length, B: rowsOf(NODES.B, m5.msgId).length, D: rowsOf(NODES.D, m5.msgId).length, C: cRowsM5.length, cSawAny, cNoPlain: cSawNoPlain, cHasPlain: cLogTail.includes(m5.content) }));
+  const cSnap = snap(NODES.C, G1);
+  const cLogText = readLogLines(NODES.C.log).join("\n");
+  const cAudit = refusalLogAudit(NODES.C, m5.msgId);
+  const cNoPlain = countLogFields(NODES.C.log, `已放行补发重入 msg=${m5.msgId}`, { reason: "no_plaintext" });
+  const cHasPlain = cLogText.includes(m5.content) || rawStorageHas(NODES.C, m5.content);
+  const cHasK2 = cSnap.gk !== null || rawStorageHas(NODES.C, k2b64) || retiredMarker(NODES.C, G1, k2Raw) || cLogText.includes(k2b64);
+  const abdM5 = ["A", "B", "D"].map((l) => rowsOf(NODES[l], m5.msgId));
+  const abdM5Ok = abdM5.every((rows) => rows.length === 1
+    && rows[0].content === m5.content && rows[0].sender_id === ctx.crypto.B.deviceId);
+  check("03 轮换后新消息（K2）在 A/B/D 各恰一行（明文/sender=B）；C 库与全表 0 行、当前/存储/退役/日志均无 K2、日志与存储均无明文，且日志中关于 m5 的每一行都只是拒绝/未消费痕迹（无解密落库「群消息@输入」、无 GOSSIP_DUPLICATE_ACK）",
+    abdM5Ok && cRowsM5.length === 0 && cSnap.msgs.length === 0
+      && !cHasK2 && !cHasPlain
+      && cAudit.positive.length === 0 && cAudit.other.length === 0,
+    "A/B/D 各 1 行（明文/sender=B）；C 0 行且全表空 / 无 K2（gk=null、DB+WAL、退役、日志均无）/ 无明文（日志与库+WAL）/ 凡提到该 msg 的日志行都是拒绝/未消费",
+    JSON.stringify({ A: abdM5[0].length, B: abdM5[1].length, D: abdM5[2].length, C: cRowsM5.length, cMsgs: cSnap.msgs.length, cGk: cSnap.gk, cHasK2, cK2Retired: retiredMarker(NODES.C, G1, k2Raw), cSawAny: cAudit.total, cNoPlain, cRefusal: cAudit.refusal, cPositive: cAudit.positive.length, cOther: cAudit.other.length, cOtherSample: cAudit.other.slice(0, 2).map((x) => x.slice(0, 160)), cHasPlain, cPlainInStorage: rawStorageHas(NODES.C, m5.content) }));
   check("03 轮换生效的密码学自证：旧群钥 K1 解不开 m5 的密文，新群钥 K2 解得开且明文一致（C 手里只有 K1/无钥）",
     openGroupPayload(ctx.keys.g1v1, m5.payloadB64) === null
       && JSON.parse(openGroupPayload(Buffer.from(a.gk, "base64"), m5.payloadB64) ?? "null")?.content === m5.content
@@ -1203,16 +1290,23 @@ async function scenario04() {
   await waitMsgOn(NODES.C, m6.msgId, m6.content, 60_000, "04 移除后 B→A/C");
   await sleep(1500);
   const dRowsM6 = rowsOf(NODES.D, m6.msgId);
-  const dLog = readLogTail(NODES.D.log, 4000);
-  const dSawNoPlain = countLogFields(NODES.D.log, `已放行补发重入 msg=${m6.msgId}`, { reason: "no_plaintext" });
-  const dSawAny = countLog(NODES.D.log, m6.msgId);
-  check("04 移除后的新消息（K4）在 A/B/C 各恰一行；D 即使经转发收到密文也解不开（no_plaintext）、库无该行、无 K4、无明文",
-    rowsOf(NODES.A, m6.msgId).length === 1 && rowsOf(NODES.C, m6.msgId).length === 1
-      && rowsOf(NODES.B, m6.msgId).length === 1 && rowsOf(NODES.A, m6.msgId)[0].content === m6.content
-      && dRowsM6.length === 0 && snap(NODES.D, G2).gk === null
-      && dSawNoPlain === dSawAny && !dLog.includes(m6.content),
-    "A/B/C 各 1 行；D 0 行 / 无 K4 / 凡看到该 msg 必是 no_plaintext / 无明文",
-    JSON.stringify({ A: rowsOf(NODES.A, m6.msgId).length, B: rowsOf(NODES.B, m6.msgId).length, C: rowsOf(NODES.C, m6.msgId).length, D: dRowsM6.length, Dgk: snap(NODES.D, G2).gk, dSawAny, dNoPlain: dSawNoPlain, dHasPlain: dLog.includes(m6.content) }));
+  const dSnap = snap(NODES.D, G2);
+  const dLogText = readLogLines(NODES.D.log).join("\n");
+  const dAudit = refusalLogAudit(NODES.D, m6.msgId);
+  const dNoPlain = countLogFields(NODES.D.log, `已放行补发重入 msg=${m6.msgId}`, { reason: "no_plaintext" });
+  const dHasPlain = dLogText.includes(m6.content) || rawStorageHas(NODES.D, m6.content);
+  const k4b64 = ctx.keys.g2k2.toString("base64");
+  const dHasK4 = dSnap.gk !== null || rawStorageHas(NODES.D, k4b64)
+    || retiredMarker(NODES.D, G2, ctx.keys.g2k2) || dLogText.includes(k4b64);
+  const abcM6 = ["A", "B", "C"].map((l) => rowsOf(NODES[l], m6.msgId));
+  const abcM6Ok = abcM6.every((rows) => rows.length === 1
+    && rows[0].content === m6.content && rows[0].sender_id === ctx.crypto.B.deviceId);
+  check("04 移除后的新消息（K4）在 A/B/C 各恰一行（明文/sender=B）；D 库与全表 0 行、当前/存储/退役/日志均无 K4、日志与存储均无明文，且日志中关于 m6 的每一行都只是拒绝/未消费痕迹（无解密落库「群消息@输入」、无 GOSSIP_DUPLICATE_ACK）",
+    abcM6Ok && dRowsM6.length === 0 && dSnap.msgs.length === 0
+      && !dHasK4 && !dHasPlain
+      && dAudit.positive.length === 0 && dAudit.other.length === 0,
+    "A/B/C 各 1 行（明文/sender=B）；D 0 行且全表空 / 无 K4（gk=null、DB+WAL、退役、日志均无）/ 无明文（日志与库+WAL）/ 凡提到该 msg 的日志行都是拒绝/未消费",
+    JSON.stringify({ A: abcM6[0].length, B: abcM6[1].length, C: abcM6[2].length, D: dRowsM6.length, dMsgs: dSnap.msgs.length, dGk: dSnap.gk, dFloor: dSnap.floor, dHasK4, dK4Retired: retiredMarker(NODES.D, G2, ctx.keys.g2k2), dSawAny: dAudit.total, dNoPlain, dRefusal: dAudit.refusal, dPositive: dAudit.positive.length, dOther: dAudit.other.length, dOtherSample: dAudit.other.slice(0, 2).map((x) => x.slice(0, 160)), dHasPlain, dPlainInStorage: rawStorageHas(NODES.D, m6.content) }));
   check("04 轮换生效的密码学自证：旧群钥 K3 解不开 m6 的密文，新群钥 K4 解得开且明文一致（D 的 K3 已退役/无 K4）",
     openGroupPayload(ctx.keys.g2k1, m6.payloadB64) === null
       && JSON.parse(openGroupPayload(ctx.keys.g2k2, m6.payloadB64) ?? "null")?.content === m6.content

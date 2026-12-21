@@ -51,7 +51,7 @@ const NEGATIVE = process.argv.includes("--negative");
   const fails = selfcheckLogtail();
   if (process.argv.includes("--logtail-selfcheck")) {
     for (const f of fails) console.error(`  ❌ ${f}`);
-    console.log(fails.length ? `✗ 日志判据自证红 ${fails.length} 条` : "✅ 日志判据自证 5 格全部成立");
+    console.log(fails.length ? `✗ 日志判据自证红 ${fails.length} 条` : "✅ 日志判据自证 7 格全部成立");
     process.exit(fails.length ? 1 : 0);
   }
   if (fails.length) throw new Error(`日志判据自证不成立，先修判据再跑轮：\n  ${fails.join("\n  ")}`);
