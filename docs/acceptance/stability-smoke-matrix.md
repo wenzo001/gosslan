@@ -172,6 +172,18 @@
   ⚠️ 边界两句：① 这一轮**依赖兄弟仓**在默认相对路径（`../gosslan-relay-server`，可
   `GOSSLAN_RELAY_SERVER_DIR` 覆盖），找不到就红、不静默跳过；② 它判的是**本机取件与落库**，
   群机器人「代发进群」那一半不在这里（那要两个真实进程 + 群密钥，属群文件/群聊那一族）。
+- E2EE v2 多节点轮 56 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 38；本册自带走机/预置、
+  不走双实例公共步骤，实跑一轮是 38 条。`scripts/e2e/rounds/e2ee-v2.mjs` + `scripts/e2e/e2ee-v2-fixtures.mjs`；
+  `npm run test:e2e:e2ee-v2`，反向自证 `--round=e2ee-v2 --lie` 只翻 01 的一条期望明文）。
+  A=群主 / B=管理员 / C,D=普通成员，四个独立实例库/身份/队列：01 四端在线、A 签名的 v1 群状态经真实
+  `GroupStateV2` 投递并被 B/C/D 验签解封（名册/creator/管理员/key_epoch/`v2att`/`group_v2_active`
+  镜像逐端断言）+ A、C 各发一条群消息四端各恰一行 + GroupAck 回收队列；02 群主离线时 B/C/D 互发落库、
+  给 A 的行留 pending、A 重启后补齐且不重复；03 普通成员 C 在群主离线时退群（本地删除用夹具表达）、
+  B/D 名册先降级非 active，A 回来后收到 C 的 `GroupMemberLeft` → 移除 C、K1→K2、epoch 2、发布
+  state_version=2，B/D 接受后恢复 active，C 无群无钥且解不开新消息；04 D 离线时被移除并轮换
+  （夹具写 A 侧提交结果与 `gsv2-left-pending:D`），D 回来经 A 的 Hello 臂重投签名移除状态 →
+  真删库、`gsv2-floor=2`、无 K4，重启 A 后幂等重投仍不复活。⚠️ 群创建/加人/踢人/退群的 Tauri IPC
+  命令本体不可进程外驱动（夹具写其结果，与现有 harness 同边界）；群文件重封/撤销、管理员 UI 未覆盖。
 - 好友申请**真链路**（审计 A10，2026-10-31 深夜双实例实测；**与上面那一轮是两件事**，那一轮是数据库预置恢复）：
   两台隔离 HOME 各自真起（`/tmp/a10-a`=实例 97、`/tmp/a10-b`=实例 98），LAN 建链后**只走界面**——
   A：通讯录空态「添加好友」→ 模态自己扫到 B 那一行 → 按行内「加好友」（AX `hitCount=1 presses=1`）。

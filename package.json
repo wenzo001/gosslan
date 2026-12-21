@@ -108,6 +108,8 @@
     "test:e2e:friendreq-selfproof": "node scripts/e2e-multi-instance.mjs --round=friendreq-lie",
     "test:e2e:bot": "node scripts/e2e-multi-instance.mjs --round=bot",
     "test:e2e:bot-selfproof": "node scripts/e2e-multi-instance.mjs --round=bot-lie",
+    "test:e2e:e2ee-v2": "node scripts/e2e-multi-instance.mjs --round=e2ee-v2",
+    "test:e2e:e2ee-v2-selfproof": "node scripts/e2e-multi-instance.mjs --round=e2ee-v2 --lie",
     "test:e2e:lanoff-selfproof": "node scripts/e2e-multi-instance.mjs --round=lanoff-lie",
     "test:e2e:task-selfproof": "node scripts/e2e-multi-instance.mjs --round=task-lie",
     "selfproof:check": "node scripts/check-selfproof-baseline.mjs",

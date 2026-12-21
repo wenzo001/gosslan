@@ -441,6 +441,16 @@ if (!fs.existsSync(BIN)) {
   }
 }
 
+// E2EE v2 **四节点**验收轮：A/B/C/D 各自独立库/身份/队列，自带四实例生命周期、备份/还原与报告。
+// 默认轮那套 A/B 预置与 L-A/L-B 步骤不适用于四节点 ⇒ 在注册它们之前分流并退出。
+// 边界与场景说明见 scripts/e2e/rounds/e2ee-v2.mjs 文件头（群创建/踢人/退群的 IPC 命令本体不在
+// 进程外可驱动面内，夹具用停机 SQLite 表达其结果；签名状态/轮换/移除通知/消息投递由真进程完成）。
+if (ROUND === "e2ee-v2") {
+  const { runE2eeV2MultiNode } = await import("./e2e/rounds/e2ee-v2.mjs");
+  process.exitCode = await runE2eeV2MultiNode();
+  process.exit(process.exitCode ?? 0);
+}
+
 
 
 /** 停机时写库：WAL 要先 checkpoint 再关，否则 -wal 里的内容下一次启动才被吸收（本项目实测口径）。 */

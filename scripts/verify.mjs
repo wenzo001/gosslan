@@ -1193,6 +1193,21 @@ if (groupFlag === "local") {
       cmd: NODE_EXE,
       args: ["scripts/e2e-multi-instance.mjs", "--round=bot"],
     },
+    {
+      group: "local",
+      name: "E2EE v2 四节点验收：群主离线 / 成员退群 / 离线移除后回来的签名状态与消息收敛",
+      why:
+        `A=群主 / B=管理员 / C,D=普通成员，四个各自独立库/身份/队列的真实进程；判四端名册/creator/`
+        + `state_version/群钥 epoch、群消息恰一次与 Ack 回收、群主离线时其余成员续聊与重启补发、`
+        + `成员离线退群后群主回来经 legacy GroupKey/GroupMemberLeft 收敛到 v2 并轮换、`
+        + `离线成员被移除后回来收到签名移除状态清库且解不开新消息。`
+        + `⚠️ 群创建/加人/踢人/退群是 Tauri IPC 命令，进程外无入口 ⇒ 动作本体用停机 SQLite 夹具表达`
+        + `（与既有 harness 同一道边界）；签名状态验签/解封、轮换、移除通知补投、消息投递由真进程完成。`
+        + `文件族未覆盖。${LOCAL_ONLY_WHY}`,
+      cwd: ROOT,
+      cmd: NODE_EXE,
+      args: ["scripts/e2e-multi-instance.mjs", "--round=e2ee-v2"],
+    },
   );
 } else if (!groupFlag) {
   // 不跑也要说出来 —— 一片绿暗示"全跑过了"正是这套门禁最反对的样子。

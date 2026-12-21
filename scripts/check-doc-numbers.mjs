@@ -213,6 +213,10 @@ GFILE: "群文件轮",
   // 而 `bots.rs` 那 13 条只覆盖纯函数与 DB 往返 ⇒ 登记不能省，否则这一轮的断言数
   // 永远不会被对账，也就没人会发现它哪天被静默移出门禁。
   BOT: "机器人轮",
+  // `--round=e2ee-v2`（四节点业务验收）：A=群主 / B=管理员 / C,D=成员，各自独立库与身份。
+  // 群创建/踢人/退群的 IPC 命令本体不在进程外可驱动面内（夹具用停机 SQLite 表达落库结果）；
+  // 判的是真进程上的签名状态投递、轮换、离线移除通知补投与消息恰一次/不可解密。
+  EETWO: "E2EE v2 多节点轮",
 };
 function harnessAsserts() {
   const src = fs.readFileSync(path.join(ROOT, HARNESS), "utf8");
