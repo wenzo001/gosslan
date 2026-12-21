@@ -131,6 +131,36 @@ async fn handle_group_creator_changed(
     if from == state.device_id {
         return; // 本机发起的转让，本地已更新
     }
+    // 整群仍完整处于 v2（已接受签名状态与当前群行/群钥/全员自证一致）时，旧版
+    // `GroupCreatorChanged` 不得再改本地 creator：v2 群主转让只认群主签名的
+    // `GroupStateV2`（含旧主签发、写明新 creator 的转让状态，由群状态接收路径应用，
+    // 不经过本函数）。混合/降级群回退 legacy，下面「当前创建者发起且新群主是成员」
+    // 的旧规则照常生效；读库/验签失败同样拒绝（fail closed），宁可不改，也不能绕过
+    // 仍在生效的签名状态。
+    {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        match db::group_v2_active(&dbc, &group_id, &state.device_id) {
+            Ok(false) => {}
+            Ok(true) => {
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_LEGACY_CREATOR_CHANGE_REJECTED group={group_id} from={from} reason=v2_active"
+                    ),
+                );
+                return;
+            }
+            Err(e) => {
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_LEGACY_CREATOR_CHANGE_REJECTED group={group_id} from={from} reason=state_read_error err={e}"
+                    ),
+                );
+                return;
+            }
+        }
+    }
     let ok = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
         match db::get_group(&dbc, &group_id) {

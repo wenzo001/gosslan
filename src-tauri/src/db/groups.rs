@@ -603,6 +603,17 @@ pub fn apply_group_key_snapshot(
     let known = get_group_checked(&tx, group_id)?;
     let first_membership = known.is_none();
     let reject = GroupSnapshotOutcome { applied: false, first_membership };
+    // 整群仍完整处于 v2（已接受签名状态仍与当前群行/群钥/名册一致，且每个当前成员都有
+    // 可验证的 v2 自证）时，不带签名 grant 的 legacy `GroupKey` 快照不再拥有任何写权限：
+    // 旧端或延迟重发的 owner 快照不得再改群钥、成员/管理员名册、群名或时钟，这些只由
+    // 群主签名的 `GroupStateV2` 驱动。混合/降级群或无签名状态的群整体回退 legacy，
+    // 旧行为照常（无 grant 的群主快照仍可同步群钥/名册/群名）；读库/验签失败直接让
+    // 事务报错回滚（fail closed），不得当成 legacy 放行。
+    let v2_active = group_v2_active(&tx, group_id, receiver_id)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if v2_active && grant.is_none() {
+        return Ok(reject);
+    }
     if let Some(key) = group_key_b64 {
         if get_setting_checked(&tx, &retired_key_slot(group_id, key))?.is_some() {
             return Ok(reject);
@@ -614,25 +625,20 @@ pub fn apply_group_key_snapshot(
     let left = departed_owner(&tx, group_id)?;
     let current_key = get_setting_checked(&tx, &format!("gk:{group_id}"))?;
     let mut confirm = false;
-    let mut v2_active = None;
     if let Some(proof) = grant {
         let Some(key) = group_key_b64 else { return Ok(reject) };
         let creator = known.as_ref().map_or(sender_id, |g| g.creator.as_str());
         if proof.creator != creator || proof.key_epoch == 0 || Some(proof.invitation) < seen {
             return Ok(reject);
         }
-        // 只有整群仍完整处于 v2（名册/群钥/全员证明都与已接受状态一致）时，legacy signed
-        // GroupKeyGrant 才只认群主本人签发：管理员即使仍在本机管理员名单里、即使只是重发
-        // 同一把群钥（原 epoch 检查对同钥重发会放行），也不得再借快照改成员名册/管理员/
-        // 群名或安装密钥。任一当前成员缺证明，或签名状态已与当前群/群钥不一致 ⇒ 整群
-        // 回退 legacy，管理员 grant 按旧规则照常生效。严格读取 `gsv2:`：读库/解析失败
-        // 直接让事务报错回滚（fail closed），不得当成 legacy 放行。
-        let active = group_v2_active(&tx, group_id, receiver_id)
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        v2_active = Some(active);
+        // 上面的早退已保证这里若 v2 激活则一定带 grant；整群仍完整处于 v2 时，legacy
+        // signed GroupKeyGrant 只认群主本人签发：管理员即使仍在本机管理员名单里、即使只是
+        // 重发同一把群钥（原 epoch 检查对同钥重发会放行），也不得再借快照改成员名册/
+        // 管理员/群名或安装密钥。任一当前成员缺证明，或签名状态已与当前群/群钥不一致
+        // ⇒ 整群回退 legacy，管理员 grant 按旧规则照常生效。
         // v2 激活时 `group_v2_active` 已要求 `state.creator == groups.creator == creator`，
         // 所以 `sender_id == creator` 与原先「本地 creator 且签名 creator 都是发送者」等价。
-        if active && sender_id != creator {
+        if v2_active && sender_id != creator {
             return Ok(reject);
         }
         // 所有发送者（含群主）共用同一套 epoch/key 连续性规则：已安装密钥的
@@ -641,7 +647,7 @@ pub fn apply_group_key_snapshot(
         let legacy_epoch = group_key_epoch(&tx, group_id)?;
         // v2 激活时 `group_v2_active` 已要求 `state.key_epoch == legacy_epoch`，故签名水位
         // 就是 legacy_epoch；未激活（混合/降级）时不得再按签名状态 epoch 抬高水位。
-        let v2_epoch = if active { legacy_epoch } else { 0 };
+        let v2_epoch = if v2_active { legacy_epoch } else { 0 };
         let current_epoch = legacy_epoch.max(v2_epoch);
         if current_key.as_deref() != Some(key)
             && (proof.key_epoch < current_epoch
@@ -701,18 +707,11 @@ pub fn apply_group_key_snapshot(
     let is_owner = known
         .as_ref()
         .map_or(true, |group| group.creator == sender_id);
-    // 只有整群仍完整处于 v2 时，legacy GroupKey 快照才不得改群名；混合/降级群回退 legacy，
-    // 旧群主快照仍可改名。注意 `upsert_group_in_tx` 对 owner 也会写 name（`groups.creator =
-    // excluded.creator`），所以必须在 upsert 之前就决定要写入的群名，不能只在后面跳过
-    // `rename_group_in_tx`。读库/解析失败直接让事务报错回滚（fail closed），不得当成 legacy。
-    let v2_active = match v2_active {
-        Some(active) => active,
-        None if got_group_name && is_owner => {
-            group_v2_active(&tx, group_id, receiver_id)
-                .map_err(|_| rusqlite::Error::InvalidQuery)?
-        }
-        None => false,
-    };
+    // `v2_active` 已在函数开头严格判定：激活且无 grant 的快照早退，带 grant 的快照保留
+    // 原有 v2 守卫。只有整群仍完整处于 v2 时群名才不得被群主快照覆盖；混合/降级群回退
+    // legacy，旧群主快照仍可改名。注意 `upsert_group_in_tx` 对 owner 也会写 name
+    // （`groups.creator = excluded.creator`），所以必须在 upsert 之前就决定要写入的群名，
+    // 不能只在后面跳过 `rename_group_in_tx`。
     let allow_legacy_name = legacy_group_rename_allowed(v2_active);
     let snapshot_name = if allow_legacy_name {
         display_name
@@ -759,6 +758,16 @@ pub fn apply_group_gossip_snapshot(
     let tx = conn.unchecked_transaction()?;
     let known = get_group_checked(&tx, group_id)?;
     let first_membership = known.is_none();
+    // 整群仍完整处于 v2（已接受签名状态仍与当前群行/群钥/名册一致，且每个当前成员都有
+    // 可验证的 v2 自证）时，legacy 群消息信封里的成员表、群名与 creator 声明都不再采信：
+    // 快照整笔拒绝、零写入，名册/群资料只由签名 `GroupStateV2` 驱动（否则任何持群钥成员
+    // 都能借群消息注入名册/creator）。混合/降级群与无签名状态群回退 legacy，原有
+    // manager/owner 规则照常；读库/验签失败直接让事务报错回滚（fail closed）。
+    let v2_active = group_v2_active(&tx, group_id, me)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if v2_active {
+        return Ok(GroupSnapshotOutcome { applied: false, first_membership });
+    }
     if departed_owner(&tx, group_id)?.is_some() {
         return Ok(GroupSnapshotOutcome { applied: false, first_membership });
     }
@@ -789,23 +798,12 @@ pub fn apply_group_gossip_snapshot(
         .map_or(sender_id == declared_creator, |group| {
             group.creator == sender_id
         });
-    // 与 legacy GroupKey 快照同一口径：只有整群仍完整处于 v2 时，群消息信封里的
-    // `group_name` 才不能借 `upsert_group_in_tx`（对 owner 会写 name）覆盖签名群名；
-    // 混合/降级群回退 legacy，旧群主消息仍可改名。只改群名来源，成员表/创建者逻辑保持
-    // 原样；名字本来就没变时不读库，避免每条群消息都验一遍状态。
-    let name_would_change = is_owner
-        && known
-            .as_ref()
-            .map_or(true, |group| group.name != display_name);
-    let v2_active = if name_would_change {
-        group_v2_active(&tx, group_id, me).map_err(|_| rusqlite::Error::InvalidQuery)?
-    } else {
-        false
-    };
-    let allow_legacy_name = legacy_group_rename_allowed(v2_active);
+    // 与 legacy GroupKey 快照同一口径：整群完整处于 v2 时上面的早退已整笔拒绝群消息信封，
+    // 走到这里一定是 legacy/混合群，owner 的 `group_name` 照旧可经 `upsert_group_in_tx`
+    // 改名；非群主仍保留本地已有群名。
     let effective_name = known
         .as_ref()
-        .filter(|_| !is_owner || !allow_legacy_name)
+        .filter(|_| !is_owner)
         .map(|group| group.name.as_str())
         .unwrap_or(display_name);
     let effective_creator = if known.is_some() && !is_owner {
