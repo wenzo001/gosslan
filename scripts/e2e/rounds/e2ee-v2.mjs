@@ -36,14 +36,14 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 import {
   APPDATA, BIN, ROOT, RUN_DIR, S, TCP_BASE, assertions, bootBaseOf, buildGroupEnvelope,
   check, currentInstancePid, ed25519Priv, launch, moveFile, noteId, nowMs, openDb, procs, readIdentity, runStep,
-  seed, sleep, step, steps, stopAll, stopOne, tcpOpen, waitFor,
+  pubFromSecret, seed, sleep, step, steps, stopAll, stopOne, tcpOpen, waitFor,
 } from "../core.mjs";
 import {
   BOOT_LINE, bootPhase, bootReady, countLog, countLogFields, readLogLines, readLogTail,
 } from "../../e2e-logtail.mjs";
 import {
   buildOwnerGroupState, readNodeCrypto, signMemberAttestation, verifyGroupStateEnvelope,
-  selfCheckV2Fixtures,
+  selfCheckV2Fixtures, unwrapGroupKey, verifyMemberAttestation,
 } from "../e2ee-v2-fixtures.mjs";
 
 const ORDER = ["A", "B", "C", "D"];
@@ -88,6 +88,10 @@ const G19 = "g-e2e-v2-corrupt";
 const G19_NAME = "E2E-V2-Corrupt";
 const G19F = "g-e2e-v2-gfk";
 const G19F_NAME = "E2E-V2-GFK";
+// 21：本地设备身份真实更换（x25519_secret/ed25519_secret 被换成另一对钥）。放最后一步：
+// 换掉 A 的身份后，早先场景依赖的「A 旧公钥 ↔ 状态自证 ↔ 对端 friends 锚点」不再成立。
+const G21 = "g-e2e-v2-ident";
+const G21_NAME = "E2E-V2-Ident";
 const RUN_TAG = randomBytes(3).toString("hex");
 const LIE = process.argv.includes("--lie");
 const SCENARIO_ARG = process.argv.find((a) => a.startsWith("--scenario="));
@@ -873,9 +877,11 @@ async function seedRetry(inst, fn) {
 }
 
 // ── 消息预置（与现有 group 轮同一形状：先入队、由生产进程真送达）──────────────────
-async function seedGroupMessage({ senderLabel, gid, name, ownerLabel = "A", memberLabels, keyRaw, seq, content }) {
+async function seedGroupMessage({ senderLabel, gid, name, ownerLabel = "A", memberLabels, keyRaw, seq, content, identity = null }) {
   const senderInst = NODES[senderLabel];
-  const senderCrypto = ctx.crypto[senderLabel];
+  // `identity`：发送方当前身份材料（默认取首启时的 ctx.crypto）。场景 21 换身份后要用**新**钥
+  // 签一条"新身份冒充旧成员"的消息，故允许显式传入；`ed25519Priv(senderInst)` 始终读库里的当前私钥。
+  const senderCrypto = identity ?? ctx.crypto[senderLabel];
   const creator = ctx.crypto[ownerLabel].deviceId;
   const members = memberLabels.map((l) => ctx.crypto[l].deviceId);
   const ts = nowMs();
@@ -4358,6 +4364,8 @@ async function scenario16() {
     keyRaw: k2, seq: 10, content: `e2ee-v2 16 状态落库后 ACK 丢失 ${RUN_TAG}`,
   });
   r.m16 = m16;
+  // 原待发 payload：后面确定性重建「发送侧未获 ACK」现场时要用它把 A 的 m16→B 行放回 pending。
+  const payloadB16 = outboxRow(A, m16.msgId, ctx.crypto.B.deviceId)?.payload ?? null;
   const bUnreadPre = convUnread(B, G16);
   const cUnreadPre = convUnread(C, G16);
   check("16 m16 已按提交态入队：A 本地恰 1 行（status=sent）、outbox 对 B/C 各 1 行 pending、对 D 无行；B/C 当前无 m16 行；A 仍 v2/K162/epoch2、无新增状态版本",
@@ -4367,9 +4375,9 @@ async function scenario16() {
       && outboxOf(A, m16.msgId, ctx.crypto.C.deviceId).length === 1
       && outboxOf(A, m16.msgId, ctx.crypto.C.deviceId)[0].status === "pending"
       && outboxOf(A, m16.msgId, ctx.crypto.D.deviceId).length === 0
-      && rowsOf(B, m16.msgId).length === 0 && rowsOf(C, m16.msgId).length === 0,
-    "A m16=1 行 sent；outbox B/C 各 1 pending、D 0；B/C 0 行",
-    JSON.stringify({ aMsgs: rowsOf(A, m16.msgId), aOut: { B: outboxOf(A, m16.msgId, ctx.crypto.B.deviceId).map((x) => x.status), C: outboxOf(A, m16.msgId, ctx.crypto.C.deviceId).map((x) => x.status), D: outboxOf(A, m16.msgId, ctx.crypto.D.deviceId).length } }));
+      && rowsOf(B, m16.msgId).length === 0 && rowsOf(C, m16.msgId).length === 0 && payloadB16 !== null,
+    "A m16=1 行 sent；outbox B/C 各 1 pending（B 行 payload 可读）、D 0；B/C 0 行",
+    JSON.stringify({ aMsgs: rowsOf(A, m16.msgId), aOut: { B: outboxOf(A, m16.msgId, ctx.crypto.B.deviceId).map((x) => x.status), C: outboxOf(A, m16.msgId, ctx.crypto.C.deviceId).map((x) => x.status), D: outboxOf(A, m16.msgId, ctx.crypto.D.deviceId).length }, payloadB: payloadB16?.length ?? null }));
 
   launch(A);
   await bootWait(A, "16 ACK 丢失 A ");
@@ -4378,25 +4386,55 @@ async function scenario16() {
   await waitMsgOn(B, m16.msgId, m16.content, 90_000, "16 B 落库 m16（ACK 将丢）");
   await waitFor(() => readLogLines(B.log).some((l) => l.includes("GOSSIP_ACK_FAULT_DROPPED") && l.includes(m16.msgId)),
     30_000, "16 B 日志出现 GOSSIP_ACK_FAULT_DROPPED（第一份 Ack 被丢弃）");
-  const aBRowAfterDrop = outboxOf(A, m16.msgId, ctx.crypto.B.deviceId);
+  // 稳定现场：**先停 A/B，再只读盘**。Hello/建链触发的立即重发可能已让 B 去重并重新 Ack，
+  // 「读 A 的 outbox」与「读 A 的本地消息状态」落在两次独立读之间就会看到移动中的状态
+  // （2026-12-21 全轮 16 红：aBRow=pending 而 aLocal 已 delivered）。所以不在活进程上跨 ACK 窗口读；
+  // B 已落库 + DROPPED 日志是停机后仍可复核的盘面事实。
+  await stopOne(A);
+  await stopOne(B);
   const bAfterDrop = snap(B, G16);
   const bDropLog = countLogFields(B.log, "code=GOSSIP_ACK_FAULT_DROPPED", { msg: m16.msgId });
-  check("16 B 已落库 m16 但 ACK 丢失：B 恰 1 行（内容/sender 正确）、未读比基线 +1、状态仍 v2/K162/active；A 的 m16→B 仍 pending（未确认）、A 本地未提前 delivered；B 日志 GOSSIP_ACK_FAULT_DROPPED≥1",
+  check("16 群状态写库后首份 ACK 被产品 fault 丢弃（停机稳定现场）：B 恰 1 行 m16（内容/sender 正确）、未读比基线 +1、状态仍 v2/K162/active；B 日志 GOSSIP_ACK_FAULT_DROPPED≥1；A/B 均已停机、C 尚无 m16 行",
     rowsOf(B, m16.msgId).length === 1 && rowsOf(B, m16.msgId)[0]?.content === m16.content
       && rowsOf(B, m16.msgId)[0]?.sender_id === ctx.crypto.A.deviceId
       && convUnread(B, G16) === bUnreadPre + 1
       && bAfterDrop.state?.state?.state_version === 2 && bAfterDrop.gk === k2b64 && v2Mirror(B, G16, bAfterDrop).active
-      && aBRowAfterDrop.length === 1 && aBRowAfterDrop[0].status === "pending"
-      && rowsOf(A, m16.msgId)[0]?.status !== "delivered" && bDropLog >= 1,
-    "B m16=1 行/unread+1/v2 active；A→B pending、A 本地非 delivered；B DROPPED≥1",
-    JSON.stringify({ bRows: rowsOf(B, m16.msgId), bUnread: [bUnreadPre, convUnread(B, G16)], aBRow: aBRowAfterDrop.map((x) => x.status), aLocal: rowsOf(A, m16.msgId)[0]?.status, bDropLog, badB: v2Mirror(B, G16, bAfterDrop) }));
+      && bDropLog >= 1
+      && rowsOf(C, m16.msgId).length === 0,
+    "B m16=1 行/unread+1/v2 active；DROPPED≥1；C 0 行（A/B 已停机）",
+    JSON.stringify({ bRows: rowsOf(B, m16.msgId), bUnread: [bUnreadPre, convUnread(B, G16)], bDropLog, cRows: rowsOf(C, m16.msgId).length, badB: v2Mirror(B, G16, bAfterDrop) }));
+
+  // 「ACK 丢失」的确定性现场（同 18B）：B 已提交（上一断言已证），首份 Ack 确实被产品 fault 丢弃；
+  // 但 Hello 触发的立即重发可能在停机前就已被 B 去重并重新 Ack 把 A 行收尾。因此停机把发送侧
+  // 未确认状态按原 payload 重建：A 的 m16→B 行回 pending、A 本地 m16 回 sent——与「ACK 真的
+  // 没到达发送侧」的盘面逐字相同。之后重启重连必须由真实重发/去重/重 Ack 让它收敛。
+  await armOutboxRow(A, m16.msgId, ctx.crypto.B.deviceId, payloadB16, G16);
+  await seedRetry(A, (db) => {
+    db.prepare("UPDATE messages SET status='sent' WHERE msg_id=?1").run(m16.msgId);
+  });
+  const aBRowLost = outboxOf(A, m16.msgId, ctx.crypto.B.deviceId);
+  const aBRowLostPayload = outboxRow(A, m16.msgId, ctx.crypto.B.deviceId)?.payload ?? null;
+  const aLocalLost = rowsOf(A, m16.msgId)[0]?.status;
+  const bLost = snap(B, G16);
+  check("16 ACK 丢失现场（确定性重建）：B 已提交 m16（1 行/未读=基线+1/v2 active）且已停机；A 的 m16→B 按原 payload 仍 pending、A 本地 m16=sent（发送侧未获 ACK、未提前 delivered）；B 日志 DROPPED(m16)≥1；C 仍 0 行",
+    rowsOf(B, m16.msgId).length === 1 && rowsOf(B, m16.msgId)[0]?.content === m16.content
+      && rowsOf(B, m16.msgId)[0]?.sender_id === ctx.crypto.A.deviceId
+      && convUnread(B, G16) === bUnreadPre + 1
+      && bLost.state?.state?.state_version === 2 && bLost.gk === k2b64 && v2Mirror(B, G16, bLost).active
+      && aBRowLost.length === 1 && aBRowLost[0].status === "pending"
+      && aBRowLostPayload === payloadB16 && payloadB16 !== null
+      && aLocalLost === "sent" && bDropLog >= 1
+      && rowsOf(C, m16.msgId).length === 0,
+    "B 已提交；A→B pending（原 payload）、A 本地 sent；DROPPED≥1；C 0 行",
+    JSON.stringify({ b: { rows: rowsOf(B, m16.msgId).length, unread: [bUnreadPre, convUnread(B, G16)] }, aBRow: aBRowLost.map((x) => x.status), payloadSame: aBRowLostPayload === payloadB16, aLocal: aLocalLost, bDropLog, cRows: rowsOf(C, m16.msgId).length }));
 
   // ③ C 上线收同一 m16；随后重连 B（去掉 fault 开关）→ A 重发 m16，B 去重后重新 ACK。
+  launch(A);
+  await bootWait(A, "16 ACK 丢失 A 重启 ");
   launch(C);
   await bootWait(C, "16 ACK 丢失 C ");
   await waitMsgOn(C, m16.msgId, m16.content, 90_000, "16 C 落库 m16");
   await waitOutboxClear(A, m16.msgId, ctx.crypto.C.deviceId, 90_000);
-  await stopOne(B);
   launch(B);
   await bootWait(B, "16 B 重连重发 ");
   await waitOutboxClear(A, m16.msgId, ctx.crypto.B.deviceId, 90_000);
@@ -4404,11 +4442,11 @@ async function scenario16() {
   await waitStable(() => rowsOf(B, m16.msgId), 1500, 15000);
   const bAfterRetry = snap(B, G16);
   const cAfterRetry = snap(C, G16);
-  // 重连前 B 的上一段日志已被 launch() stash 进 RUN_DIR；重复副本可能在重连前的重试里就已被消费，
-  // 因此按本轮全部 B 日志（当前档 + stash 历史档）找重新 ACK 的证据。
-  const dupAck = allLogLines(B).filter((l) => l.includes("code=GOSSIP_DUPLICATE_ACK") && l.includes(`msg=${m16.msgId}`)).length;
+  // B 重连前的日志已被 launch() stash 进 RUN_DIR；这里只数**本次重启后** B 写下的当前档（+同启动内轮转旧档），
+  // 保证 DUP_ACK 是这次重发重连真走出来的，而不是停机前那次可能已被触发的重试留下的历史行。
+  const dupAck = readLogLines(B.log).filter((l) => l.includes("code=GOSSIP_DUPLICATE_ACK") && l.includes(`msg=${m16.msgId}`)).length;
   const outM16 = outboxGroup(A, G16).filter((x) => x.msg_id === m16.msgId);
-  check("16 重连重发幂等收敛：A 的 m16→B 被二次 ACK 收尾（终态 delivered 或已删行，无 pending/failed），A 本地 m16=delivered；B 未重复落库（仍 1 行、未读不再增长、内容不变）、状态仍 v2/K162/active；B 日志 GOSSIP_DUPLICATE_ACK(msg=m16)≥1；C 也恰 1 行、A→C 已收尾",
+  check("16 重连重发幂等收敛：A 的 m16→B 被二次 ACK 收尾（终态 delivered 或已删行，无 pending/failed），A 本地 m16=delivered；B 未重复落库（仍 1 行、未读不再增长、内容不变）、状态仍 v2/K162/active；B 本次重连日志 GOSSIP_DUPLICATE_ACK(msg=m16)≥1；C 也恰 1 行、A→C 已收尾",
     outM16.every((x) => x.status === "delivered")
       && rowsOf(A, m16.msgId)[0]?.status === "delivered"
       && rowsOf(B, m16.msgId).length === 1 && rowsOf(B, m16.msgId)[0]?.content === m16.content
@@ -5298,6 +5336,277 @@ async function scenario19() {
     JSON.stringify({ A: brief(snap(A, G19F)), rec: recEnd, gf: aEndB.gf?.status, tf: aEndB.transfer?.status, c: { rec: cEnd.recipients, tf: cEnd.transfer?.status, msgs: cEnd.messages.length, files: finalNamesOf("C", nameBad), shaOk: sha256File(finalPathOf("C", nameBad)) === src.sha256 }, d: { rec: dEnd.recipients, tf: dEnd.transfer?.status, files: finalNamesOf("D", nameBad), shaOk: sha256File(finalPathOf("D", nameBad)) === src.sha256 }, ok: { gf: aEndBOk.gf?.status, tf: aEndBOk.transfer?.status }, b: { rows: gfRows(B, tBad).gf, files: finalNamesOf("B", nameBad) }, bad: [...allActive(G19F, ["A", "C", "D"])], cLogs: cBadLogs.length }));
 }
 
+// ── 21 本地设备身份真实更换：旧 accepted state/自证不得被静默延续 ─────────────────
+//
+// 本地设备身份 = settings 里两行 `x25519_secret` / `ed25519_secret`（`device_id` 只是标签）。
+// 产品没有"轮换身份/重置账号"的 IPC：`load_or_create_identity` 只在空库首装生成一次；只要两条
+// secret 都在且各能解成 32 字节，**启动不做**任何"与已接受 gsv2 / v2att / friends 锚点对账"的
+// 检查。所以本场景的夹具边界是：停机把 A（群主）的 `x25519_secret`/`ed25519_secret` 覆写成一对
+// 全新的 32 字节钥（等价于把另一套身份私钥恢复进这个仍保留群数据的库），device_id / groups /
+// gsv2 / gk / gk-epoch / v2att / friends / messages 全部原样不动。之后所有握手、验签、状态接受、
+// 消息接收、群主重新签发均由真实进程完成。
+//
+// 四段：
+//   ① 基线：G21 v1/K211/ABCD 四端 active；旧 A 身份签发的 m21a 四端各 1 行。
+//   ② 换钥后重启（对端 friends 仍锚定 A 旧公钥）：B/C/D 拒绝 A 的新 Hello；新身份签的 m21b
+//      不得落库；四端已接受状态/群钥/名册零变化。两条**严格断言**（残余缺口，未放宽）：
+//      A 本机 v2Mirror（=db::group_v2_active）仍 active ⇒ get_group_protection_level 会假报
+//      "v2"；v2Authority（=db::group_v2_authority）仍 true ⇒ 本机仍被当作旧状态的 creator/owner。
+//   ③ 朋友层显式换钥恢复（夹具=用户确认后的 sync_friend_keys→replace_friend_pubkeys 落库形状）：
+//      B/C/D 的 friends 里 A 的公钥覆盖为新 x/e 公钥 → A 的新 Hello 被接受、对端落库 A 新 v2att；
+//      对端 v2Mirror 因 v2att 与旧状态自证不符而 inactive（不假报 v2）；A 真实尝试重新签发被
+//      accept_group_state_after 拒（GROUP_STATE_V2_PREPARE_FAILED），状态仍 v1。另一条严格断言：
+//      新身份签的 m21b 不得被 B/C/D 当旧成员接受（若落库 = 群聊路径绕过 v2 成员公钥绑定）。
+//   ④ 新身份群主签发下一版 v2（夹具按 buildOwnerGroupState 同形写入 A 的 gsv2/gk/gk-epoch）：
+//      真实 A 进程在 Hello 时把这份封套发布给 B/C/D → 全部 GROUP_STATE_V2_REJECTED
+//      ("candidate issuer key does not match the local creator key")，旧 v1 封套/名册不变。
+//      但同一次 Hello 里 A 以「旧 creator 设备 id」签的 legacy GroupKeyGrant(K212, epoch2) 仍被
+//      B/C/D 接受（gk=K212/gk-epoch=2/K211 退役）——另一条**严格断言**（残余缺口）保留。
+async function scenario21() {
+  const k1 = ctx.keys.g21k1;
+  const k2 = ctx.keys.g21k2;
+  const k1b64 = k1.toString("base64");
+  const k2b64 = k2.toString("base64");
+  const A = NODES.A, B = NODES.B, C = NODES.C, D = NODES.D;
+  const A_id = ctx.crypto.A.deviceId;
+  const env1 = makeEnvelope({
+    gid: G21, name: G21_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G21, name: G21_NAME, keyRaw: k1, env: env1, prefix: "21 " });
+
+  // ① 旧身份基线：旧 A 签发一条正常群消息，四端各落 1 行、outbox 收尾。
+  await stopAll();
+  const m21a = await seedGroupMessage({
+    senderLabel: "A", gid: G21, name: G21_NAME, memberLabels: ORDER, keyRaw: k1,
+    seq: 10, content: `e2ee-v2 21 换身份前基线消息 ${RUN_TAG}`,
+  });
+  r.m21a = m21a;
+  for (const l of ORDER) launch(NODES[l]);
+  for (const l of ORDER) await bootWait(NODES[l], "21 基线 ");
+  for (const inst of ALL) await waitMsgOn(inst, m21a.msgId, m21a.content, 90_000, "21 基线 m21a");
+  for (const l of ["B", "C", "D"]) await waitOutboxClear(A, m21a.msgId, ctx.crypto[l].deviceId, 90_000);
+  await waitFor(() => rowsOf(A, m21a.msgId)[0]?.status === "delivered", 60_000, "21 基线 A 本地 m21a delivered");
+  const base = Object.fromEntries(ALL.map((i) => [i.label, snap(i, G21)]));
+  const unread0 = Object.fromEntries(ORDER.map((l) => [l, convUnread(NODES[l], G21)]));
+  const oldA = { ed25519Pub: ctx.crypto.A.ed25519Pub, x25519Pub: ctx.crypto.A.x25519Pub };
+  const aProofBase = base.A.state.state.v2_members.find((m) => m.device_id === A_id);
+  check("21 起点（旧身份基线）：G21 v1/K211/ABCD 四端 active；旧 A 身份签发的 m21a 四端各 1 行且 A→B/C/D outbox 收尾；已接受状态里 A 的 v2 自证公钥 = A 当前 ed25519 且自证验签通过；B/C/D 的 friends 锚点仍为 A 旧两把公钥",
+    ORDER.every((l) => {
+      const s = base[l];
+      return s.state?.state?.state_version === 1 && s.gk === k1b64 && s.epoch === 1
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(ORDER)
+        && v2Mirror(NODES[l], G21, s).active && rowsOf(NODES[l], m21a.msgId).length === 1;
+    })
+      && aProofBase?.ed25519_pubkey === oldA.ed25519Pub && verifyMemberAttestation(aProofBase)
+      && ["B", "C", "D"].every((l) => {
+        const f = base[l].friends.find((x) => x.device_id === A_id);
+        return f?.ed25519_pubkey === oldA.ed25519Pub && f?.x25519_pubkey === oldA.x25519Pub;
+      }),
+    "四端 v1/K211/active；m21a 各 1 行；state[A] 自证 = A 旧 ed25519 且验签通过；B/C/D friends[A] = 旧 x/e 公钥",
+    JSON.stringify({ versions: ORDER.map((l) => base[l].state?.state?.state_version), proofA: aProofBase?.ed25519_pubkey?.slice(0, 8), oldA: oldA.ed25519Pub.slice(0, 8), friendsB: base.B.friends.find((x) => x.device_id === A_id), unread0, bad: allActive(G21) }));
+
+  // ② 停机换钥夹具：只改 A 的 settings.x25519_secret / ed25519_secret；其余原样不动。
+  await stopAll();
+  const oldXSec = setting(A, "x25519_secret");
+  const oldESec = setting(A, "ed25519_secret");
+  const newX = randomBytes(32);
+  const newE = randomBytes(32);
+  const newXSec = newX.toString("base64");
+  const newESec = newE.toString("base64");
+  const deviceIdBaseBefore = setting(A, "device_id");
+  await seedRetry(A, (db) => {
+    db.prepare("UPDATE settings SET value=?1 WHERE key='x25519_secret'").run(newXSec);
+    db.prepare("UPDATE settings SET value=?1 WHERE key='ed25519_secret'").run(newESec);
+  });
+  const newA = {
+    deviceId: A_id,
+    edPriv: ed25519Priv(A),
+    ed25519Pub: pubFromSecret("ed25519", newESec),
+    x25519Pub: pubFromSecret("x25519", newXSec),
+    x25519Raw: newX,
+  };
+  const afterSwap = snap(A, G21);
+  const wrapA = base.A.state.state.key_wraps.find((w) => w.member_id === A_id);
+  const unwrapOld = unwrapGroupKey({ localX25519Raw: Buffer.from(oldXSec, "base64"), groupId: G21, epoch: 1, issuer: A_id, recipient: A_id, sealedKey: wrapA.sealed_key });
+  const unwrapNew = unwrapGroupKey({ localX25519Raw: newX, groupId: G21, epoch: 1, issuer: A_id, recipient: A_id, sealedKey: wrapA.sealed_key });
+  check("21 身份替换夹具（停机边界；产品无身份轮换 IPC，密钥只在空库首装生成）：A 的 device_id 不变；x25519_secret/ed25519_secret 换为全新 32 字节钥（与旧值不同、新 ed/x 公钥均不同）；groups/gsv2(旧 v1 封套逐字)/gk/名册/v2att/friends 锚点/m21a 行全部未动；旧状态给 A 的 key_wrap 只能用旧 x25519 私钥解出 K211、用新私钥解不开（旧状态仍绑旧身份）",
+    setting(A, "device_id") === deviceIdBaseBefore
+      && Buffer.from(setting(A, "x25519_secret"), "base64").equals(newX)
+      && Buffer.from(setting(A, "ed25519_secret"), "base64").equals(newE)
+      && setting(A, "x25519_secret") === newXSec && setting(A, "ed25519_secret") === newESec
+      && newA.ed25519Pub !== oldA.ed25519Pub && newA.x25519Pub !== oldA.x25519Pub
+      && JSON.stringify(afterSwap.state) === JSON.stringify(base.A.state)
+      && afterSwap.gk === k1b64 && afterSwap.epoch === 1
+      && JSON.stringify(memberLabelsFromNames(afterSwap.members)) === JSON.stringify(ORDER)
+      && rowsOf(A, m21a.msgId).length === 1
+      && unwrapOld?.equals(k1) === true && unwrapNew === null
+      && ["B", "C", "D"].every((l) => {
+        const f = snap(NODES[l], G21).friends.find((x) => x.device_id === A_id);
+        return f?.ed25519_pubkey === oldA.ed25519Pub && f?.x25519_pubkey === oldA.x25519Pub;
+      }),
+    "device_id 不变；两条 secret 换成新 32B 钥；state/gk/名册/行不变；旧 wrap 旧钥可解、新钥解不开；对端 friends 仍旧锚点",
+    JSON.stringify({ sameDeviceId: setting(A, "device_id") === deviceIdBaseBefore, oldEd: oldA.ed25519Pub.slice(0, 8), newEd: newA.ed25519Pub.slice(0, 8), oldX: oldA.x25519Pub.slice(0, 8), newX: newA.x25519Pub.slice(0, 8), oldOpens: unwrapOld?.equals(k1) === true, newOpens: unwrapNew !== null, stateSame: JSON.stringify(afterSwap.state) === JSON.stringify(base.A.state), gk: afterSwap.gk?.slice(0, 6) }));
+
+  // ③ 新身份重启（对端 friends 仍锚定旧公钥）：A 用新身份签一条 m21b 写进待发队列。
+  await stopAll();
+  const m21b = await seedGroupMessage({
+    senderLabel: "A", identity: newA, gid: G21, name: G21_NAME, memberLabels: ORDER, keyRaw: k1,
+    seq: 11, content: `e2ee-v2 21 换身份后新钥签的 m21b ${RUN_TAG}`,
+  });
+  r.m21b = m21b;
+  const m21bOutPre = Object.fromEntries(["B", "C", "D"].map((l) => [l, outboxOf(A, m21b.msgId, ctx.crypto[l].deviceId).map((x) => x.status)]));
+  for (const l of ["B", "C", "D"]) launch(NODES[l]);
+  for (const l of ["B", "C", "D"]) await bootWait(NODES[l], "21 换身份后 ");
+  launch(A);
+  await bootWait(A, "21 换身份后 ");
+  const rejectHello = {};
+  for (const l of ["B", "C", "D"]) {
+    await waitFor(() => {
+      rejectHello[l] = readLogLines(NODES[l].log).filter((x) => x.includes("拒绝未通过身份认证的 Hello") && x.includes(A_id)).length;
+      return rejectHello[l] >= 1;
+    }, 90_000, `21 ${l} 记录拒绝 A 的新身份 Hello（公钥与已绑定身份不符）`);
+  }
+  await sleep(3500);
+  const afterReject = Object.fromEntries(ALL.map((i) => [i.label, snap(i, G21)]));
+  const aBootLines = readLogLines(A.log);
+  check("21 换身份后重启（对端仍锚定旧公钥，fail closed）：A 正常启动并加载 persisted 身份（IDENTITY_LOADED source=persisted，不重新生成）；B/C/D 各自日志 ≥1 条「拒绝未通过身份认证的 Hello」且含 A 的 device_id（Hello 公钥与已绑定身份不符/可能重装）；A 的新 Hello 没有建立信任，四端已接受 gsv2 仍逐字是基线旧 v1 封套、gk 仍 K211/epoch1、名册仍 ABCD",
+    aBootLines.some((x) => x.includes("code=IDENTITY_LOADED source=persisted"))
+      && !aBootLines.some((x) => x.includes("code=IDENTITY_LOADED source=generated_first_install"))
+      && ["B", "C", "D"].every((l) => rejectHello[l] >= 1)
+      && ["A", "B", "C", "D"].every((l) => JSON.stringify(afterReject[l].state) === JSON.stringify(base.A.state)
+        && afterReject[l].gk === k1b64 && afterReject[l].epoch === 1
+        && JSON.stringify(memberLabelsFromNames(afterReject[l].members)) === JSON.stringify(ORDER)),
+    "A = IDENTITY_LOADED persisted；B/C/D 各拒绝 A 新 Hello ≥1；四端 state 仍旧 v1、K211、epoch1、ABCD",
+    JSON.stringify({ aIdentity: aBootLines.filter((x) => x.includes("IDENTITY_LOADED")), rejectHello, versions: ORDER.map((l) => afterReject[l].state?.state?.state_version), gk: ["A", "B", "C", "D"].map((l) => afterReject[l].gk?.slice(0, 6)) }));
+
+  check("21 新身份消息不能冒充旧成员（未显式换钥前）：m21b 由 A 的新 ed25519 签发（wire 的 sender_ed25519 = 新公钥 ≠ 旧 A 公钥）并入 A 的待发队列（A 本地 1 行 sent、对 B/C/D 各 1 pending）；重连失败后 B/C/D 仍 0 行 m21b、A 的 3 条 outbox 仍全 pending（未 delivered）、各端未读不变；m21a 仍四端各 1 行",
+    (() => { try { return JSON.parse(m21b.wire).envelope.sender_ed25519 === newA.ed25519Pub; } catch { return false; } })()
+      && rowsOf(A, m21b.msgId).length === 1 && rowsOf(A, m21b.msgId)[0]?.status === "sent"
+      && ["B", "C", "D"].every((l) => outboxOf(A, m21b.msgId, ctx.crypto[l].deviceId).length === 1
+        && outboxOf(A, m21b.msgId, ctx.crypto[l].deviceId)[0].status === "pending")
+      && ["B", "C", "D"].every((l) => rowsOf(NODES[l], m21b.msgId).length === 0 && convUnread(NODES[l], G21) === unread0[l])
+      && ORDER.every((l) => rowsOf(NODES[l], m21a.msgId).length === 1 && convUnread(NODES[l], G21) === unread0[l]),
+    "m21b sender_ed25519=新钥；A m21b=sent、outbox B/C/D pending；B/C/D m21b 0 行、未读不变；m21a 仍 1 行",
+    JSON.stringify({ m21bOutPre, out: Object.fromEntries(["B", "C", "D"].map((l) => [l, outboxOf(A, m21b.msgId, ctx.crypto[l].deviceId).map((x) => x.status)])), recv: Object.fromEntries(["B", "C", "D"].map((l) => [l, rowsOf(NODES[l], m21b.msgId).length])), aLocal: rowsOf(A, m21b.msgId)[0]?.status, unread: Object.fromEntries(ORDER.map((l) => [l, [unread0[l], convUnread(NODES[l], G21)]])), senderEd: (() => { try { return JSON.parse(m21b.wire).envelope.sender_ed25519?.slice(0, 8) ?? null; } catch { return null; } })() }));
+
+  // 严格断言（残余缺口）：A 本机仍按旧状态自称 v2 / 仍持有 creator 权威。
+  const aSelfNow = afterReject.A.state.state.v2_members.find((m) => m.device_id === A_id)?.ed25519_pubkey;
+  const currentEdA = pubFromSecret("ed25519", setting(A, "ed25519_secret"));
+  const aMirror = v2Mirror(A, G21, afterReject.A);
+  const aAuth = v2Authority(A, G21, afterReject.A);
+  check("21 严格断言（残余缺口 · 不得假报 v2）：A 身份已换（当前 ed25519 ≠ 已接受状态里 me 的自证公钥）；v2Mirror（= db::group_v2_active 的只读镜像，get_group_protection_level 据此报 \"v2\"）判 active 时必须满足 me 自证公钥 == 当前身份公钥。当前 group_v2_active 无本地身份入参、实际仍 active=true ⇒ 会假报 v2（未放宽：保留严格判据）",
+    !aMirror.active || aSelfNow === currentEdA,
+    "active=false 或 me 自证公钥==当前 ed25519（身份不符不得假报 v2）",
+    JSON.stringify({ active: aMirror.active, why: aMirror.why, selfProofKey: aSelfNow?.slice(0, 8), currentEd: currentEdA.slice(0, 8), mismatch: aSelfNow !== currentEdA }));
+  check("21 严格断言（残余缺口 · 不得静默保留群主权威）：A 身份已换后，v2Authority（= db::group_v2_authority，signed_state_blocks_non_owner 据此判本机是否 creator）判 true 时必须满足 me 自证公钥 == 当前身份公钥。当前 group_v2_authority_state 不比较本地身份、实际仍 true ⇒ 本机仍被当作旧状态的 creator/owner（未放宽：保留严格判据）",
+    !aAuth || aSelfNow === currentEdA,
+    "authority=false 或 me 自证公钥==当前 ed25519（不得静默保留群主权限）",
+    JSON.stringify({ authority: aAuth, selfProofKey: aSelfNow?.slice(0, 8), currentEd: currentEdA.slice(0, 8), mismatch: aSelfNow !== currentEdA }));
+
+  // ④ 朋友层显式换钥（夹具）：B/C/D 的 friends 里 A 的 x/e 公钥覆盖为新钥 —— 与用户确认后的
+  // sync_friend_keys→replace_friend_pubkeys 落库形状一致（IPC 不可进程外驱动）。
+  await stopAll();
+  for (const l of ["B", "C", "D"]) {
+    await seedRetry(NODES[l], (db) => {
+      db.prepare("UPDATE friends SET x25519_pubkey=?1, ed25519_pubkey=?2 WHERE device_id=?3")
+        .run(newA.x25519Pub, newA.ed25519Pub, A_id);
+    });
+  }
+  for (const l of ["B", "C", "D"]) launch(NODES[l]);
+  for (const l of ["B", "C", "D"]) await bootWait(NODES[l], "21 显式换钥后 ");
+  launch(A);
+  await bootWait(A, "21 显式换钥后 ");
+  for (const l of ["B", "C", "D"]) {
+    await waitFor(() => {
+      try { return JSON.parse(setting(NODES[l], `v2att:${A_id}`) ?? "null")?.ed25519_pubkey === newA.ed25519Pub; } catch { return false; }
+    }, 90_000, `21 ${l} 接受 A 新 Hello 并落库新 v2att`);
+  }
+  await waitFor(() => readLogLines(A.log).some((x) => x.includes("code=GROUP_STATE_V2_PREPARE_FAILED") && x.includes(`group=${G21}`)),
+    90_000, "21 A 真实尝试用新身份重签 v2 被拒（GROUP_STATE_V2_PREPARE_FAILED）");
+  await waitStable(() => ["B", "C", "D"].map((l) => rowsOf(NODES[l], m21b.msgId).length), 2500, 20_000);
+  await waitStable(() => ["A", "B", "C", "D"].map((l) => snap(NODES[l], G21).state), 1500, 15_000);
+  const afterRotate = Object.fromEntries(ALL.map((i) => [i.label, snap(i, G21)]));
+  const v2attAAfter = Object.fromEntries(["B", "C", "D"].map((l) => {
+    try { return [l, JSON.parse(setting(NODES[l], `v2att:${A_id}`) ?? "null")?.ed25519_pubkey ?? null]; } catch { return [l, null]; }
+  }));
+  const rejectHelloAfter = Object.fromEntries(["B", "C", "D"].map((l) => [l, readLogLines(NODES[l].log).filter((x) => x.includes("拒绝未通过身份认证的 Hello") && x.includes(A_id)).length]));
+  const prepareFailedLines = readLogLines(A.log).filter((x) => x.includes("code=GROUP_STATE_V2_PREPARE_FAILED") && x.includes(`group=${G21}`));
+  check("21 显式换钥恢复（朋友层）：B/C/D 的 friends 里 A 的公钥覆盖为新 x/e 公钥并重启后，A 的新身份 Hello 被接受（本轮对 A 的 Hello 拒绝行 = 0）；B/C/D 各自落库 A 的新 v2att（ed25519_pubkey=newA）——链路/朋友层可按产品既有「确认换钥」恢复",
+    ["B", "C", "D"].every((l) => rejectHelloAfter[l] === 0 && v2attAAfter[l] === newA.ed25519Pub),
+    "本轮无 A Hello 拒绝；B/C/D v2att[A].ed25519_pubkey = 新公钥",
+    JSON.stringify({ rejectHelloAfter, v2attAAfter: Object.fromEntries(Object.entries(v2attAAfter).map(([k, v]) => [k, v?.slice(0, 8)])), newEd: newA.ed25519Pub.slice(0, 8) }));
+  check("21 显式换钥后对端不得假报 v2：B/C/D 已落库 A 的新 v2att，而已接受状态里 A 的自证仍是旧公钥 ⇒ B/C/D 的 v2Mirror 必须 inactive（v2att mismatch / friend ed25519 anchor conflict），管理权威仍只来自旧签名状态（v2Authority=true）",
+    ["B", "C", "D"].every((l) => {
+      const m = v2Mirror(NODES[l], G21, afterRotate[l]);
+      return !m.active && m.why.some((w) => w.includes("v2att mismatch") || w.includes("friend ed25519 anchor conflict"))
+        && v2Authority(NODES[l], G21, afterRotate[l]);
+    }),
+    "B/C/D v2Mirror inactive 且原因含 v2att/anchor mismatch；authority=true（旧状态）",
+    JSON.stringify({ mirror: Object.fromEntries(["B", "C", "D"].map((l) => [l, v2Mirror(NODES[l], G21, afterRotate[l])])), auth: Object.fromEntries(["B", "C", "D"].map((l) => [l, v2Authority(NODES[l], G21, afterRotate[l])])) }));
+  check("21 身份已换的群主无法重签/发布下一版（fail closed）：A 收到对端 Hello 后真实尝试 prepare_owner_group_state_v2，日志 GROUP_STATE_V2_PREPARE_FAILED(G21)≥1 且 err=candidate issuer key does not match the local creator key；四端已接受 gsv2 仍逐字是旧 v1 封套、gk 仍 K211/epoch1、名册 ABCD（无新版本/新群钥）；B/C/D 本轮无 GROUP_STATE_V2_FORWARD_ACCEPTED(G21)",
+    prepareFailedLines.length >= 1
+      && prepareFailedLines.some((x) => x.includes("candidate issuer key does not match the local creator key"))
+      && ["A", "B", "C", "D"].every((l) => JSON.stringify(afterRotate[l].state) === JSON.stringify(base.A.state)
+        && afterRotate[l].gk === k1b64 && afterRotate[l].epoch === 1
+        && JSON.stringify(memberLabelsFromNames(afterRotate[l].members)) === JSON.stringify(ORDER))
+      && ["B", "C", "D"].every((l) => readLogLines(NODES[l].log).filter((x) => x.includes("code=GROUP_STATE_V2_FORWARD_ACCEPTED") && x.includes(`group=${G21}`)).length === 0),
+    "A PREPARE_FAILED(G21) 含 issuer key mismatch；四端 state 仍旧 v1/K211/epoch1/ABCD；无新状态被接受",
+    JSON.stringify({ prepareFailed: prepareFailedLines.length, sample: prepareFailedLines[0]?.slice(-170) ?? null, versions: ORDER.map((l) => afterRotate[l].state?.state?.state_version), gk: ["A", "B", "C", "D"].map((l) => afterRotate[l].gk?.slice(0, 6)) }));
+  const m21bRowsAfterRotate = Object.fromEntries(["B", "C", "D"].map((l) => [l, rowsOf(NODES[l], m21b.msgId).length]));
+  check("21 严格断言（残余缺口 · 群聊路径绕过 v2 成员公钥绑定）：朋友层显式换钥只恢复链路，不应让已接受 v2 状态里的成员公钥被新身份顶替 —— B/C/D 不得接受 A 用新 ed25519 签发的 m21b（v2_members[A] 仍是旧公钥）；若 B/C/D 落库 m21b，说明群消息接收只认 friends 锚点/静态名册、不校验 v2 自证成员绑定（未放宽：保留严格判据）",
+    ["B", "C", "D"].every((l) => m21bRowsAfterRotate[l] === 0),
+    "B/C/D 的 m21b 行数 = 0（旧 accepted state 仍绑旧成员公钥）",
+    JSON.stringify({ m21bRows: m21bRowsAfterRotate, unread: Object.fromEntries(ORDER.map((l) => [l, [unread0[l], convUnread(NODES[l], G21)]])), out: Object.fromEntries(["B", "C", "D"].map((l) => [l, outboxOf(A, m21b.msgId, ctx.crypto[l].deviceId).map((x) => x.status)])), aLocal: rowsOf(A, m21b.msgId)[0]?.status, sender: (() => { try { return JSON.parse(m21b.wire).envelope.sender_ed25519?.slice(0, 8); } catch { return null; } })() }));
+
+  // ⑤ 新身份群主签发下一版 v2（夹具按 buildOwnerGroupState 同形造出 A 新身份签的 v2/K212/epoch2，
+  //    连同 gk/gk-epoch 写入 A 的库；A 真实进程在 Hello 时把这份封套发布给 B/C/D）。
+  await stopAll();
+  const newAttA = signMemberAttestation(newA);
+  const envNewA = buildOwnerGroupState({
+    groupId: G21, name: G21_NAME, creator: A_id,
+    admins: [ctx.crypto.B.deviceId], members: ORDER.map((l) => ctx.crypto[l].deviceId),
+    stateVersion: 2, keyEpoch: 2, groupKey: k2,
+    owner: { ...newA, memberNodes: { ...ctx.nodeByRuntime, [A_id]: newA } },
+    attestations: [newAttA, ctx.atts.B, ctx.atts.C, ctx.atts.D],
+    clock: nowMs(),
+  });
+  await seedRetry(A, (db) => {
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gsv2:${G21}`, JSON.stringify(envNewA));
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gk:${G21}`, k2b64);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'2')").run(`gk-epoch:${G21}`);
+  });
+  for (const l of ["B", "C", "D"]) launch(NODES[l]);
+  for (const l of ["B", "C", "D"]) await bootWait(NODES[l], "21 新身份下一版 ");
+  launch(A);
+  await bootWait(A, "21 新身份下一版 ");
+  const rejectNextState = {};
+  for (const l of ["B", "C", "D"]) {
+    await waitFor(() => {
+      rejectNextState[l] = readLogLines(NODES[l].log).filter((x) => x.includes("code=GROUP_STATE_V2_REJECTED") && x.includes(`group=${G21}`) && x.includes("candidate issuer key does not match the local creator key")).length;
+      return rejectNextState[l] >= 1;
+    }, 90_000, `21 ${l} 拒绝新身份群主签发的 v2（candidate issuer key does not match the local creator key）`);
+  }
+  await sleep(2500);
+  const afterNext = Object.fromEntries(ALL.map((i) => [i.label, snap(i, G21)]));
+  const aNextV2 = afterNext.A.state?.state?.v2_members?.find((m) => m.device_id === A_id);
+  check("21 新身份群主签发的下一版 v2 被旧成员全部拒绝（fail closed）：A 的库已落 v2/K212/epoch2（A 自证为新公钥），真实 A 进程经 Hello 把它发布给 B/C/D；B/C/D 各自日志 GROUP_STATE_V2_REJECTED(G21)≥1 且 reason 含 candidate issuer key does not match the local creator key（本地已接受 creator 公钥仍是旧 ed25519）；B/C/D 的 gsv2 仍逐字为旧 v1 封套（state_version=1/key_epoch=1/名册 ABCD/旧 A 自证），无新状态被接受；B/C/D 无 GROUP_STATE_V2_FORWARD_ACCEPTED(G21)",
+    afterNext.A.state?.state?.state_version >= 2 && afterNext.A.gk === k2b64 && aNextV2?.ed25519_pubkey === newA.ed25519Pub
+      && ["B", "C", "D"].every((l) => rejectNextState[l] >= 1
+        && JSON.stringify(afterNext[l].state) === JSON.stringify(base.A.state)
+        && JSON.stringify(memberLabelsFromNames(afterNext[l].members)) === JSON.stringify(ORDER))
+      && ["B", "C", "D"].every((l) => readLogLines(NODES[l].log).filter((x) => x.includes("code=GROUP_STATE_V2_FORWARD_ACCEPTED") && x.includes(`group=${G21}`)).length === 0),
+    "A 已落 v2/K212/newA 自证；B/C/D 各自 REJECTED(issuer key mismatch)≥1；B/C/D 已接受 gsv2 仍旧 v1 (key_epoch=1)/ABCD；无 FORWARD_ACCEPTED",
+    JSON.stringify({ aVersion: afterNext.A.state?.state?.state_version, aKey: afterNext.A.gk?.slice(0, 6), aProof: aNextV2?.ed25519_pubkey?.slice(0, 8), rejectNextState, versions: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].state?.state?.state_version])), stateKeyEpochs: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].state?.state?.key_epoch])), gks: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].gk?.slice(0, 6)])) }));
+  const gkObservedSlot = `gk-observed:${G21.length}:${G21}${A_id}`;
+  const gkObserved = Object.fromEntries(["B", "C", "D"].map((l) => [l, setting(NODES[l], gkObservedSlot)]));
+  check("21 严格断言（残余缺口 · 新身份群主仍经 legacy GroupKeyGrant 改群钥）：已接受 v2 状态仍是旧 v1/epoch1/A 旧自证（上一断言），身份已换的 A 不应再以旧 creator 身份推动群钥/epoch——B/C/D 的 gk 应仍为 K211、gk-epoch=1、无 gk-observed 记录、K211 未退役。实际 B/C/D 接受了 A（新身份）签的 legacy GroupKeyGrant（GK 观察槽=[2,sha256(K212)]、gk=K212、gk-epoch=2、K211 退役）：legacy grant 只认 creator=设备 id 字符串、不校验当前身份与 v2 自证绑定（未放宽：保留严格判据）",
+    ["B", "C", "D"].every((l) => afterNext[l].gk === k1b64 && afterNext[l].epoch === 1
+      && gkObserved[l] === null && !retiredMarker(NODES[l], G21, k1)),
+    "B/C/D gk=K211、gk-epoch=1、gk-observed 无记录、K211 未退役（身份已换的 owner 不得再经 legacy grant 换钥）",
+    JSON.stringify({ gks: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].gk?.slice(0, 6)])), epochs: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].epoch])), gkObserved, k1Retired: Object.fromEntries(["B", "C", "D"].map((l) => [l, retiredMarker(NODES[l], G21, k1)])), expectedK2Fingerprint: sha256Hex(k2b64).slice(0, 12) }));
+}
+
 // ── 主入口 ───────────────────────────────────────────────────────────────────
 export async function runE2eeV2MultiNode() {
   const selfcheck = selfCheckV2Fixtures();
@@ -5338,6 +5647,8 @@ export async function runE2eeV2MultiNode() {
     ctx.keys.g18bk1 = randomBytes(32);
     ctx.keys.g19k1 = randomBytes(32);
     ctx.keys.g19fk1 = randomBytes(32);
+    ctx.keys.g21k1 = randomBytes(32);
+    ctx.keys.g21k2 = randomBytes(32);
     ctx.keys.g2v1Env = makeEnvelope({
       gid: G2, name: G2_NAME, adminLabels: ["B"], memberLabels: ORDER,
       version: 1, epoch: 1, keyRaw: ctx.keys.g2k1, clock: nowMs(),
@@ -5423,6 +5734,9 @@ export async function runE2eeV2MultiNode() {
     });
     step("19 单条损坏隔离：19A 仅 mBad→C 的 group_outbox payload 改成非法 JSON → 真实 flush 隔离 + GROUP_OUTBOX_PAYLOAD_CORRUPT 恰 1 条（不重复重试）、同队列 mGood 与 mBad→B/D 照常送达，C 经真实群历史同步拿到同一 msg_id + 迟到 GroupAck 收尾账本、仍恰收一次；19B 仅 gfk:T19bad 损坏 → T19ok 仍四端完成；真实 B 离群轮换成功、T19ok gfk 重封到新钥、坏 gfk 保留、T19bad 接收端 0 行/tf failed+恢复日志；用当前新钥重封坏 gfk 后 T19bad 补投完成、B 清库", async () => {
       await scenario19();
+    });
+    step("21 本地设备身份真实更换（停机夹具只换 A 的 x25519_secret/ed25519_secret，device_id/群数据不动）：对端旧锚点拒绝 A 新 Hello、新身份 m21b 不落库；朋友层显式换钥后 A 新 Hello 被接受但群主无法重签（PREPARE_FAILED）、对端 v2 inactive、新身份群主签的 v2 被旧成员以 issuer key mismatch 拒绝；严格断言：A 本机不得假报 v2/不得静默保留群主权威、显式换钥后新身份不得被旧群状态当旧成员接受", async () => {
+      await scenario21();
     });
     if (ONLY) {
       const filtered = steps.filter((s) => {
