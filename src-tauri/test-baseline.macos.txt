@@ -1512,10 +1512,12 @@ network::transport::tests::gossip_propagation_layer_stays_independent_of_local_p
 network::transport::tests::gossip_trust_for_known_friend_never_tofus
 network::transport::tests::group_envelope_consumption_rule
 network::transport::tests::group_ids_containing_picks_only_actual_members
+network::transport::tests::group_message_membership_gate_reflects_removal_and_roster_changes
 network::transport::tests::group_pull_never_falls_back_to_single_chat_call_site
 network::transport::tests::group_state_forwarder_is_member_and_hello_key_bound
 network::transport::tests::group_state_v2_retry_is_peer_scoped_and_mixed_hello_suppresses_fanout
 network::transport::tests::handle_gossip_does_not_bail_out_for_non_members
+network::transport::tests::handle_gossip_rechecks_local_group_membership_under_db_lock_before_persist
 network::transport::tests::handle_gossip_takes_conversation_only_from_the_single_definition
 network::transport::tests::hello_auth_accepts_bound_identity
 network::transport::tests::hello_auth_rejects_attacker_declaring_own_key
