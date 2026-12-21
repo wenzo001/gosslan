@@ -14,6 +14,30 @@ fn group_state_peer_key(state: &AppState, peer: &str) -> Option<String> {
     v2_attestation_peer_binding_ok(peers.get(peer), &key).then_some(key)
 }
 
+/// 非签发者转发者绑定：转发者必须出现在候选签名名册中，且其本次 Hello 绑定的
+/// Ed25519 公钥等于状态里该成员的 v2 自证公钥；签发者本人不算「转发」。
+/// 这只是传输层的发送方身份绑定：封套签名、签发者权限、版本单调与转让链仍由
+/// `db::apply_direct_group_state_v2` 完整校验（转发状态另要求本地已有锚点）。
+fn group_state_forwarder_bound(
+    envelope: &crate::e2ee_v2::GroupStateEnvelopeV2,
+    forwarder: &str,
+    forwarder_key: Option<&str>,
+) -> bool {
+    if forwarder == envelope.issuer {
+        return false;
+    }
+    let Some(key) = forwarder_key else {
+        return false;
+    };
+    let state = &envelope.state;
+    state.members.iter().any(|m| m == forwarder)
+        && state.v2_members.iter().any(|a| {
+            a.device_id == forwarder
+                && a.ed25519_pubkey == key
+                && a.version == crate::e2ee_v2::MEMBER_V2_VERSION
+        })
+}
+
 fn group_state_targets(
     proofs: &[crate::e2ee_v2::MemberV2Attestation],
     me: &str,
@@ -40,20 +64,41 @@ fn group_state_targets(
 }
 
 /// 资料改变时扇出，单个成员重连且资料未变时仅向该成员重投。数据落库后才允许入队。
+///
+/// 群主（或旧群主重投自己签过的转让）走 `db::prepare_owner_group_state_v2` 的签发/发布
+/// 路径；其他当前成员在 owner 路径返回 None 时，只读回**已接受并落库**的最新封套
+/// （`db::forwardable_group_state_v2`，不签发、不写库）原样转交给同群 peer。
 pub(crate) async fn publish_group_state_v2(state: &AppState, group_id: &str, peer: Option<&str>) {
     let prepared = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::prepare_owner_group_state_v2(&dbc, group_id, &state.device_id, &state.identity)
+        let owner = db::prepare_owner_group_state_v2(
+            &dbc,
+            group_id,
+            &state.device_id,
+            &state.identity,
+        );
+        let forwarded = match &owner {
+            Ok(None) => {
+                db::forwardable_group_state_v2(&dbc, group_id, &state.device_id, &state.identity)
+            }
+            _ => Ok(None),
+        };
+        owner
             .and_then(|result| match result {
-                Some((env, changed)) => Ok(Some((
+                Some((env, changed)) => Ok(Some((env, changed, false))),
+                None => forwarded.map(|maybe| maybe.map(|env| (env, false, true))),
+            })
+            .and_then(|result| match result {
+                Some((env, changed, forwarded)) => Ok(Some((
                     env,
                     changed,
+                    forwarded,
                     db::group_transfers_v2(&dbc, group_id)?,
                 ))),
                 None => Ok(None),
             })
     };
-    let (envelope, changed, transfers) = match prepared {
+    let (envelope, changed, forwarded, transfers) = match prepared {
         Ok(Some(result)) => result,
         Ok(None) => return,
         Err(e) => {
@@ -75,6 +120,15 @@ pub(crate) async fn publish_group_state_v2(state: &AppState, group_id: &str, pee
     for (id, key) in recipients {
         if group_state_peer_key(state, &id).as_deref() != Some(key.as_str()) {
             continue;
+        }
+        if forwarded {
+            state.logger.info(
+                "group",
+                format!(
+                    "code=GROUP_STATE_V2_FORWARDED group={group_id} peer={id} version={} issuer={}",
+                    envelope.state.state_version, envelope.issuer
+                ),
+            );
         }
         // 新成员不应看到自己加入前的群资料。交接帧本身不再作为附件重复发送。
         let history = transfers

@@ -298,23 +298,38 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
         } => {
             handle_group_file_cancel(state, peer_id, transfer_id, group_id, recipient, from).await;
         }
-        // E2EE v2 群状态封套：直接发送方必须是签发者本人（本阶段不做中继），
-        // 已验签 Hello、封套和群主自证必须使用同一把钥匙。资料与快照提交后才发事件。
+        // E2EE v2 群状态封套：群主直连（issuer == peer）或由当前成员原样转交。
+        // 转发者必须出现在候选签名名册中，且本次 Hello 绑定的公钥等于状态里该成员的
+        // v2 自证公钥；封套签名/签发者权限/版本单调/转让链全部交给 DB 接受入口。
+        // 资料与快照提交后才发事件。
         Message::GroupStateV2 { envelope, transfers } => {
-            if envelope.issuer != peer_id {
+            let peer_key = group_state_peer_key(state, peer_id);
+            let forwarded = envelope.issuer != peer_id;
+            if forwarded {
+                if !group_state_forwarder_bound(&envelope, peer_id, peer_key.as_deref()) {
+                    state.logger.warn(
+                        "group",
+                        format!(
+                            "code=GROUP_STATE_V2_FORWARDER_REJECTED group={} sender={peer_id} issuer={}",
+                            envelope.state.group_id, envelope.issuer
+                        ),
+                    );
+                    return;
+                }
+            } else if peer_key.as_deref() != Some(&envelope.issuer_ed25519) {
                 state.logger.warn(
                     "group",
-                    format!(
-                        "code=GROUP_STATE_V2_SENDER_MISMATCH group={} issuer={} sender={peer_id}",
-                        envelope.state.group_id, envelope.issuer
-                    ),
+                    format!("code=GROUP_STATE_V2_UNBOUND_ISSUER sender={peer_id}"),
                 );
                 return;
             }
-            if group_state_peer_key(state, peer_id).as_deref() != Some(&envelope.issuer_ed25519) {
-                state.logger.warn("group", format!("code=GROUP_STATE_V2_UNBOUND_ISSUER sender={peer_id}"));
-                return;
-            }
+            // 只有非签发者路径才标记 forwarder；DB 接受入口据此拒绝无本地锚点的
+            // 转发首次交付，并再次核对转发者是名册成员且公钥与自证匹配。
+            let forwarder = if forwarded {
+                peer_key.as_deref().map(|key| (peer_id, key))
+            } else {
+                None
+            };
             // active v2 后旧版 GroupCreatorChanged 被拒，转让后的「群主已变更」系统消息与
             // 待重放撤回改由签名状态路径补上。旧 creator 必须在同一把 DB 锁内、接受之前读：
             // 读失败只留痕并按「没有旧群」处理（宁可不插提示，也不能让 UX 读数失败拒收有效状态）。
@@ -350,7 +365,7 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                     }
                 };
                 let accepted = db::apply_direct_group_state_v2(
-                    &dbc, &envelope, &transfers, &state.device_id, &state.identity, |key| {
+                    &dbc, &envelope, &transfers, forwarder, &state.device_id, &state.identity, |key| {
                         state.group_keys.lock().unwrap_or_else(|e| e.into_inner())
                             .insert(envelope.state.group_id.clone(), key);
                     },
@@ -359,6 +374,15 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
             };
             match accepted {
                 Ok(true) => {
+                    if let Some((forwarder, _)) = forwarder {
+                        state.logger.info(
+                            "group",
+                            format!(
+                                "code=GROUP_STATE_V2_FORWARD_ACCEPTED group={} sender={forwarder} issuer={} version={}",
+                                envelope.state.group_id, envelope.issuer, envelope.state.state_version
+                            ),
+                        );
+                    }
                     // 只在状态真正提交、旧群存在且 creator 确实变了时补提示与撤回重放：
                     // 同一状态重放（Ok(false)）与普通资料更新都不重复插系统消息。
                     // 上面的 DB 锁块已结束，这里的 await 不持锁；顺序：系统消息 → 重放 → 事件。
@@ -420,7 +444,8 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                         .members
                         .iter()
                         .any(|m| m == &state.device_id);
-                    if removing_self {
+                    // 移除通知只接受群主本人直连：转发路径只服务仍在名册中的当前成员。
+                    if removing_self && forwarder.is_none() {
                         let removal = {
                             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                             db::apply_direct_group_state_v2_removal(

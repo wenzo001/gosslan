@@ -557,6 +557,54 @@
         assert!(removed_peer_group_state_message(&foreign, &transfers, "owner", "peer").is_none());
     }
 
+    /// 非签发者转发者必须是「候选名册里的当前成员」且本次 Hello 绑定的公钥等于状态里
+    /// 该成员的 v2 自证公钥；签发者本人、未绑定/错绑 Hello 公钥、名册外的人一律不算。
+    #[test]
+    fn group_state_forwarder_is_member_and_hello_key_bound() {
+        use crate::e2ee_v2::{
+            sign_group_state, sign_member_v2, GroupStateV2, MEMBER_V2_VERSION,
+        };
+        let owner = crypto::Identity::generate();
+        let member = crypto::Identity::generate();
+        let outsider = crypto::Identity::generate();
+        let state = GroupStateV2 {
+            group_id: "g".to_string(),
+            state_version: 2,
+            key_epoch: 0,
+            name: "G".to_string(),
+            creator: "owner".to_string(),
+            admins: vec![],
+            members: vec!["owner".to_string(), "member".to_string()],
+            v2_members: vec![
+                sign_member_v2(&owner, "owner", MEMBER_V2_VERSION, 0),
+                sign_member_v2(&member, "member", MEMBER_V2_VERSION, 0),
+            ],
+            key_wraps: vec![],
+            clock: 1,
+        };
+        let envelope = sign_group_state(&owner, "owner", state);
+        let member_key = member.ed25519_public_b64();
+        let owner_key = owner.ed25519_public_b64();
+        let outsider_key = outsider.ed25519_public_b64();
+        assert!(
+            group_state_forwarder_bound(&envelope, "member", Some(&member_key)),
+            "当前成员 + 与自证一致的 Hello 公钥才可转发"
+        );
+        assert!(!group_state_forwarder_bound(&envelope, "member", None), "没有本次 Hello 绑定不能转发");
+        assert!(
+            !group_state_forwarder_bound(&envelope, "member", Some(&owner_key)),
+            "Hello 公钥与状态里该成员的自证公钥不一致必须拒绝"
+        );
+        assert!(
+            !group_state_forwarder_bound(&envelope, "outsider", Some(&outsider_key)),
+            "不在候选签名名册里的 peer 不能转发"
+        );
+        assert!(
+            !group_state_forwarder_bound(&envelope, "owner", Some(&owner_key)),
+            "签发者本人走直连路径，不得被当成转发者"
+        );
+    }
+
     /// 签名移除提示只报「旧名册有、新名册没有」的成员（去重、保序）；首次锚定/仅改名/加人不提示。
     #[test]
     fn signed_v2_removed_members_lists_only_prior_members_missing_from_next_state() {

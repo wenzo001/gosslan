@@ -1523,33 +1523,59 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
     );
     let arm = &body[arm_at..catch_at];
 
-    // 直接发送方绑定：`envelope.issuer == peer_id` 必须先于 DB 锁与接受调用，且不匹配就返回。
-    let mismatch_at = arm
-        .find("envelope.issuer != peer_id")
-        .expect("GroupStateV2 接收臂没有 `envelope.issuer != peer_id` ⇒ 任何中继者都能代群主推状态");
-    let mismatch_code_at = arm
-        .find("code=GROUP_STATE_V2_SENDER_MISMATCH")
-        .expect("发送方不匹配必须留具名码 GROUP_STATE_V2_SENDER_MISMATCH");
+    // 发送方绑定（必须先于 DB 锁与接受调用）：
+    // - 群主直连：`issuer == peer`，且本次 Hello 公钥 == issuer_ed25519；
+    // - 成员转发：`peer != issuer`，但必须是候选名册成员且 Hello 公钥 == 该成员的 v2 自证公钥。
+    //   转发者不是签发者，不能跳过「成员 + 公钥」绑定直接落库。
+    let forwarded_at = arm
+        .find("let forwarded = envelope.issuer != peer_id;")
+        .expect("GroupStateV2 接收臂必须区分群主直连与非签发者转发");
+    let key_at = arm
+        .find("group_state_peer_key(state, peer_id)")
+        .expect("必须比对当前已验签 Hello 的公钥");
+    let forwarder_check_at = arm
+        .find("group_state_forwarder_bound(&envelope, peer_id, peer_key.as_deref())")
+        .expect("非签发者转发必须经成员/公钥绑定判据（不可仅凭 issuer != peer 放行）");
+    let forwarder_reject_at = arm
+        .find("code=GROUP_STATE_V2_FORWARDER_REJECTED")
+        .expect("转发者未绑定到候选名册成员时必须留具名码 GROUP_STATE_V2_FORWARDER_REJECTED");
+    let unbound_issuer_at = arm
+        .find("code=GROUP_STATE_V2_UNBOUND_ISSUER")
+        .expect("直连签发者 Hello 公钥不匹配必须留具名码 GROUP_STATE_V2_UNBOUND_ISSUER");
+    let forwarder_at = arm
+        .find("let forwarder = if forwarded {")
+        .expect("必须把转发者身份显式传给 DB 接受入口（用于拒绝无锚点转发）");
     let lock_at = arm
         .find("let dbc = state.db.lock")
         .expect("GroupStateV2 接收臂必须显式持 DB 锁把接受调用包住");
-    let key_at = arm.find("group_state_peer_key(state, peer_id)")
-        .expect("必须比对当前已验签 Hello 的公钥");
-    assert!(key_at < lock_at && arm[key_at..lock_at].contains("envelope.issuer_ed25519"));
     let accept_at = arm
         .find("db::apply_direct_group_state_v2(")
-        .expect("GroupStateV2 必须经直连身份与原子落库入口");
+        .expect("GroupStateV2 必须经签名状态接受入口");
     assert!(
-        mismatch_at < lock_at && mismatch_at < accept_at,
-        "发送方绑定必须排在 DB 锁 / accept 之前（当前 mismatch {mismatch_at}、lock {lock_at}、accept {accept_at}）"
+        key_at < forwarded_at
+            && forwarded_at < forwarder_check_at
+            && forwarder_check_at < forwarder_at
+            && forwarder_at < lock_at
+            && lock_at < accept_at,
+        "发送方绑定顺序必须是 取 Hello 公钥 → 区分直连/转发 → 成员+公钥绑定 → forwarder → DB 锁 → accept（key {key_at} / forwarded {forwarded_at} / bound {forwarder_check_at} / forwarder {forwarder_at} / lock {lock_at} / accept {accept_at}）"
     );
     assert!(
-        mismatch_code_at < accept_at,
-        "发送方不匹配必须在 accept 之前留痕并返回"
+        arm[key_at..forwarder_at].contains("envelope.issuer_ed25519"),
+        "群主直连路径必须比对 Hello 公钥与 envelope.issuer_ed25519"
+    );
+    assert!(
+        forwarder_reject_at < forwarder_at && unbound_issuer_at < forwarder_at,
+        "两类发送方绑定失败都必须在构造 forwarder / 进入 DB 锁之前留痕并返回"
     );
     assert!(
         arm[..lock_at].contains("return;"),
         "发送方绑定失败那一支必须当场返回，不许落到 accept"
+    );
+    assert!(
+        code_flat(&arm[accept_at..]).contains(
+            "&dbc,&envelope,&transfers,forwarder,&state.device_id,&state.identity,"
+        ),
+        "apply_direct_group_state_v2 必须收到本次校验过的 forwarder（直连为 None、转发为 Some((peer, hello_key))）"
     );
     assert!(
         lock_at < accept_at,
@@ -1586,7 +1612,7 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
     // 待重放撤回（`replay_pending_recalls_for_group`）。持锁块内不得出现 await。
     assert!(arm[accept_at..emit_at].contains("state.group_keys"));
     let store = rust_fn_body(all_db_src(), "pub(crate) fn apply_direct_group_state_v2(");
-    assert!(store.find("accept_group_state_v2(conn, candidate, transfers, key)?").unwrap()
+    assert!(store.find("accept_group_state_v2(conn, candidate, transfers, key, forwarder.is_some())?").unwrap()
         < store.find("installed(raw)").unwrap());
     let match_at = arm
         .find("match accepted {")
@@ -1971,6 +1997,163 @@ fn group_state_v2_builder_is_pure_and_wired_to_owner_sync() {
         let command = rust_fn_body(all_commands_src(), function);
         assert!(command.contains("publish_group_state_v2("), "{function} 未接通签名群状态发送");
     }
+}
+
+/// 当前成员转发已接受群状态（离线恢复）：发送端只读已落库封套、不签发；接收端转发者必须
+/// 是候选名册成员且本次 Hello 公钥绑定其 v2 自证；无本地锚点不接受转发首次交付。
+/// 行为半边：`db::group_state_v2_tests::forwarded_group_state_requires_member_bound_sender_and_existing_anchor`
+/// / `forwarded_group_state_still_requires_a_continuous_owner_transfer_chain` 与
+/// `network::transport::tests::group_state_forwarder_is_member_and_hello_key_bound`。
+#[test]
+fn forwarded_group_state_is_non_signing_member_bound_and_anchor_gated() {
+    let db_src = all_db_src();
+    let forwardable = rust_fn_body(db_src, "pub(crate) fn forwardable_group_state_v2(");
+    let forwardable_flat = code_flat(&forwardable);
+    for required in [
+        "get_group_checked(conn,group_id)",
+        "!group.members.iter().any(|m|m==me)",
+        "get_group_state_v2(conn,group_id)?",
+        "!state.members.iter().any(|m|m==me)",
+        "!state.v2_members.iter().any(|a|{a.device_id==me&&a.ed25519_pubkey==my_key&&a.version==crate::e2ee_v2::MEMBER_V2_VERSION})",
+        "Ok(Some(envelope))",
+    ] {
+        assert!(
+            forwardable_flat.contains(&code_flat(required)),
+            "forwardable_group_state_v2 缺少 `{required}` ⇒ 可能把非成员/非当前名册或错钥的封套当可转发"
+        );
+    }
+    for forbidden in [
+        "sign_group_state(",
+        "build_owner_group_state_v2(",
+        "accept_group_state_after(",
+        "set_group_state_v2(",
+        "set_setting(",
+        "remember_transfer_v2(",
+        "unwrap_group_v2(",
+        "install_group_key",
+        "try_send(",
+        ".emit(",
+        ".await",
+    ] {
+        assert!(
+            !forwardable_flat.contains(forbidden),
+            "forwardable_group_state_v2 是只读转发入口，不许含 `{forbidden}`（成员绝不签发/改库/发帧）"
+        );
+    }
+
+    let view = crate::network::transport_src_for_guards();
+    let publish = rust_fn_body(&view, "pub(crate) async fn publish_group_state_v2(");
+    let publish_flat = code_flat(&publish);
+    let owner_at = publish_flat
+        .find("letowner=db::prepare_owner_group_state_v2(")
+        .expect("publish 必须仍先走群主签发/发布路径");
+    let fallback_at = publish_flat
+        .find("Ok(None)=>{db::forwardable_group_state_v2(")
+        .expect("仅当群主路径返回 Ok(None) 时才允许读取已落库封套转发");
+    assert!(
+        owner_at < fallback_at,
+        "群主签发路径必须先于成员转发回退（owner {owner_at} / fallback {fallback_at}）"
+    );
+    assert!(
+        publish_flat.contains("code=GROUP_STATE_V2_FORWARDED"),
+        "成员实际转发必须留具名码 GROUP_STATE_V2_FORWARDED"
+    );
+
+    let store = rust_fn_body(db_src, "pub(crate) fn apply_direct_group_state_v2(");
+    let store_flat = code_flat(&store);
+    for required in [
+        "ifletSome((peer,peer_key))=forwarder{",
+        "peer!=candidate.issuer",
+        "state.members.iter().any(|m|m==peer)",
+        "a.device_id==peer&&a.ed25519_pubkey==peer_key&&a.version==crate::e2ee_v2::MEMBER_V2_VERSION",
+        "returnErr(\"forwarder is not a current member bound to the signed state\".into())",
+        "accept_group_state_v2(conn,candidate,transfers,key,forwarder.is_some())?",
+    ] {
+        assert!(
+            store_flat.contains(&code_flat(required)),
+            "apply_direct_group_state_v2 缺少 `{required}` ⇒ 转发者可能绕过成员/公钥绑定或锚点限制"
+        );
+    }
+    let forward_check_at = store_flat
+        .find("ifletSome((peer,peer_key))=forwarder{")
+        .unwrap();
+    let accept_call_at = store_flat
+        .find("accept_group_state_v2(conn,candidate,transfers,key,forwarder.is_some())?")
+        .unwrap();
+    assert!(
+        forward_check_at < accept_call_at,
+        "转发者的成员/公钥绑定必须先于任何接受调用与 DB 写入"
+    );
+
+    let accept = rust_fn_body_nth(db_src, "fn accept_group_state_v2(", 0);
+    let accept_flat = code_flat(&accept);
+    assert!(
+        accept_flat.contains("forwarded:bool"),
+        "accept_group_state_v2 必须显式接收 forwarded 标志（决定是否允许首次 bootstrap）"
+    );
+    let forwarded_gate_at = accept_flat
+        .find("ifforwarded{")
+        .expect("accept_group_state_v2 缺少无锚点转发拒绝门");
+    let bootstrap_issuer_at = accept_flat
+        .find("candidate.issuer!=candidate.state.creator")
+        .expect("legacy bootstrap 的 issuer==creator 检查不见了");
+    assert!(
+        forwarded_gate_at < bootstrap_issuer_at,
+        "无锚点转发拒绝必须发生在任何 legacy bootstrap 校验/写入之前（gate {forwarded_gate_at} / bootstrap {bootstrap_issuer_at}）"
+    );
+    assert!(
+        accept_flat.contains("nolocalv2anchor"),
+        "无锚点转发拒绝必须留下可辨认的 no local v2 anchor 原因"
+    );
+
+    let helper = rust_fn_body(&view, "fn group_state_forwarder_bound(");
+    let helper_flat = code_flat(&helper);
+    for required in [
+        "ifforwarder==envelope.issuer{returnfalse;}",
+        "letSome(key)=forwarder_keyelse{returnfalse;};",
+        "state.members.iter().any(|m|m==forwarder)",
+        "a.device_id==forwarder&&a.ed25519_pubkey==key&&a.version==crate::e2ee_v2::MEMBER_V2_VERSION",
+    ] {
+        assert!(
+            helper_flat.contains(&code_flat(required)),
+            "group_state_forwarder_bound 缺少 `{required}` ⇒ 转发者可能不比成员身份/Hello 公钥"
+        );
+    }
+
+    let arms = include_str!("network/transport/handle_group.rs");
+    let body = rust_fn_body(arms, "async fn handle_group_messages(");
+    let arm_at = body
+        .find("Message::GroupStateV2 {")
+        .expect("handle_group 里没有 GroupStateV2 处理臂");
+    let catch_at = body.rfind("_ => {}").expect("catch-all 不见了 ⇒ 锚点失效");
+    let arm = &body[arm_at..catch_at];
+    let arm_flat = code_flat(arm);
+    for required in [
+        "letforwarded=envelope.issuer!=peer_id;",
+        "group_state_forwarder_bound(&envelope,peer_id,peer_key.as_deref())",
+        "peer_key.as_deref()!=Some(&envelope.issuer_ed25519)",
+        "code=GROUP_STATE_V2_FORWARDER_REJECTED",
+        "code=GROUP_STATE_V2_UNBOUND_ISSUER",
+        "letforwarder=ifforwarded{peer_key.as_deref().map(|key|(peer_id,key))}else{None};",
+        "db::apply_direct_group_state_v2(&dbc,&envelope,&transfers,forwarder,&state.device_id,&state.identity,",
+        "code=GROUP_STATE_V2_FORWARD_ACCEPTED",
+        "ifremoving_self&&forwarder.is_none(){",
+    ] {
+        assert!(
+            arm_flat.contains(&code_flat(required)),
+            "GroupStateV2 接收臂缺少 `{required}` ⇒ 转发路径的发送方绑定/锚点门/移除限制不完整"
+        );
+    }
+    let removal_at = arm_flat
+        .find("db::apply_direct_group_state_v2_removal(")
+        .expect("签名移除入口不见");
+    let removal_gate_at = arm_flat
+        .find("ifremoving_self&&forwarder.is_none(){")
+        .expect("移除分支必须排除转发状态");
+    assert!(
+        removal_gate_at < removal_at,
+        "转发状态不得进入移除删除分支（gate {removal_gate_at} / removal {removal_at}）"
+    );
 }
 
 /// 被移除者的签名状态移除路径（设计 §6.5）：接收端按「普通接受失败且名册不含本机」走独立

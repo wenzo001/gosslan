@@ -205,18 +205,38 @@ fn group_wrap_context(group: &str, epoch: u64, issuer: &str, recipient: &str) ->
         .map_err(|e| e.to_string())
 }
 
-/// 接收直连群资料。传输层已比对本次 Hello 的签发者身份。
+/// 接收 v2 群状态。`forwarder` 为 `None` 表示直连签发者本人（传输层已比对
+/// `envelope.issuer == peer_id` 与本次 Hello 公钥）；`Some((peer, hello_key))` 表示由
+/// 一名非签发者的当前成员原样转交（传输层已比对 Hello 公钥与成员自证）。
+///
+/// 转发者必须出现在候选签名名册中、且 `hello_key` 等于状态里该成员的 v2 自证公钥；
+/// 转发路径不接受没有本地已接受状态的首次交付（bootstrap 只走群主直连，避免成员
+/// 借转发把群主身份锚到伪造的 legacy 群行上）。封套签名、签发者权限、版本单调与
+/// 转让链仍全部由 [`accept_group_state_v2`] 校验。
 /// 同一份已提交封套重送不重复落库，不发 UI 事件。
 pub(crate) fn apply_direct_group_state_v2(
     conn: &Connection,
     candidate: &GroupStateEnvelopeV2,
     transfers: &[GroupStateEnvelopeV2],
+    forwarder: Option<(&str, &str)>,
     me: &str,
     identity: &crate::crypto::Identity,
     installed: impl FnOnce([u8; 32]),
 ) -> Result<bool, String> {
     let my_key = identity.ed25519_public_b64();
     let state = &candidate.state;
+    if let Some((peer, peer_key)) = forwarder {
+        let bound = peer != candidate.issuer
+            && state.members.iter().any(|m| m == peer)
+            && state.v2_members.iter().any(|a| {
+                a.device_id == peer
+                    && a.ed25519_pubkey == peer_key
+                    && a.version == crate::e2ee_v2::MEMBER_V2_VERSION
+            });
+        if !bound {
+            return Err("forwarder is not a current member bound to the signed state".into());
+        }
+    }
     if state.state_version == 0 || (state.key_epoch == 0 && !state.key_wraps.is_empty())
         || (state.key_epoch > 0 && state.key_wraps.len() != state.members.len()) {
         return Err("unsupported group state version or key material".into());
@@ -273,7 +293,7 @@ pub(crate) fn apply_direct_group_state_v2(
         let aad = group_wrap_context(&state.group_id, state.key_epoch, &candidate.issuer, me)?;
         Some(crate::crypto::unwrap_group_v2(identity, &aad, &wrap.sealed_key).ok_or("invalid group key wrap")?)
     } else { None };
-    accept_group_state_v2(conn, candidate, transfers, key)?;
+    accept_group_state_v2(conn, candidate, transfers, key, forwarder.is_some())?;
     if let Some(raw) = key { installed(raw); }
     Ok(true)
 }
@@ -432,6 +452,8 @@ fn group_proof_matches_binding(
 /// - 本地无状态（首次 bootstrap）：必须有同 id 的 legacy `groups` 行，且其 `creator`、
 ///   成员集合、管理员集合（后两者与顺序无关）与候选完全一致；`issuer` 必须等于
 ///   `state.creator`；再走 [`accept_group_state_after`] 的 `None` 分支做结构校验。
+///   转发交付（`forwarded = true`）不能自举首次锚点：没有本地已接受状态时只允许
+///   群主直连（传输层已绑定 `issuer == peer`），否则成员可借转发做 creator=self TOFU。
 /// - 本地存储损坏/读失败、legacy 群读取失败都直接报错，**不会被当成"首次状态"**；
 ///   任何拒绝都在写入之前返回，因此不会留下半份状态。
 fn accept_group_state_v2(
@@ -439,6 +461,7 @@ fn accept_group_state_v2(
     candidate: &GroupStateEnvelopeV2,
     transfers: &[GroupStateEnvelopeV2],
     key: Option<[u8; 32]>,
+    forwarded: bool,
 ) -> Result<(), String> {
     let group_id = candidate.state.group_id.as_str();
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -483,6 +506,11 @@ fn accept_group_state_v2(
             return Err("signed state conflicts with local creator".into());
         }
     } else {
+        if forwarded {
+            return Err(format!(
+                "rejected forwarded initial v2 group state for group {group_id:?}: no local v2 anchor"
+            ));
+        }
         if let Some(floor) = get_setting_checked(&tx, &format!("gsv2-floor:{group_id}"))
             .map_err(|e| e.to_string())?
         {
@@ -657,6 +685,41 @@ pub(crate) fn prepare_owner_group_state_v2(
     Ok(Some((envelope, true)))
 }
 
+/// 非签发者的只读转发入口：本机仍是当前群成员、且已有一份包含本机自证的最新已接受
+/// `gsv2` 状态时，原样返回该已落库封套。**不签发、不写库、不推进版本**。
+///
+/// 转发者只是原样转交群主（或旧群主在转让时）签名的封套；能否被对端接受仍由接收端的
+/// 签名、本地锚点、版本单调与转让链校验决定。群主继续走
+/// [`prepare_owner_group_state_v2`] 的签发/发布路径。
+pub(crate) fn forwardable_group_state_v2(
+    conn: &Connection,
+    group_id: &str,
+    me: &str,
+    identity: &crate::crypto::Identity,
+) -> Result<Option<GroupStateEnvelopeV2>, String> {
+    let Some(group) = get_group_checked(conn, group_id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if !group.members.iter().any(|m| m == me) {
+        return Ok(None);
+    }
+    let Some(envelope) = get_group_state_v2(conn, group_id)? else {
+        return Ok(None);
+    };
+    let state = &envelope.state;
+    let my_key = identity.ed25519_public_b64();
+    if !state.members.iter().any(|m| m == me)
+        || !state.v2_members.iter().any(|a| {
+            a.device_id == me
+                && a.ed25519_pubkey == my_key
+                && a.version == crate::e2ee_v2::MEMBER_V2_VERSION
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(envelope))
+}
+
 /// 和 set_group_creator 共用调用方事务。混合群继续使用旧转让，不伪造缺失的成员证明。
 pub(crate) fn sign_group_transfer_v2(
     tx: &rusqlite::Transaction<'_>,
@@ -734,7 +797,7 @@ mod group_state_v2_tests {
         conn: &Connection,
         candidate: &GroupStateEnvelopeV2,
     ) -> Result<(), String> {
-        super::accept_group_state_v2(conn, candidate, &[], None)
+        super::accept_group_state_v2(conn, candidate, &[], None, false)
     }
 
     struct GroupActors {
@@ -1030,7 +1093,7 @@ mod group_state_v2_tests {
         assert_eq!(first.state.key_wraps.len(), first.state.members.len());
         assert_eq!(prepare(), Some((first.clone(), false)));
         let accept = |env: &GroupStateEnvelopeV2| super::apply_direct_group_state_v2(
-            &receiver, env, &[], MEMBER, &actors.member, |key| assert_eq!(key, [env.state.key_epoch as u8; 32]));
+            &receiver, env, &[], None, MEMBER, &actors.member, |key| assert_eq!(key, [env.state.key_epoch as u8; 32]));
         let mut bad = first.state.clone();
         let other = bad.key_wraps.iter().find(|w| w.member_id == ADMIN_A).unwrap().sealed_key.clone();
         bad.key_wraps.iter_mut().find(|w| w.member_id == MEMBER).unwrap().sealed_key = other;
@@ -1134,6 +1197,7 @@ mod group_state_v2_tests {
                 &receiver,
                 e,
                 &[],
+                None,
                 MEMBER,
                 &actors.member, |_| {},
             )
@@ -1142,6 +1206,7 @@ mod group_state_v2_tests {
             &receiver,
             &envelope,
             &[],
+            None,
             MEMBER,
             &actors.admin_a, |_| {}
         )
@@ -1200,6 +1265,7 @@ mod group_state_v2_tests {
                 &receiver,
                 e,
                 &[],
+                None,
                 MEMBER,
                 &actors.member, |_| {},
             )
@@ -1240,7 +1306,7 @@ mod group_state_v2_tests {
         let receiver = conn_with_legacy_group(&actors);
         remember_members(&sender, &actors);
         let accept = |candidate: &GroupStateEnvelopeV2, transfers: &[GroupStateEnvelopeV2]| {
-            super::apply_direct_group_state_v2(&receiver, candidate, transfers, MEMBER, &actors.member, |_| {})
+            super::apply_direct_group_state_v2(&receiver, candidate, transfers, None, MEMBER, &actors.member, |_| {})
         };
         let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
             .unwrap()
@@ -1920,6 +1986,7 @@ mod group_state_v2_tests {
                 &receiver,
                 first,
                 &[],
+                None,
                 MEMBER,
                 &actors.member,
                 |key| installed.set(Some(key)),
@@ -2202,5 +2269,269 @@ mod group_state_v2_tests {
             get_setting(&conn, "gsv2-left-pending:peer-c"),
             Some("{not-json".to_string())
         );
+    }
+
+    // ---- 当前成员原样转发已接受状态（不签发、不写库；接收端仍按锚点/签名/链校验） ----
+
+    #[test]
+    fn forwarded_group_state_requires_member_bound_sender_and_existing_anchor() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        let receiver = anchored_receiver(&actors, &first);
+        let tx = sender.unchecked_transaction().unwrap();
+        let (_, next_key) = crate::commands::rotate_group_key_for_remaining(&tx, GROUP).unwrap();
+        tx.commit().unwrap();
+        let next = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(next.state.state_version, 2);
+        assert_eq!(next.state.key_epoch, 2);
+        assert!(next.state.members.iter().any(|m| m == MEMBER));
+
+        let admin_key = actors.admin_a.ed25519_public_b64();
+        let other_admin_key = actors.admin_b.ed25519_public_b64();
+        let owner_key = actors.owner.ed25519_public_b64();
+        let anchor_raw = stored_raw(&receiver);
+        let epoch_before = get_setting(&receiver, &format!("gk-epoch:{GROUP}"));
+        let members_before = get_group_checked(&receiver, GROUP).unwrap().unwrap().members;
+        let reject = |forwarder: Option<(&str, &str)>,
+                      candidate: &GroupStateEnvelopeV2,
+                      label: &str|
+         -> String {
+            let err = super::apply_direct_group_state_v2(
+                &receiver,
+                candidate,
+                &[],
+                forwarder,
+                MEMBER,
+                &actors.member,
+                |_| panic!("{label}: 拒绝路径不得安装群钥"),
+            )
+            .unwrap_err();
+            assert_eq!(
+                stored_raw(&receiver),
+                anchor_raw,
+                "{label}: 拒绝后本地锚点必须原样保留"
+            );
+            assert_eq!(
+                get_setting(&receiver, &format!("gk-epoch:{GROUP}")),
+                epoch_before,
+                "{label}: 拒绝后 epoch 不得前进"
+            );
+            assert_eq!(
+                get_setting(&receiver, &format!("gk:{GROUP}")),
+                Some(STANDARD.encode([1u8; 32])),
+                "{label}: 拒绝后群钥不得变化"
+            );
+            assert_eq!(
+                get_group_checked(&receiver, GROUP).unwrap().unwrap().members,
+                members_before,
+                "{label}: 拒绝后名册不得变化"
+            );
+            err
+        };
+
+        // 转发者必须同时是候选名册成员、且 Hello 公钥等于其 v2 自证公钥；签发者本人
+        // 不能冒充「转发者」绕过直连绑定。
+        assert!(reject(Some((NEWCOMER, admin_key.as_str())), &next, "non-member forwarder")
+            .contains("forwarder"));
+        assert!(reject(Some((ADMIN_A, other_admin_key.as_str())), &next, "mismatched hello key")
+            .contains("forwarder"));
+        assert!(reject(Some((OWNER, owner_key.as_str())), &next, "issuer as forwarder")
+            .contains("forwarder"));
+        assert!(reject(Some((ADMIN_A, "")), &next, "empty hello key").contains("forwarder"));
+
+        // 成员篡改封套字段（不重签签发者签名）必须验签失败；成员自己另签一版「群主」状态
+        // 必须因签发者不是本地锚点 creator 被拒。
+        let mut tampered = next.clone();
+        tampered.state.name = "Hijacked".into();
+        assert!(reject(Some((ADMIN_A, admin_key.as_str())), &tampered, "tampered state")
+            .contains("signature"));
+        let mut rogue = next.state.clone();
+        rogue.key_epoch = 0;
+        rogue.key_wraps.clear();
+        let rogue = sign_group_state(&actors.admin_a, ADMIN_A, rogue);
+        assert!(reject(
+            Some((ADMIN_B, other_admin_key.as_str())),
+            &rogue,
+            "non-owner issuer"
+        )
+        .contains("local creator"));
+
+        // 无本地锚点时：成员转发不能自举首次状态（只允许群主直连 bootstrap）。
+        let anchorless = conn_with_legacy_group(&actors);
+        let err = super::apply_direct_group_state_v2(
+            &anchorless,
+            &next,
+            &[],
+            Some((ADMIN_A, admin_key.as_str())),
+            MEMBER,
+            &actors.member,
+            |_| panic!("无锚点转发不得安装任何群钥"),
+        )
+        .unwrap_err();
+        assert!(err.contains("no local v2 anchor"), "{err}");
+        assert_eq!(stored_raw(&anchorless), None);
+        assert_eq!(get_setting(&anchorless, &format!("gk:{GROUP}")), None);
+        let direct = conn_with_legacy_group(&actors);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &direct,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |_| {},
+            ),
+            Ok(true),
+            "群主直连的首次 bootstrap 必须保留"
+        );
+        assert_eq!(get_group_state_v2(&direct, GROUP).unwrap(), Some(first.clone()));
+
+        // 有锚点 + 合法转发：接受并解封/安装新群钥；重放幂等。
+        let installed = std::cell::Cell::new(None);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &next,
+                &[],
+                Some((ADMIN_A, admin_key.as_str())),
+                MEMBER,
+                &actors.member,
+                |key| installed.set(Some(key)),
+            ),
+            Ok(true)
+        );
+        assert_eq!(installed.get(), Some(next_key));
+        assert_eq!(get_group_state_v2(&receiver, GROUP).unwrap(), Some(next.clone()));
+        assert_eq!(
+            get_setting(&receiver, &format!("gk-epoch:{GROUP}")),
+            Some("2".to_string())
+        );
+        assert_eq!(
+            get_setting(&receiver, &format!("gk:{GROUP}")),
+            Some(STANDARD.encode(next_key))
+        );
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &next,
+                &[],
+                Some((ADMIN_A, admin_key.as_str())),
+                MEMBER,
+                &actors.member,
+                |_| panic!("同一转发状态重放不得重复安装"),
+            ),
+            Ok(false)
+        );
+
+        // 转发读路径只读已落库封套：当前成员可得原封套；非成员 / 公钥不符 / 无状态
+        // 一律 None；读取本身不写库、不推进版本。
+        let raw_after = stored_raw(&receiver);
+        assert_eq!(
+            super::forwardable_group_state_v2(&receiver, GROUP, MEMBER, &actors.member).unwrap(),
+            Some(next.clone()),
+            "当前成员应能原样转发已接受的最新封套"
+        );
+        assert_eq!(stored_raw(&receiver), raw_after);
+        assert_eq!(
+            super::forwardable_group_state_v2(&receiver, GROUP, NEWCOMER, &actors.member).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::forwardable_group_state_v2(&receiver, GROUP, MEMBER, &actors.admin_a).unwrap(),
+            None,
+            "本机公钥必须等于状态里本机成员自证，不能拿别人的身份转发"
+        );
+        let no_state = conn_with_legacy_group(&actors);
+        assert_eq!(
+            super::forwardable_group_state_v2(&no_state, GROUP, MEMBER, &actors.member).unwrap(),
+            None
+        );
+        super::remove_group_member(&receiver, GROUP, MEMBER).unwrap();
+        assert_eq!(
+            super::forwardable_group_state_v2(&receiver, GROUP, MEMBER, &actors.member).unwrap(),
+            None,
+            "已不是当前群成员就不能再转发"
+        );
+    }
+
+    #[test]
+    fn forwarded_group_state_still_requires_a_continuous_owner_transfer_chain() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        let receiver = anchored_receiver(&actors, &first);
+        for (issuer, identity, successor) in [
+            (OWNER, &actors.owner, ADMIN_A),
+            (ADMIN_A, &actors.admin_a, ADMIN_B),
+        ] {
+            let tx = sender.unchecked_transaction().unwrap();
+            super::sign_group_transfer_v2(&tx, GROUP, issuer, identity, successor).unwrap();
+            super::set_group_creator(&tx, GROUP, successor).unwrap();
+            tx.commit().unwrap();
+        }
+        super::rename_group(&sender, GROUP, "Forwarded").unwrap();
+        let latest = super::prepare_owner_group_state_v2(&sender, GROUP, ADMIN_B, &actors.admin_b)
+            .unwrap()
+            .unwrap()
+            .0;
+        let transfers = super::group_transfers_v2(&sender, GROUP).unwrap();
+        assert_eq!(transfers.len(), 2);
+        assert_eq!(latest.state.state_version, 5);
+
+        let forwarder_key = actors.admin_a.ed25519_public_b64();
+        let forwarder = Some((ADMIN_A, forwarder_key.as_str()));
+        let anchor_raw = stored_raw(&receiver);
+        let members_before = get_group_checked(&receiver, GROUP).unwrap().unwrap().members;
+        let accept = |candidate: &GroupStateEnvelopeV2, chain: &[GroupStateEnvelopeV2]| {
+            super::apply_direct_group_state_v2(
+                &receiver,
+                candidate,
+                chain,
+                forwarder,
+                MEMBER,
+                &actors.member,
+                |_| {},
+            )
+        };
+        // 缺链 / 断链 / 链上篡改：转发同样必须整笔拒绝。
+        for (label, chain) in [
+            ("missing chain", Vec::new()),
+            ("broken chain", transfers[1..].to_vec()),
+            ("tampered chain", {
+                let mut bad = transfers.clone();
+                bad[0].state.name = "tampered".into();
+                bad
+            }),
+        ] {
+            assert!(
+                accept(&latest, &chain).is_err(),
+                "{label}: 转发状态缺有效转让链时必须拒绝"
+            );
+            assert_eq!(stored_raw(&receiver), anchor_raw, "{label}: 锚点不得被覆盖");
+            assert_eq!(
+                get_group_checked(&receiver, GROUP).unwrap().unwrap().members,
+                members_before,
+                "{label}: 名册不得变化"
+            );
+        }
+        // 这一版 latest 恰由新群主 ADMIN_B 签发，但转发者是 ADMIN_A（当前成员、公钥绑定）。
+        assert_eq!(accept(&latest, &transfers), Ok(true));
+        assert_eq!(get_group_state_v2(&receiver, GROUP).unwrap(), Some(latest.clone()));
+        let group = get_group_checked(&receiver, GROUP).unwrap().unwrap();
+        assert_eq!(group.creator, ADMIN_B);
+        assert_eq!(group.name, "Forwarded");
+        assert_eq!(super::group_transfers_v2(&receiver, GROUP).unwrap(), transfers);
     }
 }

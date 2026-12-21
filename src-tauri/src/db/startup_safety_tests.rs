@@ -650,7 +650,7 @@ fn stale_owner_group_key_grant_cannot_roll_back_a_signed_v2_key() {
     let envelope = sign_group_state(&owner, "owner", state);
     let installed = std::cell::Cell::new(None);
     assert_eq!(
-        apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |key| {
+        apply_direct_group_state_v2(&conn, &envelope, &[], None, "me", &me, |key| {
             installed.set(Some(key))
         }),
         Ok(true)
@@ -1177,7 +1177,7 @@ fn legacy_group_key_snapshot_cannot_overwrite_a_signed_group_name() {
     };
     let envelope = sign_group_state(&owner, "owner", state);
     assert_eq!(
-        apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |_| {}),
+        apply_direct_group_state_v2(&conn, &envelope, &[], None, "me", &me, |_| {}),
         Ok(true)
     );
     let owner_proof = envelope
@@ -1482,7 +1482,7 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
     };
     let envelope = sign_group_state(&owner, "owner", state);
     assert_eq!(
-        apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |_| {}),
+        apply_direct_group_state_v2(&conn, &envelope, &[], None, "me", &me, |_| {}),
         Ok(true)
     );
     for proof in &envelope.state.v2_members {
@@ -1805,7 +1805,7 @@ fn mixed_group_fallback_allows_admin_grant_and_rename_while_v2_inactive() {
         },
     );
     assert_eq!(
-        apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |_| {}),
+        apply_direct_group_state_v2(&conn, &envelope, &[], None, "me", &me, |_| {}),
         Ok(true)
     );
     for proof in &envelope.state.v2_members {
@@ -2066,7 +2066,7 @@ fn active_v2_rejects_grantless_snapshot_and_gossip_but_inactive_falls_back() {
         },
     );
     assert_eq!(
-        apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |_| {}),
+        apply_direct_group_state_v2(&conn, &envelope, &[], None, "me", &me, |_| {}),
         Ok(true)
     );
     for proof in &envelope.state.v2_members {
@@ -2274,7 +2274,7 @@ fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
         },
     );
     assert_eq!(
-        apply_direct_group_state_v2(&conn, &signed, &[], "owner", &owner, |_| {}),
+        apply_direct_group_state_v2(&conn, &signed, &[], None, "owner", &owner, |_| {}),
         Ok(true)
     );
     set_setting(&conn, "gk-epoch:g", "0").unwrap();
@@ -2816,7 +2816,7 @@ fn group_protection_level_reports_legacy_v2_and_surfaces_read_errors() {
         },
     );
     assert_eq!(
-        apply_direct_group_state_v2(&conn, &signed, &[], "me", &me, |_| {}),
+        apply_direct_group_state_v2(&conn, &signed, &[], None, "me", &me, |_| {}),
         Ok(true)
     );
     // epoch 0 不写 gk-epoch；`group_key_epoch` 缺省为 1，显式对齐成 0 才能让当前状态匹配。
