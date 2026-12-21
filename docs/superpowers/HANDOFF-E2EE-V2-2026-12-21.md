@@ -9,7 +9,8 @@ ChatGPT 的 Codex Desktop 会话（thread `01a293a1-c777-7892-85cb-a206bddd70b6`
 - `063e3bea` — `wip: preserve ChatGPT group key lifecycle candidate [impact]`：40 个文件（含新增 `src-tauri/src/network/transport/session_v2.rs`）的原始未提交状态，未改内容。
 - `3fe79e9d` — `test: add Plan 7 candidate tests to baselines [plan]`：把 9 个新测试加入 Windows/macOS 基线。
 - `f00b0ee3` — `fix: reject stale owner group key grants [impact]`：接手后修复一个 Critical（见下）。
-- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2090 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）。
+- `5752b6df` — `fix: stop legacy rename overwriting signed group state [plan] [impact]`：接手后修复 legacy 改名覆盖已接受签名状态的群名（见下）。
+- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2093 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）。
 - 本仓库仍是 **active，不能合并/发布/验收为完整 E2EE v2**。没有 merge/push 授权。
 
 **工作目录：** `D:\fwd\code\gosslan-e2ee-v2`；分支 `feat/e2ee-v2-clean`。
@@ -47,7 +48,7 @@ ChatGPT 会话日志里最后一次完整 debug 测试（`plan7-debug7.log`）�
 
 见 `takeover-review` 报告（可查看 subagent 输出，收件箱/聊天记录）：
 
-1. **旧版 `GroupRename` 可覆盖已接受签名群状态的群名**（`handle_group_rename` 只检查 `is_manager` 后直接 `rename_group`；`db/groups.rs` 旧快照路径也会按 owner 改名）。v2 群只应由 owner 的签名状态改写；旧控制帧在 gsv2 存在时应拒绝或至少不能覆盖签名状态。同样检查 creator/admin/members/leave 的旧路径。
+1. **旧版 `GroupRename` 可覆盖已接受签名群状态的群名** —— **已修**（`5752b6df`）：`handle_group_rename` 在 `gsv2` 存在或读失败时拒绝并记 `GROUP_LEGACY_RENAME_REJECTED`；`apply_group_key_snapshot` / `apply_group_gossip_snapshot` 在 `gsv2` 存在时不再用旧 `group_name` 改名；新增 2 个 DB 测试 + 1 个守卫测试。**仍需处理**：旧版 `GroupCreatorChanged`、管理员/成员增删、`GroupMemberLeft` 等 legacy 治理路径仍未检查 `gsv2`；`commands/groups.rs::rename_group` 本地直接改名后靠 `publish_group_state_v2`，需确认 v2 群所有 owner 改名都实际发布成功。
 2. **管理员重邀死路**：`group_add_member` 允许 admin，但新 `GroupKeyGrant.creator` 是 owner，重邀离开的前成员时 bootstrap 用 sender 当 creator 且 `proof.creator == sender`；admin ≠ owner 被拒且无确认事件。也已收到签名群钥后 owner 回退旧版、同 key 的 legacy 重邀会 `legacy_invitation_token=None` 并丢弃、无提示。需要统一邀请模型/确认触发，不要靠旧字段碰运气。
 3. **普通恶意成员可伪造 `grant.creator=self`**：首次收到普通成员的签名补发时 bootstrap 仍信任 sender 为 creator（无带外锚）。至少记录 TOFU 限制或增加 owner 锚；需补测试/产品说明。
 4. **Legacy signed `GroupKey` 快照可把已退出成员加回**：非 owner 处理退群后，延迟的 owner grant 仍带旧 roster；需要显式移除水位/重邀证明。
