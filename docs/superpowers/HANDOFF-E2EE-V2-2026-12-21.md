@@ -14,7 +14,8 @@ ChatGPT 的 Codex Desktop 会话（thread `01a293a1-c777-7892-85cb-a206bddd70b6`
 - `e75a48b9` — `fix: refuse legacy owner transfer after signed v2 state [impact]`：有 gsv2 状态但成员自证不全时，禁止静默退回旧转让（会把新群主锁死）；事务回滚保留原 creator。
 - `c902eaeb` — `fix: fall back to legacy while signed group state is not active [impact]`：新增 `group_v2_active`（成员/管理员/creator/name/key_epoch/v2_members 与当前状态完全匹配且每个其他成员有当前有效自证）；仅当 active 时执行 v2 的 owner-only grant/命令与 legacy rename 禁入；inactive/混合群回退 legacy 管理与旧版改名，避免“已有 gsv2 + 成员降级”卡死。`sign_group_transfer_v2` 在已有 state 且证明不全时仍拒绝转让（不会伪造/回滚 creator）。
 - `9875c6b9` — `fix: reject legacy key and gossip snapshots while v2 active [impact]`：v2 active 时拒绝 grant-less 旧 `GroupKey` 快照、拒绝 group gossip 名册/群名快照、拒绝 legacy `GroupCreatorChanged`；inactive/混合群仍走旧版。旧 `GroupMemberRemoved`/`GroupMemberLeft` 故意未封堵（等待签名移除流程，否则在线移除/退群会断）。active v2 transfer 的 signed-state 路径仍需补回群内系统提示/replay 副作用。
-- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2104 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）；基线 2107 条。
+- `c8c7e7ed` — `fix: restore owner-change notice for signed v2 transfers [plan] [impact]`：signed `GroupStateV2` 首次把 creator 改成新群主时，补回群内“群主已变更”系统消息和 pending recall 重放；重放/无变化不重复；旧版 creator 帧继续被 active v2 拒绝。
+- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2106 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）；基线 2109 条。
 - 2026-12-21 深度进度/验收/死路审查：`test-results/e2ee-v2-review-2026-12-18/AUDIT-2026-12-21.md`（主目录临时报告目录）。结论：方向没偏，但距离用户验收仍远；保护级别/混合群降级、离线与多跳恢复、旧端治理收口是下一步。
 - 本仓库仍是 **active，不能合并/发布/验收为完整 E2EE v2**。没有 merge/push 授权。
 
