@@ -12,7 +12,8 @@ ChatGPT 的 Codex Desktop 会话（thread `01a293a1-c777-7892-85cb-a206bddd70b6`
 - `5752b6df` — `fix: stop legacy rename overwriting signed group state [plan] [impact]`：接手后修复 legacy 改名覆盖已接受签名状态的群名（见下）。
 - `dd98bb5d` — `fix: enforce owner-only group changes after v2 state [impact]`：有签名状态后，非 owner 的 legacy key grant 与管理员改名/加人/移人命令被拒绝；v2 管理员只保留数据。
 - `e75a48b9` — `fix: refuse legacy owner transfer after signed v2 state [impact]`：有 gsv2 状态但成员自证不全时，禁止静默退回旧转让（会把新群主锁死）；事务回滚保留原 creator。
-- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2097 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）；基线 2100 条。
+- `c902eaeb` — `fix: fall back to legacy while signed group state is not active [impact]`：新增 `group_v2_active`（成员/管理员/creator/name/key_epoch/v2_members 与当前状态完全匹配且每个其他成员有当前有效自证）；仅当 active 时执行 v2 的 owner-only grant/命令与 legacy rename 禁入；inactive/混合群回退 legacy 管理与旧版改名，避免“已有 gsv2 + 成员降级”卡死。`sign_group_transfer_v2` 在已有 state 且证明不全时仍拒绝转让（不会伪造/回滚 creator）。
+- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2102 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）；基线 2105 条。
 - 2026-12-21 深度进度/验收/死路审查：`test-results/e2ee-v2-review-2026-12-18/AUDIT-2026-12-21.md`（主目录临时报告目录）。结论：方向没偏，但距离用户验收仍远；保护级别/混合群降级、离线与多跳恢复、旧端治理收口是下一步。
 - 本仓库仍是 **active，不能合并/发布/验收为完整 E2EE v2**。没有 merge/push 授权。
 
@@ -51,7 +52,7 @@ ChatGPT 会话日志里最后一次完整 debug 测试（`plan7-debug7.log`）�
 
 见 `takeover-review` 报告（可查看 subagent 输出，收件箱/聊天记录）：
 
-1. **旧版 `GroupRename` 可覆盖已接受签名群状态的群名** —— **已修**（`5752b6df`）：`handle_group_rename` 在 `gsv2` 存在或读失败时拒绝并记 `GROUP_LEGACY_RENAME_REJECTED`；`apply_group_key_snapshot` / `apply_group_gossip_snapshot` 在 `gsv2` 存在时不再用旧 `group_name` 改名；新增 2 个 DB 测试 + 1 个守卫测试。**仍需处理**：旧版 `GroupCreatorChanged`、管理员/成员增删、`GroupMemberLeft` 等 legacy 治理路径仍未检查 `gsv2`；`commands/groups.rs::rename_group` 本地直接改名后靠 `publish_group_state_v2`，需确认 v2 群所有 owner 改名都实际发布成功。
+1. **旧版 `GroupRename` 可覆盖已接受签名群状态的群名** —— **已修**（`5752b6df` + `c902eaeb`）：仅当 `group_v2_active` 为 true 时拒绝 legacy rename；inactive/混合群允许旧版改名回退。**仍需处理**：旧版 `GroupCreatorChanged`、管理员/成员增删、`GroupMemberLeft` 等 legacy 治理路径仍未检查 v2 active；保护级别 UI 仍未展示。
 2. **管理员重邀死路** —— **已按产品决定收束**（`dd98bb5d`）：v2 群（`gsv2` 存在）中非 owner 的 `GroupKeyGrant` 被 `apply_group_key_snapshot` 拒绝，`rename_group`/`group_add_member`/`group_remove_member` 在非 owner 时返回既有 owner-only 错误；admin 现在是纯数据，不再承诺 v2 admin 能管理。**仍需**：前端/文案对 v2 管理员权限要改成“仅群主”，owner 回退旧版、same-key legacy 重邀仍需验证/修复。
 3. **普通恶意成员可伪造 `grant.creator=self`**：首次收到普通成员的签名补发时 bootstrap 仍信任 sender 为 creator（无带外锚）。至少记录 TOFU 限制或增加 owner 锚；需补测试/产品说明。
 4. **Legacy signed `GroupKey` 快照可把已退出成员加回**：非 owner 处理退群后，延迟的 owner grant 仍带旧 roster；需要显式移除水位/重邀证明。
