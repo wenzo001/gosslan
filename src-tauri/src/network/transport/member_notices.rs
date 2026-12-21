@@ -58,6 +58,33 @@ pub fn signed_state_creator_changed(prior_creator: Option<&str>, next_creator: &
     prior_creator.is_some_and(|prior| prior != next_creator)
 }
 
+/// 已接受的新签名状态相对旧群名册移除了哪些成员（按旧名册顺序、去重）。
+///
+/// active v2 下旧版一次性 `GroupMemberRemoved` 被拒后，剩余成员看到的「X 已被移出群聊」
+/// 系统提示必须由这份已验证的签名状态驱动，不能靠控制帧；首次锚定（无旧群）不提示。
+pub fn signed_state_removed_members(
+    prior_members: Option<&[String]>,
+    next_members: &[String],
+) -> Vec<String> {
+    let Some(prior) = prior_members else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    prior
+        .iter()
+        .filter(|m| !next_members.iter().any(|n| n == *m) && seen.insert(m.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// 签名移除状态被接受、本地群已删除后，按既有 `RemoveSelf` 的行为通知前端：
+/// 群行与历史已经不存在，没有会话可插系统消息，只发「我被移除」+「群列表刷新」两个事件。
+/// 由传输臂在 DB 锁释放后同步调用；不碰库、不 await。
+pub fn emit_signed_self_removal(state: &AppState, group_id: &str) {
+    let _ = state.app.emit("group-member-removed", group_id);
+    let _ = state.app.emit("groups-updated", group_id);
+}
+
 /// 加人通知的文案。此前**加人完全没有通知**（只靠 GroupKey 重发 + 群消息自愈），
 /// 群里其他人根本不知道多了一个成员 —— 而踢人/退群都是有系统消息的，
 /// 同一类事件两种待遇。语言跟随本机设置，与既有两条同口径。

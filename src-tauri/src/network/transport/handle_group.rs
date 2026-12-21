@@ -360,10 +360,68 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                         );
                         replay_pending_recalls_for_group(state, &envelope.state.group_id).await;
                     }
+                    // active v2 下旧版一次性 GroupMemberRemoved 已被拒；剩余成员的「谁被移出」
+                    // 提示也必须基于这份已验证的签名状态（旧名册有、新名册没有的成员），
+                    // 不能靠未确认的控制帧。首次锚定无旧群 ⇒ 列表为空，不凭空提示。
+                    let removed_members = signed_state_removed_members(
+                        prior.as_ref().map(|g| g.members.as_slice()),
+                        &envelope.state.members,
+                    );
+                    for removed in removed_members {
+                        insert_group_system_message(
+                            state,
+                            &envelope.state.group_id,
+                            &group_member_removed_text(
+                                state,
+                                &resolve_nickname(state, &removed),
+                            ),
+                        );
+                    }
                     let _ = state.app.emit("groups-updated", &envelope.state.group_id);
                 }
                 Ok(false) => {}
                 Err(reason) => {
+                    // 旧锚点收到「更高版本、由当前群主签发且不再包含本机」的签名状态：
+                    // 正常接受入口因缺少本机成员身份拒绝它；这里按设计 §6.5 的移除路径
+                    // 复用同一份封套与转让链接受，成功即删除本地群且不安装任何新群密钥。
+                    // 发送方绑定（issuer == peer_id 与 Hello 公钥绑定）已在本臂开头校验。
+                    let removing_self = !envelope
+                        .state
+                        .members
+                        .iter()
+                        .any(|m| m == &state.device_id);
+                    if removing_self {
+                        let removal = {
+                            let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                            db::apply_direct_group_state_v2_removal(
+                                &dbc,
+                                &envelope,
+                                &transfers,
+                                &state.device_id,
+                            )
+                        };
+                        match removal {
+                            Ok(true) => {
+                                state
+                                    .group_keys
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&envelope.state.group_id);
+                                emit_signed_self_removal(state, &envelope.state.group_id);
+                                return;
+                            }
+                            Ok(false) => {}
+                            Err(removal_reason) => {
+                                state.logger.warn(
+                                    "group",
+                                    format!(
+                                        "code=GROUP_STATE_V2_REMOVAL_REJECTED group={} sender={peer_id} reason={removal_reason}",
+                                        envelope.state.group_id
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     state.logger.warn(
                         "group",
                         format!(

@@ -831,6 +831,18 @@ pub fn apply_group_gossip_snapshot(
 /// 刻意**保留**的：`conversation_clocks`（逻辑序号只增不减，删了会撞历史序号）、
 /// `content_transfers`（按 cid 键，跨会话共享，删除需引用计数——登记为已知限制）。
 pub fn delete_group(conn: &Connection, group_id: &str) -> Result<()> {
+    delete_group_with_floor(conn, group_id, None)
+}
+
+/// [`delete_group`] 的实现体；`removal_floor` 是本次删除所依据的、已由本地锚点验证过的签名
+/// 移除状态版本（只有签名移除路径传入）。在保留既有删除/下限/`gk-left` 语义之外，保证
+/// `gsv2-floor:{group_id}` 不低于它：高版本移除状态（例如 v9）被接受后，即使同 id 群行重现，
+/// 旧版本状态也不能再被当成首次 bootstrap 重放。普通退群/删群传 `None`，行为不变。
+pub(crate) fn delete_group_with_floor(
+    conn: &Connection,
+    group_id: &str,
+    removal_floor: Option<u64>,
+) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     if let Some(group) = get_group_checked(&tx, group_id)? {
         set_setting(&tx, &format!("gk-left:{group_id}"), &group.creator)?;
@@ -896,6 +908,15 @@ pub fn delete_group(conn: &Connection, group_id: &str) -> Result<()> {
         params![crate::db::group_history_state_key(group_id)],
     )?;
     forget_group_state_v2(&tx, group_id)?;
+    if let Some(floor) = removal_floor {
+        let key = format!("gsv2-floor:{group_id}");
+        let stored = get_setting_checked(&tx, &key)?
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(0);
+        if floor > stored {
+            set_setting(&tx, &key, &floor.to_string())?;
+        }
+    }
     tx.execute("DELETE FROM groups WHERE id = ?1", params![group_id])?;
     tx.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
     tx.commit()?;

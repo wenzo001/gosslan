@@ -681,6 +681,10 @@ pub async fn group_remove_member(
         (remaining, key)
     };
     resend_group_key_to(s, &group_id, &remaining, key).await;
+    // `resend_group_key_to` 末尾已调用 `publish_group_state_v2`：新签名状态已落库并只扇出给
+    // 剩余成员。被移除者不在名册里，收不到那份状态；把同一份已提交封套（不含他的密钥封装）
+    // 定向补给他，让他按 §6.5 删除本地群而不是留下幽灵群。投递失败会持久化待发，等 Hello 重投。
+    crate::network::transport::publish_group_state_v2_to_removed_peer(s, &group_id, &device_id).await;
     let removed_msg = Message::GroupMemberRemoved {
         group_id: group_id.clone(),
         from: s.device_id.clone(),

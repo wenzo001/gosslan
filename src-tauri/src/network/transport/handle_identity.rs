@@ -112,6 +112,11 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
                 sync_group_states_after_hello(state, &device_id).await;
             }
             flush_group_outbox(state, &device_id).await;
+            if proven {
+                // 离线期间被移除的成员回来了：除正常成员同步外，重投持久化的移除通知。
+                // 排在群密钥/群消息补发之后，避免拉长既有「密钥先于群消息」的窗口。
+                flush_pending_removal_states(state, &device_id).await;
+            }
             // 重连补拉（用户 2026-10-27）：A 发任务时 C 离线、随后 A 也下线 ⇒ C 再上线时
             // 没有任何人会主动推给它。这里向刚连上的 peer 问一份**摘要**，真落后才写 pending，
             // 由 60s 清扫器补拉（全量、幂等）。只在 Hello 上喊，心跳不喊（那是几十秒一次的）。

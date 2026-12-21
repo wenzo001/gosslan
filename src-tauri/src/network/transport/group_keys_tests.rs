@@ -402,3 +402,96 @@
         // 真正的群主转让：旧 creator 与新状态 creator 不同才提示并重放待处理撤回。
         assert!(signed_state_creator_changed(Some("owner-a"), "owner-b"));
     }
+
+    /// 被移除者的签名状态通知必须发「当前已落库的最新封套 + 更早的群主转让链」，且：
+    /// - 只发本机签发的封套（接收端绑定 sender == issuer，不能代新群主发）；
+    /// - 当前名册若已重新包含该 peer，就不能再把旧的“移除状态”发给他。
+    #[test]
+    fn removed_peer_group_state_message_targets_departed_member_with_transfer_history() {
+        use crate::e2ee_v2::{
+            sign_group_state, sign_member_v2, GroupKeyWrapV2, GroupStateV2, MEMBER_V2_VERSION,
+        };
+        let owner = crypto::Identity::generate();
+        let peer = crypto::Identity::generate();
+        let state = |version: u64| GroupStateV2 {
+            group_id: "g".to_string(),
+            state_version: version,
+            key_epoch: 2,
+            name: "G".to_string(),
+            creator: "owner".to_string(),
+            admins: vec![],
+            members: vec!["owner".to_string()],
+            v2_members: vec![sign_member_v2(&owner, "owner", MEMBER_V2_VERSION, 0)],
+            key_wraps: vec![],
+            clock: 1,
+        };
+        let envelope = sign_group_state(&owner, "owner", state(4));
+        let old_transfer = sign_group_state(&owner, "owner", state(3));
+        let future_transfer = sign_group_state(&owner, "owner", state(5));
+        let transfers = vec![old_transfer.clone(), future_transfer];
+        let msg = removed_peer_group_state_message(&envelope, &transfers, "owner", "peer")
+            .expect("本机签发且名册不含 peer 时必须构造移除通知");
+        let Message::GroupStateV2 {
+            envelope: got,
+            transfers: history,
+        } = msg
+        else {
+            panic!("应构造 GroupStateV2 移除通知");
+        };
+        assert_eq!(got, envelope, "必须原样发送已落库的最新封套");
+        assert_eq!(
+            history,
+            vec![old_transfer],
+            "只带版本早于当前封套的转让链，不发送更高版本或当前封套本身"
+        );
+
+        // 状态已重新包含 peer：对方已被加回，不能把旧的移除状态当通知发出去。
+        let mut rejoin = state(6);
+        rejoin.members.push("peer".to_string());
+        rejoin
+            .v2_members
+            .push(sign_member_v2(&peer, "peer", MEMBER_V2_VERSION, 0));
+        rejoin.key_wraps.push(GroupKeyWrapV2 {
+            member_id: "peer".to_string(),
+            sealed_key: "wrap-peer".to_string(),
+        });
+        let rejoin_env = sign_group_state(&owner, "owner", rejoin);
+        assert!(
+            removed_peer_group_state_message(&rejoin_env, &transfers, "owner", "peer").is_none()
+        );
+
+        // 非本机签发（sender != issuer）：不能代另一个群主发他的状态。
+        let other_owner = crypto::Identity::generate();
+        let foreign = sign_group_state(&other_owner, "other-owner", state(4));
+        assert!(removed_peer_group_state_message(&foreign, &transfers, "owner", "peer").is_none());
+    }
+
+    /// 签名移除提示只报「旧名册有、新名册没有」的成员（去重、保序）；首次锚定/仅改名/加人不提示。
+    #[test]
+    fn signed_v2_removed_members_lists_only_prior_members_missing_from_next_state() {
+        let prior = vec![
+            "owner".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+            "a".to_string(),
+        ];
+        let next = vec!["owner".to_string(), "c".to_string()];
+        assert_eq!(
+            signed_state_removed_members(Some(&prior), &next),
+            vec!["a".to_string(), "b".to_string()],
+            "只提示被移除者，不能把新加入的 c 或仍在群里的 owner 算进去"
+        );
+        assert!(
+            signed_state_removed_members(None, &next).is_empty(),
+            "首次锚定没有旧名册，不得凭空提示有人被移出"
+        );
+        assert!(
+            signed_state_removed_members(Some(&prior), &prior).is_empty(),
+            "同状态重放或仅改名/加人时不得提示移除"
+        );
+        assert_eq!(
+            signed_state_removed_members(Some(&prior), &[]).len(),
+            3,
+            "异常空名册也不 panic；按旧名册去重报告"
+        );
+    }

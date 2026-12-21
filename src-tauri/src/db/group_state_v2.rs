@@ -278,6 +278,139 @@ pub(crate) fn apply_direct_group_state_v2(
     Ok(true)
 }
 
+/// 接收「群主签名的更高版本状态已不再包含本机」的移除通知（设计 §6.5）。
+///
+/// 只在本地已有可验证的 `gsv2` 锚点与群行时接受：候选必须由当前锚点 `creator` 签发
+/// （或沿 `transfers` 的连续群主转让链接续）、`state_version` 严格更高、成员表不含 `me`，
+/// 且封套/成员证明全部通过 [`validate_group_state_v2`]。这里**不安装任何新群密钥**：
+/// 被移除者已不在名册中，候选没有发给它的密钥封装，本函数也不解封/写入 `gk:` 或 epoch；
+/// 成功时复用 [`delete_group`] 的本地清理语义（保留 `gsv2-floor` / `gk-left` 等标记），并把
+/// `gsv2-floor` 至少抬到已接受的候选 `state_version`（高版本移除状态不得让旧状态在群行重现后
+/// 重放），返回 `true`。任何拒绝都发生在删除之前，本地群与锚点保持原样。
+pub(crate) fn apply_direct_group_state_v2_removal(
+    conn: &Connection,
+    candidate: &GroupStateEnvelopeV2,
+    transfers: &[GroupStateEnvelopeV2],
+    me: &str,
+) -> Result<bool, String> {
+    let state = &candidate.state;
+    let group_id = state.group_id.as_str();
+    validate_group_state_v2(candidate)?;
+    if state.members.iter().any(|m| m == me) {
+        return Err("candidate state still includes local member".into());
+    }
+    if transfers.len() > MAX_TRANSFER_PROOFS {
+        return Err("too many transfer proofs".into());
+    }
+    let Some(local) = get_group_state_v2(conn, group_id)? else {
+        return Err("missing local v2 group state anchor".into());
+    };
+    if get_group_checked(conn, group_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Err("missing local group".into());
+    }
+    // 转让链只在内存里验签接续：被移除者不需要把链落库，也不会因此安装任何密钥。
+    // 链上每一步必须是真的群主转让（issuer != 新 creator），与正常接受路径同一口径。
+    let mut anchor = &local;
+    for step in transfers
+        .iter()
+        .filter(|e| e.state.state_version > local.state.state_version)
+    {
+        if step.state.group_id != group_id {
+            return Err("transfer proof group id differs from removal state".into());
+        }
+        if step.state.creator == step.issuer
+            || (step.state.key_epoch == 0 && !step.state.key_wraps.is_empty())
+            || (step.state.key_epoch > 0 && step.state.key_wraps.len() != step.state.members.len())
+            || step
+                .state
+                .v2_members
+                .iter()
+                .any(|a| a.version != crate::e2ee_v2::MEMBER_V2_VERSION)
+        {
+            return Err("invalid transfer proof".into());
+        }
+        accept_group_state_after(Some(anchor), step)?;
+        anchor = step;
+    }
+    accept_group_state_after(Some(anchor), candidate)
+        .map_err(|e| format!("rejected v2 removal state for group {group_id:?}: {e}"))?;
+    // 群主本人必须仍是候选名册成员，且 issuer 字段绑定到名册里的那条自证公钥。
+    if !state
+        .v2_members
+        .iter()
+        .any(|a| a.device_id == candidate.issuer && a.ed25519_pubkey == candidate.issuer_ed25519)
+    {
+        return Err("issuer key does not match member proof".into());
+    }
+    delete_group_with_floor(conn, group_id, Some(state.state_version))
+        .map_err(|e| format!("failed to delete group {group_id:?} after signed removal: {e}"))?;
+    Ok(true)
+}
+
+/// 被移除成员离线时，群主把待重投的移除通知按 peer 持久化在 settings
+/// `gsv2-left-pending:{peer}`（JSON 数组，可同时记录多个群）。读失败/坏 JSON 返回 `Err`，
+/// 绝不折成空列表后整份覆盖。
+fn pending_removal_state_key(peer: &str) -> String {
+    format!("gsv2-left-pending:{peer}")
+}
+
+pub(crate) fn pending_removal_state_groups(
+    conn: &Connection,
+    peer: &str,
+) -> Result<Vec<String>, String> {
+    match get_setting_checked(conn, &pending_removal_state_key(peer)).map_err(|e| e.to_string())? {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt pending removal state for peer {peer:?}: {e}")),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// 登记一条待重投的移除通知（幂等）；只改 settings，不动群状态。
+pub(crate) fn mark_pending_removal_state(
+    conn: &Connection,
+    peer: &str,
+    group_id: &str,
+) -> Result<(), String> {
+    let mut ids = pending_removal_state_groups(conn, peer)?;
+    if ids.iter().any(|id| id == group_id) {
+        return Ok(());
+    }
+    ids.push(group_id.to_string());
+    set_setting(
+        conn,
+        &pending_removal_state_key(peer),
+        &serde_json::to_string(&ids).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 投递成功后清掉该 peer 的这条移除通知；清空后删除 settings 键，避免空数组残留。
+pub(crate) fn clear_pending_removal_state(
+    conn: &Connection,
+    peer: &str,
+    group_id: &str,
+) -> Result<(), String> {
+    let mut ids = pending_removal_state_groups(conn, peer)?;
+    let before = ids.len();
+    ids.retain(|id| id != group_id);
+    if ids.len() == before {
+        return Ok(());
+    }
+    if ids.is_empty() {
+        delete_setting(conn, &pending_removal_state_key(peer)).map_err(|e| e.to_string())
+    } else {
+        set_setting(
+            conn,
+            &pending_removal_state_key(peer),
+            &serde_json::to_string(&ids).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
 fn group_proof_matches_binding(
     conn: &Connection,
     proof: &crate::e2ee_v2::MemberV2Attestation,
@@ -1710,6 +1843,364 @@ mod group_state_v2_tests {
             stored_raw(&conn),
             None,
             "bootstrap 读取 legacy 失败时不得写入任何状态"
+        );
+    }
+
+    // ---- 被移除者的签名状态接收路径（设计 §6.5） ----
+
+    /// 真实处于 v2 且已安装群钥的发送方：剩余成员都能给出 v2 自证与好友公钥。
+    fn sender_with_online_key(actors: &GroupActors) -> Connection {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let sender = conn_with_legacy_group(actors);
+        remember_members(&sender, actors);
+        set_setting(&sender, &format!("gk:{GROUP}"), &STANDARD.encode([1u8; 32])).unwrap();
+        // 群主转让后原群主变成对端：`prepare_owner_group_state_v2` 需要它的 X25519 公钥封装新钥。
+        super::add_friend(&sender, OWNER, OWNER, None).unwrap();
+        super::update_friend_pubkeys(
+            &sender,
+            OWNER,
+            Some(&actors.owner.x25519_public_b64()),
+            Some(&actors.owner.ed25519_public_b64()),
+        )
+        .unwrap();
+        for (id, identity) in [
+            (ADMIN_A, &actors.admin_a),
+            (ADMIN_B, &actors.admin_b),
+            (MEMBER, &actors.member),
+        ] {
+            super::add_friend(&sender, id, id, None).unwrap();
+            super::update_friend_pubkeys(
+                &sender,
+                id,
+                Some(&identity.x25519_public_b64()),
+                Some(&identity.ed25519_public_b64()),
+            )
+            .unwrap();
+        }
+        sender
+    }
+
+    /// 发送方准备初始 v1 状态；模拟群主移除 MEMBER 并换钥后的 v2 移除状态（不含 MEMBER 的封装）。
+    fn owner_removal_state(actors: &GroupActors) -> (GroupStateEnvelopeV2, GroupStateEnvelopeV2) {
+        let sender = sender_with_online_key(actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(first.state.state_version, 1);
+        assert!(first.state.members.iter().any(|m| m == MEMBER));
+        let tx = sender.unchecked_transaction().unwrap();
+        super::remove_group_member(&tx, GROUP, MEMBER).unwrap();
+        let _ = crate::commands::rotate_group_key_for_remaining(&tx, GROUP).unwrap();
+        tx.commit().unwrap();
+        let removed = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(removed.state.state_version, first.state.state_version + 1);
+        assert_eq!(removed.state.key_epoch, first.state.key_epoch + 1);
+        assert!(!removed.state.members.iter().any(|m| m == MEMBER));
+        assert!(
+            removed
+                .state
+                .key_wraps
+                .iter()
+                .all(|w| w.member_id != MEMBER),
+            "移除状态不得再给被移除者任何密钥封装"
+        );
+        (first, removed)
+    }
+
+    /// 把初始状态真实安装到接收端，并断言本地群钥已安装。
+    fn anchored_receiver(actors: &GroupActors, first: &GroupStateEnvelopeV2) -> Connection {
+        let receiver = conn_with_legacy_group(actors);
+        let installed = std::cell::Cell::new(None);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                first,
+                &[],
+                MEMBER,
+                &actors.member,
+                |key| installed.set(Some(key)),
+            ),
+            Ok(true)
+        );
+        assert_eq!(installed.get(), Some([1u8; 32]));
+        receiver
+    }
+
+    #[test]
+    fn signed_removal_state_deletes_ghost_group_and_keeps_replay_markers() {
+        let actors = GroupActors::generate();
+        let (first, removed) = owner_removal_state(&actors);
+        // review 第 4 条：已验证的移除状态版本 9 必须成为防重放下限（≥9，含 state_version 而非 key_epoch）。
+        let mut escalated = removed.state.clone();
+        escalated.state_version = 9;
+        let removed = sign_group_state(&actors.owner, OWNER, escalated);
+        let receiver = anchored_receiver(&actors, &first);
+        let epoch_before = super::group_key_epoch(&receiver, GROUP).unwrap();
+        assert_eq!(epoch_before, first.state.key_epoch);
+
+        assert_eq!(
+            super::apply_direct_group_state_v2_removal(&receiver, &removed, &[], MEMBER),
+            Ok(true)
+        );
+        assert!(
+            get_group_checked(&receiver, GROUP).unwrap().is_none(),
+            "移除后本地群行必须删除"
+        );
+        assert_eq!(
+            get_group_state_v2(&receiver, GROUP),
+            Ok(None),
+            "锚点必须随 delete_group 清掉"
+        );
+        assert_eq!(
+            get_setting(&receiver, &format!("gk:{GROUP}")),
+            None,
+            "旧群钥设置必须清掉"
+        );
+        assert_eq!(
+            get_setting(&receiver, &format!("gk-left:{GROUP}")),
+            Some(OWNER.to_string()),
+            "保留既有退群/移除标记 gk-left"
+        );
+        assert_eq!(
+            get_setting(&receiver, &format!("gsv2-floor:{GROUP}")),
+            Some("9".to_string()),
+            "已验证的移除状态版本 9 必须进入防重放下限（不是沿用旧锚点版本，也不是只用 key_epoch）"
+        );
+        assert_eq!(
+            get_setting(&receiver, &format!("gk-epoch:{GROUP}")),
+            Some(epoch_before.to_string()),
+            "移除路径不得安装候选的新 epoch/新群钥"
+        );
+        assert_eq!(
+            get_setting(&receiver, &format!("gk:{GROUP}")),
+            None,
+            "候选里发给剩余成员的新密钥封装不得被本机安装"
+        );
+        let member_rows: i64 = receiver
+            .query_row(
+                "SELECT COUNT(*) FROM group_members WHERE group_id=?1",
+                [GROUP],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(member_rows, 0, "成员关系必须随群删除");
+        // 同一移除状态重放：锚点/群行都已不在 ⇒ 拒绝，不能再“接受”一次或复活群。
+        assert!(super::apply_direct_group_state_v2_removal(&receiver, &removed, &[], MEMBER).is_err());
+        assert!(get_group_checked(&receiver, GROUP).unwrap().is_none());
+    }
+
+    #[test]
+    fn removal_state_rejects_stale_non_owner_tampered_or_anchorless_frames_without_deleting_group() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let actors = GroupActors::generate();
+        let (first, removed) = owner_removal_state(&actors);
+        let receiver = anchored_receiver(&actors, &first);
+        let group_before = get_group_checked(&receiver, GROUP).unwrap().unwrap();
+        let raw_before = stored_raw(&receiver);
+
+        let assert_rejected =
+            |candidate: &GroupStateEnvelopeV2,
+             transfers: &[GroupStateEnvelopeV2],
+             label: &str|
+             -> String {
+                let got = super::apply_direct_group_state_v2_removal(
+                    &receiver, candidate, transfers, MEMBER,
+                );
+                assert!(got.is_err(), "{label}: 必须拒绝，实际 {got:?}");
+                let group = get_group_checked(&receiver, GROUP)
+                    .unwrap()
+                    .expect("拒绝后本地群必须保留");
+                assert_eq!(group.members, group_before.members, "{label}: 成员表不得改变");
+                assert_eq!(
+                    stored_raw(&receiver),
+                    raw_before,
+                    "{label}: 本地锚点不得被覆盖"
+                );
+                got.unwrap_err()
+            };
+
+        // 同版本 / 更低版本（owner 签名、确实不含本机）——必须严格递增。
+        for (label, version) in [
+            ("equal", first.state.state_version),
+            ("lower", first.state.state_version - 1),
+        ] {
+            let mut stale = removed.state.clone();
+            stale.state_version = version;
+            let stale = sign_group_state(&actors.owner, OWNER, stale);
+            assert!(
+                assert_rejected(&stale, &[], label).contains("state version"),
+                "{label}: 应因版本未严格递增被拒"
+            );
+        }
+        // 非群主签发（管理员自己的身份）。
+        let admin_signed = sign_group_state(&actors.admin_a, ADMIN_A, removed.state.clone());
+        assert!(
+            assert_rejected(&admin_signed, &[], "non-owner issuer").contains("issuer"),
+            "非群主签发必须因 issuer 被拒"
+        );
+        // 伪装 issuer = 群主 id，但用管理员的钥匙签名。
+        let spoofed = sign_group_state(&actors.admin_a, OWNER, removed.state.clone());
+        assert!(
+            assert_rejected(&spoofed, &[], "spoofed issuer key").contains("issuer key"),
+            "issuer_ed25519 必须与本地群主自证公钥一致"
+        );
+        // 有效签名后篡改字段。
+        let mut tampered = removed.clone();
+        tampered.state.name.push_str(" tampered");
+        assert!(
+            assert_rejected(&tampered, &[], "tampered signature").contains("signature"),
+            "被篡改的候选必须验签失败"
+        );
+        // 仍是成员（含本机）的更高版本状态不得走移除分支。
+        let mut still_me = first.state.clone();
+        still_me.state_version = first.state.state_version + 1;
+        let still_me = sign_group_state(&actors.owner, OWNER, still_me);
+        assert!(
+            assert_rejected(&still_me, &[], "still contains me")
+                .contains("still includes local member"),
+            "仍包含本机的状态必须留给普通接受路径，不能走移除删除"
+        );
+
+        // 首次联系式移除：本地没有 gsv2 锚点（即使有 legacy 群行）必须拒绝。
+        let anchorless = conn_with_legacy_group(&actors);
+        let err = super::apply_direct_group_state_v2_removal(&anchorless, &removed, &[], MEMBER)
+            .expect_err("无锚点必须拒绝首条移除状态");
+        assert!(
+            err.contains("missing local v2 group state anchor"),
+            "错误应说明缺锚点: {err}"
+        );
+        let group = get_group_checked(&anchorless, GROUP)
+            .unwrap()
+            .expect("拒绝后群必须保留");
+        assert_eq!(group.members, group_before.members);
+        assert_eq!(stored_raw(&anchorless), None);
+
+        // 有锚点但本地群行已不存在：拒绝，不把移除状态落成新锚点。
+        let no_group = anchored_receiver(&actors, &first);
+        no_group
+            .execute("DELETE FROM groups WHERE id = ?1", [GROUP])
+            .unwrap();
+        let err = super::apply_direct_group_state_v2_removal(&no_group, &removed, &[], MEMBER)
+            .expect_err("缺本地群行必须拒绝");
+        assert!(
+            err.contains("missing local group"),
+            "错误应说明缺本地群: {err}"
+        );
+        assert_eq!(get_group_state_v2(&no_group, GROUP), Ok(Some(first.clone())));
+        assert_eq!(
+            get_setting(&no_group, &format!("gk:{GROUP}")),
+            Some(STANDARD.encode([1u8; 32]))
+        );
+    }
+
+    #[test]
+    fn removal_state_accepts_only_a_continuous_owner_transfer_chain() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        let receiver = anchored_receiver(&actors, &first);
+        let tx = sender.unchecked_transaction().unwrap();
+        super::sign_group_transfer_v2(&tx, GROUP, OWNER, &actors.owner, ADMIN_A).unwrap();
+        super::set_group_creator(&tx, GROUP, ADMIN_A).unwrap();
+        tx.commit().unwrap();
+        let tx = sender.unchecked_transaction().unwrap();
+        super::remove_group_member(&tx, GROUP, MEMBER).unwrap();
+        let _ = crate::commands::rotate_group_key_for_remaining(&tx, GROUP).unwrap();
+        tx.commit().unwrap();
+        let latest =
+            super::prepare_owner_group_state_v2(&sender, GROUP, ADMIN_A, &actors.admin_a)
+                .unwrap()
+                .unwrap()
+                .0;
+        assert_eq!(latest.issuer, ADMIN_A);
+        assert_eq!(latest.state.creator, ADMIN_A);
+        assert!(!latest.state.members.iter().any(|m| m == MEMBER));
+        let transfers = super::group_transfers_v2(&sender, GROUP).unwrap();
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers[0].issuer, OWNER);
+        assert_eq!(transfers[0].state.creator, ADMIN_A);
+
+        // 没有转让链：旧锚点仍认 OWNER，新群主签的移除状态要被拒。
+        let err = super::apply_direct_group_state_v2_removal(&receiver, &latest, &[], MEMBER)
+            .expect_err("缺转让链时旧锚点不能接受新群主的移除状态");
+        assert!(
+            err.contains("local creator"),
+            "错误应说明签发者不是本地锚点群主: {err}"
+        );
+        assert!(get_group_checked(&receiver, GROUP).unwrap().is_some());
+
+        // 篡改链上一步必须整笔拒绝。
+        let mut bad_chain = transfers.clone();
+        bad_chain[0].state.name = "tampered".into();
+        assert!(
+            super::apply_direct_group_state_v2_removal(&receiver, &latest, &bad_chain, MEMBER)
+                .is_err()
+        );
+        assert!(get_group_checked(&receiver, GROUP).unwrap().is_some());
+
+        // 连续转让链 + 新群主签发的移除状态：接受并删除本地群。
+        assert_eq!(
+            super::apply_direct_group_state_v2_removal(&receiver, &latest, &transfers, MEMBER),
+            Ok(true)
+        );
+        assert!(get_group_checked(&receiver, GROUP).unwrap().is_none());
+        assert_eq!(get_group_state_v2(&receiver, GROUP), Ok(None));
+        assert_eq!(
+            get_setting(&receiver, &format!("gsv2-floor:{GROUP}")),
+            Some(latest.state.state_version.to_string()),
+            "迁移链上的最新移除状态版本必须成为防重放下限"
+        );
+    }
+
+    #[test]
+    fn pending_removal_notices_are_peer_scoped_serialized_and_clear_after_success() {
+        let conn = mem_with_schema();
+        assert_eq!(
+            super::pending_removal_state_groups(&conn, "peer-a"),
+            Ok(Vec::<String>::new())
+        );
+        super::mark_pending_removal_state(&conn, "peer-a", "g1").unwrap();
+        super::mark_pending_removal_state(&conn, "peer-a", "g2").unwrap();
+        super::mark_pending_removal_state(&conn, "peer-a", "g1").unwrap();
+        assert_eq!(
+            super::pending_removal_state_groups(&conn, "peer-a"),
+            Ok(vec!["g1".to_string(), "g2".to_string()])
+        );
+        assert_eq!(
+            super::pending_removal_state_groups(&conn, "peer-b"),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            get_setting(&conn, "gsv2-left-pending:peer-a"),
+            Some("[\"g1\",\"g2\"]".to_string())
+        );
+        // 只清指定群；同 peer 的其他群与别的 peer 不受影响。
+        super::mark_pending_removal_state(&conn, "peer-b", "g2").unwrap();
+        super::clear_pending_removal_state(&conn, "peer-a", "g1").unwrap();
+        assert_eq!(
+            super::pending_removal_state_groups(&conn, "peer-a"),
+            Ok(vec!["g2".to_string()])
+        );
+        assert_eq!(
+            super::pending_removal_state_groups(&conn, "peer-b"),
+            Ok(vec!["g2".to_string()])
+        );
+        super::clear_pending_removal_state(&conn, "peer-a", "g2").unwrap();
+        assert_eq!(get_setting(&conn, "gsv2-left-pending:peer-a"), None);
+        // 坏 JSON 必须报错，不能折成空列表后被下一次 mark 覆盖掉。
+        set_setting(&conn, "gsv2-left-pending:peer-c", "{not-json").unwrap();
+        assert!(super::pending_removal_state_groups(&conn, "peer-c").is_err());
+        assert!(super::mark_pending_removal_state(&conn, "peer-c", "g1").is_err());
+        assert_eq!(
+            get_setting(&conn, "gsv2-left-pending:peer-c"),
+            Some("{not-json".to_string())
         );
     }
 }

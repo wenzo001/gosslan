@@ -71,6 +71,34 @@ async fn handle_group_member_removed(
     if from == state.device_id {
         return; // 本机发起的移人，本地已处理（含系统消息）
     }
+    // 整群仍完整处于 v2 时，旧版一次性 `GroupMemberRemoved` 不得驱动删除/成员表变更（设计 §6.5）：
+    // v2 的移除只认群主签名的 `GroupStateV2`（更高版本、名册不含被移除者、经本地锚点确认），
+    // 由 GroupStateV2 接收臂按验证结果删群/更新名册并补系统提示。混合/降级群仍走 legacy；
+    // 读库/验签失败同样拒绝（fail closed），不能凭一条未确认的一次性帧删群。
+    {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        match db::group_v2_active(&dbc, &group_id, &state.device_id) {
+            Ok(false) => {}
+            Ok(true) => {
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_LEGACY_REMOVAL_REJECTED group={group_id} from={from} reason=v2_active"
+                    ),
+                );
+                return;
+            }
+            Err(e) => {
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_LEGACY_REMOVAL_REJECTED group={group_id} from={from} reason=state_read_error err={e}"
+                    ),
+                );
+                return;
+            }
+        }
+    }
     // 只接受**群主或管理员**发起的移人（防成员互踢，凭本机管理员名单判定）；
     // 目标若是群主则拒绝——管理员不能移除群主（接收侧兜底，与命令层同一规则）。
     let (is_manager, to_is_owner) = {

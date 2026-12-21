@@ -673,10 +673,15 @@
             "退群路径也必须停投待补发消息"
         );
         // 我本人被移出：群与群密钥都要清 —— 迟到帧不可解密 ⇒ 不会被提醒也不能确认。
+        let delete_groups = include_str!("db/groups.rs");
+        let delete_wrapper = code_flat(&rust_fn_body(delete_groups, "pub fn delete_group("));
+        let delete_impl =
+            code_flat(&rust_fn_body(delete_groups, "pub(crate) fn delete_group_with_floor("));
         assert!(
             transport.contains("db::delete_group(&dbc,&group_id)")
-                && code_flat(&rust_fn_body(include_str!("db/groups.rs"), "pub fn delete_group("))
-                    .contains("DELETEFROMsettingsWHEREkey=?1\",[slot]"),
+                && delete_wrapper.contains("delete_group_with_floor(conn,group_id,None)")
+                && delete_impl.contains("DELETEFROMsettingsWHEREkey=?1\",[slot]")
+                && delete_impl.contains("forget_group_state_v2(&tx,group_id)"),
             "自我移除必须同时删 group 行与 gk 设置（缺密钥，迟到的 remind 帧才打不开）"
         );
     }
@@ -1446,18 +1451,44 @@ fn legacy_creator_change_is_rejected_only_while_v2_is_active() {
         "旧版 GroupCreatorChanged 的拒绝码不得进入签名状态接受路径"
     );
 
-    // 本轮范围：显式移人与主动退群的旧版在线收口暂不阻断（等签名移除流程）。
-    for sig in [
-        "async fn handle_group_member_removed(",
-        "async fn handle_group_member_left(",
-    ] {
-        let legacy = rust_fn_body(membership, sig);
-        assert!(
-            !legacy.contains("group_v2_active(")
-                && !legacy.contains("GROUP_LEGACY_CREATOR_CHANGE_REJECTED"),
-            "{sig} 本轮不应被 v2 active 门控阻断（旧版在线移人/退群仍需可用；若已落地签名移除流程请同步更新本判据）"
-        );
-    }
+    // 签名移除流程已落地：显式移人的旧版一次性 GroupMemberRemoved 只在整群不再完整处于 v2 时
+    // 才可驱动删除/名册变更（设计 §6.5：旧 GroupMemberRemoved 只用于 v1）。v2 激活或状态读失败
+    // 必须留具名码并 return，且门控早于删群/删成员写点（否则可凭未确认的一次性帧删掉 v2 群）。
+    let removed = rust_fn_body(membership, "async fn handle_group_member_removed(");
+    let removed_gate_at = removed
+        .find("db::group_v2_active(&dbc, &group_id, &state.device_id)")
+        .expect("handle_group_member_removed 没有按当前群/群钥/全员证明判断 v2 是否仍激活 ⇒ v2 群仍可被旧移除帧删掉");
+    let removed_reject_at = removed
+        .find("code=GROUP_LEGACY_REMOVAL_REJECTED")
+        .expect("旧版移除帧在 v2 激活时被拒必须留具名码 GROUP_LEGACY_REMOVAL_REJECTED");
+    let removed_delete_at = removed
+        .find("db::delete_group(&dbc, &group_id)")
+        .expect("handle_group_member_removed 的 RemoveSelf 删除锚点不见了 ⇒ 本判据需随实现更新");
+    let removed_member_write_at = removed
+        .find("db::remove_group_member(&dbc, &group_id, &to)")
+        .expect("handle_group_member_removed 的 RemoveOther 写锚点不见了 ⇒ 本判据需随实现更新");
+    let removed_gate = &removed[removed_gate_at..removed_delete_at];
+    assert!(
+        removed_gate_at < removed_reject_at
+            && removed_reject_at < removed_delete_at
+            && removed_reject_at < removed_member_write_at,
+        "v2 激活判定与拒绝必须早于删群/删成员写点（gate {removed_gate_at} / reject {removed_reject_at} / delete {removed_delete_at} / write {removed_member_write_at}）"
+    );
+    assert!(
+        removed_gate.contains("reason=v2_active")
+            && removed_gate.contains("reason=state_read_error")
+            && removed_gate.contains("return;"),
+        "旧版移除帧被拒必须区分 v2 仍激活 / 状态读取失败，并 fail closed 直接返回"
+    );
+    // 主动退群仍由旧通道通知剩余成员/群主（退群者无法签发群主状态；群主收到后换钥并发布
+    // 签名状态，设计 §6.5 对退群的恢复路径仍依赖它）。不得被本轮移除门控一并挡死。
+    let left = rust_fn_body(membership, "async fn handle_group_member_left(");
+    assert!(
+        !left.contains("group_v2_active(")
+            && !left.contains("GROUP_LEGACY_REMOVAL_REJECTED")
+            && !left.contains("GROUP_LEGACY_CREATOR_CHANGE_REJECTED"),
+        "handle_group_member_left 不应被 v2 门控阻断（退群通知是群主换钥/发布新状态的入口）"
+    );
 }
 
 /// E2EE v2 群状态帧（2026-12-18 接线）：路由归群族、先绑直接发送方、只经存储接受助手落库、
@@ -1693,15 +1724,15 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
             && emit_at < ok_false_at,
         "UX 副作用必须全在 Ok(true) 分支内，顺序为 判定 creator 变更 → 插系统消息 → 重放撤回 → groups-updated（helper {helper_at} / insert {insert_at} / replay {replay_at} / emit {emit_at}）"
     );
-    for (anchor, at) in [
-        ("insert_group_system_message(", insert_at),
-        ("replay_pending_recalls_for_group(", replay_at),
-        (emit_anchor, emit_at),
+    for (anchor, at, expected) in [
+        ("insert_group_system_message(", insert_at, 2usize),
+        ("replay_pending_recalls_for_group(", replay_at, 1),
+        (emit_anchor, emit_at, 1),
     ] {
         assert_eq!(
             flat.matches(anchor).count(),
-            1,
-            "GroupStateV2 接收臂只允许一处 `{anchor}`（at {at}）：不得在 Ok(false)/Err/普通更新路径重复插入、重放或广播"
+            expected,
+            "GroupStateV2 接收臂的 `{anchor}` 数量应为 {expected}（首次 at {at}）：一处群主变更提示 + 一处签名移除提示；不得在 Ok(false)/Err/普通更新路径重复插入、重放或广播"
         );
     }
     let helper_call = &flat[helper_at..insert_at];
@@ -1722,6 +1753,31 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
         replay_call.contains("state,&envelope.state.group_id") && replay_call.contains(".await"),
         "重放必须针对同一个 group_id 且真正 await（replay_pending_recalls_for_group(...).await）"
     );
+    // review 第 1 条：active v2 拒收旧版一次性 GroupMemberRemoved 后，剩余成员的「被移出」提示
+    // 必须由这份已验证的签名状态驱动（旧名册有、新名册没有），且在 groups-updated 之前落库。
+    let removed_members_at = flat
+        .find("signed_state_removed_members(")
+        .expect("签名状态接受路径必须按新旧名册计算被移除成员（移除提示要基于有效确认）");
+    let removed_text_at = flat
+        .find("group_member_removed_text(")
+        .expect("被签名状态移除的成员必须补一条「已被移出群聊」系统提示");
+    let removed_insert_at = flat[..removed_text_at]
+        .rfind("insert_group_system_message(")
+        .expect("被移出提示必须经 insert_group_system_message 插入");
+    assert!(
+        replay_at < removed_members_at
+            && removed_members_at < removed_insert_at
+            && removed_insert_at < removed_text_at
+            && removed_text_at < emit_at,
+        "移除提示必须在重放之后、groups-updated 之前，且顺序为 算移除成员 → 插系统消息 → 写文案（members {removed_members_at} / insert {removed_insert_at} / text {removed_text_at} / emit {emit_at}）"
+    );
+    let removed_notice_call = &flat[removed_members_at..emit_at];
+    assert!(
+        removed_notice_call.contains("prior.as_ref().map(|g|g.members.as_slice())")
+            && removed_notice_call.contains("&envelope.state.members")
+            && removed_notice_call.contains("resolve_nickname(state,&removed)"),
+        "移除成员列表必须来自接受前读到的旧群名册与新签名名册；文案用 group_member_removed_text + resolve_nickname"
+    );
 
     // 纯函数本体也必须真的在做 creator 比较（不能只留名字）：去掉比较即红。
     let notices = include_str!("network/transport/member_notices.rs");
@@ -1730,6 +1786,13 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
     assert!(
         helper_flat.contains("prior_creator.is_some_and(|prior|prior!=next_creator)"),
         "signed_state_creator_changed 必须比较旧/新 creator，并把 None（无旧群）视为不提示"
+    );
+    let removed_helper = rust_fn_body(notices, "pub fn signed_state_removed_members(");
+    let removed_helper_flat = code_flat(&removed_helper);
+    assert!(
+        removed_helper_flat.contains("letSome(prior)=prior_memberselse{returnVec::new();}")
+            && removed_helper_flat.contains("!next_members.iter().any(|n|n==*m)"),
+        "signed_state_removed_members 必须把无旧群视为空、只报告旧名册有而新名册没有的成员"
     );
 
     // 发起方（旧群主）不会收到自己发出的签名状态（publish 的 recipient 排除 me），
@@ -1807,6 +1870,340 @@ fn group_state_v2_builder_is_pure_and_wired_to_owner_sync() {
         let command = rust_fn_body(all_commands_src(), function);
         assert!(command.contains("publish_group_state_v2("), "{function} 未接通签名群状态发送");
     }
+}
+
+/// 被移除者的签名状态移除路径（设计 §6.5）：接收端按「普通接受失败且名册不含本机」走独立
+/// 移除分支、锁外发事件；发送端把已落库的最新封套定向补发给被移除设备，失败持久化待发并在
+/// 对方 Hello 时重投。行为半边见 `db::group_state_v2_tests::signed_removal_state_deletes_ghost_group_and_keeps_replay_markers`
+/// / `removal_state_rejects_stale_non_owner_tampered_or_anchorless_frames_without_deleting_group`
+/// / `removal_state_accepts_only_a_continuous_owner_transfer_chain` 与
+/// `network::transport::tests::removed_peer_group_state_message_targets_departed_member_with_transfer_history`。
+/// 这里钉接线、顺序与禁止项（锚点缺失即 panic，防扫描型守卫空转）：
+/// - 普通 `apply_direct_group_state_v2` 保留；只有它失败且 `members` 不含本机时才调移除入口；
+/// - 移除入口只在 DB 锁块内调用、锁块在 `match removal`/发事件前结束，移除分支不再 await；
+/// - 接受后先清内存群钥、再发 `group-member-removed` + `groups-updated`（同既有 RemoveSelf）；
+/// - DB 移除函数验签/验锚点/验授权/版本严格递增后才 `delete_group`，且不安装任何群钥/密钥封装；
+/// - 发送端只发已落库封套（不新签），发送前写 `gsv2-left-pending:{peer}`；`try_send` 的 Ok
+///   只是入队、不算送达确认（GroupStateV2 无回执帧），故保留到「重新入群/群已删/不再由本机
+///   签发」等确认失效才清除；
+/// - `group_remove_member` 在新状态发布（`resend_group_key_to` 末尾的 publish）之后定向补发；
+/// - Hello 在正常成员同步之后重投 pending；send guard 与 helper 的锚点逐条非空。
+#[test]
+fn signed_group_state_v2_removal_path_is_wired_lock_safe_and_retried_on_hello() {
+    // ---- 接收端 handler ----
+    let arms = include_str!("network/transport/handle_group.rs");
+    let body = rust_fn_body(arms, "async fn handle_group_messages(");
+    let arm_at = body
+        .find("Message::GroupStateV2 {")
+        .expect("handle_group 里没有 GroupStateV2 处理臂 ⇒ 无法核对移除分支");
+    let catch_at = body.rfind("_ => {}").expect("catch-all 不见了 ⇒ 锚点失效");
+    let arm = &body[arm_at..catch_at];
+    let flat = code_flat(arm);
+    let normal_at = flat
+        .find("db::apply_direct_group_state_v2(")
+        .expect("普通接受入口必须保留");
+    let removing_self_at = flat
+        .find("letremoving_self=!envelope.state.members.iter().any(|m|m==&state.device_id);")
+        .expect("必须按「候选名册不含本机」显式进入移除分支");
+    let removal_at = flat
+        .find("db::apply_direct_group_state_v2_removal(")
+        .expect("GroupStateV2 接收臂没有接上签名移除入口");
+    let lock_at = flat[..removal_at]
+        .rfind("letdbc=state.db.lock")
+        .expect("移除入口必须在 DB 锁块内调用");
+    let removal_match_at = flat[removal_at..]
+        .find("matchremoval{")
+        .map(|i| removal_at + i)
+        .expect("移除结果必须在 DB 锁块外分支");
+    let key_remove_at = flat
+        .find(".remove(&envelope.state.group_id)")
+        .expect("接受移除后必须清掉内存群钥");
+    let emit_at = flat
+        .find("emit_signed_self_removal(state,&envelope.state.group_id)")
+        .expect("接受移除后必须像 RemoveSelf 一样通知前端");
+    assert!(
+        normal_at < removing_self_at && removing_self_at < removal_at,
+        "普通 apply 必须保留，且只有「名册不含本机」的失败才走移除分支（normal {normal_at} / removing_self {removing_self_at} / removal {removal_at}）"
+    );
+    assert!(
+        flat[removal_at..removal_match_at]
+            .contains("db::apply_direct_group_state_v2_removal(&dbc,&envelope,&transfers,&state.device_id,)"),
+        "移除分支必须复用同一份 envelope/transfers 与本机 device_id（发送方绑定已在该臂开头校验）"
+    );
+    assert!(
+        lock_at < removal_at && removal_at < removal_match_at,
+        "移除调用必须包在 DB 锁块内，并在锁外 match 结果"
+    );
+    let block_end = flat[lock_at..]
+        .find("};")
+        .map(|i| lock_at + i)
+        .expect("移除 DB 锁块缺少结束");
+    assert!(
+        block_end < removal_match_at,
+        "移除 DB 锁块必须在 match removal / 发事件之前结束 ⇒ 锁不得跨 await/emit"
+    );
+    assert!(
+        !flat[block_end..].contains("dbc"),
+        "移除分支在 DB 锁块结束后不得再持有/使用 dbc"
+    );
+    assert!(
+        removal_at < key_remove_at && key_remove_at < emit_at,
+        "接受移除后必须先清内存群钥、再发事件（remove {key_remove_at} / emit {emit_at}）"
+    );
+    assert!(
+        flat[removal_at..].contains("Ok(true)=>{") && flat[removal_at..].contains("Ok(false)=>{}"),
+        "移除分支必须只在 Ok(true) 时清群钥/发事件，Ok(false) 不重复副作用"
+    );
+    assert!(
+        !flat[removal_at..].contains(".await"),
+        "移除分支（DB 锁块 / 事件 / 日志）不得出现 await"
+    );
+    assert!(
+        flat.contains("code=GROUP_STATE_V2_REMOVAL_REJECTED")
+            && flat.contains("group={}")
+            && flat.contains("sender={peer_id}")
+            && flat.contains("reason={removal_reason}"),
+        "移除拒绝必须留具名码 GROUP_STATE_V2_REMOVAL_REJECTED 并带群/发送方/原因"
+    );
+    for forbidden in ["db::delete_group(", "db::set_setting(", "db::set_group_state_v2(", "install_group_key"] {
+        assert!(
+            !arm.contains(forbidden),
+            "GroupStateV2 接收臂不许直接 `{forbidden}`：删除只许经 DB 移除入口，且不得安装新钥"
+        );
+    }
+
+    // 事件 helper 与既有 RemoveSelf 同形：两个事件、同步、先 removed 后 groups-updated。
+    let notices = include_str!("network/transport/member_notices.rs");
+    let emit = rust_fn_body(notices, "pub fn emit_signed_self_removal(");
+    let emit_flat = code_flat(&emit);
+    let removed_emit = emit_flat
+        .find("state.app.emit(\"group-member-removed\",group_id)")
+        .expect("签名移除必须发 group-member-removed（前端据此清会话/跳转）");
+    let updated_emit = emit_flat
+        .find("state.app.emit(\"groups-updated\",group_id)")
+        .expect("签名移除必须发 groups-updated（群列表/详情同步刷新）");
+    assert!(removed_emit < updated_emit, "事件顺序应与既有 RemoveSelf 一致");
+    assert!(!emit.contains(".await"), "事件 helper 必须同步，锁外直接调用");
+
+    // ---- DB 移除入口 ----
+    let state_src = include_str!("db/group_state_v2.rs");
+    let removal_db = rust_fn_body(state_src, "pub(crate) fn apply_direct_group_state_v2_removal(");
+    let removal_db_flat = code_flat(&removal_db);
+    for required in [
+        "validate_group_state_v2(candidate)?",
+        "state.members.iter().any(|m|m==me)",
+        "missing local v2 group state anchor",
+        "get_group_state_v2(conn,group_id)?",
+        "missing local group",
+        "accept_group_state_after(Some(anchor),candidate)",
+        "issuer key does not match member proof",
+        "delete_group_with_floor(conn,group_id,Some(state.state_version))",
+        "Ok(true)",
+    ] {
+        assert!(
+            removal_db_flat.contains(&code_flat(required)),
+            "DB 移除入口缺少必需步骤 `{required}` ⇒ 校验/授权/删除可能被绕过"
+        );
+    }
+    let validate_db_at = removal_db_flat.find("validate_group_state_v2(candidate)?").unwrap();
+    let anchor_db_at = removal_db_flat.find("get_group_state_v2(conn,group_id)?").unwrap();
+    let accept_db_at = removal_db_flat
+        .find("accept_group_state_after(Some(anchor),candidate)")
+        .unwrap();
+    let delete_db_at = removal_db_flat
+        .find("delete_group_with_floor(conn,group_id,Some(state.state_version))")
+        .unwrap();
+    assert!(
+        validate_db_at < anchor_db_at && anchor_db_at < accept_db_at && accept_db_at < delete_db_at,
+        "顺序必须是 验候选 → 验本地锚点 → 验签发权限/版本 → 删除（validate {validate_db_at} / anchor {anchor_db_at} / accept {accept_db_at} / delete {delete_db_at}）"
+    );
+    for forbidden in [
+        "install_group_key",
+        "unwrap_group_v2",
+        "set_group_state_v2",
+        "set_setting",
+        "remember_transfer_v2",
+        "try_send",
+        ".emit(",
+        ".await",
+    ] {
+        assert!(
+            !removal_db_flat.contains(forbidden),
+            "DB 移除入口不许出现 `{forbidden}`：只删除、不安装新钥/新状态、不发帧"
+        );
+    }
+    for helper in [
+        "pub(crate) fn pending_removal_state_groups(",
+        "pub(crate) fn mark_pending_removal_state(",
+        "pub(crate) fn clear_pending_removal_state(",
+    ] {
+        assert!(state_src.contains(helper), "缺少持久化待重投移除通知的 `{helper}`");
+    }
+    assert!(
+        state_src.contains("gsv2-left-pending:{peer}"),
+        "待重投移除通知必须使用持久化 settings 键 gsv2-left-pending:{{peer}}（不能只存内存）"
+    );
+    // review 第 4 条：被接受的移除状态版本必须进入 gsv2-floor（≥ 候选 state_version），
+    // 不能只记旧锚点版本或 key_epoch。
+    let groups_src = include_str!("db/groups.rs");
+    let delete_impl =
+        code_flat(&rust_fn_body(groups_src, "pub(crate) fn delete_group_with_floor("));
+    assert!(
+        delete_impl.contains("Some(floor)=removal_floor")
+            && delete_impl.contains("floor>stored")
+            && delete_impl.contains("set_setting(&tx,&key,&floor.to_string())"),
+        "delete_group_with_floor 必须把已验证的移除状态 state_version 抬进 gsv2-floor（且只在比旧下限高时写）"
+    );
+
+    // ---- 发送端 helper ----
+    let view = crate::network::transport_src_for_guards();
+    let builder = rust_fn_body(&view, "fn removed_peer_group_state_message(");
+    let builder_flat = code_flat(&builder);
+    for required in [
+        "envelope.issuer!=me",
+        "envelope.state.members.iter().any(|m|m==peer)",
+        "e.state.state_version<envelope.state.state_version",
+        "Message::GroupStateV2",
+    ] {
+        assert!(
+            builder_flat.contains(&code_flat(required)),
+            "移除通知构造器缺少 `{required}` ⇒ 可能给重新入群者发旧移除状态或代他人签发"
+        );
+    }
+    let publish =
+        rust_fn_body(&view, "pub(crate) async fn publish_group_state_v2_to_removed_peer(");
+    let publish_flat = code_flat(&publish);
+    for required in [
+        "db::get_group_state_v2(&dbc,group_id)",
+        "db::group_transfers_v2(&dbc,group_id)",
+        "group_state_peer_key(state,peer)",
+        "removed_peer_group_state_message(&envelope,&transfers,&state.device_id,peer)",
+        "try_send(state,peer,&msg).await",
+        "mark_removal_pending(state,peer,group_id)",
+        "clear_removal_pending(state,peer,group_id)",
+        "GROUP_STATE_V2_REMOVAL_DEFERRED",
+        "GROUP_STATE_V2_REMOVAL_PENDING_DROPPED",
+    ] {
+        assert!(
+            publish_flat.contains(&code_flat(required)),
+            "移除通知发送 helper 缺少 `{required}` ⇒ 发送/待发/清理链路不完整"
+        );
+    }
+    for forbidden in [
+        "prepare_owner_group_state_v2",
+        "unwrap_group_v2",
+        "install_group_key",
+    ] {
+        assert!(
+            !publish_flat.contains(forbidden),
+            "移除通知必须发已落库封套（不带新钥），不许出现 `{forbidden}`"
+        );
+    }
+    let mark_helper = code_flat(&rust_fn_body(&view, "fn mark_removal_pending("));
+    let clear_helper = code_flat(&rust_fn_body(&view, "fn clear_removal_pending("));
+    assert!(
+        mark_helper.contains("db::mark_pending_removal_state(&dbc,peer,group_id)")
+            && clear_helper.contains("db::clear_pending_removal_state(&dbc,peer,group_id)"),
+        "待发写/清 helper 必须走持久化 DB 函数（gsv2-left-pending），不能只改内存"
+    );
+    // review 第 1 条：try_send Ok 只是入队，不是「对方已删本地群」的确认（GroupStateV2 没有回执帧）。
+    // pending 必须在发送前落盘并保留；只有确认失效（重新入群 / 群已删 / 不再由本机签发）才清除。
+    let sent_at = publish_flat
+        .find("try_send(state,peer,&msg).await")
+        .expect("发送 helper 必须真正 try_send");
+    let sent_window = &publish_flat[sent_at..];
+    let ok_at = sent_window
+        .find("Ok(())=>{")
+        .expect("try_send 成功分支不见了");
+    let err_at = sent_window
+        .find("Err(e)=>{")
+        .expect("try_send 失败分支不见了");
+    assert!(
+        ok_at < err_at,
+        "try_send 结果分支顺序应为 Ok → Err（ok {ok_at} / err {err_at}）"
+    );
+    let ok_window = &sent_window[ok_at..err_at];
+    assert!(
+        !ok_window.contains("clear_removal_pending")
+            && !ok_window.contains("db::clear_pending_removal_state")
+            && ok_window.contains("pending=kept"),
+        "try_send Ok 只代表入队，不得据此清掉 pending（必须保留到有确认失效证据；日志标明 pending=kept）"
+    );
+    let mark_before_send = publish_flat[..sent_at]
+        .rfind("mark_removal_pending(state,peer,group_id)")
+        .expect("发送前必须先持久化 pending，否则帧入队后链路断掉就成幽灵群");
+    assert!(
+        mark_before_send < sent_at,
+        "pending 写入必须早于 try_send（mark {mark_before_send} / send {sent_at}）"
+    );
+    for reason in ["reason=rejoined", "reason=not_issuer", "reason=group_missing"] {
+        let at = publish_flat
+            .find(reason)
+            .unwrap_or_else(|| panic!("确认失效分支 `{reason}` 不见了"));
+        assert!(
+            publish_flat[..at].contains("clear_removal_pending(state,peer,group_id)"),
+            "`{reason}` 是确认通知失效的分支：清除 pending 必须排在该日志之前"
+        );
+    }
+    assert!(
+        publish_flat.contains("GROUP_STATE_V2_REMOVAL_PENDING_DROPPED"),
+        "失效分支必须留具名码 GROUP_STATE_V2_REMOVAL_PENDING_DROPPED"
+    );
+
+    // Hello 在正常成员同步之后重投 pending。
+    let flush = rust_fn_body(&view, "async fn flush_pending_removal_states(");
+    assert!(
+        flush.contains("db::pending_removal_state_groups(")
+            && flush.contains("publish_group_state_v2_to_removed_peer(state, &group_id, peer).await"),
+        "flush_pending_removal_states 必须读持久化列表并重投"
+    );
+    let identity = rust_fn_body(&view, "async fn handle_identity_and_friend_messages(");
+    let (hello, _) = identity
+        .split_once("Message::Heartbeat {")
+        .expect("Hello/Heartbeat 分界不见了");
+    let proven_at = hello
+        .find("if proven {")
+        .expect("Hello 的 proven 门控不见了");
+    let hello_proven = &hello[proven_at..];
+    let sync_at = hello_proven
+        .find("sync_group_states_after_hello(state, &device_id).await")
+        .expect("Hello 缺正常成员状态同步");
+    let flush_at = hello_proven
+        .find("flush_pending_removal_states(state, &device_id).await")
+        .expect("Hello 必须在 peer 重新连接时重投移除通知");
+    assert!(
+        sync_at < flush_at,
+        "Hello 的重投必须排在正常成员状态同步之后（sync {sync_at} / flush {flush_at}）"
+    );
+
+    // 命令层：新状态发布之后（resend_group_key_to 末尾 publish）才定向补发，且仍保留旧控制帧。
+    let commands = include_str!("commands/groups.rs");
+    let resend = rust_fn_body(commands, "async fn resend_group_key_to(");
+    assert!(
+        resend.contains("publish_group_state_v2(s, group_id, None).await"),
+        "resend_group_key_to 必须在末尾发布最新签名状态（group_remove_member 依赖它先落库）"
+    );
+    let remove = rust_fn_body(commands, "pub async fn group_remove_member(");
+    let resend_at = remove
+        .find("resend_group_key_to(s, &group_id, &remaining, key).await")
+        .expect("group_remove_member 必须先给剩余成员发新钥/发布新状态");
+    let to_removed_at = remove
+        .find("publish_group_state_v2_to_removed_peer(s, &group_id, &device_id).await")
+        .expect("group_remove_member 必须把当前签名状态定向补发给被移除设备");
+    let legacy_at = remove
+        .find("Message::GroupMemberRemoved")
+        .expect("v1 的 GroupMemberRemoved 控制帧必须保留");
+    assert!(
+        resend_at < to_removed_at && to_removed_at < legacy_at,
+        "顺序必须是 剩余成员换钥/发布新状态 → 给被移除者补发签名状态 → v1 控制帧（resend {resend_at} / removed {to_removed_at} / legacy {legacy_at}）"
+    );
+    assert_eq!(
+        remove
+            .matches("publish_group_state_v2_to_removed_peer(")
+            .count(),
+        1,
+        "group_remove_member 只允许一处定向补发调用"
+    );
 }
 
 #[test]

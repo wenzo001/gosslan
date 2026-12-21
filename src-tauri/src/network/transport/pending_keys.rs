@@ -112,6 +112,257 @@ pub(crate) async fn publish_group_state_v2(state: &AppState, group_id: &str, pee
     }
 }
 
+/// 为已不在当前签名名册里的被移除者构造移除通知：发当前已落库的群主签名状态，
+/// 并带上版本早于它的群主转让链，便于对方从旧锚点沿链接续。
+///
+/// 只发本机签发的状态（接收端要求 `sender == issuer`，中继/过期签署者不能代发）；
+/// 若当前名册已经重新包含该 peer，则返回 `None`，不把“移除状态”当通知发给他。
+fn removed_peer_group_state_message(
+    envelope: &crate::e2ee_v2::GroupStateEnvelopeV2,
+    transfers: &[crate::e2ee_v2::GroupStateEnvelopeV2],
+    me: &str,
+    peer: &str,
+) -> Option<Message> {
+    if envelope.issuer != me || envelope.state.members.iter().any(|m| m == peer) {
+        return None;
+    }
+    let history = transfers
+        .iter()
+        .filter(|e| e.state.state_version < envelope.state.state_version)
+        .cloned()
+        .collect();
+    Some(Message::GroupStateV2 {
+        envelope: envelope.clone(),
+        transfers: history,
+    })
+}
+
+fn mark_removal_pending(state: &AppState, peer: &str, group_id: &str) {
+    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = db::mark_pending_removal_state(&dbc, peer, group_id) {
+        state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_STATE_V2_REMOVAL_PENDING_WRITE_FAILED group={group_id} peer={peer} err={e}"
+            ),
+        );
+    }
+}
+
+fn clear_removal_pending(state: &AppState, peer: &str, group_id: &str) {
+    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = db::clear_pending_removal_state(&dbc, peer, group_id) {
+        state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_STATE_V2_REMOVAL_PENDING_CLEAR_FAILED group={group_id} peer={peer} err={e}"
+            ),
+        );
+    }
+}
+
+/// 移除成员后，把当前已落库的群主签名状态定向发给被移除设备（名册已不含他、也没有他的
+/// 密钥封装）。`try_send` 的 `Ok` 只代表帧进入本机队列，**不是**对方已删除本地群的送达确认
+/// （GroupStateV2 没有回执帧）；所以发送前就把 `group_id` 持久化到
+/// `gsv2-left-pending:{peer}` 并保留，只有当前群行/已落库状态确认通知已失效（对方已重新入群、
+/// 群已不存在、或本机已不是该状态签发者）才清除。对方每次 Hello 都重投，直到确认失效 ——
+/// 宁可重发一条幂等的已认证状态，也不让一次丢帧留下幽灵群。
+///
+/// 只读已提交的 `gsv2:{group_id}`（不在这里新签一版），所以发给对方的就是剩余成员收到的同一份
+/// 最新状态。
+pub(crate) async fn publish_group_state_v2_to_removed_peer(
+    state: &AppState,
+    group_id: &str,
+    peer: &str,
+) -> bool {
+    let pending = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::pending_removal_state_groups(&dbc, peer)
+    };
+    let previously_pending = match pending {
+        Ok(ids) => ids.iter().any(|id| id == group_id),
+        Err(e) => {
+            state.logger.warn(
+                "group",
+                format!(
+                    "code=GROUP_STATE_V2_REMOVAL_PENDING_READ_FAILED group={group_id} peer={peer} err={e}"
+                ),
+            );
+            return false;
+        }
+    };
+    let loaded = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        match db::get_group_state_v2(&dbc, group_id) {
+            Ok(Some(envelope)) => match db::group_transfers_v2(&dbc, group_id) {
+                Ok(transfers) => Ok(Some((
+                    envelope,
+                    transfers,
+                    db::get_group_checked(&dbc, group_id),
+                ))),
+                Err(e) => Err(format!("transfers: {e}")),
+            },
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    let (envelope, transfers, group) = match loaded {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            if previously_pending {
+                let group_exists = {
+                    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    matches!(db::get_group_checked(&dbc, group_id), Ok(Some(_)))
+                };
+                if group_exists {
+                    state.logger.warn(
+                        "group",
+                        format!(
+                            "code=GROUP_STATE_V2_REMOVAL_STATE_MISSING group={group_id} peer={peer}"
+                        ),
+                    );
+                } else {
+                    clear_removal_pending(state, peer, group_id);
+                    state.logger.warn(
+                        "group",
+                        format!(
+                            "code=GROUP_STATE_V2_REMOVAL_PENDING_DROPPED group={group_id} peer={peer} reason=group_missing"
+                        ),
+                    );
+                }
+            }
+            // 没有已接受的签名状态（旧版群/从未发布成功）⇒ 没有可发的移除通知。
+            return false;
+        }
+        Err(e) => {
+            state.logger.warn(
+                "group",
+                format!(
+                    "code=GROUP_STATE_V2_REMOVAL_STATE_READ_FAILED group={group_id} peer={peer} err={e}"
+                ),
+            );
+            return false;
+        }
+    };
+    let group = match group {
+        Ok(group) => group,
+        Err(e) => {
+            // 读失败不等于“已被重新加回”：保留 pending，等下一次机会。
+            if previously_pending {
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_STATE_V2_REMOVAL_GROUP_READ_FAILED group={group_id} peer={peer} err={e}"
+                    ),
+                );
+            }
+            return false;
+        }
+    };
+    if group
+        .as_ref()
+        .is_some_and(|g| g.members.iter().any(|m| m == peer))
+    {
+        // 对方已被重新加回：正常成员同步会送当前状态，旧的移除通知作废。
+        clear_removal_pending(state, peer, group_id);
+        if previously_pending {
+            state.logger.info(
+                "group",
+                format!(
+                    "code=GROUP_STATE_V2_REMOVAL_PENDING_OBSOLETE group={group_id} peer={peer} reason=rejoined"
+                ),
+            );
+        }
+        return false;
+    }
+    if envelope.state.members.iter().any(|m| m == peer) {
+        // 群行已不含他、已落库状态却还包含他：本次移除后的签名状态尚未推进（发布失败）。
+        // 不把会让他留在群里的旧状态发出去；保留 pending，等最新状态发布后再重投。
+        mark_removal_pending(state, peer, group_id);
+        state.logger.warn(
+            "group",
+            format!("code=GROUP_STATE_V2_REMOVAL_STATE_STALE group={group_id} peer={peer}"),
+        );
+        return false;
+    }
+    if envelope.issuer != state.device_id {
+        // 接收端绑定 sender == issuer；本机不是这份状态的签发者（例如已转让给新群主）时无法代发。
+        clear_removal_pending(state, peer, group_id);
+        state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_STATE_V2_REMOVAL_PENDING_DROPPED group={group_id} peer={peer} reason=not_issuer issuer={}",
+                envelope.issuer
+            ),
+        );
+        return false;
+    }
+    let Some(msg) =
+        removed_peer_group_state_message(&envelope, &transfers, &state.device_id, peer)
+    else {
+        state.logger.warn(
+            "group",
+            format!("code=GROUP_STATE_V2_REMOVAL_MESSAGE_UNAVAILABLE group={group_id} peer={peer}"),
+        );
+        return false;
+    };
+    if group_state_peer_key(state, peer).is_none() {
+        // 与 publish_group_state_v2 同一把尺子：没有本次 Hello 的 v2 绑定就先不发，等 Hello 重投。
+        mark_removal_pending(state, peer, group_id);
+        state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_STATE_V2_REMOVAL_DEFERRED group={group_id} peer={peer} reason=no_peer_v2_binding"
+            ),
+        );
+        return false;
+    }
+    // 发送前先落盘 pending：try_send Ok 只是入队，链路随后断掉时帧会跟着队列消失。
+    // 没有回执帧能证明对方已删群，故成功也保留 pending，直到上面的群行/名册确认它已失效。
+    mark_removal_pending(state, peer, group_id);
+    match try_send(state, peer, &msg).await {
+        Ok(()) => {
+            state.logger.info(
+                "group",
+                format!(
+                    "code=GROUP_STATE_V2_REMOVAL_SENT group={group_id} peer={peer} version={} pending=kept",
+                    envelope.state.state_version
+                ),
+            );
+            true
+        }
+        Err(e) => {
+            state.logger.warn(
+                "group",
+                format!(
+                    "code=GROUP_STATE_V2_REMOVAL_DEFERRED group={group_id} peer={peer} reason=send_failed err={e}"
+                ),
+            );
+            false
+        }
+    }
+}
+
+/// Hello 时重投该 peer 离线期间错过的移除通知。只读持久化 pending 列表；helper 仅在确认
+/// 通知失效（重新入群/群已删/不再由本机签发）时清除，投递成功本身不清除（无回执帧）。
+async fn flush_pending_removal_states(state: &AppState, peer: &str) {
+    let ids = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::pending_removal_state_groups(&dbc, peer)
+    };
+    match ids {
+        Ok(ids) => {
+            for group_id in ids {
+                publish_group_state_v2_to_removed_peer(state, &group_id, peer).await;
+            }
+        }
+        Err(e) => state.logger.warn(
+            "group",
+            format!("code=GROUP_STATE_V2_REMOVAL_PENDING_READ_FAILED peer={peer} err={e}"),
+        ),
+    }
+}
+
 async fn sync_group_states_after_hello(state: &AppState, peer: &str) {
     let ids = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
