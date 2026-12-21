@@ -1114,6 +1114,120 @@ fn legacy_rename_paths_are_gated_by_accepted_signed_group_state() {
     );
 }
 
+/// 已接受签名 v2 状态后，群治理命令（改名 / 加人 / 移人）只允许群主本人；
+/// 管理员在 v2 群只是数据，不能再借命令入口改群。行为半边：
+/// `db::startup_safety_tests::signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin`
+/// 真跑 DB/命令 helper，`signed_group_change_is_owner_only_once_v2_state_is_accepted`
+/// 钉纯门控真值表。这里钉命令层接线与顺序（锚点缺失即 panic，防扫描型守卫空转）：
+/// - 三个 manager-capable 命令都必须在初读之后、本地写库/广播之前，**持锁重读群行**
+///   并调用 `signed_state_blocks_non_owner`（它内部严格读 `gsv2:`，读失败 `?` 向上拒绝）；
+/// - 越权分支必须复用既有 `GROUP_*_OWNER_ONLY` 码并 `return Err(coded(...))`，不能只打日志；
+/// - `group_appoint_admin` / `group_remove_admin` 本来就是 creator-only，由既有
+///   `group_management_authorization_is_checked_before_the_write` 守住，不在此重复。
+#[test]
+fn v2_group_governance_commands_recheck_owner_only_under_lock() {
+    let commands = include_str!("commands/groups.rs");
+    let cases: [(&str, &str, &str, &str, &[&str]); 3] = [
+        (
+            "pub async fn rename_group(",
+            "GROUP_RENAME_OWNER_ONLY",
+            "db::rename_group(",
+            "db::get_group_checked(&dbc, &group_id)",
+            &["Message::GroupRename", "publish_group_state_v2", "groups-updated"],
+        ),
+        (
+            "pub async fn group_add_member(",
+            "GROUP_ADD_MEMBER_OWNER_ONLY",
+            "db::invite_group_member(",
+            "db::get_group_checked(&dbc, &group_id)",
+            &["resend_group_key_to", "send_group_payload", "groups-updated"],
+        ),
+        (
+            "pub async fn group_remove_member(",
+            "GROUP_REMOVE_OWNER_ONLY",
+            "db::remove_group_member(",
+            "db::get_group_checked(&tx, &group_id)",
+            &[
+                "delete_group_outbox_for_peer_in_tx",
+                "rotate_group_key_for_remaining",
+                "resend_group_key_to",
+                "Message::GroupMemberRemoved",
+                "insert_group_system_message",
+                "groups-updated",
+            ],
+        ),
+    ];
+    for (sig, owner_code, write_anchor, reread_anchor, after_anchors) in cases {
+        let body = rust_fn_body(commands, sig);
+        let reread_at = body.find(reread_anchor).unwrap_or_else(|| {
+            panic!(
+                "{sig} 没有在初读之后持锁重读群行（缺 `{reread_anchor}`）⇒ 旧的 creator 可能放行 v2 管理员"
+            )
+        });
+        let helper_at = body
+            .find("signed_state_blocks_non_owner(")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{sig} 没有调用 signed_state_blocks_non_owner ⇒ v2 群管理员仍可改名/加人/移人"
+                )
+            });
+        let code_at = body[helper_at..]
+            .find(owner_code)
+            .map(|i| helper_at + i)
+            .unwrap_or_else(|| {
+                panic!("{sig} 的 v2 越权拒绝必须复用既有 owner-only 码 {owner_code}")
+            });
+        let write_at = body.find(write_anchor).unwrap_or_else(|| {
+            panic!("{sig} 的写锚点 `{write_anchor}` 不见了 ⇒ 本判据需随实现更新")
+        });
+        assert!(
+            reread_at < helper_at && helper_at < code_at && code_at < write_at,
+            "{sig}: 必须按「持锁重读群行 → 严格读 gsv2 判权 → owner-only 拒绝 → 本地写库」的顺序（重读 {reread_at} / 判权 {helper_at} / 拒绝 {code_at} / 写 {write_at}）"
+        );
+        assert!(
+            body[..helper_at].contains("s.db.lock()"),
+            "{sig}: v2 判权之前必须先拿到 DB 锁（否则重读与写之间仍有 TOCTOU 窗口）"
+        );
+        assert!(
+            body[helper_at..code_at].contains("return Err(crate::error_codes::coded("),
+            "{sig}: v2 越权必须 return Err(coded(...))，不得静默继续或只打日志"
+        );
+        for anchor in after_anchors {
+            let at = body
+                .find(anchor)
+                .unwrap_or_else(|| panic!("{sig} 的写/广播锚点 `{anchor}` 不见了"));
+            assert!(
+                code_at < at,
+                "{sig}: v2 越权拒绝必须早于 `{anchor}`（拒绝 {code_at} / 锚点 {at}）⇒ 不能先写库或先广播"
+            );
+        }
+    }
+
+    // helper 自己必须严格读 `gsv2:`（读错 Err 向上，而非折成 false）、读失败不得当成
+    // 「没有签名状态」，并同时比对持锁重读的本地 creator 与签名状态 creator。
+    let helper = rust_fn_body(commands, "pub(crate) fn signed_state_blocks_non_owner(");
+    let read_at = helper
+        .find("db::get_group_state_v2(")
+        .expect("signed_state_blocks_non_owner 没有严格读 gsv2 状态");
+    let read_end = helper[read_at..]
+        .find(';')
+        .map(|i| read_at + i)
+        .unwrap_or(helper.len());
+    assert!(
+        helper[read_at..read_end].contains("map_err")
+            && helper[read_at..read_end].contains('?'),
+        "命令层 gsv2 读失败必须 Err（fail closed），不得折成 false 放行"
+    );
+    assert!(
+        helper.contains("signed_group_change_allowed("),
+        "命令层必须复用 db::signed_group_change_allowed 纯门控（v2 管理员不是管理者）"
+    );
+    assert!(
+        helper.contains("state.creator") && helper.contains("current_creator"),
+        "命令层判权必须同时看签名状态 creator 与持锁重读的本地 creator"
+    );
+}
+
 /// E2EE v2 群状态帧（2026-12-18 接线）：路由归群族、先绑直接发送方、只经存储接受助手落库、
 /// 先核对本次 Hello 密钥；群表与快照由 DB 同事务更新，成功后在锁外广播。
 ///

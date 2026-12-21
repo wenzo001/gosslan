@@ -278,6 +278,32 @@ pub async fn get_group_reads_batch(
         .map_err(|e| format!("群已读名单读取被线程池中断: {e}"))?
 }
 
+/// 持锁复核 v2 群治理授权（改名 / 加人 / 移人）：已接受签名 v2 状态存在时只允许群主
+/// 本人，管理员只是数据；无签名状态返回 `Ok(false)`，由调用方继续走既有 v1
+/// `is_manager` 判定。严格读 `gsv2:{group_id}`——读库/解析失败直接 `Err`（fail closed），
+/// 不得折成「没有签名状态」放行。
+///
+/// `current_creator` 必须是调用方在持有 DB 锁后重读到的 `groups.creator`，不能拿初读的
+/// 旧值；同时要求它等于已接受签名状态的 `state.creator`，否则本地行被 legacy 转让帧
+/// 改出来的「假群主」也能通过。
+pub(crate) fn signed_state_blocks_non_owner(
+    conn: &rusqlite::Connection,
+    group_id: &str,
+    me: &str,
+    current_creator: &str,
+) -> Result<bool, String> {
+    let signed = db::get_group_state_v2(conn, group_id)
+        .map_err(|e| format!("群状态读取失败：{e}"))?;
+    let local_is_creator = me == current_creator
+        && signed
+            .as_ref()
+            .map_or(true, |envelope| envelope.state.creator == me);
+    Ok(!db::signed_group_change_allowed(
+        signed.is_some(),
+        local_is_creator,
+    ))
+}
+
 /// 重命名群：仅创建者可操作。本地改名 + 同步会话标题后，广播给全部成员。
 #[tauri::command(async)]
 pub async fn rename_group(
@@ -306,10 +332,24 @@ pub async fn rename_group(
             "只有群主或管理员可以修改群名称",
         ));
     }
-    {
+    let group = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        // 初读之后可能已经接受了 v2 状态或发生了转让：持锁重读群行再判一次权限，
+        // 不能拿初始 creator 放行（管理员在 v2 群只是数据，不再能改名）。
+        let current = db::get_group_checked(&dbc, &group_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
+            })?;
+        if signed_state_blocks_non_owner(&dbc, &group_id, &s.device_id, &current.creator)? {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_RENAME_OWNER_ONLY,
+                "已启用群主签名管理，只有群主可以修改群名称",
+            ));
+        }
         db::rename_group(&dbc, &group_id, &name).map_err(|e| e.to_string())?;
-    }
+        current
+    };
     for m in &group.members {
         if m == &s.device_id {
             continue;
@@ -464,23 +504,33 @@ pub async fn group_add_member(
             "只有群主或管理员可以添加成员",
         ));
     }
-    if group.members.contains(&device_id) {
-        return Err(crate::error_codes::coded(
-            crate::error_codes::GROUP_MEMBER_ALREADY_IN,
-            "该成员已在群中",
-        ));
-    }
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        // 初读之后可能已经接受了 v2 状态或发生了转让：持锁重读群行并严格读签名状态后
+        // 再判权、再写本地成员表（v2 群管理员只是数据，不得再拉人）。
+        let current = db::get_group_checked(&dbc, &group_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
+            })?;
+        if signed_state_blocks_non_owner(&dbc, &group_id, &s.device_id, &current.creator)? {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_ADD_MEMBER_OWNER_ONLY,
+                "已启用群主签名管理，只有群主可以添加成员",
+            ));
+        }
+        if current.members.contains(&device_id) {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_MEMBER_ALREADY_IN,
+                "该成员已在群中",
+            ));
+        }
         if db::get_friend(&dbc, &device_id).is_none() {
             return Err(crate::error_codes::coded(
                 crate::error_codes::GROUP_ADD_FRIEND_MEMBER_ONLY,
                 "只能添加好友入群",
             ));
         }
-    }
-    {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         db::invite_group_member(&dbc, &group_id, &device_id, &s.device_id).map_err(|e| e.to_string())?;
     }
     let key = get_group_key(s, &group_id).await.ok_or_else(|| {
@@ -564,6 +614,14 @@ pub async fn group_remove_member(
         let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
         let current = db::get_group_checked(&tx, &group_id).map_err(|e| e.to_string())?
             .ok_or_else(|| crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在"))?;
+        // 与改名/加人同一口径：v2 状态已接受后只有群主能移人；初读的 creator 可能过期，
+        // 必须在同一事务里重读群行并严格读签名状态，拒绝要早于任何删除/换钥/广播。
+        if signed_state_blocks_non_owner(&tx, &group_id, &s.device_id, &current.creator)? {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_REMOVE_OWNER_ONLY,
+                "已启用群主签名管理，只有群主可以移除成员",
+            ));
+        }
         if !current.is_manager(&s.device_id) || current.creator == device_id || !current.members.contains(&device_id) {
             return Err(crate::error_codes::coded(crate::error_codes::GROUP_REMOVE_OWNER_ONLY, "群成员或权限已变化"));
         }

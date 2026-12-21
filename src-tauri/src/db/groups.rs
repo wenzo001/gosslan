@@ -167,6 +167,17 @@ pub(crate) fn legacy_group_rename_allowed(has_signed_state: bool) -> bool {
     !has_signed_state
 }
 
+/// 已接受签名 v2 群状态后，群治理（改名 / 成员增删 / 管理员任免）只允许群主本人发起；
+/// 管理员在 v2 群里只是数据，不再拥有管理权。没有签名状态的 v1 群保持既有
+/// 「群主或管理员」权限（由调用方继续按 `is_manager` 判定）。
+///
+/// `has_signed_state` 必须来自严格读取（读库/解析失败按 fail closed 拒绝，不得折成
+/// `false`）；`local_is_creator` 必须同时满足本地 `groups.creator` 与已接受状态的
+/// `state.creator`（只认本地旧行会放过被 legacy 转让帧改出来的假群主）。
+pub(crate) fn signed_group_change_allowed(has_signed_state: bool, local_is_creator: bool) -> bool {
+    !has_signed_state || local_is_creator
+}
+
 /// 转让群主：把群创建者改为 `creator`（调用方负责校验权限与成员资格）。
 pub fn set_group_creator(conn: &Connection, group_id: &str, creator: &str) -> Result<()> {
     conn.execute(
@@ -606,13 +617,25 @@ pub fn apply_group_key_snapshot(
         if proof.creator != creator || proof.key_epoch == 0 || Some(proof.invitation) < seen {
             return Ok(reject);
         }
+        // 已接受签名 v2 状态后，legacy signed GroupKeyGrant 只认群主本人签发：管理员即使
+        // 仍在本机管理员名单里、即使只是重发同一把群钥（原 epoch 检查对同钥重发会放行），
+        // 也不得再借快照改成员名册/管理员/群名或安装密钥。严格读 `gsv2:`：读库/解析失败
+        // 直接让事务报错回滚（fail closed），不得当成「没有签名状态」。无签名状态的 v1 群
+        // 保持原有 manager grant 行为。
+        let signed_state = get_group_state_v2(&tx, group_id)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let sender_is_creator = sender_id == creator
+            && signed_state
+                .as_ref()
+                .map_or(true, |envelope| envelope.state.creator == creator);
+        if !signed_group_change_allowed(signed_state.is_some(), sender_is_creator) {
+            return Ok(reject);
+        }
         // 所有发送者（含群主）共用同一套 epoch/key 连续性规则：已安装密钥的
         // legacy `gk-epoch` 与已接受的签名 v2 状态 epoch 共同构成水位。旧 epoch
         // 的迟到 grant 或同 epoch 换钥都拒绝；首次 grant（尚未有当前密钥）与同钥重发仍放行。
         let legacy_epoch = group_key_epoch(&tx, group_id)?;
-        let v2_epoch = get_group_state_v2(&tx, group_id)
-            .map_err(|_| rusqlite::Error::InvalidQuery)?
-            .map_or(0, |e| e.state.key_epoch);
+        let v2_epoch = signed_state.map_or(0, |e| e.state.key_epoch);
         let current_epoch = legacy_epoch.max(v2_epoch);
         if current_key.as_deref() != Some(key)
             && (proof.key_epoch < current_epoch
