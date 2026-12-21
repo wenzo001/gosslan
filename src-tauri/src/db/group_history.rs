@@ -830,6 +830,194 @@ mod group_history_db_tests {
         assert_eq!(n, 2);
     }
 
+    /// 群主变更提示跨端历史同步回归（四节点 e2e 第 11 步真实缺陷）。
+    ///
+    /// 缺陷机制：每次转让各端各自 `insert_system_message` 落一条随机 `sys-<uuid>` 提示，
+    /// 群历史同步照常搬运 ⇒ 同一事件的多份本地副本被当成不同历史互相复制（复现 run 里
+    /// 两次转让后每端 6 条）。修复后提示 identity 由「群 + 发生换人的 state_version +
+    /// 新群主」确定，历史同步按 `msg_id` 去重（`insert_message_if_new`）。
+    ///
+    /// 这里真跑 `serve_group_history_page` → `apply_group_history_page` 往返：
+    /// 1. 本机（沿 A→B→C 追平）本地已有两次转让的提示；对端只在线看到第一跳；
+    /// 2. 对端页同步到本机：第一跳同 id ⇒ duplicate、本机原文/ts 不动，不产生第二行；
+    ///    本机页同步到对端：第一跳 duplicate、第二跳缺失 ⇒ 补上（两次真转让不被压成一条）；
+    /// 3. 双向重复同步不再增行：两端每事件恰 1 条、总数 2；
+    /// 4. 反例自证：同一事件的提示若仍是旧形状的随机 `sys-<uuid>`，同一段历史同步确实
+    ///    会多插一行 ⇒ 上面的去重全靠确定性 id，不是判据空转。
+    #[test]
+    fn owner_change_notices_converge_to_one_per_transfer_after_history_sync() {
+        use crate::e2ee_v2::{
+            sign_group_state, sign_member_v2, GroupStateEnvelopeV2, GroupStateV2,
+            MEMBER_V2_VERSION,
+        };
+        use crate::network::transport::{
+            owner_changed_notice_msg_id, signed_state_owner_change_events,
+        };
+
+        let local = mem();
+        let peer = mem();
+        ensure_conversation(&local, "group:g1", "group", "群", None).unwrap();
+        ensure_conversation(&peer, "group:g1", "group", "群", None).unwrap();
+
+        let signer = crate::crypto::Identity::generate();
+        let env = |version: u64, creator: &str, issuer: &str| -> GroupStateEnvelopeV2 {
+            sign_group_state(
+                &signer,
+                issuer,
+                GroupStateV2 {
+                    group_id: "g1".to_string(),
+                    state_version: version,
+                    key_epoch: 0,
+                    name: "群".to_string(),
+                    creator: creator.to_string(),
+                    admins: vec![],
+                    members: vec![
+                        "a".to_string(),
+                        "b".to_string(),
+                        "c".to_string(),
+                        "me".to_string(),
+                    ],
+                    v2_members: vec![sign_member_v2(&signer, "a", MEMBER_V2_VERSION, 0)],
+                    key_wraps: vec![],
+                    clock: 1,
+                },
+            )
+        };
+        // 本机停在 v1（A）后落后两跳：T1 = A→B(v2)，T2 = B→C(v4)，候选是 C 续签的 v5。
+        let t1 = env(2, "b", "a");
+        let t2 = env(4, "c", "b");
+        let candidate = env(5, "c", "c");
+        let events = signed_state_owner_change_events(
+            "a",
+            1,
+            &[t1, t2],
+            &candidate,
+        );
+        assert_eq!(
+            events,
+            vec![(2, "b".to_string()), (4, "c".to_string())],
+            "A→B→C 两跳必须得到两个独立事件（否则两次真转让会被压成一条）"
+        );
+        let e1 = owner_changed_notice_msg_id("g1", events[0].0, &events[0].1);
+        let e2 = owner_changed_notice_msg_id("g1", events[1].0, &events[1].1);
+        assert_ne!(e1, e2, "两次转让的确定性 id 必须不同");
+
+        let notice = |who: &str, msg_id: &str, text: &str, ts: i64, seq: i64| MessageRecord {
+            fail_code: None,
+            id: 0,
+            msg_id: msg_id.to_string(),
+            conv_id: "group:g1".to_string(),
+            sender_id: who.to_string(),
+            receiver_id: who.to_string(),
+            kind: "system".to_string(),
+            content: text.to_string(),
+            ts,
+            seq,
+            status: "sent".to_string(),
+            mention_targets: None,
+            local_id: None,
+        };
+        // 本机本地生成两条（中文，各端 locale 可不同）；对端只在线看到第一跳（英文）。
+        insert_message(&local, &notice("me", &e1, "「b」成为新群主", 1_000, 1)).unwrap();
+        insert_message(&local, &notice("me", &e2, "「c」成为新群主", 2_000, 2)).unwrap();
+        insert_message(
+            &peer,
+            &notice("peer", &e1, "“b” is now the group owner", 1_100, 1),
+        )
+        .unwrap();
+
+        let page_of = |conn: &Connection| -> GroupHistoryPage {
+            serve_group_history_page(conn, "g1", -1, -1, 50)
+                .unwrap()
+                .page
+        };
+        let notice_count = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE conv_id='group:g1' AND kind='system'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // 对端页（只有第一跳的英文副本）同步到本机：同 id ⇒ duplicate，不增行、不覆盖本机文案。
+        let peer_page = page_of(&peer);
+        let first = apply_group_history_page(&local, "g1", "me", "群", &peer_page).unwrap();
+        assert_eq!(
+            (first.inserted, first.duplicate),
+            (0, 1),
+            "同一事件的确定性 id 必须被历史同步认成重复（旧随机 id 会 inserted=1）"
+        );
+        assert_eq!(notice_count(&local), 2);
+        let (content, ts): (String, i64) = local
+            .query_row(
+                "SELECT content,ts FROM messages WHERE msg_id=?1",
+                [e1.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (content.as_str(), ts),
+            ("「b」成为新群主", 1_000),
+            "重复认领不得把本机那一行换成对端文案/时间"
+        );
+
+        // 本机页同步到对端：第一跳 duplicate，第二跳缺失 ⇒ 补一行（两次转让都留下）。
+        let local_page = page_of(&local);
+        let to_peer = apply_group_history_page(&peer, "g1", "peer", "群", &local_page).unwrap();
+        assert_eq!(
+            (to_peer.inserted, to_peer.duplicate),
+            (1, 1),
+            "对端缺的第二跳提示要补上，已有第一跳不重复"
+        );
+        assert_eq!(notice_count(&peer), 2);
+
+        // 双向再同步一遍（重连/重复拉历史）：全部认重复，两端都收敛为每事件 1 条。
+        for _ in 0..2 {
+            let a = apply_group_history_page(&local, "g1", "me", "群", &page_of(&peer)).unwrap();
+            let b = apply_group_history_page(&peer, "g1", "peer", "群", &page_of(&local)).unwrap();
+            assert_eq!((a.inserted, a.duplicate), (0, 2), "本机重放对端页不得再增行");
+            assert_eq!((b.inserted, b.duplicate), (0, 2), "对端重放本机页不得再增行");
+        }
+        for conn in [&local, &peer] {
+            let ids: Vec<String> = conn
+                .prepare("SELECT msg_id FROM messages WHERE conv_id='group:g1' ORDER BY msg_id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(
+                ids,
+                vec![e1.clone(), e2.clone()],
+                "两端都应收敛为「两次转让、每事件一条」"
+            );
+        }
+
+        // 反例自证（旧形状）：同一条事件若用随机 sys-<uuid> id，历史同步会照常多插一行。
+        // 这证明上面的 2 条收敛确实由确定性 id 支撑，不是 apply 本身不插 system 消息。
+        let old_shape = format!("sys-{}", uuid::Uuid::new_v4());
+        let stale = GroupHistoryPage {
+            items: vec![GroupHistoryItem {
+                msg_id: old_shape,
+                sender_id: "peer".to_string(),
+                kind: "system".to_string(),
+                content: "“b” is now the group owner".to_string(),
+                ts: 1_200,
+                seq: 9,
+                mention_targets: None,
+                bot: None,
+            }],
+            files: vec![],
+        };
+        let extra = apply_group_history_page(&local, "g1", "me", "群", &stale).unwrap();
+        assert_eq!(
+            extra.inserted, 1,
+            "旧随机 id 的同事件提示确实会被历史同步当新行插入（缺陷复现）"
+        );
+        assert_eq!(notice_count(&local), 3);
+    }
+
     /// 「老版本只同步了几条、现在信息不全」那一格的正面判据（负责人 2026-10-16 追加手动按钮时补齐）：
     /// 第二趟带进来的是一份**更全**的页 ⇒ 缺的那条补上、已有的一条**一个字都不动**。
     ///

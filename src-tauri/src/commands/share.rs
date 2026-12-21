@@ -312,11 +312,21 @@ pub async fn download_shared_file(
 /// 取 `&AppState`（而非 `&Arc<AppState>`）以便网络层 `upsert_peer` 等只持有 `&AppState`
 /// 的调用点复用；调用方传 `&Arc<AppState>` 时由 deref 自动转换。
 pub fn insert_system_message(state: &AppState, conv_id: &str, text: &str) {
+    insert_system_message_with_id(state, conv_id, &format!("sys-{}", Uuid::new_v4()), text);
+}
+
+/// 同 [`insert_system_message`]，但消息身份（`msg_id`）由调用方给定。
+///
+/// 给「同一事件在各端各自本地生成」的系统提示用（例如群主变更）：群历史同步按 `msg_id`
+/// 幂等（`db::insert_message_if_new` / `apply_group_history_page`），随机 `sys-<uuid>` 会让
+/// 各端副本被当成不同历史互相搬运；稳定的事件 id 才能让同一事件的多份本地副本合并成一条。
+/// 已存在同一 `msg_id`（本地已插过或历史同步先到）时不再重复推 `message-received`。
+pub fn insert_system_message_with_id(state: &AppState, conv_id: &str, msg_id: &str, text: &str) {
     let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
     let rec = crate::state::MessageRecord {
         fail_code: None,
         id: 0,
-        msg_id: format!("sys-{}", Uuid::new_v4()),
+        msg_id: msg_id.to_string(),
         conv_id: conv_id.to_string(),
         sender_id: state.device_id.clone(),
         receiver_id: state.device_id.clone(),
@@ -330,12 +340,19 @@ pub fn insert_system_message(state: &AppState, conv_id: &str, text: &str) {
     };
     // 落库失败必须留痕（审计 2026-10-16）：下面那次 emit 照样发出去 ⇒ 界面闪一下卡片、
     // 重开就没了，而这种形状在日志里原本一字不记。
-    if let Err(e) = db::insert_message(&dbc, &rec) {
-        state.logger.error(
-            "chat",
-            format!("合并转发落库失败 msg={}：{e}", rec.msg_id),
-        );
-    }
+    let inserted = match db::insert_message_if_new(&dbc, &rec) {
+        Ok(inserted) => inserted,
+        Err(e) => {
+            state.logger.error(
+                "chat",
+                format!("系统消息落库失败 msg={}：{e}", rec.msg_id),
+            );
+            true
+        }
+    };
     drop(dbc);
+    if !inserted {
+        return;
+    }
     let _ = state.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE, origin_ts: None });
 }

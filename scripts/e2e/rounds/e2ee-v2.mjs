@@ -1715,11 +1715,12 @@ async function scenario10() {
     JSON.stringify({ attOk, attCounts: Object.fromEntries(ORDER.map((l) => [l, Object.values(up[l].v2att).filter(Boolean).length])), bad: allActive(G5), counts: Object.fromEntries(ORDER.map((l) => [l, { groups: dbOne(NODES[l], "SELECT COUNT(*) c FROM groups WHERE id=?1", [G5]).c, members: dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G5]).c }])) }));
 }
 
-/// 06/07 暴露的产品缺陷回归哨兵（**预期当前为红**）：群主转让时每个接收端各自
-/// `insert_system_message` 落一条「新群主」提示（独立 uuid），随后群历史同步（catch-up）
-/// 又把这些本地系统消息当普通历史互相搬运 ⇒ 同一事件在每端堆出多份（且无头 E2E 下各端
-/// locale 解析时机不同，出现中英双语副本）。这里保留强断言：两次转让后每端至多 2 条。
-/// 状态/权限断言不依赖它（06/07 核心已通过）；它不是 E2EE 协议问题，但属于真实 UX 缺陷。
+/// 06/07 暴露的产品缺陷回归哨兵：群主转让时每个接收端各自落一条「新群主」提示，
+/// 随后群历史同步（catch-up）会把这些本地系统消息当普通历史搬运。修复前每条提示用
+/// 独立随机 `sys-<uuid>` ⇒ 同一事件在每端堆出多份（且无头 E2E 下各端 locale 解析时机
+/// 不同，出现中英双语副本；复现 run 两次转让后每端 6 条）。修复后提示按「群 + 发生换人
+/// 的 state_version + 新群主」得到确定性 msg_id，历史同步按 msg_id 去重。
+/// 这里保持强断言：两次转让后每端至多 2 条（每事件至多 1 条）且 id 互不重复。
 async function scenario11TransferNoticeUniqueness() {
   const NOTE = /新群主|group owner/;
   const rows = Object.fromEntries(ORDER.map((l) => [l,
@@ -1727,10 +1728,10 @@ async function scenario11TransferNoticeUniqueness() {
       .filter((m) => NOTE.test(m.content))]));
   const counts = Object.fromEntries(ORDER.map((l) => [l, rows[l].length]));
   const uniqueIds = ORDER.every((l) => new Set(rows[l].map((m) => m.msg_id)).size === rows[l].length);
-  check("11 转让系统提示唯一性（06/07 暴露的产品缺陷）：A→B 与 B→C 两次转让后，每端「新群主」系统提示至多 2 条（每事件至多 1 条）；实际因群历史同步互相复制本地系统消息，每端堆出 4–6 条重复（含中英副本）",
+  check("11 转让系统提示唯一性：A→B 与 B→C 两次转让后，每端「新群主」系统提示至多 2 条（每事件至多 1 条），确定性事件 id 经群历史同步跨端收敛不再复制",
     ORDER.every((l) => counts[l] <= 2) && uniqueIds,
     "每端「新群主」系统提示 ≤2 条（每事件 1 条；无重复副本）",
-    JSON.stringify({ counts, uniqueIds, sampleA: rows.A.map((m) => ({ id: m.msg_id.slice(0, 12), c: m.content, s: (m.sender_id || "").slice(-8) })) }));
+    JSON.stringify({ counts, uniqueIds, sampleA: rows.A.map((m) => ({ id: m.msg_id.slice(0, 24), c: m.content, s: (m.sender_id || "").slice(-8) })) }));
 }
 
 // ── 主入口 ───────────────────────────────────────────────────────────────────
@@ -1796,7 +1797,7 @@ export async function runE2eeV2MultiNode() {
     step("10 混合/旧端行为：旧版信封夺权被拒；C 缺 v2 自证时回退 legacy 且不能签新 v2 状态；C 升级重连后 A 重新签发 v2 并四端 active", async () => {
       await scenario10();
     });
-    step("11 转让系统提示唯一性哨兵（06/07 暴露的真实产品缺陷，预期当前报红）：群历史同步复制各端本地「新群主」提示导致重复", async () => {
+    step("11 转让系统提示唯一性哨兵（06/07 暴露的真实产品缺陷回归）：两次转让后每端「新群主」提示 ≤2 条、不因群历史同步复制各自本地提示而重复", async () => {
       await scenario11TransferNoticeUniqueness();
     });
     if (ONLY) {

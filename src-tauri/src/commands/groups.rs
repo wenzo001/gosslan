@@ -746,13 +746,19 @@ pub async fn transfer_group_creator(
             "只能转让给群成员",
         ));
     }
-    {
+    let owner_notice_version = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
         db::sign_group_transfer_v2(&tx, &group_id, &s.device_id, &s.identity, &new_creator)?;
         db::set_group_creator(&tx, &group_id, &new_creator).map_err(|e| e.to_string())?;
+        // 本次签发的转让状态版本 = 群主变更事件的稳定身份（legacy 群没有签名状态 ⇒ None）。
+        // 与接收方各自按同一版本生成确定性消息 id，历史同步按 msg_id 去重。
+        let version = db::get_group_state_v2(&tx, &group_id)
+            .map_err(|e| e.to_string())?
+            .map(|env| env.state.state_version);
         tx.commit().map_err(|e| e.to_string())?;
-    }
+        version
+    };
     for m in &group.members {
         if m == &s.device_id {
             continue;
@@ -765,15 +771,27 @@ pub async fn transfer_group_creator(
         let _ = try_send(s, m, &msg).await;
     }
     crate::network::transport::publish_group_state_v2(s, &group_id, None).await;
-    // 群内提示：其余成员各自在 `handle_group_creator_changed` 里插一条，发起方（原群主）
-    // 走的是 `from == 自己 ⇒ 直接 return` 那条早退，所以必须在这里补上，否则只有发起方
+    // 群内提示：其余成员各自在 `handle_group_creator_changed` / 签名状态接收路径里插一条，
+    // 发起方（原群主）不会收到自己发出的 GroupStateV2，所以必须在这里补上，否则只有发起方
     // 看不到这次转让 —— 与「踢人」的 ③ 是同一个坑。
-    let name = resolve_nickname(s, &new_creator);
-    crate::network::transport::insert_group_system_message(
-        s,
-        &group_id,
-        &crate::network::transport::group_creator_changed_text(s, &name),
-    );
+    // 有签名状态时用「群 + 转让版本 + 新群主」的确定性消息 id（与接收方同一把钥匙），
+    // 历史同步按 msg_id 去重；legacy 群没有版本可依，保留既有随机 id 行为。
+    match owner_notice_version {
+        Some(version) => crate::network::transport::insert_group_owner_changed_notice(
+            s,
+            &group_id,
+            version,
+            &new_creator,
+        ),
+        None => {
+            let name = resolve_nickname(s, &new_creator);
+            crate::network::transport::insert_group_system_message(
+                s,
+                &group_id,
+                &crate::network::transport::group_creator_changed_text(s, &name),
+            );
+        }
+    }
     let _ = s.app.emit("groups-updated", &group_id);
     crate::network::transport::replay_pending_recalls_for_group(s, &group_id).await;
     Ok(())

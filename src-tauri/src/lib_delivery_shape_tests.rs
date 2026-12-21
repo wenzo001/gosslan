@@ -1706,9 +1706,12 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
     let helper_at = flat
         .find("signed_state_creator_changed(")
         .expect("签名状态路径必须经纯 helper 比较旧 creator 与新状态 creator");
+    let events_at = flat
+        .find("signed_state_owner_change_events(")
+        .expect("群主变更提示必须从转让链算出每一次真实换人的稳定事件版本（不能只按候选版本）");
     let insert_at = flat
-        .find("insert_group_system_message(")
-        .expect("群主变更时必须插入群内系统消息（锚点缺失则守卫不得空转）");
+        .find("insert_group_owner_changed_notice(")
+        .expect("群主变更时必须插入带确定性事件 id 的群内系统消息（锚点缺失则守卫不得空转）");
     let replay_at = flat
         .find("replay_pending_recalls_for_group(")
         .expect("群主变更后必须重放该群待处理撤回");
@@ -1718,40 +1721,71 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
         .expect("接受成功后必须广播 groups-updated");
     assert!(
         ok_true_at < helper_at
-            && helper_at < insert_at
+            && helper_at < events_at
+            && events_at < insert_at
             && insert_at < replay_at
             && replay_at < emit_at
             && emit_at < ok_false_at,
-        "UX 副作用必须全在 Ok(true) 分支内，顺序为 判定 creator 变更 → 插系统消息 → 重放撤回 → groups-updated（helper {helper_at} / insert {insert_at} / replay {replay_at} / emit {emit_at}）"
+        "UX 副作用必须全在 Ok(true) 分支内，顺序为 判定 creator 变更 → 算变更事件 → 按事件插提示 → 重放撤回 → groups-updated（helper {helper_at} / events {events_at} / insert {insert_at} / replay {replay_at} / emit {emit_at}）"
     );
     for (anchor, at, expected) in [
-        ("insert_group_system_message(", insert_at, 2usize),
+        ("insert_group_owner_changed_notice(", insert_at, 1usize),
+        // 唯一剩下的一处裸 `insert_group_system_message(` 是签名移除提示；群主提示
+        // 必须全部走带确定性事件 id 的入口，不得再退回随机 sys-<uuid>。
+        ("insert_group_system_message(", insert_at + 1, 1),
         ("replay_pending_recalls_for_group(", replay_at, 1),
         (emit_anchor, emit_at, 1),
     ] {
         assert_eq!(
             flat.matches(anchor).count(),
             expected,
-            "GroupStateV2 接收臂的 `{anchor}` 数量应为 {expected}（首次 at {at}）：一处群主变更提示 + 一处签名移除提示；不得在 Ok(false)/Err/普通更新路径重复插入、重放或广播"
+            "GroupStateV2 接收臂的 `{anchor}` 数量应为 {expected}（首次 at {at}）：群主提示走确定性事件 id 入口 + 一处签名移除提示；不得在 Ok(false)/Err/普通更新路径重复插入、重放或广播"
         );
     }
-    let helper_call = &flat[helper_at..insert_at];
+    let helper_call = &flat[helper_at..events_at];
     assert!(
         helper_call.contains("prior.as_ref().map(|g|g.creator.as_str())")
             && helper_call.contains("&envelope.state.creator"),
         "helper 的参数必须是「旧群 creator（无旧群为 None）」与「envelope.state.creator」"
     );
+    let events_call = &flat[events_at..insert_at];
+    assert!(
+        events_call.contains("prior_version")
+            && events_call.contains("&transfers")
+            && events_call.contains("&envelope")
+            && events_call.contains("creator.as_str()"),
+        "事件计算必须用「旧群主 + 本机已接受状态版本 + 本次转让证明链 + 候选状态」⇒ 只播本次新增的真实换人"
+    );
     let insert_call = &flat[insert_at..replay_at];
     assert!(
         insert_call.contains("&envelope.state.group_id")
-            && insert_call.contains("group_creator_changed_text(")
-            && insert_call.contains("resolve_nickname(state,&envelope.state.creator)"),
-        "系统消息文案必须用既有 group_creator_changed_text + resolve_nickname(state, 新 creator)"
+            && insert_call.contains("event_version")
+            && insert_call.contains("&creator"),
+        "每条事件提示必须带同一个 group_id + 该事件的 state_version + 新群主（稳定消息 id 的三要素）"
     );
     let replay_call = &flat[replay_at..emit_at];
     assert!(
         replay_call.contains("state,&envelope.state.group_id") && replay_call.contains(".await"),
         "重放必须针对同一个 group_id 且真正 await（replay_pending_recalls_for_group(...).await）"
+    );
+    // 已接受状态版本（prior_state_version）必须与旧群读数同一把 DB 锁内、接受之前读，
+    // 读失败只留痕（具名码）并降级，不得阻断有效状态接受；否则事件版本会算错或丢失。
+    let prior_version_read = flat
+        .find("db::get_group_state_v2(&dbc,&envelope.state.group_id)")
+        .expect("接受前必须在同一把 DB 锁内读本机已接受状态版本（否则会把旧转让证明重新播报）");
+    assert!(
+        prior_at < prior_version_read && prior_version_read < accept_at,
+        "已接受状态版本读数必须与旧群读数同一窗口、接受之前（prior {prior_at} / version {prior_version_read} / accept {accept_at}）"
+    );
+    assert!(
+        read_window.contains("code=GROUP_STATE_V2_PRIOR_STATE_READ_FAILED")
+            && read_window.contains("prior_state_version"),
+        "状态版本读失败必须留具名码 GROUP_STATE_V2_PRIOR_STATE_READ_FAILED 并降级（不得吞成别的原因）"
+    );
+    assert!(
+        flat.contains("prior_state_version.unwrap_or_else(")
+            || flat.contains("prior_state_version.unwrap_or("),
+        "状态版本读失败时应退化到「只看候选」而不是重播旧链（保留 UX 提示）"
     );
     // review 第 1 条：active v2 拒收旧版一次性 GroupMemberRemoved 后，剩余成员的「被移出」提示
     // 必须由这份已验证的签名状态驱动（旧名册有、新名册没有），且在 groups-updated 之前落库。
@@ -1795,19 +1829,86 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
         "signed_state_removed_members 必须把无旧群视为空、只报告旧名册有而新名册没有的成员"
     );
 
+    // 稳定事件身份三件套：只对真正换人的版本产事件（跳过旧证明）、id 由群+版本+新群主
+    // 确定、文案仍走既有 group_creator_changed_text + resolve_nickname；缺任一即失去去重或文案。
+    let owner_events = rust_fn_body(notices, "pub fn signed_state_owner_change_events(");
+    let owner_events_flat = code_flat(&owner_events);
+    assert!(
+        owner_events_flat.contains("*version>prior_version")
+            && owner_events_flat.contains("sort_by_key(")
+            && owner_events_flat.contains("creator!=current")
+            && owner_events_flat
+                .contains("events.push((version,creator.to_string()))"),
+        "signed_state_owner_change_events 必须过滤旧转让证明、按版本排序、只对真正换人的版本产事件（否则会重播历史或压掉第二次转让）"
+    );
+    let notice_id = rust_fn_body(notices, "pub fn owner_changed_notice_msg_id(");
+    assert!(
+        code_flat(&notice_id)
+            .contains("sys-owner-changed:{group_id}:{event_version}:{creator}"),
+        "群主变更消息 id 必须由 群 + 事件版本 + 新群主 确定（同一事件跨端稳定、两次转让不同）"
+    );
+    let owner_insert = rust_fn_body(notices, "pub fn insert_group_owner_changed_notice(");
+    let owner_insert_flat = code_flat(&owner_insert);
+    assert!(
+        owner_insert_flat.contains("owner_changed_notice_msg_id(group_id,event_version,creator)")
+            && owner_insert_flat.contains(
+                "group_creator_changed_text(state,&resolve_nickname(state,creator))"
+            )
+            && owner_insert_flat.contains("insert_group_system_message_with_id("),
+        "群主变更提示必须用确定性 id + 既有 group_creator_changed_text/resolve_nickname，并经带 id 的本地系统消息入口落库"
+    );
+    let with_id = rust_fn_body(notices, "pub fn insert_group_system_message_with_id(");
+    assert!(
+        code_flat(&with_id).contains(
+            "insert_system_message_with_id(state,&format!(\"group:{group_id}\"),msg_id,text)"
+        ),
+        "带 id 的群系统消息入口必须把同一 msg_id 原样交给 insert_system_message_with_id"
+    );
+    // 已存在同一消息（历史同步先到 / 本地已插）时真实系统消息入口不得再推一次 UI 事件。
+    let share = include_str!("commands/share.rs");
+    let system_with_id = rust_fn_body(share, "pub fn insert_system_message_with_id(");
+    let system_with_id_flat = code_flat(&system_with_id);
+    assert!(
+        system_with_id_flat.contains("db::insert_message_if_new(&dbc,&rec)")
+            && system_with_id_flat.contains("if!inserted{return;}"),
+        "insert_system_message_with_id 必须按 msg_id 幂等：重复（同 id、历史同步先到）不再 emit message-received"
+    );
+
     // 发起方（旧群主）不会收到自己发出的签名状态（publish 的 recipient 排除 me），
-    // 系统提示仍由本地命令落库：这条不依赖签名接收路径，不能被本次改动破坏。
+    // 系统提示仍由本地命令落库：v2 群用本次签发转让状态版本生成确定性 id，legacy 群
+    // 没有版本可依则保留既有随机 id 入口。这条不依赖签名接收路径，不能被本次改动破坏。
     let commands = include_str!("commands/groups.rs");
     let local = code_flat(&rust_fn_body(commands, "pub async fn transfer_group_creator("));
-    let local_insert = local
-        .find("insert_group_system_message(s,&group_id,&crate::network::transport::group_creator_changed_text(s,&name")
-        .expect("发起方不会收到自己的 GroupStateV2：本地转让命令必须仍给发起方插入「群主已变更」系统消息");
     let set_creator = local
         .find("db::set_group_creator(")
         .expect("本地转让命令缺 set_group_creator");
+    let local_owner_insert = local
+        .find("insert_group_owner_changed_notice(")
+        .expect("发起方不会收到自己的 GroupStateV2：本地转让命令必须仍给发起方插入「群主已变更」系统消息");
+    let local_fallback_insert = local
+        .find("insert_group_system_message(")
+        .expect("legacy 群（无签名状态版本）必须保留既有随机 id 的群主变更提示入口");
     assert!(
-        set_creator < local_insert,
-        "本地群主变更提示必须发生在 creator 写入成功之后"
+        set_creator < local_owner_insert && set_creator < local_fallback_insert,
+        "本地群主变更提示必须发生在 creator 写入成功之后（v2 与 legacy 两条分支）"
+    );
+    let version_read = local
+        .find("db::get_group_state_v2(&tx,&group_id)")
+        .expect("本地转让必须从本次签发的转让状态读事件版本（否则各端 id 不一致）");
+    assert!(
+        local.find("db::sign_group_transfer_v2(").unwrap() < version_read
+            && version_read < local.find("tx.commit()").expect("本地转让缺少事务提交"),
+        "事件版本必须取自本次 sign_group_transfer_v2 落库、事务提交之前的转让状态"
+    );
+    let owner_branch = &local[local_owner_insert..local_fallback_insert];
+    assert!(
+        owner_branch.contains("s,&group_id,version,&new_creator"),
+        "本地 v2 转让提示必须传 group_id + 转让事件版本 + 新群主（与接收端同一把确定性 id）"
+    );
+    let fallback_branch = &local[local_fallback_insert..];
+    assert!(
+        fallback_branch.contains("group_creator_changed_text(s,&name)"),
+        "legacy 群主变更提示仍用既有 group_creator_changed_text 文案"
     );
 }
 

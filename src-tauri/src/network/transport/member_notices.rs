@@ -47,6 +47,80 @@ pub fn insert_group_system_message(state: &AppState, group_id: &str, text: &str)
     crate::commands::insert_system_message(state, &format!("group:{group_id}"), text);
 }
 
+/// 往指定群的会话插一条**身份由事件决定**的本地系统消息（群主变更提示用）。
+///
+/// 同一事件在各端各自本地插入时传同一个 `msg_id`，群历史同步按 `msg_id` 去重 ⇒ 各端
+/// 副本合并为一条；随机 id 会被当成不同历史互相复制（2026-12-21 四节点 e2e 复现的缺陷）。
+pub fn insert_group_system_message_with_id(state: &AppState, group_id: &str, msg_id: &str, text: &str) {
+    crate::commands::insert_system_message_with_id(state, &format!("group:{group_id}"), msg_id, text);
+}
+
+/// 群主变更提示的确定性消息 id：同一群、同一次转让事件在所有节点得到同一个 id。
+///
+/// - `event_version` 是「把 creator 换成新群主」的那一版签名状态的 `state_version`（转让
+///   事件本身的身份，不随之后改名/资料更新而变）；两次真正不同的转让版本不同 ⇒ id 不同，
+///   即使都转给同一个人也不会被合并成一条。
+/// - 带上 `creator` 使 id 自描述，并避免不同事件在异常数据下仅靠版本撞车。
+/// - `state_version` 只在群内唯一，故 `group_id` 必须在 id 里。
+pub fn owner_changed_notice_msg_id(group_id: &str, event_version: u64, creator: &str) -> String {
+    format!("sys-owner-changed:{group_id}:{event_version}:{creator}")
+}
+
+/// 从「旧群主 + 本机已接受状态版本 + 本次携带的转让证明链 + 候选状态」算出本次需要
+/// 补播的群主变更事件（按 `state_version` 升序，每个真正换人的状态一条）。
+///
+/// 为什么不能只看候选版本：迟到成员沿转让链追平（例如本机停在 A，候选已是 C 签发的
+/// 改名版，链上带 A→B、B→C 两跳）时，同一次变更在不同节点看到的候选版本可能不同；
+/// 真正稳定的身份是「发生换人的那一版转让状态」。因此这里沿链逐个比较 creator：
+/// - `state_version <= prior_version` 的旧转让证明跳过（本机早已处理过，不重播）；
+/// - 只有 creator 真的变了才记一条（普通改名/成员更新为空）；
+/// - A→B→C 两跳会得到两条（版本不同 ⇒ id 不同），不会被压成一条。
+///
+/// 调用方仍以 `signed_state_creator_changed` 为总闸（无旧群 ≠ 转让）。
+pub fn signed_state_owner_change_events(
+    prior_creator: &str,
+    prior_version: u64,
+    transfers: &[crate::e2ee_v2::GroupStateEnvelopeV2],
+    candidate: &crate::e2ee_v2::GroupStateEnvelopeV2,
+) -> Vec<(u64, String)> {
+    let mut steps: Vec<(u64, &str)> = transfers
+        .iter()
+        .map(|e| (e.state.state_version, e.state.creator.as_str()))
+        .chain(std::iter::once((
+            candidate.state.state_version,
+            candidate.state.creator.as_str(),
+        )))
+        .filter(|(version, _)| *version > prior_version)
+        .collect();
+    steps.sort_by_key(|(version, _)| *version);
+    steps.dedup_by_key(|(version, _)| *version);
+    let mut current = prior_creator;
+    let mut events = Vec::new();
+    for (version, creator) in steps {
+        if creator != current {
+            events.push((version, creator.to_string()));
+            current = creator;
+        }
+    }
+    events
+}
+
+/// 落一条群主变更提示：消息 id 由「群 + 转让事件版本 + 新群主」确定，文案沿用既有
+/// `group_creator_changed_text` + `resolve_nickname`。本地发起方与接收方共用这一处。
+pub fn insert_group_owner_changed_notice(
+    state: &AppState,
+    group_id: &str,
+    event_version: u64,
+    creator: &str,
+) {
+    insert_group_system_message_with_id(
+        state,
+        group_id,
+        &owner_changed_notice_msg_id(group_id, event_version, creator),
+        &group_creator_changed_text(state, &resolve_nickname(state, creator)),
+    );
+}
+
 /// 签名 `GroupStateV2` 提交后是否需要补一条「群主已变更」群内提示（纯函数）。
 ///
 /// 只有**已存在群且旧 creator 与新状态 creator 不同**才需要：

@@ -318,7 +318,7 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
             // active v2 后旧版 GroupCreatorChanged 被拒，转让后的「群主已变更」系统消息与
             // 待重放撤回改由签名状态路径补上。旧 creator 必须在同一把 DB 锁内、接受之前读：
             // 读失败只留痕并按「没有旧群」处理（宁可不插提示，也不能让 UX 读数失败拒收有效状态）。
-            let (prior, accepted) = {
+            let (prior, prior_state_version, accepted) = {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                 let prior = match db::get_group_checked(&dbc, &envelope.state.group_id) {
                     Ok(group) => group,
@@ -333,13 +333,29 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                         None
                     }
                 };
+                // 本机已接受的签名状态版本：群主变更提示用「发生换人的那一版」做稳定事件 id；
+                // 也用来跳过链上早于本机进度的旧转让证明，避免重播早已提示过的历史转让。
+                // 与旧群读数一样只是 UX 读数：读失败留痕并降级，绝不中断对有效状态的接受。
+                let prior_state_version = match db::get_group_state_v2(&dbc, &envelope.state.group_id) {
+                    Ok(saved) => saved.map(|e| e.state.state_version),
+                    Err(e) => {
+                        state.logger.warn(
+                            "group",
+                            format!(
+                                "code=GROUP_STATE_V2_PRIOR_STATE_READ_FAILED group={} sender={peer_id} err={e}",
+                                envelope.state.group_id
+                            ),
+                        );
+                        None
+                    }
+                };
                 let accepted = db::apply_direct_group_state_v2(
                     &dbc, &envelope, &transfers, &state.device_id, &state.identity, |key| {
                         state.group_keys.lock().unwrap_or_else(|e| e.into_inner())
                             .insert(envelope.state.group_id.clone(), key);
                     },
                 );
-                (prior, accepted)
+                (prior, prior_state_version, accepted)
             };
             match accepted {
                 Ok(true) => {
@@ -350,14 +366,28 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                         prior.as_ref().map(|g| g.creator.as_str()),
                         &envelope.state.creator,
                     ) {
-                        insert_group_system_message(
-                            state,
-                            &envelope.state.group_id,
-                            &group_creator_changed_text(
-                                state,
-                                &resolve_nickname(state, &envelope.state.creator),
-                            ),
+                        // 稳定事件身份：沿转让链找出本次新接受的每一次 creator 变化，各落一条
+                        // 提示（消息 id 由「群 + 发生换人的 state_version + 新群主」确定）。
+                        // 同一事件在各端得到同一个 id ⇒ 历史同步按 msg_id 去重；A→B→C 两跳
+                        // 迟到的成员也能各补一条，不会被压成只剩最后一条。
+                        // 已接受状态版本读失败时退化为「只看候选本身」：宁可偶发重复（历史同步
+                        // 会按稳定 id 合并），也不把本机早已处理过的旧转让证明重新播报。
+                        let prior_version = prior_state_version
+                            .unwrap_or_else(|| envelope.state.state_version.saturating_sub(1));
+                        let events = signed_state_owner_change_events(
+                            prior.as_ref().map(|g| g.creator.as_str()).unwrap_or_default(),
+                            prior_version,
+                            &transfers,
+                            &envelope,
                         );
+                        for (event_version, creator) in events {
+                            insert_group_owner_changed_notice(
+                                state,
+                                &envelope.state.group_id,
+                                event_version,
+                                &creator,
+                            );
+                        }
                         replay_pending_recalls_for_group(state, &envelope.state.group_id).await;
                     }
                     // active v2 下旧版一次性 GroupMemberRemoved 已被拒；剩余成员的「谁被移出」

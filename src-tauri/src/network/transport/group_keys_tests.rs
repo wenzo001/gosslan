@@ -403,6 +403,97 @@
         assert!(signed_state_creator_changed(Some("owner-a"), "owner-b"));
     }
 
+    /// 群主变更提示的**稳定事件身份**（回归：四节点 e2e 第 11 步暴露的重复提示）：
+    /// - 每个真正换人的签名状态版本得到一条事件 `(version, new_creator)`；
+    /// - 迟到的成员沿 `transfers` 链追平 A→B→C 时两跳都保留（不被压成最后一条）；
+    /// - 早于本机已接受版本的旧转让证明不重播；普通改名/成员更新（creator 未变）为空；
+    /// - `owner_changed_notice_msg_id` 对同一事件跨端稳定，对两次不同转让（哪怕新群主
+    ///   相同）必不相同 —— 否则历史同步要么复制多份、要么把两次真转让静默合并成一条。
+    #[test]
+    fn signed_v2_owner_change_events_follow_transfer_versions() {
+        use crate::e2ee_v2::{
+            sign_group_state, sign_member_v2, GroupStateEnvelopeV2, GroupStateV2, MEMBER_V2_VERSION,
+        };
+        let signer = crypto::Identity::generate();
+        let env = |version: u64, creator: &str, issuer: &str| {
+            sign_group_state(
+                &signer,
+                issuer,
+                GroupStateV2 {
+                    group_id: "g".to_string(),
+                    state_version: version,
+                    key_epoch: 0,
+                    name: "G".to_string(),
+                    creator: creator.to_string(),
+                    admins: vec![],
+                    members: vec!["owner".to_string()],
+                    v2_members: vec![sign_member_v2(&signer, "owner", MEMBER_V2_VERSION, 0)],
+                    key_wraps: vec![],
+                    clock: 1,
+                },
+            )
+        };
+        let events = |prior_creator: &str,
+                      prior_version: u64,
+                      transfers: &[GroupStateEnvelopeV2],
+                      candidate: &GroupStateEnvelopeV2| {
+            signed_state_owner_change_events(prior_creator, prior_version, transfers, candidate)
+                .into_iter()
+                .map(|(v, c)| (v, c.as_str().to_string()))
+                .collect::<Vec<_>>()
+        };
+        let ev = |items: &[(u64, &str)]| {
+            items
+                .iter()
+                .map(|(v, c)| (*v, c.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let t1 = env(2, "B", "A");
+        let t2 = env(4, "C", "B");
+        let renamed_by_c = env(5, "C", "C");
+
+        // 直接收到转让：一条，事件版本 = 转让那一版（候选版本）。
+        assert_eq!(events("A", 1, &[], &t1), ev(&[(2, "B")]));
+        // 迟到成员沿 [T1, T2] 追平到 C 改名后的当前版：两跳都补，版本来自各自转让状态
+        // （不是候选的 5，否则不同节点对同一事件会算出不同 id）。
+        assert_eq!(
+            events("A", 1, &[t1.clone(), t2.clone()], &renamed_by_c),
+            ev(&[(2, "B"), (4, "C")])
+        );
+        // transfers 乱序也按版本升序给出事件。
+        assert_eq!(
+            events("A", 1, &[t2.clone(), t1.clone()], &renamed_by_c),
+            ev(&[(2, "B"), (4, "C")])
+        );
+        // 本机已到 C（v5）：旧的 T1/T2 证明早于本机进度，普通续签不重播历史转让。
+        assert_eq!(
+            events("C", 5, &[t1.clone(), t2.clone()], &env(6, "C", "C")),
+            ev(&[])
+        );
+        // 普通改名/资料更新（creator 未变）不产生事件。
+        assert_eq!(
+            events("B", 3, std::slice::from_ref(&t1), &env(4, "B", "B")),
+            ev(&[])
+        );
+        // 无旧群（bootstrap）不产生事件；真正的 A→B 需要 prior_creator 不同。
+        assert_eq!(events("A", 0, &[], &env(1, "A", "A")), ev(&[]));
+
+        // 同一事件跨端稳定；不同版本（哪怕都转给 B）必须是不同 id，不得互相覆盖。
+        let id = |v: u64, c: &str| owner_changed_notice_msg_id("g", v, c);
+        assert_eq!(id(2, "B"), id(2, "B"));
+        assert_ne!(
+            id(2, "B"),
+            id(4, "B"),
+            "两次真正的转让（都转给 B）必须是两条独立提示"
+        );
+        assert_ne!(id(2, "B"), id(2, "C"), "同一版本不可能换两个群主；id 仍自描述区分");
+        assert_ne!(
+            owner_changed_notice_msg_id("g1", 2, "B"),
+            owner_changed_notice_msg_id("g2", 2, "B")
+        );
+        assert!(id(2, "B").starts_with("sys-"), "仍走系统消息 `sys-` 命名族");
+    }
+
     /// 被移除者的签名状态通知必须发「当前已落库的最新封套 + 更早的群主转让链」，且：
     /// - 只发本机签发的封套（接收端绑定 sender == issuer，不能代新群主发）；
     /// - 当前名册若已重新包含该 peer，就不能再把旧的“移除状态”发给他。
