@@ -57,18 +57,11 @@ async fn handle_group_member_removed(
             {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = db::delete_group(&dbc, &group_id) {
-                    crate::logging::log_write_failure(&state.logger, "delete_group", e);
+                    state.logger.error("group", format!("code=GROUP_REMOVAL_ROLLBACK group={group_id} err={e}"));
+                    return;
                 }
-                let _ = dbc.execute(
-                    "DELETE FROM settings WHERE key = ?1",
-                    params![format!("gk:{group_id}")],
-                );
+                state.group_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&group_id);
             }
-            state
-                .group_keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&group_id);
             let _ = state.app.emit("group-member-removed", &group_id);
             let _ = state.app.emit("groups-updated", &group_id);
             return;
@@ -155,41 +148,39 @@ async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from:
     if from == state.device_id {
         return; // 本机发起的退群，本地已处理（本地群已删，换钥由群主做）
     }
-    let (changed, local_is_creator) = {
+    let result = (|| -> rusqlite::Result<_> {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match db::get_group(&dbc, &group_id) {
-            Some(g) if g.creator != from && g.members.contains(&from) => {
-                // 是否群主（创建者）在移除前取：退群通知只有创建者换钥（见 member_left_should_rotate）。
-                let local_is_creator = g.creator == state.device_id;
-                // 他已经退了：指向他的待补发群消息不该再投递
-                if let Err(e) = db::delete_group_outbox_for_peer_in_group(&dbc, &group_id, &from) {
-                    crate::logging::log_write_failure(&state.logger, "delete_group_outbox_for_peer_in_group", e);
-                }
-                (
-                    db::remove_group_member(&dbc, &group_id, &from).is_ok(),
-                    local_is_creator,
-                )
-            }
-            _ => (false, false),
+        let tx = dbc.unchecked_transaction()?;
+        let Some(g) = db::get_group_checked(&tx, &group_id)? else { return Ok(None) };
+        let local_is_creator = g.creator == state.device_id;
+        let changed = g.creator != from && g.members.contains(&from);
+        if !changed { return Ok(None); }
+        db::delete_group_outbox_for_peer_in_tx(&tx, &group_id, &from)?;
+        db::remove_group_member(&tx, &group_id, &from)?;
+        let rotation = if member_left_should_rotate(changed, local_is_creator) {
+            Some(crate::commands::rotate_group_key_for_remaining(&tx, &group_id)?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        if let Some((_, key)) = &rotation {
+            state.group_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(group_id.clone(), *key);
+        }
+        Ok(Some(rotation))
+    })();
+    let rotation = match result {
+        Ok(Some(rotation)) => rotation,
+        Ok(None) => return,
+        Err(e) => {
+            state.logger.error("group", format!("code=GROUP_KEY_ROTATE_FAILED group={group_id} err={e}"));
+            return;
         }
     };
-    if changed {
-        // 群内系统消息 —— 此前成员表会同步，但群里看不到任何提示
-        let name = resolve_nickname(state, &from);
-        insert_group_system_message(state, &group_id, &group_member_left_text(state, &name));
-        let _ = state.app.emit("groups-updated", &group_id);
-    }
-    // 群主（创建者）收到退群通知且成员表真的变了：与「移人」共用同一条换钥路径，只发给剩余成员。
-    // 管理员/普通成员收到通知只同步成员表（不换钥，避免多把随机钥互相覆盖）；退群者本人入口已早退。
-    if member_left_should_rotate(changed, local_is_creator) {
-        if let Err(e) = crate::commands::rotate_group_key_for_remaining(state, &group_id).await {
-            state.logger.error(
-                "group",
-                format!(
-                    "code=GROUP_KEY_ROTATE_FAILED group={group_id} from={from} err={e} —— 成员已退出但群密钥没换成，旧密钥仍可解开后续消息"
-                ),
-            );
-        }
+    let name = resolve_nickname(state, &from);
+    insert_group_system_message(state, &group_id, &group_member_left_text(state, &name));
+    let _ = state.app.emit("groups-updated", &group_id);
+    if let Some((remaining, key)) = rotation {
+        crate::commands::resend_group_key_to(state, &group_id, &remaining, key).await;
     }
 }
 

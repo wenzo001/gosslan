@@ -493,6 +493,7 @@ async fn main() {
             nonce,
             sig,
             // 模拟旧端帧：老实例不发送可选的 v2 能力证明。
+            session_v2: None,
             v2_attestation: None,
         }
     })
@@ -609,6 +610,7 @@ async fn main() {
                         delivery_origin: None,
                         origin_sig: None,
                         relay_replay: None,
+                        group_reseal: None,
                     };
                     env.compute_message_id();
                     env.sender_sig = identity.sign_b64(&env.signing_bytes());

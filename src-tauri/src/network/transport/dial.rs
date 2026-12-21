@@ -538,7 +538,9 @@ async fn connect_to_peer(
         }
         None => 0,
     };
-    let hello = build_signed_hello(state, conv_clock);
+    let mut hello = build_signed_hello(state, conv_clock);
+    let Ok(secret) = session_v2::offer(&mut hello, &state.identity, known_id.unwrap_or_default(), None)
+        else { return DialOutcome::Failed("v2 offer failed".into()) };
     if let Err(e) = write_frame(&mut w, &hello).await {
         // 握手帧的失败一律算"这次拨号没成"：此刻链路还没建立，没有"保留链路"可言。
         return DialOutcome::Failed(format!("握手发送失败: {}", e.reason()));
@@ -603,6 +605,16 @@ async fn connect_to_peer(
     // 就永远为假 ⇒ 只靠拨号或蓝牙连上的好友，`friends.ed25519` 再也补不上（`upsert_peer`
     // 与 accept 两侧都要求 verified）⇒ 安全码算不出、公网中继永不准入。收紧绑定来源
     // 必须同时把这三条补齐，否则就是把安全改动做成可用性回退。
+    let (send_session, recv_session) = match session_v2::verify(&first, &state.device_id, Some(&hello)) {
+        Ok(Some(public)) => {
+            let Ok(Ok(pair)) = tokio::time::timeout(HANDSHAKE_TIMEOUT,
+                session_v2::confirm(&mut r, &mut w, secret, public, &hello, &first, false)).await
+                else { return DialOutcome::Failed("v2 confirmation failed".into()) };
+            pair
+        }
+        Ok(None) => (None, None),
+        Err(_) => return DialOutcome::Failed("invalid v2 handshake".into()),
+    };
     mark_peer_keys_verified(state, device_id, x25519_pubkey, ed25519_pubkey);
     let peer_id: String = device_id.clone();
     let learned_hello: Option<Message> = Some(first);
@@ -633,6 +645,7 @@ async fn connect_to_peer(
         peer_id.clone(),
         ep.clone(),
         w,
+        send_session,
         high_rx,
         normal_rx,
         low_rx,
@@ -659,6 +672,7 @@ async fn connect_to_peer(
     tokio::spawn(reader_loop(
         state.clone(),
         r,
+        recv_session,
         peer_id.clone(),
         ep.clone(),
         low_tx,

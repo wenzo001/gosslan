@@ -1173,6 +1173,8 @@ test("bindEvents 注册顺序不变：35 个事件按现有顺序登记", () => 
     "groups-updated",
     "group-history-progress",
     "group-member-removed",
+    // 原有回调顺序不变，旧版重邀必须由本机单独确认。
+    "legacy-group-reinvite",
     "content-audience",
     "notification-clicked",
     "data-cleared",

@@ -97,6 +97,7 @@ async fn dial_in(endpoint: &str, id: &Identity) -> Result<tokio::net::tcp::Owned
         nonce,
         sig,
         // 模拟旧端帧：老实例不发送可选的 v2 能力证明。
+        session_v2: None,
         v2_attestation: None,
     };
     let (mut r, mut w) = stream.into_split();

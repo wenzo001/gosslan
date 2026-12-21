@@ -1963,6 +1963,7 @@ export const zhCN: MessageDict = {
   "group.selectFriends": "选择好友加入",
   "group.allInGroup": "所有好友都已在群中",
   "group.leave": "退出群聊",
+  "group.legacyReinvite": "设备 {owner} 发来了「{name}」的新群密钥，无法自动确认群主变更或旧版邀请。请先核对设备身份。是否在下次同步时接受此密钥并加入或继续使用该群？旧版保护可能较弱。",
   "group.manageHint": "群主与管理员可管理成员（添加 / 移除）；任免管理员与转让群主仅群主。",
   "group.leaveHint": "群主如需退出群聊，请先把群主转让给其他成员。",
   "group.confirmRemove.title": "移除群成员",

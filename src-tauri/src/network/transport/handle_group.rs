@@ -9,6 +9,22 @@
 //   留在 handle_message 里时这些前提散在 11 个臂中间，读一处看不到另一处。
 
 async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Message) {
+    if let Message::GroupKey { from, grant: Some(proof), .. } = &msg {
+        if from != peer_id { return; }
+        let Some(bytes) = msg.group_key_signing_bytes(proof) else { return };
+        let Some(ed) = ({
+            let peers = state.peers.lock().unwrap_or_else(|e| e.into_inner());
+            bound_ed25519_from_peer(peers.get(peer_id))
+        }) else { return };
+        let pinned = {
+            let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(pair) = db::get_friend_pubkeys_checked(&dbc, peer_id) else { return };
+            pair.and_then(|(_, ed)| ed)
+        };
+        if pinned.is_some_and(|key| key != ed) || !crypto::verify_signature(&ed, &bytes, &proof.sig) {
+            return;
+        }
+    }
     // 这层 match 与原函数里的同一层（臂仍是 8 格缩进 ⇒ 逐字未改）。
     // `_ => {}` 不是吞消息：调用方只在命中本族变体时才把 msg 交进来。
     match msg {
@@ -124,6 +140,7 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
             from,
             to,
             key,
+            grant,
             group_name,
             members,
             admins,
@@ -132,7 +149,7 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
             if from != peer_id {
                 return;
             }
-            handle_group_key(state, group_id, from, to, key, group_name, members, admins, clock).await;
+            handle_group_key(state, group_id, from, to, key, group_name, members, admins, clock, grant).await;
         }
         Message::GroupRename {
             group_id,
@@ -301,7 +318,10 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
             let accepted = {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                 db::apply_direct_group_state_v2(
-                    &dbc, &envelope, &transfers, &state.device_id, &state.identity.ed25519_public_b64(),
+                    &dbc, &envelope, &transfers, &state.device_id, &state.identity, |key| {
+                        state.group_keys.lock().unwrap_or_else(|e| e.into_inner())
+                            .insert(envelope.state.group_id.clone(), key);
+                    },
                 )
             };
             match accepted {

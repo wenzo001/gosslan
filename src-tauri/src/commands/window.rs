@@ -481,6 +481,14 @@ pub(crate) async fn send_group_payload(
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
+        let current = db::get_group_checked(&tx, group_id).map_err(|e| e.to_string())?;
+        let active_key = db::get_setting_checked(&tx, &format!("gk:{group_id}")).map_err(|e| e.to_string())?;
+        if active_key != Some(STANDARD.encode(key)) || !current.is_some_and(|g| {
+            Some(g.creator) == env.group_creator && g.members.len() == group_members.len()
+                && g.members.iter().all(|id| group_members.contains(id))
+        }) {
+            return Err(crate::error_codes::coded(crate::error_codes::SEND_LOCAL_WRITE_FAILED, "群成员或密钥已更新，请重试"));
+        }
         let projection = if crate::protocol::is_non_notifying_kind(kind) {
             // 静默事件与系统提示不改会话预览 —— 否则「自己回了个表情」会把会话列表摘要
             // 变成一段 JSON。会话行仍要确保存在。

@@ -409,6 +409,7 @@ fn test_envelope(payload_len: usize, kind: GossipKind) -> GossipEnvelope {
       delivery_origin: None,
       origin_sig: None,
       relay_replay: None,
+      group_reseal: None,
     }
 }
 

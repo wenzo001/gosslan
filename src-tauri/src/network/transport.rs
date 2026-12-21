@@ -46,6 +46,7 @@ use crate::transport::tcp::{TcpReceiver, TcpSender};
 // 按 `commands.rs` 的既有先例用 `include!` 分册：同一模块、零 `use` 改动，
 // 只是把 9800 行的单文件切到可评审的粒度。
 include!("transport/outbound.rs");
+mod session_v2;
 
 // ---- 公网中继（会合循环 / 协商接线 / 撤链，ADR-0020）----
 include!("transport/relay.rs");
@@ -710,7 +711,7 @@ async fn handle_incoming(
     // 读写半包装成 transport 端点：端点只搬字节，分帧由 `transport::tcp` 负责（P-A03）。
     let (raw_r, raw_w) = stream.into_split();
     let mut r = TcpReceiver::new(raw_r);
-    let w = TcpSender::new(raw_w);
+    let mut w = TcpSender::new(raw_w);
     // ⚠️ 首帧必须**有超时且能被停机打断**：验签前的连接既不在 `links` 也不在
     // `peer_manager`，45s 死链路 watchdog 覆盖不到它 —— 对端 accept 后一个字节都不发
     // （或对端断电留下的半开连接），任务与 socket 就会永久存活。这里两条都堵住。
@@ -817,6 +818,47 @@ async fn handle_incoming(
         );
         return;
     }
+    let conv_clock = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::get_clock(&dbc, &peer_id)
+    };
+    let mut reply = build_signed_hello(&state, conv_clock);
+    let Ok(public) = session_v2::verify(&first, &state.device_id, None) else {
+        return;
+    };
+    let secret = if public.is_some() {
+        let Ok(secret) = session_v2::offer(&mut reply, &state.identity, &peer_id, Some(&first))
+        else {
+            return;
+        };
+        Some(secret)
+    } else {
+        None
+    };
+    // 首帧直接写入，不能让并发的业务队列抢在 Hello 前面。
+    if !matches!(
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, write_frame(&mut w, &reply)).await,
+        Ok(Ok(()))
+    ) {
+        return;
+    }
+    let (send_session, recv_session) = match (secret, public) {
+        (Some(secret), Some(public)) => {
+            let Ok(Ok(pair)) = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                session_v2::confirm(&mut r, &mut w, secret, public, &first, &reply, true),
+            )
+            .await
+            else {
+                return;
+            };
+            pair
+        }
+        _ => (None, None),
+    };
+    if !generation_is_current(generation, state.network_generation()) {
+        return;
+    }
     let ((high_tx, high_rx), (normal_tx, normal_rx), (low_tx, low_rx)) =
         link_channels(crate::protocol::FILE_CHUNK);
     // 本连接独立的取消信号（M3#6）：健康 watchdog 判定僵尸链路时精确断开这一条。
@@ -853,6 +895,7 @@ async fn handle_incoming(
         peer_id.clone(),
         MeshEndpoint::Tcp(peer_addr),
         w,
+        send_session,
         high_rx,
         normal_rx,
         low_rx,
@@ -860,44 +903,7 @@ async fn handle_incoming(
         cancel_rx.clone(),
         cancel_tx,
     ));
-    // 验签通过后**回发**自己的 Hello：让拨号方也能学到本节点的身份与双公钥。
-    //
-    // 为什么需要：只有拨号方发 Hello，被连的一方不回 —— 于是**拨号方**永远不知道
-    // 对面是谁。LAN 场景有 announce 兜底（UDP 广播连带把身份和公钥送过去了）所以
-    // 看不出来；Routed / 跨网场景没有 announce，缺口就暴露为：对端永远不出现在
-    // `peers` 表 →「添加好友」列表里没有它、拿不到 X25519 公钥 → 消息发不出去。
-    //
-    // 防乒乓：只在**首帧**这里回发一次（每条连接一次）；`handle_message` 的 Hello
-    // 分支刻意不回发，因此两个节点之间不会来回刷 Hello。
-    // 走 priority 队列，与主动方发 Hello 的路径对称（不被 bulk 积压排在后面）。
-    let conv_clock = {
-        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::get_clock(&dbc, &peer_id)
-    };
-    // R-10（2026-10-22）：这一发是在 **reader_loop 起来之前** 做的，而 `send().await`
-    // 没有期限 —— 队列满（writer 被 bulk 压住 / 对端接受连接后不再读）时整条连接
-    // 永远到不了读循环，表现是「链路在表里、却一个入站帧都没有」。
-    // 用与拨号侧同一个握手期限兜住：超时只丢这一次身份补发（对端的 identity 由下一次
-    // Hello / announce 补），绝不把整条连接楔死。
-    match tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        high_tx.send(build_signed_hello(&state, conv_clock)),
-    )
-    .await
-    {
-        Ok(_) => {}
-        Err(_) => state.logger.warn(
-            "transport",
-            format!(
-                "回发 Hello 超时（{}s）peer={peer_id} —— 先让链路进读循环，身份等下一次 Hello/announce 补",
-                HANDSHAKE_TIMEOUT.as_secs()
-            ),
-        ),
-    }
-    state.logger.info(
-        "transport",
-        format!("握手补全：已向对端回发本节点 Hello（peer={peer_id}）"),
-    );
+    // 回包和密钥确认均在注册链路之前完成。
     handle_message(&state, &peer_id, first).await;
     // 用 TCP 对端的真实地址补全 peer IP：解决「被动连接方 peers 表 IP 为空或虚拟」的问题。
     // 新地址必须是非虚拟的可直连 LAN 地址才写入；link-local（169.254.0.0/16）已包含在
@@ -918,6 +924,7 @@ async fn handle_incoming(
     reader_loop(
         state,
         r,
+        recv_session,
         peer_id,
         MeshEndpoint::Tcp(peer_addr),
         low_tx,
@@ -1468,6 +1475,7 @@ async fn handle_group_key(
     members: Vec<String>,
     admins: Vec<String>,
     clock: i64,
+    grant: Option<crate::protocol::GroupKeyGrant>,
 ) {
     if to != state.device_id {
         return;
@@ -1563,6 +1571,7 @@ async fn handle_group_key(
             clock,
             got_group_name,
             Some(&STANDARD.encode(k)),
+            grant.as_ref(),
         );
         if matches!(&result, Ok(outcome) if outcome.applied) {
             state
@@ -1582,6 +1591,53 @@ async fn handle_group_key(
             }
         }
         Ok(_) => {
+            // 群主离线或退出事务回滚后，旧补发是又一次送达退出意图的机会。
+            let still_left = {
+                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                matches!(db::departed_owner(&dbc, &group_id), Ok(Some(owner)) if owner == from)
+            };
+            let changed_owner = grant.as_ref().is_some_and(|proof| {
+                proof.creator == from
+                    && proof.invitation > 0
+                    && known_group.is_none()
+                    && !still_left
+            });
+            if grant.is_none() || changed_owner {
+                let request = (|| -> rusqlite::Result<Option<String>> {
+                    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    let token = db::legacy_invitation_token(
+                        &dbc,
+                        &group_id,
+                        &from,
+                        &display_name,
+                        &STANDARD.encode(k),
+                    )?;
+                    let decision = db::get_setting_checked(&dbc, &format!("gk-allow:{group_id}"))?;
+                    Ok(token.filter(|t| decision.as_deref() != Some(&format!("deny:{t}"))))
+                })();
+                match request {
+                    Ok(Some(token)) => {
+                        let _ = state.app.emit("legacy-group-reinvite", serde_json::json!({
+                                "groupId": group_id, "owner": from, "name": display_name, "token": token
+                            }));
+                        return;
+                    }
+                    Err(_) => return,
+                    Ok(None) => {}
+                }
+            }
+            if still_left {
+                let _ = try_send(
+                    state,
+                    &from,
+                    &Message::GroupMemberLeft {
+                        group_id: group_id.clone(),
+                        from: state.device_id.clone(),
+                    },
+                )
+                .await;
+                return;
+            }
             state.logger.warn(
                 "group",
                 format!("code=GROUP_SYNC_REJECTED group={group_id} sender={from} —— 事务内复核未通过，未写群快照"),

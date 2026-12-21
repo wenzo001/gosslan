@@ -1929,6 +1929,7 @@ export const enUS: MessageDict = {
   "group.selectFriends": "Select friends to add",
   "group.allInGroup": "All friends are already in the group",
   "group.leave": "Leave Group",
+  "group.legacyReinvite": "Device {owner} sent a new key for “{name}”. The owner change or legacy invitation could not be confirmed automatically. Verify the device first. Accept this key on the next sync to join or continue using the group? Legacy protection may be weaker.",
   "group.manageHint": "The owner and admins can manage members (add / remove); only the owner can appoint admins or transfer ownership.",
   "group.leaveHint": "To leave as the owner, transfer ownership first.",
   "group.confirmRemove.title": "Remove Member",

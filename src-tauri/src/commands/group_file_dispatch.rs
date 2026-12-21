@@ -243,6 +243,22 @@ async fn dispatch_group_file_to_peer(
         state,
         key: waiter_key.clone(),
     });
+    let check_delivery = || {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if gf.group_id != group_id || gf.sender_id != state.device_id {
+            return Err(GroupFileSendErr::Unrecoverable("群文件归属不符".into()));
+        }
+        if db::is_group_file_recipient_cancelled(&dbc, transfer_id, recipient) {
+            return Err(GroupFileSendErr::Cancelled);
+        }
+        match db::group_delivery_current(&dbc, group_id, &state.device_id, recipient, &group_key) {
+            Ok(Some(true)) => Ok(()),
+            Ok(None) => Err(GroupFileSendErr::Cancelled),
+            Ok(Some(false)) => Err(GroupFileSendErr::Retryable("群密钥已变化".into())),
+            Err(e) => Err(GroupFileSendErr::Retryable(e.to_string())),
+        }
+    };
+    check_delivery()?;
     let offer = Message::GroupFileOffer {
         transfer_id: transfer_id.to_string(),
         group_id: group_id.to_string(),
@@ -363,6 +379,7 @@ async fn dispatch_group_file_to_peer(
                 break;
             }
             // 每片刷新 TTL：大文件/慢链路超过 2h 也不该中途丢 key。
+            check_delivery()?;
             let Some(key) = state.touch_group_file_key(transfer_id) else {
                 return Err(GroupFileSendErr::Retryable("文件会话密钥丢失".into()));
             };

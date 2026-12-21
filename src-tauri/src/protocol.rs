@@ -2535,9 +2535,63 @@ pub struct GossipEnvelope {
     /// B5：中继缓存补递证明（可选；旧端忽略）。不参与旧 `signing_bytes`/`origin_sig`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_replay: Option<RelayReplayProof>,
+    /// 换钥后的补发附件。保留原密文与消息 ID，由原发送者额外签署当前密文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_reseal: Option<(String, String)>,
 }
 
 impl GossipEnvelope {
+    fn reseal_bytes(&self) -> Option<Vec<u8>> {
+        if self.kind != GossipKind::Group || !self.encrypted {
+            return None;
+        }
+        serde_json::to_vec(&(
+            "gosslan/group-reseal/v1",
+            self.group_id.as_ref()?,
+            &self.message_id,
+            &self.sender_id,
+            &self.sender_sig,
+            &self.group_reseal.as_ref()?.0,
+        ))
+        .ok()
+    }
+
+    pub(crate) fn sign_group_reseal(&mut self, identity: &crate::crypto::Identity) -> bool {
+        if self.group_reseal.is_none() {
+            return true;
+        }
+        if self.sender_ed25519 != identity.ed25519_public_b64()
+            || !crate::crypto::verify_signature(
+                &self.sender_ed25519,
+                &self.signing_bytes(),
+                &self.sender_sig,
+            )
+        {
+            return false;
+        }
+        let Some(bytes) = self.reseal_bytes() else {
+            return false;
+        };
+        if let Some((_, sig)) = &mut self.group_reseal {
+            *sig = identity.sign_b64(&bytes);
+        }
+        true
+    }
+
+    /// 调用方已核验原始 Gossip 的身份、签名和消息 ID。不能只凭群钥冒充其他成员重封。
+    pub(crate) fn open_group_reseal(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
+        let (sealed, sig) = self.group_reseal.as_ref()?;
+        if !crate::crypto::verify_signature(&self.sender_ed25519, &self.reseal_bytes()?, sig) {
+            return None;
+        }
+        crate::crypto::open_symmetric(
+            key,
+            &base64::engine::general_purpose::STANDARD
+                .decode(sealed)
+                .ok()?,
+        )
+    }
+
     /// 计算并填充 message_id（SHA-256 of sender_id + nonce + payload）。
     /// 用随机 nonce 而非时间戳：消息身份不依赖本地时钟，也不存在同毫秒碰撞。
     pub fn compute_message_id(&mut self) {
@@ -2782,6 +2836,14 @@ pub fn default_history_cursor() -> i64 {
     -1
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GroupKeyGrant {
+    pub invitation: u64,
+    pub key_epoch: u64,
+    pub creator: String,
+    pub sig: String,
+}
+
 /// TCP 帧消息（P2P 节点间传输）
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2834,6 +2896,9 @@ pub enum Message {
         /// 字段存在 ≠ 可信：接收方须在 Hello 身份验签通过后另行校验证明。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         v2_attestation: Option<crate::e2ee_v2::MemberV2Attestation>,
+        /// 直连临时密钥协商。目标、临时公钥和独立签名。缺省走旧端格式。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_v2: Option<Box<[String; 3]>>,
     },
     /// 心跳
     Heartbeat {
@@ -3141,6 +3206,9 @@ pub enum Message {
         from: String,
         to: String,
         key: String,
+        /// 发钥人签署的明确邀请序号与完整群钥帧。旧端忽略。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<GroupKeyGrant>,
         #[serde(default)]
         group_name: String,
         #[serde(default)]
@@ -3381,6 +3449,38 @@ pub enum Message {
 }
 
 impl Message {
+    pub(crate) fn group_key_signing_bytes(&self, grant: &GroupKeyGrant) -> Option<Vec<u8>> {
+        let Self::GroupKey {
+            group_id,
+            from,
+            to,
+            key,
+            group_name,
+            members,
+            admins,
+            clock,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        serde_json::to_vec(&(
+            "gosslan/group-key-grant/v1",
+            grant.invitation,
+            grant.key_epoch,
+            &grant.creator,
+            group_id,
+            from,
+            to,
+            key,
+            group_name,
+            members,
+            admins,
+            clock,
+        ))
+        .ok()
+    }
+
     /// 诊断用：这条消息的**线格式类型名**（= `#[serde(tag = "type")]` 里的那个值）。
     ///
     /// 为什么从序列化结果反读、而不是手写一遍 `match`：`Message` 的变体一直在长，

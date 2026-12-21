@@ -201,6 +201,7 @@ mod tests {
             delivery_origin: None,
             origin_sig: None,
             relay_replay: None,
+            group_reseal: None,
         }
     }
 

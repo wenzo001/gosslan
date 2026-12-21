@@ -359,6 +359,26 @@ fn late_status_writes_cannot_undo_hard_terminal_states() {
 /// #5 的配套（群补发）：取消过的群消息被合法复活时，队列行与 messages 必须一起回到
 /// 可推进状态 —— 否则 `set_message_status("sent")` 会被新的守卫挡成 0 行。
 #[test]
+fn quarantine_only_fails_last_corrupt_recipient_and_preserves_new_payload() {
+    let conn = db();
+    insert_msg(&conn, "broken", "sent");
+    for peer in ["a", "b"] {
+        insert_group_outbox(&conn, "broken", "G", peer, "bad").unwrap();
+        let id = list_group_outbox(&conn, peer).unwrap()[0].0;
+        quarantine_group_outbox(&conn, id, "stale").unwrap();
+        assert_eq!(list_group_outbox(&conn, peer).unwrap().len(), 1);
+    }
+    for peer in ["a", "b"] {
+        let id = list_group_outbox(&conn, peer).unwrap()[0].0;
+        quarantine_group_outbox(&conn, id, "bad").unwrap();
+        assert_eq!(
+            status(&conn, "broken"),
+            if peer == "a" { "sent" } else { "failed" }
+        );
+    }
+}
+
+#[test]
 fn group_resend_flips_cancelled_message_back_to_sending_in_the_same_tx() {
     let conn = db();
     insert_msg(&conn, "g1", "cancelled");
@@ -468,6 +488,287 @@ fn upsert_group_rolls_back_when_member_insert_fails() {
 }
 
 #[test]
+fn offline_reseal_survives_two_rotations_and_preserves_gossip_identity() {
+    use crate::protocol::{GossipKind, Message};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let conn = db();
+    let identity = crate::crypto::Identity::generate();
+    let engine = crate::gossip_engine::GossipEngine::new(100, 10, 2, 3);
+    let members = vec!["owner".into(), "me".into(), "other".into()];
+    let install = |key: u8| {
+        apply_group_key_snapshot(
+            &conn,
+            "g1",
+            "owner",
+            "me",
+            "group",
+            &members,
+            &[],
+            9,
+            true,
+            Some(&STANDARD.encode([key; 32])),
+            Some(&crate::protocol::GroupKeyGrant {
+                invitation: 0,
+                key_epoch: key.into(),
+                creator: "owner".into(),
+                sig: String::new(),
+            }),
+        )
+        .unwrap()
+    };
+    install(1);
+    let plain = b"offline message";
+    let ciphertext = STANDARD.encode(crate::crypto::seal_symmetric(&[1; 32], plain).unwrap());
+    let mut env = engine.build_envelope(
+        &identity,
+        "me",
+        GossipKind::Group,
+        Some("g1".into()),
+        None,
+        &ciphertext,
+        10,
+        3,
+    );
+    env.group_members.clone_from(&members);
+    env.sender_sig = identity.sign_b64(&env.signing_bytes());
+    let id = env.message_id.clone();
+    let row = serde_json::to_string(&Message::Gossip { envelope: env }).unwrap();
+    for peer in ["owner", "other"] {
+        insert_group_outbox(&conn, &id, "g1", peer, &row).unwrap();
+    }
+    install(2);
+    install(3);
+    let row = &list_group_outbox(&conn, "owner").unwrap()[0].1;
+    assert!(!row.contains("offline message"));
+    assert_eq!(*row, list_group_outbox(&conn, "other").unwrap()[0].1);
+    let Message::Gossip { mut envelope } = serde_json::from_str(row).unwrap() else {
+        panic!()
+    };
+    assert!(engine.verify_envelope(&envelope));
+    assert_eq!(envelope.message_id, id);
+    assert_eq!(envelope.payload, ciphertext);
+    assert!(envelope.open_group_reseal(&[3; 32]).is_none());
+    assert!(!envelope.sign_group_reseal(&crate::crypto::Identity::generate()));
+    assert!(envelope.sign_group_reseal(&identity));
+    assert_eq!(envelope.open_group_reseal(&[3; 32]).unwrap(), plain);
+    assert!(envelope.open_group_reseal(&[2; 32]).is_none());
+    envelope.group_id = Some("other".into());
+    assert!(envelope.open_group_reseal(&[3; 32]).is_none());
+    assert_eq!(
+        group_outbox_row_status(&conn, &id, "owner")
+            .unwrap()
+            .as_deref(),
+        Some("pending")
+    );
+}
+
+#[test]
+fn signed_group_key_rejects_skipped_epochs_conflicts_and_non_owner_bootstrap() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let conn = db();
+    let members = vec!["owner".into(), "me".into(), "peer".into()];
+    let send = |sender: &str, key: u8, key_epoch| {
+        let proof = crate::protocol::GroupKeyGrant {
+            invitation: 1,
+            key_epoch,
+            creator: "owner".into(),
+            sig: String::new(),
+        };
+        apply_group_key_snapshot(
+            &conn,
+            "g",
+            sender,
+            "me",
+            "group",
+            &members,
+            &[],
+            1,
+            true,
+            Some(&STANDARD.encode([key; 32])),
+            Some(&proof),
+        )
+        .unwrap()
+        .applied
+    };
+    assert!(!send("peer", 1, 1));
+    assert!(send("owner", 1, 1));
+    assert!(send("owner", 3, 3));
+    assert!(!send("owner", 2, 2));
+    assert!(!send("owner", 4, 3));
+    assert!(send("owner", 3, 3));
+    assert_eq!(
+        get_setting(&conn, "gk:g").unwrap(),
+        STANDARD.encode([3; 32])
+    );
+}
+
+#[test]
+fn departure_blocks_stale_key_and_roster_but_accepts_owner_reinvite() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let conn = db();
+    let members = vec!["owner".into(), "me".into(), "peer".into()];
+    let send = |from: &str, value: u8, invitation: Option<u64>| {
+        apply_group_key_snapshot(
+            &conn,
+            "g1",
+            from,
+            "me",
+            "group",
+            &members,
+            &[],
+            9,
+            true,
+            Some(&STANDARD.encode([value; 32])),
+            invitation
+                .map(|invitation| crate::protocol::GroupKeyGrant {
+                    invitation,
+                    key_epoch: value.into(),
+                    creator: "owner".into(),
+                    sig: String::new(),
+                })
+                .as_ref(),
+        )
+        .unwrap()
+        .applied
+    };
+    assert!(send("owner", 1, Some(3)));
+    delete_group(&conn, "g1").unwrap();
+    assert!(get_setting(&conn, "gk:g1").is_none());
+    assert!(!send("owner", 1, Some(3)));
+    assert!(!send("owner", 2, Some(3)));
+    assert!(!send("owner", 2, None));
+    assert!(!send("peer", 2, Some(4)));
+    assert!(
+        !apply_group_gossip_snapshot(&conn, "g1", "owner", "owner", "old", &members, true)
+            .unwrap()
+            .applied
+    );
+    assert!(get_group(&conn, "g1").is_none());
+    assert!(send("owner", 2, Some(4)));
+    assert!(!send("owner", 1, Some(5)));
+    assert_eq!(
+        get_setting(&conn, "gk:g1").unwrap(),
+        STANDARD.encode([2; 32])
+    );
+    delete_group(&conn, "g1").unwrap();
+    let token = legacy_invitation_token(&conn, "g1", "owner", "group", &STANDARD.encode([3; 32]))
+        .unwrap()
+        .unwrap();
+    set_setting(&conn, "gk-allow:g1", &token).unwrap();
+    assert!(!send("peer", 3, None));
+    assert!(!send("owner", 4, None));
+    assert!(send("owner", 3, None));
+    assert!(get_setting(&conn, "gk-allow:g1").is_none());
+    assert!(departed_owner(&conn, "g1").unwrap().is_none());
+}
+
+#[test]
+fn removed_file_recipient_stays_cancelled_after_rejoining() {
+    let conn = db();
+    let members = vec!["owner".into(), "peer".into()];
+    create_group(&conn, "g", "group", "owner", &members).unwrap();
+    for id in ["pending", "sending", "completed"] {
+        conn.execute("INSERT INTO group_files(transfer_id,group_id,sender_id,name,size,sha256,status,created_at)
+                      VALUES(?1,'g','owner','x',8,'x','sending',1)", [id]).unwrap();
+        insert_group_file_recipient(&conn, id, "peer").unwrap();
+        update_group_file_recipient(&conn, id, "peer", id, 0.0).unwrap();
+    }
+    replace_group_members(&conn, "g", &["owner".into()]).unwrap();
+    add_group_member(&conn, "g", "peer").unwrap();
+    for id in ["pending", "sending"] {
+        assert!(is_group_file_recipient_cancelled(&conn, id, "peer"));
+        assert_eq!(get_group_file(&conn, id).unwrap().status, "completed");
+    }
+    assert!(!is_group_file_recipient_cancelled(
+        &conn,
+        "completed",
+        "peer"
+    ));
+    assert!(list_pending_group_files_for_recipient(&conn, "peer")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn group_key_snapshot_rewraps_files_atomically_and_isolates_corrupt_rows() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let conn = db();
+    let members = vec!["owner".to_string(), "me".to_string()];
+    let install = |key: u8| {
+        apply_group_key_snapshot(
+            &conn,
+            "g1",
+            "owner",
+            "me",
+            "group",
+            &members,
+            &[],
+            9,
+            true,
+            Some(&STANDARD.encode([key; 32])),
+            None,
+        )
+    };
+    install(1).unwrap();
+    let sealed = STANDARD.encode(crate::crypto::seal_symmetric(&[1; 32], &[7; 32]).unwrap());
+    for (id, gid) in [("ok", "g1"), ("broken", "g1"), ("other", "g2")] {
+        conn.execute(
+            "INSERT INTO group_files(transfer_id,group_id,sender_id,name,size,sha256,status,created_at,scope)
+             VALUES(?1,?2,'me','x',8,'x','pending',1,'chat')", params![id, gid],
+        ).unwrap();
+        set_setting(
+            &conn,
+            &format!("gfk:{id}"),
+            if id == "broken" { "!" } else { &sealed },
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "CREATE TRIGGER fail_gk BEFORE INSERT ON settings WHEN NEW.key='gk:g1'
+                        BEGIN SELECT RAISE(ABORT,'key write failed'); END;",
+    )
+    .unwrap();
+    assert!(install(2).is_err());
+    assert_eq!(get_setting(&conn, "gfk:ok").unwrap(), sealed);
+    conn.execute_batch("DROP TRIGGER fail_gk").unwrap();
+    conn.execute_batch("UPDATE settings SET value=x'ff' WHERE key='gfk:broken'")
+        .unwrap();
+    install(2).unwrap();
+    set_setting(&conn, "gfk:broken", "!").unwrap();
+    let read = || get_setting(&conn, "gfk:ok").unwrap();
+    let wrapped = read();
+    assert_ne!(wrapped, sealed);
+    install(2).unwrap();
+    assert_eq!(read(), wrapped);
+    install(3).unwrap();
+    assert_eq!(
+        group_delivery_current(&conn, "g1", "me", "owner", &[3; 32]).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        group_delivery_current(&conn, "g1", "me", "owner", &[1; 32]).unwrap(),
+        Some(false)
+    );
+    remove_group_member(&conn, "g1", "me").unwrap();
+    assert_eq!(
+        group_delivery_current(&conn, "g1", "me", "owner", &[3; 32]).unwrap(),
+        None
+    );
+    assert_eq!(
+        group_delivery_current(&conn, "g1", "owner", "me", &[3; 32]).unwrap(),
+        None
+    );
+    let data = STANDARD.decode(read()).unwrap();
+    assert_eq!(
+        crate::crypto::open_symmetric(&[3; 32], &data).unwrap(),
+        [7; 32]
+    );
+    assert!(crate::crypto::open_symmetric(&[1; 32], &data).is_none());
+    assert_eq!(get_setting(&conn, "gfk:other").unwrap(), sealed);
+    assert_eq!(get_setting(&conn, "gfk:broken").unwrap(), "!");
+}
+
+#[test]
 fn group_key_snapshot_rolls_back_every_write_and_the_clock() {
     let conn = db();
     conn.execute_batch(
@@ -488,6 +789,7 @@ fn group_key_snapshot_rolls_back_every_write_and_the_clock() {
         9,
         true,
         Some("new-key"),
+        None,
     )
     .is_err());
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM groups"), 0);
@@ -508,6 +810,7 @@ fn group_key_snapshot_rolls_back_every_write_and_the_clock() {
         9,
         true,
         Some("new-key"),
+        None,
     )
     .unwrap();
     assert!(outcome.applied && outcome.first_membership);
@@ -536,6 +839,7 @@ fn group_key_snapshot_rolls_back_persisted_key_when_clock_write_fails() {
         9,
         true,
         Some("new-key"),
+        None,
     )
     .is_err());
     assert_eq!(get_setting(&conn, "gk:g1"), None);
@@ -559,6 +863,7 @@ fn group_key_snapshot_rechecks_authority_inside_the_transaction() {
         99,
         true,
         Some("forged-key"),
+        None,
     )
     .unwrap();
     assert!(!outcome.applied);
@@ -595,6 +900,7 @@ fn admin_group_key_snapshot_cannot_remove_the_owner() {
         99,
         true,
         Some("forged-key"),
+        None,
     )
     .unwrap();
     assert!(!outcome.applied);
@@ -660,6 +966,7 @@ fn admin_group_snapshots_cannot_rename_the_group() {
         99,
         true,
         Some("rotated-key"),
+        None,
     )
     .unwrap();
     assert!(key.applied, "管理员仍可轮换群密钥同步成员快照");

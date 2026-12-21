@@ -780,6 +780,7 @@ mod tests {
             conv_clock: 7,
             nonce,
             sig,
+            session_v2: None,
             v2_attestation: Some(attestation),
         };
         let bytes = serde_json::to_vec(&hello).unwrap();

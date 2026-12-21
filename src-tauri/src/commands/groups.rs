@@ -179,7 +179,8 @@ pub async fn distribute_group_key(
             }
             continue;
         };
-        let msg = Message::GroupKey {
+        let mut msg = Message::GroupKey {
+            grant: None,
             group_id: group_id.clone(),
             from: s.device_id.clone(),
             to: m.clone(),
@@ -189,7 +190,8 @@ pub async fn distribute_group_key(
             admins: admins.clone(),
             clock,
         };
-        if try_send(s, m, &msg).await.is_err() {
+        if !crate::network::transport::sign_current_group_key(s, &mut msg, &key)
+            || try_send(s, m, &msg).await.is_err() {
             // 目标成员尚无 TCP link（建群时 ensure_link 可能尚未执行）：
             // 不再静默丢弃，登记待发，由建链 / Hello / 心跳的
             // flush_pending_group_keys 补发（与 redistribute_group_keys 同一机制）。
@@ -325,7 +327,7 @@ pub async fn rename_group(
 }
 
 /// 向成员列表里的每一位重发当前群密钥（携带群名 + 最新成员表）。
-async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], key: [u8; 32]) {
+pub(crate) async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], key: [u8; 32]) {
     let (group_name, admins) = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         // 群名是**装饰性**字段（成员表由调用方传进来），折成空不改变任何行为 ⇒ 同一口径只留痕。
@@ -399,7 +401,8 @@ async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], k
             }
             continue;
         };
-        let msg = Message::GroupKey {
+        let mut msg = Message::GroupKey {
+            grant: None,
             group_id: group_id.to_string(),
             from: s.device_id.clone(),
             to: m.clone(),
@@ -409,7 +412,8 @@ async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], k
             admins: admins.clone(),
             clock,
         };
-        if try_send(s, m, &msg).await.is_err() {
+        if !crate::network::transport::sign_current_group_key(s, &mut msg, &key)
+            || try_send(s, m, &msg).await.is_err() {
             // 目标成员尚无 TCP link：登记待发，由建链 / Hello / 心跳的
             // flush_pending_group_keys 补发（与 redistribute_group_keys 同一机制）。
             let mut pending = s
@@ -422,58 +426,15 @@ async fn resend_group_key_to(s: &AppState, group_id: &str, members: &[String], k
     crate::network::transport::publish_group_state_v2(s, group_id, None).await;
 }
 
-/// 为群轮换出一把新群密钥，并只发给**当前成员表**里的剩余成员。
-///
-/// 这条路径由「移人」（`group_remove_member`）与「群主收到退群通知」
-/// （`handle_group_member_left`）共用：两处各留一份换钥逻辑时，只修一条就会漏另一条，
-/// 漏掉的那条路上旧密钥还能解开换钥后的群消息。
-/// 调用方**必须先完成成员移除**：这里读到的 `group.members` 就是收新钥的人，
-/// 离开者还在名单里的话等于把新钥也发给了他。
-///
-/// 既有的处置口径保持不变：写库失败仍留痕后继续更新内存并重发、读成员表失败仍留痕后
-/// 按空名单继续（`group_remove_member` 不因此把整次移除判失败）。返回 `Err` 只用于让
-/// 调用方补一条具名日志，`group_remove_member` 忽略它即与抽取前的外部可见行为一致。
-pub(crate) async fn rotate_group_key_for_remaining(
-    s: &AppState,
+/// 在成员移除事务中重封群文件并轮换群钥。提交后才能发布或更新内存。
+pub(crate) fn rotate_group_key_for_remaining(
+    tx: &rusqlite::Transaction<'_>,
     group_id: &str,
-) -> Result<(), String> {
-    // 轮换群密钥：离开者失去解密能力
+) -> rusqlite::Result<(Vec<String>, [u8; 32])> {
+    let group = db::get_group_checked(tx, group_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let key = crypto::random_key();
-    let mut rotate_error: Option<String> = None;
-    {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = db::set_setting(&dbc, &format!("gk:{group_id}"), &STANDARD.encode(key)) {
-            rotate_error = Some(e.to_string());
-            crate::logging::log_write_failure(&s.logger, "set_setting", e);
-        }
-        s.group_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(group_id.to_string(), key);
-    }
-    let remaining = {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        // 同上加人那一处（只留痕）：折成空 ⇒ 移除之后**留在群里的成员**收不到这一次重发的密钥，
-        // 而离开的人已经收到 `GroupMemberRemoved` / 已退出 ⇒ 两边都不动，只有日志能说明为什么。
-        match db::get_group_checked(&dbc, group_id) {
-            Ok(Some(g)) => g.members,
-            Ok(None) => Vec::new(),
-            Err(e) => {
-                if crate::logging::log_throttled("gk_after_remove_read_failed", 300_000) {
-                    s.logger.warn(
-                        "group",
-                        format!("code=GROUP_MEMBERS_AFTER_REMOVE_READ_FAILED group={group_id} 成员表读不出来 ⇒ 剩余成员没收到重发密钥：{e}"),
-                    );
-                }
-                if rotate_error.is_none() {
-                    rotate_error = Some(format!("读取剩余成员失败：{e}"));
-                }
-                Vec::new()
-            }
-        }
-    };
-    resend_group_key_to(s, group_id, &remaining, key).await;
-    rotate_error.map_or(Ok(()), Err)
+    db::install_group_key_in_tx(tx, group_id, &STANDARD.encode(key))?;
+    Ok((group.members, key))
 }
 
 /// 加人入群：仅创建者。本地落成员后，用**当前**群密钥重发给全体成员（含新成员）。
@@ -520,7 +481,7 @@ pub async fn group_add_member(
     }
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::add_group_member(&dbc, &group_id, &device_id).map_err(|e| e.to_string())?;
+        db::invite_group_member(&dbc, &group_id, &device_id, &s.device_id).map_err(|e| e.to_string())?;
     }
     let key = get_group_key(s, &group_id).await.ok_or_else(|| {
         crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
@@ -598,41 +559,22 @@ pub async fn group_remove_member(
             "该成员不在群中",
         ));
     }
-    {
+    let (remaining, key) = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::remove_group_member(&dbc, &group_id, &device_id).map_err(|e| e.to_string())?;
-        // 被移除者不再属于该群：清掉仍指向它的待补发群消息，避免重连时向群外成员投递。
-        if let Err(e) = db::delete_group_outbox_for_peer_in_group(&dbc, &group_id, &device_id) {
-            crate::logging::log_write_failure(
-                &s.logger,
-                "delete_group_outbox_for_peer_in_group",
-                e,
-            );
+        let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
+        let current = db::get_group_checked(&tx, &group_id).map_err(|e| e.to_string())?
+            .ok_or_else(|| crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在"))?;
+        if !current.is_manager(&s.device_id) || current.creator == device_id || !current.members.contains(&device_id) {
+            return Err(crate::error_codes::coded(crate::error_codes::GROUP_REMOVE_OWNER_ONLY, "群成员或权限已变化"));
         }
-    }
-    // 轮换群密钥：被移除者失去解密能力。与群主收到退群通知共用同一条路径；
-    // 失败时 helper 已留过具体日志，这里沿用原来的处置：不把整次移除判失败。
-    let _ = rotate_group_key_for_remaining(s, &group_id).await;
-    // 下面是 ② 通知其余成员要用的「移除之后」成员表：换钥重发由 helper 自己再读一次，
-    // 这里沿用原代码的读法与处置（读失败只留痕、按空名单继续），不改变移人命令的行为。
-    let remaining = {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        // 同上加人那一处（只留痕）：折成空 ⇒ 移除之后**留在群里的成员**收不到这一次重发的密钥，
-        // 而被移除的人已经收到 `GroupMemberRemoved` ⇒ 两边都不动，只有日志能说明为什么。
-        match db::get_group_checked(&dbc, &group_id) {
-            Ok(Some(g)) => g.members,
-            Ok(None) => Vec::new(),
-            Err(e) => {
-                if crate::logging::log_throttled("gk_after_remove_read_failed", 300_000) {
-                    s.logger.warn(
-                        "group",
-                        format!("code=GROUP_MEMBERS_AFTER_REMOVE_READ_FAILED group={group_id} 成员表读不出来 ⇒ 剩余成员没收到重发密钥：{e}"),
-                    );
-                }
-                Vec::new()
-            }
-        }
+        db::delete_group_outbox_for_peer_in_tx(&tx, &group_id, &device_id).map_err(|e| e.to_string())?;
+        db::remove_group_member(&tx, &group_id, &device_id).map_err(|e| e.to_string())?;
+        let (remaining, key) = rotate_group_key_for_remaining(&tx, &group_id).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        s.group_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(group_id.clone(), key);
+        (remaining, key)
     };
+    resend_group_key_to(s, &group_id, &remaining, key).await;
     let removed_msg = Message::GroupMemberRemoved {
         group_id: group_id.clone(),
         from: s.device_id.clone(),
@@ -866,44 +808,47 @@ pub async fn group_remove_admin(
 #[tauri::command(async)]
 pub async fn leave_group(state: State<'_, Arc<AppState>>, group_id: String) -> Result<(), String> {
     let s = state.inner();
+    // 先提交退出记录再通知；网络不可用时，本机退出仍立即生效。
     let group = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::get_group(&dbc, &group_id).ok_or_else(|| {
+        let group = db::get_group_checked(&dbc, &group_id).map_err(|e| e.to_string())?.ok_or_else(|| {
             crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
-        })?
-    };
-    if group.creator == s.device_id {
-        return Err(crate::error_codes::coded(
-            crate::error_codes::GROUP_OWNER_LEAVE_TRANSFER_FIRST,
-            "群主退群前请先转让群主",
-        ));
-    }
-    // 先通知其余成员（本地记录删除前取成员表）；对方离线时消息会丢失，
-    // 但成员表也会随后续群消息（Gossip group_members / GroupKey）自愈。
-    for m in &group.members {
-        if m == &s.device_id {
-            continue;
+        })?;
+        if group.creator == s.device_id {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_OWNER_LEAVE_TRANSFER_FIRST,
+                "群主退群前请先转让群主",
+            ));
         }
-        let msg = Message::GroupMemberLeft {
-            group_id: group_id.clone(),
-            from: s.device_id.clone(),
-        };
-        let _ = try_send(s, m, &msg).await;
-    }
-    {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         db::delete_group(&dbc, &group_id).map_err(|e| e.to_string())?;
-        let _ = dbc.execute(
-            "DELETE FROM settings WHERE key = ?1",
-            rusqlite::params![format!("gk:{group_id}")],
-        );
+        s.group_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&group_id);
+        group
+    };
+    for m in &group.members {
+        if m != &s.device_id {
+            let msg = Message::GroupMemberLeft {
+                group_id: group_id.clone(),
+                from: s.device_id.clone(),
+            };
+            let _ = try_send(s, m, &msg).await;
+        }
     }
-    s.group_keys
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&group_id);
     let _ = s.app.emit("groups-updated", &group_id);
     Ok(())
+}
+
+/// 只授权下次同一群主、群名、群钥匹配的旧版重邀。
+#[tauri::command(async)]
+pub async fn decide_legacy_reinvite(
+    state: State<'_, Arc<AppState>>, group_id: String, token: String, accept: bool,
+) -> Result<(), String> {
+    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) ||
+        (db::departed_owner(&dbc, &group_id).map_err(|e| e.to_string())?.is_none() && db::get_group_checked(&dbc, &group_id).map_err(|e| e.to_string())?.is_none()) {
+        return Err("expired group invitation".into());
+    }
+    let decision = if accept { token } else { format!("deny:{token}") };
+    db::set_setting(&dbc, &format!("gk-allow:{group_id}"), &decision).map_err(|e| e.to_string())
 }
 
 /// 界面上那颗低调的「从群里最全的那个人补一趟」按钮。

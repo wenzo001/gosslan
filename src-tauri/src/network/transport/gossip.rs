@@ -1049,6 +1049,7 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                         .decode(&env.payload)
                         .ok()
                         .and_then(|d| crypto::open_symmetric(&k, &d))
+                        .or_else(|| env.open_group_reseal(&k))
                 })
             }
             GossipKind::FriendMessageBlocked => {
@@ -1094,7 +1095,11 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
         &env.group_members,
         &state.device_id,
         &env.sender_id,
-    );
+    ) && (env.group_reseal.is_none() || env.group_id.as_deref().is_some_and(|gid| {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(db::get_group_checked(&dbc, gid), Ok(Some(g))
+            if g.members.contains(&env.sender_id) && g.members.contains(&state.device_id))
+    }));
 
     // 解不开 / 本机这次不该消费 = **没有消费成功** ⇒ 放行补发重入，否则发送方每一次重试
     // 都会被上面的去重判成 Duplicate（`allow_message_retry` 的注释记着这条）。
@@ -1929,7 +1934,7 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                 // 群消息顺带建群：成员端可能从未收到 GroupKey（本地无 groups 行），
                 // 但这条群消息携带了完整成员表 → 据此 upsert 建群，成员面板才能显示。
                 // 已有则只刷新（成员随踢人/加人变化时也能及时同步）。
-                if env.kind == GossipKind::Group {
+                if env.kind == GossipKind::Group && env.group_reseal.is_none() {
                     if let (Some(gid), Some(creator), true) = (
                         env.group_id.clone(),
                         env.group_creator.clone(),

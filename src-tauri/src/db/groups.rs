@@ -186,6 +186,23 @@ pub fn remove_group_member(conn: &Connection, group_id: &str, device_id: &str) -
         "DELETE FROM group_admins WHERE group_id = ?1 AND device_id = ?2",
         params![group_id, device_id],
     )?;
+    cancel_departed_file_recipients(conn, group_id)
+}
+
+fn cancel_departed_file_recipients(conn: &Connection, group_id: &str) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT r.transfer_id, r.recipient_id FROM group_files f
+         JOIN group_file_recipients r ON r.transfer_id=f.transfer_id
+         WHERE f.group_id=?1 AND r.status IN ('pending','sending')
+           AND NOT EXISTS (SELECT 1 FROM group_members m
+             WHERE m.group_id=f.group_id AND m.device_id=r.recipient_id)",
+    )?;
+    let rows = stmt.query_map([group_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    let revoked = rows.collect::<Result<Vec<_>>>()?;
+    for (transfer, recipient) in revoked {
+        cancel_group_file_recipient(conn, &transfer, &recipient)?;
+        finalize_group_file_parent_if_no_inflight(conn, &transfer)?;
+    }
     Ok(())
 }
 
@@ -217,6 +234,7 @@ pub(crate) fn replace_group_members_in_tx(
             params![group_id, m],
         )?;
     }
+    cancel_departed_file_recipients(conn, group_id)?;
     // 成员表收敛后，管理员名单里不再是成员的人也要摘掉（管理员必先是成员）。
     conn.execute(
         "DELETE FROM group_admins WHERE group_id = ?1 AND device_id NOT IN
@@ -424,6 +442,125 @@ pub struct GroupSnapshotOutcome {
     pub first_membership: bool,
 }
 
+/// 排队和选路都可能跨过成员变更或换钥。发 Offer 前重新核对本机与收件人。
+pub(crate) fn group_delivery_current(
+    conn: &Connection,
+    group_id: &str,
+    me: &str,
+    peer: &str,
+    key: &[u8; 32],
+) -> Result<Option<bool>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let allowed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM group_members m JOIN group_members p ON p.group_id=m.group_id
+         WHERE m.group_id=?1 AND m.device_id=?2 AND p.device_id=?3)",
+        params![group_id, me, peer], |row| row.get(0),
+    )?;
+    if !allowed { return Ok(None); }
+    Ok(Some(get_setting_checked(conn, &format!("gk:{group_id}"))? == Some(STANDARD.encode(key))))
+}
+
+fn retired_key_slot(group: &str, key: &str) -> String {
+    format!("gk-retired:{group}:{}", crate::crypto::sha256_hex(key.as_bytes()))
+}
+
+fn invitation_slot(group: &str, peer: &str) -> String {
+    format!("gk-invite:{}:{group}{peer}", group.len())
+}
+
+pub(crate) fn invitation_number(conn: &Connection, group: &str, peer: &str) -> Result<u64> {
+    get_setting_checked(conn, &invitation_slot(group, peer))?
+        .map(|n| n.parse().map_err(|_| rusqlite::Error::InvalidQuery))
+        .unwrap_or(Ok(0))
+}
+
+/// 仅显式加人推进。心跳发钥、普通换钥和重启均不能充当重新邀请。
+pub(crate) fn invite_group_member(conn: &Connection, group: &str, peer: &str, actor: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let current = get_group_checked(&tx, group)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if !current.is_manager(actor) || current.members.iter().any(|m| m == peer) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let next = invitation_number(&tx, group, peer)?.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+    add_group_member(&tx, group, peer)?;
+    set_setting(&tx, &invitation_slot(group, peer), &next.to_string())?;
+    tx.commit()
+}
+
+pub(crate) fn departed_owner(conn: &Connection, group_id: &str) -> Result<Option<String>> {
+    get_setting_checked(conn, &format!("gk-left:{group_id}"))
+}
+
+/// 只向界面交付与本次邀请绑定的摘要，群钥不离开后端。
+pub(crate) fn legacy_invitation_token(
+    conn: &Connection, group: &str, owner: &str, name: &str, key: &str,
+) -> Result<Option<String>> {
+    let current = get_group_checked(conn, group)?;
+    if (departed_owner(conn, group)?.is_none() && !current.is_some_and(|g| g.creator == owner))
+        || get_setting_checked(conn, &format!("gk:{group}"))?.as_deref() == Some(key)
+        || get_setting_checked(conn, &retired_key_slot(group, key))?.is_some()
+    {
+        return Ok(None);
+    }
+    let context = serde_json::to_vec(&(group, owner, name, key))
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    Ok(Some(crate::crypto::sha256_hex(&context)))
+}
+
+pub(crate) fn group_key_epoch(conn: &Connection, group: &str) -> Result<u64> {
+    get_setting_checked(conn, &format!("gk-epoch:{group}"))?
+        .map(|n| n.parse().map_err(|_| rusqlite::Error::InvalidQuery))
+        .unwrap_or(Ok(1))
+}
+
+/// 在同一事务换群钥和本群发送文件的密钥封装。重复收到相同密钥时不扫描文件。
+/// 某个历史封装已经损坏时保留它，不让一条坏记录阻塞其他文件或阻止成员撤销。
+pub(crate) fn install_group_key_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    group_id: &str,
+    next: &str,
+) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let key = format!("gk:{group_id}");
+    let previous = get_setting_checked(tx, &key)?;
+    if previous.as_deref() == Some(next) {
+        return Ok(());
+    }
+    if previous.is_some() {
+        let epoch = group_key_epoch(tx, group_id)?.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+        set_setting(tx, &format!("gk-epoch:{group_id}"), &epoch.to_string())?;
+    }
+    let decode = |s: &str| -> Option<[u8; 32]> { STANDARD.decode(s).ok()?.try_into().ok() };
+    if let Some(old) = previous.as_deref().and_then(decode) {
+        if let Some(previous) = &previous {
+            set_setting(tx, &retired_key_slot(group_id, previous), "1")?;
+        }
+        let new = decode(next).ok_or(rusqlite::Error::InvalidQuery)?;
+        reseal_group_outbox_in_tx(tx, group_id, &old, &new)?;
+        let files = {
+            let mut stmt = tx.prepare(
+                "SELECT s.key,s.value FROM group_files f
+                 JOIN settings s ON s.key='gfk:' || f.transfer_id WHERE f.group_id=?1",
+            )?;
+            let rows = stmt.query_map([group_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned)))
+            })?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+        for (name, sealed) in files {
+            let Some(sealed) = sealed else { continue };
+            let Some(raw) = STANDARD.decode(sealed).ok()
+                .and_then(|ct| crate::crypto::open_symmetric(&old, &ct))
+                .filter(|raw| raw.len() == 32)
+            else { continue };
+            let wrapped = crate::crypto::seal_symmetric(&new, &raw)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            set_setting(tx, &name, &STANDARD.encode(wrapped))?;
+        }
+    }
+    set_setting(tx, &key, next)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_group_key_snapshot(
     conn: &Connection,
@@ -436,10 +573,66 @@ pub fn apply_group_key_snapshot(
     clock: i64,
     got_group_name: bool,
     group_key_b64: Option<&str>,
+    grant: Option<&crate::protocol::GroupKeyGrant>,
 ) -> Result<GroupSnapshotOutcome> {
     let tx = conn.unchecked_transaction()?;
     let known = get_group_checked(&tx, group_id)?;
     let first_membership = known.is_none();
+    let reject = GroupSnapshotOutcome { applied: false, first_membership };
+    if let Some(key) = group_key_b64 {
+        if get_setting_checked(&tx, &retired_key_slot(group_id, key))?.is_some() {
+            return Ok(reject);
+        }
+    }
+    let received_slot = format!("gk-seen:{}:{group_id}{sender_id}", group_id.len());
+    let seen = get_setting_checked(&tx, &received_slot)?
+        .map(|v| v.parse::<u64>().map_err(|_| rusqlite::Error::InvalidQuery)).transpose()?;
+    let left = departed_owner(&tx, group_id)?;
+    let current_key = get_setting_checked(&tx, &format!("gk:{group_id}"))?;
+    let mut confirm = false;
+    if let Some(proof) = grant {
+        let Some(key) = group_key_b64 else { return Ok(reject) };
+        let creator = known.as_ref().map_or(sender_id, |g| g.creator.as_str());
+        if proof.creator != creator || proof.key_epoch == 0 || Some(proof.invitation) < seen {
+            return Ok(reject);
+        }
+        if creator != sender_id && current_key.as_deref() != Some(key)
+            && (proof.key_epoch <= group_key_epoch(&tx, group_id)?
+                || get_group_state_v2(&tx, group_id).map_err(|_| rusqlite::Error::InvalidQuery)?
+                    .is_some_and(|e| e.state.key_epoch > 0)) {
+            return Ok(reject);
+        }
+        let slot = format!("gk-observed:{}:{group_id}{sender_id}", group_id.len());
+        let fingerprint = crate::crypto::sha256_hex(key.as_bytes());
+        if let Some(raw) = get_setting_checked(&tx, &slot)? {
+            let (epoch, digest): (u64, String) = serde_json::from_str(&raw)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if proof.key_epoch < epoch || (proof.key_epoch == epoch && fingerprint != digest) {
+                return Ok(reject);
+            }
+        }
+        if let Some(owner) = &left {
+            if proof.invitation <= seen.unwrap_or(0) { return Ok(reject); }
+            confirm = owner != sender_id;
+        }
+        let stamp = serde_json::to_string(&(proof.key_epoch, fingerprint))
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        set_setting(&tx, &slot, &stamp)?;
+        set_setting(&tx, &received_slot, &proof.invitation.to_string())?;
+    } else if left.is_some() || seen.is_some() {
+        confirm = true;
+    }
+    if confirm {
+        let Some(key) = group_key_b64 else { return Ok(reject) };
+        let token = legacy_invitation_token(&tx, group_id, sender_id, display_name, key)?;
+        if token.is_none() || token != get_setting_checked(&tx, &format!("gk-allow:{group_id}"))? {
+            return Ok(reject);
+        }
+    }
+    if confirm || left.is_some() {
+        tx.execute("DELETE FROM settings WHERE key IN (?1, ?2)",
+            [format!("gk-allow:{group_id}"), format!("gk-left:{group_id}")])?;
+    }
     let is_manager = known
         .as_ref()
         .map_or(true, |group| group.is_manager(sender_id));
@@ -467,7 +660,11 @@ pub fn apply_group_key_snapshot(
         rename_group_in_tx(&tx, group_id, display_name)?;
     }
     if let Some(key_b64) = group_key_b64 {
-        set_setting(&tx, &format!("gk:{group_id}"), key_b64)?;
+        install_group_key_in_tx(&tx, group_id, key_b64)?;
+        if let Some(proof) = grant {
+            let epoch = group_key_epoch(&tx, group_id)?.max(proof.key_epoch);
+            set_setting(&tx, &format!("gk-epoch:{group_id}"), &epoch.to_string())?;
+        }
     }
     observe_clock(&tx, &format!("group:{group_id}"), clock)?;
     tx.commit()?;
@@ -489,6 +686,9 @@ pub fn apply_group_gossip_snapshot(
     let tx = conn.unchecked_transaction()?;
     let known = get_group_checked(&tx, group_id)?;
     let first_membership = known.is_none();
+    if departed_owner(&tx, group_id)?.is_some() {
+        return Ok(GroupSnapshotOutcome { applied: false, first_membership });
+    }
     let is_manager = known
         .as_ref()
         .map_or(sender_id == declared_creator, |group| {
@@ -547,6 +747,15 @@ pub fn apply_group_gossip_snapshot(
 /// `content_transfers`（按 cid 键，跨会话共享，删除需引用计数——登记为已知限制）。
 pub fn delete_group(conn: &Connection, group_id: &str) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
+    if let Some(group) = get_group_checked(&tx, group_id)? {
+        set_setting(&tx, &format!("gk-left:{group_id}"), &group.creator)?;
+    }
+    let slot = format!("gk:{group_id}");
+    if let Some(old) = get_setting_checked(&tx, &slot)? {
+        set_setting(&tx, &retired_key_slot(group_id, &old), "1")?;
+    }
+    tx.execute("DELETE FROM settings WHERE key=?1", [slot])?;
+    tx.execute("DELETE FROM settings WHERE key IN (SELECT 'gfk:' || transfer_id FROM group_files WHERE group_id=?1)", [group_id])?;
     let conv_id = format!("group:{group_id}");
     tx.execute(
         "DELETE FROM group_members WHERE group_id = ?1",

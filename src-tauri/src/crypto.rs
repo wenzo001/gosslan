@@ -172,7 +172,8 @@ pub fn shared_secret(my_secret: &StaticSecret, their_public_b64: &str) -> Option
     let bytes = STANDARD.decode(their_public_b64).ok()?;
     let arr: [u8; 32] = bytes.try_into().ok()?;
     let their = PublicKey::from(arr);
-    Some(*my_secret.diffie_hellman(&their).as_bytes())
+    let shared = my_secret.diffie_hellman(&their);
+    shared.was_contributory().then(|| *shared.as_bytes())
 }
 
 /// ChaCha20-Poly1305 加密：返回 `nonce || ciphertext`。
@@ -195,6 +196,62 @@ pub fn open(shared: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
     let (nonce, ct) = data.split_at(NONCE_LEN);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(shared));
     cipher.decrypt(Nonce::from_slice(nonce), ct).ok()
+}
+
+/// 按协议上下文分离用途和方向。AAD 同时绑定密钥派生和 AEAD。
+pub(crate) fn derive_v2(shared: &[u8; 32], context: &[u8]) -> Option<[u8; 32]> {
+    use ring::hkdf::{Salt, HKDF_SHA256};
+    let prk = Salt::new(HKDF_SHA256, b"gosslan/e2ee/v2").extract(shared);
+    let mut key = [0u8; 32];
+    prk.expand(&[context], HKDF_SHA256)
+        .ok()?
+        .fill(&mut key)
+        .ok()?;
+    Some(key)
+}
+
+pub(crate) fn seal_v2(key: &[u8; 32], aad: &[u8], msg: &[u8]) -> Option<Vec<u8>> {
+    let mut nonce = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            chacha20poly1305::aead::Payload { msg, aad },
+        )
+        .ok()?;
+    Some([nonce.as_slice(), &ct].concat())
+}
+
+pub(crate) fn open_v2(key: &[u8; 32], aad: &[u8], bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < NONCE_LEN + 16 {
+        return None;
+    }
+    let (nonce, msg) = bytes.split_at(NONCE_LEN);
+    ChaCha20Poly1305::new(Key::from_slice(key))
+        .decrypt(
+            Nonce::from_slice(nonce),
+            chacha20poly1305::aead::Payload { msg, aad },
+        )
+        .ok()
+}
+
+/// 封装使用一次性发送密钥，公钥与密文都由外层群主签名覆盖。
+pub(crate) fn wrap_group_v2(recipient: &str, aad: &[u8], raw: &[u8; 32]) -> Option<String> {
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let key = derive_v2(&shared_secret(&secret, recipient)?, aad)?;
+    let sealed = seal_v2(&key, aad, raw)?;
+    Some(STANDARD.encode([PublicKey::from(&secret).as_bytes().as_slice(), &sealed].concat()))
+}
+
+pub(crate) fn unwrap_group_v2(local: &Identity, aad: &[u8], sealed: &str) -> Option<[u8; 32]> {
+    let data = STANDARD.decode(sealed).ok()?;
+    if data.len() != 32 + NONCE_LEN + 32 + 16 {
+        return None;
+    }
+    let (public, payload) = data.split_at(32);
+    let key = derive_v2(&local.dh(&STANDARD.encode(public))?, aad)?;
+    open_v2(&key, aad, payload)?.try_into().ok()
 }
 
 /// 群密钥加密（对称）。
@@ -449,6 +506,7 @@ mod tests {
     #[test]
     fn ecdh_symmetry() {
         let a = Identity::generate();
+        assert!(a.dh(&STANDARD.encode([0u8; 32])).is_none());
         let b = Identity::generate();
         let sa = a.dh(&b.x25519_public_b64()).unwrap();
         let sb = b.dh(&a.x25519_public_b64()).unwrap();

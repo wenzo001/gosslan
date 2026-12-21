@@ -288,9 +288,16 @@ pub async fn flush_group_outbox(state: &AppState, peer_id: &str) {
         }
     };
     for (id, payload) in pending {
+        let quarantine = || {
+            let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = db::quarantine_group_outbox(&dbc, id, &payload) {
+                crate::logging::log_write_failure(&state.logger, "quarantine_group_outbox", e);
+            }
+        };
         let mut envelope = match serde_json::from_str::<Message>(&payload) {
             Ok(Message::Gossip { envelope }) => envelope,
             Ok(_) => {
+                quarantine();
                 state.logger.error(
                     "outbox",
                     format!("code=GROUP_OUTBOX_PAYLOAD_NOT_GOSSIP peer={peer_id} outbox_id={id}"),
@@ -302,13 +309,24 @@ pub async fn flush_group_outbox(state: &AppState, peer_id: &str) {
                     "outbox",
                     format!(
                         "code=GROUP_OUTBOX_PAYLOAD_CORRUPT peer={peer_id} outbox_id={id} err={e} \
-                         —— 保留行，等清扫器落终态"
+                         —— 隔离损坏版本"
                     ),
                 );
+                quarantine();
                 continue;
             }
         };
         // B5：群补发是重放路径 ⇒ 改写来源位并重签 origin_sig。
+        let Some(gid) = envelope.group_id.as_deref() else { quarantine(); continue };
+        let current = {
+            let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            db::group_outbox_delivery_current(&dbc, id, gid, peer_id, &state.device_id, &payload)
+        };
+        if !matches!(current, Ok(true)) { continue; }
+        if envelope.sender_id != state.device_id || !envelope.sign_group_reseal(&state.identity) {
+            quarantine();
+            continue;
+        }
         envelope.set_delivery_origin(&state.identity, crate::protocol::DeliveryOrigin::Replay);
         if let Err(e) = try_send(state, peer_id, &Message::Gossip { envelope }).await {
             if log_throttled("group_outbox_resend_fail", 30_000) {

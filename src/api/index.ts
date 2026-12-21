@@ -412,6 +412,8 @@ export const api = {
   cancelGroupHistory: (groupId: string) =>
     invoke<string>("cancel_group_history", { groupId }),
   leaveGroup: (groupId: string) => invoke<void>("leave_group", { groupId }),
+  decideLegacyReinvite: (groupId: string, token: string, accept: boolean) =>
+    invoke<void>("decide_legacy_reinvite", { groupId, token, accept }),
   getGroups: () => invoke<Group[]>("get_groups"),
   getGroupReadsBatch: (groupIds: string[]) => invoke<GroupReadsBatch>("get_group_reads_batch", { groupIds }),
   /**
@@ -1381,6 +1383,7 @@ export type EventHandlers = {
   onGroupHistoryProgress: (p: GroupHistoryProgress) => void;
   /** 自己被移出群（group_id） */
   onGroupMemberRemoved: (groupId: string) => void;
+  onLegacyGroupReinvite: (p: { groupId: string; owner: string; name: string; token: string }) => void;
   /** 群发受众预告：这条 kind 群里有成员版本较旧会看成原始文本（消息已发出，仅解释）。 */
   onContentAudience: (p: ContentAudience) => void;
   /**
@@ -1499,6 +1502,7 @@ export async function bindEvents(h: EventHandlers): Promise<UnlistenFn[]> {
       h.onGroupHistoryProgress(e.payload),
     ),
     listen<string>("group-member-removed", (e) => h.onGroupMemberRemoved(e.payload)),
+    listen<{ groupId: string; owner: string; name: string; token: string }>("legacy-group-reinvite", (e) => h.onLegacyGroupReinvite(e.payload)),
     listen<ContentAudience>("content-audience", (e) => h.onContentAudience(e.payload)),
     // 「用户点了系统通知」：后端在 notify-rust 的点击回调里唤起主窗口后发出（见
     // notifications::on_notification_clicked）。桌面端**只有这一条**点击来源 ——

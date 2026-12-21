@@ -1551,6 +1551,7 @@ pub fn build_signed_hello(state: &AppState, conv_clock: i64) -> Message {
         conv_clock,
         nonce,
         sig,
+        session_v2: None,
         v2_attestation: Some(v2_attestation),
     }
 }

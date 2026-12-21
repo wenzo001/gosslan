@@ -1,6 +1,6 @@
 // 职责边界：
 // - settings KV（`gsv2:{group_id}`）中已接受的 v2 群状态：严格读取、写入与接受判定
-// - 签名群资料、成员关系和已有会话标题的原子应用；不接管密钥或保护级别
+// - 签名群资料、成员关系、已有会话标题与本机群钥的原子应用
 
 use crate::e2ee_v2::{accept_group_state_after, validate_group_state_v2, GroupStateEnvelopeV2};
 
@@ -107,18 +107,25 @@ fn set_group_state_v2(conn: &Connection, envelope: &GroupStateEnvelopeV2) -> rus
     set_setting(conn, &group_state_v2_key(&envelope.state.group_id), &value)
 }
 
+fn group_wrap_context(group: &str, epoch: u64, issuer: &str, recipient: &str) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&("gosslan/v2/group-key-wrap", group, epoch, issuer, recipient))
+        .map_err(|e| e.to_string())
+}
+
 /// 接收直连群资料。传输层已比对本次 Hello 的签发者身份。
-/// 这里只支持无密钥的资料同步，不能在未安装密钥时推进 epoch。
 /// 同一份已提交封套重送不重复落库，不发 UI 事件。
 pub(crate) fn apply_direct_group_state_v2(
     conn: &Connection,
     candidate: &GroupStateEnvelopeV2,
     transfers: &[GroupStateEnvelopeV2],
     me: &str,
-    my_key: &str,
+    identity: &crate::crypto::Identity,
+    installed: impl FnOnce([u8; 32]),
 ) -> Result<bool, String> {
+    let my_key = identity.ed25519_public_b64();
     let state = &candidate.state;
-    if state.key_epoch != 0 || !state.key_wraps.is_empty() || state.state_version == 0 {
+    if state.state_version == 0 || (state.key_epoch == 0 && !state.key_wraps.is_empty())
+        || (state.key_epoch > 0 && state.key_wraps.len() != state.members.len()) {
         return Err("unsupported group state version or key material".into());
     }
     if state.name.trim().is_empty()
@@ -167,7 +174,14 @@ pub(crate) fn apply_direct_group_state_v2(
             return Err("unsupported or conflicting member identity".into());
         }
     }
-    accept_group_state_v2(conn, candidate, transfers)?;
+    let key = if state.key_epoch > 0 {
+        validate_group_state_v2(candidate)?;
+        let wrap = state.key_wraps.iter().find(|w| w.member_id == me).ok_or("missing group key wrap")?;
+        let aad = group_wrap_context(&state.group_id, state.key_epoch, &candidate.issuer, me)?;
+        Some(crate::crypto::unwrap_group_v2(identity, &aad, &wrap.sealed_key).ok_or("invalid group key wrap")?)
+    } else { None };
+    accept_group_state_v2(conn, candidate, transfers, key)?;
+    if let Some(raw) = key { installed(raw); }
     Ok(true)
 }
 
@@ -198,6 +212,7 @@ fn accept_group_state_v2(
     conn: &Connection,
     candidate: &GroupStateEnvelopeV2,
     transfers: &[GroupStateEnvelopeV2],
+    key: Option<[u8; 32]>,
 ) -> Result<(), String> {
     let group_id = candidate.state.group_id.as_str();
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -210,8 +225,8 @@ fn accept_group_state_v2(
             .filter(|e| e.state.state_version > saved.state.state_version)
         {
             if step.state.creator == step.issuer
-                || step.state.key_epoch != 0
-                || !step.state.key_wraps.is_empty()
+                || (step.state.key_epoch == 0 && !step.state.key_wraps.is_empty())
+                || (step.state.key_epoch > 0 && step.state.key_wraps.len() != step.state.members.len())
                 || step
                     .state
                     .v2_members
@@ -277,6 +292,19 @@ fn accept_group_state_v2(
         }
     }
     let next = &candidate.state;
+    if let Some(raw) = key {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let encoded = STANDARD.encode(raw);
+        let current = get_setting_checked(&tx, &format!("gk:{group_id}")).map_err(|e| e.to_string())?;
+        let retired = get_setting_checked(&tx, &retired_key_slot(group_id, &encoded)).map_err(|e| e.to_string())?;
+        let epoch = group_key_epoch(&tx, group_id).map_err(|e| e.to_string())?;
+        if retired.is_some() || next.key_epoch < epoch
+            || (next.key_epoch == epoch && current.as_ref().is_some_and(|k| k != &encoded)) {
+            return Err("stale or conflicting group key".into());
+        }
+        install_group_key_in_tx(&tx, group_id, &encoded).map_err(|e| e.to_string())?;
+        set_setting(&tx, &format!("gk-epoch:{group_id}"), &next.key_epoch.to_string()).map_err(|e| e.to_string())?;
+    }
     // 旧 GroupKey 可能先更新了成员表，同时检查上一份签名名册，防止漏清离群者的队列。
     let removed = legacy
         .members
@@ -315,12 +343,7 @@ pub(crate) fn prepare_owner_group_state_v2(
         return Ok(None);
     }
     let local = get_group_state_v2(conn, group_id)?;
-    if local
-        .as_ref()
-        .is_some_and(|e| e.state.key_epoch != 0 || !e.state.key_wraps.is_empty())
-    {
-        return Err("cannot replace group key material with metadata".into());
-    }
+    use base64::{engine::general_purpose::STANDARD, Engine};
     // 相同集合在不同端的 SQLite 返回顺序可能不同；时钟变化本身不产生新版本。
     group.members.sort();
     group.admins.sort();
@@ -352,8 +375,25 @@ pub(crate) fn prepare_owner_group_state_v2(
         };
         proofs.push(proof);
     }
+    let raw = get_setting_checked(conn, &format!("gk:{group_id}")).map_err(|e| e.to_string())?;
+    let mut recipients = Vec::new();
+    if raw.is_some() {
+        for proof in &proofs {
+            let public = if proof.device_id == me {
+                identity.x25519_public_b64()
+            } else {
+                let Some((Some(x), Some(ed))) = get_friend_pubkeys_checked(conn, &proof.device_id)
+                    .map_err(|e| e.to_string())? else { return Ok(None) };
+                if ed != proof.ed25519_pubkey { return Ok(None); }
+                x
+            };
+            recipients.push((&proof.device_id, public));
+        }
+    }
+    let epoch = if raw.is_some() { group_key_epoch(conn, group_id).map_err(|e| e.to_string())? } else { 0 };
     if let Some(saved) = &local {
         let s = &saved.state;
+        if epoch < s.key_epoch { return Err("cannot roll back group epoch".into()); }
         if saved.issuer == me
             && saved.issuer_ed25519 == identity.ed25519_public_b64()
             && s.creator == me
@@ -361,11 +401,12 @@ pub(crate) fn prepare_owner_group_state_v2(
             && s.admins == group.admins
             && s.name == group.name
             && s.v2_members == proofs
+            && s.key_epoch == epoch
         {
             return Ok(Some((saved.clone(), false)));
         }
     }
-    let envelope = build_owner_group_state_v2(
+    let mut envelope = build_owner_group_state_v2(
         identity,
         me,
         &group,
@@ -373,6 +414,19 @@ pub(crate) fn prepare_owner_group_state_v2(
         &proofs,
         get_clock(conn, &format!("group:{group_id}")),
     )?;
+    if let Some(encoded) = raw {
+        let key: [u8; 32] = STANDARD.decode(encoded).map_err(|e| e.to_string())?
+            .try_into().map_err(|_| "invalid group key")?;
+        let mut next = envelope.state;
+        next.key_epoch = epoch;
+        for (member, public) in recipients {
+            let aad = group_wrap_context(group_id, epoch, me, member)?;
+            let sealed_key = crate::crypto::wrap_group_v2(&public, &aad, &key).ok_or("cannot wrap group key")?;
+            next.key_wraps.push(crate::e2ee_v2::GroupKeyWrapV2 { member_id: member.clone(), sealed_key });
+        }
+        envelope = crate::e2ee_v2::sign_group_state(identity, me, next);
+        accept_group_state_after(local.as_ref(), &envelope)?;
+    }
     set_group_state_v2(conn, &envelope).map_err(|e| e.to_string())?;
     Ok(Some((envelope, true)))
 }
@@ -443,7 +497,7 @@ mod group_state_v2_tests {
         conn: &Connection,
         candidate: &GroupStateEnvelopeV2,
     ) -> Result<(), String> {
-        super::accept_group_state_v2(conn, candidate, &[])
+        super::accept_group_state_v2(conn, candidate, &[], None)
     }
 
     struct GroupActors {
@@ -556,6 +610,51 @@ mod group_state_v2_tests {
     }
 
     #[test]
+    fn signed_wraps_install_offline_epoch_atomically_and_bind_recipient() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let actors = GroupActors::generate();
+        let sender = conn_with_legacy_group(&actors);
+        let receiver = conn_with_legacy_group(&actors);
+        remember_members(&sender, &actors);
+        let prepare = || super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner).unwrap();
+        let slot = format!("gk:{GROUP}");
+        set_setting(&sender, &slot, &STANDARD.encode([1; 32])).unwrap();
+        assert!(prepare().is_none());
+        for (id, identity) in [(MEMBER, &actors.member), (ADMIN_A, &actors.admin_a), (ADMIN_B, &actors.admin_b)] {
+            super::add_friend(&sender, id, id, None).unwrap();
+            super::update_friend_pubkeys(&sender, id, Some(&identity.x25519_public_b64()),
+                Some(&identity.ed25519_public_b64())).unwrap();
+        }
+        let first = prepare().unwrap().0;
+        assert_eq!(first.state.key_epoch, 1);
+        assert_eq!(first.state.key_wraps.len(), first.state.members.len());
+        assert_eq!(prepare(), Some((first.clone(), false)));
+        let accept = |env: &GroupStateEnvelopeV2| super::apply_direct_group_state_v2(
+            &receiver, env, &[], MEMBER, &actors.member, |key| assert_eq!(key, [env.state.key_epoch as u8; 32]));
+        let mut bad = first.state.clone();
+        let other = bad.key_wraps.iter().find(|w| w.member_id == ADMIN_A).unwrap().sealed_key.clone();
+        bad.key_wraps.iter_mut().find(|w| w.member_id == MEMBER).unwrap().sealed_key = other;
+        assert!(accept(&crate::e2ee_v2::sign_group_state(&actors.owner, OWNER, bad)).is_err());
+        assert_eq!(get_setting(&receiver, &slot), None);
+        assert_eq!(accept(&first), Ok(true));
+        for value in [2, 3] {
+            let tx = sender.unchecked_transaction().unwrap();
+            super::install_group_key_in_tx(&tx, GROUP, &STANDARD.encode([value; 32])).unwrap();
+            tx.commit().unwrap();
+        }
+        let last = prepare().unwrap().0;
+        assert_eq!(last.state.key_epoch, 3);
+        receiver.execute_batch("CREATE TRIGGER no_commit BEFORE INSERT ON settings
+            WHEN NEW.key='gsv2:group-v2' BEGIN SELECT RAISE(ABORT, 'disk'); END;").unwrap();
+        assert!(accept(&last).is_err());
+        assert_eq!(get_setting(&receiver, &slot), Some(STANDARD.encode([1; 32])));
+        receiver.execute_batch("DROP TRIGGER no_commit").unwrap();
+        assert_eq!(accept(&last), Ok(true));
+        assert_eq!(get_setting(&receiver, &slot), Some(STANDARD.encode([3; 32])));
+        assert!(accept(&first).is_err());
+    }
+
+    #[test]
     fn owner_sync_requires_all_proofs_and_persists_before_reusing_a_version() {
         let actors = GroupActors::generate();
         let conn = conn_with_legacy_group(&actors);
@@ -636,7 +735,7 @@ mod group_state_v2_tests {
                 e,
                 &[],
                 MEMBER,
-                &actors.member.ed25519_public_b64(),
+                &actors.member, |_| {},
             )
         };
         assert!(super::apply_direct_group_state_v2(
@@ -644,7 +743,7 @@ mod group_state_v2_tests {
             &envelope,
             &[],
             MEMBER,
-            &actors.admin_a.ed25519_public_b64()
+            &actors.admin_a, |_| {}
         )
         .is_err());
         assert!(accept(&actors.initial()).is_err());
@@ -702,7 +801,7 @@ mod group_state_v2_tests {
                 e,
                 &[],
                 MEMBER,
-                &actors.member.ed25519_public_b64(),
+                &actors.member, |_| {},
             )
         };
         assert_eq!(accept(&prepare().0), Ok(true));
@@ -740,9 +839,8 @@ mod group_state_v2_tests {
         let sender = conn_with_legacy_group(&actors);
         let receiver = conn_with_legacy_group(&actors);
         remember_members(&sender, &actors);
-        let me = actors.member.ed25519_public_b64();
         let accept = |candidate: &GroupStateEnvelopeV2, transfers: &[GroupStateEnvelopeV2]| {
-            super::apply_direct_group_state_v2(&receiver, candidate, transfers, MEMBER, &me)
+            super::apply_direct_group_state_v2(&receiver, candidate, transfers, MEMBER, &actors.member, |_| {})
         };
         let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
             .unwrap()

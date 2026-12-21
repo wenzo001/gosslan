@@ -212,6 +212,7 @@ impl GossipEngine {
             delivery_origin: None,
             origin_sig: None,
             relay_replay: None,
+            group_reseal: None,
         };
         env.compute_message_id();
         env.sender_sig = identity.sign_b64(&env.signing_bytes());

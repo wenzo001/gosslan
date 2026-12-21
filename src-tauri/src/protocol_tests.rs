@@ -503,6 +503,7 @@ mod tests {
           delivery_origin: None,
           origin_sig: None,
           relay_replay: None,
+          group_reseal: None,
         }
     }
 
@@ -773,6 +774,7 @@ mod tests {
             conv_clock: 0,
             nonce: "n1".into(),
             sig: "sig".into(),
+            session_v2: None,
             v2_attestation: None,
         };
         assert_eq!(hello.wire_kind(), "hello");
@@ -864,6 +866,7 @@ mod tests {
             conv_clock: 7,
             nonce: "n1".into(),
             sig: "sig".into(),
+            session_v2: None,
             v2_attestation: None,
         };
         let json = serde_json::to_string(&hello).unwrap();
@@ -901,6 +904,7 @@ mod tests {
             conv_clock: 0,
             nonce: "n".into(),
             sig: "s".into(),
+            session_v2: None,
             v2_attestation: None,
         };
         let json = serde_json::to_string(&hello).unwrap();
@@ -938,6 +942,7 @@ mod tests {
             conv_clock: 0,
             nonce: "n".into(),
             sig: "s".into(),
+            session_v2: None,
             v2_attestation: None,
         };
         let json = serde_json::to_string(&hello).unwrap();
@@ -1027,6 +1032,7 @@ mod tests {
                 conv_clock: 7,
                 nonce: "n1".into(),
                 sig: sig.clone(),
+                session_v2: None,
                 v2_attestation,
             }
         };
@@ -1413,6 +1419,36 @@ mod tests {
             hint.contains("成员0") && !hint.contains("成员8"),
             "只展示前几个"
         );
+    }
+
+    #[test]
+    fn group_key_grant_binds_recipient_ciphertext_roster_and_invitation() {
+        let owner = crate::crypto::Identity::generate();
+        let legacy = serde_json::json!({
+            "type":"group_key", "group_id":"g", "from":"a", "to":"b",
+            "key":"sealed", "members":["a","b"], "group_name":"name", "admins":[], "clock":9
+        });
+        let msg: Message = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(serde_json::to_value(&msg).unwrap().get("grant").is_none());
+        let proof = |invitation| crate::protocol::GroupKeyGrant { invitation, key_epoch: 2, creator: "a".into(), sig: String::new() };
+        let sig = owner.sign_b64(&msg.group_key_signing_bytes(&proof(3)).unwrap());
+        for tampered in [crate::protocol::GroupKeyGrant { key_epoch: 3, ..proof(3) }, crate::protocol::GroupKeyGrant { creator: "b".into(), ..proof(3) }] {
+            assert!(!crate::crypto::verify_signature(&owner.ed25519_public_b64(), &msg.group_key_signing_bytes(&tampered).unwrap(), &sig));
+        }
+        let valid = |frame: &Message, n| crate::crypto::verify_signature(
+            &owner.ed25519_public_b64(), &frame.group_key_signing_bytes(&proof(n)).unwrap(), &sig
+        );
+        assert!(valid(&msg, 3));
+        assert!(!valid(&msg, 4));
+        for field in ["group_id", "from", "to", "key", "group_name", "admins", "members", "clock"] {
+            let mut value = legacy.clone();
+            value[field] = match field {
+                "members" | "admins" => serde_json::json!(["c"]),
+                "clock" => serde_json::json!(10),
+                _ => serde_json::json!("other"),
+            };
+            assert!(!valid(&serde_json::from_value(value).unwrap(), 3), "{field}");
+        }
     }
 
     #[test]
@@ -2796,6 +2832,7 @@ mod tests {
             delivery_origin: None,
             origin_sig: None,
             relay_replay: None,
+            group_reseal: None,
         };
         e.compute_message_id();
         e.sender_sig = sender.sign_b64(&e.signing_bytes());
@@ -2892,6 +2929,7 @@ mod tests {
             delivery_origin: None,
             origin_sig: None,
             relay_replay: None,
+            group_reseal: None,
         };
         e.compute_message_id();
         e.sender_sig = sender.sign_b64(&e.signing_bytes());

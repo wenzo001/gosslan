@@ -1107,6 +1107,7 @@ pub fn run() {
             commands::group_remove_admin,
             commands::transfer_group_creator,
             commands::leave_group,
+            commands::decide_legacy_reinvite,
             commands::get_groups,
             commands::get_group_reads_batch,
             commands::sync_group_history_now,

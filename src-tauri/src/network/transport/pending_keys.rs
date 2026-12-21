@@ -191,8 +191,29 @@ fn should_retain_pending_group_key(result: &Result<(), GroupKeySendErr>) -> bool
     )
 }
 
-/// 向指定 peer 发送一次群密钥。GroupKey 消息格式、加密方式与公钥来源
-/// （peers 表）均与既有 `redistribute_group_keys` 保持一致。
+/// 发钥前复核收件人与密钥，从同一份已提交名册取签名字段及邀请序号。
+pub(crate) fn sign_current_group_key(state: &AppState, msg: &mut Message, raw: &[u8; 32]) -> bool {
+    let mut proof = {
+        let Message::GroupKey { group_id, to, from, members, admins, group_name, .. } = msg else { return false };
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if from != &state.device_id || !matches!(db::group_delivery_current(&dbc, group_id, from, to, raw), Ok(Some(true))) {
+            return false;
+        }
+        let Ok(Some(group)) = db::get_group_checked(&dbc, group_id) else { return false };
+        *members = group.members;
+        *admins = group.admins;
+        *group_name = group.name;
+        let Ok(n) = db::invitation_number(&dbc, group_id, to) else { return false };
+        let Ok(key_epoch) = db::group_key_epoch(&dbc, group_id) else { return false };
+        crate::protocol::GroupKeyGrant { invitation: n, key_epoch, creator: group.creator, sig: String::new() }
+    };
+    let Some(bytes) = msg.group_key_signing_bytes(&proof) else { return false };
+    let Message::GroupKey { grant, .. } = msg else { return false };
+    proof.sig = state.identity.sign_b64(&bytes);
+    *grant = Some(proof);
+    true
+}
+
 async fn try_send_group_key(
     state: &AppState,
     peer_id: &str,
@@ -209,35 +230,26 @@ async fn try_send_group_key(
             return Err(GroupKeySendErr::DbUnreadable);
         }
     };
-    let found_group = {
+    // 名单、群钥与时钟必须来自同一份已提交状态，不能把新钥配给前一版成员。
+    let (g, key, clock) = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match db::list_groups(&dbc) {
-            Ok(groups) => groups.into_iter().find(|g| g.id == group_id),
-            // 「读不到」不等于「这个群不存在」：折成 `None` 会走到下面那条 `Fatal`，
-            // 而 `Fatal` 的口径是"重试无意义"⇒ 一次读抖动就让这个群的密钥永久不再补发。
-            Err(_) => return Err(GroupKeySendErr::DbUnreadable),
+        let g = db::get_group_checked(&dbc, group_id)
+            .map_err(|_| GroupKeySendErr::DbUnreadable)?
+            .ok_or(GroupKeySendErr::Fatal)?;
+        if !g.members.iter().any(|id| id == peer_id) || !g.members.contains(&state.device_id) {
+            return Err(GroupKeySendErr::Fatal);
         }
+        let key: [u8; 32] = db::get_setting_checked(&dbc, &format!("gk:{group_id}"))
+            .map_err(|_| GroupKeySendErr::DbUnreadable)?
+            .and_then(|s| STANDARD.decode(s).ok())
+            .and_then(|b| b.try_into().ok())
+            .ok_or(GroupKeySendErr::Fatal)?;
+        (g, key, db::get_clock(&dbc, &format!("group:{group_id}")))
     };
-    let Some(g) = found_group else {
-        return Err(GroupKeySendErr::Fatal);
-    };
-    if !g.members.contains(&peer_id.to_string()) {
-        return Err(GroupKeySendErr::Fatal);
-    }
-    let Some(key) = get_group_key(state, group_id).await else {
-        return Err(GroupKeySendErr::Fatal);
-    };
-    let Some(shared) = state.identity.dh(&pubkey) else {
-        return Err(GroupKeySendErr::Fatal);
-    };
-    let Some(sealed) = crypto::seal(&shared, &key) else {
-        return Err(GroupKeySendErr::Fatal);
-    };
-    let clock = {
-        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::get_clock(&dbc, &format!("group:{group_id}"))
-    };
-    let msg = Message::GroupKey {
+    let shared = state.identity.dh(&pubkey).ok_or(GroupKeySendErr::Fatal)?;
+    let sealed = crypto::seal(&shared, &key).ok_or(GroupKeySendErr::Fatal)?;
+    let mut msg = Message::GroupKey {
+        grant: None,
         group_id: group_id.to_string(),
         from: state.device_id.clone(),
         to: peer_id.to_string(),
@@ -247,6 +259,9 @@ async fn try_send_group_key(
         admins: g.admins.clone(),
         clock,
     };
+    if !sign_current_group_key(state, &mut msg, &key) {
+        return Err(GroupKeySendErr::DbUnreadable);
+    }
     // try_send 返回 Err 只可能是「未建立连接」（links 无该 peer）
     try_send(state, peer_id, &msg)
         .await

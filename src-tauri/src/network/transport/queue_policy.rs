@@ -69,6 +69,7 @@ async fn writer_loop(
     // 类型是 transport 无关的 `Endpoint`（BLE 也需要它）。
     endpoint: MeshEndpoint,
     mut w: TcpSender,
+    mut session: Option<session_v2::Direction>,
     mut high_rx: mpsc::Receiver<Message>,
     mut normal_rx: mpsc::Receiver<Message>,
     mut low_rx: mpsc::Receiver<Message>,
@@ -109,7 +110,7 @@ async fn writer_loop(
                     biased;
                     _ = shutdown.changed() => WriteOutcome::Stopped,
                     _ = cancel.changed() => WriteOutcome::Stopped,
-                    res = write_frame(&mut w, &msg) => match res {
+                    res = session_v2::write(&mut w, &msg, &mut session) => match res {
                         Ok(()) => WriteOutcome::Ok,
                         Err(WriteError::Local(why)) => WriteOutcome::Local(why),
                         // 真 socket 写失败 ⇒ 这条连接已经不可信，照旧走下面的判死+拆链。
@@ -215,9 +216,11 @@ async fn writer_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reader_loop(
     state: Arc<AppState>,
     mut r: TcpReceiver,
+    mut session: Option<session_v2::Direction>,
     peer_id: String,
     // 本连接的端点，用于按连接记健康信号。
     endpoint: MeshEndpoint,
@@ -231,7 +234,7 @@ async fn reader_loop(
             biased;
             _ = shutdown.changed() => break,
             _ = cancel.changed() => break,
-            res = read_frame(&mut r) => res,
+            res = session_v2::read(&mut r, &mut session) => res,
         };
         match res {
             Ok(msg) => {

@@ -2,6 +2,75 @@
 // - 群消息离线补发队列（flush_group_outbox）
 // ---------------- 群消息离线补发队列 ----------------
 
+/// 各收件人共用同一份签名信封。只在本机重封，绝不分发旧钥；附件由原发送者投递时签名。
+fn reseal_group_outbox_in_tx(
+    tx: &rusqlite::Transaction<'_>, group_id: &str, old: &[u8; 32], new: &[u8; 32],
+) -> Result<()> {
+    use crate::protocol::{GossipKind, Message};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let ids = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT msg_id FROM group_outbox WHERE group_id=?1 AND status IN ('pending','cancelled','failed')",
+        )?;
+        let rows = stmt.query_map([group_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>>>()?
+    };
+    for id in ids {
+        let payload: Option<String> = tx.query_row(
+            "SELECT payload FROM group_outbox WHERE group_id=?1 AND msg_id=?2 AND status IN ('pending','cancelled','failed') LIMIT 1",
+            params![group_id, id], |row| Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned)),
+        )?;
+        let replacement = (|| {
+            let Message::Gossip { mut envelope } = serde_json::from_str(payload.as_deref()?).ok()? else { return None };
+            if envelope.kind != GossipKind::Group || !envelope.encrypted
+                || envelope.group_id.as_deref() != Some(group_id) || envelope.message_id != id {
+                return None;
+            }
+            let body = envelope.group_reseal.as_ref().map_or(&envelope.payload, |v| &v.0);
+            let clear = crate::crypto::open_symmetric(old, &STANDARD.decode(body).ok()?)?;
+            let sealed = crate::crypto::seal_symmetric(new, &clear)?;
+            envelope.group_reseal = Some((STANDARD.encode(sealed), String::new()));
+            serde_json::to_string(&Message::Gossip { envelope }).ok()
+        })();
+        if let Some(replacement) = replacement {
+            tx.execute(
+                "UPDATE group_outbox SET payload=?3 WHERE group_id=?1 AND msg_id=?2
+                 AND status IN ('pending','cancelled','failed')",
+                params![group_id, id, replacement],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE group_outbox SET status='failed' WHERE group_id=?1 AND msg_id=?2 AND status='pending'",
+                params![group_id, id],
+            )?;
+            finish_corrupt_group_message(tx, &id)?;
+        }
+    }
+    Ok(())
+}
+
+fn finish_corrupt_group_message(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE messages SET status='failed' WHERE msg_id=?1 AND status IN ('sent','sending')
+         AND NOT EXISTS (SELECT 1 FROM group_outbox WHERE msg_id=?1 AND status IN ('pending','delivered'))",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// 仅隔离取批时看到的损坏版本，避免覆盖并发重封和已经收到的回执。
+pub(crate) fn quarantine_group_outbox(conn: &Connection, id: i64, payload: &str) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute(
+        "UPDATE group_outbox SET status='failed' WHERE id=?1 AND status='pending'
+         AND (payload=?2 OR (typeof(payload)<>'text' AND ?2=''))", params![id, payload],
+    )? > 0 {
+        let msg_id: String = tx.query_row("SELECT msg_id FROM group_outbox WHERE id=?1", [id], |r| r.get(0))?;
+        finish_corrupt_group_message(&tx, &msg_id)?;
+    }
+    tx.commit()
+}
+
 /// 幂等写入一条群消息离线投递记录。`(msg_id, peer_id)` 唯一，
 /// 重复写入不会产生第二行。
 pub fn insert_group_outbox(
@@ -28,6 +97,18 @@ pub fn list_group_outbox(conn: &Connection, peer_id: &str) -> Result<Vec<(i64, S
 /// 单次群 flush 每对端最多补发多少条（2026-11-27，与单聊 `OUTBOX_FLUSH_BATCH` 同口径）。
 pub const GROUP_OUTBOX_FLUSH_BATCH: i64 = 200;
 
+pub(crate) fn group_outbox_delivery_current(
+    conn: &Connection, id: i64, group: &str, peer: &str, me: &str, payload: &str,
+) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM group_outbox o
+         JOIN group_members p ON p.group_id=o.group_id AND p.device_id=o.peer_id
+         JOIN group_members m ON m.group_id=o.group_id AND m.device_id=?4
+         WHERE o.id=?1 AND o.group_id=?2 AND o.peer_id=?3 AND o.status='pending' AND o.payload=?5)",
+        params![id, group, peer, me, payload], |row| row.get(0),
+    )
+}
+
 pub fn list_group_outbox_batch(
     conn: &Connection,
     peer_id: &str,
@@ -37,8 +118,10 @@ pub fn list_group_outbox_batch(
         "SELECT id, payload FROM group_outbox
           WHERE peer_id = ?1 AND status = 'pending' ORDER BY id LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![peer_id, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    let rows = stmt.query_map(params![peer_id, limit], |r| {
+        Ok((r.get(0)?, r.get_ref(1)?.as_str().unwrap_or_default().to_owned()))
+    })?;
+    rows.collect()
 }
 
 /// 群 outbox 的只读投影：某成员这一格的状态。
@@ -436,7 +519,7 @@ pub fn delete_group_outbox_for_peer_in_group(
     Ok(settled)
 }
 
-fn delete_group_outbox_for_peer_in_tx(
+pub(crate) fn delete_group_outbox_for_peer_in_tx(
     tx: &rusqlite::Transaction<'_>,
     group_id: &str,
     peer_id: &str,

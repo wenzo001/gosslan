@@ -522,6 +522,7 @@ export const useChatStore = defineStore("chat", () => {
     if (last) void openConversation(last);
   }
 
+  const pendingReinvites = new Set<string>();
   async function init() {
     // 重复初始化守卫：先拆掉上一轮注册的资源，再注册这一轮的。
     // 触发场景是 HMR（App.vue 热替换 → onMounted 再跑一次 init）与任何将来的
@@ -852,6 +853,15 @@ export const useChatStore = defineStore("chat", () => {
       onGroupMemberRemoved: (groupId) => {
         // 被移出群：后端已删本地群，前端关闭会话 + 刷新
         void handleSelfRemovedFromGroup(groupId);
+      },
+      onLegacyGroupReinvite: ({ groupId, owner, name, token }) => {
+        if (pendingReinvites.has(groupId)) return;
+        pendingReinvites.add(groupId);
+        const label = (s: string) => s.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/gu, " ").slice(0, 80);
+        const accept = window.confirm(t("group.legacyReinvite", { name: label(name), owner: label(owner) }));
+        void api.decideLegacyReinvite(groupId, token, accept)
+          .catch((err) => console.warn("legacy group invitation", err))
+          .finally(() => pendingReinvites.delete(groupId));
       },
       onContentAudience: (p) => {
         // 消息已经发出去了，这里只是解释「群里有成员版本较旧，会把这条看成一段原始文本」。

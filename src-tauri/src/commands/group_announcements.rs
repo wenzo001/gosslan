@@ -395,7 +395,8 @@ pub(crate) async fn send_group_file_impl(
 
     let transfer_id = Uuid::new_v4().to_string();
 
-    // 事务：group_files + 全部 recipient 行一次写入，避免半完成状态
+    // 群钥、文件封装、台账与收件人同一事务，换钥无法穿插在读取和保存之间。
+    let file_key = crypto::random_key();
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let gf = GroupFile {
@@ -411,7 +412,24 @@ pub(crate) async fn send_group_file_impl(
             todo_id: todo_id.clone(),
         };
         let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
+        let current = db::get_group_checked(&tx, &group_id).map_err(|e| e.to_string())?
+            .ok_or_else(|| crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在"))?;
+        if members.iter().any(|m| !current.members.contains(m)) {
+            return Err(crate::error_codes::coded(crate::error_codes::GROUP_MEMBER_NOT_IN, "群成员已变化，请重新发送"));
+        }
+        let key = db::get_setting_checked(&tx, &format!("gk:{group_id}"))
+            .map_err(|e| e.to_string())?
+            .and_then(|v| STANDARD.decode(v).ok())
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .ok_or_else(|| crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失"))?;
+        let sealed = crypto::seal_symmetric(&key, &file_key).ok_or("封装文件密钥失败")?;
+        db::set_setting(&tx, &format!("gfk:{transfer_id}"), &STANDARD.encode(sealed))
+            .map_err(|e| e.to_string())?;
         db::insert_group_file(&tx, &gf).map_err(|e| e.to_string())?;
+        db::upsert_transfer(
+            &tx, &transfer_id, &group_id, &name, size, "send", "active",
+            Some(p.to_string_lossy().as_ref()), 0.0,
+        ).map_err(|e| e.to_string())?;
         db::set_group_file_sticker(&tx, &transfer_id, sticker).map_err(|e| e.to_string())?;
         for m in &members {
             db::insert_group_file_recipient(&tx, &transfer_id, m).map_err(|e| e.to_string())?;
@@ -435,32 +453,10 @@ pub(crate) async fn send_group_file_impl(
         }
     }
 
-    // 群密钥获取与 file_key 封装先于运行态写入：任何失败都不残留内存状态
-    let group_key = get_group_key(s, &group_id)
-        .await
-        .ok_or_else(|| {
-            crate::error_codes::coded(crate::error_codes::GROUP_KEY_MISSING, "群密钥缺失")
-        })?;
-
-    // 随机 file session key：一个 transfer 只生成一次（CSPRNG，仅内存）
-    let file_key = crypto::random_key();
-    let sealed_file_key =
-        STANDARD.encode(crypto::seal_symmetric(&group_key, &file_key).ok_or("封装文件密钥失败")?);
     s.group_file_keys
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            transfer_id.clone(),
-            crate::state::GroupFileKey::new(file_key),
-        );
-    // 密封 file_key 持久化（群密钥封装，非明文）：重启后离线 pending
-    // 群文件的投递仍能恢复 file_key（群密钥 gk:% 本身保留）
-    {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = db::set_setting(&dbc, &format!("gfk:{transfer_id}"), &sealed_file_key) {
-            crate::logging::log_write_failure(&s.logger, "set_setting", e);
-        }
-    }
+        .insert(transfer_id.clone(), crate::state::GroupFileKey::new(file_key));
 
     // 发送者本地气泡先落库：无论成员当前是否在线，用户看到的都是「发送中/待投递」，
     // 而不是一个报错后又偷偷排队的隐藏任务。
@@ -526,19 +522,6 @@ pub(crate) async fn send_group_file_impl(
                     format!("群公告卡片落库失败 msg={}：{e}", rec.msg_id),
                 );
             }
-            if let Err(e) = db::upsert_transfer(
-                &dbc,
-                &transfer_id,
-                &group_id,
-                &name,
-                size,
-                "send",
-                "active",
-                Some(p.to_string_lossy().as_ref()),
-                0.0,
-            ) {
-                crate::logging::log_write_failure(&s.logger, "upsert_transfer", e);
-            }
         }
         let _ = s.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE, origin_ts: None });
     }
@@ -574,26 +557,7 @@ pub(crate) async fn send_group_file_impl(
         snap.insert(transfer_id.clone(), reachable.iter().cloned().collect());
     }
 
-    // 逐可达成员发送 Offer
-    for m in &reachable {
-        let msg = Message::GroupFileOffer {
-            transfer_id: transfer_id.clone(),
-            group_id: group_id.clone(),
-            sender_id: s.device_id.clone(),
-            name: name.clone(),
-            size,
-            sha256: sha256.clone(),
-            sealed_file_key: sealed_file_key.clone(),
-            scope: scope.clone(),
-            todo_id: todo_id.clone(),
-            attempt: None,
-            sticker,
-        };
-        // 这里**不写 `sending`**：投递任务可能还在并发闸（`group_file_permits`）后面排队，
-        // 提前写 sending 会让 10 分钟的 stale-sending 清扫器把排队成员当卡死重投
-        // ⇒ 同一 (transfer, recipient) 出现两个任务。状态由 dispatch 拿到许可后自己写。
-        let _ = try_send(s, m, &msg).await;
-    }
+    // 仅由 dispatch 在并发闸后核对成员并发 Offer，避免排队前泄露旧封装。
 
     // 逐可达成员并行投递（每个 recipient 独立任务：Offer → Chunk → Done）。
     // 单个 recipient 失败只标它 failed，不阻塞其他；离线成员保持 pending，

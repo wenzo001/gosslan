@@ -66,6 +66,16 @@ pub(crate) async fn send_group_file_pull_at(
         .and_then(|n| n.to_str())
         .unwrap_or("content.bin")
         .to_string();
+    let check_delivery = || -> Result<(), String> {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::db::group_delivery_current(&dbc, group_id, &state.device_id, recipient, &group_key)
+            .map_err(|e| e.to_string())? != Some(true)
+        {
+            return Err("群成员或群密钥已变化".into());
+        }
+        Ok(())
+    };
+    check_delivery()?;
     let offer = Message::GroupFileOffer {
         transfer_id: transfer_id.to_string(),
         group_id: group_id.to_string(),
@@ -114,6 +124,7 @@ pub(crate) async fn send_group_file_pull_at(
             if n == 0 {
                 break;
             }
+            check_delivery()?;
             let sealed = crypto::seal_symmetric(&file_key, &buf[..n])
                 .ok_or_else(|| "分片加密失败".to_string())?;
             let chunk = Message::GroupFileChunk {

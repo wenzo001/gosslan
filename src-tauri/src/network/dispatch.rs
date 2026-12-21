@@ -252,6 +252,7 @@ mod tests {
             },
         };
         let group_key = Message::GroupKey {
+            grant: None,
             group_id: "g1".into(),
             from: "owner-dev".into(),
             to: "member-dev".into(),
@@ -300,6 +301,7 @@ mod tests {
             delivery_origin: None,
             origin_sig: None,
             relay_replay: None,
+            group_reseal: None,
         };
         let msg = Message::Gossip { envelope: env };
         assert_eq!(message_priority(&msg), MessagePriority::Low);

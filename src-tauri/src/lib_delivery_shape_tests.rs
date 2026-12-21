@@ -668,14 +668,15 @@
         );
         // 主动退群：同一条规则。
         assert!(
-            transport.contains("db::delete_group_outbox_for_peer_in_group(&dbc,&group_id,&from)")
-                && transport.contains("db::remove_group_member(&dbc,&group_id,&from)"),
+            transport.contains("db::delete_group_outbox_for_peer_in_tx(&tx,&group_id,&from)?")
+                && transport.contains("db::remove_group_member(&tx,&group_id,&from)?"),
             "退群路径也必须停投待补发消息"
         );
         // 我本人被移出：群与群密钥都要清 —— 迟到帧不可解密 ⇒ 不会被提醒也不能确认。
         assert!(
             transport.contains("db::delete_group(&dbc,&group_id)")
-                && transport.contains("DELETEFROMsettingsWHEREkey=?1"),
+                && code_flat(&rust_fn_body(include_str!("db/groups.rs"), "pub fn delete_group("))
+                    .contains("DELETEFROMsettingsWHEREkey=?1\",[slot]"),
             "自我移除必须同时删 group 行与 gk 设置（缺密钥，迟到的 remind 帧才打不开）"
         );
     }
@@ -786,7 +787,8 @@
             "锚点没找到（写法变了要同步这条判据）—— 否则它会静默空转"
         );
         assert!(
-            flat.contains("timeout(HANDSHAKE_TIMEOUT,high_tx.send(build_signed_hello"),
+            flat.contains("timeout(HANDSHAKE_TIMEOUT,write_frame(&mutw,&reply))")
+                && flat.contains("timeout(HANDSHAKE_TIMEOUT,session_v2::confirm("),
             "回发 Hello 必须包在 tokio::time::timeout 里：无界 send 会把连接楔死在握手补全这一步"
         );
     }
@@ -1112,7 +1114,11 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
     }
 
     // 这一臂是同步的（没有 await）⇒ 不存在“持着 DB 锁跨 await”的形状；
-    // 不换钥、不绕过原子接受入口直接写群表或 KV、不 Ack、不回发任何帧。
+    // 只允许提交后的回调刷新缓存，不能绕过存储层直接写群表或 KV。
+    assert!(arm[accept_at..emit_at].contains("state.group_keys"));
+    let store = rust_fn_body(all_db_src(), "pub(crate) fn apply_direct_group_state_v2(");
+    assert!(store.find("accept_group_state_v2(conn, candidate, transfers, key)?").unwrap()
+        < store.find("installed(raw)").unwrap());
     assert!(
         !arm.contains(".await"),
         "GroupStateV2 接收臂里出现了 await ⇒ DB 锁可能跨 await，且接收路径不应再发起异步副作用"
@@ -1127,7 +1133,6 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
         "db::rename_group(",
         "db::delete_group(",
         "db::create_group(",
-        ".group_keys",
         "Message::Ack",
         "try_send(",
     ] {
@@ -1517,7 +1522,7 @@ fn group_management_authorization_is_checked_before_the_write() {
         (
             "pub async fn group_add_member(",
             "只有群主或管理员可以添加成员",
-            "db::add_group_member(",
+            "db::invite_group_member(",
         ),
         (
             "pub async fn group_remove_member(",

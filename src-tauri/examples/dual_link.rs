@@ -126,6 +126,7 @@ async fn connect_and_hello(
         nonce,
         sig,
         // 模拟旧端帧：老实例不发送可选的 v2 能力证明。
+        session_v2: None,
         v2_attestation: None,
     };
 
