@@ -256,14 +256,15 @@ pub(crate) fn group_protection_level_blocking(
     conn: &rusqlite::Connection,
     group_id: &str,
     me: &str,
+    me_ed25519: &str,
 ) -> Result<String, String> {
-    let v2_authority = db::group_v2_authority(conn, group_id).map_err(|e| {
+    let v2_authority = db::group_v2_authority(conn, group_id, me, me_ed25519).map_err(|e| {
         crate::error_codes::coded(
             crate::error_codes::GROUP_PROTECTION_LEVEL_READ_FAILED,
             format!("群保护级别读取失败：{e}"),
         )
     })?;
-    let v2_active = db::group_v2_active(conn, group_id, me).map_err(|e| {
+    let v2_active = db::group_v2_active(conn, group_id, me, me_ed25519).map_err(|e| {
         crate::error_codes::coded(
             crate::error_codes::GROUP_PROTECTION_LEVEL_READ_FAILED,
             format!("群保护级别读取失败：{e}"),
@@ -288,7 +289,12 @@ pub async fn get_group_protection_level(
     let s = state.inner().clone();
     tokio::task::spawn_blocking(move || {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        group_protection_level_blocking(&dbc, &group_id, &s.device_id)
+        group_protection_level_blocking(
+            &dbc,
+            &group_id,
+            &s.device_id,
+            &s.identity.ed25519_public_b64(),
+        )
     })
     .await
     .map_err(|e| {
@@ -360,9 +366,10 @@ pub(crate) fn signed_state_blocks_non_owner(
     conn: &rusqlite::Connection,
     group_id: &str,
     me: &str,
+    me_ed25519: &str,
     current_creator: &str,
 ) -> Result<bool, String> {
-    let signed_owner = db::group_v2_authority_state(conn, group_id)
+    let signed_owner = db::group_v2_authority_state(conn, group_id, me, me_ed25519)
         .map_err(|e| format!("群状态读取失败：{e}"))?
         .map(|(owner, _)| owner);
     let v2_authority = signed_owner.is_some();
@@ -408,7 +415,13 @@ pub async fn rename_group(
             .ok_or_else(|| {
                 crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
             })?;
-        if signed_state_blocks_non_owner(&dbc, &group_id, &s.device_id, &current.creator)? {
+        if signed_state_blocks_non_owner(
+            &dbc,
+            &group_id,
+            &s.device_id,
+            &s.identity.ed25519_public_b64(),
+            &current.creator,
+        )? {
             return Err(crate::error_codes::coded(
                 crate::error_codes::GROUP_RENAME_OWNER_ONLY,
                 "已启用群主签名管理，只有群主可以修改群名称",
@@ -580,7 +593,13 @@ pub async fn group_add_member(
             .ok_or_else(|| {
                 crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
             })?;
-        if signed_state_blocks_non_owner(&dbc, &group_id, &s.device_id, &current.creator)? {
+        if signed_state_blocks_non_owner(
+            &dbc,
+            &group_id,
+            &s.device_id,
+            &s.identity.ed25519_public_b64(),
+            &current.creator,
+        )? {
             return Err(crate::error_codes::coded(
                 crate::error_codes::GROUP_ADD_MEMBER_OWNER_ONLY,
                 "已启用群主签名管理，只有群主可以添加成员",
@@ -683,7 +702,13 @@ pub async fn group_remove_member(
             .ok_or_else(|| crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在"))?;
         // 与改名/加人同一口径：v2 状态已接受后只有群主能移人；初读的 creator 可能过期，
         // 必须在同一事务里重读群行并严格读签名状态，拒绝要早于任何删除/换钥/广播。
-        if signed_state_blocks_non_owner(&tx, &group_id, &s.device_id, &current.creator)? {
+        if signed_state_blocks_non_owner(
+            &tx,
+            &group_id,
+            &s.device_id,
+            &s.identity.ed25519_public_b64(),
+            &current.creator,
+        )? {
             return Err(crate::error_codes::coded(
                 crate::error_codes::GROUP_REMOVE_OWNER_ONLY,
                 "已启用群主签名管理，只有群主可以移除成员",
@@ -768,6 +793,25 @@ pub async fn transfer_group_creator(
     let owner_notice_version = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
+        // 持锁重读当前群行并按签名状态复核：v2 群主转让必须由签名状态里的 creator 且当前
+        // 身份公钥仍等于其自证；身份已换的旧群主不得借设备 id 字符串继续转让。
+        let current = db::get_group_checked(&tx, &group_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
+            })?;
+        if signed_state_blocks_non_owner(
+            &tx,
+            &group_id,
+            &s.device_id,
+            &s.identity.ed25519_public_b64(),
+            &current.creator,
+        )? {
+            return Err(crate::error_codes::coded(
+                crate::error_codes::GROUP_TRANSFER_OWNER_ONLY,
+                "已启用群主签名管理，只有签名身份匹配的群主可以转让群主",
+            ));
+        }
         db::sign_group_transfer_v2(&tx, &group_id, &s.device_id, &s.identity, &new_creator)?;
         db::set_group_creator(&tx, &group_id, &new_creator).map_err(|e| e.to_string())?;
         // 本次签发的转让状态版本 = 群主变更事件的稳定身份（legacy 群没有签名状态 ⇒ None）。
@@ -840,6 +884,20 @@ pub async fn group_appoint_admin(
                 return Err(crate::error_codes::coded(
                     crate::error_codes::GROUP_APPOINT_ADMIN_OWNER_ONLY,
                     "只有群主可以任命管理员",
+                ));
+            }
+            // v2 签名治理下只有「签名状态里的 creator 且当前身份公钥仍等于其自证」的群主
+            // 才能任命管理员；身份已换的旧群主（设备 id 没变、密钥已换）fail closed。
+            if signed_state_blocks_non_owner(
+                &dbc,
+                &gid,
+                &s.device_id,
+                &s.identity.ed25519_public_b64(),
+                &group.creator,
+            )? {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::GROUP_APPOINT_ADMIN_OWNER_ONLY,
+                    "已启用群主签名管理，只有签名身份匹配的群主可以任命管理员",
                 ));
             }
             if did == s.device_id {
@@ -915,6 +973,18 @@ pub async fn group_remove_admin(
                 return Err(crate::error_codes::coded(
                     crate::error_codes::GROUP_REMOVE_ADMIN_OWNER_ONLY,
                     "只有群主可以撤销管理员",
+                ));
+            }
+            if signed_state_blocks_non_owner(
+                &dbc,
+                &gid,
+                &s.device_id,
+                &s.identity.ed25519_public_b64(),
+                &group.creator,
+            )? {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::GROUP_REMOVE_ADMIN_OWNER_ONLY,
+                    "已启用群主签名管理，只有签名身份匹配的群主可以撤销管理员",
                 ));
             }
             if !group.admins.contains(&did) {

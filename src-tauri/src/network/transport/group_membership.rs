@@ -15,8 +15,9 @@ async fn handle_group_rename(state: &Arc<AppState>, group_id: String, from: Stri
     // 与下面的 manager 检查。读库/解析/验签失败同样拒绝（fail closed），宁可不改，也不能
     // 绕过仍在生效的签名状态。
     {
+        let me_ed = state.identity.ed25519_public_b64();
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        let v2_authority = match db::group_v2_authority(&dbc, &group_id) {
+        let v2_authority = match db::group_v2_authority(&dbc, &group_id, &state.device_id, &me_ed) {
             Ok(authority) => authority,
             Err(e) => {
                 state.logger.warn(
@@ -79,8 +80,9 @@ async fn handle_group_member_removed(
     // 从未接受签名状态的真 legacy 群仍走旧通道；读库/解析/验签失败同样拒绝（fail closed），
     // 不能凭一条未确认的一次性帧删群。
     {
+        let me_ed = state.identity.ed25519_public_b64();
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match db::group_v2_authority(&dbc, &group_id) {
+        match db::group_v2_authority(&dbc, &group_id, &state.device_id, &me_ed) {
             Ok(false) => {}
             Ok(true) => {
                 state.logger.warn(
@@ -169,8 +171,9 @@ async fn handle_group_creator_changed(
     // 状态的真 legacy 群才沿用下面「当前创建者发起且新群主是成员」的旧规则；读库/解析/验签
     // 失败同样拒绝（fail closed），宁可不改，也不能绕过仍在生效的签名状态。
     {
+        let me_ed = state.identity.ed25519_public_b64();
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match db::group_v2_authority(&dbc, &group_id) {
+        match db::group_v2_authority(&dbc, &group_id, &state.device_id, &me_ed) {
             Ok(false) => {}
             Ok(true) => {
                 state.logger.warn(

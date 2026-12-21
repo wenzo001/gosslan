@@ -179,9 +179,9 @@
   18 接收事务提交前/后崩溃 11 条 + 19 单条 outbox/gfk 损坏隔离 9 条 + 21 本地设备身份真实更换 12 条。其中 20 保留
   1 条**严格断言**（gsv2 在而当前 `gk:` 缺失时 `group_v2_active` 不得为 true ⇒ 保护级别只能是 `unknown`，
   绝不假报 `v2`；同时管理权威仍在签名状态，见下），治理权威/保护能力拆分后该断言通过。
-  21 的 12 条里有 4 条是**已知报红的严格残余缺口断言**（身份已换仍假报 v2 / 静默保留群主权威 / 显式换钥后新身份
-  消息仍被旧群状态接受 / 新身份群主仍经 legacy GroupKeyGrant 改群钥），按要求保留严格判据、未放宽；最近一次全轮
-  实跑 **184 PASS / 4 FAIL（4 条全部落在 21，16–19 全绿）**；
+  21 的 12 条是**身份感知 fail-closed 严格断言**（2026-12-22 修复后全绿）：A 身份已换不得假报 v2 / 不得静默保留
+  群主权威 / 显式换钥后新身份消息（含重连群历史补拉）仍被拒 / 新身份群主 legacy GroupKeyGrant 被拒（群钥、epoch、
+  已接受 state 均不变）；最近一次全轮实跑 **188 PASS / 0 FAIL（16–19 与 21 全绿）**；
   `scripts/e2e/rounds/e2ee-v2.mjs` +
   `scripts/e2e/e2ee-v2-fixtures.mjs`；`npm run test:e2e:e2ee-v2`，反向自证 `--round=e2ee-v2 --lie`
   只翻 01 的一条期望明文）。
@@ -312,29 +312,33 @@
   气泡 delivered；A 3 行 B cancelled/C,D completed），T19ok 不重传、B 保持清库。边界/未覆盖：两条消息与两条群文件是
   停机同形落库；产品的"修复"只有历史同步自动恢复（outbox）与手改 gfk 这一行（无修复 IPC）；损坏 gfk 没有具名日志码、
   recipient 不会落 failed 终态（仅 `file_transfers=failed` 可见），已作为残余缺口记录在报告里，未放宽任何断言。
-  21 本地设备身份真实更换（12 条；其中 **4 条是已知报红的严格残余缺口断言**，未放宽）：本地身份 = settings 的
-  `x25519_secret`/`ed25519_secret`（`device_id` 只是标签）；产品没有身份轮换 IPC，`load_or_create_identity` 只在
-  空库首装生成一次，启动不把已存身份与已接受 gsv2/v2att/friends 锚点对账。夹具边界：停机只把 A（群主）的两条
-  secret 覆写成全新 32 字节钥（等价于把另一套身份私钥恢复进仍保留群数据的库），device_id/groups/gsv2/gk/gk-epoch/
-  v2att/friends/messages 原样不动；旧状态给 A 的 key_wrap 旧 x25519 可解出 K211、新钥解不开。① 基线 G21
-  v1/K211/ABCD 四端 active，旧 A 身份签的 m21a 四端各 1 行；② 换钥后重启（对端 friends 仍锚定旧公钥）：A 打出
-  `IDENTITY_LOADED source=persisted`（不生成新钥、不拒启），B/C/D 各自日志 ≥1 条「拒绝未通过身份认证的 Hello」
-  且含 A 的 device_id（公钥与已绑定身份不符/可能重装），A 新身份签的 m21b（sender_ed25519=新公钥）在 B/C/D 0 行、
-  A 的 3 条 outbox 仍 pending、四端已接受 gsv2 仍逐字旧 v1/K211/epoch1/ABCD；③ 朋友层显式换钥（夹具=用户确认后的
-  `sync_friend_keys→replace_friend_pubkeys` 落库形状，覆盖 B/C/D 的 friends 里 A 的 x/e 公钥）并重启：A 新 Hello
-  被接受、B/C/D 落库 A 新 v2att ⇒ 对端 `v2Mirror` 因 v2att/friend anchor 与旧状态自证不符而 inactive（不假报 v2）；
-  A 真实尝试 `prepare_owner_group_state_v2` 被拒，日志 `GROUP_STATE_V2_PREPARE_FAILED(G21)` 且 err=
-  `candidate issuer key does not match the local creator key`（四端已接受 gsv2 仍旧 v1）；④ 夹具按
-  `buildOwnerGroupState` 同形把新身份 A 签的 v2/K212/epoch2 写进 A 的 gsv2/gk/gk-epoch，真实 A 进程经 Hello 发布
-  → B/C/D 各自 `GROUP_STATE_V2_REJECTED(G21)` 且 reason 同上，已接受 gsv2 仍逐字旧 v1。**4 条严格残余缺口断言
-  （保留报红，不遮）**：A 身份已换后本机 `v2Mirror`（`group_v2_active` 镜像，`get_group_protection_level` 据此报
-  `v2`）仍 active=true（函数无本地身份入参 ⇒ 假报 v2）；`v2Authority`（`group_v2_authority_state`，
-  `signed_state_blocks_non_owner` 据此判本机 creator）仍 true（不比较本地身份 ⇒ 静默保留群主权威）；朋友层显式
-  换钥后（链路恢复、对端 v2 已 inactive）B/C/D 仍接受 A 用新 ed25519 签的 m21b（落库 1 行、未读 +1、A→B/C/D
-  outbox 收尾；群消息接收只认 friends 锚点+静态名册，不校验 v2 成员公钥绑定）；新身份 A 仍可经 legacy
-  `GroupKeyGrant` 把 B/C/D 的 gk 换成 K212/gk-epoch=2 并退役 K211（`gk-observed:…A=[2,sha256(K212)]`；grant 只认
-  creator 设备 id 字符串）。恢复路径结论：朋友层可经产品既有「确认换钥」恢复链路；群层无迁移——原身份重签被拒、
-  新身份签的 v2 被旧成员拒，只能恢复原身份密钥备份或重建成员关系（管理 IPC 不可进程外驱动，未实测）；不要读成
+  21 本地设备身份真实更换（12 条，**身份感知 fail-closed 严格断言；2026-12-22 修复后 12/12 PASS**）：本地身份 =
+  settings 的 `x25519_secret`/`ed25519_secret`（`device_id` 只是标签）；产品没有身份轮换 IPC，
+  `load_or_create_identity` 只在空库首装生成一次。夹具边界：停机只把 A（群主）的两条 secret 覆写成全新 32 字节钥
+  （等价于把另一套身份私钥恢复进仍保留群数据的库），device_id/groups/gsv2/gk/gk-epoch/v2att/friends/messages 原样
+  不动；旧状态给 A 的 key_wrap 旧 x25519 可解出 K211、新钥解不开。① 基线 G21 v1/K211/ABCD 四端 active，旧 A
+  身份签的 m21a 四端各 1 行；② 换钥后重启（对端 friends 仍锚定旧公钥）：A 打出 `IDENTITY_LOADED source=persisted`
+  （不生成新钥、不拒启），B/C/D 各自日志 ≥1 条「拒绝未通过身份认证的 Hello」且含 A 的 device_id（公钥与已绑定身份
+  不符/可能重装），A 新身份签的 m21b（sender_ed25519=新公钥）在 B/C/D 0 行、A 的 3 条 outbox 仍 pending、四端已接受
+  gsv2 仍逐字旧 v1/K211/epoch1/ABCD；身份感知严格断言：A 本机 `v2Mirror`（`group_v2_active` 镜像，要求本机当前
+  Ed25519 == 状态里 `me` 的已验签自证）inactive 且 why 含 `self proof key != local identity`；`v2Authority`
+  （`group_v2_authority_state` 镜像，同样要求本机自证吻合）false 且 why 含 `local identity key != state self proof`
+  —— 生产侧 `group_v2_authority_state` 对身份不符返回 Err，`get_group_protection_level` 带
+  `GROUP_PROTECTION_LEVEL_READ_FAILED` 错误码（前端 unknown，不假报 v2 也不静默降 legacy）；管理门控（rename/add/
+  remove/appoint/remove-admin/transfer 及旧版改名/移除/转让帧）同样 fail closed。③ 朋友层显式换钥（夹具=用户确认
+  后的 `sync_friend_keys→replace_friend_pubkeys` 落库形状）并重启：A 新 Hello 被接受、B/C/D 落库 A 新 v2att ⇒ 对端
+  `v2Mirror` 因 v2att/friend anchor 与旧状态自证不符而 inactive，未换身份的 B/C/D 治理权威仍 true；A 真实尝试
+  `prepare_owner_group_state_v2` 被拒（`GROUP_STATE_V2_PREPARE_FAILED(G21)`，err=candidate issuer key does not match
+  the local creator key）；朋友层显式换钥后 B/C/D 仍拒绝 A 用新 ed25519 签的 m21b：实时入口 `handle_gossip` 的 v2
+  发送者准入（`env.sender_ed25519` 必须等于状态成员自证）日志 `GROUP_ENVELOPE_V2_SENDER_MISMATCH`，重连群历史
+  补拉同样按当前 v2att/friends 证据过滤（`GROUP_HISTORY_V2_SENDER_MISMATCH`），最终 B/C/D m21b 0 行、未读不变、
+  A→B/C/D outbox 仍 pending、m21a 仍四端各 1 行。④ 夹具按 `buildOwnerGroupState` 同形把新身份 A 签的
+  v2/K212/epoch2 写进 A 的 gsv2/gk/gk-epoch，真实 A 进程经 Hello 发布 → B/C/D 各自 `GROUP_STATE_V2_REJECTED(G21)`
+  且 reason 同上，已接受 gsv2 仍逐字旧 v1；同一次 Hello 的新身份 legacy `GroupKeyGrant(K212, epoch2)` 也被拒
+  （`apply_group_key_snapshot` 绑定发送者当前 Ed25519 与状态 creator 自证失败，`GROUP_SYNC_REJECTED(G21)`）：
+  B/C/D gk 仍 K211、gk-epoch=1、无 epoch2/K212 的 gk-observed、K211 未退役。恢复路径结论：朋友层可经产品既有
+  「确认换钥」恢复链路；**群层无身份迁移/重锚**——原身份重签被拒、新身份签的 v2 与 legacy grant 均被旧成员拒，
+  只能恢复原身份密钥/整库备份，或重建群后用新身份重新邀请成员（管理 IPC 不可进程外驱动，未实测）；不要读成
   "身份更换已安全支持"。
 - 好友申请**真链路**（审计 A10，2026-10-31 深夜双实例实测；**与上面那一轮是两件事**，那一轮是数据库预置恢复）：
   两台隔离 HOME 各自真起（`/tmp/a10-a`=实例 97、`/tmp/a10-b`=实例 98），LAN 建链后**只走界面**——

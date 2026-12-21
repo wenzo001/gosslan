@@ -1090,16 +1090,65 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
     //
     // ⚠️ 这里**只记判据、不 return**（2026-09-13 审计）：非成员也要继续走第 4 步的转发，
     // 否则 BLE-only 三点中继里的群聊永远不通（细节见 `group_envelope_consumable` 的注释）。
-    let group_consumable = group_envelope_consumable(
+    let group_members_consumable = group_envelope_consumable(
         &env.kind,
         &env.group_members,
         &state.device_id,
         &env.sender_id,
-    ) && (env.group_reseal.is_none() || env.group_id.as_deref().is_some_and(|gid| {
+    );
+    let group_reseal_consumable = env.group_reseal.is_none() || env.group_id.as_deref().is_some_and(|gid| {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
         matches!(db::get_group_checked(&dbc, gid), Ok(Some(g))
             if g.members.contains(&env.sender_id) && g.members.contains(&state.device_id))
-    }));
+    });
+    // 已接受 v2 状态（治理权威）存在时，群信封发送者的**当前** Ed25519 密钥必须等于
+    // 签名状态里该成员的已验签自证公钥：设备 id 字符串、静态名册或好友锚点一致都不够。
+    // 身份已换的人不能靠「朋友层显式换钥 + 旧设备 id」被旧签名状态当成原成员继续消费。
+    // 读状态/本地身份校验失败 ⇒ fail closed（本机不消费，也不当作 legacy 放行）。
+    let group_v2_identity_consumable = if env.kind == GossipKind::Group {
+        let gid = env.group_id.clone().unwrap_or_default();
+        let me_ed = state.identity.ed25519_public_b64();
+        let verdict = {
+            let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            db::group_v2_sender_allowed(
+                &dbc,
+                &gid,
+                &env.sender_id,
+                &env.sender_ed25519,
+                &state.device_id,
+                &me_ed,
+            )
+        };
+        match verdict {
+            Ok(true) => true,
+            Ok(false) => {
+                state.logger.warn(
+                    "gossip",
+                    format!(
+                        "code=GROUP_ENVELOPE_V2_SENDER_MISMATCH group={gid} sender={} msg={} \
+                         —— 发送者当前身份公钥与已接受 v2 状态的成员自证不符，本机不消费",
+                        env.sender_id, env.message_id
+                    ),
+                );
+                false
+            }
+            Err(e) => {
+                state.logger.warn(
+                    "gossip",
+                    format!(
+                        "code=GROUP_ENVELOPE_V2_IDENTITY_UNVERIFIABLE group={gid} sender={} msg={} err={e} \
+                         —— 本地身份/已接受状态校验失败，本机不消费",
+                        env.sender_id, env.message_id
+                    ),
+                );
+                false
+            }
+        }
+    } else {
+        true
+    };
+    let group_consumable =
+        group_members_consumable && group_reseal_consumable && group_v2_identity_consumable;
 
     // 解不开 / 本机这次不该消费 = **没有消费成功** ⇒ 放行补发重入，否则发送方每一次重试
     // 都会被上面的去重判成 Duplicate（`allow_message_retry` 的注释记着这条）。
@@ -1979,6 +2028,7 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                                 &all,
                                 authoritative_members,
                                 &state.device_id,
+                                &state.identity.ed25519_public_b64(),
                             )
                         };
                         match snapshot {

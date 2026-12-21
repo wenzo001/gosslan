@@ -615,7 +615,9 @@ pub fn apply_group_key_snapshot(
     conn: &Connection,
     group_id: &str,
     sender_id: &str,
+    sender_ed25519: Option<&str>,
     receiver_id: &str,
+    receiver_ed25519: &str,
     display_name: &str,
     members: &[String],
     admins: &[String],
@@ -635,7 +637,7 @@ pub fn apply_group_key_snapshot(
     // 群名漂移时管理权仍归签名状态，不得回退 legacy 让旧管理员/旧通道扩权。只有从未接受
     // 过签名状态的真 legacy 群才沿用旧行为（无 grant 的群主快照仍可同步群钥/名册/群名）。
     // 读库/验签失败直接让事务报错回滚（fail closed），不得当成 legacy 放行。
-    let v2_authority = group_v2_authority_state(&tx, group_id)
+    let v2_authority = group_v2_authority_state(&tx, group_id, receiver_id, receiver_ed25519)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     let authority_owner = v2_authority.as_ref().map(|(owner, _)| owner.as_str());
     let authority_epoch = v2_authority.as_ref().map_or(0, |(_, epoch)| *epoch);
@@ -669,6 +671,22 @@ pub fn apply_group_key_snapshot(
         // 缺证明、缺当前群钥、名册/群名漂移都不改变治理权威；只有从未接受过签名状态的
         // 真 legacy 群才允许管理员 grant 按旧规则生效。
         if authority_owner.is_some() && sender_id != creator.as_str() {
+            return Ok(reject);
+        }
+        // 有签名权威时，发送者的**当前** Ed25519 密钥还必须等于已接受签名状态里该成员的
+        // 已验签自证公钥：设备 id 字符串仍是旧 creator，不代表换过密钥的新身份还能推动
+        // legacy GroupKeyGrant。缺发送者密钥或公钥不符一律整笔拒绝（零写入）。
+        if authority_owner.is_some()
+            && !group_v2_sender_allowed(
+                &tx,
+                group_id,
+                sender_id,
+                sender_ed25519.unwrap_or(""),
+                receiver_id,
+                receiver_ed25519,
+            )
+            .map_err(|_| rusqlite::Error::InvalidQuery)?
+        {
             return Ok(reject);
         }
         // 所有发送者（含群主）共用同一套 epoch/key 连续性规则：已安装密钥的
@@ -784,7 +802,8 @@ pub fn apply_group_gossip_snapshot(
     display_name: &str,
     members: &[String],
     authoritative_members: bool,
-    _me: &str,
+    me: &str,
+    me_ed25519: &str,
 ) -> Result<GroupSnapshotOutcome> {
     let tx = conn.unchecked_transaction()?;
     let known = get_group_checked(&tx, group_id)?;
@@ -794,7 +813,7 @@ pub fn apply_group_gossip_snapshot(
     // 任何持群钥成员都能借群消息注入名册/creator）。这里判的是**管理权威**，不是实际保护
     // 能力：混合/暂时缺自证、缺群钥或名册/群名漂移时仍不得回退 legacy；只有从未接受过签名
     // 状态的真 legacy 群才沿用旧规则。读库/验签失败直接让事务报错回滚（fail closed）。
-    let v2_authority = group_v2_authority(&tx, group_id)
+    let v2_authority = group_v2_authority(&tx, group_id, me, me_ed25519)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     if v2_authority {
         return Ok(GroupSnapshotOutcome { applied: false, first_membership });

@@ -232,6 +232,12 @@ function snap(inst, gid) {
   const db = openDb(inst.db, true);
   try {
     const group = db.prepare("SELECT id,name,creator FROM groups WHERE id=?1").get(gid) ?? null;
+    // 当前本地身份 Ed25519 公钥（从 settings 的 secret 现算，身份换钥后以 DB 为准，不用 harness 的旧 ctx）。
+    let localEd25519 = null;
+    try {
+      const edSecret = db.prepare("SELECT value FROM settings WHERE key='ed25519_secret'").get()?.value ?? null;
+      if (edSecret) localEd25519 = pubFromSecret("ed25519", edSecret);
+    } catch { localEd25519 = null; }
     const members = db.prepare("SELECT device_id FROM group_members WHERE group_id=?1 ORDER BY device_id")
       .all(gid).map((x) => x.device_id);
     const admins = db.prepare("SELECT device_id FROM group_admins WHERE group_id=?1 ORDER BY device_id")
@@ -269,7 +275,7 @@ function snap(inst, gid) {
     const retiredKeys = db.prepare("SELECT key FROM settings WHERE key LIKE ?1").all(`gk-retired:${gid}:%`).map((x) => x.key);
     return {
       label: inst.label, gid, group, members, admins, state, stateError, gk, epoch: epochRaw == null ? 1 : Number(epochRaw),
-      epochRaw, floor, left, pendingByPeer, v2att, friends, conv, msgs, outbox, retiredKeys,
+      epochRaw, floor, left, pendingByPeer, v2att, friends, conv, msgs, outbox, retiredKeys, localEd25519,
     };
   } finally { db.close(); }
 }
@@ -277,6 +283,8 @@ function snap(inst, gid) {
 /// `db::group_v2_active`（**实际保护能力**）的只读镜像（判据是 DB 里的真事实，不调用产品函数）。
 /// 2026-12-21 起它还要求本机确实持有与状态 epoch 对应的有效当前群钥（`gk:` 32 字节 base64、
 /// 未退役）—— 场景 20 失钥现场必须判 false（保护级别为 unknown，绝不假报 v2）。
+/// 2026-12-22 起还要求本机当前 Ed25519 身份（snap 的 localEd25519）等于已接受状态里 `me`
+/// 的已验签自证公钥 —— 身份换钥后旧状态不得再报 v2。
 /// 任何一项不吻合都要把原因写进 `why`，失败时能从 actual 里看出是哪一端哪一格。
 function v2Mirror(inst, gid, s = snap(inst, gid)) {
   const why = [];
@@ -285,6 +293,7 @@ function v2Mirror(inst, gid, s = snap(inst, gid)) {
   const st = s.state?.state;
   if (!st) return { active: false, why: ["gsv2 state missing .state"] };
   const sorted = (a) => [...a].sort().join(",");
+  const me = ctx.crypto[inst.label].deviceId;
   if (sorted(st.members) !== sorted(s.members)) why.push(`members state=[${st.members}] row=[${s.members}]`);
   if (sorted(st.admins) !== sorted(s.admins)) why.push(`admins state=[${st.admins}] row=[${s.admins}]`);
   if (st.creator !== s.group.creator) why.push(`creator state=${st.creator} row=${s.group.creator}`);
@@ -298,11 +307,15 @@ function v2Mirror(inst, gid, s = snap(inst, gid)) {
   }
   if (sorted((st.v2_members ?? []).map((a) => a.device_id)) !== sorted(st.members)) why.push("v2_members set != members");
   if ((st.v2_members ?? []).some((a) => a.version !== 1)) why.push("v2_members version != 1");
-  if (!st.members.includes(ctx.crypto[inst.label].deviceId)) why.push("me not in state.members");
+  if (!st.members.includes(me)) why.push("me not in state.members");
   if (!verifyGroupStateEnvelope(s.state)) why.push("envelope signature invalid");
   for (const member of s.members) {
-    if (member === ctx.crypto[inst.label].deviceId) {
-      if (!(st.v2_members ?? []).some((a) => a.device_id === member)) why.push("self proof missing");
+    if (member === me) {
+      const self = (st.v2_members ?? []).find((a) => a.device_id === member);
+      if (!self) why.push("self proof missing");
+      else if (self.version !== 1 || self.ed25519_pubkey !== s.localEd25519) {
+        why.push(`self proof key != local identity (state=${String(self.ed25519_pubkey).slice(0, 8)} local=${String(s.localEd25519).slice(0, 8)})`);
+      }
       continue;
     }
     const label = ctx.labelByRuntime[member];
@@ -321,13 +334,28 @@ function v2Mirror(inst, gid, s = snap(inst, gid)) {
   return { active: why.length === 0, why };
 }
 
-/// `db::group_v2_authority`（**管理权威**）的只读镜像：只要求当前群行存在 + 已接受签名状态的
-/// 封套/群 id 有效；**不**要求当前群钥、对端自证或名册/群名/epoch 与群行一致。
-/// 缺钥/缺证明/名册漂移只降保护能力，管理权仍归签名状态里的 creator（旧管理员不得借机扩权）。
+/// `db::group_v2_authority`（**管理权威**）的只读镜像：要求当前群行存在 + 已接受签名状态的
+/// 封套/群 id 有效 + **本机当前 Ed25519 身份等于状态里 me 的已验签自证公钥**；
+/// 不要求当前群钥、对端自证或名册/群名/epoch 与群行一致（那些只降保护能力）。
+/// 身份已换（设备 id 仍是旧成员/旧群主，但密钥与 `me` 自证不符）⇒ 权威 fail closed（false，
+/// 生产侧 `group_v2_authority_state` 返回 Err 让调用方 fail closed，保护级别为 unknown）。
+function v2AuthorityDetail(inst, gid, s = snap(inst, gid)) {
+  if (!s.group || !s.state?.state) return { ok: false, why: ["no group row or no gsv2 state"] };
+  if (s.state.state.group_id !== gid) return { ok: false, why: ["state group_id mismatch"] };
+  if (!verifyGroupStateEnvelope(s.state)) return { ok: false, why: ["envelope signature invalid"] };
+  const me = ctx.crypto[inst.label].deviceId;
+  const self = (s.state.state.v2_members ?? []).find((a) => a.device_id === me);
+  if (!self || self.version !== 1) return { ok: false, why: ["self proof missing or version != 1"] };
+  if (self.ed25519_pubkey !== s.localEd25519) {
+    return {
+      ok: false,
+      why: [`local identity key != state self proof (state=${String(self.ed25519_pubkey).slice(0, 8)} local=${String(s.localEd25519).slice(0, 8)})`],
+    };
+  }
+  return { ok: true, why: [] };
+}
 function v2Authority(inst, gid, s = snap(inst, gid)) {
-  if (!s.group || !s.state?.state) return false;
-  if (s.state.state.group_id !== gid) return false;
-  return verifyGroupStateEnvelope(s.state);
+  return v2AuthorityDetail(inst, gid, s).ok;
 }
 
 function allActive(gid, labels = ORDER) {
@@ -5346,22 +5374,28 @@ async function scenario19() {
 // gsv2 / gk / gk-epoch / v2att / friends / messages 全部原样不动。之后所有握手、验签、状态接受、
 // 消息接收、群主重新签发均由真实进程完成。
 //
-// 四段：
+// 五段：
 //   ① 基线：G21 v1/K211/ABCD 四端 active；旧 A 身份签发的 m21a 四端各 1 行。
 //   ② 换钥后重启（对端 friends 仍锚定 A 旧公钥）：B/C/D 拒绝 A 的新 Hello；新身份签的 m21b
-//      不得落库；四端已接受状态/群钥/名册零变化。两条**严格断言**（残余缺口，未放宽）：
-//      A 本机 v2Mirror（=db::group_v2_active）仍 active ⇒ get_group_protection_level 会假报
-//      "v2"；v2Authority（=db::group_v2_authority）仍 true ⇒ 本机仍被当作旧状态的 creator/owner。
+//      不得落库；四端已接受状态/群钥/名册零变化。身份感知严格断言：
+//      A 本机 v2Mirror（=db::group_v2_active）必须 active=false（why 含 self proof key != local
+//      identity）；v2Authority（=db::group_v2_authority）必须 false（生产侧 authority_state 返回
+//      Err）—— get_group_protection_level 带码 Err/前端未知，既不假报 v2 也不静默降 legacy。
 //   ③ 朋友层显式换钥恢复（夹具=用户确认后的 sync_friend_keys→replace_friend_pubkeys 落库形状）：
 //      B/C/D 的 friends 里 A 的公钥覆盖为新 x/e 公钥 → A 的新 Hello 被接受、对端落库 A 新 v2att；
 //      对端 v2Mirror 因 v2att 与旧状态自证不符而 inactive（不假报 v2）；A 真实尝试重新签发被
-//      accept_group_state_after 拒（GROUP_STATE_V2_PREPARE_FAILED），状态仍 v1。另一条严格断言：
-//      新身份签的 m21b 不得被 B/C/D 当旧成员接受（若落库 = 群聊路径绕过 v2 成员公钥绑定）。
+//      accept_group_state_after 拒（GROUP_STATE_V2_PREPARE_FAILED），状态仍 v1。
+//      严格断言：新身份签的 m21b 不得被 B/C/D 当旧成员接受 —— 群消息准入必须把发送者当前
+//      Ed25519 钉到已接受状态成员自证（日志 GROUP_ENVELOPE_V2_SENDER_MISMATCH）；朋友层显式
+//      换钥只恢复链路/Hello，不构成群成员身份迁移。
 //   ④ 新身份群主签发下一版 v2（夹具按 buildOwnerGroupState 同形写入 A 的 gsv2/gk/gk-epoch）：
 //      真实 A 进程在 Hello 时把这份封套发布给 B/C/D → 全部 GROUP_STATE_V2_REJECTED
 //      ("candidate issuer key does not match the local creator key")，旧 v1 封套/名册不变。
-//      但同一次 Hello 里 A 以「旧 creator 设备 id」签的 legacy GroupKeyGrant(K212, epoch2) 仍被
-//      B/C/D 接受（gk=K212/gk-epoch=2/K211 退役）——另一条**严格断言**（残余缺口）保留。
+//      同一次 Hello 里 A 以「旧 creator 设备 id」签的 legacy GroupKeyGrant(K212, epoch2) 必须被
+//      B/C/D 拒绝（发送者当前 Ed25519 不等于状态 creator 自证 ⇒ 不换钥/不退役 K211/不写观察槽）。
+//   ⑤ 恢复边界：本轮**未实现**群成员身份迁移/重锚。显式换钥只恢复朋友层；群层面旧 A 无法重签、
+//      新身份签的 v2 被旧成员拒、新身份 legacy grant 也被拒 ⇒ 仍需要恢复原身份密钥/整库备份，
+//      或用新身份重新建群并重新邀请成员；不得把本场景读成「支持身份轮换」。
 async function scenario21() {
   const k1 = ctx.keys.g21k1;
   const k2 = ctx.keys.g21k2;
@@ -5495,14 +5529,15 @@ async function scenario21() {
   const currentEdA = pubFromSecret("ed25519", setting(A, "ed25519_secret"));
   const aMirror = v2Mirror(A, G21, afterReject.A);
   const aAuth = v2Authority(A, G21, afterReject.A);
-  check("21 严格断言（残余缺口 · 不得假报 v2）：A 身份已换（当前 ed25519 ≠ 已接受状态里 me 的自证公钥）；v2Mirror（= db::group_v2_active 的只读镜像，get_group_protection_level 据此报 \"v2\"）判 active 时必须满足 me 自证公钥 == 当前身份公钥。当前 group_v2_active 无本地身份入参、实际仍 active=true ⇒ 会假报 v2（未放宽：保留严格判据）",
-    !aMirror.active || aSelfNow === currentEdA,
-    "active=false 或 me 自证公钥==当前 ed25519（身份不符不得假报 v2）",
+  const aAuthDetail = v2AuthorityDetail(A, G21, afterReject.A);
+  check("21 严格断言（身份感知 · 不得假报 v2）：A 身份已换（当前 ed25519 ≠ 已接受状态里 me 的自证公钥）；v2Mirror（= db::group_v2_active 的只读镜像，get_group_protection_level 据此报 \"v2\"）必须 active=false 且 why 明确含 self proof key != local identity —— 生产侧 group_v2_authority_state 对身份不符返回 Err，get_group_protection_level 带 GROUP_PROTECTION_LEVEL_READ_FAILED 错误码（前端显示未知，既不是 v2 也不是 legacy）",
+    aSelfNow !== currentEdA && !aMirror.active && aMirror.why.some((w) => w.includes("self proof key != local identity")),
+    "active=false 且 why 含 self proof key != local identity（身份不符不得假报 v2）",
     JSON.stringify({ active: aMirror.active, why: aMirror.why, selfProofKey: aSelfNow?.slice(0, 8), currentEd: currentEdA.slice(0, 8), mismatch: aSelfNow !== currentEdA }));
-  check("21 严格断言（残余缺口 · 不得静默保留群主权威）：A 身份已换后，v2Authority（= db::group_v2_authority，signed_state_blocks_non_owner 据此判本机是否 creator）判 true 时必须满足 me 自证公钥 == 当前身份公钥。当前 group_v2_authority_state 不比较本地身份、实际仍 true ⇒ 本机仍被当作旧状态的 creator/owner（未放宽：保留严格判据）",
-    !aAuth || aSelfNow === currentEdA,
-    "authority=false 或 me 自证公钥==当前 ed25519（不得静默保留群主权限）",
-    JSON.stringify({ authority: aAuth, selfProofKey: aSelfNow?.slice(0, 8), currentEd: currentEdA.slice(0, 8), mismatch: aSelfNow !== currentEdA }));
+  check("21 严格断言（身份感知 · 不得静默保留群主权威）：A 身份已换后，v2AuthorityDetail（= db::group_v2_authority_state 的只读镜像）必须 ok=false 且 why 含 local identity key != state self proof；生产侧 signed_state_blocks_non_owner/管理门控调用 group_v2_authority_state 返回 Err（fail closed），A 不再能以旧 creator 设备 id 保留群主管理权；未换身份的 B/C/D 本机自证仍吻合，治理权威保持有效",
+    aSelfNow !== currentEdA && !aAuth && aAuthDetail.why.some((w) => w.includes("local identity key != state self proof")),
+    "authority=false 且 why 含 local identity key != state self proof（不得静默保留群主权限）",
+    JSON.stringify({ authority: aAuth, why: aAuthDetail.why, selfProofKey: aSelfNow?.slice(0, 8), currentEd: currentEdA.slice(0, 8), mismatch: aSelfNow !== currentEdA }));
 
   // ④ 朋友层显式换钥（夹具）：B/C/D 的 friends 里 A 的 x/e 公钥覆盖为新钥 —— 与用户确认后的
   // sync_friend_keys→replace_friend_pubkeys 落库形状一致（IPC 不可进程外驱动）。
@@ -5536,7 +5571,7 @@ async function scenario21() {
     ["B", "C", "D"].every((l) => rejectHelloAfter[l] === 0 && v2attAAfter[l] === newA.ed25519Pub),
     "本轮无 A Hello 拒绝；B/C/D v2att[A].ed25519_pubkey = 新公钥",
     JSON.stringify({ rejectHelloAfter, v2attAAfter: Object.fromEntries(Object.entries(v2attAAfter).map(([k, v]) => [k, v?.slice(0, 8)])), newEd: newA.ed25519Pub.slice(0, 8) }));
-  check("21 显式换钥后对端不得假报 v2：B/C/D 已落库 A 的新 v2att，而已接受状态里 A 的自证仍是旧公钥 ⇒ B/C/D 的 v2Mirror 必须 inactive（v2att mismatch / friend ed25519 anchor conflict），管理权威仍只来自旧签名状态（v2Authority=true）",
+  check("21 显式换钥后对端不得假报 v2：B/C/D 已落库 A 的新 v2att，而已接受状态里 A 的自证仍是旧公钥 ⇒ B/C/D 的 v2Mirror 必须 inactive（v2att mismatch / friend ed25519 anchor conflict）；B/C/D 本机自证与各自当前身份仍吻合，治理权威仍来自旧签名状态（v2Authority=true，未换身份的成员不受群主换钥影响）",
     ["B", "C", "D"].every((l) => {
       const m = v2Mirror(NODES[l], G21, afterRotate[l]);
       return !m.active && m.why.some((w) => w.includes("v2att mismatch") || w.includes("friend ed25519 anchor conflict"))
@@ -5554,10 +5589,17 @@ async function scenario21() {
     "A PREPARE_FAILED(G21) 含 issuer key mismatch；四端 state 仍旧 v1/K211/epoch1/ABCD；无新状态被接受",
     JSON.stringify({ prepareFailed: prepareFailedLines.length, sample: prepareFailedLines[0]?.slice(-170) ?? null, versions: ORDER.map((l) => afterRotate[l].state?.state?.state_version), gk: ["A", "B", "C", "D"].map((l) => afterRotate[l].gk?.slice(0, 6)) }));
   const m21bRowsAfterRotate = Object.fromEntries(["B", "C", "D"].map((l) => [l, rowsOf(NODES[l], m21b.msgId).length]));
-  check("21 严格断言（残余缺口 · 群聊路径绕过 v2 成员公钥绑定）：朋友层显式换钥只恢复链路，不应让已接受 v2 状态里的成员公钥被新身份顶替 —— B/C/D 不得接受 A 用新 ed25519 签发的 m21b（v2_members[A] 仍是旧公钥）；若 B/C/D 落库 m21b，说明群消息接收只认 friends 锚点/静态名册、不校验 v2 自证成员绑定（未放宽：保留严格判据）",
-    ["B", "C", "D"].every((l) => m21bRowsAfterRotate[l] === 0),
-    "B/C/D 的 m21b 行数 = 0（旧 accepted state 仍绑旧成员公钥）",
-    JSON.stringify({ m21bRows: m21bRowsAfterRotate, unread: Object.fromEntries(ORDER.map((l) => [l, [unread0[l], convUnread(NODES[l], G21)]])), out: Object.fromEntries(["B", "C", "D"].map((l) => [l, outboxOf(A, m21b.msgId, ctx.crypto[l].deviceId).map((x) => x.status)])), aLocal: rowsOf(A, m21b.msgId)[0]?.status, sender: (() => { try { return JSON.parse(m21b.wire).envelope.sender_ed25519?.slice(0, 8); } catch { return null; } })() }));
+  const m21bMismatchLogs = Object.fromEntries(["B", "C", "D"].map((l) => [l,
+    readLogLines(NODES[l].log).filter((x) => x.includes("code=GROUP_ENVELOPE_V2_SENDER_MISMATCH") && x.includes(`group=${G21}`) && x.includes(m21b.msgId)).length]));
+  const m21bOutboxAfterRotate = Object.fromEntries(["B", "C", "D"].map((l) => [l, outboxOf(A, m21b.msgId, ctx.crypto[l].deviceId).map((x) => x.status)]));
+  check("21 严格断言（身份感知 · 群聊准入必须绑定 v2 成员公钥）：朋友层显式换钥只恢复链路/Hello，不应让已接受 v2 状态里的成员公钥被新身份顶替 —— B/C/D 必须拒绝 A 用新 ed25519 签发的 m21b（v2_members[A] 仍是旧公钥）：0 行、未读不增、A 的 outbox 仍 pending，且 B/C/D 日志各 ≥1 条 GROUP_ENVELOPE_V2_SENDER_MISMATCH(group=G21, msg=m21b)；m21a 仍四端各 1 行",
+    ["B", "C", "D"].every((l) => m21bRowsAfterRotate[l] === 0
+      && convUnread(NODES[l], G21) === unread0[l]
+      && m21bMismatchLogs[l] >= 1
+      && m21bOutboxAfterRotate[l].length === 1 && m21bOutboxAfterRotate[l][0] === "pending")
+      && ORDER.every((l) => rowsOf(NODES[l], m21a.msgId).length === 1),
+    "B/C/D m21b 行数 = 0、未读不变、A→B/C/D outbox 仍 pending、日志含 GROUP_ENVELOPE_V2_SENDER_MISMATCH ≥1；m21a 仍 1 行",
+    JSON.stringify({ m21bRows: m21bRowsAfterRotate, m21bMismatchLogs, unread: Object.fromEntries(ORDER.map((l) => [l, [unread0[l], convUnread(NODES[l], G21)]])), out: m21bOutboxAfterRotate, aLocal: rowsOf(A, m21b.msgId)[0]?.status, sender: (() => { try { return JSON.parse(m21b.wire).envelope.sender_ed25519?.slice(0, 8); } catch { return null; } })() }));
 
   // ⑤ 新身份群主签发下一版 v2（夹具按 buildOwnerGroupState 同形造出 A 新身份签的 v2/K212/epoch2，
   //    连同 gk/gk-epoch 写入 A 的库；A 真实进程在 Hello 时把这份封套发布给 B/C/D）。
@@ -5600,11 +5642,17 @@ async function scenario21() {
     JSON.stringify({ aVersion: afterNext.A.state?.state?.state_version, aKey: afterNext.A.gk?.slice(0, 6), aProof: aNextV2?.ed25519_pubkey?.slice(0, 8), rejectNextState, versions: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].state?.state?.state_version])), stateKeyEpochs: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].state?.state?.key_epoch])), gks: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].gk?.slice(0, 6)])) }));
   const gkObservedSlot = `gk-observed:${G21.length}:${G21}${A_id}`;
   const gkObserved = Object.fromEntries(["B", "C", "D"].map((l) => [l, setting(NODES[l], gkObservedSlot)]));
-  check("21 严格断言（残余缺口 · 新身份群主仍经 legacy GroupKeyGrant 改群钥）：已接受 v2 状态仍是旧 v1/epoch1/A 旧自证（上一断言），身份已换的 A 不应再以旧 creator 身份推动群钥/epoch——B/C/D 的 gk 应仍为 K211、gk-epoch=1、无 gk-observed 记录、K211 未退役。实际 B/C/D 接受了 A（新身份）签的 legacy GroupKeyGrant（GK 观察槽=[2,sha256(K212)]、gk=K212、gk-epoch=2、K211 退役）：legacy grant 只认 creator=设备 id 字符串、不校验当前身份与 v2 自证绑定（未放宽：保留严格判据）",
+  // 基线/旧身份合法 grant 可能已写过 [1, sha256(K211)]；关键是不得出现 epoch2/K212 观察或 K211 退役。
+  const gkObservedEpoch1 = JSON.stringify([1, sha256Hex(k1b64)]);
+  const gkRejectLogs = Object.fromEntries(["B", "C", "D"].map((l) => [l,
+    readLogLines(NODES[l].log).filter((x) => x.includes("code=GROUP_SYNC_REJECTED") && x.includes(`group=${G21}`) && x.includes(`sender=${A_id}`)).length]));
+  check("21 严格断言（身份感知 · legacy GroupKeyGrant 必须绑定发送者当前 Ed25519 与 v2 状态 creator 自证）：已接受 v2 状态仍是旧 v1/epoch1/A 旧自证，身份已换的 A（设备 id 仍是旧 creator 字符串）不得再推动群钥/epoch —— B/C/D 的 gk 仍为 K211、gk-epoch=1、gk-observed 不得出现 epoch2/K212 记录（仅允许基线旧身份合法的 [1,sha256(K211)] 或空）、K211 未退役、已接受 gsv2 仍逐字旧 v1，且 B/C/D 日志各 ≥1 条 GROUP_SYNC_REJECTED(group=G21, sender=A)（apply_group_key_snapshot 绑定失败整笔拒绝）",
     ["B", "C", "D"].every((l) => afterNext[l].gk === k1b64 && afterNext[l].epoch === 1
-      && gkObserved[l] === null && !retiredMarker(NODES[l], G21, k1)),
-    "B/C/D gk=K211、gk-epoch=1、gk-observed 无记录、K211 未退役（身份已换的 owner 不得再经 legacy grant 换钥）",
-    JSON.stringify({ gks: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].gk?.slice(0, 6)])), epochs: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].epoch])), gkObserved, k1Retired: Object.fromEntries(["B", "C", "D"].map((l) => [l, retiredMarker(NODES[l], G21, k1)])), expectedK2Fingerprint: sha256Hex(k2b64).slice(0, 12) }));
+      && (gkObserved[l] === null || gkObserved[l] === gkObservedEpoch1) && !retiredMarker(NODES[l], G21, k1)
+      && JSON.stringify(afterNext[l].state) === JSON.stringify(base.A.state)
+      && gkRejectLogs[l] >= 1),
+    "B/C/D gk=K211、gk-epoch=1、gk-observed 无 epoch2/K212 记录、K211 未退役、state 仍旧 v1、GROUP_SYNC_REJECTED ≥1（身份已换的 owner 不得再经 legacy grant 换钥）",
+    JSON.stringify({ gks: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].gk?.slice(0, 6)])), epochs: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].epoch])), gkObserved, k1Retired: Object.fromEntries(["B", "C", "D"].map((l) => [l, retiredMarker(NODES[l], G21, k1)])), gkRejectLogs, expectedK2Fingerprint: sha256Hex(k2b64).slice(0, 12) }));
 }
 
 // ── 主入口 ───────────────────────────────────────────────────────────────────
@@ -5735,7 +5783,7 @@ export async function runE2eeV2MultiNode() {
     step("19 单条损坏隔离：19A 仅 mBad→C 的 group_outbox payload 改成非法 JSON → 真实 flush 隔离 + GROUP_OUTBOX_PAYLOAD_CORRUPT 恰 1 条（不重复重试）、同队列 mGood 与 mBad→B/D 照常送达，C 经真实群历史同步拿到同一 msg_id + 迟到 GroupAck 收尾账本、仍恰收一次；19B 仅 gfk:T19bad 损坏 → T19ok 仍四端完成；真实 B 离群轮换成功、T19ok gfk 重封到新钥、坏 gfk 保留、T19bad 接收端 0 行/tf failed+恢复日志；用当前新钥重封坏 gfk 后 T19bad 补投完成、B 清库", async () => {
       await scenario19();
     });
-    step("21 本地设备身份真实更换（停机夹具只换 A 的 x25519_secret/ed25519_secret，device_id/群数据不动）：对端旧锚点拒绝 A 新 Hello、新身份 m21b 不落库；朋友层显式换钥后 A 新 Hello 被接受但群主无法重签（PREPARE_FAILED）、对端 v2 inactive、新身份群主签的 v2 被旧成员以 issuer key mismatch 拒绝；严格断言：A 本机不得假报 v2/不得静默保留群主权威、显式换钥后新身份不得被旧群状态当旧成员接受", async () => {
+    step("21 本地设备身份真实更换（停机夹具只换 A 的 x25519_secret/ed25519_secret，device_id/群数据不动）：对端旧锚点拒绝 A 新 Hello、新身份 m21b 不落库；朋友层显式换钥后 A 新 Hello 被接受但群主无法重签（PREPARE_FAILED）、对端 v2 inactive、新身份群主签的 v2 被旧成员以 issuer key mismatch 拒绝；身份感知严格断言：A 本机不得假报 v2/不得静默保留群主权威、显式换钥后新身份 m21b 仍被拒（0 行/未读不变/GROUP_ENVELOPE_V2_SENDER_MISMATCH）、新身份 legacy GroupKeyGrant 被拒（群钥/epoch/state 不变）；恢复边界：仅朋友层可恢复，群身份迁移/重锚未实现（需恢复旧身份或重建群）", async () => {
       await scenario21();
     });
     if (ONLY) {

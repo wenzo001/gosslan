@@ -9,6 +9,10 @@
 //   留在 handle_message 里时这些前提散在 11 个臂中间，读一处看不到另一处。
 
 async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Message) {
+    // 带 grant 的 GroupKey 已在上方按当前 Hello/好友锚点验签；把同一把已绑定 Ed25519
+    // 传给 `handle_group_key` → `apply_group_key_snapshot`，用于在已有签名 v2 状态时
+    // 把 legacy Grant 的发送者钉到状态成员自证（设备 id 字符串相同不算数）。
+    let mut group_key_sender_ed: Option<String> = None;
     if let Message::GroupKey { from, grant: Some(proof), .. } = &msg {
         if from != peer_id { return; }
         let Some(bytes) = msg.group_key_signing_bytes(proof) else { return };
@@ -24,6 +28,7 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
         if pinned.is_some_and(|key| key != ed) || !crypto::verify_signature(&ed, &bytes, &proof.sig) {
             return;
         }
+        group_key_sender_ed = Some(ed);
     }
     // 这层 match 与原函数里的同一层（臂仍是 8 格缩进 ⇒ 逐字未改）。
     // `_ => {}` 不是吞消息：调用方只在命中本族变体时才把 msg 交进来。
@@ -149,7 +154,20 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
             if from != peer_id {
                 return;
             }
-            handle_group_key(state, group_id, from, to, key, group_name, members, admins, clock, grant).await;
+            handle_group_key(
+                state,
+                group_id,
+                from,
+                group_key_sender_ed,
+                to,
+                key,
+                group_name,
+                members,
+                admins,
+                clock,
+                grant,
+            )
+            .await;
         }
         Message::GroupRename {
             group_id,

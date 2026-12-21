@@ -1049,7 +1049,7 @@ fn legacy_rename_paths_are_gated_by_v2_authority_not_protection_capability() {
     let membership = include_str!("network/transport/group_membership.rs");
     let rename = rust_fn_body(membership, "async fn handle_group_rename(");
     let read_at = rename
-        .find("db::group_v2_authority(&dbc, &group_id)")
+        .find("db::group_v2_authority(&dbc, &group_id, &state.device_id, &me_ed)")
         .expect("handle_group_rename 没有按已接受签名状态判断治理权威 ⇒ 缺群钥/缺证明的群会回退 legacy 或 v2 群仍可被旧帧覆盖");
     let gate_at = rename
         .find("db::legacy_group_rename_allowed(")
@@ -1102,7 +1102,7 @@ fn legacy_rename_paths_are_gated_by_v2_authority_not_protection_capability() {
         .find(snap_authority_reject)
         .expect("apply_group_key_snapshot 没有在函数开头拒绝「有签名权威 + 无 grant」的旧快照 ⇒ 旧端仍可改名册/群名/时钟");
     let snap_read_flat_at = snapshot_flat
-        .find("letv2_authority=group_v2_authority_state(&tx,group_id).map_err(|_|rusqlite::Error::InvalidQuery)?")
+        .find("letv2_authority=group_v2_authority_state(&tx,group_id,receiver_id,receiver_ed25519).map_err(|_|rusqlite::Error::InvalidQuery)?")
         .expect("apply_group_key_snapshot 必须在写任何数据前严格判定治理权威（Err 回滚）");
     let snap_grant_start = snapshot_flat
         .find("ifletSome(proof)=grant{")
@@ -1117,7 +1117,10 @@ fn legacy_rename_paths_are_gated_by_v2_authority_not_protection_capability() {
         "无 grant 的整笔拒绝必须由开头的严格权威判定直接门控，且早于 grant 分支与任何写入（read {snap_read_flat_at} / reject {snap_reject_at} / grant {snap_grant_start} / write {snap_first_write}）"
     );
     assert!(
-        snapshot_flat.matches("group_v2_authority_state(&tx,group_id)").count() == 1,
+        snapshot_flat
+            .matches("group_v2_authority_state(&tx,group_id,receiver_id,receiver_ed25519)")
+            .count()
+            == 1,
         "snapshot 不应再在多处重复按不同条件读治理权威（避免一条路径退回复核旧行为）"
     );
     assert!(
@@ -1135,7 +1138,7 @@ fn legacy_rename_paths_are_gated_by_v2_authority_not_protection_capability() {
         "群名门控必须早于 upsert_group_in_tx（gate {snap_gate_at} / upsert {upsert_at}）：它会给 owner 写 name"
     );
     let snap_read_at = snapshot[..snap_gate_at]
-        .rfind("group_v2_authority_state(&tx, group_id)")
+        .rfind("group_v2_authority_state(&tx, group_id, receiver_id, receiver_ed25519)")
         .expect("apply_group_key_snapshot 必须在 upsert 前按治理权威判群名门控");
     assert!(
         snapshot[snap_read_at..snap_gate_at].contains("map_err")
@@ -1148,7 +1151,7 @@ fn legacy_rename_paths_are_gated_by_v2_authority_not_protection_capability() {
     let gossip = rust_fn_body(db_groups, "pub fn apply_group_gossip_snapshot(");
     let gossip_flat = code_flat(&gossip);
     let gossip_read_at = gossip_flat
-        .find("letv2_authority=group_v2_authority(&tx,group_id).map_err(|_|rusqlite::Error::InvalidQuery)?")
+        .find("letv2_authority=group_v2_authority(&tx,group_id,me,me_ed25519).map_err(|_|rusqlite::Error::InvalidQuery)?")
         .expect("apply_group_gossip_snapshot 必须在写任何数据前严格判定治理权威（Err 回滚）");
     let gossip_reject = "ifv2_authority{returnOk(GroupSnapshotOutcome{applied:false,first_membership});}";
     let gossip_reject_at = gossip_flat
@@ -1268,6 +1271,25 @@ fn v2_group_governance_commands_recheck_owner_only_under_lock() {
         }
     }
 
+    // 另外三条原本只靠 `groups.creator == 本机` 的「仅群主」管理命令（任命/撤销管理员、
+    // 转让群主）也必须走同一身份感知门控：身份已换的旧群主（设备 id 仍是 creator）
+    // 不得保留任命/撤职/转让能力。
+    for sig in [
+        "pub async fn group_appoint_admin(",
+        "pub async fn group_remove_admin(",
+        "pub async fn transfer_group_creator(",
+    ] {
+        let body = rust_fn_body(commands, sig);
+        assert!(
+            body.contains("signed_state_blocks_non_owner("),
+            "{sig} 没有调用 signed_state_blocks_non_owner ⇒ 身份已换的旧群主仍可保留仅群主管理权"
+        );
+        assert!(
+            body.contains("s.identity.ed25519_public_b64()"),
+            "{sig} 没有把当前本地身份公钥传给治理门控"
+        );
+    }
+
     // helper 自己必须用 `group_v2_authority_state` 判断治理权威（读错 Err 向上，而非折成
     // legacy），并要求调用者同时是签名状态的 creator 与持锁重读的本地 creator。
     let helper = rust_fn_body(commands, "pub(crate) fn signed_state_blocks_non_owner(");
@@ -1284,8 +1306,12 @@ fn v2_group_governance_commands_recheck_owner_only_under_lock() {
         "命令层治理权威判定失败必须 Err（fail closed），不得折成 legacy 放行"
     );
     assert!(
-        helper.contains("group_v2_authority_state(conn, group_id)"),
-        "命令层必须按已接受签名状态判断治理权威（不要求当前群钥/对端自证）"
+        helper.contains("group_v2_authority_state(conn, group_id, me, me_ed25519)"),
+        "命令层必须按已接受签名状态 + 当前本地身份自证判断治理权威（不要求当前群钥/对端自证）"
+    );
+    assert!(
+        helper.contains("me_ed25519"),
+        "命令层判权必须把当前本地 Ed25519 身份传给严格状态读取（身份换钥后 fail closed）"
     );
     assert!(
         helper.contains("signed_group_change_allowed("),
@@ -1322,7 +1348,7 @@ fn signed_state_authority_keeps_v2_grant_rules_even_when_protection_incomplete()
     let snapshot = rust_fn_body(db_groups, "pub fn apply_group_key_snapshot(");
     let snapshot_flat = code_flat(&snapshot);
     let early_authority_at = snapshot_flat
-        .find("letv2_authority=group_v2_authority_state(&tx,group_id).map_err(|_|rusqlite::Error::InvalidQuery)?")
+        .find("letv2_authority=group_v2_authority_state(&tx,group_id,receiver_id,receiver_ed25519).map_err(|_|rusqlite::Error::InvalidQuery)?")
         .expect("snapshot 没有在开头严格判定治理权威（读错必须 Err 回滚）");
     let early_reject = "ifauthority_owner.is_some()&&grant.is_none(){returnOk(reject);}";
     let early_reject_at = snapshot_flat
@@ -1361,6 +1387,12 @@ fn signed_state_authority_keeps_v2_grant_rules_even_when_protection_incomplete()
     assert!(
         grant.contains("if authority_owner.is_some() && sender_id != creator.as_str()"),
         "有签名权威时 owner-only 的 sender==creator 限制必须由 authority_owner 守卫（真 legacy 群管理员 grant 不得被死挡）"
+    );
+    assert!(
+        grant.contains("group_v2_sender_allowed(")
+            && grant.contains("sender_ed25519")
+            && grant.contains("receiver_ed25519"),
+        "有签名权威时 legacy GroupKeyGrant 还必须把发送者当前 Ed25519 钉到状态成员自证（设备 id 字符串相同不够）"
     );
     assert!(
         grant.contains("let v2_epoch = authority_epoch;"),
@@ -1415,7 +1447,7 @@ fn legacy_creator_change_and_removal_are_rejected_under_v2_authority() {
     let membership = include_str!("network/transport/group_membership.rs");
     let creator = rust_fn_body(membership, "async fn handle_group_creator_changed(");
     let read_at = creator
-        .find("db::group_v2_authority(&dbc, &group_id)")
+        .find("db::group_v2_authority(&dbc, &group_id, &state.device_id, &me_ed)")
         .expect("handle_group_creator_changed 没有按已接受签名状态判断治理权威 ⇒ 缺群钥/缺证明的 v2 群仍可被旧转让帧改 creator");
     let write_at = creator
         .find("db::set_group_creator(")
@@ -1492,7 +1524,7 @@ fn legacy_creator_change_and_removal_are_rejected_under_v2_authority() {
     // 有签名权威或状态读失败必须留具名码并 return，且门控早于删群/删成员写点。
     let removed = rust_fn_body(membership, "async fn handle_group_member_removed(");
     let removed_gate_at = removed
-        .find("db::group_v2_authority(&dbc, &group_id)")
+        .find("db::group_v2_authority(&dbc, &group_id, &state.device_id, &me_ed)")
         .expect("handle_group_member_removed 没有按已接受签名状态判断治理权威 ⇒ 缺群钥/缺证明的 v2 群仍可被旧移除帧删掉");
     let removed_reject_at = removed
         .find("code=GROUP_LEGACY_REMOVAL_REJECTED")
@@ -1529,6 +1561,97 @@ fn legacy_creator_change_and_removal_are_rejected_under_v2_authority() {
             && !left.contains("GROUP_LEGACY_REMOVAL_REJECTED")
             && !left.contains("GROUP_LEGACY_CREATOR_CHANGE_REJECTED"),
         "handle_group_member_left 不应被 v2 门控阻断（退群通知是群主换钥/发布新状态的入口）"
+    );
+}
+
+/// 已接受 v2 状态存在时，群消息消费前必须把发送者当前 Ed25519 钉到状态成员自证：
+/// `handle_gossip` 在计算 `group_consumable` 时调用 `db::group_v2_sender_allowed(`，并在
+/// `if !group_consumable { return; }` 之前完成；读状态/本地身份失败按不消费处理（fail closed）；
+/// 真 legacy（无 gsv2）由 DB helper 返回合法，旧版静态成员表/好友锚点行为保持不变。
+#[test]
+fn group_message_admission_binds_sender_key_to_v2_state_proof() {
+    let gossip_src = include_str!("network/transport/gossip.rs");
+    let handle = rust_fn_body(gossip_src, "async fn handle_gossip(");
+    let gate_at = handle
+        .find("db::group_v2_sender_allowed(")
+        .expect("handle_gossip 没有校验发送者当前 Ed25519 与已接受 v2 状态成员自证");
+    let identity_gate_at = handle
+        .find("let group_v2_identity_consumable =")
+        .expect("handle_gossip 的发送者身份准入块锚点不见了");
+    let consumable_at = handle
+        .find("let group_consumable =")
+        .expect("handle_gossip 的 group_consumable 锚点不见了");
+    let consume_guard_at = handle
+        .find("if !group_consumable {")
+        .expect("handle_gossip 的消费守卫锚点不见了");
+    assert!(
+        identity_gate_at < gate_at && gate_at < consumable_at && consumable_at < consume_guard_at,
+        "发送者身份绑定必须在 group_consumable 计算内、消费守卫之前（identity {identity_gate_at} / gate {gate_at} / consumable {consumable_at} / guard {consume_guard_at}）"
+    );
+    let gate_window = &handle[identity_gate_at..consumable_at];
+    assert!(
+        gate_window.contains("env.sender_ed25519")
+            && gate_window.contains("state.identity.ed25519_public_b64()"),
+        "发送者身份必须取已通过信任门/验签的 env.sender_ed25519，本地身份取当前 identity"
+    );
+    assert!(
+        handle.contains("GROUP_ENVELOPE_V2_SENDER_MISMATCH")
+            && handle.contains("GROUP_ENVELOPE_V2_IDENTITY_UNVERIFIABLE"),
+        "发送者身份不符/本地身份不可校验必须留具名日志码"
+    );
+    let db_state = include_str!("db/group_state_v2.rs");
+    let helper = rust_fn_body(db_state, "pub fn group_v2_sender_allowed(");
+    assert!(
+        helper.contains("member_ed25519_from_state(&envelope.state, sender_id)")
+            && helper.contains("local_identity_matches_state(&envelope.state, me, me_ed25519)"),
+        "发送者准入必须同时校验本地身份与发送者在状态里的已验签成员自证"
+    );
+    assert!(
+        helper.contains("let Some(envelope) = get_group_state_v2(conn, group_id)? else")
+            && helper.contains("return Ok(true);"),
+        "无已接受 gsv2 状态（真 legacy）必须返回 Ok(true) 保持旧行为"
+    );
+}
+
+/// 重连时的群历史补拉是群消息入库的第二条路径：历史页没有信封上的 Ed25519，必须用本机
+/// 保存的当前 Hello/friend 身份证据（v2att + friends.ed25519）核对该 sender 仍绑在已接受
+/// v2 状态成员自证上；不符的行不落库，本地身份/状态读坏时整页 fail closed。
+#[test]
+fn group_history_page_admission_binds_sender_to_v2_state_proof() {
+    let history = include_str!("network/group_history.rs");
+    let page = rust_fn_body(history, "async fn try_one_page(");
+    let gate_at = page
+        .find("db::group_v2_history_sender_allowed(")
+        .expect("群历史落库前没有校验 sender 当前身份与已接受 v2 状态成员自证");
+    let apply_at = page
+        .find("db::apply_group_history_page(")
+        .expect("群历史落库锚点不见了");
+    assert!(
+        gate_at < apply_at,
+        "历史发送者身份准入必须早于 apply_group_history_page（gate {gate_at} / apply {apply_at}）"
+    );
+    for marker in [
+        "GROUP_HISTORY_V2_SENDER_MISMATCH",
+        "GROUP_HISTORY_V2_IDENTITY_UNVERIFIABLE",
+        "PageAttempt::DbFailure",
+        "state.identity.ed25519_public_b64()",
+    ] {
+        assert!(
+            page.contains(marker),
+            "群历史身份准入缺少锚点 `{marker}`（失败必须留具名码并整页 fail closed）"
+        );
+    }
+    let db_state = include_str!("db/group_state_v2.rs");
+    let helper = rust_fn_body(db_state, "pub fn group_v2_history_sender_allowed(");
+    assert!(
+        helper.contains("get_peer_v2_attestation(conn, sender_id)")
+            && helper.contains("get_friend_pubkeys_checked(conn, sender_id)")
+            && helper.contains("member_ed25519_from_state(&envelope.state, sender_id)"),
+        "历史发送者准入必须同时使用当前 v2att、friend ed25519 证据与状态成员自证"
+    );
+    assert!(
+        helper.contains("Ok(anchors > 0)") || helper.contains("anchors > 0"),
+        "缺失全部当前身份证据必须 fail closed（不得凭 sender_id 放行）"
     );
 }
 
@@ -3196,10 +3319,10 @@ fn group_protection_level_label_reports_legacy_unknown_v2() {
     let blocking = rust_fn_body(groups, "pub(crate) fn group_protection_level_blocking(");
     let flat = code_flat(&blocking);
     let authority_at = flat
-        .find("db::group_v2_authority(conn,group_id).map_err(")
+        .find("db::group_v2_authority(conn,group_id,me,me_ed25519).map_err(")
         .expect("保护级别必须复用 db::group_v2_authority 的严格判定（不能自己读 gsv2，或把读错当成 legacy）");
     let active_at = flat
-        .find("db::group_v2_active(conn,group_id,me).map_err(")
+        .find("db::group_v2_active(conn,group_id,me,me_ed25519).map_err(")
         .expect("保护级别必须复用 db::group_v2_active 的严格实际保护能力判定（缺当前群钥不得报 v2）");
     assert!(
         authority_at < active_at,
@@ -3217,6 +3340,11 @@ fn group_protection_level_label_reports_legacy_unknown_v2() {
     assert!(
         cmd.contains("db.lock()") && cmd.contains("group_protection_level_blocking("),
         "命令体必须持锁走同一个阻塞体（判定逻辑只有一份，测试与命令同源）"
+    );
+    assert!(
+        cmd.contains("s.identity.ed25519_public_b64()")
+            && blocking.contains("me_ed25519"),
+        "命令体必须把当前本地身份公钥传给保护级别判定（身份不符 fail closed，不得假报 v2/legacy）"
     );
     let lib = include_str!("lib.rs");
     assert!(

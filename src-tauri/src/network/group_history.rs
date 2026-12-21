@@ -755,7 +755,7 @@ async fn try_one_page(
     let Some(key) = crate::network::transport::get_group_key(state, group_id).await else {
         return PageAttempt::NoKey;
     };
-    let Some(page) = decode_sealed_page(&key, &body.sealed) else {
+    let Some(mut page) = decode_sealed_page(&key, &body.sealed) else {
         state.logger.warn(
             "group",
             format!("群历史一页解不开 group={group_id} source={source}（一格都不写）"),
@@ -779,6 +779,75 @@ async fn try_one_page(
     let todo_floor = body.todo_high_water;
     let total_seen = body.total;
     let (has_more, next_seq, next_id) = (body.has_more, body.next_seq, body.next_id);
+
+    // 身份准入（已接受 v2 状态存在时）：历史页只有 sender_id，没有实时信封上的 Ed25519；
+    // 用本机保存的当前 Hello/friend 身份证据核对该 sender 仍是状态里已验签自证的那个人。
+    // 发送者当前身份与状态自证不符（例如群主/成员换钥后朋友层已显式换钥）的历史行整行
+    // 不落库，避免重连补拉绕过实时 `handle_gossip` 的同一道身份门。
+    // 本地身份不符 / 状态读坏 / 证据读取失败 ⇒ 整页失败（fail closed，不写任何一行）。
+    let me = state.device_id.clone();
+    let me_ed = state.identity.ed25519_public_b64();
+    let mut history_rejected = 0usize;
+    let mut rejected_senders: Vec<String> = Vec::new();
+    {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keep_items = Vec::with_capacity(page.items.len());
+        for item in page.items {
+            match db::group_v2_history_sender_allowed(&dbc, group_id, &item.sender_id, &me, &me_ed)
+            {
+                Ok(true) => keep_items.push(item),
+                Ok(false) => {
+                    history_rejected += 1;
+                    if !rejected_senders.contains(&item.sender_id) {
+                        rejected_senders.push(item.sender_id.clone());
+                    }
+                }
+                Err(e) => {
+                    state.logger.error(
+                        "group",
+                        format!(
+                            "code=GROUP_HISTORY_V2_IDENTITY_UNVERIFIABLE group={group_id} source={source} sender={} err={e} —— 整页拒绝落库",
+                            item.sender_id
+                        ),
+                    );
+                    return PageAttempt::DbFailure(format!("群身份校验失败：{e}"));
+                }
+            }
+        }
+        page.items = keep_items;
+        let mut keep_files = Vec::with_capacity(page.files.len());
+        for f in page.files {
+            match db::group_v2_history_sender_allowed(&dbc, group_id, &f.sender_id, &me, &me_ed) {
+                Ok(true) => keep_files.push(f),
+                Ok(false) => {
+                    history_rejected += 1;
+                    if !rejected_senders.contains(&f.sender_id) {
+                        rejected_senders.push(f.sender_id.clone());
+                    }
+                }
+                Err(e) => {
+                    state.logger.error(
+                        "group",
+                        format!(
+                            "code=GROUP_HISTORY_V2_IDENTITY_UNVERIFIABLE group={group_id} source={source} sender={} err={e} —— 整页拒绝落库",
+                            f.sender_id
+                        ),
+                    );
+                    return PageAttempt::DbFailure(format!("群身份校验失败：{e}"));
+                }
+            }
+        }
+        page.files = keep_files;
+    }
+    if history_rejected > 0 {
+        state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_HISTORY_V2_SENDER_MISMATCH group={group_id} source={source} rejected={history_rejected} senders=[{}] —— 发送者当前 Hello/好友身份公钥与已接受 v2 状态成员自证不符，相关历史行不落库",
+                rejected_senders.join(",")
+            ),
+        );
+    }
 
     // 落库进阻塞线程池：一页最多 200 行，含去重判定与时钟推进，
     // 而它握的是全仓唯一那把 db 锁 —— 消息收发与所有读库命令都在同一把锁上排队。

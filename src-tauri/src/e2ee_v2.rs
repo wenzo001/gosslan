@@ -173,7 +173,7 @@ pub fn verify_group_state_envelope(env: &GroupStateEnvelopeV2) -> bool {
 /// 在 `state.v2_members` 中找 `member_id` 的唯一一条自签证明并校验其签名。
 ///
 /// 缺失、重复（有歧义）或签名无效一律返回 `None`；不会 panic。
-fn member_ed25519_from_state(state: &GroupStateV2, member_id: &str) -> Option<String> {
+pub fn member_ed25519_from_state(state: &GroupStateV2, member_id: &str) -> Option<String> {
     let mut found: Option<&MemberV2Attestation> = None;
     for attestation in &state.v2_members {
         if attestation.device_id == member_id {

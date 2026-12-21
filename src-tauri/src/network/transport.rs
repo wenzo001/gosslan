@@ -1469,6 +1469,7 @@ async fn handle_group_key(
     state: &Arc<AppState>,
     group_id: String,
     from: String,
+    sender_ed25519: Option<String>,
     to: String,
     key: String,
     group_name: String,
@@ -1560,11 +1561,14 @@ async fn handle_group_key(
     };
     let snapshot = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let me_ed = state.identity.ed25519_public_b64();
         let result = db::apply_group_key_snapshot(
             &dbc,
             &group_id,
             &from,
+            sender_ed25519.as_deref(),
             &state.device_id,
+            &me_ed,
             &display_name,
             &all,
             &admins,
