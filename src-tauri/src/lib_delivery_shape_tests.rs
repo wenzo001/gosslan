@@ -1775,6 +1775,25 @@ fn group_management_authorization_is_checked_before_the_write() {
         let d = b.find(denial).unwrap_or_else(|| panic!("转让群主少了「{denial}」这道闸"));
         assert!(d < w, "「{denial}」必须在写库之前");
     }
+    // 转让群主：签名 v2 转让必须用 `?` 传播失败，且发生在改 creator / commit / 广播之前。
+    // 否则缺成员证明时 sign 静默 Ok(()) 或调用方吞错，都会让 creator 已改而签名状态仍归旧主。
+    let sign = b
+        .find("db::sign_group_transfer_v2(")
+        .expect("转让群主必须先签发 v2 转让（缺失会让有签名状态的群退回静默旧转让）");
+    let set_creator = b.find("db::set_group_creator(").unwrap();
+    let commit = b.find("tx.commit()").expect("转让群主缺少事务提交");
+    let broadcast = b
+        .find("Message::GroupCreatorChanged")
+        .expect("转让群主缺少 GroupCreatorChanged 广播");
+    assert!(
+        sign < set_creator && set_creator < commit && commit < broadcast,
+        "转让顺序必须是 sign_group_transfer_v2 → set_group_creator → commit → 广播"
+    );
+    let sign_line = b[sign..].lines().next().unwrap();
+    assert!(
+        sign_line.trim_end().ends_with("?;"),
+        "sign_group_transfer_v2 的错误必须用 `?` 在 set_group_creator/commit/广播之前传播：{sign_line}"
+    );
 }
 
 /// F-GRP-007：群列表读失败也必须是 `Err`，不许折叠成空列表（与 F-MSG-060 同一条 B1-F7 口径）。

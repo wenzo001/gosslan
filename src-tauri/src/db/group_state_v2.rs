@@ -445,7 +445,14 @@ pub(crate) fn sign_group_transfer_v2(
     if group.creator != me || successor == me || !group.members.iter().any(|m| m == successor) {
         return Err("invalid group transfer".into());
     }
+    // 已接受签名 v2 状态的群必须带完整成员证明才能转让：缺任一当前成员的 v2 自证时
+    // 拒绝并让调用方事务回滚，不能静默退回 legacy（否则 creator 已改、签名状态仍停在旧主，
+    // 新群主无法签发下一版，管理永久卡死）。尚未升级的 legacy 群保留旧的静默回退。
+    let accepted_v2_state = get_group_state_v2(tx, group_id)?;
     let Some((current, _)) = prepare_owner_group_state_v2(tx, group_id, me, identity)? else {
+        if accepted_v2_state.is_some() {
+            return Err("cannot transfer: incomplete v2 member proofs".into());
+        }
         return Ok(());
     };
     let mut next = current.state.clone();

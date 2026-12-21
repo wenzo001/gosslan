@@ -1593,6 +1593,146 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
     assert_eq!(group_key_epoch(&conn, "legacy").unwrap(), 2);
 }
 
+/// 已接受签名 v2 状态后，转让群主必须带齐当前每个成员的 v2 自证：
+/// 缺一份时 `sign_group_transfer_v2` 必须 Err，调用方按 `?` 回滚事务，`groups.creator`
+/// 保持旧群主，已接受的签名状态与转让链都不变；否则会出现「creator 已改、签名状态仍写着
+/// 旧主」的死局（新主签不出下一版、旧主也重发不了）。
+///
+/// 从未接受过 v2 状态的 legacy 群仍允许无自证时的旧版转让；成员证明齐全的 v2 转让照常成功；
+/// 读坏 `gsv2:` 必须报错（fail closed），不能当成「没有签名状态」回落 legacy。
+#[test]
+fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
+    use crate::e2ee_v2::{sign_group_state, sign_member_v2, GroupStateV2, MEMBER_V2_VERSION};
+    let conn = db();
+    let owner = crate::crypto::Identity::generate();
+    let successor = crate::crypto::Identity::generate();
+    let other = crate::crypto::Identity::generate();
+    let members: Vec<String> = ["owner", "successor", "other"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    create_group(&conn, "g", "旧名", "owner", &members).unwrap();
+    add_group_admin(&conn, "g", "successor").unwrap();
+
+    let owner_proof = sign_member_v2(&owner, "owner", MEMBER_V2_VERSION, 0);
+    let successor_proof = sign_member_v2(&successor, "successor", MEMBER_V2_VERSION, 0);
+    let other_proof = sign_member_v2(&other, "other", MEMBER_V2_VERSION, 0);
+    let signed = sign_group_state(
+        &owner,
+        "owner",
+        GroupStateV2 {
+            group_id: "g".into(),
+            state_version: 1,
+            key_epoch: 0,
+            name: "签名群名".into(),
+            creator: "owner".into(),
+            admins: vec!["successor".into()],
+            members: members.clone(),
+            v2_members: vec![owner_proof, successor_proof.clone(), other_proof.clone()],
+            key_wraps: Vec::new(),
+            clock: 10,
+        },
+    );
+    assert_eq!(
+        apply_direct_group_state_v2(&conn, &signed, &[], "owner", &owner, |_| {}),
+        Ok(true)
+    );
+    let accepted_raw = get_setting(&conn, "gsv2:g").unwrap();
+    let creator = || get_group(&conn, "g").unwrap().creator;
+    let stored = || get_group_state_v2(&conn, "g").unwrap().unwrap();
+    let transfer_chain = || group_transfers_v2(&conn, "g").unwrap();
+    // 与命令层相同顺序：签发成功才 set_group_creator + commit；Err 时 `?` 让事务回滚。
+    let transfer = || -> Result<(), String> {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        sign_group_transfer_v2(&tx, "g", "owner", &owner, "successor")?;
+        set_group_creator(&tx, "g", "successor").map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    };
+
+    // ① 当前成员 other 缺 v2 自证（目标 successor 已有）：必须 Err，creator/状态/转让链零变化。
+    set_peer_v2_attestation(&conn, "successor", &successor_proof).unwrap();
+    assert_eq!(
+        transfer().unwrap_err(),
+        "cannot transfer: incomplete v2 member proofs",
+        "缺当前成员 v2 自证时不得静默退回 legacy"
+    );
+    assert_eq!(
+        creator(),
+        "owner",
+        "转让被拒后 groups.creator 必须保持旧群主"
+    );
+    assert_eq!(stored(), signed, "被拒的转让不得改动已接受的签名状态");
+    assert!(transfer_chain().is_empty(), "被拒的转让不得留下转让证明");
+    assert_eq!(
+        get_setting(&conn, "gsv2:g").unwrap(),
+        accepted_raw,
+        "被拒的转让不得回写 gsv2"
+    );
+
+    // ② 目标新群主本人也缺自证：同样拒绝（不能只检查非目标成员）。
+    clear_peer_v2_attestation(&conn, "successor").unwrap();
+    set_peer_v2_attestation(&conn, "other", &other_proof).unwrap();
+    assert_eq!(
+        transfer().unwrap_err(),
+        "cannot transfer: incomplete v2 member proofs"
+    );
+    assert_eq!(creator(), "owner");
+    assert_eq!(stored(), signed);
+    assert!(transfer_chain().is_empty());
+
+    // ③ 读坏 gsv2 必须把严格读取错误传出来，不能当作「没有签名状态」回落 legacy 转让。
+    set_peer_v2_attestation(&conn, "successor", &successor_proof).unwrap();
+    set_setting(&conn, "gsv2:g", "{").unwrap();
+    let err = transfer().unwrap_err();
+    assert!(
+        err.contains("corrupt v2 group state JSON"),
+        "读坏已存 gsv2 必须传播解析错误（fail closed），不得回落 legacy：{err}"
+    );
+    assert_eq!(creator(), "owner", "读坏状态被拒后 creator 不得变化");
+    set_setting(&conn, "gsv2:g", &accepted_raw).unwrap();
+
+    // ④ 成员自证齐全：v2 转让照常成功，签名状态交给新群主且管理员已移除。
+    assert_eq!(transfer(), Ok(()));
+    assert_eq!(creator(), "successor");
+    let after = stored();
+    assert_eq!(after.issuer, "owner", "转让仍由旧群主签发");
+    assert_eq!(after.state.creator, "successor");
+    assert!(after.state.admins.is_empty(), "新群主不应留在管理员名单里");
+    assert!(after.state.state_version > signed.state.state_version);
+    assert_eq!(
+        transfer_chain(),
+        vec![after.clone()],
+        "成功转让应留下本次交接证明"
+    );
+
+    // ⑤ 对照：没有 gsv2 的 legacy 群（成员也没有任何已存自证）仍能走旧版转让。
+    let legacy_members: Vec<String> = ["legacy-owner", "legacy-successor"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    create_group(&conn, "legacy", "旧群", "legacy-owner", &legacy_members).unwrap();
+    let legacy_tx = conn.unchecked_transaction().unwrap();
+    sign_group_transfer_v2(
+        &legacy_tx,
+        "legacy",
+        "legacy-owner",
+        &owner,
+        "legacy-successor",
+    )
+    .expect("无 gsv2 的 legacy 群必须保留旧版转让回退");
+    set_group_creator(&legacy_tx, "legacy", "legacy-successor").unwrap();
+    legacy_tx.commit().unwrap();
+    assert_eq!(
+        get_group(&conn, "legacy").unwrap().creator,
+        "legacy-successor"
+    );
+    assert_eq!(
+        get_group_state_v2(&conn, "legacy"),
+        Ok(None),
+        "缺成员自证的 legacy 转让不得伪造签名状态"
+    );
+}
+
 /// 命令层与存储层共用的纯门控真值表：只有没有已接受签名 v2 状态的群才继续按
 /// legacy manager 放行；v2 状态存在时非群主（管理员/成员）一律拒绝。
 #[test]
