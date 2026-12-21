@@ -10,7 +10,8 @@ ChatGPT 的 Codex Desktop 会话（thread `01a293a1-c777-7892-85cb-a206bddd70b6`
 - `3fe79e9d` — `test: add Plan 7 candidate tests to baselines [plan]`：把 9 个新测试加入 Windows/macOS 基线。
 - `f00b0ee3` — `fix: reject stale owner group key grants [impact]`：接手后修复一个 Critical（见下）。
 - `5752b6df` — `fix: stop legacy rename overwriting signed group state [plan] [impact]`：接手后修复 legacy 改名覆盖已接受签名状态的群名（见下）。
-- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2093 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）。
+- `dd98bb5d` — `fix: enforce owner-only group changes after v2 state [impact]`：有签名状态后，非 owner 的 legacy key grant 与管理员改名/加人/移人命令被拒绝；v2 管理员只保留数据。
+- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2096 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）；基线 2099 条。
 - 本仓库仍是 **active，不能合并/发布/验收为完整 E2EE v2**。没有 merge/push 授权。
 
 **工作目录：** `D:\fwd\code\gosslan-e2ee-v2`；分支 `feat/e2ee-v2-clean`。
@@ -49,12 +50,13 @@ ChatGPT 会话日志里最后一次完整 debug 测试（`plan7-debug7.log`）�
 见 `takeover-review` 报告（可查看 subagent 输出，收件箱/聊天记录）：
 
 1. **旧版 `GroupRename` 可覆盖已接受签名群状态的群名** —— **已修**（`5752b6df`）：`handle_group_rename` 在 `gsv2` 存在或读失败时拒绝并记 `GROUP_LEGACY_RENAME_REJECTED`；`apply_group_key_snapshot` / `apply_group_gossip_snapshot` 在 `gsv2` 存在时不再用旧 `group_name` 改名；新增 2 个 DB 测试 + 1 个守卫测试。**仍需处理**：旧版 `GroupCreatorChanged`、管理员/成员增删、`GroupMemberLeft` 等 legacy 治理路径仍未检查 `gsv2`；`commands/groups.rs::rename_group` 本地直接改名后靠 `publish_group_state_v2`，需确认 v2 群所有 owner 改名都实际发布成功。
-2. **管理员重邀死路**：`group_add_member` 允许 admin，但新 `GroupKeyGrant.creator` 是 owner，重邀离开的前成员时 bootstrap 用 sender 当 creator 且 `proof.creator == sender`；admin ≠ owner 被拒且无确认事件。也已收到签名群钥后 owner 回退旧版、同 key 的 legacy 重邀会 `legacy_invitation_token=None` 并丢弃、无提示。需要统一邀请模型/确认触发，不要靠旧字段碰运气。
+2. **管理员重邀死路** —— **已按产品决定收束**（`dd98bb5d`）：v2 群（`gsv2` 存在）中非 owner 的 `GroupKeyGrant` 被 `apply_group_key_snapshot` 拒绝，`rename_group`/`group_add_member`/`group_remove_member` 在非 owner 时返回既有 owner-only 错误；admin 现在是纯数据，不再承诺 v2 admin 能管理。**仍需**：前端/文案对 v2 管理员权限要改成“仅群主”，owner 回退旧版、same-key legacy 重邀仍需验证/修复。
 3. **普通恶意成员可伪造 `grant.creator=self`**：首次收到普通成员的签名补发时 bootstrap 仍信任 sender 为 creator（无带外锚）。至少记录 TOFU 限制或增加 owner 锚；需补测试/产品说明。
 4. **Legacy signed `GroupKey` 快照可把已退出成员加回**：非 owner 处理退群后，延迟的 owner grant 仍带旧 roster；需要显式移除水位/重邀证明。
 5. **旧 `GroupKeyGrant` 与同 key 场景可回退 roster/observed 等**（复审批准 f00b0ee3 时留的非阻塞 note：`current_key != Some(key)` 门控导致同 key stale grant 仍被接受，但不再回滚 key/epoch；后续需把 epoch floor 同样用于同-key 证明）。
-6. **`session_v2` TCP 草案未端到端验证**；没有全路径防护、兼容策略和 UI。
-7. **protected level UI / 等待群主轮换 / 管理员 v2 禁用/重邀提示** 仍未完整。
+6. **grant-less legacy `GroupKey`/治理帧**：`apply_group_key_snapshot` 的 `grant: None` 路径仍未在有 `gsv2` 时封堵；旧 `GroupCreatorChanged` / `GroupMemberRemoved` / `GroupMemberLeft` 也仍未检查 `gsv2`。当前发送者都会签 grant，但旧客户端或合成帧可改 roster/creator。
+7. **`session_v2` TCP 草案未端到端验证**；没有全路径防护、兼容策略和 UI。
+8. **protected level UI / 等待群主轮换 / 管理员 v2 禁用/重邀提示** 仍未完整；既有 owner-only 错误文案仍写“群主或管理员”，对 v2 有误导。
 
 ChatGPT 会话里 ChatGPT 子代理还报过一些早期 P0/P1（转让链、旧数据离群、Hello 能力持久化等）；6c46f082 与 WIP 中部分已修（详见 ChatGPT 子代理报告并核对当前代码），不要假定已全部解决。
 
