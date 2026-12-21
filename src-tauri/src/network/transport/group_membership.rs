@@ -8,13 +8,15 @@ async fn handle_group_rename(state: &Arc<AppState>, group_id: String, from: Stri
         return;
     }
     let name: String = name.chars().take(MAX_GROUP_NAME_LEN).collect();
-    // 已接受签名 v2 群状态后，旧版 GroupRename 不得再改群名：v2 群的群资料只由群主签名的
-    // GroupStateV2 驱动（管理员/旧端延迟帧都不能把本地群名改回旧值）。读库失败同样拒绝
-    // （fail closed），宁可不改，也不能绕过签名状态。
+    // 只有整群仍完整处于 v2（已接受签名状态与当前群行/群钥一致，且每个当前成员都有可验证
+    // 的 v2 成员自证）时，旧版 GroupRename 才不得再改群名：v2 群的群资料只由群主签名的
+    // GroupStateV2 驱动（管理员/旧端延迟帧都不能把本地群名改回旧值）。混合/降级群按
+    // legacy 处理，旧改名通道连同下面的 manager 检查照常生效。读库/解析失败同样拒绝
+    // （fail closed），宁可不改，也不能绕过仍在生效的签名状态。
     {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        let has_signed_state = match db::get_group_state_v2(&dbc, &group_id) {
-            Ok(stored) => stored.is_some(),
+        let v2_active = match db::group_v2_active(&dbc, &group_id, &state.device_id) {
+            Ok(active) => active,
             Err(e) => {
                 state.logger.warn(
                     "group",
@@ -25,11 +27,11 @@ async fn handle_group_rename(state: &Arc<AppState>, group_id: String, from: Stri
                 return;
             }
         };
-        if !db::legacy_group_rename_allowed(has_signed_state) {
+        if !db::legacy_group_rename_allowed(v2_active) {
             state.logger.warn(
                 "group",
                 format!(
-                    "code=GROUP_LEGACY_RENAME_REJECTED group={group_id} sender={from} reason=signed_state_accepted"
+                    "code=GROUP_LEGACY_RENAME_REJECTED group={group_id} sender={from} reason=v2_active"
                 ),
             );
             return;

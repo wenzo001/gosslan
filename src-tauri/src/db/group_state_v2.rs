@@ -96,6 +96,99 @@ pub fn get_group_state_v2(
     Ok(Some(envelope))
 }
 
+/// 当前群是否完整处于 v2 保护：已接受的签名状态仍与当前群行、群钥 epoch、
+/// 当前成员/管理员名册完全一致，且每个当前成员都能拿出可绑定的 v2 自证。
+///
+/// - 没有已接受状态，或当前群行不存在 ⇒ `Ok(false)`（按 legacy 处理）；
+/// - `gsv2:` 损坏/验签失败、群行/群钥读库失败 ⇒ `Err`（调用方 fail closed）；
+/// - 任一名册字段或 `key_epoch` 不一致、`v2_members` 未精确覆盖当前成员、
+///   任一非本机当前成员缺少可验证的对端自证，或本机不在当前成员里 ⇒ `Ok(false)`。
+///
+/// 本机 `me` 的自证以签名状态里已验签的那一份为准（[`get_group_state_v2`] 已校验
+/// 封套与每条成员自证的签名），不要求另存 `v2att:{me}`；其余当前成员必须同时有
+/// `v2att:{member}`、自证与 Hello 绑定的身份一致，且通过
+/// [`group_proof_matches_binding`]（版本正确、不与好友锚定公钥冲突）。
+pub fn group_v2_active(
+    conn: &rusqlite::Connection,
+    group_id: &str,
+    me: &str,
+) -> Result<bool, String> {
+    let Some(envelope) = get_group_state_v2(conn, group_id)? else {
+        return Ok(false);
+    };
+    let Some(group) = get_group_checked(conn, group_id).map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let state = &envelope.state;
+
+    let mut state_members = state.members.clone();
+    state_members.sort();
+    let mut group_members = group.members.clone();
+    group_members.sort();
+    if state_members != group_members {
+        return Ok(false);
+    }
+
+    let mut state_admins = state.admins.clone();
+    state_admins.sort();
+    let mut group_admins = group.admins.clone();
+    group_admins.sort();
+    if state_admins != group_admins {
+        return Ok(false);
+    }
+
+    if state.creator != group.creator || state.name != group.name {
+        return Ok(false);
+    }
+
+    if state.key_epoch != group_key_epoch(conn, group_id).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+
+    let mut attested = state
+        .v2_members
+        .iter()
+        .map(|a| a.device_id.as_str())
+        .collect::<Vec<_>>();
+    attested.sort_unstable();
+    if attested != state_members.iter().map(String::as_str).collect::<Vec<_>>() {
+        return Ok(false);
+    }
+    if state
+        .v2_members
+        .iter()
+        .any(|a| a.version != crate::e2ee_v2::MEMBER_V2_VERSION)
+    {
+        return Ok(false);
+    }
+    if !state.v2_members.iter().any(|a| a.device_id == me) {
+        return Ok(false);
+    }
+
+    for member in &group.members {
+        if member == me {
+            continue;
+        }
+        let Some(state_proof) = state.v2_members.iter().find(|a| &a.device_id == member) else {
+            return Ok(false);
+        };
+        let Some(peer_proof) = get_peer_v2_attestation(conn, member) else {
+            return Ok(false);
+        };
+        if !crate::e2ee_v2::v2_attestation_matches_identity(
+            &peer_proof,
+            member,
+            &state_proof.ed25519_pubkey,
+        ) {
+            return Ok(false);
+        }
+        if !group_proof_matches_binding(conn, &peer_proof)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// 把一份 v2 群状态写入 settings 键 `gsv2:{group_id}`。
 ///
 /// **调用方必须先校验**（正常入口是 [`accept_group_state_v2`]）：本函数不重复
@@ -448,6 +541,10 @@ pub(crate) fn sign_group_transfer_v2(
     // 已接受签名 v2 状态的群必须带完整成员证明才能转让：缺任一当前成员的 v2 自证时
     // 拒绝并让调用方事务回滚，不能静默退回 legacy（否则 creator 已改、签名状态仍停在旧主，
     // 新群主无法签发下一版，管理永久卡死）。尚未升级的 legacy 群保留旧的静默回退。
+    //
+    // 注意：即使混合/降级群当前已不被 [`group_v2_active`] 判为 v2（例如缺某成员自证），
+    // 只要仍存有已接受的签名状态，这条转让规则就继续拒绝；混合群转让必须补齐所有当前
+    // 成员的 v2 证明。本轮有意不放宽此规则。
     let accepted_v2_state = get_group_state_v2(tx, group_id)?;
     let Some((current, _)) = prepare_owner_group_state_v2(tx, group_id, me, identity)? else {
         if accepted_v2_state.is_some() {
@@ -614,6 +711,169 @@ mod group_state_v2_tests {
         for proof in actors.state().v2_members {
             super::set_peer_v2_attestation(conn, &proof.device_id, &proof).unwrap();
         }
+    }
+
+    /// 真实处于 v2 的群夹具：legacy 群行 + 已接受签名状态 + 一致的群钥 epoch + 全员对端自证。
+    fn active_conn(actors: &GroupActors) -> Connection {
+        let conn = conn_with_legacy_group(actors);
+        let envelope = actors.initial();
+        accept_group_state_v2(&conn, &envelope).unwrap();
+        set_setting(
+            &conn,
+            &format!("gk-epoch:{GROUP}"),
+            &envelope.state.key_epoch.to_string(),
+        )
+        .unwrap();
+        remember_members(&conn, actors);
+        conn
+    }
+
+    #[test]
+    fn group_v2_active_is_true_only_when_state_matches_current_group_epoch_and_proofs() {
+        let actors = GroupActors::generate();
+        let active = active_conn(&actors);
+        assert_eq!(
+            super::group_v2_active(&active, GROUP, MEMBER),
+            Ok(true),
+            "全员自证、名册与 epoch 都一致时必须判为 v2"
+        );
+        // 本机自证只取已验签的签名状态那一份，不要求 v2att:{me} 另存。
+        super::clear_peer_v2_attestation(&active, MEMBER).unwrap();
+        assert_eq!(super::group_v2_active(&active, GROUP, MEMBER), Ok(true));
+        // 不是当前成员的本机在签名状态里没有自证。
+        assert_eq!(super::group_v2_active(&active, GROUP, NEWCOMER), Ok(false));
+
+        // 没有已接受状态：有群行、有全员 v2att 也不是 v2。
+        let mut conn = conn_with_legacy_group(&actors);
+        remember_members(&conn, &actors);
+        assert_eq!(super::group_v2_active(&conn, GROUP, MEMBER), Ok(false));
+        assert_eq!(
+            super::group_v2_active(&conn, "unknown-group", MEMBER),
+            Ok(false)
+        );
+
+        // 状态仍在但当前群行消失：按「当前群不存在」判 false。
+        conn = active_conn(&actors);
+        conn.execute("DELETE FROM groups WHERE id = ?1", [GROUP])
+            .unwrap();
+        assert_eq!(super::group_v2_active(&conn, GROUP, MEMBER), Ok(false));
+
+        // 成员集合不一致（当前群多一人）。
+        let mut mismatch = active_conn(&actors);
+        super::add_group_member(&mismatch, GROUP, NEWCOMER).unwrap();
+        assert_eq!(super::group_v2_active(&mismatch, GROUP, MEMBER), Ok(false));
+
+        // 管理员集合不一致。
+        mismatch = active_conn(&actors);
+        super::remove_group_admin(&mismatch, GROUP, ADMIN_B).unwrap();
+        assert_eq!(super::group_v2_active(&mismatch, GROUP, MEMBER), Ok(false));
+
+        // creator 不一致。
+        mismatch = active_conn(&actors);
+        super::set_group_creator(&mismatch, GROUP, ADMIN_A).unwrap();
+        assert_eq!(super::group_v2_active(&mismatch, GROUP, MEMBER), Ok(false));
+
+        // 群名不一致。
+        mismatch = active_conn(&actors);
+        super::rename_group(&mismatch, GROUP, "Changed").unwrap();
+        assert_eq!(super::group_v2_active(&mismatch, GROUP, MEMBER), Ok(false));
+
+        // 当前群钥 epoch 与签名状态不一致（更新或更旧都算不匹配）。
+        mismatch = active_conn(&actors);
+        set_setting(&mismatch, &format!("gk-epoch:{GROUP}"), "3").unwrap();
+        assert_eq!(super::group_v2_active(&mismatch, GROUP, MEMBER), Ok(false));
+        mismatch = active_conn(&actors);
+        set_setting(&mismatch, &format!("gk-epoch:{GROUP}"), "1").unwrap();
+        assert_eq!(super::group_v2_active(&mismatch, GROUP, MEMBER), Ok(false));
+    }
+
+    #[test]
+    fn group_v2_active_is_false_when_any_peer_proof_is_missing_or_mismatched() {
+        let actors = GroupActors::generate();
+
+        // 缺一份当前成员的对端自证 ⇒ 整群按 legacy 处理。
+        let conn = active_conn(&actors);
+        super::clear_peer_v2_attestation(&conn, ADMIN_A).unwrap();
+        assert_eq!(super::group_v2_active(&conn, GROUP, MEMBER), Ok(false));
+
+        // 缺群主的对端自证同样不行。
+        let conn = active_conn(&actors);
+        super::clear_peer_v2_attestation(&conn, OWNER).unwrap();
+        assert_eq!(super::group_v2_active(&conn, GROUP, MEMBER), Ok(false));
+
+        // 对端自证存在，但 ed25519 与已接受签名状态里的该成员自证不一致。
+        let conn = active_conn(&actors);
+        let wrong_key = sign_member_v2(&Identity::generate(), ADMIN_A, MEMBER_V2_VERSION, 0);
+        super::set_peer_v2_attestation(&conn, ADMIN_A, &wrong_key).unwrap();
+        assert_eq!(super::group_v2_active(&conn, GROUP, MEMBER), Ok(false));
+
+        // 对端自证本身签名无效 ⇒ 不能当成「已证明」。
+        let conn = active_conn(&actors);
+        let mut broken = sign_member_v2(&actors.admin_a, ADMIN_A, MEMBER_V2_VERSION, 0);
+        broken.sig.clear();
+        super::set_peer_v2_attestation(&conn, ADMIN_A, &broken).unwrap();
+        assert_eq!(super::group_v2_active(&conn, GROUP, MEMBER), Ok(false));
+
+        // 对端自证版本不受支持 ⇒ group_proof_matches_binding 为 false。
+        let conn = active_conn(&actors);
+        let wrong_version = sign_member_v2(&actors.admin_a, ADMIN_A, MEMBER_V2_VERSION + 1, 0);
+        super::set_peer_v2_attestation(&conn, ADMIN_A, &wrong_version).unwrap();
+        assert_eq!(super::group_v2_active(&conn, GROUP, MEMBER), Ok(false));
+
+        // 好友锚定的 Ed25519 与对端自证冲突 ⇒ 绑定失败。
+        let conn = active_conn(&actors);
+        let other_friend = Identity::generate();
+        super::add_friend(&conn, ADMIN_A, ADMIN_A, None).unwrap();
+        super::update_friend_pubkeys(
+            &conn,
+            ADMIN_A,
+            Some(&other_friend.x25519_public_b64()),
+            Some(&other_friend.ed25519_public_b64()),
+        )
+        .unwrap();
+        assert_eq!(super::group_v2_active(&conn, GROUP, MEMBER), Ok(false));
+    }
+
+    #[test]
+    fn group_v2_active_propagates_corrupt_state_and_db_errors() {
+        let actors = GroupActors::generate();
+
+        // 损坏的存储 JSON ⇒ Err，不能被折成 legacy(false)。
+        let conn = active_conn(&actors);
+        set_setting(&conn, &format!("gsv2:{GROUP}"), "{not-json").unwrap();
+        assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+
+        // 封套签名被篡改 ⇒ Err（get_group_state_v2 验签失败）。
+        let conn = active_conn(&actors);
+        let mut tampered = actors.initial();
+        tampered.state.name.push_str(" tampered");
+        set_setting(
+            &conn,
+            &format!("gsv2:{GROUP}"),
+            &serde_json::to_string(&tampered).unwrap(),
+        )
+        .unwrap();
+        assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+
+        // 群行读失败 ⇒ Err，不能当作「当前群不存在」回 legacy。
+        let conn = active_conn(&actors);
+        conn.execute_batch("DROP TABLE groups").unwrap();
+        assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+
+        // 群钥 epoch 解析失败 ⇒ Err。
+        let conn = active_conn(&actors);
+        set_setting(&conn, &format!("gk-epoch:{GROUP}"), "not-a-number").unwrap();
+        assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+
+        // 对端绑定读取好友锚点失败 ⇒ Err。
+        let conn = active_conn(&actors);
+        conn.execute_batch("DROP TABLE friends").unwrap();
+        assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+
+        // settings 读失败（连状态都读不出来）⇒ Err。
+        let conn = active_conn(&actors);
+        conn.execute_batch("DROP TABLE settings").unwrap();
+        assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
     }
 
     #[test]

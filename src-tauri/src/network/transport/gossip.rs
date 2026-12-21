@@ -1978,6 +1978,7 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                                 &display_name,
                                 &all,
                                 authoritative_members,
+                                &state.device_id,
                             )
                         };
                         match snapshot {

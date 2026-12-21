@@ -656,6 +656,20 @@ fn stale_owner_group_key_grant_cannot_roll_back_a_signed_v2_key() {
         Ok(true)
     );
     assert_eq!(installed.get(), Some(k3), "签名 v2 状态必须安装 K3");
+    for member in ["owner", "peer"] {
+        let proof = envelope
+            .state
+            .v2_members
+            .iter()
+            .find(|a| a.device_id == member)
+            .unwrap_or_else(|| panic!("missing fixture proof for {member}"));
+        set_peer_v2_attestation(&conn, member, proof).unwrap();
+    }
+    assert_eq!(
+        group_v2_active(&conn, "g", "me"),
+        Ok(true),
+        "补齐对端自证后夹具必须是完整 v2 群，才能验证 e75 旧主 grant 防护在 v2 激活时仍生效"
+    );
     let key = || get_setting(&conn, "gk:g").unwrap();
     let epoch = || group_key_epoch(&conn, "g").unwrap();
     assert_eq!(key(), STANDARD.encode(k3));
@@ -701,6 +715,11 @@ fn stale_owner_group_key_grant_cannot_roll_back_a_signed_v2_key() {
     assert!(send(4, 4, 2));
     assert_eq!(key(), STANDARD.encode([4u8; 32]));
     assert_eq!(epoch(), 4);
+    assert_eq!(
+        group_v2_active(&conn, "g", "me"),
+        Ok(false),
+        "legacy owner grant 把 gk-epoch 推到 4 后已与签名状态 epoch 3 不一致 ⇒ 整群回退 legacy"
+    );
     // 推进后旧 epoch grant 仍被拒绝，密钥与 epoch 保持不变。
     assert!(!send(3, 3, 3));
     assert_eq!(key(), STANDARD.encode([4u8; 32]));
@@ -744,7 +763,7 @@ fn departure_blocks_stale_key_and_roster_but_accepts_owner_reinvite() {
     assert!(!send("owner", 2, None));
     assert!(!send("peer", 2, Some(4)));
     assert!(
-        !apply_group_gossip_snapshot(&conn, "g1", "owner", "owner", "old", &members, true)
+        !apply_group_gossip_snapshot(&conn, "g1", "owner", "owner", "old", &members, true, "me")
             .unwrap()
             .applied
     );
@@ -1025,6 +1044,7 @@ fn admin_group_key_snapshot_cannot_remove_the_owner() {
         "伪造名",
         &["admin".into(), "me".into()],
         true,
+        "me",
     )
     .unwrap();
     assert!(!gossip.applied, "Gossip 权威成员表同样不许管理员移除群主");
@@ -1038,6 +1058,7 @@ fn admin_group_key_snapshot_cannot_remove_the_owner() {
         "伪造名",
         &["admin".into(), "me".into()],
         false,
+        "me",
     )
     .unwrap();
     assert!(
@@ -1078,9 +1099,17 @@ fn admin_group_snapshots_cannot_rename_the_group() {
     assert_eq!(get_group(&conn, "g1").unwrap().name, "旧名");
     assert_eq!(get_setting(&conn, "gk:g1").as_deref(), Some("rotated-key"));
 
-    let gossip =
-        apply_group_gossip_snapshot(&conn, "g1", "admin", "owner", "伪造名", &members, true)
-            .unwrap();
+    let gossip = apply_group_gossip_snapshot(
+        &conn,
+        "g1",
+        "admin",
+        "owner",
+        "伪造名",
+        &members,
+        true,
+        "me",
+    )
+    .unwrap();
     assert!(gossip.applied, "管理员仍可同步群成员快照");
     assert_eq!(get_group(&conn, "g1").unwrap().name, "旧名");
 }
@@ -1149,6 +1178,19 @@ fn legacy_group_key_snapshot_cannot_overwrite_a_signed_group_name() {
         apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |_| {}),
         Ok(true)
     );
+    let owner_proof = envelope
+        .state
+        .v2_members
+        .iter()
+        .find(|a| a.device_id == "owner")
+        .expect("owner proof")
+        .clone();
+    set_peer_v2_attestation(&conn, "owner", &owner_proof).unwrap();
+    assert_eq!(
+        group_v2_active(&conn, "g", "me"),
+        Ok(true),
+        "夹具必须是完整的 v2 群，否则这里验证不到 v2 群名保护"
+    );
     assert_eq!(name("g"), "签名群名");
     assert_eq!(title("g"), "签名群名");
     let valid_state = get_setting(&conn, "gsv2:g").unwrap();
@@ -1212,9 +1254,17 @@ fn legacy_group_key_snapshot_cannot_overwrite_a_signed_group_name() {
     assert_eq!(get_clock(&conn, "group:g"), 11);
 
     // ③b 延迟的 legacy 群消息信封（group_name）走 gossip 快照：成员表同步照常，但不得改名。
-    let gossip =
-        apply_group_gossip_snapshot(&conn, "g", "owner", "owner", "群消息旧名", &members, false)
-            .unwrap();
+    let gossip = apply_group_gossip_snapshot(
+        &conn,
+        "g",
+        "owner",
+        "owner",
+        "群消息旧名",
+        &members,
+        false,
+        "me",
+    )
+    .unwrap();
     assert!(
         gossip.applied,
         "只拦群名覆盖：legacy 群消息快照仍须照常应用"
@@ -1256,26 +1306,27 @@ fn legacy_group_key_snapshot_cannot_overwrite_a_signed_group_name() {
     assert_eq!(title("legacy"), "旧版新名");
 }
 
-/// 旧版改名通道的纯门控真值表：只有尚未接受签名 v2 状态的群才允许 legacy 改名。
+/// 旧版改名通道的纯门控真值表：只有整群不再完整处于 v2（`group_v2_active == false`）时
+/// 才允许 legacy 改名；混合/降级群按 legacy 处理，完整 v2 群必须挡住旧通道。
 #[test]
-fn legacy_group_rename_is_blocked_once_signed_state_is_accepted() {
+fn legacy_group_rename_is_blocked_only_while_v2_is_active() {
     assert!(
         legacy_group_rename_allowed(false),
-        "没有签名 v2 状态的 v1 群必须保持原有 legacy 改名行为"
+        "legacy / 混合 / 降级群必须保持原有 legacy 改名行为"
     );
     assert!(
         !legacy_group_rename_allowed(true),
-        "已接受签名 v2 状态后，legacy 改名必须被拒（否则会与签名群名分叉）"
+        "整群仍完整处于 v2 时，legacy 改名必须被拒（否则会与签名群名分叉）"
     );
 }
 
-/// 已接受签名 v2 状态后，管理员签发的 legacy `GroupKeyGrant` 不得再改群：
+/// 整群仍完整处于 v2 时，管理员签发的 legacy `GroupKeyGrant` 不得再改群：
 /// 即使只重发同一把群钥（原 epoch 检查对同钥重发会放行）、即使发送者仍在本机管理员
 /// 名单里，也不能加成员/改群名。群主本人的 grant 仍正常生效；没有 `gsv2:` 的旧群
 /// 仍保持管理员签发 grant 的 v1 行为。
 ///
 /// 命令层的 `signed_state_blocks_non_owner` 也在这份真实库上一起验：v2 管理员被挡、
-/// 群主放行、本地 creator 与签名状态 creator 分叉时 fail closed、读坏 `gsv2:` 报错。
+/// 群主放行、本地 creator 与签名状态 creator 分叉时按 legacy 回退、读坏 `gsv2:` 报错。
 #[test]
 fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
     use crate::e2ee_v2::{
@@ -1337,6 +1388,14 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
         apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |_| {}),
         Ok(true)
     );
+    for proof in &envelope.state.v2_members {
+        set_peer_v2_attestation(&conn, &proof.device_id, proof).unwrap();
+    }
+    assert_eq!(
+        group_v2_active(&conn, "g", "me"),
+        Ok(true),
+        "夹具必须是完整 v2 群（全员对端证明齐全），否则无法验证 v2 owner-only 门控"
+    );
     let group_name = || get_group(&conn, "g").unwrap().name;
     let conv_title = || -> String {
         conn.query_row(
@@ -1364,7 +1423,7 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
     let clock_before = get_clock(&conn, "group:g");
 
     // ② 命令层门控 helper：v2 群管理员被挡、群主放行；本地 creator 与签名 creator 分叉
-    //    或读坏状态都必须 fail closed。
+    //    ⇒ 状态不再匹配当前群，整群回退 legacy（管理员按旧规则放行）；读坏状态仍 fail closed。
     assert!(
         crate::commands::signed_state_blocks_non_owner(&conn, "g", "admin", "owner").unwrap(),
         "v2 群管理员必须被命令层 owner-only 门控挡住（管理员只是数据）"
@@ -1378,15 +1437,21 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
         "本地 creator 不是调用者时不得放行（即便调用者是签名状态里的群主）"
     );
     set_group_creator(&conn, "g", "admin").unwrap();
+    assert_eq!(
+        group_v2_active(&conn, "g", "me"),
+        Ok(false),
+        "本地 groups.creator 与签名状态 creator 分叉 ⇒ 状态不再匹配当前群，按 legacy 处理"
+    );
     assert!(
-        crate::commands::signed_state_blocks_non_owner(&conn, "g", "admin", "admin").unwrap(),
-        "仅本地 groups.creator 变成调用者、签名状态 creator 仍是别人时必须拒绝"
+        !crate::commands::signed_state_blocks_non_owner(&conn, "g", "admin", "admin").unwrap(),
+        "签名状态已与当前 creator 不一致时必须回退 legacy，由调用方按 is_manager 判定"
     );
     set_group_creator(&conn, "g", "owner").unwrap();
+    assert_eq!(group_v2_active(&conn, "g", "me"), Ok(true));
     set_setting(&conn, "gsv2:g", "{").unwrap();
     assert!(
         crate::commands::signed_state_blocks_non_owner(&conn, "g", "owner", "owner").is_err(),
-        "命令层读到损坏 gsv2 必须 Err（fail closed），不得当成没有签名状态放行"
+        "命令层读到损坏 gsv2 必须 Err（fail closed），不得当成 legacy 放行"
     );
     set_setting(&conn, "gsv2:g", &valid_state).unwrap();
 
@@ -1593,6 +1658,253 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
     assert_eq!(group_key_epoch(&conn, "legacy").unwrap(), 2);
 }
 
+/// 混合/降级群回退 legacy：一旦任一当前成员缺 v2 自证（或状态与当前群/群钥不一致），
+/// 整群按 legacy 处理，旧管理员 grant 与旧改名通道重新可用；但仍完整处于 v2 时，
+/// 管理员 grant / 旧改名通道继续被 owner-only 签名权威挡住。
+#[test]
+fn mixed_group_fallback_allows_admin_grant_and_rename_while_v2_inactive() {
+    use crate::e2ee_v2::{sign_group_state, sign_member_v2, GroupStateV2, MEMBER_V2_VERSION};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let conn = db();
+    let owner = crate::crypto::Identity::generate();
+    let me = crate::crypto::Identity::generate();
+    let admin = crate::crypto::Identity::generate();
+    let peer = crate::crypto::Identity::generate();
+    let members: Vec<String> = ["owner", "me", "admin", "peer"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let admins = vec!["admin".to_string()];
+    create_group(&conn, "g", "旧名", "owner", &members).unwrap();
+    add_group_admin(&conn, "g", "admin").unwrap();
+    conn.execute(
+        "INSERT INTO conversations(id, kind, name, unread, updated_at) VALUES('group:g', 'group', '旧名', 0, 1)",
+        [],
+    )
+    .unwrap();
+
+    // ① 完整 v2 夹具：key_epoch 0 与 gk-epoch 0 一致，全员对端自证落库。
+    set_setting(&conn, "gk-epoch:g", "0").unwrap();
+    let envelope = sign_group_state(
+        &owner,
+        "owner",
+        GroupStateV2 {
+            group_id: "g".into(),
+            state_version: 1,
+            key_epoch: 0,
+            name: "签名群名".into(),
+            creator: "owner".into(),
+            admins: admins.clone(),
+            members: members.clone(),
+            v2_members: vec![
+                sign_member_v2(&owner, "owner", MEMBER_V2_VERSION, 0),
+                sign_member_v2(&me, "me", MEMBER_V2_VERSION, 0),
+                sign_member_v2(&admin, "admin", MEMBER_V2_VERSION, 0),
+                sign_member_v2(&peer, "peer", MEMBER_V2_VERSION, 0),
+            ],
+            key_wraps: Vec::new(),
+            clock: 10,
+        },
+    );
+    assert_eq!(
+        apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |_| {}),
+        Ok(true)
+    );
+    for proof in &envelope.state.v2_members {
+        set_peer_v2_attestation(&conn, &proof.device_id, proof).unwrap();
+    }
+    assert_eq!(
+        group_v2_active(&conn, "g", "me"),
+        Ok(true),
+        "全员自证 + 名册/epoch 一致 ⇒ v2 激活"
+    );
+    let name = || get_group(&conn, "g").unwrap().name;
+    let title = || -> String {
+        conn.query_row(
+            "SELECT name FROM conversations WHERE id = 'group:g'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let has_newcomer = || {
+        get_group(&conn, "g")
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m == "newcomer")
+    };
+    let valid_state = get_setting(&conn, "gsv2:g").unwrap();
+    assert_eq!(name(), "签名群名");
+    assert_eq!(title(), "签名群名");
+    assert_eq!(group_key_epoch(&conn, "g").unwrap(), 0);
+    assert_eq!(get_clock(&conn, "group:g"), 0);
+
+    // ② v2 激活：管理员命令门控被挡、群主放行；旧改名通道与管理员 grant 均不得改群。
+    assert!(
+        crate::commands::signed_state_blocks_non_owner(&conn, "g", "admin", "owner").unwrap(),
+        "v2 激活时管理员必须被 owner-only 门控挡住"
+    );
+    assert!(
+        !crate::commands::signed_state_blocks_non_owner(&conn, "g", "owner", "owner").unwrap(),
+        "v2 群主必须放行"
+    );
+    assert!(!legacy_group_rename_allowed(true));
+    let active_owner_snapshot = apply_group_key_snapshot(
+        &conn,
+        "g",
+        "owner",
+        "me",
+        "旧版回退名",
+        &members,
+        &admins,
+        11,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(active_owner_snapshot.applied);
+    assert_eq!(name(), "签名群名", "v2 激活时 legacy owner 快照不得改群名");
+    assert_eq!(title(), "签名群名");
+    let active_gossip = apply_group_gossip_snapshot(
+        &conn,
+        "g",
+        "owner",
+        "owner",
+        "群消息旧名",
+        &members,
+        false,
+        "me",
+    )
+    .unwrap();
+    assert!(active_gossip.applied);
+    assert_eq!(name(), "签名群名", "v2 激活时群消息信封不得改群名");
+    assert_eq!(title(), "签名群名");
+    let with_newcomer: Vec<String> = ["owner", "me", "admin", "peer", "newcomer"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let admin_grant = crate::protocol::GroupKeyGrant {
+        invitation: 1,
+        key_epoch: 1,
+        creator: "owner".into(),
+        sig: String::new(),
+    };
+    let active_admin_grant = apply_group_key_snapshot(
+        &conn,
+        "g",
+        "admin",
+        "me",
+        "管理员改名",
+        &with_newcomer,
+        &admins,
+        12,
+        true,
+        Some(&STANDARD.encode([1u8; 32])),
+        Some(&admin_grant),
+    )
+    .unwrap();
+    assert!(
+        !active_admin_grant.applied,
+        "v2 激活时管理员 legacy grant 必须被拒绝"
+    );
+    assert!(!has_newcomer());
+    assert_eq!(name(), "签名群名");
+    assert_eq!(get_setting(&conn, "gk:g"), None);
+    assert_eq!(group_key_epoch(&conn, "g").unwrap(), 0);
+    assert_eq!(get_clock(&conn, "group:g"), 11);
+    assert_eq!(get_setting(&conn, "gsv2:g").unwrap(), valid_state);
+
+    // ③ 任一当前成员缺 v2 自证 ⇒ 整群回退 legacy，管理员 grant 恢复旧行为（可加人）。
+    clear_peer_v2_attestation(&conn, "peer").unwrap();
+    assert_eq!(
+        group_v2_active(&conn, "g", "me"),
+        Ok(false),
+        "peer 缺自证 ⇒ 混合/降级群按 legacy 处理"
+    );
+    assert_eq!(name(), "签名群名");
+    assert!(
+        !crate::commands::signed_state_blocks_non_owner(&conn, "g", "admin", "owner").unwrap(),
+        "混合/降级群回退 legacy：管理员不再被 v2 owner-only 门控挡住"
+    );
+    assert!(legacy_group_rename_allowed(false));
+    let legacy_admin_grant = apply_group_key_snapshot(
+        &conn,
+        "g",
+        "admin",
+        "me",
+        "管理员改名",
+        &with_newcomer,
+        &admins,
+        13,
+        true,
+        Some(&STANDARD.encode([1u8; 32])),
+        Some(&admin_grant),
+    )
+    .unwrap();
+    assert!(
+        legacy_admin_grant.applied,
+        "混合/降级群的 legacy 管理员 grant 必须恢复可用"
+    );
+    assert!(has_newcomer(), "legacy 管理员 grant 应能按旧规则加人");
+    assert_eq!(name(), "签名群名", "legacy 管理员仍不能改群名");
+    assert_eq!(
+        get_setting(&conn, "gk:g").unwrap(),
+        STANDARD.encode([1u8; 32])
+    );
+    assert_eq!(group_key_epoch(&conn, "g").unwrap(), 1);
+    assert_eq!(get_clock(&conn, "group:g"), 13);
+
+    // ④ 混合群旧主群钥快照（同钥重发）恢复旧改名；gossip 信封的群名同样恢复生效。
+    let current_members = get_group(&conn, "g").unwrap().members;
+    let owner_grant = crate::protocol::GroupKeyGrant {
+        invitation: 2,
+        key_epoch: 1,
+        creator: "owner".into(),
+        sig: String::new(),
+    };
+    let legacy_owner_snapshot = apply_group_key_snapshot(
+        &conn,
+        "g",
+        "owner",
+        "me",
+        "旧版回退名",
+        &current_members,
+        &admins,
+        14,
+        true,
+        Some(&STANDARD.encode([1u8; 32])),
+        Some(&owner_grant),
+    )
+    .unwrap();
+    assert!(
+        legacy_owner_snapshot.applied,
+        "混合/降级群必须恢复旧主 legacy 改名通道"
+    );
+    assert_eq!(name(), "旧版回退名");
+    assert_eq!(title(), "旧版回退名");
+    let legacy_gossip = apply_group_gossip_snapshot(
+        &conn,
+        "g",
+        "owner",
+        "owner",
+        "群消息旧名",
+        &current_members,
+        false,
+        "me",
+    )
+    .unwrap();
+    assert!(legacy_gossip.applied);
+    assert_eq!(
+        name(),
+        "群消息旧名",
+        "混合/降级群必须恢复旧主群消息信封改名"
+    );
+    // legacy gossip 快照历来只经 `upsert_group_in_tx` 写 `groups.name`，不同步会话标题。
+    assert_eq!(title(), "旧版回退名");
+}
+
 /// 已接受签名 v2 状态后，转让群主必须带齐当前每个成员的 v2 自证：
 /// 缺一份时 `sign_group_transfer_v2` 必须 Err，调用方按 `?` 回滚事务，`groups.creator`
 /// 保持旧群主，已接受的签名状态与转让链都不变；否则会出现「creator 已改、签名状态仍写着
@@ -1600,6 +1912,9 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
 ///
 /// 从未接受过 v2 状态的 legacy 群仍允许无自证时的旧版转让；成员证明齐全的 v2 转让照常成功；
 /// 读坏 `gsv2:` 必须报错（fail closed），不能当成「没有签名状态」回落 legacy。
+///
+/// 注意：即使混合/降级群（缺自证或 epoch 不匹配）当前已按 legacy 处理，只要仍有已接受的
+/// 签名状态，转让就仍要求补齐所有当前成员的证明；本轮有意不放宽此规则。
 #[test]
 fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
     use crate::e2ee_v2::{sign_group_state, sign_member_v2, GroupStateV2, MEMBER_V2_VERSION};
@@ -1637,6 +1952,7 @@ fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
         apply_direct_group_state_v2(&conn, &signed, &[], "owner", &owner, |_| {}),
         Ok(true)
     );
+    set_setting(&conn, "gk-epoch:g", "0").unwrap();
     let accepted_raw = get_setting(&conn, "gsv2:g").unwrap();
     let creator = || get_group(&conn, "g").unwrap().creator;
     let stored = || get_group_state_v2(&conn, "g").unwrap().unwrap();
@@ -1651,6 +1967,11 @@ fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
 
     // ① 当前成员 other 缺 v2 自证（目标 successor 已有）：必须 Err，creator/状态/转让链零变化。
     set_peer_v2_attestation(&conn, "successor", &successor_proof).unwrap();
+    assert_eq!(
+        group_v2_active(&conn, "g", "owner"),
+        Ok(false),
+        "other 缺自证 ⇒ 整群当前按 legacy 处理"
+    );
     assert_eq!(
         transfer().unwrap_err(),
         "cannot transfer: incomplete v2 member proofs",
@@ -1672,6 +1993,7 @@ fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
     // ② 目标新群主本人也缺自证：同样拒绝（不能只检查非目标成员）。
     clear_peer_v2_attestation(&conn, "successor").unwrap();
     set_peer_v2_attestation(&conn, "other", &other_proof).unwrap();
+    assert_eq!(group_v2_active(&conn, "g", "owner"), Ok(false));
     assert_eq!(
         transfer().unwrap_err(),
         "cannot transfer: incomplete v2 member proofs"
@@ -1692,8 +2014,14 @@ fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
     set_setting(&conn, "gsv2:g", &accepted_raw).unwrap();
 
     // ④ 成员自证齐全：v2 转让照常成功，签名状态交给新群主且管理员已移除。
+    assert_eq!(
+        group_v2_active(&conn, "g", "owner"),
+        Ok(true),
+        "补齐所有当前成员自证且名册/epoch 一致后才重新成为完整 v2 群"
+    );
     assert_eq!(transfer(), Ok(()));
     assert_eq!(creator(), "successor");
+    assert_eq!(group_v2_active(&conn, "g", "owner"), Ok(true));
     let after = stored();
     assert_eq!(after.issuer, "owner", "转让仍由旧群主签发");
     assert_eq!(after.state.creator, "successor");
@@ -1733,13 +2061,13 @@ fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
     );
 }
 
-/// 命令层与存储层共用的纯门控真值表：只有没有已接受签名 v2 状态的群才继续按
-/// legacy manager 放行；v2 状态存在时非群主（管理员/成员）一律拒绝。
+/// 命令层与存储层共用的纯门控真值表：只有整群不再完整处于 v2 时才继续按
+/// legacy manager 放行；v2 激活时非群主（管理员/成员）一律拒绝。
 #[test]
-fn signed_group_change_is_owner_only_once_v2_state_is_accepted() {
+fn signed_group_change_is_owner_only_while_v2_is_active() {
     assert!(
         signed_group_change_allowed(false, false),
-        "v1 群没有 gsv2：管理员仍按既有 manager 权限放行"
+        "legacy / 混合 / 降级群：管理员仍按既有 manager 权限放行"
     );
     assert!(signed_group_change_allowed(false, true));
     assert!(
@@ -1756,9 +2084,10 @@ fn signed_group_change_is_owner_only_once_v2_state_is_accepted() {
 fn gossip_first_membership_keeps_the_declared_creator() {
     let conn = db();
     let members = vec!["owner".to_string(), "me".to_string(), "member".to_string()];
-    let outcome =
-        apply_group_gossip_snapshot(&conn, "g1", "member", "owner", "群名", &members, false)
-            .unwrap();
+    let outcome = apply_group_gossip_snapshot(
+        &conn, "g1", "member", "owner", "群名", &members, false, "me",
+    )
+    .unwrap();
     assert!(outcome.applied);
     let group = get_group(&conn, "g1").unwrap();
     assert_eq!(group.creator, "owner");
@@ -1789,6 +2118,7 @@ fn gossip_non_manager_cannot_grow_a_known_groups_member_list() {
             "stranger".into(),
         ],
         false,
+        "me",
     )
     .unwrap();
     assert!(outcome.applied, "合法 Gossip 消息仍要继续处理");
@@ -1813,10 +2143,10 @@ fn gossip_group_snapshot_is_atomic_for_members_and_group_row() {
     )
     .unwrap();
     let members = vec!["owner".to_string(), "me".to_string()];
-    assert!(
-        apply_group_gossip_snapshot(&conn, "g1", "owner", "owner", "群名", &members, true,)
-            .is_err()
-    );
+    assert!(apply_group_gossip_snapshot(
+        &conn, "g1", "owner", "owner", "群名", &members, true, "me"
+    )
+    .is_err());
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM groups"), 0);
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM group_members"), 0);
 }

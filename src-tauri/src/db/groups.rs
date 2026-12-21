@@ -157,25 +157,28 @@ pub(crate) fn rename_group_in_tx(conn: &Connection, id: &str, name: &str) -> Res
     Ok(())
 }
 
-/// 已接受签名 v2 群状态后，旧版改名通道（`GroupRename` 帧、legacy `GroupKey` 快照、
+/// 整群仍完整处于 v2 时，旧版改名通道（`GroupRename` 帧、legacy `GroupKey` 快照、
 /// legacy 群消息信封里的 `group_name`）是否还允许覆盖群名。
 ///
-/// 签名状态是 v2 群群资料的唯一权威：一旦本群已有 `gsv2:` 状态，旧通道不得再把
-/// `groups.name` / 会话标题改回不同值。读库失败由调用方按 fail closed 处理
-/// （直接拒绝/回滚），不得折成 `false` 后当成「没有签名状态」放行。
-pub(crate) fn legacy_group_rename_allowed(has_signed_state: bool) -> bool {
-    !has_signed_state
+/// 只有 [`group_v2_active`] 为真（已接受签名状态仍与当前群行/群钥一致，且全员都有
+/// 可验证 v2 自证）时，签名状态才是群资料的唯一权威、旧通道不得改回不同值。混合/降级群
+/// 按 legacy 处理，旧通道照常可改名。传入的是「v2 是否仍激活」，不是「是否曾存在
+/// `gsv2:` 状态」；读库/解析失败由调用方按 fail closed 处理（直接拒绝/回滚），不得折成
+/// `false` 后当成「legacy」放行。
+pub(crate) fn legacy_group_rename_allowed(v2_active: bool) -> bool {
+    !v2_active
 }
 
-/// 已接受签名 v2 群状态后，群治理（改名 / 成员增删 / 管理员任免）只允许群主本人发起；
-/// 管理员在 v2 群里只是数据，不再拥有管理权。没有签名状态的 v1 群保持既有
-/// 「群主或管理员」权限（由调用方继续按 `is_manager` 判定）。
+/// 整群仍完整处于 v2 时，群治理（改名 / 成员增删 / 管理员任免）只允许群主本人发起；
+/// 管理员在 v2 群里只是数据，不再拥有管理权。混合/降级群与没有签名状态的 v1 群保持
+/// 既有「群主或管理员」权限（由调用方继续按 `is_manager` 判定）。
 ///
-/// `has_signed_state` 必须来自严格读取（读库/解析失败按 fail closed 拒绝，不得折成
-/// `false`）；`local_is_creator` 必须同时满足本地 `groups.creator` 与已接受状态的
-/// `state.creator`（只认本地旧行会放过被 legacy 转让帧改出来的假群主）。
-pub(crate) fn signed_group_change_allowed(has_signed_state: bool, local_is_creator: bool) -> bool {
-    !has_signed_state || local_is_creator
+/// `v2_active` 必须来自严格读取（[`group_v2_active`]：读库/解析失败按 fail closed
+/// 拒绝，不得折成 `false`）；`local_is_creator` 必须同时满足本地 `groups.creator`
+/// 与已接受状态的 `state.creator`（`group_v2_active` 已要求两者相等，调用方还要确认
+/// `groups.creator` 是持锁重读到的当前值）。
+pub(crate) fn signed_group_change_allowed(v2_active: bool, local_is_creator: bool) -> bool {
+    !v2_active || local_is_creator
 }
 
 /// 转让群主：把群创建者改为 `creator`（调用方负责校验权限与成员资格）。
@@ -611,37 +614,40 @@ pub fn apply_group_key_snapshot(
     let left = departed_owner(&tx, group_id)?;
     let current_key = get_setting_checked(&tx, &format!("gk:{group_id}"))?;
     let mut confirm = false;
+    let mut v2_active = None;
     if let Some(proof) = grant {
         let Some(key) = group_key_b64 else { return Ok(reject) };
         let creator = known.as_ref().map_or(sender_id, |g| g.creator.as_str());
         if proof.creator != creator || proof.key_epoch == 0 || Some(proof.invitation) < seen {
             return Ok(reject);
         }
-        // 已接受签名 v2 状态后，legacy signed GroupKeyGrant 只认群主本人签发：管理员即使
-        // 仍在本机管理员名单里、即使只是重发同一把群钥（原 epoch 检查对同钥重发会放行），
-        // 也不得再借快照改成员名册/管理员/群名或安装密钥。严格读 `gsv2:`：读库/解析失败
-        // 直接让事务报错回滚（fail closed），不得当成「没有签名状态」。无签名状态的 v1 群
-        // 保持原有 manager grant 行为。
-        let signed_state = get_group_state_v2(&tx, group_id)
+        // 只有整群仍完整处于 v2（名册/群钥/全员证明都与已接受状态一致）时，legacy signed
+        // GroupKeyGrant 才只认群主本人签发：管理员即使仍在本机管理员名单里、即使只是重发
+        // 同一把群钥（原 epoch 检查对同钥重发会放行），也不得再借快照改成员名册/管理员/
+        // 群名或安装密钥。任一当前成员缺证明，或签名状态已与当前群/群钥不一致 ⇒ 整群
+        // 回退 legacy，管理员 grant 按旧规则照常生效。严格读取 `gsv2:`：读库/解析失败
+        // 直接让事务报错回滚（fail closed），不得当成 legacy 放行。
+        let active = group_v2_active(&tx, group_id, receiver_id)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let sender_is_creator = sender_id == creator
-            && signed_state
-                .as_ref()
-                .map_or(true, |envelope| envelope.state.creator == creator);
-        if !signed_group_change_allowed(signed_state.is_some(), sender_is_creator) {
+        v2_active = Some(active);
+        // v2 激活时 `group_v2_active` 已要求 `state.creator == groups.creator == creator`，
+        // 所以 `sender_id == creator` 与原先「本地 creator 且签名 creator 都是发送者」等价。
+        if active && sender_id != creator {
             return Ok(reject);
         }
         // 所有发送者（含群主）共用同一套 epoch/key 连续性规则：已安装密钥的
-        // legacy `gk-epoch` 与已接受的签名 v2 状态 epoch 共同构成水位。旧 epoch
+        // legacy `gk-epoch` 与（仅 v2 激活时的）签名状态 epoch 共同构成水位。旧 epoch
         // 的迟到 grant 或同 epoch 换钥都拒绝；首次 grant（尚未有当前密钥）与同钥重发仍放行。
         let legacy_epoch = group_key_epoch(&tx, group_id)?;
-        let v2_epoch = signed_state.map_or(0, |e| e.state.key_epoch);
+        // v2 激活时 `group_v2_active` 已要求 `state.key_epoch == legacy_epoch`，故签名水位
+        // 就是 legacy_epoch；未激活（混合/降级）时不得再按签名状态 epoch 抬高水位。
+        let v2_epoch = if active { legacy_epoch } else { 0 };
         let current_epoch = legacy_epoch.max(v2_epoch);
         if current_key.as_deref() != Some(key)
             && (proof.key_epoch < current_epoch
                 || (proof.key_epoch == current_epoch && current_key.is_some())
-                // 非群主保留既有更严格限制：v2 状态已存在或其 epoch 不够新时，
-                // legacy grant 不得换钥（避免绕开群主签名的 v2 状态）。
+                // 非群主保留既有更严格限制：v2 激活时 legacy grant 不得换钥；
+                // 混合/降级群回退 legacy 后，epoch 仍须严格新于已安装的 legacy 水位。
                 || (creator != sender_id && (proof.key_epoch <= legacy_epoch || v2_epoch > 0)))
         {
             return Ok(reject);
@@ -695,23 +701,25 @@ pub fn apply_group_key_snapshot(
     let is_owner = known
         .as_ref()
         .map_or(true, |group| group.creator == sender_id);
-    // 已接受签名 v2 状态后，legacy GroupKey 快照不得再改群名。注意 `upsert_group_in_tx`
-    // 对 owner 也会写 name（`groups.creator = excluded.creator`），所以必须在 upsert 之前
-    // 就决定要写入的群名，不能只在后面跳过 `rename_group_in_tx`。
-    // 读库/解析失败直接让事务报错回滚（fail closed），不得当成没有签名状态。
-    let signed_state = if got_group_name && is_owner {
-        get_group_state_v2(&tx, group_id).map_err(|_| rusqlite::Error::InvalidQuery)?
-    } else {
-        None
+    // 只有整群仍完整处于 v2 时，legacy GroupKey 快照才不得改群名；混合/降级群回退 legacy，
+    // 旧群主快照仍可改名。注意 `upsert_group_in_tx` 对 owner 也会写 name（`groups.creator =
+    // excluded.creator`），所以必须在 upsert 之前就决定要写入的群名，不能只在后面跳过
+    // `rename_group_in_tx`。读库/解析失败直接让事务报错回滚（fail closed），不得当成 legacy。
+    let v2_active = match v2_active {
+        Some(active) => active,
+        None if got_group_name && is_owner => {
+            group_v2_active(&tx, group_id, receiver_id)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?
+        }
+        None => false,
     };
-    let allow_legacy_name = legacy_group_rename_allowed(signed_state.is_some());
+    let allow_legacy_name = legacy_group_rename_allowed(v2_active);
     let snapshot_name = if allow_legacy_name {
         display_name
     } else {
         known
             .as_ref()
             .map(|group| group.name.as_str())
-            .or_else(|| signed_state.as_ref().map(|envelope| envelope.state.name.as_str()))
             .unwrap_or(display_name)
     };
     upsert_group_in_tx(&tx, group_id, snapshot_name, sender_id, members)?;
@@ -737,6 +745,7 @@ pub fn apply_group_key_snapshot(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_group_gossip_snapshot(
     conn: &Connection,
     group_id: &str,
@@ -745,6 +754,7 @@ pub fn apply_group_gossip_snapshot(
     display_name: &str,
     members: &[String],
     authoritative_members: bool,
+    me: &str,
 ) -> Result<GroupSnapshotOutcome> {
     let tx = conn.unchecked_transaction()?;
     let known = get_group_checked(&tx, group_id)?;
@@ -779,24 +789,24 @@ pub fn apply_group_gossip_snapshot(
         .map_or(sender_id == declared_creator, |group| {
             group.creator == sender_id
         });
-    // 与 legacy GroupKey 快照同一口径：已有签名 v2 状态时，群消息信封里的 `group_name`
-    // 也不能借 `upsert_group_in_tx`（对 owner 会写 name）覆盖签名群名。只改群名来源，
-    // 成员表/创建者逻辑保持原样；名字本来就没变时不读库，避免每条群消息都验一遍状态。
+    // 与 legacy GroupKey 快照同一口径：只有整群仍完整处于 v2 时，群消息信封里的
+    // `group_name` 才不能借 `upsert_group_in_tx`（对 owner 会写 name）覆盖签名群名；
+    // 混合/降级群回退 legacy，旧群主消息仍可改名。只改群名来源，成员表/创建者逻辑保持
+    // 原样；名字本来就没变时不读库，避免每条群消息都验一遍状态。
     let name_would_change = is_owner
         && known
             .as_ref()
             .map_or(true, |group| group.name != display_name);
-    let signed_state = if name_would_change {
-        get_group_state_v2(&tx, group_id).map_err(|_| rusqlite::Error::InvalidQuery)?
+    let v2_active = if name_would_change {
+        group_v2_active(&tx, group_id, me).map_err(|_| rusqlite::Error::InvalidQuery)?
     } else {
-        None
+        false
     };
-    let allow_legacy_name = legacy_group_rename_allowed(signed_state.is_some());
+    let allow_legacy_name = legacy_group_rename_allowed(v2_active);
     let effective_name = known
         .as_ref()
         .filter(|_| !is_owner || !allow_legacy_name)
         .map(|group| group.name.as_str())
-        .or_else(|| signed_state.as_ref().map(|envelope| envelope.state.name.as_str()))
         .unwrap_or(display_name);
     let effective_creator = if known.is_some() && !is_owner {
         sender_id

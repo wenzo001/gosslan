@@ -278,30 +278,25 @@ pub async fn get_group_reads_batch(
         .map_err(|e| format!("群已读名单读取被线程池中断: {e}"))?
 }
 
-/// 持锁复核 v2 群治理授权（改名 / 加人 / 移人）：已接受签名 v2 状态存在时只允许群主
-/// 本人，管理员只是数据；无签名状态返回 `Ok(false)`，由调用方继续走既有 v1
-/// `is_manager` 判定。严格读 `gsv2:{group_id}`——读库/解析失败直接 `Err`（fail closed），
-/// 不得折成「没有签名状态」放行。
+/// 持锁复核 v2 群治理授权（改名 / 加人 / 移人）：只有整群仍完整处于 v2
+/// （[`db::group_v2_active`]：已接受签名状态仍与当前群行/群钥一致，且每个当前成员都有
+/// 可验证 v2 自证）时才只允许群主本人，管理员只是数据；返回 `Ok(false)` 表示本群当前
+/// 按 legacy 处理，由调用方继续走既有 `is_manager` 判定。严格读取——读库/解析失败直接
+/// `Err`（fail closed），不得折成 legacy 放行。
 ///
 /// `current_creator` 必须是调用方在持有 DB 锁后重读到的 `groups.creator`，不能拿初读的
-/// 旧值；同时要求它等于已接受签名状态的 `state.creator`，否则本地行被 legacy 转让帧
-/// 改出来的「假群主」也能通过。
+/// 旧值；v2 激活时 `group_v2_active` 已要求它与签名状态的 `state.creator` 一致，这里再
+/// 要求它就是 `me`（避免本地行被 legacy 转让帧改出来的「假群主」绕过）。
 pub(crate) fn signed_state_blocks_non_owner(
     conn: &rusqlite::Connection,
     group_id: &str,
     me: &str,
     current_creator: &str,
 ) -> Result<bool, String> {
-    let signed = db::get_group_state_v2(conn, group_id)
+    let v2_active = db::group_v2_active(conn, group_id, me)
         .map_err(|e| format!("群状态读取失败：{e}"))?;
-    let local_is_creator = me == current_creator
-        && signed
-            .as_ref()
-            .map_or(true, |envelope| envelope.state.creator == me);
-    Ok(!db::signed_group_change_allowed(
-        signed.is_some(),
-        local_is_creator,
-    ))
+    let local_is_creator = me == current_creator;
+    Ok(!db::signed_group_change_allowed(v2_active, local_is_creator))
 }
 
 /// 重命名群：仅创建者可操作。本地改名 + 同步会话标题后，广播给全部成员。
