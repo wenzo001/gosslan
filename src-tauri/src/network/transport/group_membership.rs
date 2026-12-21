@@ -8,15 +8,16 @@ async fn handle_group_rename(state: &Arc<AppState>, group_id: String, from: Stri
         return;
     }
     let name: String = name.chars().take(MAX_GROUP_NAME_LEN).collect();
-    // 只有整群仍完整处于 v2（已接受签名状态与当前群行/群钥一致，且每个当前成员都有可验证
-    // 的 v2 成员自证）时，旧版 GroupRename 才不得再改群名：v2 群的群资料只由群主签名的
-    // GroupStateV2 驱动（管理员/旧端延迟帧都不能把本地群名改回旧值）。混合/降级群按
-    // legacy 处理，旧改名通道连同下面的 manager 检查照常生效。读库/解析失败同样拒绝
-    // （fail closed），宁可不改，也不能绕过仍在生效的签名状态。
+    // 只要已接受签名 v2 状态存在（治理权威），旧版 GroupRename 就不得再改群名：v2 群的
+    // 群资料只由群主签名的 GroupStateV2 驱动（管理员/旧端延迟帧都不能把本地群名改回旧值）。
+    // 管理权威与实际保护能力解耦：缺当前群钥、缺对端自证或名册/群名漂移都不回退 legacy，
+    // 旧管理员不得借保护能力不完整夺权。只有从未接受签名状态的真 legacy 群才沿用旧改名通道
+    // 与下面的 manager 检查。读库/解析/验签失败同样拒绝（fail closed），宁可不改，也不能
+    // 绕过仍在生效的签名状态。
     {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        let v2_active = match db::group_v2_active(&dbc, &group_id, &state.device_id) {
-            Ok(active) => active,
+        let v2_authority = match db::group_v2_authority(&dbc, &group_id) {
+            Ok(authority) => authority,
             Err(e) => {
                 state.logger.warn(
                     "group",
@@ -27,11 +28,11 @@ async fn handle_group_rename(state: &Arc<AppState>, group_id: String, from: Stri
                 return;
             }
         };
-        if !db::legacy_group_rename_allowed(v2_active) {
+        if !db::legacy_group_rename_allowed(v2_authority) {
             state.logger.warn(
                 "group",
                 format!(
-                    "code=GROUP_LEGACY_RENAME_REJECTED group={group_id} sender={from} reason=v2_active"
+                    "code=GROUP_LEGACY_RENAME_REJECTED group={group_id} sender={from} reason=v2_authority"
                 ),
             );
             return;
@@ -71,19 +72,21 @@ async fn handle_group_member_removed(
     if from == state.device_id {
         return; // 本机发起的移人，本地已处理（含系统消息）
     }
-    // 整群仍完整处于 v2 时，旧版一次性 `GroupMemberRemoved` 不得驱动删除/成员表变更（设计 §6.5）：
-    // v2 的移除只认群主签名的 `GroupStateV2`（更高版本、名册不含被移除者、经本地锚点确认），
-    // 由 GroupStateV2 接收臂按验证结果删群/更新名册并补系统提示。混合/降级群仍走 legacy；
-    // 读库/验签失败同样拒绝（fail closed），不能凭一条未确认的一次性帧删群。
+    // 只要已接受签名 v2 状态存在（治理权威），旧版一次性 `GroupMemberRemoved` 就不得驱动
+    // 删除/成员表变更（设计 §6.5）：v2 的移除只认群主签名的 `GroupStateV2`（更高版本、名册
+    // 不含被移除者、经本地锚点确认），由 GroupStateV2 接收臂按验证结果删群/更新名册并补系统
+    // 提示。管理权威与实际保护能力解耦：缺当前群钥、缺自证或名册漂移都不回退 legacy。只有
+    // 从未接受签名状态的真 legacy 群仍走旧通道；读库/解析/验签失败同样拒绝（fail closed），
+    // 不能凭一条未确认的一次性帧删群。
     {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match db::group_v2_active(&dbc, &group_id, &state.device_id) {
+        match db::group_v2_authority(&dbc, &group_id) {
             Ok(false) => {}
             Ok(true) => {
                 state.logger.warn(
                     "group",
                     format!(
-                        "code=GROUP_LEGACY_REMOVAL_REJECTED group={group_id} from={from} reason=v2_active"
+                        "code=GROUP_LEGACY_REMOVAL_REJECTED group={group_id} from={from} reason=v2_authority"
                     ),
                 );
                 return;
@@ -159,21 +162,21 @@ async fn handle_group_creator_changed(
     if from == state.device_id {
         return; // 本机发起的转让，本地已更新
     }
-    // 整群仍完整处于 v2（已接受签名状态与当前群行/群钥/全员自证一致）时，旧版
-    // `GroupCreatorChanged` 不得再改本地 creator：v2 群主转让只认群主签名的
-    // `GroupStateV2`（含旧主签发、写明新 creator 的转让状态，由群状态接收路径应用，
-    // 不经过本函数）。混合/降级群回退 legacy，下面「当前创建者发起且新群主是成员」
-    // 的旧规则照常生效；读库/验签失败同样拒绝（fail closed），宁可不改，也不能绕过
-    // 仍在生效的签名状态。
+    // 只要已接受签名 v2 状态存在（治理权威），旧版 `GroupCreatorChanged` 就不得再改本地
+    // creator：v2 群主转让只认群主签名的 `GroupStateV2`（含旧主签发、写明新 creator 的
+    // 转让状态，由群状态接收路径应用，不经过本函数）。管理权威与实际保护能力解耦：缺当前
+    // 群钥、缺自证或名册/creator 漂移都不回退 legacy，旧主不得借旧帧夺权。只有从未接受签名
+    // 状态的真 legacy 群才沿用下面「当前创建者发起且新群主是成员」的旧规则；读库/解析/验签
+    // 失败同样拒绝（fail closed），宁可不改，也不能绕过仍在生效的签名状态。
     {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match db::group_v2_active(&dbc, &group_id, &state.device_id) {
+        match db::group_v2_authority(&dbc, &group_id) {
             Ok(false) => {}
             Ok(true) => {
                 state.logger.warn(
                     "group",
                     format!(
-                        "code=GROUP_LEGACY_CREATOR_CHANGE_REJECTED group={group_id} from={from} reason=v2_active"
+                        "code=GROUP_LEGACY_CREATOR_CHANGE_REJECTED group={group_id} from={from} reason=v2_authority"
                     ),
                 );
                 return;

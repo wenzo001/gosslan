@@ -253,7 +253,9 @@ function snap(inst, gid) {
   } finally { db.close(); }
 }
 
-/// `db::group_v2_active` 的只读镜像（判据是 DB 里的真事实，不调用产品函数）。
+/// `db::group_v2_active`（**实际保护能力**）的只读镜像（判据是 DB 里的真事实，不调用产品函数）。
+/// 2026-12-21 起它还要求本机确实持有与状态 epoch 对应的有效当前群钥（`gk:` 32 字节 base64、
+/// 未退役）—— 场景 20 失钥现场必须判 false（保护级别为 unknown，绝不假报 v2）。
 /// 任何一项不吻合都要把原因写进 `why`，失败时能从 actual 里看出是哪一端哪一格。
 function v2Mirror(inst, gid, s = snap(inst, gid)) {
   const why = [];
@@ -267,6 +269,12 @@ function v2Mirror(inst, gid, s = snap(inst, gid)) {
   if (st.creator !== s.group.creator) why.push(`creator state=${st.creator} row=${s.group.creator}`);
   if (st.name !== s.group.name) why.push(`name state=${st.name} row=${s.group.name}`);
   if (Number(st.key_epoch) !== s.epoch) why.push(`key_epoch state=${st.key_epoch} epoch=${s.epoch}`);
+  if (!s.gk) why.push("missing current gk");
+  else {
+    const raw = Buffer.from(s.gk, "base64");
+    if (raw.length !== 32 || raw.toString("base64") !== s.gk) why.push("invalid current gk (not 32-byte base64)");
+    if (s.retiredKeys.includes(`gk-retired:${gid}:${sha256Hex(s.gk)}`)) why.push("current gk is retired");
+  }
   if (sorted((st.v2_members ?? []).map((a) => a.device_id)) !== sorted(st.members)) why.push("v2_members set != members");
   if ((st.v2_members ?? []).some((a) => a.version !== 1)) why.push("v2_members version != 1");
   if (!st.members.includes(ctx.crypto[inst.label].deviceId)) why.push("me not in state.members");
@@ -290,6 +298,15 @@ function v2Mirror(inst, gid, s = snap(inst, gid)) {
     }
   }
   return { active: why.length === 0, why };
+}
+
+/// `db::group_v2_authority`（**管理权威**）的只读镜像：只要求当前群行存在 + 已接受签名状态的
+/// 封套/群 id 有效；**不**要求当前群钥、对端自证或名册/群名/epoch 与群行一致。
+/// 缺钥/缺证明/名册漂移只降保护能力，管理权仍归签名状态里的 creator（旧管理员不得借机扩权）。
+function v2Authority(inst, gid, s = snap(inst, gid)) {
+  if (!s.group || !s.state?.state) return false;
+  if (s.state.state.group_id !== gid) return false;
+  return verifyGroupStateEnvelope(s.state);
 }
 
 function allActive(gid, labels = ORDER) {
@@ -2163,23 +2180,26 @@ async function scenario10() {
     "A:group new/state v1 old；A/B/D 缺 v2att:C；C:无 gsv2/无对端 v2att；四端 mirror=false",
     JSON.stringify({ A: brief(deg.A), C: brief(deg.C), cHasState: deg.C.state !== null, cPeersAtt: ["A", "B", "D"].map((l) => [l, setting(NODES.C, `v2att:${ctx.crypto[l].deviceId}`) !== null]), bad: allActive(G5) }));
 
-  // C 保持离线；A/B/D 起来后群应回退 legacy：A 的改名不能签成新 v2 状态（缺 C 证明），
-  // 但旧管理路径（owner 的 GroupKey 快照）仍会把群名同步到 B/D 的群行（v2 封套仍停旧名）。
+  // C 保持离线；A/B/D 起来后保护能力不完整（缺 C 自证），但**管理权威仍在签名状态**：
+  // A 的改名不能签成新 v2 状态（缺 C 证明），旧 owner GroupKey 快照也不再把群名同步到
+  // B/D（有签名权威时旧通道只允许 owner-only 管理、不得覆盖群名/名册）⇒ B/D 群行保持
+  // 签名旧名 G5_NAME，A 本地种子新名 G5_NAME_NEW 不回退到别的端；缺证明绝不回退 legacy。
   for (const l of ["A", "B", "D"]) launch(NODES[l]);
   for (const l of ["A", "B", "D"]) await bootWait(NODES[l], "10 混合态起 ");
   await sleep(3000);
   const mixed = snapshotAll(G5);
-  check("10 有成员缺 v2 自证时群回退 legacy 且不能推进 v2 管理状态：A/B/D 镜像均 false（C 离线无状态也 false）；A 的改名经 legacy GroupKey 路径同步到 B/D 群行（旧管理路径仍可用），但 v2 状态不推进（A/B/D state_version 仍 1、gsv2 仍写旧名 G5_NAME、issuer/creator=A）；C 仍离线旧名无状态",
+  check("10 有成员缺 v2 自证时只降实际保护能力、管理权威仍在签名状态：A/B/D active 镜像均 false（C 离线无状态也 false），但 A/B/D 的 authority 仍为 true（C 无状态= false）；旧通道不再把 A 的新群名同步给 B/D（B/D 群行保持签名旧名 G5_NAME，不得回退 legacy 扩权/改名），v2 状态不推进（A/B/D state_version 仍 1、gsv2 仍写旧名 G5_NAME、issuer/creator=A）；A 本地仍为种子新名；C 仍离线旧名无状态",
     !procs.has(NODES.C.n)
       && ["A", "B", "D"].every((l) => !v2Mirror(NODES[l], G5, mixed[l]).active
+        && v2Authority(NODES[l], G5, mixed[l])
         && mixed[l].state?.state?.state_version === 1 && mixed[l].state?.issuer === ctx.crypto.A.deviceId
         && mixed[l].state?.state?.creator === ctx.crypto.A.deviceId)
       && mixed.A.state?.state?.name === G5_NAME && mixed.A.group?.name === G5_NAME_NEW
-      && mixed.B.group?.name === G5_NAME_NEW && mixed.D.group?.name === G5_NAME_NEW
+      && mixed.B.group?.name === G5_NAME && mixed.D.group?.name === G5_NAME
       && mixed.B.state?.state?.name === G5_NAME && mixed.D.state?.state?.name === G5_NAME
-      && mixed.C.group?.name === G5_NAME && mixed.C.state === null
+      && mixed.C.group?.name === G5_NAME && mixed.C.state === null && !v2Authority(NODES.C, G5, mixed.C)
       && allActive(G5).length === 4,
-    "A/B/D mirror=false/state v1 旧名/群行新名(legacy 路径)；C 离线旧名无状态；allActive 4",
+    "A/B/D active=false 且 authority=true、state v1 旧名；B/D 群行仍旧名（不再由旧快照同步新名）；A 本地种子新名；C 离线旧名无状态；allActive 4",
     JSON.stringify({ A: brief(mixed.A), B: brief(mixed.B), D: brief(mixed.D), C: brief(mixed.C), bad: allActive(G5) }));
 
   // C“升级”回来：真实 Hello 重新交换 v2 自证；A 才能签出 state_version=2（新群名），四端恢复 active。
@@ -3432,9 +3452,10 @@ async function scenario22() {
 ///       pending 且对端 0 行/0 字节；A 的 gsv2/gk-epoch/名册全部不被改写（fail closed）。
 ///   (c) 恢复：停机夹具复刻群主 `group_remove_member` 已提交事务（移除 D、K201→K202/epoch2、
 ///       v2 ACD）——真实进程完成发布/验签/解封/移除通知；恢复后 A 用 K202 能正常收发。
-///   (d) 严格缺口：`group_v2_active` 不检查 `gk:` 是否存在；gsv2/名册/epoch/全员自证吻合而
-///       仅缺当前群钥时仍为 true ⇒ `get_group_protection_level` 会报 `"v2"`（非 unknown/legacy）。
-///       本场景把"缺群钥不得报 v2"作为严格断言保留；按验收措辞它是产品缺口，不静默放宽。
+///   (d) 严格断言（治理权威/保护能力已拆分）：`group_v2_active` 现在要求本机持有有效当前群钥；
+///       gsv2/名册/epoch/全员自证吻合而仅缺当前群钥时 active=false ⇒ 保护级别为 `"unknown"`
+///       （有签名治理权威、但保护能力不完整），绝不报 `"v2"`；同时管理权威仍在签名状态，
+///       缺钥不会把管理权交还旧管理员/旧通道。本场景把"缺群钥不得报 v2"作为严格断言保留。
 async function scenario20() {
   const k1b64 = ctx.keys.g20k1.toString("base64");
   const env1 = makeEnvelope({
@@ -3591,16 +3612,19 @@ async function scenario20() {
     "A/B/C v2/ABC/K202/epoch2/active 且 m20b 各 1 行；A REMOVAL_SENT(G20,D,v2)≥1；D 清库/floor2/K201 retired/0 行；K201→null / K202→明文",
     JSON.stringify({ A: brief(aEnd20), D: brief(dEnd20), remSent: countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G20, peer: ctx.crypto.D.deviceId, version: "2" }), rows: ["A", "B", "C", "D"].map((l) => [l, rowsOf(NODES[l], m20b.msgId).length]), k1: openGroupPayload(ctx.keys.g20k1, m20b.payloadB64), k2: openGroupPayload(ctx.keys.g20k2, m20b.payloadB64)?.slice(0, 24), bad: allActive(G20, ["A", "B", "C"]) }));
 
-  // (d) 严格缺口（不静默放宽）：恢复前 A 的持久现场（保存于 aNoKey + 其线程里的 gk=null）里
-  //     gsv2 存在、名册/管理员/creator/name/epoch/全员自证全部吻合，仅缺当前 `gk:`；
-  //     `db::group_v2_active`（v2Mirror 是它的逐项镜像）不读取 `gk:` ⇒ 仍为 true ⇒
-  //     `commands::get_group_protection_level` 会返回 `"v2"` 而不是 unknown/legacy。
-  //     验收要求"缺当前群钥时保护级别不得报 v2"，故这里保留严格断言；失败即产品缺口证据。
+  // (d) 严格断言（不静默放宽；2026-12-21 治理权威/保护能力拆分后）：恢复前 A 的持久现场
+  //     （保存于 aNoKey）里 gsv2 存在、名册/管理员/creator/name/epoch/全员自证全部吻合，
+  //     仅缺当前 `gk:`。`db::group_v2_active`（v2Mirror 是它的逐项镜像）现在要求本机持有
+  //     有效当前群钥 ⇒ active=false，`get_group_protection_level` 只能报 `"unknown"`（有签名
+  //     权威但保护能力不完整），绝不假报 `"v2"`；同时治理权威仍在签名状态（v2Authority=true），
+  //     失钥不会把管理权交还旧管理员/旧通道。验收要求"缺当前群钥时保护级别不得报 v2"。
   const preRecoveryMirror = v2Mirror(NODES.A, G20, aNoKey);
-  check("20 严格缺口（gsv2 在但当前 gk 缺失时保护级别不得假报 v2）：A 失钥现场 gk=null 而 gsv2/名册/epoch/全员自证全吻合 —— db::group_v2_active 不检查 gk:，镜像判据（与 get_group_protection_level 同一判定）仍判 active/v2；期望缺当前群钥时不得报 v2（应为 unknown 或 legacy），实际 active=" + preRecoveryMirror.active,
-    aNoKey.gk === null && !preRecoveryMirror.active,
-    "gk=null 时 v2Mirror.active 必须为 false（否则 get_group_protection_level 返回 v2）",
-    JSON.stringify({ gk: aNoKey.gk, active: preRecoveryMirror.active, why: preRecoveryMirror.why, gsv2Version: aNoKey.state?.state?.state_version, gkEpoch: aNoKey.epoch, members: memberLabelsFromNames(aNoKey.members) }));
+  const preRecoveryAuthority = v2Authority(NODES.A, G20, aNoKey);
+  check("20 严格断言（gsv2 在但当前 gk 缺失时保护级别不得假报 v2）：A 失钥现场 gk=null 而 gsv2/名册/epoch/全员自证全吻合 —— group_v2_active 镜像因缺当前群钥判 active=false（保护级别为 unknown，非 v2；why 含 missing current gk），且缺钥不放宽管理权威（v2Authority=true）",
+    aNoKey.gk === null && !preRecoveryMirror.active
+      && preRecoveryMirror.why.includes("missing current gk") && preRecoveryAuthority,
+    "gk=null 时 v2Mirror.active 必须为 false（why 含 missing current gk）且 v2Authority 必须为 true",
+    JSON.stringify({ gk: aNoKey.gk, active: preRecoveryMirror.active, why: preRecoveryMirror.why, authority: preRecoveryAuthority, gsv2Version: aNoKey.state?.state?.state_version, gkEpoch: aNoKey.epoch, members: memberLabelsFromNames(aNoKey.members) }));
 }
 
 // ── 主入口 ───────────────────────────────────────────────────────────────────
@@ -3680,7 +3704,7 @@ export async function runE2eeV2MultiNode() {
     step("08 成员转发已签名群状态：群主移除 D 并轮换后离线；C 只连持有最新状态的普通成员 B，恢复 v2/K42 并读新消息、重启续行", async () => {
       await scenario08();
     });
-    step("10 混合/旧端行为：旧版信封夺权被拒；C 缺 v2 自证时回退 legacy 且不能签新 v2 状态；C 升级重连后 A 重新签发 v2 并四端 active", async () => {
+    step("10 混合/旧端行为：旧版信封夺权被拒；C 缺 v2 自证时只降实际保护能力（active=false）而管理权威仍在签名状态（旧 admin/旧通道不扩权、旧快照不再同步新名）；C 升级重连后 A 重新签发 v2 并四端 active", async () => {
       await scenario10();
     });
     step("11 转让系统提示唯一性哨兵（06/07 暴露的真实产品缺陷回归）：两次转让后每端「新群主」提示 ≤2 条、不因群历史同步复制各自本地提示而重复", async () => {
@@ -3698,7 +3722,7 @@ export async function runE2eeV2MultiNode() {
     step("23 同一状态/事件重复送达（Hello 重试重发同版本 GroupStateV2）：B 两轮重启把同一 v2 原样转发给已持有它的 C、D 两次收到同一移除状态，均不得再变版本/名册/轮换/删库或重复系统提示；重邀 D 后 pending 正确清空、四端收敛 v3 且 D 用 K72 四端各收恰一次", async () => {
       await scenario23();
     });
-    step("20 gsv2 在但当前群钥 gk 缺失：非群主靠真实 Hello 的群主 GroupKeyGrant 安全自愈；群主侧发布/接收 legacy grant/待发群文件全部 fail closed（不降级、不写无钥状态）；群主经管理轮换事务（夹具边界）可恢复且不删库；同时保留严格断言暴露『缺 gk 仍被 group_v2_active 判为 v2』的缺口", async () => {
+    step("20 gsv2 在但当前群钥 gk 缺失：非群主靠真实 Hello 的群主 GroupKeyGrant 安全自愈；群主侧发布/接收 legacy grant/待发群文件全部 fail closed（不降级、不写无钥状态）；群主经管理轮换事务（夹具边界）可恢复且不删库；缺 gk 时严格断言保护级别不得报 v2（active=false/unknown）且管理权威仍在签名状态（非群主/旧通道不得扩权）", async () => {
       await scenario20();
     });
     if (ONLY) {

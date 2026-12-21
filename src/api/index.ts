@@ -424,7 +424,8 @@ export const api = {
     invoke<void>("decide_legacy_reinvite", { groupId, token, accept }),
   getGroups: () => invoke<Group[]>("get_groups"),
   /**
-   * 当前群的保护级别（只读）：`"v2"` = 新版保护，`"legacy"` = 旧版 / 混合。
+   * 当前群的保护级别（只读）：`"v2"` = 新版保护且当前群钥就绪，`"legacy"` = 真旧版，
+   * `"unknown"` = 已有签名治理权威但当前保护能力不完整（缺当前群钥/缺自证/名册漂移等）。
    * 读取或校验失败会 reject；展示层据此显示「保护级别未知」，绝不猜成 v2。
    */
   getGroupProtectionLevel: (groupId: string) =>

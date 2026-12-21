@@ -1,10 +1,11 @@
 /**
  * 群保护级别徽标的展示口径（只读提示，不参与发送 / 管理 / 换钥门控）。
  *
- * 后端 `get_group_protection_level` 只有两种成功值：`"v2"`（整群确认处于新版保护）
- * 与 `"legacy"`（旧版 / 混合 / 降级）；读取或校验失败返回 Err。这里再做一道展示层
- * 收口：只有精确的 `"v2"` 才显示新版保护；读取失败显示「保护级别未知」——
- * 不拿缓存里上一次的 v2 顶替，也不把未知说成旧版。
+ * 后端 `get_group_protection_level` 有三种成功值：`"v2"`（整群确认处于新版保护且本机
+ * 持有当前群钥）、`"legacy"`（从未接受签名状态的真旧版）与 `"unknown"`（已有签名治理
+ * 权威但当前保护能力不完整：缺当前群钥/缺自证/名册漂移等）；读取或校验失败返回 Err。
+ * 这里再做一道展示层收口：只有精确的 `"v2"` 才显示新版保护；`"unknown"` 与读取失败都
+ * 显示「保护级别未知」——不拿缓存里上一次的 v2 顶替，也不把未知说成旧版。
  */
 import type { QueryClient } from "@tanstack/vue-query";
 import { invalidatePanels, panelKey } from "./panelQuery.ts";
@@ -39,7 +40,8 @@ export function groupProtectionEventAffects(
  *   不能顶替这次的结果，先不展示结论；
  * - 读取失败（哪怕缓存里还留着上次的 `"v2"`）⇒ `"unknown"`：失败的刷新绝不能被当成新版；
  * - 首次读取中（`data === undefined`）⇒ `null`：不抢跑、不下结论；
- * - 只有精确的 `"v2"` 才是 v2；`"legacy"` 保持 legacy；其它未知形状 ⇒ `"unknown"`。
+ * - 只有精确的 `"v2"` 才是 v2；`"legacy"` 保持 legacy；后端 `"unknown"` 与其它未知
+ *   形状（含前后端版本不一致）⇒ `"unknown"`。
  */
 export function groupProtectionView(state: {
   fetching: boolean;

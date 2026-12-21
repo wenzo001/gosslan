@@ -231,40 +231,55 @@ pub async fn get_groups(state: State<'_, Arc<AppState>>) -> Result<Vec<Group>, S
     .map_err(|e| format!("群列表读取被线程池中断: {e}"))?
 }
 
-/// 保护级别的线上取值（纯映射）：只有整群确认仍处于 v2（[`db::group_v2_active`]
-/// 为真）才是 `"v2"`；旧版、混合、降级一律 `"legacy"`。
+/// 保护级别的线上取值（纯映射，三态）：
+/// - 已接受签名状态 + 当前实际保护能力完整（[`db::group_v2_active`]）⇒ `"v2"`；
+/// - 从未接受签名状态的真 legacy 群（[`db::group_v2_authority`] 为 false）⇒ `"legacy"`；
+/// - 有已接受签名状态的治理权威、但当前保护能力不完整（缺当前群钥、缺对端自证、
+///   名册/群名/epoch 不一致等，[`db::group_v2_active`] 为 false）⇒ `"unknown"`。
 ///
-/// 读库/解析/校验失败不能经过这个映射——调用方必须让 `Err` 原样向上，否则损坏的
-/// 状态会被说成某个确定的保护级别（前端因此显示「未知」，绝不显示 v2）。
-pub(crate) fn group_protection_level_label(v2_active: bool) -> &'static str {
-    if v2_active {
+/// 只有"整群确认 v2 且本机真的持有当前群钥"才报 `"v2"`：缺当前群钥绝不报 v2。
+/// 读库/解析/校验失败不能经过这个映射——调用方必须让 `Err` 原样向上，前端据此显示
+/// 「保护级别未知」，不把损坏状态说成 legacy 或 v2。
+pub(crate) fn group_protection_level_label(v2_authority: bool, v2_active: bool) -> &'static str {
+    if v2_authority && v2_active {
         "v2"
+    } else if v2_authority {
+        "unknown"
     } else {
         "legacy"
     }
 }
 
 /// `get_group_protection_level` 的阻塞体：不依赖 `AppState`，可直接用真实库验证三态
-/// （`Ok(true)` → v2、`Ok(false)` → legacy、`Err` 原样带码向上）。
+/// （active → v2、authority 但未 active → unknown、无签名状态 → legacy；读错带码向上）。
 pub(crate) fn group_protection_level_blocking(
     conn: &rusqlite::Connection,
     group_id: &str,
     me: &str,
 ) -> Result<String, String> {
+    let v2_authority = db::group_v2_authority(conn, group_id).map_err(|e| {
+        crate::error_codes::coded(
+            crate::error_codes::GROUP_PROTECTION_LEVEL_READ_FAILED,
+            format!("群保护级别读取失败：{e}"),
+        )
+    })?;
     let v2_active = db::group_v2_active(conn, group_id, me).map_err(|e| {
         crate::error_codes::coded(
             crate::error_codes::GROUP_PROTECTION_LEVEL_READ_FAILED,
             format!("群保护级别读取失败：{e}"),
         )
     })?;
-    Ok(group_protection_level_label(v2_active).to_string())
+    Ok(group_protection_level_label(v2_authority, v2_active).to_string())
 }
 
-/// 只读当前群的保护级别：`"v2"` = 新版保护，`"legacy"` = 旧版 / 混合保护。
+/// 只读当前群的保护级别：`"v2"` = 新版保护，`"legacy"` = 真旧版保护，
+/// `"unknown"` = 已有签名治理权威但当前保护能力不完整（缺当前群钥/缺自证/名册漂移等）。
 ///
 /// 供成员面板显示一个不阻塞任何操作的小徽标（不参与发送、管理或换钥门控）。
-/// 判定完全复用 [`db::group_v2_active`]：签名状态、名册、群钥 epoch 与全员自证
-/// 有任何不吻合都只是 `"legacy"`；读库/状态损坏则返回 `Err`，由前端显示「未知」。
+/// 判定复用 [`db::group_v2_authority`] 与 [`db::group_v2_active`]：签名状态、名册、
+/// 群钥 epoch、当前群钥与全员自证有任何不吻合都不报 `"v2"`——没有签名状态才是
+/// `"legacy"`，有签名权威但保护不完整是 `"unknown"`；读库/状态损坏则返回 `Err`，
+/// 由前端显示「未知」。
 #[tauri::command(async)]
 pub async fn get_group_protection_level(
     state: State<'_, Arc<AppState>>,
@@ -331,25 +346,29 @@ pub async fn get_group_reads_batch(
         .map_err(|e| format!("群已读名单读取被线程池中断: {e}"))?
 }
 
-/// 持锁复核 v2 群治理授权（改名 / 加人 / 移人）：只有整群仍完整处于 v2
-/// （[`db::group_v2_active`]：已接受签名状态仍与当前群行/群钥一致，且每个当前成员都有
-/// 可验证 v2 自证）时才只允许群主本人，管理员只是数据；返回 `Ok(false)` 表示本群当前
-/// 按 legacy 处理，由调用方继续走既有 `is_manager` 判定。严格读取——读库/解析失败直接
-/// `Err`（fail closed），不得折成 legacy 放行。
+/// 持锁复核 v2 群治理授权（改名 / 加人 / 移人）：只要已接受签名 `gsv2` 状态存在
+/// （[`db::group_v2_authority`]，管理权威），就只允许签名状态里的 `creator` 本人，
+/// 管理员只是数据；返回 `Ok(false)` 仅表示从未接受签名状态的真 legacy 群，由调用方
+/// 继续走既有 `is_manager` 判定。严格读取——读库/解析/验签失败直接 `Err`（fail closed），
+/// 不得折成 legacy 放行。
 ///
-/// `current_creator` 必须是调用方在持有 DB 锁后重读到的 `groups.creator`，不能拿初读的
-/// 旧值；v2 激活时 `group_v2_active` 已要求它与签名状态的 `state.creator` 一致，这里再
-/// 要求它就是 `me`（避免本地行被 legacy 转让帧改出来的「假群主」绕过）。
+/// 管理权威**不**依赖实际保护能力：缺当前群钥、缺对端自证、名册/群名/epoch 漂移都不
+/// 回退 legacy，避免旧管理员/旧通道借保护能力不完整扩权。`current_creator` 必须是调用方
+/// 在持有 DB 锁后重读到的 `groups.creator`，不能拿初读的旧值；调用者必须同时是签名状态
+/// 的 `creator` 与持锁重读的本地 `creator`（避免本地行漂移把管理权交给签名权威之外的人）。
 pub(crate) fn signed_state_blocks_non_owner(
     conn: &rusqlite::Connection,
     group_id: &str,
     me: &str,
     current_creator: &str,
 ) -> Result<bool, String> {
-    let v2_active = db::group_v2_active(conn, group_id, me)
-        .map_err(|e| format!("群状态读取失败：{e}"))?;
-    let local_is_creator = me == current_creator;
-    Ok(!db::signed_group_change_allowed(v2_active, local_is_creator))
+    let signed_owner = db::group_v2_authority_state(conn, group_id)
+        .map_err(|e| format!("群状态读取失败：{e}"))?
+        .map(|(owner, _)| owner);
+    let v2_authority = signed_owner.is_some();
+    let local_is_creator =
+        me == current_creator && signed_owner.as_deref().map_or(true, |owner| owner == me);
+    Ok(!db::signed_group_change_allowed(v2_authority, local_is_creator))
 }
 
 /// 重命名群：仅创建者可操作。本地改名 + 同步会话标题后，广播给全部成员。

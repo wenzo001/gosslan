@@ -989,7 +989,7 @@ const SEM = {
   create_group: { d: "建群 + 生成群密钥 + 向每个成员分发（一次调用做完，不留半状态）。", w: "groups · group_members · settings(gk:)" },
   distribute_group_key: { d: "把群密钥用<b>每个成员各自的 x25519 分别封装</b>后逐个发（不是同一份密文广播）。" },
   get_groups: { d: "我所在的全部群（含成员表）。" },
-  get_group_protection_level: { d: "只读当前群保护级别：<code>v2</code> 仅当 <code>group_v2_active</code> 为真（签名状态/名册/群钥 epoch/全员自证全部吻合）；<code>legacy</code> 含旧版与混合/降级群；读取/校验失败返回 <code>Err</code>（前端显示「保护级别未知」），不折成 v2。不参与发送或管理门控。" },
+  get_group_protection_level: { d: "只读当前群保护级别（三态）：<code>v2</code> 仅当已接受签名权威存在且 <code>group_v2_active</code> 为真（签名状态/名册/群钥 epoch/全员自证/有效且未退役的当前群钥全部吻合）；<code>legacy</code> 只给从未接受签名状态的真旧版群；有签名权威但保护能力不完整（缺当前群钥/缺自证/名册漂移等）报 <code>unknown</code>，绝不假报 v2；读取/校验失败返回 <code>Err</code>（前端显示「保护级别未知」）。保护级别不作为管理门控依据；管理权威由 <code>group_v2_authority</code>（已接受签名状态）独立判定。" },
   group_add_member: { d: "加成员（内部会为新成员补群密钥）。", w: "group_members" },
   group_remove_member: { d: "移成员；<b>被移的人收 <code>group-member-removed</code> 自己回滚</b>。群主/管理员皆可，但不能移群主。", w: "group_members, group_admins" },
   group_appoint_admin: { d: "任命管理员（仅群主，≤3）。不轮换密钥，重发 GroupKey 携带新名单。", w: "group_admins" },

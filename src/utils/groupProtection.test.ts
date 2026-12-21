@@ -38,7 +38,9 @@ afterEach(() => {
 test("只有后端明确回 v2 才显示新版；未知值、读取失败（含旧缓存为 v2 时）一律不当成 v2", () => {
   assert.equal(groupProtectionView({ fetching: false, failed: false, data: "v2" }), "v2");
   assert.equal(groupProtectionView({ fetching: false, failed: false, data: "legacy" }), "legacy");
-  for (const data of ["", "V2", "v2 ", "legacy/v2", "unknown", null, 1, { level: "v2" }]) {
+  // 后端新三态之一：有签名治理权威但当前保护能力不完整（如缺当前群钥）⇒ 未知，绝不显示 v2。
+  assert.equal(groupProtectionView({ fetching: false, failed: false, data: "unknown" }), "unknown");
+  for (const data of ["", "V2", "v2 ", "legacy/v2", null, 1, { level: "v2" }]) {
     assert.equal(
       groupProtectionView({ fetching: false, failed: false, data }),
       "unknown",

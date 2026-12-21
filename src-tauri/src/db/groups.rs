@@ -157,28 +157,30 @@ pub(crate) fn rename_group_in_tx(conn: &Connection, id: &str, name: &str) -> Res
     Ok(())
 }
 
-/// 整群仍完整处于 v2 时，旧版改名通道（`GroupRename` 帧、legacy `GroupKey` 快照、
-/// legacy 群消息信封里的 `group_name`）是否还允许覆盖群名。
+/// 已接受签名 v2 状态的**治理权威**存在时，旧版改名通道（`GroupRename` 帧、legacy
+/// `GroupKey` 快照、legacy 群消息信封里的 `group_name`）不得再覆盖群名。
 ///
-/// 只有 [`group_v2_active`] 为真（已接受签名状态仍与当前群行/群钥一致，且全员都有
-/// 可验证 v2 自证）时，签名状态才是群资料的唯一权威、旧通道不得改回不同值。混合/降级群
-/// 按 legacy 处理，旧通道照常可改名。传入的是「v2 是否仍激活」，不是「是否曾存在
-/// `gsv2:` 状态」；读库/解析失败由调用方按 fail closed 处理（直接拒绝/回滚），不得折成
-/// `false` 后当成「legacy」放行。
-pub(crate) fn legacy_group_rename_allowed(v2_active: bool) -> bool {
-    !v2_active
+/// 只有 [`group_v2_authority`] 为真（本机已接受有效签名的 `gsv2:` 状态且当前群行存在）
+/// 时，签名状态才是群资料的唯一权威、旧通道不得改回不同值；从未接受签名状态的真 legacy
+/// 群按旧规则处理。注意这里**不是** [`group_v2_active`]（实际保护能力）：缺当前群钥、
+/// 缺对端自证或名册/群名漂移都不改变治理权威，旧管理员不得借保护能力不完整夺权。
+/// 读库/解析/验签失败由调用方按 fail closed 处理（直接拒绝/回滚），不得折成 `false`
+/// 后当成「legacy」放行。
+pub(crate) fn legacy_group_rename_allowed(v2_authority: bool) -> bool {
+    !v2_authority
 }
 
-/// 整群仍完整处于 v2 时，群治理（改名 / 成员增删 / 管理员任免）只允许群主本人发起；
-/// 管理员在 v2 群里只是数据，不再拥有管理权。混合/降级群与没有签名状态的 v1 群保持
-/// 既有「群主或管理员」权限（由调用方继续按 `is_manager` 判定）。
+/// 已接受签名 v2 状态的治理权威存在时，群治理（改名 / 成员增删 / 管理员任免）只允许
+/// 签名状态里的 `creator` 本人发起；管理员在 v2 群里只是数据，不再拥有管理权。
+/// 从未接受签名状态的真 legacy 群保持既有「群主或管理员」权限（由调用方继续按
+/// `is_manager` 判定）。
 ///
-/// `v2_active` 必须来自严格读取（[`group_v2_active`]：读库/解析失败按 fail closed
-/// 拒绝，不得折成 `false`）；`local_is_creator` 必须同时满足本地 `groups.creator`
-/// 与已接受状态的 `state.creator`（`group_v2_active` 已要求两者相等，调用方还要确认
-/// `groups.creator` 是持锁重读到的当前值）。
-pub(crate) fn signed_group_change_allowed(v2_active: bool, local_is_creator: bool) -> bool {
-    !v2_active || local_is_creator
+/// `v2_authority` 必须来自严格读取（[`group_v2_authority`]：读库/解析失败按 fail closed
+/// 拒绝，不得折成 `false`）；`local_is_creator` 必须同时满足本地 `groups.creator` 与
+/// 已接受状态的 `state.creator`（调用方持锁重读并比对两者，避免本地行漂移把管理权交给
+/// 签名权威之外的人）。
+pub(crate) fn signed_group_change_allowed(v2_authority: bool, local_is_creator: bool) -> bool {
+    !v2_authority || local_is_creator
 }
 
 /// 转让群主：把群创建者改为 `creator`（调用方负责校验权限与成员资格）。
@@ -626,15 +628,18 @@ pub fn apply_group_key_snapshot(
     let known = get_group_checked(&tx, group_id)?;
     let first_membership = known.is_none();
     let reject = GroupSnapshotOutcome { applied: false, first_membership };
-    // 整群仍完整处于 v2（已接受签名状态仍与当前群行/群钥/名册一致，且每个当前成员都有
-    // 可验证的 v2 自证）时，不带签名 grant 的 legacy `GroupKey` 快照不再拥有任何写权限：
-    // 旧端或延迟重发的 owner 快照不得再改群钥、成员/管理员名册、群名或时钟，这些只由
-    // 群主签名的 `GroupStateV2` 驱动。混合/降级群或无签名状态的群整体回退 legacy，
-    // 旧行为照常（无 grant 的群主快照仍可同步群钥/名册/群名）；读库/验签失败直接让
-    // 事务报错回滚（fail closed），不得当成 legacy 放行。
-    let v2_active = group_v2_active(&tx, group_id, receiver_id)
+    // 只要已接受签名 v2 状态存在（治理权威），不带签名 grant 的 legacy `GroupKey` 快照
+    // 就不再拥有任何写权限：旧端或延迟重发的 owner 快照不得再改群钥、成员/管理员名册、
+    // 群名或时钟，这些只由群主签名的 `GroupStateV2` 驱动。这里判的是**管理权威**
+    // （`group_v2_authority_state`），不是实际保护能力：混合/暂时缺自证、缺群钥或名册/
+    // 群名漂移时管理权仍归签名状态，不得回退 legacy 让旧管理员/旧通道扩权。只有从未接受
+    // 过签名状态的真 legacy 群才沿用旧行为（无 grant 的群主快照仍可同步群钥/名册/群名）。
+    // 读库/验签失败直接让事务报错回滚（fail closed），不得当成 legacy 放行。
+    let v2_authority = group_v2_authority_state(&tx, group_id)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if v2_active && grant.is_none() {
+    let authority_owner = v2_authority.as_ref().map(|(owner, _)| owner.as_str());
+    let authority_epoch = v2_authority.as_ref().map_or(0, |(_, epoch)| *epoch);
+    if authority_owner.is_some() && grant.is_none() {
         return Ok(reject);
     }
     if let Some(key) = group_key_b64 {
@@ -650,34 +655,37 @@ pub fn apply_group_key_snapshot(
     let mut confirm = false;
     if let Some(proof) = grant {
         let Some(key) = group_key_b64 else { return Ok(reject) };
-        let creator = known.as_ref().map_or(sender_id, |g| g.creator.as_str());
-        if proof.creator != creator || proof.key_epoch == 0 || Some(proof.invitation) < seen {
+        // 有签名权威时，grant 的 creator 只能取签名状态里的 creator；真 legacy 群沿用
+        // 本地群行的 creator（首次入群由发送者声明）。
+        let creator = authority_owner
+            .map(str::to_owned)
+            .unwrap_or_else(|| known.as_ref().map_or(sender_id.to_owned(), |g| g.creator.clone()));
+        if proof.creator != creator.as_str() || proof.key_epoch == 0 || Some(proof.invitation) < seen {
             return Ok(reject);
         }
-        // 上面的早退已保证这里若 v2 激活则一定带 grant；整群仍完整处于 v2 时，legacy
-        // signed GroupKeyGrant 只认群主本人签发：管理员即使仍在本机管理员名单里、即使只是
-        // 重发同一把群钥（原 epoch 检查对同钥重发会放行），也不得再借快照改成员名册/
-        // 管理员/群名或安装密钥。任一当前成员缺证明，或签名状态已与当前群/群钥不一致
-        // ⇒ 整群回退 legacy，管理员 grant 按旧规则照常生效。
-        // v2 激活时 `group_v2_active` 已要求 `state.creator == groups.creator == creator`，
-        // 所以 `sender_id == creator` 与原先「本地 creator 且签名 creator 都是发送者」等价。
-        if v2_active && sender_id != creator {
+        // 上面的早退已保证这里若有签名权威则一定带 grant；已接受签名状态存在时，legacy
+        // signed GroupKeyGrant 只认签名状态里的 creator 本人：管理员即使仍在本机管理员
+        // 名单里、即使只是重发同一把群钥，也不得再借快照改成员名册/管理员/群名或安装密钥。
+        // 缺证明、缺当前群钥、名册/群名漂移都不改变治理权威；只有从未接受过签名状态的
+        // 真 legacy 群才允许管理员 grant 按旧规则生效。
+        if authority_owner.is_some() && sender_id != creator.as_str() {
             return Ok(reject);
         }
         // 所有发送者（含群主）共用同一套 epoch/key 连续性规则：已安装密钥的
-        // legacy `gk-epoch` 与（仅 v2 激活时的）签名状态 epoch 共同构成水位。旧 epoch
-        // 的迟到 grant 或同 epoch 换钥都拒绝；首次 grant（尚未有当前密钥）与同钥重发仍放行。
+        // legacy `gk-epoch` 与（有签名状态时的）签名状态 `key_epoch` 共同构成水位。旧
+        // epoch 的迟到 grant 或同 epoch 换钥都拒绝；首次 grant（尚未有当前密钥）与同钥重发
+        // 仍放行。
         let legacy_epoch = group_key_epoch(&tx, group_id)?;
-        // v2 激活时 `group_v2_active` 已要求 `state.key_epoch == legacy_epoch`，故签名水位
-        // 就是 legacy_epoch；未激活（混合/降级）时不得再按签名状态 epoch 抬高水位。
-        let v2_epoch = if v2_active { legacy_epoch } else { 0 };
+        // 有签名状态时，签名状态的 key_epoch 是 epoch 下限：即使当前保护能力不完整、名册或
+        // epoch 漂移，也不得借 legacy grant 把水位回退到签名状态之前。真 legacy 群不抬水位。
+        let v2_epoch = authority_epoch;
         let current_epoch = legacy_epoch.max(v2_epoch);
         if current_key.as_deref() != Some(key)
             && (proof.key_epoch < current_epoch
                 || (proof.key_epoch == current_epoch && current_key.is_some())
-                // 非群主保留既有更严格限制：v2 激活时 legacy grant 不得换钥；
-                // 混合/降级群回退 legacy 后，epoch 仍须严格新于已安装的 legacy 水位。
-                || (creator != sender_id && (proof.key_epoch <= legacy_epoch || v2_epoch > 0)))
+                // 非群主保留既有更严格限制：有签名权威时管理员已在上方被拒；真 legacy 群
+                // 仍要求非群主 grant 的 epoch 严格新于已安装的 legacy 水位。
+                || (creator.as_str() != sender_id && proof.key_epoch <= legacy_epoch))
         {
             return Ok(reject);
         }
@@ -730,12 +738,12 @@ pub fn apply_group_key_snapshot(
     let is_owner = known
         .as_ref()
         .map_or(true, |group| group.creator == sender_id);
-    // `v2_active` 已在函数开头严格判定：激活且无 grant 的快照早退，带 grant 的快照保留
-    // 原有 v2 守卫。只有整群仍完整处于 v2 时群名才不得被群主快照覆盖；混合/降级群回退
-    // legacy，旧群主快照仍可改名。注意 `upsert_group_in_tx` 对 owner 也会写 name
-    // （`groups.creator = excluded.creator`），所以必须在 upsert 之前就决定要写入的群名，
-    // 不能只在后面跳过 `rename_group_in_tx`。
-    let allow_legacy_name = legacy_group_rename_allowed(v2_active);
+    // `v2_authority` 已在函数开头严格判定：有签名权威且无 grant 的快照早退，带 grant 的
+    // 快照保留原有守卫。只要签名权威存在，群名就不得被 legacy 群主快照覆盖（缺证明/缺钥/
+    // 失败重试都不回退 legacy）；只有从未接受签名状态的真 legacy 群才允许旧群主快照改名。
+    // 注意 `upsert_group_in_tx` 对 owner 也会写 name（`groups.creator = excluded.creator`），
+    // 所以必须在 upsert 之前就决定要写入的群名，不能只在后面跳过 `rename_group_in_tx`。
+    let allow_legacy_name = legacy_group_rename_allowed(authority_owner.is_some());
     let snapshot_name = if allow_legacy_name {
         display_name
     } else {
@@ -776,19 +784,19 @@ pub fn apply_group_gossip_snapshot(
     display_name: &str,
     members: &[String],
     authoritative_members: bool,
-    me: &str,
+    _me: &str,
 ) -> Result<GroupSnapshotOutcome> {
     let tx = conn.unchecked_transaction()?;
     let known = get_group_checked(&tx, group_id)?;
     let first_membership = known.is_none();
-    // 整群仍完整处于 v2（已接受签名状态仍与当前群行/群钥/名册一致，且每个当前成员都有
-    // 可验证的 v2 自证）时，legacy 群消息信封里的成员表、群名与 creator 声明都不再采信：
-    // 快照整笔拒绝、零写入，名册/群资料只由签名 `GroupStateV2` 驱动（否则任何持群钥成员
-    // 都能借群消息注入名册/creator）。混合/降级群与无签名状态群回退 legacy，原有
-    // manager/owner 规则照常；读库/验签失败直接让事务报错回滚（fail closed）。
-    let v2_active = group_v2_active(&tx, group_id, me)
+    // 只要已接受签名 v2 状态存在（治理权威），legacy 群消息信封里的成员表、群名与 creator
+    // 声明都不再采信：快照整笔拒绝、零写入，名册/群资料只由签名 `GroupStateV2` 驱动（否则
+    // 任何持群钥成员都能借群消息注入名册/creator）。这里判的是**管理权威**，不是实际保护
+    // 能力：混合/暂时缺自证、缺群钥或名册/群名漂移时仍不得回退 legacy；只有从未接受过签名
+    // 状态的真 legacy 群才沿用旧规则。读库/验签失败直接让事务报错回滚（fail closed）。
+    let v2_authority = group_v2_authority(&tx, group_id)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if v2_active {
+    if v2_authority {
         return Ok(GroupSnapshotOutcome { applied: false, first_membership });
     }
     if departed_owner(&tx, group_id)?.is_some() {

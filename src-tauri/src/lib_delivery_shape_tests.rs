@@ -1027,27 +1027,30 @@ fn group_snapshots_use_one_transaction_and_emit_only_after_success() {
     assert!(gossip.contains("Ok(outcome) if outcome.applied"));
 }
 
-/// 旧版改名/旧版快照通道只在整群仍完整处于 v2 时被挡（E2EE v2 群资料权威 + 混合群回退）。
+/// 旧版改名/旧版快照通道由**已接受签名状态的治理权威**挡住（不是实际保护能力）。
 ///
-/// 行为半边：`db::startup_safety_tests::legacy_group_key_snapshot_cannot_overwrite_a_signed_group_name`
-/// 与 `active_v2_rejects_grantless_snapshot_and_gossip_but_inactive_falls_back` 真跑完整
-/// v2 快照的整笔拒绝/缺证明后的 legacy 回退；`legacy_group_rename_is_blocked_only_while_v2_is_active`
-/// 钉纯门控真值表。这里钉接线与顺序（锚点缺失即 panic，防扫描型守卫空转）：
-/// - `handle_group_rename` 先调 `db::group_v2_active`（当前群/名册/群钥/全员证明；
-///   读失败 fail closed），经 `db::legacy_group_rename_allowed` 门控后才允许
-///   `db::rename_group(` 与 UI 广播；不得退回「gsv2 是否存在」判定；
-/// - `apply_group_key_snapshot` 先严格判 `group_v2_active`：active + 无 grant 必须早退
-///   `Ok(reject)`（零写入）；active + grant 保留原有 v2 守卫，群名门控早于 upsert；
-/// - `apply_group_gossip_snapshot` 先严格判 `group_v2_active`：active 必须整笔拒绝
+/// 行为半边：
+/// - `db::startup_safety_tests::signed_state_authority_blocks_legacy_admin_and_rename_when_protection_incomplete`
+///   与 `signed_state_authority_rejects_grantless_snapshot_and_gossip_when_protection_incomplete`
+///   真跑完整 v2 的拒绝、缺证明/缺钥/群名漂移时仍拒绝、真 legacy 群仍沿用旧行为；
+/// - `legacy_group_rename_is_blocked_by_v2_authority_not_protection_capability` 钉纯门控真值表。
+///
+/// 这里钉接线与顺序（锚点缺失即 panic，防扫描型守卫空转）：
+/// - `handle_group_rename` 先调 `db::group_v2_authority`（已接受签名状态 + 当前群存在；
+///   不要求群钥/证明；读失败 fail closed），经 `db::legacy_group_rename_allowed` 门控后才允许
+///   `db::rename_group(` 与 UI 广播；不得退回 `group_v2_active`（保护能力）或 `get_group_state_v2`；
+/// - `apply_group_key_snapshot` 先严格判 `group_v2_authority_state`：有签名权威 + 无 grant 必须早退
+///   `Ok(reject)`（零写入）；有签名权威 + grant 保留 v2-only 守卫，群名门控早于 upsert；
+/// - `apply_group_gossip_snapshot` 先严格判 `group_v2_authority`：有权威必须整笔拒绝
 ///   （`applied: false`、零写入，不得只拦群名而放行名册/creator），早于 upsert 与成员写；
-/// - 拒绝分支留具名码 `GROUP_LEGACY_RENAME_REJECTED`，区分「v2 仍激活」与「状态读取失败」。
+/// - 拒绝分支留具名码 `GROUP_LEGACY_RENAME_REJECTED`，区分「有签名权威」与「状态读取失败」。
 #[test]
-fn legacy_rename_paths_are_gated_only_while_v2_is_active() {
+fn legacy_rename_paths_are_gated_by_v2_authority_not_protection_capability() {
     let membership = include_str!("network/transport/group_membership.rs");
     let rename = rust_fn_body(membership, "async fn handle_group_rename(");
     let read_at = rename
-        .find("db::group_v2_active(&dbc, &group_id, &state.device_id)")
-        .expect("handle_group_rename 没有按当前群/群钥/全员证明判断 v2 是否仍激活 ⇒ 混合群旧改名帧会被死挡或 v2 群可被旧帧覆盖");
+        .find("db::group_v2_authority(&dbc, &group_id)")
+        .expect("handle_group_rename 没有按已接受签名状态判断治理权威 ⇒ 缺群钥/缺证明的群会回退 legacy 或 v2 群仍可被旧帧覆盖");
     let gate_at = rename
         .find("db::legacy_group_rename_allowed(")
         .expect("handle_group_rename 没有调用 legacy_group_rename_allowed 门控");
@@ -1059,7 +1062,7 @@ fn legacy_rename_paths_are_gated_only_while_v2_is_active() {
         .expect("handle_group_rename 的 UI 广播锚点不见了");
     assert!(
         read_at < gate_at && gate_at < write_at && gate_at < emit_at,
-        "v2 激活判定/门控必须先于 legacy 改名与广播（read {read_at} / gate {gate_at} / write {write_at} / emit {emit_at}）"
+        "治理权威判定/门控必须先于 legacy 改名与广播（read {read_at} / gate {gate_at} / write {write_at} / emit {emit_at}）"
     );
     let before_write = &rename[..write_at];
     assert!(
@@ -1068,35 +1071,39 @@ fn legacy_rename_paths_are_gated_only_while_v2_is_active() {
     );
     assert!(
         before_write.contains("reason=state_read_error")
-            && before_write.contains("reason=v2_active"),
-        "拒绝日志必须区分「v2 仍激活」与「状态读取失败」两种原因"
+            && before_write.contains("reason=v2_authority"),
+        "拒绝日志必须区分「有签名治理权威」与「状态读取失败」两种原因"
     );
     assert!(
-        before_write.contains("Ok(active) => active"),
-        "handle_group_rename 必须把 group_v2_active 的 Ok(false) 交给 legacy manager 路径（不能被 Ok(true) 以外的分支吞掉）"
+        before_write.contains("Ok(authority) => authority"),
+        "handle_group_rename 必须把 group_v2_authority 的 Ok(false) 交给 legacy manager 路径（不能被 Ok(true) 以外的分支吞掉）"
     );
     let err_at = before_write
         .find("Err(e) =>")
-        .expect("handle_group_rename 判定 v2 激活失败那一臂不见了 ⇒ 状态损坏时可能继续改名");
+        .expect("handle_group_rename 判定治理权威失败那一臂不见了 ⇒ 状态损坏时可能继续改名");
     assert!(
         before_write[err_at..].contains("return;"),
-        "group_v2_active 读失败必须 fail closed 直接返回，不得落到改名"
+        "group_v2_authority 读失败必须 fail closed 直接返回，不得落到改名"
+    );
+    assert!(
+        !before_write.contains("group_v2_active("),
+        "handle_group_rename 不得按实际保护能力判权 ⇒ 缺群钥/缺证明会回退 legacy 放过旧改名"
     );
     assert!(
         !before_write.contains("db::get_group_state_v2("),
-        "handle_group_rename 不得退回按 gsv2 是否存在判定 ⇒ 混合/降级群会被死挡"
+        "handle_group_rename 不得退回按 gsv2 是否存在判定 ⇒ 缺证明/群名漂移的群会死挡或绕过"
     );
 
     let db_groups = include_str!("db/groups.rs");
     let snapshot = rust_fn_body(db_groups, "pub fn apply_group_key_snapshot(");
     let snapshot_flat = code_flat(&snapshot);
-    let snap_active_reject = "ifv2_active&&grant.is_none(){returnOk(reject);}";
+    let snap_authority_reject = "ifauthority_owner.is_some()&&grant.is_none(){returnOk(reject);}";
     let snap_reject_at = snapshot_flat
-        .find(snap_active_reject)
-        .expect("apply_group_key_snapshot 没有在函数开头拒绝「v2 激活 + 无 grant」的旧快照 ⇒ 旧端仍可改名册/群名/时钟");
+        .find(snap_authority_reject)
+        .expect("apply_group_key_snapshot 没有在函数开头拒绝「有签名权威 + 无 grant」的旧快照 ⇒ 旧端仍可改名册/群名/时钟");
     let snap_read_flat_at = snapshot_flat
-        .find("group_v2_active(&tx,group_id,receiver_id).map_err(|_|rusqlite::Error::InvalidQuery)?")
-        .expect("apply_group_key_snapshot 必须在写任何数据前严格判定 v2 是否仍激活（Err 回滚）");
+        .find("letv2_authority=group_v2_authority_state(&tx,group_id).map_err(|_|rusqlite::Error::InvalidQuery)?")
+        .expect("apply_group_key_snapshot 必须在写任何数据前严格判定治理权威（Err 回滚）");
     let snap_grant_start = snapshot_flat
         .find("ifletSome(proof)=grant{")
         .expect("apply_group_key_snapshot 的 grant 分支锚点不见了");
@@ -1107,11 +1114,15 @@ fn legacy_rename_paths_are_gated_only_while_v2_is_active() {
         snap_read_flat_at < snap_reject_at
             && snap_reject_at < snap_grant_start
             && snap_reject_at < snap_first_write,
-        "无 grant 的整笔拒绝必须由开头的严格 active 判定直接门控，且早于 grant 分支与任何写入（read {snap_read_flat_at} / reject {snap_reject_at} / grant {snap_grant_start} / write {snap_first_write}）"
+        "无 grant 的整笔拒绝必须由开头的严格权威判定直接门控，且早于 grant 分支与任何写入（read {snap_read_flat_at} / reject {snap_reject_at} / grant {snap_grant_start} / write {snap_first_write}）"
     );
     assert!(
-        snapshot_flat.matches("group_v2_active(&tx,group_id,receiver_id)").count() == 1,
-        "snapshot 不应再在多处重复按不同条件读 group_v2_active（避免一条路径退回复核旧行为）"
+        snapshot_flat.matches("group_v2_authority_state(&tx,group_id)").count() == 1,
+        "snapshot 不应再在多处重复按不同条件读治理权威（避免一条路径退回复核旧行为）"
+    );
+    assert!(
+        !snapshot.contains("group_v2_active("),
+        "apply_group_key_snapshot 不得按实际保护能力判权 ⇒ 缺群钥/缺证明会回退 legacy 放行旧快照"
     );
     let snap_gate_at = snapshot
         .find("legacy_group_rename_allowed(")
@@ -1124,25 +1135,25 @@ fn legacy_rename_paths_are_gated_only_while_v2_is_active() {
         "群名门控必须早于 upsert_group_in_tx（gate {snap_gate_at} / upsert {upsert_at}）：它会给 owner 写 name"
     );
     let snap_read_at = snapshot[..snap_gate_at]
-        .rfind("group_v2_active(&tx, group_id, receiver_id)")
-        .expect("apply_group_key_snapshot 必须在 upsert 前按当前群/证明判断 v2 是否仍激活");
+        .rfind("group_v2_authority_state(&tx, group_id)")
+        .expect("apply_group_key_snapshot 必须在 upsert 前按治理权威判群名门控");
     assert!(
         snapshot[snap_read_at..snap_gate_at].contains("map_err")
             && snapshot[snap_read_at..snap_gate_at].contains('?'),
-        "v2 激活判定出错必须让快照事务报错回滚（fail closed），不得当成 legacy"
+        "治理权威判定出错必须让快照事务报错回滚（fail closed），不得当成 legacy"
     );
 
-    // 同一不变量也在 legacy 群消息信封路径上：v2 激活时 roster/group_name/creator 都由
+    // 同一不变量也在 legacy 群消息信封路径上：有签名权威时 roster/group_name/creator 都由
     // 签名状态说了算，群消息快照必须整笔拒绝（不能只拦 group_name 而放行 roster 写入）。
     let gossip = rust_fn_body(db_groups, "pub fn apply_group_gossip_snapshot(");
     let gossip_flat = code_flat(&gossip);
     let gossip_read_at = gossip_flat
-        .find("group_v2_active(&tx,group_id,me).map_err(|_|rusqlite::Error::InvalidQuery)?")
-        .expect("apply_group_gossip_snapshot 必须在写任何数据前严格判定 v2 是否仍激活（Err 回滚）");
-    let gossip_reject = "ifv2_active{returnOk(GroupSnapshotOutcome{applied:false,first_membership});}";
+        .find("letv2_authority=group_v2_authority(&tx,group_id).map_err(|_|rusqlite::Error::InvalidQuery)?")
+        .expect("apply_group_gossip_snapshot 必须在写任何数据前严格判定治理权威（Err 回滚）");
+    let gossip_reject = "ifv2_authority{returnOk(GroupSnapshotOutcome{applied:false,first_membership});}";
     let gossip_reject_at = gossip_flat
         .find(gossip_reject)
-        .expect("apply_group_gossip_snapshot 必须在 v2 激活时整笔拒绝（applied:false + first_membership）");
+        .expect("apply_group_gossip_snapshot 必须在有签名权威时整笔拒绝（applied:false + first_membership）");
     let gossip_upsert_at = gossip_flat
         .find("upsert_group_in_tx(")
         .expect("apply_group_gossip_snapshot 的 upsert 锚点不见了");
@@ -1153,24 +1164,28 @@ fn legacy_rename_paths_are_gated_only_while_v2_is_active() {
         gossip_read_at < gossip_reject_at
             && gossip_reject_at < gossip_upsert_at
             && gossip_reject_at < gossip_members_at,
-        "群消息的 active 整笔拒绝必须早于 upsert 与成员表写（read {gossip_read_at} / reject {gossip_reject_at} / upsert {gossip_upsert_at} / members {gossip_members_at}）"
+        "群消息的权威整笔拒绝必须早于 upsert 与成员表写（read {gossip_read_at} / reject {gossip_reject_at} / upsert {gossip_upsert_at} / members {gossip_members_at}）"
     );
     assert!(
         !gossip.contains("legacy_group_rename_allowed("),
-        "apply_group_gossip_snapshot 不应再保留只拦群名的旧门控 ⇒ active 群消息仍可注入名册/creator"
+        "apply_group_gossip_snapshot 不应再保留只拦群名的旧门控 ⇒ 有权威时群消息仍可注入名册/creator"
+    );
+    assert!(
+        !gossip.contains("group_v2_active("),
+        "apply_group_gossip_snapshot 不得按实际保护能力判权 ⇒ 缺群钥/缺证明会回退 legacy 放行群消息快照"
     );
 }
 
-/// 整群仍完整处于 v2 时，群治理命令（改名 / 加人 / 移人）只允许群主本人；
-/// 管理员在 v2 群只是数据，不能再借命令入口改群；混合/降级群回退 legacy manager。
+/// 已接受签名 v2 状态存在时，群治理命令（改名 / 加人 / 移人）只允许签名状态里的 creator 本人；
+/// 管理员只是数据，不能再借命令入口改群；只有从未接受签名状态的真 legacy 群回退 legacy manager。
 /// 行为半边：
-/// `db::startup_safety_tests::signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin`
-/// 与 `mixed_group_fallback_allows_admin_grant_and_rename_while_v2_inactive` 真跑 DB/命令
-/// helper，`signed_group_change_is_owner_only_while_v2_is_active` 钉纯门控真值表。
+/// `signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin`、
+/// `signed_state_authority_blocks_legacy_admin_and_rename_when_protection_incomplete` 与
+/// `signed_group_change_is_owner_only_under_v2_authority` 真跑 DB/命令 helper。
 /// 这里钉命令层接线与顺序（锚点缺失即 panic，防扫描型守卫空转）：
 /// - 三个 manager-capable 命令都必须在初读之后、本地写库/广播之前，**持锁重读群行**
-///   并调用 `signed_state_blocks_non_owner`（它内部用 `group_v2_active` 判断 v2 是否仍
-///   激活，读失败 `?` 向上拒绝；`Ok(false)` 回退 legacy）；
+///   并调用 `signed_state_blocks_non_owner`（它内部用 `group_v2_authority_state` 判断治理
+///   权威，读失败 `?` 向上拒绝；`Ok(false)` 才回退真 legacy）；
 /// - 越权分支必须复用既有 `GROUP_*_OWNER_ONLY` 码并 `return Err(coded(...))`，不能只打日志；
 /// - `group_appoint_admin` / `group_remove_admin` 本来就是 creator-only，由既有
 ///   `group_management_authorization_is_checked_before_the_write` 守住，不在此重复。
@@ -1218,7 +1233,7 @@ fn v2_group_governance_commands_recheck_owner_only_under_lock() {
             .find("signed_state_blocks_non_owner(")
             .unwrap_or_else(|| {
                 panic!(
-                    "{sig} 没有调用 signed_state_blocks_non_owner ⇒ v2 群管理员仍可改名/加人/移人"
+                    "{sig} 没有调用 signed_state_blocks_non_owner ⇒ 有签名权威群的管理员仍可改名/加人/移人"
                 )
             });
         let code_at = body[helper_at..]
@@ -1232,7 +1247,7 @@ fn v2_group_governance_commands_recheck_owner_only_under_lock() {
         });
         assert!(
             reread_at < helper_at && helper_at < code_at && code_at < write_at,
-            "{sig}: 必须按「持锁重读群行 → 严格读 gsv2 判权 → owner-only 拒绝 → 本地写库」的顺序（重读 {reread_at} / 判权 {helper_at} / 拒绝 {code_at} / 写 {write_at}）"
+            "{sig}: 必须按「持锁重读群行 → 严格读治理权威判权 → owner-only 拒绝 → 本地写库」的顺序（重读 {reread_at} / 判权 {helper_at} / 拒绝 {code_at} / 写 {write_at}）"
         );
         assert!(
             body[..helper_at].contains("s.db.lock()"),
@@ -1253,58 +1268,66 @@ fn v2_group_governance_commands_recheck_owner_only_under_lock() {
         }
     }
 
-    // helper 自己必须用 `group_v2_active` 判断 v2 是否仍激活（读错 Err 向上，而非折成
-    // legacy），并按本地 `me` 与持锁重读的 creator 判定 owner-only。
+    // helper 自己必须用 `group_v2_authority_state` 判断治理权威（读错 Err 向上，而非折成
+    // legacy），并要求调用者同时是签名状态的 creator 与持锁重读的本地 creator。
     let helper = rust_fn_body(commands, "pub(crate) fn signed_state_blocks_non_owner(");
-    let active_at = helper
-        .find("db::group_v2_active(")
-        .expect("signed_state_blocks_non_owner 没有判断 v2 是否仍激活（或按 gsv2 存在误挡混合群）");
-    let active_end = helper[active_at..]
+    let authority_at = helper
+        .find("db::group_v2_authority_state(")
+        .expect("signed_state_blocks_non_owner 没有判断已接受签名状态的治理权威");
+    let authority_end = helper[authority_at..]
         .find(';')
-        .map(|i| active_at + i)
+        .map(|i| authority_at + i)
         .unwrap_or(helper.len());
     assert!(
-        helper[active_at..active_end].contains("map_err")
-            && helper[active_at..active_end].contains('?'),
-        "命令层 v2 激活判定失败必须 Err（fail closed），不得折成 legacy 放行"
+        helper[authority_at..authority_end].contains("map_err")
+            && helper[authority_at..authority_end].contains('?'),
+        "命令层治理权威判定失败必须 Err（fail closed），不得折成 legacy 放行"
     );
     assert!(
-        helper.contains("group_v2_active(conn, group_id, me)"),
-        "命令层必须按本地设备 me 判断 v2 是否仍激活（缺自证的本机也可能在 legacy 群）"
+        helper.contains("group_v2_authority_state(conn, group_id)"),
+        "命令层必须按已接受签名状态判断治理权威（不要求当前群钥/对端自证）"
     );
     assert!(
         helper.contains("signed_group_change_allowed("),
-        "命令层必须复用 db::signed_group_change_allowed 纯门控（v2 管理员不是管理者）"
+        "命令层必须复用 db::signed_group_change_allowed 纯门控（有权威时管理员不是管理者）"
     );
     assert!(
-        helper.contains("current_creator"),
-        "命令层判权必须比对持锁重读的本地 creator（v2 激活时 group_v2_active 已核对签名状态 creator）"
+        helper.contains("current_creator") && helper.contains("signed_owner"),
+        "命令层判权必须同时比对持锁重读的本地 creator 与签名状态的 creator"
+    );
+    assert!(
+        code_flat(&helper).contains("owner==me"),
+        "命令层判权必须要求调用者就是签名状态的 creator（本地 creator 漂移不得放行假群主）"
+    );
+    assert!(
+        !helper.contains("db::group_v2_active("),
+        "命令层判权不得按实际保护能力判定 ⇒ 缺群钥/缺证明会回退 legacy 放行管理员"
     );
     assert!(
         !helper.contains("get_group_state_v2("),
-        "命令层不得退回按 gsv2 是否存在判定 ⇒ 混合/降级群管理员会被死挡"
+        "命令层不得退回按 gsv2 是否有效直接判定（应复用 authority_state 的严格读取）"
     );
 }
 
-/// 混合/降级群回退 legacy 的存储层接线：
-/// - `apply_group_key_snapshot` 在函数开头严格判 `group_v2_active`：active + 无 grant 必须
-///   早退 `Ok(reject)`（零写入）；grant 分支只有在 `v2_active` 为真时才执行 v2-only 的
-///   sender==creator 限制与 v2 epoch 水位，非活跃时不得按签名状态抬水位（但 legacy
-///   `gk-epoch` 检查必须保留），读错/fail closed 仍让事务回滚；
-/// - e75 的 `sign_group_transfer_v2` 规则有意不随激活状态放宽：只要存在已接受状态，
-///   缺任一当前成员证明就拒绝转让（混合群转让必须补齐所有证明）。
+/// 有签名治理权威时的存储层 grant/epoch 接线：
+/// - `apply_group_key_snapshot` 在函数开头严格判 `group_v2_authority_state`：有权威 + 无 grant
+///   必须早退 `Ok(reject)`（零写入）；grant 分支只有在有权威时才执行 owner==creator 限制与
+///   签名 `key_epoch` 水位，真 legacy 群不得按签名状态抬水位（但 legacy `gk-epoch` 检查必须
+///   保留），读错/fail closed 仍让事务回滚；
+/// - e75 的 `sign_group_transfer_v2` 规则有意不随保护能力放宽：只要存在已接受状态，
+///   缺任一当前成员证明就拒绝转让（混合/降级群转让必须补齐所有证明）。
 #[test]
-fn mixed_group_fallback_keeps_v2_only_grant_rules_behind_group_v2_active() {
+fn signed_state_authority_keeps_v2_grant_rules_even_when_protection_incomplete() {
     let db_groups = include_str!("db/groups.rs");
     let snapshot = rust_fn_body(db_groups, "pub fn apply_group_key_snapshot(");
     let snapshot_flat = code_flat(&snapshot);
-    let early_active_at = snapshot_flat
-        .find("group_v2_active(&tx,group_id,receiver_id).map_err(|_|rusqlite::Error::InvalidQuery)?")
-        .expect("snapshot 没有在开头严格判定 v2 是否仍激活（读错必须 Err 回滚）");
-    let early_reject = "ifv2_active&&grant.is_none(){returnOk(reject);}";
+    let early_authority_at = snapshot_flat
+        .find("letv2_authority=group_v2_authority_state(&tx,group_id).map_err(|_|rusqlite::Error::InvalidQuery)?")
+        .expect("snapshot 没有在开头严格判定治理权威（读错必须 Err 回滚）");
+    let early_reject = "ifauthority_owner.is_some()&&grant.is_none(){returnOk(reject);}";
     let early_reject_at = snapshot_flat
         .find(early_reject)
-        .expect("snapshot 没有在开头拒绝「v2 激活 + 无 grant」的旧快照 ⇒ 旧端仍可改名册/群名/时钟");
+        .expect("snapshot 没有在开头拒绝「有签名权威 + 无 grant」的旧快照 ⇒ 旧端仍可改名册/群名/时钟");
     let grant_start = snapshot
         .find("if let Some(proof) = grant {")
         .expect("apply_group_key_snapshot 的 grant 分支锚点不见了");
@@ -1315,10 +1338,10 @@ fn mixed_group_fallback_keeps_v2_only_grant_rules_behind_group_v2_active() {
         .find("set_setting(&tx,&slot,&stamp)?")
         .expect("apply_group_key_snapshot 的第一处写锚点不见了");
     assert!(
-        early_active_at < early_reject_at
+        early_authority_at < early_reject_at
             && early_reject_at < grant_start_flat
             && early_reject_at < first_write_flat,
-        "active + 无 grant 的整笔拒绝必须早于 grant 分支与任何写入（read {early_active_at} / reject {early_reject_at} / grant {grant_start_flat} / write {first_write_flat}）"
+        "有权威 + 无 grant 的整笔拒绝必须早于 grant 分支与任何写入（read {early_authority_at} / reject {early_reject_at} / grant {grant_start_flat} / write {first_write_flat}）"
     );
     let grant_end = snapshot[grant_start..]
         .find("} else if left.is_some() || seen.is_some() {")
@@ -1326,26 +1349,35 @@ fn mixed_group_fallback_keeps_v2_only_grant_rules_behind_group_v2_active() {
         .expect("apply_group_key_snapshot 的 grant 分支结束锚点不见了");
     let grant = &snapshot[grant_start..grant_end];
     assert!(
-        !grant.contains("group_v2_active("),
-        "grant 分支必须复用快照开头那一次严格 active 判定（不得在分支里按 gsv2 存在与否重判）"
+        !grant.contains("group_v2_authority(")
+            && !grant.contains("group_v2_active(")
+            && !grant.contains("get_group_state_v2("),
+        "grant 分支必须复用快照开头那一次严格权威判定（不得在分支里按保护能力/gsv2 存在与否重判）"
     );
     assert!(
-        grant.contains("if v2_active && sender_id != creator"),
-        "v2-only 的 sender==creator 限制必须由 v2_active 守卫（混合/降级群管理员 grant 不得被死挡）"
+        grant.contains("let creator = authority_owner"),
+        "有签名权威时 grant 的 creator 必须取签名状态里的 creator，不能取本地 legacy 行"
     );
     assert!(
-        grant.contains("let v2_epoch = if v2_active { legacy_epoch } else { 0 };"),
-        "v2 epoch 水位只能在 v2_active 时抬升；非活跃时必须归零保留 legacy 行为"
+        grant.contains("if authority_owner.is_some() && sender_id != creator.as_str()"),
+        "有签名权威时 owner-only 的 sender==creator 限制必须由 authority_owner 守卫（真 legacy 群管理员 grant 不得被死挡）"
+    );
+    assert!(
+        grant.contains("let v2_epoch = authority_epoch;"),
+        "签名 epoch 水位必须在有治理权威时抬升；真 legacy 群必须为 0 以保留 legacy 行为"
     );
     assert!(
         grant.contains("proof.key_epoch < current_epoch")
             && grant.contains("proof.key_epoch == current_epoch && current_key.is_some()"),
-        "legacy epoch/key 连续性检查必须保留（非活跃群仍由 gk-epoch 防旧钥/旧主回滚）"
+        "legacy epoch/key 连续性检查必须保留（真 legacy 群仍由 gk-epoch 防旧钥/旧主回滚）"
     );
     assert!(
-        !grant.contains("signed_group_change_allowed")
-            && !grant.contains("get_group_state_v2("),
-        "grant 分支不得退回按 gsv2 是否存在/旧纯门控判定 ⇒ 混合群会被死挡"
+        !grant.contains("signed_group_change_allowed"),
+        "grant 分支不得退回旧纯门控判定"
+    );
+    assert!(
+        !snapshot.contains("group_v2_active("),
+        "存储层旧通道门控不得按实际保护能力判定（缺群钥/缺证明会回退 legacy 放权）"
     );
 
     let state_src = include_str!("db/group_state_v2.rs");
@@ -1360,37 +1392,37 @@ fn mixed_group_fallback_keeps_v2_only_grant_rules_behind_group_v2_active() {
         "e75 规则必须保留：已有签名状态但缺成员证明时拒绝转让"
     );
     assert!(
-        !transfer.contains("group_v2_active("),
-        "e75 转让规则有意不随混合/降级回退放宽（混合群转让必须补齐所有证明）"
+        !transfer.contains("group_v2_active(") && !transfer.contains("group_v2_authority("),
+        "e75 转让规则有意不随保护能力/权威门控放宽（只要存在已接受状态，转让必须补齐所有证明）"
     );
 }
 
-/// 旧版 `GroupCreatorChanged` 广播只在整群不再完整处于 v2 时才可改本地 creator；
-/// v2 激活或状态读失败必须留具名码并直接返回（v2 群主转让只走群主签名的 GroupStateV2）。
+/// 旧版 `GroupCreatorChanged` 与一次性 `GroupMemberRemoved` 由已接受签名状态的治理权威挡住：
+/// 有签名权威或状态读失败必须留具名码并直接返回（v2 群主转让/移除只认群主签名的 GroupStateV2）；
+/// 只有从未接受签名状态的真 legacy 群才落旧规则。保护能力不完整（缺群钥/缺自证/漂移）不回退。
 ///
 /// 行为半边：`db::startup_safety_tests::v2_transfer_refuses_missing_member_proof_and_keeps_creator`
 /// 真跑签名转让；这里钉接线与顺序（锚点缺失即 panic，防扫描型守卫空转）：
 /// - `handle_group_creator_changed` 必须在 `db::set_group_creator(` 之前严格调用
-///   `db::group_v2_active(&dbc, &group_id, &state.device_id)`；`Ok(true)` 与 `Err` 都走
-///   具名拒绝码 `GROUP_LEGACY_CREATOR_CHANGE_REJECTED` 并 `return`，`Ok(false)` 才落到
-///   原有 legacy v1 判定（当前 creator 发起且新群主是成员）；
+///   `db::group_v2_authority(&dbc, &group_id)`；`Ok(true)` 与 `Err` 都走具名拒绝码
+///   `GROUP_LEGACY_CREATOR_CHANGE_REJECTED` 并 `return`，`Ok(false)` 才落到原有 legacy v1 判定；
 /// - 签名 `GroupStateV2` 接收路径仍走 `db::apply_direct_group_state_v2`，其内部
 ///   `accept_group_state_v2` 仍负责 `set_group_creator`（含转让），不得被旧通道拒绝码挡住；
-/// - 本轮明确不动 `handle_group_member_removed` / `handle_group_member_left`：它们仍是
-///   旧版在线移人/退群的收口，等签名移除流程落地后再另开任务加门控。
+/// - `handle_group_member_removed` 同样按治理权威门控，拒绝早于删群/删成员写点；
+/// - 主动退群 `handle_group_member_left` 仍走旧通道通知剩余成员/群主（不得被门控一并挡死）。
 #[test]
-fn legacy_creator_change_is_rejected_only_while_v2_is_active() {
+fn legacy_creator_change_and_removal_are_rejected_under_v2_authority() {
     let membership = include_str!("network/transport/group_membership.rs");
     let creator = rust_fn_body(membership, "async fn handle_group_creator_changed(");
     let read_at = creator
-        .find("db::group_v2_active(&dbc, &group_id, &state.device_id)")
-        .expect("handle_group_creator_changed 没有按当前群/群钥/全员证明判断 v2 是否仍激活 ⇒ v2 群仍可被旧转让帧改 creator");
+        .find("db::group_v2_authority(&dbc, &group_id)")
+        .expect("handle_group_creator_changed 没有按已接受签名状态判断治理权威 ⇒ 缺群钥/缺证明的 v2 群仍可被旧转让帧改 creator");
     let write_at = creator
         .find("db::set_group_creator(")
         .expect("handle_group_creator_changed 的 legacy 写锚点不见了 ⇒ 本判据需随实现更新");
     assert!(
         read_at < write_at,
-        "active 判定必须先于 legacy creator 写（read {read_at} / write {write_at}）"
+        "治理权威判定必须先于 legacy creator 写（read {read_at} / write {write_at}）"
     );
     let before_write = &creator[..write_at];
     assert!(
@@ -1398,19 +1430,19 @@ fn legacy_creator_change_is_rejected_only_while_v2_is_active() {
         "旧版 creator 变更被拒必须留具名码 GROUP_LEGACY_CREATOR_CHANGE_REJECTED"
     );
     assert!(
-        before_write.contains("reason=v2_active")
+        before_write.contains("reason=v2_authority")
             && before_write.contains("reason=state_read_error"),
-        "拒绝日志必须区分「v2 仍激活」与「状态读取失败」两种原因"
+        "拒绝日志必须区分「有签名治理权威」与「状态读取失败」两种原因"
     );
     let ok_false_at = before_write
         .find("Ok(false) => {}")
-        .expect("Ok(false) 必须留给 legacy v1 路径（不能被 active 判定吞掉）");
+        .expect("Ok(false) 必须留给 legacy v1 路径（不能被权威判定吞掉）");
     let ok_true_at = before_write
         .find("Ok(true) =>")
-        .expect("group_v2_active 的 Ok(true) 拒绝臂不见了");
+        .expect("group_v2_authority 的 Ok(true) 拒绝臂不见了");
     let err_at = before_write
         .find("Err(e) =>")
-        .expect("group_v2_active 的 Err 拒绝臂不见了 ⇒ 状态损坏时可能继续改 creator");
+        .expect("group_v2_authority 的 Err 拒绝臂不见了 ⇒ 状态损坏时可能继续改 creator");
     assert!(
         ok_false_at < ok_true_at && ok_true_at < err_at,
         "拒绝臂顺序应为 Ok(false) 放行 → Ok(true) 拒绝 → Err 拒绝"
@@ -1418,7 +1450,7 @@ fn legacy_creator_change_is_rejected_only_while_v2_is_active() {
     assert!(
         before_write[ok_true_at..err_at].contains("return;")
             && before_write[err_at..].contains("return;"),
-        "v2 激活与状态读失败都必须 fail closed 直接返回，不得落到 legacy creator 写"
+        "有签名权威与状态读失败都必须 fail closed 直接返回，不得落到 legacy creator 写"
     );
     assert!(
         before_write.contains("g.creator == from && g.members.contains(&to)"),
@@ -1429,8 +1461,12 @@ fn legacy_creator_change_is_rejected_only_while_v2_is_active() {
         "三个分支都必须排在 legacy 写之前"
     );
     assert!(
+        !before_write.contains("group_v2_active("),
+        "handle_group_creator_changed 不得按实际保护能力判权 ⇒ 缺群钥/缺证明会回退 legacy 让旧主改 creator"
+    );
+    assert!(
         !before_write.contains("db::get_group_state_v2("),
-        "handle_group_creator_changed 不得退回按 gsv2 是否存在判定 ⇒ 混合/降级群会被死挡"
+        "handle_group_creator_changed 不得退回按 gsv2 是否存在判定 ⇒ 缺证明/群名漂移的群会死挡或绕过"
     );
 
     // 签名 v2 路径仍能改 creator：GroupStateV2 接收臂经 apply_direct_group_state_v2，
@@ -1451,16 +1487,16 @@ fn legacy_creator_change_is_rejected_only_while_v2_is_active() {
         "旧版 GroupCreatorChanged 的拒绝码不得进入签名状态接受路径"
     );
 
-    // 签名移除流程已落地：显式移人的旧版一次性 GroupMemberRemoved 只在整群不再完整处于 v2 时
-    // 才可驱动删除/名册变更（设计 §6.5：旧 GroupMemberRemoved 只用于 v1）。v2 激活或状态读失败
-    // 必须留具名码并 return，且门控早于删群/删成员写点（否则可凭未确认的一次性帧删掉 v2 群）。
+    // 签名移除流程已落地：显式移人的旧版一次性 GroupMemberRemoved 只在从未接受签名状态的
+    // 真 legacy 群才可驱动删除/名册变更（设计 §6.5：旧 GroupMemberRemoved 只用于 v1）。
+    // 有签名权威或状态读失败必须留具名码并 return，且门控早于删群/删成员写点。
     let removed = rust_fn_body(membership, "async fn handle_group_member_removed(");
     let removed_gate_at = removed
-        .find("db::group_v2_active(&dbc, &group_id, &state.device_id)")
-        .expect("handle_group_member_removed 没有按当前群/群钥/全员证明判断 v2 是否仍激活 ⇒ v2 群仍可被旧移除帧删掉");
+        .find("db::group_v2_authority(&dbc, &group_id)")
+        .expect("handle_group_member_removed 没有按已接受签名状态判断治理权威 ⇒ 缺群钥/缺证明的 v2 群仍可被旧移除帧删掉");
     let removed_reject_at = removed
         .find("code=GROUP_LEGACY_REMOVAL_REJECTED")
-        .expect("旧版移除帧在 v2 激活时被拒必须留具名码 GROUP_LEGACY_REMOVAL_REJECTED");
+        .expect("旧版移除帧在有签名权威时被拒必须留具名码 GROUP_LEGACY_REMOVAL_REJECTED");
     let removed_delete_at = removed
         .find("db::delete_group(&dbc, &group_id)")
         .expect("handle_group_member_removed 的 RemoveSelf 删除锚点不见了 ⇒ 本判据需随实现更新");
@@ -1472,19 +1508,24 @@ fn legacy_creator_change_is_rejected_only_while_v2_is_active() {
         removed_gate_at < removed_reject_at
             && removed_reject_at < removed_delete_at
             && removed_reject_at < removed_member_write_at,
-        "v2 激活判定与拒绝必须早于删群/删成员写点（gate {removed_gate_at} / reject {removed_reject_at} / delete {removed_delete_at} / write {removed_member_write_at}）"
+        "治理权威判定与拒绝必须早于删群/删成员写点（gate {removed_gate_at} / reject {removed_reject_at} / delete {removed_delete_at} / write {removed_member_write_at}）"
     );
     assert!(
-        removed_gate.contains("reason=v2_active")
+        removed_gate.contains("reason=v2_authority")
             && removed_gate.contains("reason=state_read_error")
             && removed_gate.contains("return;"),
-        "旧版移除帧被拒必须区分 v2 仍激活 / 状态读取失败，并 fail closed 直接返回"
+        "旧版移除帧被拒必须区分有签名权威 / 状态读取失败，并 fail closed 直接返回"
+    );
+    assert!(
+        !removed.contains("group_v2_active("),
+        "handle_group_member_removed 不得按实际保护能力判权 ⇒ 缺群钥/缺证明会回退 legacy 让旧移除帧删群"
     );
     // 主动退群仍由旧通道通知剩余成员/群主（退群者无法签发群主状态；群主收到后换钥并发布
     // 签名状态，设计 §6.5 对退群的恢复路径仍依赖它）。不得被本轮移除门控一并挡死。
     let left = rust_fn_body(membership, "async fn handle_group_member_left(");
     assert!(
         !left.contains("group_v2_active(")
+            && !left.contains("group_v2_authority(")
             && !left.contains("GROUP_LEGACY_REMOVAL_REJECTED")
             && !left.contains("GROUP_LEGACY_CREATOR_CHANGE_REJECTED"),
         "handle_group_member_left 不应被 v2 门控阻断（退群通知是群主换钥/发布新状态的入口）"
@@ -3135,25 +3176,38 @@ fn discovery_probe_targets_routed_endpoints_and_relay_circuits() {
     );
 }
 
-/// 保护级别展示的口径：只有 `group_v2_active` 确认为 true 才报 `"v2"`；false 报
-/// `"legacy"`（旧版 / 混合 / 降级）。读取或校验错误不得被折成任何确定级别 —— 命令体的
-/// `Err` 必须向上传播（真实库三态见 `db::startup_safety_tests` 的
-/// `group_protection_level_reports_legacy_v2_and_surfaces_read_errors`）。
+/// 保护级别展示的口径（三态）：只有已接受签名权威存在且 `group_v2_active` 确认为 true
+/// 才报 `"v2"`；有签名权威但保护能力不完整（缺当前群钥/缺自证/名册漂移等）⇒ `"unknown"`；
+/// 从未接受签名状态 ⇒ `"legacy"`。读取或校验错误不得被折成任何确定级别 —— 命令体的 `Err`
+/// 必须向上传播（真实库三态见 `db::startup_safety_tests` 的
+/// `group_protection_level_reports_legacy_unknown_v2_and_surfaces_read_errors`）。
 #[test]
-fn group_protection_level_label_reports_v2_only_when_active() {
-    assert_eq!(crate::commands::group_protection_level_label(false), "legacy");
-    assert_eq!(crate::commands::group_protection_level_label(true), "v2");
+fn group_protection_level_label_reports_legacy_unknown_v2() {
+    assert_eq!(crate::commands::group_protection_level_label(false, false), "legacy");
+    assert_eq!(crate::commands::group_protection_level_label(true, false), "unknown");
+    assert_eq!(crate::commands::group_protection_level_label(true, true), "v2");
+    assert_eq!(
+        crate::commands::group_protection_level_label(false, true),
+        "legacy",
+        "没有签名权威时（正常不可能 active）也不得报 v2"
+    );
 
     let groups = include_str!("commands/groups.rs");
     let blocking = rust_fn_body(groups, "pub(crate) fn group_protection_level_blocking(");
     let flat = code_flat(&blocking);
+    let authority_at = flat
+        .find("db::group_v2_authority(conn,group_id).map_err(")
+        .expect("保护级别必须复用 db::group_v2_authority 的严格判定（不能自己读 gsv2，或把读错当成 legacy）");
+    let active_at = flat
+        .find("db::group_v2_active(conn,group_id,me).map_err(")
+        .expect("保护级别必须复用 db::group_v2_active 的严格实际保护能力判定（缺当前群钥不得报 v2）");
     assert!(
-        flat.contains("db::group_v2_active(conn,group_id,me).map_err("),
-        "保护级别必须复用 db::group_v2_active 的严格判定（不能自己读 gsv2，或把读错当成 legacy）"
+        authority_at < active_at,
+        "先判治理权威（区分 legacy/unknown），再判实际保护能力（v2）：authority {authority_at} / active {active_at}"
     );
     assert!(
-        flat.contains("})?;Ok(group_protection_level_label(v2_active).to_string())"),
-        "group_v2_active 的 Err 必须 `?` 原样向上，只有 Ok(false)/Ok(true) 才经过纯映射"
+        flat.contains("Ok(group_protection_level_label(v2_authority,v2_active).to_string())"),
+        "两个判定的 Err 必须 `?` 原样向上，只有 Ok 结果才经过纯三态映射"
     );
     assert!(
         flat.contains("GROUP_PROTECTION_LEVEL_READ_FAILED"),

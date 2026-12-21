@@ -96,17 +96,91 @@ pub fn get_group_state_v2(
     Ok(Some(envelope))
 }
 
-/// 当前群是否完整处于 v2 保护：已接受的签名状态仍与当前群行、群钥 epoch、
-/// 当前成员/管理员名册完全一致，且每个当前成员都能拿出可绑定的 v2 自证。
+/// 已接受签名 v2 状态的治理权威快照（只读）：`(state.creator, state.key_epoch)`。
+///
+/// 治理权只看「本机是否已接受一份有效签名的 `gsv2:` 状态、且当前群行存在」：
+/// - 没有 `gsv2:`，或已有状态但当前群行不存在 ⇒ `Ok(None)`（真 legacy / 无群可管）；
+/// - `gsv2:` 损坏或验签/结构校验失败、群行/存储读库失败 ⇒ `Err`（调用方 fail closed，
+///   绝不能折成 legacy 把管理权交还旧管理员）；
+/// - **不**要求当前群钥、对端自证、名册/群名/管理员/`creator`/epoch 与 legacy 群行一致：
+///   那些是「实际保护能力」（[`group_v2_active`]）的条件。暂时缺证明、缺钥或群名漂移时，
+///   管理权仍归已接受签名状态的 `creator`，旧管理员与旧通道不得借机扩权或回滚。
+///
+/// 权限与单调性由接受路径 [`accept_group_state_after`] 负责（本地已有状态时只接受严格
+/// 更高版本、且只能由当前签名 `creator` 签发）；本函数只读取已落库的已接受状态，不比较
+/// legacy 行，因此旧 legacy 转让/改名帧无法改变权威，也不存在按旧状态回退的入口。
+pub fn group_v2_authority_state(
+    conn: &rusqlite::Connection,
+    group_id: &str,
+) -> Result<Option<(String, u64)>, String> {
+    let Some(envelope) = get_group_state_v2(conn, group_id)? else {
+        return Ok(None);
+    };
+    if get_group_checked(conn, group_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((envelope.state.creator, envelope.state.key_epoch)))
+}
+
+/// 该群的管理权是否由已接受的签名 `gsv2` 状态治理（严格读取，见
+/// [`group_v2_authority_state`]）。
+///
+/// 这是**管理权威**的唯一判据，与 [`group_v2_active`]（实际保护能力）解耦：
+/// 缺当前群钥/缺对端自证/名册或群名不一致都只影响保护能力，不会把管理权交还旧管理员。
+/// 真 legacy 群（从未接受过签名状态）返回 `Ok(false)`，沿用旧版群主/管理员规则。
+/// 损坏状态或读库失败返回 `Err`，调用方必须 fail closed。
+pub fn group_v2_authority(
+    conn: &rusqlite::Connection,
+    group_id: &str,
+) -> Result<bool, String> {
+    Ok(group_v2_authority_state(conn, group_id)?.is_some())
+}
+
+/// 当前本地群钥是否就绪：`gk:{group}` 存在、是规范 base64 的 32 字节密钥，且未被退役。
+///
+/// 只读判定，不修改任何状态；读库失败返回 `Err`（调用方 fail closed）。这是
+/// [`group_v2_active`]「实际保护能力」的一部分，**不是**治理权威的条件。
+fn current_group_key_valid(
+    conn: &rusqlite::Connection,
+    group_id: &str,
+) -> Result<bool, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let Some(encoded) = get_setting_checked(conn, &format!("gk:{group_id}"))
+        .map_err(|e| format!("failed to read current group key for group {group_id:?}: {e}"))?
+    else {
+        return Ok(false);
+    };
+    let decoded: Option<[u8; 32]> = STANDARD
+        .decode(&encoded)
+        .ok()
+        .and_then(|raw| raw.try_into().ok());
+    if decoded.is_none() {
+        return Ok(false);
+    }
+    let retired = get_setting_checked(conn, &retired_key_slot(group_id, &encoded))
+        .map_err(|e| format!("failed to read retired group key marker for group {group_id:?}: {e}"))?;
+    Ok(retired.is_none())
+}
+
+/// 当前群是否具备完整的 v2 **实际保护能力**（**不是**管理权威；管理权威见
+/// [`group_v2_authority`]）：已接受的签名状态仍与当前群行、群钥 epoch、
+/// 当前成员/管理员名册完全一致，每个当前成员都能拿出可绑定的 v2 自证，且本机确实
+/// 持有与 `key_epoch` 对应的当前群钥（`gk:` 存在、32 字节 base64、未被退役）。
 ///
 /// - 没有已接受状态，或当前群行不存在 ⇒ `Ok(false)`（按 legacy 处理）；
-/// - `gsv2:` 损坏/验签失败、群行/群钥读库失败 ⇒ `Err`（调用方 fail closed）；
+/// - `gsv2:` 损坏/验签失败、群行/群钥/存储读库失败 ⇒ `Err`（调用方 fail closed）；
 /// - 任一名册字段或 `key_epoch` 不一致、`v2_members` 未精确覆盖当前成员、
-///   任一非本机当前成员缺少可验证的对端自证，或本机不在当前成员里 ⇒ `Ok(false)`。
+///   任一非本机当前成员缺少可验证的对端自证、本机不在当前成员里，或**当前群钥
+///   缺失/非法/已退役** ⇒ `Ok(false)`（保护能力不完整；有签名权威时保护级别为
+///   `"unknown"`，绝不报 `"v2"`）。
 ///
-/// 本机 `me` 的自证以签名状态里已验签的那一份为准（[`get_group_state_v2`] 已校验
-/// 封套与每条成员自证的签名），不要求另存 `v2att:{me}`；其余当前成员必须同时有
-/// `v2att:{member}`、自证与 Hello 绑定的身份一致，且通过
+/// `key_epoch == 0` 的签名状态（尚未安装任何群钥）同样不具备实际保护能力：缺当前
+/// 群钥即 `Ok(false)`。本机 `me` 的自证以签名状态里已验签的那一份为准
+/// （[`get_group_state_v2`] 已校验封套与每条成员自证的签名），不要求另存 `v2att:{me}`；
+/// 其余当前成员必须同时有 `v2att:{member}`、自证与 Hello 绑定的身份一致，且通过
 /// [`group_proof_matches_binding`]（版本正确、不与好友锚定公钥冲突）。
 pub fn group_v2_active(
     conn: &rusqlite::Connection,
@@ -142,6 +216,9 @@ pub fn group_v2_active(
     }
 
     if state.key_epoch != group_key_epoch(conn, group_id).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    if !current_group_key_valid(conn, group_id)? {
         return Ok(false);
     }
 
@@ -778,6 +855,7 @@ mod group_state_v2_tests {
         create_group, get_group_checked, get_group_state_v2, get_setting, replace_group_admins,
         set_group_state_v2, set_setting,
     };
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use crate::crypto::Identity;
     use crate::db::SCHEMA;
     use crate::e2ee_v2::{
@@ -909,7 +987,8 @@ mod group_state_v2_tests {
         }
     }
 
-    /// 真实处于 v2 的群夹具：legacy 群行 + 已接受签名状态 + 一致的群钥 epoch + 全员对端自证。
+    /// 真实处于 v2 的群夹具：legacy 群行 + 已接受签名状态 + 一致的群钥 epoch + 有效当前
+    /// 群钥 + 全员对端自证。
     fn active_conn(actors: &GroupActors) -> Connection {
         let conn = conn_with_legacy_group(actors);
         let envelope = actors.initial();
@@ -920,6 +999,7 @@ mod group_state_v2_tests {
             &envelope.state.key_epoch.to_string(),
         )
         .unwrap();
+        set_setting(&conn, &format!("gk:{GROUP}"), &STANDARD.encode([7u8; 32])).unwrap();
         remember_members(&conn, actors);
         conn
     }
@@ -981,6 +1061,39 @@ mod group_state_v2_tests {
         mismatch = active_conn(&actors);
         set_setting(&mismatch, &format!("gk-epoch:{GROUP}"), "1").unwrap();
         assert_eq!(super::group_v2_active(&mismatch, GROUP, MEMBER), Ok(false));
+
+        // 当前群钥缺失 / 非法 base64 / 长度不是 32 字节 / 已退役 ⇒ 保护能力不完整（false）。
+        let keyless = active_conn(&actors);
+        keyless
+            .execute("DELETE FROM settings WHERE key = ?1", [format!("gk:{GROUP}")])
+            .unwrap();
+        assert_eq!(
+            super::group_v2_active(&keyless, GROUP, MEMBER),
+            Ok(false),
+            "缺当前群钥时不得判为完整 v2 保护（场景 20 失钥现场）"
+        );
+        assert_eq!(super::group_v2_authority(&keyless, GROUP), Ok(true));
+
+        let bad_key = active_conn(&actors);
+        set_setting(&bad_key, &format!("gk:{GROUP}"), "not-base64-32-bytes").unwrap();
+        assert_eq!(super::group_v2_active(&bad_key, GROUP, MEMBER), Ok(false));
+
+        let short_key = active_conn(&actors);
+        set_setting(&short_key, &format!("gk:{GROUP}"), &STANDARD.encode([1u8; 16])).unwrap();
+        assert_eq!(super::group_v2_active(&short_key, GROUP, MEMBER), Ok(false));
+
+        let retired_key = active_conn(&actors);
+        let encoded = STANDARD.encode([7u8; 32]);
+        set_setting(
+            &retired_key,
+            &format!(
+                "gk-retired:{GROUP}:{}",
+                crate::crypto::sha256_hex(encoded.as_bytes())
+            ),
+            "1",
+        )
+        .unwrap();
+        assert_eq!(super::group_v2_active(&retired_key, GROUP, MEMBER), Ok(false));
     }
 
     #[test]
@@ -1038,6 +1151,7 @@ mod group_state_v2_tests {
         let conn = active_conn(&actors);
         set_setting(&conn, &format!("gsv2:{GROUP}"), "{not-json").unwrap();
         assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+        assert!(super::group_v2_authority(&conn, GROUP).is_err());
 
         // 封套签名被篡改 ⇒ Err（get_group_state_v2 验签失败）。
         let conn = active_conn(&actors);
@@ -1050,26 +1164,135 @@ mod group_state_v2_tests {
         )
         .unwrap();
         assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+        assert!(super::group_v2_authority(&conn, GROUP).is_err());
 
         // 群行读失败 ⇒ Err，不能当作「当前群不存在」回 legacy。
         let conn = active_conn(&actors);
         conn.execute_batch("DROP TABLE groups").unwrap();
         assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+        assert!(super::group_v2_authority(&conn, GROUP).is_err());
 
-        // 群钥 epoch 解析失败 ⇒ Err。
+        // 群钥 epoch 解析失败 ⇒ 保护能力 Err；治理权威不读群钥/epoch，仍为 true。
         let conn = active_conn(&actors);
         set_setting(&conn, &format!("gk-epoch:{GROUP}"), "not-a-number").unwrap();
         assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+        assert_eq!(super::group_v2_authority(&conn, GROUP), Ok(true));
 
-        // 对端绑定读取好友锚点失败 ⇒ Err。
+        // 对端绑定读取好友锚点失败 ⇒ 保护能力 Err；治理权威不依赖证明/好友锚点，仍为 true。
         let conn = active_conn(&actors);
         conn.execute_batch("DROP TABLE friends").unwrap();
         assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+        assert_eq!(super::group_v2_authority(&conn, GROUP), Ok(true));
 
         // settings 读失败（连状态都读不出来）⇒ Err。
         let conn = active_conn(&actors);
         conn.execute_batch("DROP TABLE settings").unwrap();
         assert!(super::group_v2_active(&conn, GROUP, MEMBER).is_err());
+        assert!(super::group_v2_authority(&conn, GROUP).is_err());
+    }
+
+    /// 治理权威（management authority）与保护能力（actual protection capability）的分离：
+    /// 已接受签名状态存在时，缺当前群钥 / 缺对端自证 / 名册、管理员、creator、群名、
+    /// epoch 漂移都只让 `group_v2_active` 为 false，`group_v2_authority` 必须保持 true；
+    /// 真 legacy（无 gsv2）才是 false；损坏状态或读库失败必须是 Err（fail closed）。
+    #[test]
+    fn group_v2_authority_survives_missing_key_proofs_and_row_mismatches() {
+        let actors = GroupActors::generate();
+        let active = active_conn(&actors);
+        assert_eq!(super::group_v2_authority(&active, GROUP), Ok(true));
+        assert_eq!(
+            super::group_v2_authority_state(&active, GROUP),
+            Ok(Some((OWNER.to_string(), 2)))
+        );
+
+        // 缺当前群钥：保护能力 false，管理权仍归签名状态。
+        let keyless = active_conn(&actors);
+        keyless
+            .execute("DELETE FROM settings WHERE key = ?1", [format!("gk:{GROUP}")])
+            .unwrap();
+        assert_eq!(super::group_v2_active(&keyless, GROUP, MEMBER), Ok(false));
+        assert_eq!(super::group_v2_authority(&keyless, GROUP), Ok(true));
+
+        // 缺对端自证：保护能力 false，管理权仍归签名状态。
+        let no_proof = active_conn(&actors);
+        super::clear_peer_v2_attestation(&no_proof, ADMIN_A).unwrap();
+        assert_eq!(super::group_v2_active(&no_proof, GROUP, MEMBER), Ok(false));
+        assert_eq!(super::group_v2_authority(&no_proof, GROUP), Ok(true));
+
+        // 群名漂移。
+        let renamed = active_conn(&actors);
+        super::rename_group(&renamed, GROUP, "Changed").unwrap();
+        assert_eq!(super::group_v2_active(&renamed, GROUP, MEMBER), Ok(false));
+        assert_eq!(super::group_v2_authority(&renamed, GROUP), Ok(true));
+
+        // 成员名册漂移。
+        let grown = active_conn(&actors);
+        super::add_group_member(&grown, GROUP, NEWCOMER).unwrap();
+        assert_eq!(super::group_v2_active(&grown, GROUP, MEMBER), Ok(false));
+        assert_eq!(super::group_v2_authority(&grown, GROUP), Ok(true));
+
+        // 管理员名册漂移。
+        let demoted = active_conn(&actors);
+        super::remove_group_admin(&demoted, GROUP, ADMIN_B).unwrap();
+        assert_eq!(super::group_v2_active(&demoted, GROUP, MEMBER), Ok(false));
+        assert_eq!(super::group_v2_authority(&demoted, GROUP), Ok(true));
+
+        // 本地 creator 漂移：签名状态里的 creator 仍是权威。
+        let usurped = active_conn(&actors);
+        super::set_group_creator(&usurped, GROUP, ADMIN_A).unwrap();
+        assert_eq!(super::group_v2_active(&usurped, GROUP, MEMBER), Ok(false));
+        assert_eq!(super::group_v2_authority(&usurped, GROUP), Ok(true));
+        assert_eq!(
+            super::group_v2_authority_state(&usurped, GROUP),
+            Ok(Some((OWNER.to_string(), 2))),
+            "本地 legacy creator 被改后，管理权仍归签名状态的 creator"
+        );
+
+        // epoch 漂移。
+        let stale_epoch = active_conn(&actors);
+        set_setting(&stale_epoch, &format!("gk-epoch:{GROUP}"), "3").unwrap();
+        assert_eq!(super::group_v2_active(&stale_epoch, GROUP, MEMBER), Ok(false));
+        assert_eq!(super::group_v2_authority(&stale_epoch, GROUP), Ok(true));
+
+        // 真 legacy：没有 gsv2 的群仍是 false（保留旧版群主/管理员规则）。
+        let legacy = conn_with_legacy_group(&actors);
+        remember_members(&legacy, &actors);
+        set_setting(&legacy, &format!("gk:{GROUP}"), &STANDARD.encode([7u8; 32])).unwrap();
+        assert_eq!(super::group_v2_active(&legacy, GROUP, MEMBER), Ok(false));
+        assert_eq!(super::group_v2_authority(&legacy, GROUP), Ok(false));
+        assert_eq!(
+            super::group_v2_authority(&legacy, "unknown-group"),
+            Ok(false)
+        );
+
+        // 有 gsv2 但当前群行不存在 ⇒ 不是治理权威（当前群不存在，无群可管）。
+        let no_group = active_conn(&actors);
+        no_group
+            .execute("DELETE FROM groups WHERE id = ?1", [GROUP])
+            .unwrap();
+        assert_eq!(super::group_v2_active(&no_group, GROUP, MEMBER), Ok(false));
+        assert_eq!(super::group_v2_authority(&no_group, GROUP), Ok(false));
+
+        // 损坏状态 / 验签失败 / 群行读库失败 ⇒ Err（fail closed，不能折成 legacy 放权）。
+        let corrupt = active_conn(&actors);
+        set_setting(&corrupt, &format!("gsv2:{GROUP}"), "{not-json").unwrap();
+        assert!(super::group_v2_authority(&corrupt, GROUP).is_err());
+        assert!(super::group_v2_authority_state(&corrupt, GROUP).is_err());
+
+        let tampered = active_conn(&actors);
+        let mut forged = actors.initial();
+        forged.state.name.push_str(" tampered");
+        set_setting(
+            &tampered,
+            &format!("gsv2:{GROUP}"),
+            &serde_json::to_string(&forged).unwrap(),
+        )
+        .unwrap();
+        assert!(super::group_v2_authority(&tampered, GROUP).is_err());
+
+        let broken = active_conn(&actors);
+        broken.execute_batch("DROP TABLE groups").unwrap();
+        assert!(super::group_v2_authority(&broken, GROUP).is_err());
     }
 
     #[test]
