@@ -1,0 +1,69 @@
+# Gosslan E2EE v2 — ChatGPT 工作交接与继续（2026-12-21）
+
+## 状态
+
+ChatGPT 的 Codex Desktop 会话（thread `01a293a1-c777-7892-85cb-a206bddd70b6`）从本仓库上一份交接继续。它先提交了 **Plan 6**（`6c46f082`，群主签名群资料同步 + 首次锚定/转让链 + 原子应用），随后做了 **Plan 7 的未提交候选实现**（群钥 epoch、离线重封、退群/重邀、逐成员封装、TCP `session_v2` 草案、UI 确认等）。它在额度耗尽前被用户要求停下、写完整后续方案；后续方案只在聊天工具状态里写了一个不完整的草稿，**没有落盘**。本文件是接手后的真实状态。
+
+**已完成候选已保全为本地提交：**
+
+- `063e3bea` — `wip: preserve ChatGPT group key lifecycle candidate [impact]`：40 个文件（含新增 `src-tauri/src/network/transport/session_v2.rs`）的原始未提交状态，未改内容。
+- `3fe79e9d` — `test: add Plan 7 candidate tests to baselines [plan]`：把 9 个新测试加入 Windows/macOS 基线。
+- `f00b0ee3` — `fix: reject stale owner group key grants [impact]`：接手后修复一个 Critical（见下）。
+- 当前验证：`node scripts/verify.mjs --group rust` 通过 4/4，**2090 passed, 0 failed, 3 ignored**，fmt/clippy/清单守卫通过（Windows）。
+- 本仓库仍是 **active，不能合并/发布/验收为完整 E2EE v2**。没有 merge/push 授权。
+
+**工作目录：** `D:\fwd\code\gosslan-e2ee-v2`；分支 `feat/e2ee-v2-clean`。
+主 checkout `D:\fwd\code\gosslan` 有其他会话的 21 个未提交修改和另外提交，**不要在那里编辑/提交/清理**。
+
+## ChatGPT 的 Plan 6（已提交）
+
+看 `docs/superpowers/plans/2026-12-20-e2ee-v2-group-state-sync.md` 与 `git show 6c46f082`。提交 6c46f082 包含群主签名群资料同步、首次锚定、转让链、原子应用等；这是 WIP 的基线。此前的 Plan 1–5 已在前一份交接 `HANDOFF-E2EE-V2-2026-12-20.md` 记录。
+
+## ChatGPT 的 Plan 7 候选（已 WIP 提交，不是已验收代码）
+
+相对 `6c46f082` 的主要变化（看 `git diff 6c46f082..063e3bea` 与 `git show --stat 063e3bea`）：
+
+- `db/groups.rs` / `commands/groups.rs` / `group_membership.rs`：密钥 epoch、安装事务、换钥时重封/撤销、退群与重邀记录、旧版/签名群钥处理等。
+- `db/group_offline_queue.rs` / `outbox_flush.rs`：旧群消息换钥重封；坏行隔离。
+- `db/group_state_v2.rs` / `crypto.rs`：逐成员密钥封装、`derive_v2`、`wrap_group_v2`/`unwrap_group_v2`、签名状态接管等。
+- `protocol.rs` / `protocol_tests.rs`：`GroupKeyGrant` 等新字段。
+- `commands/group_announcements.rs` / `group_file_dispatch.rs` / `group_pull.rs`：群文件密钥重包与撤销。
+- `network/transport/session_v2.rs` + transport/dial/queue_policy 等：**TCP-only v2 会话/记录层草案**；没有全路径验证。
+- `src/api/index.ts`、`src/stores/useChatStore.ts`、i18n、storeContract tests：仅旧重邀确认等有限 UI；保护级别、等待轮换、失败恢复 UI **仍未完成**。
+- `docs/ARCHITECTURE-MAP.html` 共 2 行可能只是派生更新；需要时按仓库守卫处理。
+
+ChatGPT 会话日志里最后一次完整 debug 测试（`plan7-debug7.log`）为 2089 passed/3 ignored；它未完成最终 Clippy/双平台清单/跨端动态验证。
+
+## 接手后已做
+
+### 修复 Critical：旧 owner-signed `GroupKey` 可回滚 `GroupStateV2` 的 key epoch
+
+`takeover-review` 在 `3fe79e9d` 发现：先由签名 `GroupStateV2` 安装 K3/epoch3 后，延迟到达的 owner-signed legacy `GroupKeyGrant` K2/epoch2 可绕过 owner 分支的 epoch 检查，`install_group_key_in_tx` 会 retire K3、epoch 增到 4，使后续真实状态也被拒。
+
+已在 `f00b0ee3` 修：`apply_group_key_snapshot` 对所有 sender（包括 owner）用
+`max(gk-epoch, stored v2 state.key_epoch)` 作为 floor，检查 grant 的 key epoch 与同 epoch key 连续性；新增回归测试 `stale_owner_group_key_grant_cannot_roll_back_a_signed_v2_key` 覆盖 K3/epoch3 → K2/epoch2 和 K2/epoch3 拒绝、K3 重发、K4/epoch4 前进。复审接受。全量 Rust 组见上。
+
+## 仍未解决（从 ChatGPT 子代理最终复审的 4 P1/P2 中，接手复查在 3fe79e9d 后确认）
+
+见 `takeover-review` 报告（可查看 subagent 输出，收件箱/聊天记录）：
+
+1. **旧版 `GroupRename` 可覆盖已接受签名群状态的群名**（`handle_group_rename` 只检查 `is_manager` 后直接 `rename_group`；`db/groups.rs` 旧快照路径也会按 owner 改名）。v2 群只应由 owner 的签名状态改写；旧控制帧在 gsv2 存在时应拒绝或至少不能覆盖签名状态。同样检查 creator/admin/members/leave 的旧路径。
+2. **管理员重邀死路**：`group_add_member` 允许 admin，但新 `GroupKeyGrant.creator` 是 owner，重邀离开的前成员时 bootstrap 用 sender 当 creator 且 `proof.creator == sender`；admin ≠ owner 被拒且无确认事件。也已收到签名群钥后 owner 回退旧版、同 key 的 legacy 重邀会 `legacy_invitation_token=None` 并丢弃、无提示。需要统一邀请模型/确认触发，不要靠旧字段碰运气。
+3. **普通恶意成员可伪造 `grant.creator=self`**：首次收到普通成员的签名补发时 bootstrap 仍信任 sender 为 creator（无带外锚）。至少记录 TOFU 限制或增加 owner 锚；需补测试/产品说明。
+4. **Legacy signed `GroupKey` 快照可把已退出成员加回**：非 owner 处理退群后，延迟的 owner grant 仍带旧 roster；需要显式移除水位/重邀证明。
+5. **旧 `GroupKeyGrant` 与同 key 场景可回退 roster/observed 等**（复审批准 f00b0ee3 时留的非阻塞 note：`current_key != Some(key)` 门控导致同 key stale grant 仍被接受，但不再回滚 key/epoch；后续需把 epoch floor 同样用于同-key 证明）。
+6. **`session_v2` TCP 草案未端到端验证**；没有全路径防护、兼容策略和 UI。
+7. **protected level UI / 等待群主轮换 / 管理员 v2 禁用/重邀提示** 仍未完整。
+
+ChatGPT 会话里 ChatGPT 子代理还报过一些早期 P0/P1（转让链、旧数据离群、Hello 能力持久化等）；6c46f082 与 WIP 中部分已修（详见 ChatGPT 子代理报告并核对当前代码），不要假定已全部解决。
+
+## 继续工作建议
+
+- 先把 **旧版控制帧覆盖已签名状态**（#1）与 **admin/legacy re-invite 死路**（#2）做成有回归测试的修复。
+- 再处理 #4/#5 的 legacy roster 回滚与同-key 证明。
+- 检查 `session_v2` 是否是真正接通 v2 握手/记录层且不影响 v1；当前未全路径验证，不能当完成。
+- 审计所有 `superpowers` 设计中的验收项：保护级别 UI、离线密钥包、换钥事务、文件重封、重邀、回滚、双端/断网恢复。
+- 运行至少 `node scripts/verify.mjs --group rust`；新增 Rust 测试要更新两平台 baseline；验证 guard 锚点 `python scripts/verify-guards.py --list`。
+- 不提交/清理主 checkout 的其他会话改动。没有 push/merge 授权。
+
+**当前不是可验收状态；这是一份可继续的 WIP。下一位请先 `git show f00b0ee3`、`git diff 6c46f082..HEAD --stat` 并读 Chatgpt 会话 / Plan 7 日志。**
