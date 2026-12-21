@@ -596,10 +596,21 @@ pub fn apply_group_key_snapshot(
         if proof.creator != creator || proof.key_epoch == 0 || Some(proof.invitation) < seen {
             return Ok(reject);
         }
-        if creator != sender_id && current_key.as_deref() != Some(key)
-            && (proof.key_epoch <= group_key_epoch(&tx, group_id)?
-                || get_group_state_v2(&tx, group_id).map_err(|_| rusqlite::Error::InvalidQuery)?
-                    .is_some_and(|e| e.state.key_epoch > 0)) {
+        // 所有发送者（含群主）共用同一套 epoch/key 连续性规则：已安装密钥的
+        // legacy `gk-epoch` 与已接受的签名 v2 状态 epoch 共同构成水位。旧 epoch
+        // 的迟到 grant 或同 epoch 换钥都拒绝；首次 grant（尚未有当前密钥）与同钥重发仍放行。
+        let legacy_epoch = group_key_epoch(&tx, group_id)?;
+        let v2_epoch = get_group_state_v2(&tx, group_id)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?
+            .map_or(0, |e| e.state.key_epoch);
+        let current_epoch = legacy_epoch.max(v2_epoch);
+        if current_key.as_deref() != Some(key)
+            && (proof.key_epoch < current_epoch
+                || (proof.key_epoch == current_epoch && current_key.is_some())
+                // 非群主保留既有更严格限制：v2 状态已存在或其 epoch 不够新时，
+                // legacy grant 不得换钥（避免绕开群主签名的 v2 状态）。
+                || (creator != sender_id && (proof.key_epoch <= legacy_epoch || v2_epoch > 0)))
+        {
             return Ok(reject);
         }
         let slot = format!("gk-observed:{}:{group_id}{sender_id}", group_id.len());

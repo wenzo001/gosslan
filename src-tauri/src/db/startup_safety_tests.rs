@@ -603,6 +603,111 @@ fn signed_group_key_rejects_skipped_epochs_conflicts_and_non_owner_bootstrap() {
 }
 
 #[test]
+fn stale_owner_group_key_grant_cannot_roll_back_a_signed_v2_key() {
+    use crate::e2ee_v2::{
+        sign_group_state, sign_member_v2, GroupKeyWrapV2, GroupStateV2, MEMBER_V2_VERSION,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let conn = db();
+    let owner = crate::crypto::Identity::generate();
+    let me = crate::crypto::Identity::generate();
+    let peer = crate::crypto::Identity::generate();
+    let members: Vec<String> = ["owner", "me", "peer"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    create_group(&conn, "g", "group", "owner", &members).unwrap();
+
+    let k3 = [3u8; 32];
+    let wrap = |member: &str, public: &str| {
+        let aad =
+            serde_json::to_vec(&("gosslan/v2/group-key-wrap", "g", 3u64, "owner", member)).unwrap();
+        GroupKeyWrapV2 {
+            member_id: member.to_string(),
+            sealed_key: crate::crypto::wrap_group_v2(public, &aad, &k3).unwrap(),
+        }
+    };
+    let state = GroupStateV2 {
+        group_id: "g".into(),
+        state_version: 1,
+        key_epoch: 3,
+        name: "group".into(),
+        creator: "owner".into(),
+        admins: vec![],
+        members: members.clone(),
+        v2_members: vec![
+            sign_member_v2(&owner, "owner", MEMBER_V2_VERSION, 0),
+            sign_member_v2(&me, "me", MEMBER_V2_VERSION, 0),
+            sign_member_v2(&peer, "peer", MEMBER_V2_VERSION, 0),
+        ],
+        key_wraps: vec![
+            wrap("owner", &owner.x25519_public_b64()),
+            wrap("me", &me.x25519_public_b64()),
+            wrap("peer", &peer.x25519_public_b64()),
+        ],
+        clock: 10,
+    };
+    let envelope = sign_group_state(&owner, "owner", state);
+    let installed = std::cell::Cell::new(None);
+    assert_eq!(
+        apply_direct_group_state_v2(&conn, &envelope, &[], "me", &me, |key| {
+            installed.set(Some(key))
+        }),
+        Ok(true)
+    );
+    assert_eq!(installed.get(), Some(k3), "签名 v2 状态必须安装 K3");
+    let key = || get_setting(&conn, "gk:g").unwrap();
+    let epoch = || group_key_epoch(&conn, "g").unwrap();
+    assert_eq!(key(), STANDARD.encode(k3));
+    assert_eq!(epoch(), 3);
+
+    let send = |value: u8, key_epoch: u64, invitation: u64| {
+        let proof = crate::protocol::GroupKeyGrant {
+            invitation,
+            key_epoch,
+            creator: "owner".into(),
+            sig: String::new(),
+        };
+        apply_group_key_snapshot(
+            &conn,
+            "g",
+            "owner",
+            "me",
+            "group",
+            &members,
+            &[],
+            10,
+            true,
+            Some(&STANDARD.encode([value; 32])),
+            Some(&proof),
+        )
+        .unwrap()
+        .applied
+    };
+
+    // 迟到的群主旧钥（K2/epoch2）不得回退已由 v2 K3/epoch3 安装的密钥。
+    assert!(!send(2, 2, 1));
+    assert_eq!(key(), STANDARD.encode(k3));
+    assert_eq!(epoch(), 3);
+    // 同 epoch 换钥同样是冲突，不能进入 install 并把 gk-epoch 推高到 4。
+    assert!(!send(2, 3, 1));
+    assert_eq!(key(), STANDARD.encode(k3));
+    assert_eq!(epoch(), 3);
+    // 同钥同 epoch 重发是幂等确认，仍须接受。
+    assert!(send(3, 3, 1));
+    assert_eq!(key(), STANDARD.encode(k3));
+    assert_eq!(epoch(), 3);
+    // 真正更新的群主密钥（K4/epoch4）仍可继续推进。
+    assert!(send(4, 4, 2));
+    assert_eq!(key(), STANDARD.encode([4u8; 32]));
+    assert_eq!(epoch(), 4);
+    // 推进后旧 epoch grant 仍被拒绝，密钥与 epoch 保持不变。
+    assert!(!send(3, 3, 3));
+    assert_eq!(key(), STANDARD.encode([4u8; 32]));
+    assert_eq!(epoch(), 4);
+}
+
+#[test]
 fn departure_blocks_stale_key_and_roster_but_accepts_owner_reinvite() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let conn = db();
