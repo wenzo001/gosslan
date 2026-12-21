@@ -388,3 +388,17 @@
         assert_eq!(member_id_tail("张三李四王"), "三李四王");
         assert_eq!(member_id_tail(""), "");
     }
+
+    /// 签名 v2 转让的「群主已变更」提示判据：首建/同状态重放/普通资料更新都不该播报，
+    /// 只有已存在群且 creator 真的换人才播报（接线与顺序见 `lib_delivery_shape_tests` 的
+    /// `signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay`）。
+    #[test]
+    fn signed_v2_creator_change_notice_only_for_existing_group_with_new_owner() {
+        // 首次锚定/建群：没有旧群主，不能凭空插一条「群主已变更」。
+        assert!(!signed_state_creator_changed(None, "owner-b"));
+        // 同一状态重放，或普通资料/成员更新（creator 未变）：不重复提示。
+        assert!(!signed_state_creator_changed(Some("owner-a"), "owner-a"));
+        assert!(!signed_state_creator_changed(Some("owner-b"), "owner-b"));
+        // 真正的群主转让：旧 creator 与新状态 creator 不同才提示并重放待处理撤回。
+        assert!(signed_state_creator_changed(Some("owner-a"), "owner-b"));
+    }

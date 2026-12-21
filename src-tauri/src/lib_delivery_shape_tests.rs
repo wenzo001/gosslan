@@ -1551,15 +1551,27 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
         );
     }
 
-    // 这一臂是同步的（没有 await）⇒ 不存在“持着 DB 锁跨 await”的形状；
-    // 只允许提交后的回调刷新缓存，不能绕过存储层直接写群表或 KV。
+    // DB 锁块与接受调用必须是同步的；唯一允许的 await 是 `Ok(true)` 之后（锁外）的
+    // 待重放撤回（`replay_pending_recalls_for_group`）。持锁块内不得出现 await。
     assert!(arm[accept_at..emit_at].contains("state.group_keys"));
     let store = rust_fn_body(all_db_src(), "pub(crate) fn apply_direct_group_state_v2(");
     assert!(store.find("accept_group_state_v2(conn, candidate, transfers, key)?").unwrap()
         < store.find("installed(raw)").unwrap());
+    let match_at = arm
+        .find("match accepted {")
+        .expect("GroupStateV2 接收臂必须在 DB 锁块外按 apply 结果分支");
     assert!(
-        !arm.contains(".await"),
-        "GroupStateV2 接收臂里出现了 await ⇒ DB 锁可能跨 await，且接收路径不应再发起异步副作用"
+        lock_at < accept_at && accept_at < match_at,
+        "DB 锁块必须先于 accept、accept 必须包在锁块内，并在锁外 match 结果"
+    );
+    assert!(
+        !arm[..match_at].contains(".await"),
+        "GroupStateV2 的 DB 锁块 / 接受调用里出现 await ⇒ 锁跨 await"
+    );
+    assert_eq!(
+        arm.matches(".await").count(),
+        1,
+        "GroupStateV2 接收臂只允许一处 await（Ok(true) 后锁外的撤回重放）；新增异步副作用需同步更新守卫"
     );
     for forbidden in [
         "handle_group_key(",
@@ -1579,6 +1591,161 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
             "GroupStateV2 接收臂不许出现 `{forbidden}`：禁止绕过原子接受入口或产生额外副作用"
         );
     }
+}
+
+/// 签名 v2 转让的 UX 副作用：active-v2 接收端拒绝旧版 `GroupCreatorChanged` 后，
+/// 旧通道上的「群主已变更」系统消息与待重放撤回必须由签名 `GroupStateV2` 接收路径补上。
+///
+/// 行为半边：纯函数 `signed_state_creator_changed` 的真值表在
+/// `network::transport::tests::signed_v2_creator_change_notice_only_for_existing_group_with_new_owner`；
+/// 这里钉接线与顺序（锚点缺失即 panic，防扫描型守卫空转）：
+/// - 接受前在同一把 DB 锁内用 `db::get_group_checked` 严格读旧群（区分「群不存在」与「读失败」）；
+///   读失败留具名码 `GROUP_STATE_V2_PRIOR_READ_FAILED` 并按「无旧群」处理，**不得 return/? 阻断接受**；
+/// - 只在 `Ok(true)` 分支内、且 `signed_state_creator_changed(旧 creator, 新 creator)` 为真时：
+///   先 `insert_group_system_message`（文案用既有的
+///   `group_creator_changed_text(state, &resolve_nickname(state, &envelope.state.creator))`），
+///   再 `replay_pending_recalls_for_group(...).await`，最后 `groups-updated`；
+/// - `Ok(false)`（同一状态重放）不插消息、不重放；DB 锁块在任何 await 之前结束；
+/// - 发起方自己不会收到自己的签名状态，本机转让命令仍负责给发起方插提示（不依赖本路径）。
+#[test]
+fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
+    let arms = include_str!("network/transport/handle_group.rs");
+    let body = rust_fn_body(arms, "async fn handle_group_messages(");
+    let arm_at = body
+        .find("Message::GroupStateV2 {")
+        .expect("handle_group 里没有 GroupStateV2 处理臂 ⇒ 无法补回群主变更的 UX 副作用");
+    let catch_at = body.rfind("_ => {}").expect("catch-all 不见了 ⇒ 锚点失效");
+    let arm = &body[arm_at..catch_at];
+    let flat = code_flat(arm);
+
+    let lock_at = flat
+        .find("letdbc=state.db.lock")
+        .expect("GroupStateV2 接收臂必须持 DB 锁读旧群并接受状态");
+    let prior_at = flat
+        .find("db::get_group_checked(&dbc,&envelope.state.group_id)")
+        .expect("必须在接受前用 get_group_checked 严格读旧群（存在性 + creator）；折叠读法分不清读失败");
+    let accept_at = flat
+        .find("db::apply_direct_group_state_v2(")
+        .expect("GroupStateV2 必须仍经 apply_direct_group_state_v2 原子接受");
+    assert!(
+        lock_at < prior_at && prior_at < accept_at,
+        "旧群 creator 必须在同一把 DB 锁内、接受之前读取（lock {lock_at} / prior {prior_at} / accept {accept_at}）"
+    );
+    let read_window = &flat[prior_at..accept_at];
+    assert!(
+        read_window.contains("code=GROUP_STATE_V2_PRIOR_READ_FAILED"),
+        "旧群读失败必须留具名码 GROUP_STATE_V2_PRIOR_READ_FAILED"
+    );
+    assert!(
+        read_window.contains("Err(e)=>{") && read_window.contains("None"),
+        "旧群读失败那一臂必须降级成「没有旧群」(None) ⇒ 不插提示"
+    );
+    assert!(
+        !read_window.contains("return") && !read_window.contains("?"),
+        "旧群只是 UX 读数：读失败不得 return/? 阻断一份有效签名状态的接受"
+    );
+    let match_at = flat
+        .find("matchaccepted{")
+        .expect("必须在 DB 锁块外 match apply 结果");
+    assert!(accept_at < match_at, "match accepted 必须排在 accept 之后");
+    assert!(
+        !flat[..match_at].contains(".await"),
+        "DB 锁块 / 接受调用里出现 await ⇒ 锁跨 await"
+    );
+    assert_eq!(
+        flat.matches(".await").count(),
+        1,
+        "签名状态接收臂只允许一处 await：Ok(true) 之后的待重放撤回"
+    );
+
+    let ok_true_at = flat
+        .find("Ok(true)=>{")
+        .expect("GroupStateV2 接受成功分支不见了");
+    let ok_false_at = flat
+        .find("Ok(false)=>{}")
+        .expect("Ok(false) 分支必须显式保留：同一状态重放不发任何 UX 副作用");
+    let rejected_at = flat
+        .find("code=GROUP_STATE_V2_REJECTED")
+        .expect("拒绝路径必须留 GROUP_STATE_V2_REJECTED");
+    assert!(
+        match_at < ok_true_at && ok_true_at < ok_false_at && ok_false_at < rejected_at,
+        "接受结果分支顺序应为 Ok(true) → Ok(false) → Err 具名拒绝"
+    );
+
+    let helper_at = flat
+        .find("signed_state_creator_changed(")
+        .expect("签名状态路径必须经纯 helper 比较旧 creator 与新状态 creator");
+    let insert_at = flat
+        .find("insert_group_system_message(")
+        .expect("群主变更时必须插入群内系统消息（锚点缺失则守卫不得空转）");
+    let replay_at = flat
+        .find("replay_pending_recalls_for_group(")
+        .expect("群主变更后必须重放该群待处理撤回");
+    let emit_anchor = "state.app.emit(\"groups-updated\",&envelope.state.group_id)";
+    let emit_at = flat
+        .find(emit_anchor)
+        .expect("接受成功后必须广播 groups-updated");
+    assert!(
+        ok_true_at < helper_at
+            && helper_at < insert_at
+            && insert_at < replay_at
+            && replay_at < emit_at
+            && emit_at < ok_false_at,
+        "UX 副作用必须全在 Ok(true) 分支内，顺序为 判定 creator 变更 → 插系统消息 → 重放撤回 → groups-updated（helper {helper_at} / insert {insert_at} / replay {replay_at} / emit {emit_at}）"
+    );
+    for (anchor, at) in [
+        ("insert_group_system_message(", insert_at),
+        ("replay_pending_recalls_for_group(", replay_at),
+        (emit_anchor, emit_at),
+    ] {
+        assert_eq!(
+            flat.matches(anchor).count(),
+            1,
+            "GroupStateV2 接收臂只允许一处 `{anchor}`（at {at}）：不得在 Ok(false)/Err/普通更新路径重复插入、重放或广播"
+        );
+    }
+    let helper_call = &flat[helper_at..insert_at];
+    assert!(
+        helper_call.contains("prior.as_ref().map(|g|g.creator.as_str())")
+            && helper_call.contains("&envelope.state.creator"),
+        "helper 的参数必须是「旧群 creator（无旧群为 None）」与「envelope.state.creator」"
+    );
+    let insert_call = &flat[insert_at..replay_at];
+    assert!(
+        insert_call.contains("&envelope.state.group_id")
+            && insert_call.contains("group_creator_changed_text(")
+            && insert_call.contains("resolve_nickname(state,&envelope.state.creator)"),
+        "系统消息文案必须用既有 group_creator_changed_text + resolve_nickname(state, 新 creator)"
+    );
+    let replay_call = &flat[replay_at..emit_at];
+    assert!(
+        replay_call.contains("state,&envelope.state.group_id") && replay_call.contains(".await"),
+        "重放必须针对同一个 group_id 且真正 await（replay_pending_recalls_for_group(...).await）"
+    );
+
+    // 纯函数本体也必须真的在做 creator 比较（不能只留名字）：去掉比较即红。
+    let notices = include_str!("network/transport/member_notices.rs");
+    let helper = rust_fn_body(notices, "pub fn signed_state_creator_changed(");
+    let helper_flat = code_flat(&helper);
+    assert!(
+        helper_flat.contains("prior_creator.is_some_and(|prior|prior!=next_creator)"),
+        "signed_state_creator_changed 必须比较旧/新 creator，并把 None（无旧群）视为不提示"
+    );
+
+    // 发起方（旧群主）不会收到自己发出的签名状态（publish 的 recipient 排除 me），
+    // 系统提示仍由本地命令落库：这条不依赖签名接收路径，不能被本次改动破坏。
+    let commands = include_str!("commands/groups.rs");
+    let local = code_flat(&rust_fn_body(commands, "pub async fn transfer_group_creator("));
+    let local_insert = local
+        .find("insert_group_system_message(s,&group_id,&crate::network::transport::group_creator_changed_text(s,&name")
+        .expect("发起方不会收到自己的 GroupStateV2：本地转让命令必须仍给发起方插入「群主已变更」系统消息");
+    let set_creator = local
+        .find("db::set_group_creator(")
+        .expect("本地转让命令缺 set_group_creator");
+    assert!(
+        set_creator < local_insert,
+        "本地群主变更提示必须发生在 creator 写入成功之后"
+    );
 }
 
 /// 构建器保持纯函数；签名由 DB 内的群主入口统一执行，命令和重连都须真正使用它。

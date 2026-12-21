@@ -1581,6 +1581,7 @@ network::transport::tests::should_dial_skips_when_same_path_already_connected
 network::transport::tests::should_dial_smaller_id_backups_after_threshold
 network::transport::tests::should_dial_smaller_id_waits_within_threshold
 network::transport::tests::signed_hello_carries_generated_v2_attestation
+network::transport::tests::signed_v2_creator_change_notice_only_for_existing_group_with_new_owner
 network::transport::tests::socket_write_failure_is_classified_as_socket
 network::transport::tests::stale_generation_is_rejected
 network::transport::tests::start_stop_start_accept_loop_keeps_serving
@@ -1991,6 +1992,7 @@ tests::settings_write_failure_is_an_error_not_a_silent_noop
 tests::settings_writes_go_through_the_named_code_helper
 tests::share_command_failures_carry_named_codes
 tests::share_file_requests_go_through_the_bounded_queue
+tests::signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay
 tests::startup_error_retry_reuses_the_real_boot_path_and_quits_cleanly
 tests::startup_error_window_actions_are_all_wired
 tests::sweeper_whole_file_hash_runs_off_the_async_worker

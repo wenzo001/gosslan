@@ -315,17 +315,51 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                 state.logger.warn("group", format!("code=GROUP_STATE_V2_UNBOUND_ISSUER sender={peer_id}"));
                 return;
             }
-            let accepted = {
+            // active v2 后旧版 GroupCreatorChanged 被拒，转让后的「群主已变更」系统消息与
+            // 待重放撤回改由签名状态路径补上。旧 creator 必须在同一把 DB 锁内、接受之前读：
+            // 读失败只留痕并按「没有旧群」处理（宁可不插提示，也不能让 UX 读数失败拒收有效状态）。
+            let (prior, accepted) = {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                db::apply_direct_group_state_v2(
+                let prior = match db::get_group_checked(&dbc, &envelope.state.group_id) {
+                    Ok(group) => group,
+                    Err(e) => {
+                        state.logger.warn(
+                            "group",
+                            format!(
+                                "code=GROUP_STATE_V2_PRIOR_READ_FAILED group={} sender={peer_id} err={e}",
+                                envelope.state.group_id
+                            ),
+                        );
+                        None
+                    }
+                };
+                let accepted = db::apply_direct_group_state_v2(
                     &dbc, &envelope, &transfers, &state.device_id, &state.identity, |key| {
                         state.group_keys.lock().unwrap_or_else(|e| e.into_inner())
                             .insert(envelope.state.group_id.clone(), key);
                     },
-                )
+                );
+                (prior, accepted)
             };
             match accepted {
                 Ok(true) => {
+                    // 只在状态真正提交、旧群存在且 creator 确实变了时补提示与撤回重放：
+                    // 同一状态重放（Ok(false)）与普通资料更新都不重复插系统消息。
+                    // 上面的 DB 锁块已结束，这里的 await 不持锁；顺序：系统消息 → 重放 → 事件。
+                    if signed_state_creator_changed(
+                        prior.as_ref().map(|g| g.creator.as_str()),
+                        &envelope.state.creator,
+                    ) {
+                        insert_group_system_message(
+                            state,
+                            &envelope.state.group_id,
+                            &group_creator_changed_text(
+                                state,
+                                &resolve_nickname(state, &envelope.state.creator),
+                            ),
+                        );
+                        replay_pending_recalls_for_group(state, &envelope.state.group_id).await;
+                    }
                     let _ = state.app.emit("groups-updated", &envelope.state.group_id);
                 }
                 Ok(false) => {}

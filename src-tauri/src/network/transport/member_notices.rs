@@ -47,6 +47,17 @@ pub fn insert_group_system_message(state: &AppState, group_id: &str, text: &str)
     crate::commands::insert_system_message(state, &format!("group:{group_id}"), text);
 }
 
+/// 签名 `GroupStateV2` 提交后是否需要补一条「群主已变更」群内提示（纯函数）。
+///
+/// 只有**已存在群且旧 creator 与新状态 creator 不同**才需要：
+/// - `None` = 首次锚定/建群，没有“前任群主”，不该凭空播报；
+/// - `Some(same)` = 普通资料/成员更新，或同一状态重放，不重复插消息；
+/// - `Some(prior)` 且 `prior != next` = 真正的群主转让。active v2 接收端拒绝旧版
+///   `GroupCreatorChanged` 后，这条系统提示由签名状态接收路径补发。
+pub fn signed_state_creator_changed(prior_creator: Option<&str>, next_creator: &str) -> bool {
+    prior_creator.is_some_and(|prior| prior != next_creator)
+}
+
 /// 加人通知的文案。此前**加人完全没有通知**（只靠 GroupKey 重发 + 群消息自愈），
 /// 群里其他人根本不知道多了一个成员 —— 而踢人/退群都是有系统消息的，
 /// 同一类事件两种待遇。语言跟随本机设置，与既有两条同口径。
