@@ -172,8 +172,9 @@
   ⚠️ 边界两句：① 这一轮**依赖兄弟仓**在默认相对路径（`../gosslan-relay-server`，可
   `GOSSLAN_RELAY_SERVER_DIR` 覆盖），找不到就红、不静默跳过；② 它判的是**本机取件与落库**，
   群机器人「代发进群」那一半不在这里（那要两个真实进程 + 群密钥，属群文件/群聊那一族）。
-- E2EE v2 多节点轮 94 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 76；本册自带起机/预置、
-  不走双实例公共步骤，实跑一轮是 76 条：01–08 核心 75 条 + 1 条转让提示唯一性哨兵。`scripts/e2e/rounds/e2ee-v2.mjs` +
+- E2EE v2 多节点轮 123 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 105；本册自带起机/预置、
+  不走双实例公共步骤，实跑一轮是 105 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
+  13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条。`scripts/e2e/rounds/e2ee-v2.mjs` +
   `scripts/e2e/e2ee-v2-fixtures.mjs`；`npm run test:e2e:e2ee-v2`，反向自证 `--round=e2ee-v2 --lie`
   只翻 01 的一条期望明文）。
   A=群主 / B=管理员 / C,D=普通成员，四个独立实例库/身份/队列：01 四端在线、A 签名的 v1 群状态经真实
@@ -200,6 +201,21 @@
   id 互不重复。群创建/加人/踢人/退群/转让/改名的 Tauri IPC 命令本体仍不可进程外驱动（夹具写其结果，
   与现有 harness 同边界）；群文件重封/撤销、管理员 UI 未覆盖；08 的成员转发走本机 TCP（BLE / 多跳
   转发路径仍未实测）。
+  12 换钥时未发送群消息重封：A/C/D 离线、B 用 K61 把消息写进 outbox；A 移除 D 并 K61→K62 轮换后，
+  在线 B 接受 v2 时由产品 `install_group_key_in_tx` 把自己的 pending outbox 重封到 K62（`group_reseal`）；
+  A 用 K62 读到重封副本，C 重连后读同一条恰一次；D 拿不到 K62（K61 解不开新消息），重连后被签名移除
+  状态清库且 0 行。13 两次轮换 + 乱序/重复/旧密文：B 排队 m13a(seq40)/m13b(seq41) 跨 K81→K82→K83
+  连续重封；乱序用只存在于 outbox 的 K82 旧排队探针 Q(seq30)（不经历史同步）证明它晚于 seq70 的
+  m13new 落库；旧密文探针 Y 先 K82 密文（payload/reseal 都 K82）到 K83 的 C → `no_plaintext` 不落库/
+  不 Ack，再换同 message_id 的 K83 reseal → 恰 1 行；已 delivered 的 m13a/m13b/Q/Y 重放两次（C 存活
+  mesh 去重、C 重启落库去重）行/ts/未读/时钟不变、Ack 不损坏；D 被清库且 0 行。23 同一状态/事件重复
+  送达：C 先持 v2 后 B 每轮重启 Hello 都把同一份 A 签名 v2 原样转发（B 日志 `GROUP_STATE_V2_FORWARDED`
+  每轮 ≥1），C/B 的 state/系统提示/消息行/未读不变，A/B/C 移除类提示各 ≤1、id 唯一；D 两次收到同一
+  v2 移除状态仅首次删库、第二次 `REMOVAL_REJECTED`（floor=2/gk-epoch 保持 1、不二次轮换）；重邀 D
+  后 pending 清空（`PENDING_OBSOLETE reason=rejoined`）、四端收敛 v3/K72/epoch2、D 用 K72 发消息四端
+  各恰一次。边界补充：12/13/23 的移除/轮换仍由夹具写 A 的落库结果（IPC 不可进程外驱动）；13 的 Q/Y
+  是只有 `group_outbox` 行、无本机 messages 行的签名待发探针帧（由真实 B 进程 flush/重签 reseal，
+  C 真实解密/去重/Ack）；历史同步是真实恢复路径，12/13 的断言不把历史同步恢复当作重复落库。
 - 好友申请**真链路**（审计 A10，2026-10-31 深夜双实例实测；**与上面那一轮是两件事**，那一轮是数据库预置恢复）：
   两台隔离 HOME 各自真起（`/tmp/a10-a`=实例 97、`/tmp/a10-b`=实例 98），LAN 建链后**只走界面**——
   A：通讯录空态「添加好友」→ 模态自己扫到 B 那一行 → 按行内「加好友」（AX `hitCount=1 presses=1`）。
