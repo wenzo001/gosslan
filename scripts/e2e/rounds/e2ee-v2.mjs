@@ -30,11 +30,12 @@
 export const MODE = "EETWO";
 
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createPrivateKey, randomBytes, sign } from "node:crypto";
 import {
-  APPDATA, BIN, ROOT, RUN_DIR, S, TCP_BASE, assertions, bootBaseOf, buildGroupEnvelope,
+  APPDATA, BIN, PKCS8, ROOT, RUN_DIR, S, TCP_BASE, assertions, bootBaseOf, buildGroupEnvelope,
   check, currentInstancePid, ed25519Priv, launch, moveFile, noteId, nowMs, openDb, procs, readIdentity, runStep,
   pubFromSecret, seed, sleep, step, steps, stopAll, stopOne, tcpOpen, waitFor,
 } from "../core.mjs";
@@ -5655,6 +5656,1025 @@ async function scenario21() {
     JSON.stringify({ gks: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].gk?.slice(0, 6)])), epochs: Object.fromEntries(["B", "C", "D"].map((l) => [l, afterNext[l].epoch])), gkObserved, k1Retired: Object.fromEntries(["B", "C", "D"].map((l) => [l, retiredMarker(NODES[l], G21, k1)])), gkRejectLogs, expectedK2Fingerprint: sha256Hex(k2b64).slice(0, 12) }));
 }
 
+// ── 25：旧版 v17 数据库 → 当前版本启动迁移 → 全员 v2 升级 → 重启 / 旧版兼容读模拟 ───────
+//
+// 旧版二进制边界（诚实记）：本工作树只有当前 release 二进制；没有 v17 旧二进制可执行。
+// 因此「旧库」取 `2ed34cd7^`（DB_VERSION=17，早于全部 E2EE v2 改动）的真实 SCHEMA，
+// 用旧 schema 建 4 份确定性旧库（user_version=17、旧身份/好友/旧群/旧消息/旧群钥），
+// 由**当前真实进程**执行 v17→v20 迁移并启动。回退那一半不能冒充跑过旧二进制：只在
+// 升级后的真实库副本上重放旧版 SCHEMA + 旧版显式列查询，验证旧版本会读的 26 张表、
+// 旧列、旧消息/群/群钥全部仍在且 user_version=20（与旧版 DB_VERSION 相同，不会被
+// 当前版本写入的新结构挡在「降级拒绝」之外）。真正的旧二进制运行/旧协议互通仍未执行。
+const G25 = "g-e2e-v2-legacy-upgrade";
+const G25_NAME = "E2E-V2-Legacy-Upgrade";
+const LEGACY_V17_SQL = fs.readFileSync(
+  path.join(ROOT, "scripts", "e2e", "fixtures-e2ee-v2-legacy-v17.sql"), "utf8",
+);
+const LEGACY_V17_TABLES = [...LEGACY_V17_SQL.matchAll(/CREATE TABLE IF NOT EXISTS\s+(\w+)/g)].map((m) => m[1]);
+const LEGACY_V17_OLD_COLUMNS = {
+  settings: ["key", "value"],
+  friends: ["device_id", "nickname", "avatar", "x25519_pubkey", "ed25519_pubkey", "added_at"],
+  conversations: ["id", "kind", "name", "avatar", "last_msg", "last_ts", "unread", "updated_at", "pinned"],
+  messages: ["msg_id", "conv_id", "sender_id", "receiver_id", "kind", "content", "ts", "seq", "status", "mention_targets", "local_id", "fail_code"],
+  groups: ["id", "name", "creator", "created_at"],
+  group_members: ["group_id", "device_id"],
+  group_admins: ["group_id", "device_id"],
+};
+// 旧版（pre-v2 最后一版 `2ed34cd7^`）与当前 DB_VERSION 都是 20：v2 只写 settings 新键，
+// 不新增 v17→v20 之外的表/列。旧版二进制不会被降级闸拦住；本常量仅作报告口径，不参与产品行为。
+const LEGACY_PRE_V2_DB_VERSION = 20;
+
+/// 生成真实可用的 x25519/ed25519 身份（旧库 settings 里的 secret 形状与真进程一致）。
+function makeLegacyIdentity(label, n) {
+  const baseId = `gosslan-${randomBytes(8).toString("hex")}`;
+  const xRaw = randomBytes(32);
+  const eRaw = randomBytes(32);
+  const edPriv = createPrivateKey({
+    key: Buffer.concat([Buffer.from(PKCS8.ed25519, "hex"), eRaw]),
+    format: "der", type: "pkcs8",
+  });
+  return {
+    label, n, baseId, deviceId: `${baseId}-i${n}`, x25519Raw: xRaw, eRaw, edPriv,
+    x25519Pub: pubFromSecret("x25519", xRaw.toString("base64")),
+    ed25519Pub: pubFromSecret("ed25519", eRaw.toString("base64")),
+  };
+}
+
+function legacyV17Snapshot(inst) {
+  const db = openDb(inst.db, true);
+  try {
+    const one = (sql, ...p) => db.prepare(sql).get(...p) ?? null;
+    const all = (sql, ...p) => db.prepare(sql).all(...p);
+    return {
+      userVersion: one("PRAGMA user_version")?.user_version ?? null,
+      group: one("SELECT id,name,creator,created_at FROM groups WHERE id=?1", G25),
+      members: all("SELECT device_id FROM group_members WHERE group_id=?1 ORDER BY device_id", G25).map((x) => x.device_id),
+      admins: all("SELECT device_id FROM group_admins WHERE group_id=?1 ORDER BY device_id", G25).map((x) => x.device_id),
+      conv: one("SELECT id,kind,name,last_msg,last_ts,unread FROM conversations WHERE id=?1", `group:${G25}`),
+      msgs: all("SELECT msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status,local_id FROM messages WHERE conv_id=?1 ORDER BY seq", `group:${G25}`),
+      friends: all("SELECT device_id,nickname,x25519_pubkey,ed25519_pubkey FROM friends ORDER BY device_id"),
+      gk: one("SELECT value FROM settings WHERE key=?1", `gk:${G25}`)?.value ?? null,
+      gkEpoch: one("SELECT value FROM settings WHERE key=?1", `gk-epoch:${G25}`)?.value ?? null,
+      gsv2: one("SELECT value FROM settings WHERE key=?1", `gsv2:${G25}`)?.value ?? null,
+      marker: one("SELECT value FROM settings WHERE key='legacy-e2e-marker'")?.value ?? null,
+      clock: one("SELECT seq FROM conversation_clocks WHERE conv_id=?1", `group:${G25}`)?.seq ?? null,
+      integrity: one("PRAGMA integrity_check")?.integrity_check ?? null,
+      allTables: all("SELECT name FROM sqlite_master WHERE type='table'").map((x) => x.name),
+    };
+  } finally { db.close(); }
+}
+
+/// 用真实 v17 SCHEMA 建旧库并写入旧版形态的数据（identity/friends/legacy group/messages/key）。
+function seedLegacyV17Databases25(r25) {
+  const out = {};
+  for (const inst of ALL) {
+    const me = r25.ident[inst.label];
+    const others = ORDER.filter((l) => l !== inst.label).map((l) => r25.ident[l]);
+    const recv = path.join(RUN_DIR, "recv", `legacy-${inst.label}`);
+    fs.mkdirSync(recv, { recursive: true });
+    for (const s of ["", "-wal", "-shm"]) fs.rmSync(inst.db + s, { force: true });
+    const db = openDb(inst.db);
+    try {
+      db.exec(LEGACY_V17_SQL);
+      db.exec("PRAGMA user_version=17;");
+      const set = db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)");
+      set.run("device_id", me.baseId);
+      set.run("x25519_secret", me.x25519Raw.toString("base64"));
+      set.run("ed25519_secret", me.eRaw.toString("base64"));
+      set.run("nickname", `Legacy-${inst.label}`);
+      set.run("lan_enabled", "true");
+      set.run("bt_enabled", "0");
+      set.run("routed_endpoints", JSON.stringify(others.map((o) => ({ address: `127.0.0.1:${o.port}` }))));
+      set.run("downloads_dir", recv);
+      set.run("legacy-e2e-marker", `v17-${RUN_TAG}`);
+      set.run(`gk:${G25}`, r25.k1.toString("base64"));
+      set.run(`gk-epoch:${G25}`, "1");
+      const addFriend = db.prepare(
+        `INSERT INTO friends(device_id,nickname,avatar,x25519_pubkey,ed25519_pubkey,added_at)
+         VALUES(?1,?2,NULL,?3,?4,?5)`,
+      );
+      for (const o of others) addFriend.run(o.deviceId, `Legacy-${o.label}`, o.x25519Pub, o.ed25519Pub, r25.ts0 - 60_000);
+      db.prepare("INSERT INTO groups(id,name,creator,created_at) VALUES(?1,?2,?3,?4)")
+        .run(G25, G25_NAME, r25.ident.A.deviceId, r25.ts0 - 50_000);
+      const addMember = db.prepare("INSERT INTO group_members(group_id,device_id) VALUES(?1,?2)");
+      for (const l of ORDER) addMember.run(G25, r25.ident[l].deviceId);
+      db.prepare("INSERT INTO group_admins(group_id,device_id) VALUES(?1,?2)").run(G25, r25.ident.B.deviceId);
+      db.prepare(
+        `INSERT INTO conversations(id,kind,name,avatar,last_msg,last_ts,unread,updated_at,pinned)
+         VALUES(?1,'group',?2,NULL,?3,?4,1,?4,0)`,
+      ).run(`group:${G25}`, G25_NAME, r25.old2.content, r25.old2.ts);
+      const addMsg = db.prepare(
+        `INSERT INTO messages(msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status,mention_targets,local_id,fail_code)
+         VALUES(?1,?2,?3,?4,'text',?5,?6,?7,'delivered',NULL,?1,NULL)`,
+      );
+      addMsg.run(r25.old1.msgId, `group:${G25}`, r25.ident.A.deviceId, G25, r25.old1.content, r25.old1.ts, 1);
+      addMsg.run(r25.old2.msgId, `group:${G25}`, r25.ident.B.deviceId, G25, r25.old2.content, r25.old2.ts, 2);
+      db.prepare("INSERT INTO conversation_clocks(conv_id,seq) VALUES(?1,2)").run(`group:${G25}`);
+      for (const l of ORDER) {
+        db.prepare("INSERT OR IGNORE INTO group_reads(group_id,reader_id,last_read_ts) VALUES(?1,?2,?3)")
+          .run(G25, r25.ident[l].deviceId, r25.old2.ts);
+      }
+    } finally { db.close(); }
+    const snap = legacyV17Snapshot(inst);
+    const dstDir = path.join(RUN_DIR, "fixtures");
+    fs.mkdirSync(dstDir, { recursive: true });
+    const copy = path.join(dstDir, `v17-legacy-${inst.label}.db`);
+    fs.copyFileSync(inst.db, copy);
+    out[inst.label] = {
+      snapshot: snap,
+      fixtureCopy: path.relative(RUN_DIR, copy),
+      fixtureSha256: sha256File(copy),
+    };
+  }
+  return out;
+}
+
+/// 升级后的真实库副本上模拟「旧版本读法」：旧 SCHEMA 的 IF NOT EXISTS 批 + 旧列显式查询。
+/// 不调用任何产品函数、不改主库；旧二进制本身的可执行行为不在本判据覆盖内。
+function simulateOldReader25(dbFile) {
+  const db = openDb(dbFile);
+  try {
+    const one = (sql, ...p) => db.prepare(sql).get(...p) ?? null;
+    const all = (sql, ...p) => db.prepare(sql).all(...p);
+    const before = {
+      messages: one("SELECT COUNT(*) c FROM messages")?.c ?? null,
+      friends: one("SELECT COUNT(*) c FROM friends")?.c ?? null,
+      groups: one("SELECT COUNT(*) c FROM groups")?.c ?? null,
+    };
+    const userVersionBefore = one("PRAGMA user_version")?.user_version ?? null;
+    const tables = new Set(all("SELECT name FROM sqlite_master WHERE type='table'").map((x) => x.name));
+    const missingTables = LEGACY_V17_TABLES.filter((t) => !tables.has(t));
+    const missingColumns = [];
+    for (const [table, cols] of Object.entries(LEGACY_V17_OLD_COLUMNS)) {
+      const have = new Set(all(`PRAGMA table_info(${table})`).map((x) => x.name));
+      for (const c of cols) if (!have.has(c)) missingColumns.push(`${table}.${c}`);
+    }
+    let oldSchemaReplayError = null;
+    try { db.exec(LEGACY_V17_SQL); } catch (e) { oldSchemaReplayError = String(e.message ?? e); }
+    const rows = all(
+      `SELECT msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status,mention_targets,local_id,fail_code
+       FROM messages WHERE conv_id=?1 ORDER BY seq`, `group:${G25}`,
+    );
+    const group = one("SELECT id,name,creator,created_at FROM groups WHERE id=?1", G25);
+    const gk = one("SELECT value FROM settings WHERE key=?1", `gk:${G25}`)?.value ?? null;
+    const friends = all("SELECT device_id,nickname,x25519_pubkey,ed25519_pubkey FROM friends ORDER BY device_id");
+    const after = {
+      messages: one("SELECT COUNT(*) c FROM messages")?.c ?? null,
+      friends: one("SELECT COUNT(*) c FROM friends")?.c ?? null,
+      groups: one("SELECT COUNT(*) c FROM groups")?.c ?? null,
+    };
+    const userVersionAfter = one("PRAGMA user_version")?.user_version ?? null;
+    const integrity = one("PRAGMA integrity_check")?.integrity_check ?? null;
+    return {
+      userVersionBefore, userVersionAfter, missingTables, missingColumns, oldSchemaReplayError,
+      before, after, rows, group, gk, friends, integrity,
+    };
+  } finally { db.close(); }
+}
+
+async function scenario25() {
+  await stopAll();
+  // 清理上一场景（21）留下的身份语境：本场景用旧库里自己持久化的身份。
+  ctx = { idents: {}, crypto: {}, atts: {}, attsById: {}, nodeByRuntime: {}, labelByRuntime: {}, keys: {} };
+  const k1 = randomBytes(32);
+  const ts0 = nowMs() - 3_600_000;
+  const r25 = {
+    k1,
+    ident: Object.fromEntries(ORDER.map((l) => [l, makeLegacyIdentity(l, NODES[l].n)])),
+    ts0,
+    old1: { msgId: `e2e-v2-25-legacy-a-${RUN_TAG}`, content: `e2ee-v2 25 旧库消息 A→群 ${RUN_TAG}`, ts: ts0 },
+    old2: { msgId: `e2e-v2-25-legacy-b-${RUN_TAG}`, content: `e2ee-v2 25 旧库消息 B→群 ${RUN_TAG}`, ts: ts0 + 1000 },
+  };
+  // 记录本轮启动前 appdata 里已有的旧迁移备份，避免把别的运行留下的当成本轮证据。
+  const backupsBefore = new Set(fs.readdirSync(APPDATA).filter((f) => /^gosslan-\d+\.pre-v17-to-v20-.*\.db$/.test(f)));
+  const fixtures = seedLegacyV17Databases25(r25);
+  r25.fixtures = fixtures;
+
+  check("25 旧库夹具落盘（真实 v17 SCHEMA，早于全部 E2EE v2 改动）：四端 user_version=17、旧 schema 26 张表、旧群 G25/4 成员/管理员 B/旧群钥 K251(gk-epoch=1)/各 2 条旧消息/旧好友 3 人齐全，且无任何 gsv2/v2att 键（保护级别只能是 legacy）",
+    ORDER.every((l) => {
+      const s = fixtures[l].snapshot;
+      return s.userVersion === 17 && s.gsv2 === null && s.gk === k1.toString("base64") && s.gkEpoch === "1"
+        && s.group?.id === G25 && s.group?.name === G25_NAME && s.group?.creator === r25.ident.A.deviceId
+        && JSON.stringify(s.members) === JSON.stringify(ORDER.map((x) => r25.ident[x].deviceId).sort())
+        && JSON.stringify(s.admins) === JSON.stringify([r25.ident.B.deviceId])
+        && s.msgs.length === 2 && s.msgs[0].content === r25.old1.content && s.msgs[1].content === r25.old2.content
+        && s.friends.length === 3 && s.clock === 2 && s.integrity === "ok"
+        && s.allTables.length >= LEGACY_V17_TABLES.length
+        && s.marker === `v17-${RUN_TAG}`;
+    }),
+    "四端 v17 / 无 gsv2 / K251+epoch1 / G25+ABCD+B / 2 旧消息 / 3 好友 / integrity ok",
+    JSON.stringify(Object.fromEntries(ORDER.map((l) => [l, {
+      uv: fixtures[l].snapshot.userVersion, tables: fixtures[l].snapshot.allTables.length,
+      msgs: fixtures[l].snapshot.msgs.length, friends: fixtures[l].snapshot.friends.length,
+      gk: fixtures[l].snapshot.gk?.slice(0, 6), gsv2: fixtures[l].snapshot.gsv2 !== null,
+      sha: fixtures[l].fixtureSha256.slice(0, 12),
+    }]))));
+
+  // 当前真实进程打开旧库：v17→v20 迁移 + 启动。
+  for (const l of ["A", "B", "C", "D"]) launch(NODES[l]);
+  for (const l of ["A", "B", "C", "D"]) await bootWait(NODES[l], "25 旧库首启迁移 ");
+
+  // 读取真实新身份并建立与既有 helper 同形的 ctx（不含任何 v2 证明）。
+  for (const l of ORDER) {
+    const inst = NODES[l];
+    const id = readIdentity(inst);
+    const c = readNodeCrypto(inst.db, l, inst.n);
+    if (id.runtimeId !== c.deviceId) throw new Error(`25 ${l} 身份不一致: ${id.runtimeId} vs ${c.deviceId}`);
+    ctx.idents[l] = id; ctx.crypto[l] = c;
+    ctx.atts[l] = signMemberAttestation(c);
+    ctx.attsById[c.deviceId] = ctx.atts[l];
+    ctx.nodeByRuntime[c.deviceId] = c;
+    ctx.labelByRuntime[c.deviceId] = l;
+  }
+  ctx.membersAll = ORDER.map((l) => ctx.crypto[l].deviceId);
+  // 旧库里的身份必须被保留（不是首次安装新生成）；四端全部用旧库密钥继续。
+  const identityKept = Object.fromEntries(ORDER.map((l) => [l,
+    ctx.crypto[l].deviceId === r25.ident[l].deviceId
+      && ctx.crypto[l].ed25519Pub === r25.ident[l].ed25519Pub
+      && ctx.crypto[l].x25519Pub === r25.ident[l].x25519Pub]));
+
+  const afterBoot = Object.fromEntries(ORDER.map((l) => [l, legacyV17Snapshot(NODES[l])]));
+  const bootLines = Object.fromEntries(ORDER.map((l) => [l,
+    readLogLines(NODES[l].log).filter((x) => x.includes("code=BOOT_DB_STATE")
+      && x.includes("user_version=20") && x.includes("migrated=v17→v20"))]));
+  // 本轮新产生的迁移前备份（VACUUM 快照，旧 user_version=17、旧数据仍在）。
+  const backupsAfter = fs.readdirSync(APPDATA).filter((f) => /^gosslan-\d+\.pre-v17-to-v20-.*\.db$/.test(f));
+  const newBackups = backupsAfter.filter((f) => !backupsBefore.has(f));
+  const backupEvidence = {};
+  for (const l of ORDER) {
+    const n = NODES[l].n;
+    const candidates = newBackups
+      .filter((f) => f.startsWith(`gosslan-${n}.pre-v17-to-v20-`))
+      .map((f) => path.join(APPDATA, f))
+      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    backupEvidence[l] = { found: candidates.length, copies: [] };
+    if (candidates.length) {
+      const src = candidates[0];
+      const dst = path.join(RUN_DIR, "fixtures", `migration-backup-${l}.db`);
+      fs.copyFileSync(src, dst);
+      const db = openDb(dst, true);
+      try {
+        const uv = db.prepare("PRAGMA user_version").get()?.user_version ?? null;
+        const c = db.prepare("SELECT COUNT(*) c FROM messages WHERE conv_id=?1").get(`group:${G25}`)?.c ?? null;
+        const g = db.prepare("SELECT id,name FROM groups WHERE id=?1").get(G25) ?? null;
+        backupEvidence[l].copies.push({ file: path.relative(RUN_DIR, dst), userVersion: uv, oldMsgs: c, group: g });
+      } finally { db.close(); }
+    }
+  }
+  // 迁移备份是旧版本的确定性证据；复制进 run 目录后清掉本轮新生成的 appdata 备份，保持环境干净。
+  for (const f of newBackups) {
+    try { fs.rmSync(path.join(APPDATA, f), { force: true }); } catch { /* 清理失败不覆盖判据 */ }
+  }
+  const addedCols = Object.fromEntries(ORDER.map((l) => {
+    const db = openDb(NODES[l].db, true);
+    try {
+      const col = (t) => db.prepare(`PRAGMA table_info(${t})`).all().map((x) => x.name);
+      return [l, {
+        fileTransfers: col("file_transfers"), fileOutbox: col("file_outbox"),
+        groupFiles: col("group_files"), customStickers: col("custom_stickers"),
+      }];
+    } finally { db.close(); }
+  }));
+
+  check("25 当前真实进程完成 v17→v20 迁移并启动：四端日志各有 BOOT_DB_STATE(user_version=20, migrated=v17→v20, messages/friends/conversations/groups_present=true)，真实库 PRAGMA user_version=20，v18/v19 新列已由迁移补齐（file_transfers/file_outbox/group_files.sticker、custom_stickers.original_path）；每端各留下一份 v17 迁移前备份（旧版 user_version=17 且旧群/旧消息仍在），本轮备份副本已收进 run 目录",
+    ORDER.every((l) => bootLines[l].length === 1
+      && bootLines[l][0].includes("messages_present=true") && bootLines[l][0].includes("friends_present=true")
+      && bootLines[l][0].includes("conversations_present=true") && bootLines[l][0].includes("groups_present=true")
+      && afterBoot[l].userVersion === 20 && afterBoot[l].integrity === "ok"
+      && addedCols[l].fileTransfers.includes("sticker") && addedCols[l].fileOutbox.includes("sticker")
+      && addedCols[l].groupFiles.includes("sticker") && addedCols[l].customStickers.includes("original_path")
+      && backupEvidence[l].found >= 1 && backupEvidence[l].copies.some((b) => b.userVersion === 17 && b.oldMsgs === 2 && b.group?.id === G25)),
+    "四端 boot 迁移行 v17→v20 + user_version=20 + v18/v19 列齐全 + 迁移前备份存在且为 v17",
+    JSON.stringify({ boot: Object.fromEntries(ORDER.map((l) => [l, bootLines[l][0]?.match(/user_version=\d+ migrated=\S+/)?.[0] ?? null])), backups: backupEvidence, added: Object.fromEntries(ORDER.map((l) => [l, { ft: addedCols[l].fileTransfers.includes("sticker"), fo: addedCols[l].fileOutbox.includes("sticker"), gf: addedCols[l].groupFiles.includes("sticker"), cs: addedCols[l].customStickers.includes("original_path") }])), uv: Object.fromEntries(ORDER.map((l) => [l, afterBoot[l].userVersion])), identityKept }));
+
+  const oldRowsBefore = Object.fromEntries(ORDER.map((l) => [l,
+    afterBoot[l].msgs.map((m) => [m.msg_id, m.sender_id, m.content, m.ts, m.seq, m.status, m.local_id])]));
+  const oldSnapshotAfterBoot = Object.fromEntries(ORDER.map((l) => [l, {
+    group: afterBoot[l].group, members: afterBoot[l].members, admins: afterBoot[l].admins,
+    gk: afterBoot[l].gk, gkEpoch: afterBoot[l].gkEpoch, conv: afterBoot[l].conv,
+    friends: afterBoot[l].friends, marker: afterBoot[l].marker,
+  }]));
+  const legacyMirror = Object.fromEntries(ORDER.map((l) => [l, v2Mirror(NODES[l], G25)]));
+  check("25 旧数据在迁移后完整可读且保护级别诚实：四端旧消息 2 条逐字段不变（msg_id/sender/content/ts/seq/status/local_id）、旧群名/creator/4 成员/B 管理员/旧群钥 K251/epoch1/会话 last_msg+unread=1/3 个好友锚点/旧标记全部保留；旧库身份密钥原样保留（四端 runtimeId 与旧库一致）；没有任何 gsv2/v2att 被伪造，v2 镜像 inactive（理由=no gsv2 setting）⇒ 只能显示 legacy，不假报 v2",
+    ORDER.every((l) => identityKept[l]
+      && JSON.stringify(oldSnapshotAfterBoot[l].group) === JSON.stringify(fixtures[l].snapshot.group)
+      && JSON.stringify(oldSnapshotAfterBoot[l].members) === JSON.stringify(fixtures[l].snapshot.members)
+      && JSON.stringify(oldSnapshotAfterBoot[l].admins) === JSON.stringify(fixtures[l].snapshot.admins)
+      && oldSnapshotAfterBoot[l].gk === k1.toString("base64") && oldSnapshotAfterBoot[l].gkEpoch === "1"
+      && JSON.stringify(oldSnapshotAfterBoot[l].conv) === JSON.stringify(fixtures[l].snapshot.conv)
+      && JSON.stringify(oldSnapshotAfterBoot[l].friends) === JSON.stringify(fixtures[l].snapshot.friends)
+      && oldSnapshotAfterBoot[l].marker === `v17-${RUN_TAG}`
+      && afterBoot[l].gsv2 === null && legacyMirror[l].active === false
+      && JSON.stringify(legacyMirror[l].why) === JSON.stringify(["no gsv2 setting"])),
+    "旧消息/群/群钥/好友/标记逐字段保留；身份保留；无 gsv2/v2att；mirror=false(no gsv2 setting)",
+    JSON.stringify({ idsKept: identityKept, oldRows: Object.fromEntries(ORDER.map((l) => [l, afterBoot[l].msgs.length])), gk: Object.fromEntries(ORDER.map((l) => [l, afterBoot[l].gk?.slice(0, 6)])), conv: Object.fromEntries(ORDER.map((l) => [l, afterBoot[l].conv])), mirror: legacyMirror }));
+
+  // 全员 v2 升级：停机复刻群主管理事务的落库结果（A 本地换钥 K251→K252/epoch2 + A 签名的 v1 状态），
+  // 再由真实进程在 Hello 中投递给 B/C/D，验签/解封/退役旧钥/落库全部由产品完成。
+  await stopAll();
+  const k2 = randomBytes(32);
+  const env25 = buildOwnerGroupState({
+    groupId: G25, name: G25_NAME, creator: ctx.crypto.A.deviceId,
+    admins: [ctx.crypto.B.deviceId], members: ORDER.map((l) => ctx.crypto[l].deviceId),
+    stateVersion: 1, keyEpoch: 2, groupKey: k2,
+    owner: { ...ctx.crypto.A, memberNodes: ctx.nodeByRuntime },
+    attestations: ORDER.map((l) => ctx.atts[l]), clock: nowMs(),
+  });
+  if (!verifyGroupStateEnvelope(env25) || env25.state.key_wraps.length !== 4) throw new Error("25 夹具：v2 升级封套签名/封装自检失败");
+  await seedRetry(NODES.A, (db) => {
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gk:${G25}`, k2.toString("base64"));
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'2')").run(`gk-epoch:${G25}`);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'1')").run(`gk-retired:${G25}:${sha256Hex(k1.toString("base64"))}`);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gsv2:${G25}`, JSON.stringify(env25));
+  });
+  const m25new = await seedGroupMessage({
+    senderLabel: "A", gid: G25, name: G25_NAME, memberLabels: ORDER, keyRaw: k2, seq: 30,
+    content: `e2ee-v2 25 升级后新消息 ${RUN_TAG}`,
+  });
+  r25.newMsg = m25new;
+  for (const l of ["B", "C", "D"]) launch(NODES[l]);
+  for (const l of ["B", "C", "D"]) await bootWait(NODES[l], "25 全员 v2 升级 ");
+  launch(NODES.A);
+  await bootWait(NODES.A, "25 全员 v2 升级 ");
+  await waitFor(() => ORDER.every((l) => {
+    const s = snap(NODES[l], G25);
+    return s.state?.state?.state_version === 1 && s.state?.state?.key_epoch === 2
+      && s.gk === k2.toString("base64") && s.epoch === 2 && v2Mirror(NODES[l], G25, s).active;
+  }), 120_000, "25 四端接受 A 签名的 v2（v1/epoch2/K252）并 active");
+  for (const l of ORDER) await waitMsgOn(NODES[l], m25new.msgId, m25new.content, 60_000, "25 升级后新消息");
+  for (const l of ["B", "C", "D"]) await waitOutboxClear(NODES.A, m25new.msgId, ctx.crypto[l].deviceId);
+  await waitFor(() => rowsOf(NODES.A, m25new.msgId)[0]?.status === "delivered", 30_000, "25 升级后新消息被真实 Ack 推进 delivered");
+  await sleep(1000);
+  const up = Object.fromEntries(ORDER.map((l) => [l, snap(NODES[l], G25)]));
+  const sameEnvelope = new Set(ORDER.map((l) => JSON.stringify(up[l].state))).size === 1;
+  const oldAfterUpgrade = Object.fromEntries(ORDER.map((l) => [l, JSON.stringify(oldRowsBefore[l])]));
+  const oldRowsUp = Object.fromEntries(ORDER.map((l) => [l,
+    dbAll(NODES[l], "SELECT msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status,local_id FROM messages WHERE conv_id=?1 ORDER BY seq", [`group:${G25}`])
+      .filter((m) => m.msg_id !== m25new.msgId)
+      .map((m) => [m.msg_id, m.sender_id, m.content, m.ts, m.seq, m.status, m.local_id])]));
+  check("25 全员 v2 升级成功：A 签名 v1/epoch2/K252 被四端真实接受（同一封套、issuer=A、creator=A、管理员 B、名册 ABCD、4 份封装、active），K251 在四端均退役；升级后新消息用 K252 经真实进程送达四端各恰 1 行、A 出站行被 Ack 回收；升级前 2 条旧消息逐字段未变、未丢未重",
+    sameEnvelope && ORDER.every((l) => {
+      const s = up[l];
+      return s.state?.state?.state_version === 1 && s.state?.state?.key_epoch === 2
+        && s.state?.issuer === ctx.crypto.A.deviceId && s.state?.state?.creator === ctx.crypto.A.deviceId
+        && JSON.stringify(memberLabelsFromNames(s.admins)) === JSON.stringify(["B"])
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(ORDER)
+        && s.state?.state?.key_wraps?.length === 4
+        && s.gk === k2.toString("base64") && s.epoch === 2 && v2Mirror(NODES[l], G25, s).active
+        && retiredMarker(NODES[l], G25, k1)
+        && rowsOf(NODES[l], m25new.msgId).length === 1 && rowsOf(NODES[l], m25new.msgId)[0].content === m25new.content
+        && oldRowsUp[l].length === 2 && JSON.stringify(oldRowsUp[l]) === oldAfterUpgrade[l];
+    })
+      && outboxGroup(NODES.A, G25).filter((x) => x.msg_id === m25new.msgId).length === 0
+      && rowsOf(NODES.A, m25new.msgId)[0]?.status === "delivered",
+    "四端同一 v1/epoch2/K252 封套+active+K251 retired；新消息四端各 1 行、outbox 0、delivered；旧 2 条不变",
+    JSON.stringify({ same: sameEnvelope, versions: Object.fromEntries(ORDER.map((l) => [l, up[l].state?.state?.state_version])), epochs: Object.fromEntries(ORDER.map((l) => [l, up[l].epoch])), gks: Object.fromEntries(ORDER.map((l) => [l, up[l].gk?.slice(0, 6)])), retired: Object.fromEntries(ORDER.map((l) => [l, retiredMarker(NODES[l], G25, k1)])), oldSame: Object.fromEntries(ORDER.map((l) => [l, JSON.stringify(oldRowsUp[l]) === oldAfterUpgrade[l]])), newCounts: Object.fromEntries(ORDER.map((l) => [l, rowsOf(NODES[l], m25new.msgId).length])), outbox: outboxGroup(NODES.A, G25), bad: allActive(G25) }));
+
+  // 重启：进程重走后迁移/升级结果仍是真实持久事实，旧消息仍可读。
+  const stateBeforeRestart = Object.fromEntries(ORDER.map((l) => [l, JSON.stringify(up[l].state)]));
+  const msgsBeforeRestart = Object.fromEntries(ORDER.map((l) => [l,
+    JSON.stringify(dbAll(NODES[l], "SELECT msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status,local_id FROM messages WHERE conv_id=?1 ORDER BY seq", [`group:${G25}`]))]));
+  await stopAll();
+  for (const l of ["B", "C", "D", "A"]) launch(NODES[l]);
+  for (const l of ORDER) await bootWait(NODES[l], "25 升级后重启 ");
+  await sleep(2500);
+  const re = Object.fromEntries(ORDER.map((l) => [l, snap(NODES[l], G25)]));
+  const reMsgs = Object.fromEntries(ORDER.map((l) => [l,
+    dbAll(NODES[l], "SELECT msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status,local_id FROM messages WHERE conv_id=?1 ORDER BY seq", [`group:${G25}`])]));
+  const reRejectLogs = Object.fromEntries(ORDER.map((l) => [l,
+    readLogLines(NODES[l].log).filter((x) => x.includes("GROUP_STATE_V2_REJECTED")).length]));
+  // 重启初期先到/后到的 legacy GroupKey 帧被 active-v2 权威拒绝（GROUP_SYNC_REJECTED）是旧路径
+  // 预期行为，不判为失败；只要求没有「签名状态被拒」和任何状态/消息回退。
+  const legacySyncRejects = Object.fromEntries(ORDER.map((l) => [l,
+    readLogLines(NODES[l].log).filter((x) => x.includes("GROUP_SYNC_REJECTED")).length]));
+  check("25 升级后四端重启仍稳定（真实新进程重走 WAL/启动恢复）：四端 state 封套逐字不变（v1/epoch2/K252）、仍 active、K251 仍退役；旧 2 条 + 新 1 条消息逐字段/顺序/node 不变（每端 3 行、无重复无丢失）；重启日志无 GROUP_STATE_V2_REJECTED（legacy GroupKey 旧路径被拒的 GROUP_SYNC_REJECTED 属预期，仅记录）",
+    ORDER.every((l) => JSON.stringify(re[l].state) === stateBeforeRestart[l]
+      && re[l].gk === k2.toString("base64") && re[l].epoch === 2
+      && v2Mirror(NODES[l], G25, re[l]).active && retiredMarker(NODES[l], G25, k1)
+      && JSON.stringify(reMsgs[l]) === msgsBeforeRestart[l] && reMsgs[l].length === 3
+      && reMsgs[l].filter((m) => m.msg_id === r25.old1.msgId || m.msg_id === r25.old2.msgId).length === 2
+      && reRejectLogs[l] === 0),
+    "重启后 state 逐字不变/active/K251 retired；3 行消息逐字段不变；0 reject 日志",
+    JSON.stringify({ stateSame: Object.fromEntries(ORDER.map((l) => [l, JSON.stringify(re[l].state) === stateBeforeRestart[l]])), rows: Object.fromEntries(ORDER.map((l) => [l, reMsgs[l].length])), msgsSame: Object.fromEntries(ORDER.map((l) => [l, JSON.stringify(reMsgs[l]) === msgsBeforeRestart[l]])), stateRejects: reRejectLogs, legacySyncRejects, gks: Object.fromEntries(ORDER.map((l) => [l, re[l].gk?.slice(0, 6)])), bad: allActive(G25) }));
+
+  // 旧版兼容读模拟：升级后的库副本上重放旧 v17 SCHEMA、按旧版显式列读。
+  await stopAll();
+  const rollback = {};
+  for (const l of ORDER) {
+    const dstDir = path.join(RUN_DIR, "fixtures", `old-reader-sim-${l}`);
+    fs.mkdirSync(dstDir, { recursive: true });
+    const copy = path.join(dstDir, "gosslan.db");
+    for (const s of ["", "-wal", "-shm"]) {
+      if (fs.existsSync(NODES[l].db + s)) fs.copyFileSync(NODES[l].db + s, copy + s);
+    }
+    const sim = simulateOldReader25(copy);
+    rollback[l] = sim;
+  }
+  check("25 旧版兼容读模拟（旧二进制不可得，明确不冒充运行过旧二进制）：停进程后从四端真实升级库复制副本，PRAGMA integrity_check=ok；重放 pre-v2 v17 的完整 SCHEMA 批不报错；旧版会读的 26 张表与旧列（messages/friends/groups/group_members/group_admins/conversations/settings）全部仍在，缺失=0；旧版显式列查询仍读出该群 3 条消息（含 2 条旧消息逐字段等于旧库）与群/4 成员/好友/当前群钥 K252；重放前后行数不变、user_version 仍=20（=旧版 DB_VERSION 20，旧二进制不会触发降级拒绝）；v2 只新增了 settings 新键，未加新表/新列",
+    ORDER.every((l) => {
+      const s = rollback[l];
+      return s.integrity === "ok" && s.oldSchemaReplayError === null
+        && s.missingTables.length === 0 && s.missingColumns.length === 0
+        && s.userVersionBefore === 20 && s.userVersionAfter === 20 && s.userVersionBefore === LEGACY_PRE_V2_DB_VERSION
+        && JSON.stringify(s.before) === JSON.stringify(s.after)
+        && s.rows.length === 3 && s.group?.id === G25 && s.group?.name === G25_NAME
+        && s.rows[0].content === r25.old1.content && s.rows[1].content === r25.old2.content
+        && s.gk === k2.toString("base64") && s.friends.length === 3
+        && s.rows.filter((m) => m.msg_id === r25.old1.msgId || m.msg_id === r25.old2.msgId)
+          .every((m) => m.local_id === m.msg_id);
+    }),
+    "旧 schema 重放+旧列查询成功；26 表/旧列全在；3 条消息/群/好友/K252 可读；行数/user_version 不变",
+    JSON.stringify({ rollback: Object.fromEntries(ORDER.map((l) => [l, { integrity: rollback[l].integrity, replayErr: rollback[l].oldSchemaReplayError, missingTables: rollback[l].missingTables, missingCols: rollback[l].missingColumns, uv: [rollback[l].userVersionBefore, rollback[l].userVersionAfter], before: rollback[l].before, after: rollback[l].after, rows: rollback[l].rows.length, gk: rollback[l].gk?.slice(0, 6), friends: rollback[l].friends.length }])) }));
+}
+
+// ── 24：30 成员 / 5 个共享群 / 5s 心跳的规模、队列与带宽压力 ───────────────────────
+//
+// 范围（诚实记）：本机只有约 1.8 GB 空闲物理内存，**没有**同时起 30 个完整 Tauri/WebView2 进程。
+// 这里起 4 个真实 gosslan release 进程（A–D，同一个二进制、各自 appdata
+// DB/日志/端口/身份；额外实例库在本轮前备份、结束后还原/清理），其余 26 个「成员」是
+// 本 harness 内的独立协议对端：各有自己的 x25519/ed25519 私钥与 v2 成员自证，在本轮
+// 真做签名 Hello 握手、建立真实 TCP 链路、每 5s 互发 Heartbeat，并逐帧读取/解析真实进程
+// 发来的帧。它们不是完整应用（没有 DB/UI/群消息解密），但 5s 心跳与群密钥补发路径
+// 由真实进程执行；每个真实节点对每个对端收到的帧数在 wire 层精确计数（4 字节大端长度
+// + JSON 帧，与产品 `transport::tcp` 同形）。
+// 5 个共享群全部含 30 名成员（A 为群主、B 为管理员），全部 v2 active；另有一个只含 4 个
+// 真实节点的交付群用于证明「压力下普通消息仍恰一次送达」。
+// 判据（验收设计 §8.9）：初始同步完成后，稳态心跳只应补失败项/仍在等群钥的资料 ⇒
+// 每轮心跳不得再给每个 peer 全量重发每个共享群的 GroupKey。当前实现的心跳路径
+// `requeue_group_keys_for_peer` 会把该 peer 所在全部群登记待发（见 pending_keys.rs），
+// 本场景把「观测值 / 若全量重发应产生的帧数」一并记进 actual；若为真，严格断言保持红。
+// 实测：本机同时起 6 个真实 app（A–D + E/F）时第 6 个 A 的 WebView2 主窗 120s 内未完成
+// （boot 停在 BOOT_WINDOW_BUILD_START，B–F 已起）；为有界且可复跑，真实 app 固定为 4 个
+// （A–D，沿用本轮既有四实例），其余 26 个成员用独立协议对端补齐到 30。额外实例路径仍保留
+// 为空数组，若换到内存充足的机器可在此追加 { n: 5, label: "E" } 等。
+const S24_EXTRA_NODES = [];
+const S24_REAL = [...ALL, ...S24_EXTRA_NODES];
+const S24_REAL_LABELS = S24_REAL.map((i) => i.label);
+const S24_TOTAL_MEMBERS = 30;
+const S24_PROTO_LABELS = Array.from({ length: S24_TOTAL_MEMBERS - S24_REAL.length }, (_, i) => `P${i + 1}`);
+const S24_ALL_LABELS = [...S24_REAL_LABELS, ...S24_PROTO_LABELS];
+const S24_GROUPS = [
+  { gid: "g-e2e-v2-scale-1", name: "E2E-V2-Scale-1" },
+  { gid: "g-e2e-v2-scale-2", name: "E2E-V2-Scale-2" },
+  { gid: "g-e2e-v2-scale-3", name: "E2E-V2-Scale-3" },
+  { gid: "g-e2e-v2-scale-4", name: "E2E-V2-Scale-4" },
+  { gid: "g-e2e-v2-scale-5", name: "E2E-V2-Scale-5" },
+];
+const S24_DELIVERY = { gid: "g-e2e-v2-scale-delivery", name: "E2E-V2-Scale-Delivery" };
+const S24_REAL_BY_LABEL = Object.fromEntries(S24_REAL.map((i) => [i.label, i]));
+
+function backupExtraNodes24() {
+  const state = { backups: new Map(), had: new Set() };
+  for (const inst of S24_EXTRA_NODES) {
+    for (const s of ["", "-wal", "-shm"]) {
+      if (!fs.existsSync(inst.db + s)) continue;
+      const to = path.join(RUN_DIR, `backup-extra-${inst.label}`, path.basename(inst.db) + s);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      moveFile(inst.db + s, to);
+      state.backups.set(inst.db + s, to);
+      if (s === "") state.had.add(inst.db);
+    }
+  }
+  return state;
+}
+function restoreExtraNodes24(state) {
+  for (const inst of S24_EXTRA_NODES) {
+    for (const s of ["", "-wal", "-shm"]) {
+      const cur = inst.db + s;
+      const from = state.backups.get(cur);
+      try {
+        if (from && fs.existsSync(from)) {
+          fs.rmSync(cur, { force: true });
+          moveFile(from, cur);
+        } else {
+          fs.rmSync(cur, { force: true });
+        }
+      } catch { /* 清理失败不覆盖原始错误；下一轮 fresh 会重新备份/清理 */ }
+    }
+  }
+}
+
+function encodeFrame24(obj) {
+  const body = Buffer.from(JSON.stringify(obj), "utf8");
+  const head = Buffer.allocUnsafe(4);
+  head.writeUInt32BE(body.length, 0);
+  return Buffer.concat([head, body]);
+}
+
+function makeProtoIdentity24(label, idx) {
+  const xRaw = randomBytes(32);
+  const eRaw = randomBytes(32);
+  const edPriv = createPrivateKey({
+    key: Buffer.concat([Buffer.from(PKCS8.ed25519, "hex"), eRaw]),
+    format: "der", type: "pkcs8",
+  });
+  const node = {
+    label,
+    deviceId: `gosslan-s24${String(idx + 1).padStart(2, "0")}${RUN_TAG}-i${100 + idx}`,
+    x25519Raw: xRaw,
+    x25519Pub: pubFromSecret("x25519", xRaw.toString("base64")),
+    ed25519Pub: pubFromSecret("ed25519", eRaw.toString("base64")),
+    edPriv,
+  };
+  node.att = signMemberAttestation(node);
+  return node;
+}
+
+/// 真实 `hello_signing_bytes` 的 6 元组 JSON；与产品 rust 侧同一序列化形状。
+function protoHello24(fake) {
+  const nonce = randomBytes(32).toString("base64");
+  const signing = Buffer.from(JSON.stringify([
+    "gosslan-hello-v1", fake.deviceId, 0, nonce, fake.x25519Pub, fake.ed25519Pub,
+  ]), "utf8");
+  const sig = sign(null, signing, fake.edPriv).toString("base64");
+  return {
+    type: "hello", device_id: fake.deviceId, nickname: `proto-${fake.label}`, avatar: null,
+    device_type: "desktop", content_features: 0, protocol_version: 2, app_version: "e2e-proto-peer",
+    tcp_port: 0, x25519_pubkey: fake.x25519Pub, ed25519_pubkey: fake.ed25519Pub,
+    conv_clock: 0, nonce, sig, v2_attestation: fake.att,
+  };
+}
+
+/// 26 个独立协议对端 × 4 个真实节点 = 104 条真实 TCP 连接。每帧按产品分帧格式解析计数。
+function createProtoHub24(protoNodes, realNodes) {
+  const conns = [];
+  const sockets = new Set();
+  let timer = null;
+  let ticks = 0;
+  const parseFrames = (conn, chunk) => {
+    conn.buffer = Buffer.concat([conn.buffer, chunk]);
+    for (;;) {
+      if (conn.buffer.length < 4) return;
+      const len = conn.buffer.readUInt32BE(0);
+      if (len > 70 * 1024 * 1024) {
+        conn.error = `frame too large ${len}`;
+        try { conn.socket.destroy(); } catch { /* 已断 */ }
+        return;
+      }
+      if (conn.buffer.length < 4 + len) return;
+      const payload = conn.buffer.subarray(4, 4 + len);
+      conn.buffer = conn.buffer.subarray(4 + len);
+      let type = "<invalid>";
+      try {
+        type = JSON.parse(payload.toString("utf8"))?.type ?? "<no-type>";
+      } catch { conn.badFrames = (conn.badFrames ?? 0) + 1; }
+      conn.counts[type] = (conn.counts[type] ?? 0) + 1;
+      conn.bytes[type] = (conn.bytes[type] ?? 0) + len + 4;
+      conn.totalBytes += len + 4;
+      if (type === "hello") conn.helloSeen = true;
+    }
+  };
+  const sendHeartbeats = () => {
+    ticks += 1;
+    for (const c of conns) {
+      if (!c.socket || c.socket.destroyed || !c.helloSeen) continue;
+      try {
+        c.socket.write(encodeFrame24({ type: "heartbeat", device_id: c.fakeId }));
+        c.fakeHeartbeatsSent += 1;
+      } catch (e) { c.error = String(e.message ?? e); }
+    }
+  };
+  const api = {
+    async start() {
+      const pending = [];
+      for (const fake of protoNodes) {
+        for (const real of realNodes) {
+          const conn = {
+            fake: fake.label, fakeId: fake.deviceId, real: real.label,
+            counts: {}, bytes: {}, totalBytes: 0, helloSeen: false, connected: false,
+            closed: false, fakeHeartbeatsSent: 0, badFrames: 0, buffer: Buffer.alloc(0),
+            error: null, socket: null,
+          };
+          conns.push(conn);
+          pending.push(new Promise((resolve) => {
+            const socket = net.connect({ host: "127.0.0.1", port: real.port });
+            conn.socket = socket;
+            sockets.add(socket);
+            socket.setNoDelay(true);
+            socket.on("connect", () => {
+              conn.connected = true;
+              try { socket.write(encodeFrame24(protoHello24(fake))); } catch (e) { conn.error = String(e.message ?? e); }
+              resolve();
+            });
+            socket.on("data", (chunk) => parseFrames(conn, chunk));
+            socket.on("error", (e) => { conn.error = String(e.message ?? e); resolve(); });
+            socket.on("close", () => { conn.closed = true; });
+          }));
+        }
+      }
+      await Promise.all(pending);
+    },
+    async waitHandshakes(timeout = 90_000) {
+      try {
+        await waitFor(() => conns.every((c) => c.connected && c.helloSeen) && conns.length === protoNodes.length * realNodes.length,
+          timeout, "24 104 条协议对端 TCP 完成真实 Hello 握手（收到真实节点 Hello 回包）");
+      } catch (e) {
+        const bad = conns.filter((c) => !c.helloSeen).slice(0, 8).map((c) => ({ p: `${c.real}<-${c.fake}`, connected: c.connected, closed: c.closed, error: c.error }));
+        throw new Error(`${e.message}；未握手样本=${JSON.stringify(bad)}`);
+      }
+    },
+    // 真实进程的 Keepalive 节拍受 runtime_profile 档位影响（Active 5s / Saver 15s /
+    // 无头或锁屏 Dormant 60s；本机实测无头运行为 15s，锁屏时段为 60s）。这里只等
+    // 「真实节点心跳循环确实至少发过一轮」，给 150s 覆盖 Dormant 的 60s 节拍；窗口内
+    // 的 5s 压力由协议对端 → 真实节点的 Heartbeat 提供（走同一处理臂）。
+    async waitRealHeartbeats(timeout = 150_000) {
+      try {
+        await waitFor(() => conns.every((c) => (c.counts.heartbeat ?? 0) >= 1),
+          timeout, "24 每个协议对端都收到至少 1 条真实节点发出的 Heartbeat");
+      } catch (e) {
+        const noHb = conns.filter((c) => (c.counts.heartbeat ?? 0) < 1).slice(0, 8).map((c) => ({ p: `${c.real}<-${c.fake}`, hello: c.helloSeen, types: Object.keys(c.counts), error: c.error }));
+        throw new Error(`${e.message}；未收到心跳样本=${JSON.stringify(noHb)}`);
+      }
+    },
+    startHeartbeats(initialDelayMs = 1200, everyMs = 5000) {
+      const first = setTimeout(() => { sendHeartbeats(); timer = setInterval(sendHeartbeats, everyMs); }, initialDelayMs);
+      api._first = first;
+      return first;
+    },
+    snapshot() {
+      return {
+        at: Date.now(), ticks,
+        conns: conns.map((c) => ({
+          real: c.real, fake: c.fake, counts: { ...c.counts }, bytes: { ...c.bytes },
+          totalBytes: c.totalBytes, fakeHeartbeatsSent: c.fakeHeartbeatsSent,
+        })),
+      };
+    },
+    errorSummary() {
+      return conns.filter((c) => c.error || c.closed).slice(0, 6).map((c) => ({ p: `${c.real}<-${c.fake}`, err: c.error, closed: c.closed }));
+    },
+    close() {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (api._first) { clearTimeout(api._first); api._first = null; }
+      for (const s of sockets) { try { s.destroy(); } catch { /* 已断 */ } }
+      sockets.clear();
+    },
+    get conns() { return conns; },
+  };
+  return api;
+}
+
+/// 与 `db::group_v2_active` 同判据的 30 人版只读镜像（`v2Mirror` 固定按 4 人 ORDER 读对端自证，
+/// 这里按 state.members 逐成员读取真实 `v2att:` 与好友 ed25519 锚点）。
+function scaleSnap24(inst, gid) {
+  const db = openDb(inst.db, true);
+  try {
+    const one = (sql, ...p) => db.prepare(sql).get(...p) ?? null;
+    const all = (sql, ...p) => db.prepare(sql).all(...p);
+    const rawState = one("SELECT value FROM settings WHERE key=?1", `gsv2:${gid}`)?.value ?? null;
+    let state = null;
+    try { state = rawState ? JSON.parse(rawState) : null; } catch { state = "UNPARSEABLE"; }
+    return {
+      group: one("SELECT id,name,creator FROM groups WHERE id=?1", gid),
+      members: all("SELECT device_id FROM group_members WHERE group_id=?1 ORDER BY device_id", gid).map((x) => x.device_id),
+      admins: all("SELECT device_id FROM group_admins WHERE group_id=?1 ORDER BY device_id", gid).map((x) => x.device_id),
+      state,
+      gk: one("SELECT value FROM settings WHERE key=?1", `gk:${gid}`)?.value ?? null,
+      epoch: Number(one("SELECT value FROM settings WHERE key=?1", `gk-epoch:${gid}`)?.value ?? "1"),
+      retired: all("SELECT key FROM settings WHERE key LIKE ?1", `gk-retired:${gid}:%`).map((x) => x.key),
+      conv: one("SELECT id,name,unread FROM conversations WHERE id=?1", `group:${gid}`),
+      msgs: all("SELECT msg_id,kind,content,sender_id,receiver_id,seq,status FROM messages WHERE conv_id=?1", `group:${gid}`),
+      outbox: all("SELECT msg_id,peer_id,status FROM group_outbox WHERE group_id=?1", gid),
+      clock: one("SELECT seq FROM conversation_clocks WHERE conv_id=?1", `group:${gid}`)?.seq ?? null,
+    };
+  } finally { db.close(); }
+}
+
+function scaleActive24(inst, gid, s = scaleSnap24(inst, gid)) {
+  const why = [];
+  if (!s.group) return { active: false, why: ["no group row"] };
+  if (!s.state?.state) return { active: false, why: ["no gsv2 state"] };
+  if (!verifyGroupStateEnvelope(s.state)) return { active: false, why: ["envelope signature invalid"] };
+  const st = s.state.state;
+  const me = ctx.crypto[inst.label].deviceId;
+  const sorted = (a) => [...a].sort().join(",");
+  if (sorted(st.members) !== sorted(s.members)) why.push("state.members != group_members");
+  if (sorted(st.admins) !== sorted(s.admins)) why.push("state.admins != group_admins");
+  if (st.creator !== s.group.creator) why.push("state.creator != group.creator");
+  if (st.name !== s.group.name) why.push("state.name != group.name");
+  if (Number(st.key_epoch) !== s.epoch) why.push(`state.key_epoch=${st.key_epoch} epoch=${s.epoch}`);
+  if (!s.gk) why.push("missing current gk");
+  else {
+    const raw = Buffer.from(s.gk, "base64");
+    if (raw.length !== 32 || raw.toString("base64") !== s.gk) why.push("invalid current gk");
+    if (s.retired.includes(`gk-retired:${gid}:${sha256Hex(s.gk)}`)) why.push("current gk retired");
+  }
+  if (sorted((st.v2_members ?? []).map((a) => a.device_id)) !== sorted(st.members)) why.push("v2_members set != members");
+  if ((st.v2_members ?? []).some((a) => a.version !== 1)) why.push("v2_members version != 1");
+  if (!st.members.includes(me)) why.push("me not in state.members");
+  const self = (st.v2_members ?? []).find((a) => a.device_id === me);
+  if (!self || self.ed25519_pubkey !== ctx.crypto[inst.label].ed25519Pub) why.push("self proof key != local identity");
+  const db = openDb(inst.db, true);
+  try {
+    for (const member of s.members) {
+      if (member === me) continue;
+      const proof = (st.v2_members ?? []).find((a) => a.device_id === member);
+      if (!proof) { why.push(`no state proof for ${member.slice(-8)}`); continue; }
+      const attRaw = db.prepare("SELECT value FROM settings WHERE key=?").get(`v2att:${member}`)?.value ?? null;
+      if (!attRaw) { why.push(`no v2att for ${member.slice(-8)}`); continue; }
+      let att = null;
+      try { att = JSON.parse(attRaw); } catch { why.push(`bad v2att json for ${member.slice(-8)}`); continue; }
+      if (att.device_id !== member || att.version !== 1 || att.ed25519_pubkey !== proof.ed25519_pubkey) {
+        why.push(`v2att mismatch for ${member.slice(-8)}`);
+      }
+      const friend = db.prepare("SELECT ed25519_pubkey FROM friends WHERE device_id=?").get(member);
+      if (friend?.ed25519_pubkey && friend.ed25519_pubkey !== proof.ed25519_pubkey) {
+        why.push(`friend anchor conflict for ${member.slice(-8)}`);
+      }
+    }
+  } finally { db.close(); }
+  return { active: why.length === 0, why: why.slice(0, 10) };
+}
+
+/// 帧计数快照的差：逐类型、逐真实节点、逐 (真实节点,协议对端) 对。
+function diffProtoSnapshots24(a, b) {
+  const type = {};
+  const byReal = Object.fromEntries(S24_REAL_LABELS.map((l) => [l, { group_key: 0, heartbeat: 0, keyBytes: 0, hbBytes: 0, totalBytes: 0, fakeHeartbeats: 0, pairsWithKey: 0 }]));
+  const byFake = Object.fromEntries(S24_PROTO_LABELS.map((l) => [l, { group_key: 0, heartbeat: 0, fakeHeartbeatsSent: 0 }]));
+  const pairs = [];
+  for (let i = 0; i < a.conns.length; i++) {
+    const ca = a.conns[i];
+    const cb = b.conns[i];
+    for (const t of new Set([...Object.keys(ca.counts), ...Object.keys(cb.counts)])) {
+      const d = (cb.counts[t] ?? 0) - (ca.counts[t] ?? 0);
+      if (!d) continue;
+      type[t] = (type[t] ?? 0) + d;
+      if (t === "group_key") {
+        const db = (cb.bytes[t] ?? 0) - (ca.bytes[t] ?? 0);
+        byReal[cb.real].group_key += d;
+        byReal[cb.real].keyBytes += db;
+        byFake[cb.fake].group_key += d;
+      } else if (t === "heartbeat") {
+        const db = (cb.bytes[t] ?? 0) - (ca.bytes[t] ?? 0);
+        byReal[cb.real].heartbeat += d;
+        byReal[cb.real].hbBytes += db;
+        byFake[cb.fake].heartbeat += d;
+      }
+    }
+    const fhb = cb.fakeHeartbeatsSent - ca.fakeHeartbeatsSent;
+    byReal[cb.real].fakeHeartbeats += fhb;
+    byFake[cb.fake].fakeHeartbeatsSent += fhb;
+    byReal[cb.real].totalBytes += cb.totalBytes - ca.totalBytes;
+    const keyDelta = (cb.counts.group_key ?? 0) - (ca.counts.group_key ?? 0);
+    if (keyDelta > 0) byReal[cb.real].pairsWithKey += 1;
+    pairs.push({
+      real: cb.real, fake: cb.fake, keyDelta, fakeHeartbeats: fhb,
+      expectedIfFullResend: fhb * S24_GROUPS.length,
+    });
+  }
+  return {
+    type, byReal, byFake, pairs,
+    keyFrames: type.group_key ?? 0,
+    hbFrames: type.heartbeat ?? 0,
+    keyBytes: byReal && Object.values(byReal).reduce((n, x) => n + x.keyBytes, 0),
+    expectedIfFullResend: pairs.reduce((n, p) => n + p.expectedIfFullResend, 0),
+    fakeHeartbeatsSent: pairs.reduce((n, p) => n + p.fakeHeartbeats, 0),
+  };
+}
+
+async function scenario24() {
+  await stopAll();
+  const extraBackup = backupExtraNodes24();
+  const hubRef = { hub: null };
+  let stats = null;
+  try {
+    // 全新隔离的 6 真实节点（A–D 的库在 round 开始时已被全局备份；E/F 已在本函数入口备份）。
+    for (const inst of S24_REAL) for (const s of ["", "-wal", "-shm"]) fs.rmSync(inst.db + s, { force: true });
+    ctx = { idents: {}, crypto: {}, atts: {}, attsById: {}, nodeByRuntime: {}, labelByRuntime: {}, keys: {} };
+    for (const inst of S24_REAL) {
+      launch(inst);
+      await bootWait(inst, "24 首启：");
+      await stopAll();
+    }
+    for (const inst of S24_REAL) {
+      const id = readIdentity(inst);
+      const c = readNodeCrypto(inst.db, inst.label, inst.n);
+      if (id.runtimeId !== c.deviceId) throw new Error(`24 ${inst.label} 身份不一致: ${id.runtimeId} vs ${c.deviceId}`);
+      ctx.idents[inst.label] = id;
+      ctx.crypto[inst.label] = c;
+      ctx.atts[inst.label] = signMemberAttestation(c);
+      ctx.attsById[c.deviceId] = ctx.atts[inst.label];
+      ctx.nodeByRuntime[c.deviceId] = c;
+      ctx.labelByRuntime[c.deviceId] = inst.label;
+    }
+    const protoNodes = S24_PROTO_LABELS.map((label, i) => makeProtoIdentity24(label, i));
+    for (const p of protoNodes) {
+      ctx.crypto[p.label] = p;
+      ctx.atts[p.label] = p.att;
+      ctx.attsById[p.deviceId] = p.att;
+      ctx.nodeByRuntime[p.deviceId] = p;
+      ctx.labelByRuntime[p.deviceId] = p.label;
+    }
+    ctx.membersAll = S24_ALL_LABELS.map((l) => ctx.crypto[l].deviceId);
+
+    const groupDefs = [
+      ...S24_GROUPS.map((g) => ({ ...g, keyRaw: randomBytes(32), memberLabels: S24_ALL_LABELS })),
+      { ...S24_DELIVERY, keyRaw: randomBytes(32), memberLabels: S24_REAL_LABELS },
+    ];
+    for (const g of groupDefs) {
+      g.env = makeEnvelope({
+        gid: g.gid, name: g.name, adminLabels: ["B"], memberLabels: g.memberLabels,
+        version: 1, epoch: 1, keyRaw: g.keyRaw, clock: nowMs(),
+      });
+    }
+    const deliveryDef = groupDefs.find((g) => g.gid === S24_DELIVERY.gid);
+
+    // 真节点库：好友锚点（真实节点 + 协议对端）、v2att（相当于Hello已交换）、routed端点、6 个群。
+    for (const inst of S24_REAL) {
+      const peers = S24_ALL_LABELS.filter((l) => l !== inst.label).map((l) => ctx.crypto[l]);
+      seed(inst.db, (db) => {
+        const addFriend = db.prepare(
+          `INSERT OR REPLACE INTO friends(device_id,nickname,avatar,x25519_pubkey,ed25519_pubkey,added_at)
+           VALUES(?1,?2,NULL,?3,?4,?5)`,
+        );
+        for (const p of peers) addFriend.run(p.deviceId, `e2e-${ctx.labelByRuntime[p.deviceId]}`, p.x25519Pub, p.ed25519Pub, nowMs());
+        db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('routed_endpoints',?1)")
+          .run(JSON.stringify(S24_REAL.filter((o) => o.label !== inst.label).map((o) => ({ address: `127.0.0.1:${o.port}` }))));
+        db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('downloads_dir',?1)")
+          .run(path.join(RUN_DIR, "recv", `scale-${inst.label}`));
+        db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('lan_enabled','true')").run();
+        db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('bt_enabled','0')").run();
+        const setAtt = db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)");
+        for (const l of S24_ALL_LABELS) {
+          if (l === inst.label) continue;
+          setAtt.run(`v2att:${ctx.crypto[l].deviceId}`, JSON.stringify(ctx.atts[l]));
+        }
+      });
+    }
+    for (const inst of S24_REAL) {
+      for (const g of groupDefs) {
+        seedGroup(inst, {
+          gid: g.gid, name: g.name, adminLabels: ["B"], memberLabels: g.memberLabels,
+          keyRaw: g.keyRaw, epoch: 1, env: inst.label === "A" ? g.env : null, resetClock: true,
+        });
+      }
+    }
+    const m24a = await seedGroupMessage({
+      senderLabel: "A", gid: S24_DELIVERY.gid, name: S24_DELIVERY.name,
+      memberLabels: S24_REAL_LABELS, keyRaw: deliveryDef.keyRaw, seq: 10,
+      content: `e2ee-v2 24 心跳压力下基线消息 ${RUN_TAG}`,
+    });
+    for (const inst of S24_REAL) fs.mkdirSync(path.join(RUN_DIR, "recv", `scale-${inst.label}`), { recursive: true });
+
+    // 起 4 个真实节点（A 最后起，保证群主状态/密钥发布路径有真实接收者）。
+    for (const inst of S24_REAL) if (inst.label !== "A") launch(inst);
+    for (const inst of S24_REAL) if (inst.label !== "A") await bootWait(inst, "24 起真实节点 ");
+    launch(NODES.A);
+    await bootWait(NODES.A, "24 起真实节点 ");
+
+    const activeBad = () => S24_REAL.flatMap((i) => groupDefs
+      .map((g) => ({ l: i.label, g: g.gid, ...scaleActive24(i, g.gid) }))
+      .filter((x) => !x.active));
+    await waitFor(() => activeBad().length === 0, 120_000,
+      "24 四个真实节点接受 A 签名的 6 个 v2 群状态并 active（5×30 人共享群 + 1×4 人交付群）");
+    for (const inst of S24_REAL) await waitMsgOn(inst, m24a.msgId, m24a.content, 90_000, "24 基线消息");
+    for (const l of S24_REAL_LABELS.filter((x) => x !== "A")) {
+      await waitOutboxClear(NODES.A, m24a.msgId, ctx.crypto[l].deviceId);
+    }
+    await waitFor(() => rowsOf(NODES.A, m24a.msgId)[0]?.status === "delivered", 30_000, "24 基线消息 A 本地 delivered");
+    await sleep(500);
+    const baseSnaps = Object.fromEntries(S24_REAL.map((i) => [i.label,
+      Object.fromEntries(groupDefs.map((g) => [g.gid, scaleSnap24(i, g.gid)]))]));
+    check("24 起点（30 成员 / 5 个 30 人共享群 + 1 个 4 人交付群）：4 个真实 app 进程（A=群主、B=管理员、C/D=成员，各自独立 DB/身份/端口）+ 26 个协议对端（各有真实 x25519/ed25519 私钥与 v2 自证）；四端接受 A 签名状态（同一封套、v1、epoch1、对应群钥、管理员 B、名册齐 30/4）且全部 active；5 个 30 人群每端 30 名成员、其余封套/群钥一致",
+      S24_REAL.every((i) => groupDefs.every((g) => {
+        const s = baseSnaps[i.label][g.gid];
+        return scaleActive24(i, g.gid, s).active
+          && s.group?.id === g.gid && s.group?.name === g.name
+          && s.group?.creator === ctx.crypto.A.deviceId
+          && JSON.stringify(s.members.map((m) => ctx.labelByRuntime[m]).sort()) === JSON.stringify([...g.memberLabels].sort())
+          && JSON.stringify(s.admins.map((m) => ctx.labelByRuntime[m]).sort()) === JSON.stringify(["B"])
+          && new Set(S24_REAL.map((x) => JSON.stringify(baseSnaps[x.label][g.gid].state))).size === 1
+          && s.gk === g.keyRaw.toString("base64") && s.epoch === 1
+          && (g.memberLabels.length === S24_TOTAL_MEMBERS || g.memberLabels.length === S24_REAL.length);
+      })),
+      "4 真实节点 × 6 群 active；5 群各 30 成员 + 1 群 4 成员；四端 state 逐字相同；管理员 B/群主 A",
+      JSON.stringify({ real: S24_REAL_LABELS, proto: S24_PROTO_LABELS.length, groups: groupDefs.map((g) => ({ g: g.gid, members: g.memberLabels.length })), bad: activeBad().slice(0, 6), counts: Object.fromEntries(S24_REAL_LABELS.map((l) => [l, Object.fromEntries(groupDefs.map((g) => [g.gid, baseSnaps[l][g.gid].members.length]))])) }));
+
+    // 26 个协议对端向 4 个真实节点发真实签名 Hello + 每 5s Heartbeat；真实进程回应 Hello/Heartbeat/群状态/群密钥。
+    const hub = createProtoHub24(protoNodes, S24_REAL);
+    hubRef.hub = hub;
+    await hub.start();
+    await hub.waitHandshakes(120_000);
+    hub.startHeartbeats(1200, 5000);
+    await hub.waitRealHeartbeats(150_000);
+    await sleep(7000); // 初始 Hello 发钥 + 第一轮心跳补发的收尾窗口
+    const before = hub.snapshot();
+    // 压力窗口内热写一条普通消息（真实发送者 A，仅 4 个真实成员所在的交付群；由真实进程按心跳 flush/重发/解密/Ack）。
+    const m24b = await seedGroupMessage({
+      senderLabel: "A", gid: S24_DELIVERY.gid, name: S24_DELIVERY.name,
+      memberLabels: S24_REAL_LABELS, keyRaw: deliveryDef.keyRaw, seq: 11,
+      content: `e2ee-v2 24 心跳压力下新消息 ${RUN_TAG}`,
+    });
+    const winT0 = Date.now();
+    await waitFor(() => S24_REAL.every((i) => {
+      const r = rowsOf(i, m24b.msgId);
+      return r.length === 1 && r[0].content === m24b.content;
+    }), 60_000, "24 心跳/群钥压力窗口内新消息仍真实送达 6 个节点各恰一行");
+    for (const l of S24_REAL_LABELS.filter((x) => x !== "A")) {
+      await waitOutboxClear(NODES.A, m24b.msgId, ctx.crypto[l].deviceId);
+    }
+    await waitFor(() => rowsOf(NODES.A, m24b.msgId)[0]?.status === "delivered", 30_000, "24 压力窗口内新消息 A 本地 delivered");
+    const dataFetchMs = Date.now() - winT0;
+    const windowMsTarget = 22_000;
+    if (Date.now() - winT0 < windowMsTarget) await sleep(windowMsTarget - (Date.now() - winT0));
+    const after = hub.snapshot();
+    const windowMs = after.at - before.at;
+    const d = diffProtoSnapshots24(before, after);
+    const satMarkers = {
+      MESH_QUEUE_OVERFLOW: /MESH_QUEUE_OVERFLOW/,
+      heartbeat_drop: /heartbeat 丢弃/,
+      send_queue_full: /发送队列已满/,
+      group_key_db_unreadable: /GROUP_KEY_SEND_DB_UNREADABLE/,
+      group_list_read_failed: /GROUP_LIST_READ_FAILED/,
+    };
+    const saturationLogs = Object.fromEntries(S24_REAL_LABELS.map((l) => {
+      const lines = readLogLines(S24_REAL_BY_LABEL[l].log);
+      return [l, Object.fromEntries(Object.entries(satMarkers).map(([k, re]) => [k, lines.filter((x) => re.test(x)).length]))];
+    }));
+    const afterActiveBad = activeBad();
+    const afterRows = Object.fromEntries(S24_REAL_LABELS.map((l) => [l, {
+      m24a: rowsOf(S24_REAL_BY_LABEL[l], m24a.msgId).length,
+      m24b: rowsOf(S24_REAL_BY_LABEL[l], m24b.msgId).length,
+      m24aOk: rowsOf(S24_REAL_BY_LABEL[l], m24a.msgId)[0]?.content === m24a.content,
+      m24bOk: rowsOf(S24_REAL_BY_LABEL[l], m24b.msgId)[0]?.content === m24b.content,
+    }]));
+    const aOutboxLeft = outboxGroup(NODES.A, S24_DELIVERY.gid)
+      .filter((x) => x.msg_id === m24a.msgId || x.msg_id === m24b.msgId);
+    const alive = (await Promise.all(S24_REAL.map((i) => tcpOpen(i.port)))).every(Boolean)
+      && S24_REAL.every((i) => procs.has(i.n));
+    const windowTicks = before.ticks != null ? after.ticks - before.ticks : null;
+    const keyPerHb = d.fakeHeartbeatsSent > 0 ? +(d.keyFrames / d.fakeHeartbeatsSent).toFixed(2) : null;
+    const fullResendRatio = d.expectedIfFullResend > 0 ? +(d.keyFrames / d.expectedIfFullResend).toFixed(3) : null;
+    const keyKiB = +(d.keyBytes / 1024).toFixed(1);
+    const totalMiB = +(Object.values(d.byReal).reduce((n, x) => n + x.totalBytes, 0) / (1024 * 1024)).toFixed(2);
+    stats = {
+      scope: {
+        realAppProcesses: S24_REAL_LABELS, realAppCount: S24_REAL.length,
+        protocolPeers: S24_PROTO_LABELS, protocolPeerCount: S24_PROTO_LABELS.length,
+        totalMembers: S24_ALL_LABELS.length,
+        sharedGroups: S24_GROUPS.map((g) => ({ ...g, members: S24_ALL_LABELS.length })),
+        deliveryGroup: { ...S24_DELIVERY, members: S24_REAL_LABELS },
+        heartbeatMs: 5000,
+        heartbeatNote: "协议对端→真实节点每 5s 一轮（本场景的 5s 压力来源）；真实节点→对端的 Keepalive 受 runtime_profile 档位影响（Active 5s / Saver 15s / 无头或锁屏 Dormant 60s），不强制窗口内出现 5s 心跳。",
+        boundary: `${S24_PROTO_LABELS.length} 个协议对端是独立密钥/真实握手+心跳的 harness TCP 客户端（非完整 Tauri app，无 DB/UI/群消息解密）；${S24_REAL.length} 个是真实 release 进程。30 个完整 app 进程未同时启动（本机空闲内存约 1.8GB；实测起 6 个真实 app 时第 6 个 WebView2 主窗 120s 未完成）。`,
+      },
+      window: { from: before.at, to: after.at, ms: windowMs, hubHeartbeatTicks: windowTicks, fakeHeartbeatsSent: d.fakeHeartbeatsSent },
+      frames: {
+        typeDelta: d.type, keyFrames: d.keyFrames, hbFrames: d.hbFrames,
+        expectedIfFullResend: d.expectedIfFullResend, fullResendRatio,
+        keyFramesPerFakeHeartbeat: keyPerHb, keyBytes: d.keyBytes, keyKiB,
+        allRecipientBytesMiB: totalMiB, byReal: d.byReal, byFake: d.byFake,
+        pairs: d.pairs.filter((p) => p.keyDelta > 0).slice(0, 40),
+      },
+      saturationLogs, afterActiveBad, afterRows, aOutboxLeft, dataFetchMs,
+    };
+    fs.mkdirSync(path.join(RUN_DIR, "scale24"), { recursive: true });
+    fs.writeFileSync(path.join(RUN_DIR, "scale24", "frame-stats.json"), JSON.stringify(stats, null, 2));
+
+    check("24 严格断言（§8.9 无 O(peers×groups) 全量密钥重发）：初始同步完成后，22s 稳态窗口（≥4 个 5s 心跳）内 4 个真实节点发给 26 个协议对端的 group_key 帧增量必须为 0（心跳只补失败项/仍在等群钥的资料，不得每轮把每个共享群的群钥重发给每个对端）；若为全量重发，窗口内每个对端心跳应触发 5 个共享群各 1 帧",
+      d.keyFrames === 0,
+      "稳态窗口新增 group_key 帧 = 0（初始同步后不随心跳全量重发）",
+      JSON.stringify({ windowMs, keyFrames: d.keyFrames, expectedIfFullResend: d.expectedIfFullResend, ratio: fullResendRatio, keyFramesPerFakeHeartbeat: keyPerHb, fakeHeartbeatsSent: d.fakeHeartbeatsSent, byReal: Object.fromEntries(S24_REAL_LABELS.map((l) => [l, { keys: d.byReal[l].group_key, keyKiB: +(d.byReal[l].keyBytes / 1024).toFixed(1), pairsWithKey: d.byReal[l].pairsWithKey }])), samplePairs: d.pairs.filter((p) => p.keyDelta > 0).slice(0, 6), windowBytesMiB: totalMiB, frameTypeDelta: d.type }));
+
+    const everyPairHb = after.conns.length === before.conns.length
+      && after.conns.every((c, i) => (c.counts.heartbeat ?? 0) - (before.conns[i].counts.heartbeat ?? 0) >= 1);
+    check("24 5s 心跳链路真实持续：22s 窗口内 104 条协议对端连接全部保持在线，每个协议对端向 4 个真实节点各发 ≥4 轮 Heartbeat（5s 节拍，共 ≥416 帧）；4 个真实进程仍在运行、TCP 端口可连；无连接错误/关闭。真实节点→对端的 Heartbeat 帧数按 runtime_profile 档位如实记录，不强制窗口内 5s（无头/Saver=15s、锁屏/Dormant=60s）",
+      d.fakeHeartbeatsSent >= before.conns.length * 4 && alive && hub.errorSummary().length === 0
+        && after.conns.every((c, i) => (c.fakeHeartbeatsSent - before.conns[i].fakeHeartbeatsSent) >= 4),
+      "104/104 连接在线；每 conn 窗口内 fakeHeartbeatsSent ≥4（总计 ≥416）；4 真实进程/端口 alive；无 socket error；真实→对端心跳帧数仅记录",
+      JSON.stringify({ everyPairHb, fakeHeartbeatsSent: d.fakeHeartbeatsSent, expectedMinFakeHeartbeats: before.conns.length * 4, hubTicks: windowTicks, realToFakeHeartbeatFrames: d.hbFrames, realToFakeByReal: Object.fromEntries(S24_REAL_LABELS.map((l) => [l, d.byReal[l].heartbeat])), alive, hubErrors: hub.errorSummary(), sample: after.conns.slice(0, 3).map((c) => ({ p: `${c.real}<-${c.fake}`, hbFromReal: c.counts.heartbeat ?? 0, hk: c.counts.group_key ?? 0 })) }));
+
+    check("24 压力下队列不饱和且普通消息仍恰一次送达：4 个真实节点日志无 MESH_QUEUE_OVERFLOW / 「heartbeat 丢弃」 / 「发送队列已满」 / GROUP_KEY_SEND_DB_UNREADABLE / GROUP_LIST_READ_FAILED；交付群 m24a（基线）与 m24b（压力窗口内热写）在 4 个真实节点各恰 1 行、明文/会话正确，A 的逐成员出站行均被真实 GroupAck 回收、本地状态 delivered；窗口结束时 4 节点 × 6 群仍全部 active、封套/群钥不变",
+      Object.values(saturationLogs).every((x) => Object.values(x).every((n) => n === 0))
+        && S24_REAL_LABELS.every((l) => afterRows[l].m24a === 1 && afterRows[l].m24b === 1 && afterRows[l].m24aOk && afterRows[l].m24bOk)
+        && aOutboxLeft.length === 0
+        && rowsOf(NODES.A, m24a.msgId)[0]?.status === "delivered"
+        && rowsOf(NODES.A, m24b.msgId)[0]?.status === "delivered"
+        && afterActiveBad.length === 0,
+      "无饱和日志；m24a/m24b 四端各 1 行；A outbox 空+delivered；4 节点 × 6 群 end active",
+      JSON.stringify({ saturationLogs, afterRows, aOutboxLeft, aStatus: [rowsOf(NODES.A, m24a.msgId)[0]?.status, rowsOf(NODES.A, m24b.msgId)[0]?.status], afterActiveBad: afterActiveBad.slice(0, 6), dataFetchMs, keyKiB, totalMiB, windowMs }));
+  } finally {
+    try { hubRef.hub?.close(); } catch { /* 关闭失败不覆盖原始错误 */ }
+    try { await stopAll(); } catch (e) { console.error("24 清理实例失败：", e.message); }
+    try {
+      const dir = path.join(RUN_DIR, "scale24");
+      fs.mkdirSync(dir, { recursive: true });
+      for (const inst of S24_REAL) {
+        try { fs.copyFileSync(inst.log, path.join(dir, `instance-${inst.label}.app.log`)); } catch { /* 没有日志 */ }
+        try {
+          const sub = path.join(dir, `sqlite-${inst.label}`);
+          fs.mkdirSync(sub, { recursive: true });
+          for (const s of ["", "-wal", "-shm"]) {
+            if (fs.existsSync(inst.db + s)) fs.copyFileSync(inst.db + s, path.join(sub, path.basename(inst.db) + s));
+          }
+        } catch { /* 快照失败不改判定 */ }
+      }
+      if (stats) fs.writeFileSync(path.join(dir, "frame-stats.json"), JSON.stringify(stats, null, 2));
+    } catch { /* 证据复制失败不覆盖原始错误 */ }
+    restoreExtraNodes24(extraBackup);
+  }
+}
+
 // ── 主入口 ───────────────────────────────────────────────────────────────────
 export async function runE2eeV2MultiNode() {
   const selfcheck = selfCheckV2Fixtures();
@@ -5785,6 +6805,12 @@ export async function runE2eeV2MultiNode() {
     });
     step("21 本地设备身份真实更换（停机夹具只换 A 的 x25519_secret/ed25519_secret，device_id/群数据不动）：对端旧锚点拒绝 A 新 Hello、新身份 m21b 不落库；朋友层显式换钥后 A 新 Hello 被接受但群主无法重签（PREPARE_FAILED）、对端 v2 inactive、新身份群主签的 v2 被旧成员以 issuer key mismatch 拒绝；身份感知严格断言：A 本机不得假报 v2/不得静默保留群主权威、显式换钥后新身份 m21b 仍被拒（0 行/未读不变/GROUP_ENVELOPE_V2_SENDER_MISMATCH）、新身份 legacy GroupKeyGrant 被拒（群钥/epoch/state 不变）；恢复边界：仅朋友层可恢复，群身份迁移/重锚未实现（需恢复旧身份或重建群）", async () => {
       await scenario21();
+    });
+    step("25 旧库升级→全员 v2→重启→旧版兼容读（旧二进制不可得，边界明示）：用 pre-v2 真实 v17 SCHEMA 建四份旧库（旧身份/好友/旧群+4 成员+管理员 B/2 条旧消息/K251/epoch1，无 gsv2/v2att），当前真实进程 v17→v20 迁移启动（BOOT_DB_STATE migrated=v17→v20、user_version=20、v18/v19 新列 + 迁移前 v17 备份）；旧数据逐字段可读且保护级别诚实=legacy；全员 v2 时 A 签名 v1/epoch2/K252 被真实 Hello 验收、四端 active、K251 退役、新消息恰一次、旧消息不变；重启后封套/消息逐字稳定；旧读模拟（旧 v17 SCHEMA 重放 + 旧显式列查询）在升级库副本上成功（26 表/旧列/3 条消息/群/好友/K252 全在，行数+user_version=20 不变）", async () => {
+      await scenario25();
+    });
+    step("24 30 成员/5 个共享群/5s 心跳规模压力（4 个真实 app 进程 + 26 个独立协议对端，合计 30 成员；边界明示非 30 个完整 GUI）：四端 × 六群 active；104 条真实握手/心跳连接持续；严格断言 §8.9 稳态窗口 group_key 帧增量=0（不得每次心跳给每个对端全量重发各共享群群钥，实测若发生保留红+帧计数/带宽）；队列无 MESH_QUEUE_OVERFLOW/心跳丢弃/发送队列满；压力窗口内普通消息仍四端各恰一次送达", async () => {
+      await scenario24();
     });
     if (ONLY) {
       const filtered = steps.filter((s) => {
