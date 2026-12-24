@@ -975,7 +975,7 @@ async function waitOutboxClear(inst, msgId, peerId, timeout = 60_000) {
 /// 退出则立刻判红（不白等），超时/失败信息带上 bootstrap 最后路标与应用日志尾。
 const BOOT_MARKER_BUDGET_MS = 120_000;
 
-async function bootWait(inst, prefix = "") {
+async function bootWait(inst, prefix = "", waitTcp = true) {
   const initialPid = procs.get(inst.n)?.pid ?? null;
   let noPidSince = 0;
   try {
@@ -996,6 +996,8 @@ async function bootWait(inst, prefix = "") {
     throw new Error(`${e.message}；pid=${livePid ?? initialPid}；bootstrap 最后路标：${bootPhase(inst.log, livePid)}；应用日志尾=${JSON.stringify(readLogTail(inst.log, 6))}`);
   }
   // 应用在 `finish_boot` 里先同步写 boot 行、再异步拉起网络（lib.rs:499 → 668），所以 boot 行本应在 TCP 之前。
+  // 旧库迁移阶段显式关掉局域网（见 scenario25 夹具），此时不会监听 TCP，只等 boot 行即可。
+  if (!waitTcp) return;
   await waitFor(() => tcpOpen(inst.port), 60_000, `${prefix}${inst.label} TCP ${inst.port} 可连`);
 }
 
@@ -5867,9 +5869,14 @@ function seedLegacyV17Databases25(r25) {
       set.run("x25519_secret", me.x25519Raw.toString("base64"));
       set.run("ed25519_secret", me.eRaw.toString("base64"));
       set.run("nickname", `Legacy-${inst.label}`);
-      set.run("lan_enabled", "true");
+      // 旧库迁移阶段先关局域网：否则四端在 v17→v20 首启里就会经真实 Hello 交换并让 A
+      // 在 env25 夹具落盘之前自动 bootstrap 出 v1/epoch1，合法地占掉 v1/epoch2 的版本位。
+      // 夹具（env25 落库）完成后由 scenario25 恢复 lan_enabled/routed_endpoints 再建链。
+      set.run("lan_enabled", "0");
       set.run("bt_enabled", "0");
-      set.run("routed_endpoints", JSON.stringify(others.map((o) => ({ address: `127.0.0.1:${o.port}` }))));
+      // 旧库阶段不配任何可达端点；env25 阶段会按 NODES 的真实端口恢复（旧夹具曾误用
+      // r25.ident 上不存在的 .port，写出 `127.0.0.1:undefined`，只能靠 LAN 发现撞运气）。
+      set.run("routed_endpoints", "[]");
       set.run("downloads_dir", recv);
       set.run("legacy-e2e-marker", `v17-${RUN_TAG}`);
       set.run(`gk:${G25}`, r25.k1.toString("base64"));
@@ -5997,7 +6004,9 @@ async function scenario25() {
 
   // 当前真实进程打开旧库：v17→v20 迁移 + 启动。
   for (const l of ["A", "B", "C", "D"]) launch(NODES[l]);
-  for (const l of ["A", "B", "C", "D"]) await bootWait(NODES[l], "25 旧库首启迁移 ");
+  // 夹具 lan_enabled=0 ⇒ 本阶段网络不启动、不监听 TCP：只等 boot 行（迁移已完成），
+  // 不要求 tcpOpen（那会永远等不到），更保证四端之间零 Hello/零自动 bootstrap。
+  for (const l of ["A", "B", "C", "D"]) await bootWait(NODES[l], "25 旧库首启迁移 ", false);
 
   // 读取真实新身份并建立与既有 helper 同形的 ctx（不含任何 v2 证明）。
   for (const l of ORDER) {
@@ -6112,6 +6121,15 @@ async function scenario25() {
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'1')").run(`gk-retired:${G25}:${sha256Hex(k1.toString("base64"))}`);
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gsv2:${G25}`, JSON.stringify(env25));
   });
+  // env25 已落盘：恢复四端局域网与**真实端口**的显式端点（127.0.0.1:${NODES[l].port}），
+  // 让 B/C/D 与 A 的建链不再依赖本机 LAN 发现/拨号预算（与同网段其他 Gosslan 节点竞争）。
+  for (const l of ORDER) {
+    const peers = ORDER.filter((x) => x !== l).map((x) => ({ address: `127.0.0.1:${NODES[x].port}` }));
+    await seedRetry(NODES[l], (db) => {
+      db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('lan_enabled','1')").run();
+      db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('routed_endpoints',?1)").run(JSON.stringify(peers));
+    });
+  }
   const m25new = await seedGroupMessage({
     senderLabel: "A", gid: G25, name: G25_NAME, memberLabels: ORDER, keyRaw: k2, seq: 30,
     content: `e2ee-v2 25 升级后新消息 ${RUN_TAG}`,
