@@ -250,6 +250,17 @@ async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from:
         if !changed { return Ok(None); }
         db::delete_group_outbox_for_peer_in_tx(&tx, &group_id, &from)?;
         db::remove_group_member(&tx, &group_id, &from)?;
+        // 非群主收到真实退群通知：与移除成员同一事务持久化「主动退群」事实（仅已接受签名
+        // v2 状态的群；真 legacy 群由 helper no-op）。群主离线时本机已接受状态仍是含退群者
+        // 的旧版本；该记录让旧群主回来时按陈旧名册重发的 legacy GroupKeyGrant 被拒，并把
+        // 退群事实回告群主（见 handle_group_key）。显式被移除的成员不登记，重邀保持原样。
+        let departed_recorded = if local_is_creator {
+            false
+        } else {
+            db::record_voluntary_departure(&tx, &group_id, &from)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            true
+        };
         let rotation = if member_left_should_rotate(changed, local_is_creator) {
             Some(crate::commands::rotate_group_key_for_remaining(&tx, &group_id)?)
         } else {
@@ -259,16 +270,22 @@ async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from:
         if let Some((_, key)) = &rotation {
             state.group_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(group_id.clone(), *key);
         }
-        Ok(Some(rotation))
+        Ok(Some((rotation, departed_recorded)))
     })();
-    let rotation = match result {
-        Ok(Some(rotation)) => rotation,
+    let (rotation, departed_recorded) = match result {
+        Ok(Some(outcome)) => outcome,
         Ok(None) => return,
         Err(e) => {
             state.logger.error("group", format!("code=GROUP_KEY_ROTATE_FAILED group={group_id} err={e}"));
             return;
         }
     };
+    if departed_recorded {
+        state.logger.info(
+            "group",
+            format!("code=GROUP_DEPARTED_RECORDED group={group_id} member={from} reason=voluntary_leave"),
+        );
+    }
     let name = resolve_nickname(state, &from);
     insert_group_system_message(state, &group_id, &group_member_left_text(state, &name));
     let _ = state.app.emit("groups-updated", &group_id);

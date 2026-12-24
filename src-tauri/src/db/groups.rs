@@ -649,6 +649,19 @@ pub fn apply_group_key_snapshot(
             return Ok(reject);
         }
     }
+    // 非群主收到过真实 `GroupMemberLeft` 后，本机在 settings `gsv2-departed:{group}` 记下
+    // 主动退群者（见 group_state_v2.rs）。群主离线期间本机已接受的签名状态仍是含退群者的
+    // 旧版本；群主回来时 Hello 仍会按那份陈旧名册重发 legacy `GroupKeyGrant` 快照。这里在
+    // 任何名册/群钥/settings 写入之前整笔拒绝把主动退群者重新写回本机名册（零写入），由
+    // `handle_group_key` 把持久化的退群事实回告群主：群主移除该成员、轮换群钥并发布新的
+    // 签名状态。只有真 legacy 群（无已接受签名状态）从不写该记录，行为不变；显式被群主
+    // 移除的成员不写该记录，重邀（gk-invite/gk-seen）路径保持原样。
+    if !departed_members_in_roster(&tx, group_id, members)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?
+        .is_empty()
+    {
+        return Ok(reject);
+    }
     let received_slot = format!("gk-seen:{}:{group_id}{sender_id}", group_id.len());
     let seen = get_setting_checked(&tx, &received_slot)?
         .map(|v| v.parse::<u64>().map_err(|_| rusqlite::Error::InvalidQuery)).transpose()?;
@@ -956,6 +969,12 @@ pub(crate) fn delete_group_with_floor(
     tx.execute(
         "DELETE FROM settings WHERE key = ?1",
         params![crate::db::group_history_state_key(group_id)],
+    )?;
+    // 主动退群记录只服务于「本机仍是成员、群主名册仍旧」的窗口。群已删除（本机退群/被移除）
+    // 就不再需要它来挡旧快照；残留会让同名群重建后误拒正常快照。
+    tx.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        params![departed_members_key(group_id)],
     )?;
     forget_group_state_v2(&tx, group_id)?;
     if let Some(floor) = removal_floor {

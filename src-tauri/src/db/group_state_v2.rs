@@ -629,6 +629,93 @@ pub(crate) fn clear_pending_removal_state(
     }
 }
 
+/// 非群主收到真实 `GroupMemberLeft` 后，把「某成员已主动退群」持久化在 settings
+/// `gsv2-departed:{group_id}`（JSON 数组）。群主离线期间，本机已接受签名状态仍可能是含
+/// 退群者的旧版本；记录用于拒绝旧群主回来时按陈旧名册重发的 legacy `GroupKeyGrant`
+/// 快照把退群者重新写回本机名册，直到群主处理退群并发布新的签名状态。
+fn departed_members_key(group_id: &str) -> String {
+    format!("gsv2-departed:{group_id}")
+}
+
+/// 读本群持久化的主动退群成员（按登记顺序）。坏 JSON/读失败返回 `Err`（fail closed）。
+pub(crate) fn departed_members(conn: &Connection, group_id: &str) -> Result<Vec<String>, String> {
+    match get_setting_checked(conn, &departed_members_key(group_id)).map_err(|e| e.to_string())? {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt departed member list for group {group_id:?}: {e}")),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// 登记一名主动退群成员（幂等）；只改 settings，不动群状态/名册。
+pub(crate) fn mark_departed_member(
+    conn: &Connection,
+    group_id: &str,
+    member: &str,
+) -> Result<(), String> {
+    let mut ids = departed_members(conn, group_id)?;
+    if ids.iter().any(|id| id == member) {
+        return Ok(());
+    }
+    ids.push(member.to_string());
+    set_setting(
+        conn,
+        &departed_members_key(group_id),
+        &serde_json::to_string(&ids).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 清除该群全部主动退群记录（签名状态已推进或群已删除）；空后删除 settings 键。
+pub(crate) fn clear_departed_members(conn: &Connection, group_id: &str) -> Result<(), String> {
+    if departed_members(conn, group_id)?.is_empty() {
+        return Ok(());
+    }
+    delete_setting(conn, &departed_members_key(group_id)).map_err(|e| e.to_string())
+}
+
+/// 只有已接受签名 v2 状态的群才记录「主动退群」：真 legacy 群沿用旧通道，行为不变。
+pub(crate) fn record_voluntary_departure(
+    conn: &Connection,
+    group_id: &str,
+    member: &str,
+) -> Result<(), String> {
+    if get_group_state_v2(conn, group_id)?.is_none() {
+        return Ok(());
+    }
+    mark_departed_member(conn, group_id, member)
+}
+
+/// 快照名册里出现的已登记主动退群成员（不区分本机当前名册是否已含他们）：
+/// legacy `GroupKey` 快照把这些人带回来时要整笔拒绝。
+pub(crate) fn departed_members_in_roster(
+    conn: &Connection,
+    group_id: &str,
+    roster: &[String],
+) -> Result<Vec<String>, String> {
+    Ok(departed_members(conn, group_id)?
+        .into_iter()
+        .filter(|departed| roster.iter().any(|member| member == departed))
+        .collect())
+}
+
+/// 快照名册里仍包含、但本机当前群名册已不含的主动退群成员：旧群主的 legacy 快照会把
+/// 他们重新写回名册。返回这些人供 `handle_group_key` 在拒绝后回告群主。
+pub(crate) fn departed_members_reintroduced(
+    conn: &Connection,
+    group_id: &str,
+    roster: &[String],
+) -> Result<Vec<String>, String> {
+    let current = get_group_checked(conn, group_id).map_err(|e| e.to_string())?;
+    Ok(departed_members_in_roster(conn, group_id, roster)?
+        .into_iter()
+        .filter(|departed| {
+            !current
+                .as_ref()
+                .is_some_and(|group| group.members.iter().any(|member| member == departed))
+        })
+        .collect())
+}
+
 fn group_proof_matches_binding(
     conn: &Connection,
     proof: &crate::e2ee_v2::MemberV2Attestation,
@@ -776,6 +863,10 @@ fn accept_group_state_v2(
     }
     set_group_state_v2(&tx, candidate)
         .map_err(|e| format!("failed to persist v2 group state for group {group_id:?}: {e}"))?;
+    // 群主签名的更高版本状态已经提交：名册/群钥epoch 由这份权威状态与单调性决定，旧的
+    // 主动退群记录不再用于拒绝旧快照。清除本群记录，合法的「群主先处理退群并发布不含
+    // 退群者的状态，再按 gk-invite 重邀」才能沿用既有机制重新加回成员。
+    clear_departed_members(&tx, group_id).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -3376,5 +3467,133 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
         assert_eq!(group.creator, ADMIN_B);
         assert_eq!(group.name, "Forwarded");
         assert_eq!(super::group_transfers_v2(&receiver, GROUP).unwrap(), transfers);
+    }
+
+    /// 审计 Critical #1：群主离线时成员主动退群，剩余成员在 settings 记下 `gsv2-departed`，
+    /// 旧群主回来按陈旧名册重发的 legacy GroupKeyGrant 必须整笔拒绝（零写入、不把退群者
+    /// 写回名册）；只有群主签名的新状态（先不含退群者，清除记录）之后，合法的显式重邀
+    /// （按 gk-invite 重发同一把当前群钥的快照）才能把成员重新加回。
+    #[test]
+    fn stale_owner_grant_cannot_readd_departed_member_until_signed_state_and_reinvite() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        let members_with_departed = vec![
+            OWNER.to_string(),
+            ADMIN_A.to_string(),
+            ADMIN_B.to_string(),
+            MEMBER.to_string(),
+        ];
+        let members_without_departed = vec![
+            OWNER.to_string(),
+            ADMIN_A.to_string(),
+            ADMIN_B.to_string(),
+        ];
+        // 非群主 ADMIN_A 收到真实 GroupMemberLeft：移除成员表 + 记录主动退群事实。
+        super::remove_group_member(&conn, GROUP, MEMBER).unwrap();
+        super::record_voluntary_departure(&conn, GROUP, MEMBER).unwrap();
+        assert_eq!(
+            super::departed_members(&conn, GROUP).unwrap(),
+            vec![MEMBER.to_string()]
+        );
+        let gk_before = get_setting(&conn, &format!("gk:{GROUP}"));
+        let epoch_before = get_setting(&conn, &format!("gk-epoch:{GROUP}"));
+        let seen_slot = format!("gk-seen:{}:{GROUP}{OWNER}", GROUP.len());
+        let seen_before = get_setting(&conn, &seen_slot);
+        let stale_grant = crate::protocol::GroupKeyGrant {
+            invitation: 0,
+            key_epoch: 2,
+            creator: OWNER.to_string(),
+            sig: String::new(),
+        };
+        let apply_owner_grant = |members: &[String]| {
+            super::apply_group_key_snapshot(
+                &conn,
+                GROUP,
+                OWNER,
+                Some(actors.owner.ed25519_public_b64().as_str()),
+                ADMIN_A,
+                actors.admin_a.ed25519_public_b64().as_str(),
+                "Engineering",
+                members,
+                &[ADMIN_A.to_string(), ADMIN_B.to_string()],
+                1_700_000_000_001,
+                true,
+                Some(&STANDARD.encode([7u8; 32])),
+                Some(&stale_grant),
+            )
+            .unwrap()
+        };
+
+        // 旧群主按陈旧名册重发同一把群钥/同一 epoch（群主此刻仍是签名状态的 creator）：
+        // 必须被 departed 记录拒绝，名册/群钥/epoch/已见序号全部零写入。
+        let outcome = apply_owner_grant(&members_with_departed);
+        assert!(
+            !outcome.applied,
+            "陈旧 legacy GroupKeyGrant 不得把主动退群成员重新写回名册"
+        );
+        let mut actual_members = get_group_checked(&conn, GROUP).unwrap().unwrap().members;
+        actual_members.sort();
+        let mut expected_without = members_without_departed.clone();
+        expected_without.sort();
+        assert_eq!(actual_members, expected_without);
+        assert_eq!(
+            super::departed_members(&conn, GROUP).unwrap(),
+            vec![MEMBER.to_string()],
+            "拒绝不得清掉退群记录（群主尚未处理）"
+        );
+        assert_eq!(get_setting(&conn, &format!("gk:{GROUP}")), gk_before);
+        assert_eq!(get_setting(&conn, &format!("gk-epoch:{GROUP}")), epoch_before);
+        assert_eq!(
+            get_setting(&conn, &seen_slot),
+            seen_before,
+            "被拒快照不得先写 gk-seen 再见"
+        );
+
+        // 群主处理退群并发布更高版本签名状态（名册已不含退群者）：接受后清除记录。
+        let state_without_member = actors.owner_signed(|state| {
+            state.state_version = 4;
+            state.members.retain(|member| member != MEMBER);
+            state.v2_members.retain(|proof| proof.device_id != MEMBER);
+        });
+        accept_group_state_v2(&conn, &state_without_member).unwrap();
+        assert_eq!(
+            super::departed_members(&conn, GROUP).unwrap(),
+            Vec::<String>::new(),
+            "签名状态推进后旧退群记录不得继续拦住后续合法重邀"
+        );
+
+        // 合法显式重邀（既有机制：gk-invite 由群主推进，重发当前群钥快照含被邀成员）：
+        // 退群记录已清，旧群主快照不再被拒——成员表重新包含被邀成员，群钥仍是当前这把。
+        let outcome = apply_owner_grant(&members_with_departed);
+        assert!(
+            outcome.applied,
+            "群主处理退群后按既有重邀机制重发的快照必须可以重新加回成员"
+        );
+        let mut actual_members = get_group_checked(&conn, GROUP).unwrap().unwrap().members;
+        actual_members.sort();
+        let mut expected_with = members_with_departed.clone();
+        expected_with.sort();
+        assert_eq!(actual_members, expected_with);
+        assert_eq!(get_setting(&conn, &format!("gk:{GROUP}")), gk_before);
+        assert_eq!(
+            super::departed_members(&conn, GROUP).unwrap(),
+            Vec::<String>::new()
+        );
+
+        // 真 legacy 群（无已接受签名状态）永不写该记录：旧通道行为不变。
+        let legacy = conn_with_legacy_group(&actors);
+        super::record_voluntary_departure(&legacy, GROUP, MEMBER).unwrap();
+        assert_eq!(
+            super::departed_members(&legacy, GROUP).unwrap(),
+            Vec::<String>::new(),
+            "真 legacy 群不得启用 v2 departed 记录"
+        );
+
+        // 坏 JSON/读失败 fail closed：绝不折成空列表后把退群者放回来。
+        let corrupt = active_conn(&actors);
+        set_setting(&corrupt, &format!("gsv2-departed:{GROUP}"), "{not-json").unwrap();
+        assert!(super::departed_members(&corrupt, GROUP).is_err());
+        assert!(super::departed_members_in_roster(&corrupt, GROUP, &members_with_departed).is_err());
+        assert!(super::record_voluntary_departure(&corrupt, GROUP, MEMBER).is_err());
     }
 }

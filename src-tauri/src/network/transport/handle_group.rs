@@ -193,7 +193,40 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
         }
         Message::GroupMemberLeft { group_id, from } => {
             if from != peer_id {
-                return;
+                // 主动退群者已退出/不再合作时，本群当前成员可以转告他的离开（B/D 在旧群主
+                // 的陈旧 legacy GroupKeyGrant 被拒后回告群主）。只对已接受签名 v2 状态的
+                // 群开放：转告者必须是本机当前成员，被转告者必须是本机当前名册里的非群主
+                // 成员（群主不能被「退群」；已不在名册者不重复处理）。真 legacy 群仍只认
+                // `from == 对端` 的直接退群通知，行为不变。
+                let relay_allowed = {
+                    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    let me_ed = state.identity.ed25519_public_b64();
+                    matches!(
+                        db::group_v2_authority(&dbc, &group_id, &state.device_id, &me_ed),
+                        Ok(true)
+                    ) && db::get_group(&dbc, &group_id)
+                        .map(|g| {
+                            g.creator != from
+                                && g.members.iter().any(|m| m.as_str() == peer_id)
+                                && g.members.iter().any(|m| m == &from)
+                        })
+                        .unwrap_or(false)
+                };
+                if !relay_allowed {
+                    state.logger.warn(
+                        "group",
+                        format!(
+                            "code=GROUP_MEMBER_LEFT_RELAY_REJECTED group={group_id} reporter={peer_id} reported={from}"
+                        ),
+                    );
+                    return;
+                }
+                state.logger.info(
+                    "group",
+                    format!(
+                        "code=GROUP_MEMBER_LEFT_RELAY_ACCEPTED group={group_id} reporter={peer_id} reported={from}"
+                    ),
+                );
             }
             handle_group_member_left(state, group_id, from).await;
         }

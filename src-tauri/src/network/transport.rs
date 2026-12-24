@@ -1595,6 +1595,49 @@ async fn handle_group_key(
             }
         }
         Ok(_) => {
+            // 非群主收到过真实 GroupMemberLeft 后，本机在 settings `gsv2-departed:{group}`
+            // 记下主动退群者。旧群主回来时若仍按陈旧名册重发 legacy GroupKeyGrant，上面的
+            // apply_group_key_snapshot 会整笔拒绝；这里把持久化的退群事实回告群主（唯一有
+            // 权移除成员/轮换群钥/发布签名状态的一端）。TCP 对端是群主，报文的 from 是被
+            // 转告的退群者；接收端对「当前成员转告另一名当前非群主成员离开」有独立授权检查。
+            let departed_to_report = {
+                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                let sender_is_owner = known_group
+                    .as_ref()
+                    .is_some_and(|group| group.creator == from)
+                    || grant.as_ref().is_some_and(|proof| proof.creator == from);
+                if sender_is_owner {
+                    db::departed_members_reintroduced(&dbc, &group_id, &all).unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            };
+            if !departed_to_report.is_empty() {
+                let mut relayed = 0usize;
+                for departed in &departed_to_report {
+                    if try_send(
+                        state,
+                        &from,
+                        &Message::GroupMemberLeft {
+                            group_id: group_id.clone(),
+                            from: departed.clone(),
+                        },
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        relayed += 1;
+                    }
+                }
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_STALE_GRANT_REJECTED group={group_id} sender={from} departed={} relayed={relayed}",
+                        departed_to_report.len()
+                    ),
+                );
+                return;
+            }
             // 群主离线或退出事务回滚后，旧补发是又一次送达退出意图的机会。
             let still_left = {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());

@@ -3467,3 +3467,168 @@ fn group_protection_level_label_reports_legacy_unknown_v2() {
         "命令没注册进 invoke_handler ⇒ 前端调用必然被拒"
     );
 }
+
+/// 审计 Critical #1（旧群主离线归来按陈旧名册重发 legacy GroupKeyGrant，把已主动退群
+/// 成员重新写回剩余成员名册，群钥不轮换 ⇒ 退群者仍能解密）的源码接线守卫。
+///
+/// 行为半边：`db::group_state_v2_tests::stale_owner_grant_cannot_readd_departed_member_until_signed_state_and_reinvite`
+/// 用真实 SQLite/签名状态/`apply_group_key_snapshot` 验证拒绝与合法重邀；e2e 场景 26 用
+/// 真实四进程验证"退群者停机 + 旧群主回来 → 拒绝陈旧 grant、回告群主、轮换并收敛"。
+/// 这里钉住每段接线不静默消失：
+/// - 非群主收到真实 `GroupMemberLeft` 时，在同一事务内写 `gsv2-departed:{group}`（仅 v2 群，
+///   在移除成员之后、轮换之前；群主路径不写）；
+/// - `apply_group_key_snapshot` 在任何名册/settings 写入之前按 departed 记录整笔拒绝；
+/// - `handle_group_key` 的未应用分支（先于 still_left/旧邀请逻辑）把持久化的退群者用既有
+///   `GroupMemberLeft` 回告群主（限 sender 是群主）；
+/// - 接收端 `handle_group_messages` 只允许「有签名 v2 治理权威 + 转告者是当前成员 +
+///   被转告者是当前非群主成员」的转告，旧 legacy 群不开放；
+/// - 群主签名状态接受成功时清除 departed 记录（合法重邀不被永久挡死），群删除时清残留。
+#[test]
+fn stale_owner_legacy_grant_rejects_departed_member_and_relays_leave_to_owner() {
+    let state_src = include_str!("db/group_state_v2.rs");
+    assert!(
+        state_src.contains("gsv2-departed:{group_id}"),
+        "主动退群记录必须落在既有 settings 键 gsv2-departed:{{group_id}}（不新增表/队列/协议）"
+    );
+    let record = rust_fn_body(state_src, "pub(crate) fn record_voluntary_departure(");
+    assert!(
+        record.contains("get_group_state_v2(conn, group_id)?.is_none()")
+            && record.contains("mark_departed_member(conn, group_id, member)"),
+        "只有已接受签名 v2 状态的群才记录主动退群；真 legacy 群必须 no-op"
+    );
+    let in_roster = rust_fn_body(state_src, "pub(crate) fn departed_members_in_roster(");
+    assert!(
+        in_roster.contains("roster.iter().any(|member| member == departed)"),
+        "拒绝判据必须比对快照名册是否包含已登记退群者"
+    );
+    let reintroduced = rust_fn_body(state_src, "pub(crate) fn departed_members_reintroduced(");
+    assert!(
+        reintroduced.contains("!current")
+            && reintroduced.contains("group.members.iter().any(|member| member == departed)"),
+        "回告名单只取「名册里又将出现、但本机当前名册已无」的退群者"
+    );
+
+    let groups_src = include_str!("db/groups.rs");
+    let snapshot = rust_fn_body(groups_src, "pub fn apply_group_key_snapshot(");
+    let departed_gate = snapshot
+        .find("departed_members_in_roster(&tx, group_id, members)")
+        .expect("apply_group_key_snapshot 缺 departed 拒绝门 ⇒ 陈旧 owner grant 会把退群者写回名册");
+    let first_member_write = snapshot
+        .find("upsert_group_in_tx(&tx, group_id")
+        .expect("apply_group_key_snapshot 的成员名册写锚点不见了");
+    let first_setting_write = snapshot
+        .find("set_setting(&tx,")
+        .expect("apply_group_key_snapshot 的 settings 写锚点不见了");
+    assert!(
+        departed_gate < first_member_write && departed_gate < first_setting_write,
+        "departed 拒绝必须早于任何名册/settings 写入（gate {departed_gate} / member {first_member_write} / setting {first_setting_write}）⇒ 否则被拒快照已先改 gk-seen 或名册"
+    );
+    assert!(
+        snapshot.contains("departed_members_in_roster") && snapshot.contains(".map_err(|_| rusqlite::Error::InvalidQuery)?"),
+        "departed 读取失败必须让事务 fail closed（不得折成空列表放行）"
+    );
+    let delete = rust_fn_body(groups_src, "fn delete_group_with_floor(");
+    assert!(
+        delete.contains("departed_members_key(group_id)"),
+        "群删除（退群/被移除）必须清掉 departed 残留，避免同名重建后误拒正常快照"
+    );
+
+    let accept_v2 = rust_fn_body(
+        state_src,
+        "fn accept_group_state_v2(\n    conn: &Connection,\n    candidate: &GroupStateEnvelopeV2,\n    transfers: &[GroupStateEnvelopeV2],",
+    );
+    let set_state_at = accept_v2
+        .find("set_group_state_v2(&tx, candidate)")
+        .expect("accept_group_state_v2 的落库锚点不见了");
+    let clear_at = accept_v2
+        .find("clear_departed_members(&tx, group_id)")
+        .expect("群主签名状态接受后必须清 departed 记录 ⇒ 否则合法重邀被永久挡死");
+    let commit_at = accept_v2
+        .rfind("tx.commit()")
+        .expect("accept_group_state_v2 缺事务提交");
+    assert!(
+        set_state_at < clear_at && clear_at < commit_at,
+        "清 departed 必须与签名状态同一事务、在 set 之后、commit 之前（set {set_state_at} / clear {clear_at} / commit {commit_at}）"
+    );
+
+    let membership = include_str!("network/transport/group_membership.rs");
+    let left = rust_fn_body(membership, "async fn handle_group_member_left(");
+    let remove_at = left
+        .find("db::remove_group_member(&tx, &group_id, &from)")
+        .expect("handle_group_member_left 的成员移除锚点不见了");
+    let record_at = left
+        .find("db::record_voluntary_departure(&tx, &group_id, &from)")
+        .expect("非群主收到真实 GroupMemberLeft 时必须持久化主动退群事实");
+    let rotate_at = left
+        .find("rotate_group_key_for_remaining(")
+        .expect("handle_group_member_left 的换钥锚点不见了");
+    assert!(
+        remove_at < record_at && record_at < rotate_at,
+        "departed 记录必须与成员移除同事务、且先于换钥判定（remove {remove_at} / record {record_at} / rotate {rotate_at}）"
+    );
+    assert!(
+        code_flat(&left).contains("iflocal_is_creator{false}else{db::record_voluntary_departure(&tx,&group_id,&from)"),
+        "只有非群主（管理员/普通成员）记录主动退群；群主自己移除成员/换钥路径不写"
+    );
+    assert!(
+        left.contains("GROUP_DEPARTED_RECORDED"),
+        "退群记录落盘后要留具名日志，e2e 才能证明是真实 handler 写的"
+    );
+
+    let view = crate::network::transport_src_for_guards();
+    let key = rust_fn_body(&view, "async fn handle_group_key(");
+    let report_at = key
+        .find("db::departed_members_reintroduced(&dbc, &group_id, &all)")
+        .expect("handle_group_key 必须读回持久化退群者并回告群主");
+    let still_left_at = key
+        .find("let still_left =")
+        .expect("handle_group_key 的 still_left 锚点不见了");
+    let snapshot_match_at = key
+        .find("match snapshot")
+        .expect("handle_group_key 的 match snapshot 锚点不见了");
+    assert!(
+        snapshot_match_at < report_at && report_at < still_left_at,
+        "回告群主必须发生在快照拒绝之后、原有 still_left/旧邀请分支之前（match {snapshot_match_at} / report {report_at} / still_left {still_left_at}）"
+    );
+    let report_region = &key[report_at..still_left_at];
+    assert!(
+        report_region.contains("Message::GroupMemberLeft")
+            && report_region.contains("from: departed.clone()")
+            && report_region.contains("try_send(")
+            && report_region.contains("GROUP_STALE_GRANT_REJECTED"),
+        "拒绝陈旧 grant 后必须通过既有 GroupMemberLeft 帧把退群者回告群主并留具名日志"
+    );
+    assert!(
+        key[..report_at].contains("sender_is_owner")
+            && key[..report_at].contains("proof.creator == from")
+            && key[..report_at].contains("group.creator == from"),
+        "回告对象必须是该群的群主（sender 是已接受状态 creator），不得向管理员/普通成员回告"
+    );
+
+    let arms = include_str!("network/transport/handle_group.rs");
+    let group_arms = rust_fn_body(arms, "async fn handle_group_messages(");
+    let left_arm_at = group_arms
+        .find("Message::GroupMemberLeft { group_id, from } => {")
+        .expect("handle_group_messages 的 GroupMemberLeft 分支不见了");
+    let handler_call_at = group_arms[left_arm_at..]
+        .find("handle_group_member_left(state, group_id, from).await")
+        .expect("GroupMemberLeft 分支不再调用 handle_group_member_left");
+    let relay_gate = &group_arms[left_arm_at..left_arm_at + handler_call_at];
+    for required in [
+        "GROUP_MEMBER_LEFT_RELAY_ACCEPTED",
+        "GROUP_MEMBER_LEFT_RELAY_REJECTED",
+        "db::group_v2_authority(&dbc, &group_id, &state.device_id, &me_ed)",
+        "g.creator != from",
+        "g.members.iter().any(|m| m.as_str() == peer_id)",
+        "g.members.iter().any(|m| m == &from)",
+    ] {
+        assert!(
+            relay_gate.contains(required),
+            "转告退群的接收端授权检查缺 `{required}` ⇒ 任意好友可借转告移除成员，或合法回告被 from==peer_id 直接丢弃"
+        );
+    }
+    assert!(
+        relay_gate.find("relay_allowed").unwrap() < handler_call_at,
+        "转告授权必须在进入 handle_group_member_left（写成员表/轮换）之前完成"
+    );
+}
