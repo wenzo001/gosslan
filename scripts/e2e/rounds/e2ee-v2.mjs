@@ -4322,6 +4322,44 @@ async function scenario15() {
     JSON.stringify({ C: { rec: cEndF.recipients, tf: cEndF.transfer?.status, msgs: cEndF.messages.length, files: finalNamesOf("C", name), part: partSizeOf("C", tid) }, D: { rec: dEndF.recipients, tf: dEndF.transfer?.status, msgs: dEndF.messages.length, files: finalNamesOf("D", name), part: partSizeOf("D", tid) }, aRec: aRecEnd }));
 }
 
+/// 故障窗口内关闭本机中继缓存（`relay_policy=off`）：只关闭"替别人转发并记住群信封"，
+/// 自己消息的 outbox 发送、历史同步、状态/Ack/去重全部不变。
+///
+/// 为什么故障窗口必须关它：`GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK=1` 是**进程级一次性**的
+/// 「第一份 Gossip 回执丢弃」。产品 #77 的 relay cache 会在新链路建立时把窗口内替别人
+/// 转发过的旧群信封补递给对端；别的 LAN 节点也会做同样的事。若任何旧群补递先于本次要测
+/// 的 m16/m18b 到达，fault 就被别的 msg 吃掉，目标消息的 ACK 反而正常送达
+/// （2026-12-24 全轮 run-…11-21-31 实测：A 重启 1s 内收到 8 条旧群消息并补递 2 条给 B，
+/// B 的 DROPPED 落在 g-e2e-v2-mixed 的 135ad… 上，等 m16 的 DROPPED 30s 超时）。
+async function disableRelayForFaultWindow() {
+  for (const l of ORDER) await setSetting(NODES[l], "relay_policy", "off");
+}
+
+/// 故障窗口取证结束、进入普通收发步骤前把中继策略恢复成默认（删键 = `all`）：
+/// 19A 的 `mBad→C` 恢复本来就依赖真实中继/历史同步的二次投递，把中继永久关掉会改变
+/// 后续场景的传播路径（2026-12-24 全轮 run-…13-47-11 实测：中继关着时 C 从 B 的历史同步
+/// 拿到 mBad（历史同步不发 GroupAck），A 的 failed 台账行无人提升 → 19A 超时）。
+async function restoreRelayAfterFaultWindow() {
+  for (const l of ORDER) await setSetting(NODES[l], "relay_policy", null);
+}
+
+/// 等 `inst` 本次启动的日志出现 `GOSSIP_ACK_FAULT_DROPPED`（进程级一次性，最多一行/次启动）。
+/// 返回 `{ target, dropped }`：`target=true` 表示丢的正是 `msgId` 的回执；`target=false` 且
+/// `dropped` 非空表示 fault 被别的 msg（旧群补递/历史重放）抢先消费了 —— 调用方据此立刻
+/// 停掉这次尝试并重试，而不是空等 30s 超时。`dropped=null` 表示到点还没出现（交断言/重试）。
+async function waitAckFaultDrop(inst, msgId, timeoutMs = 20_000) {
+  const until = nowMs() + timeoutMs;
+  while (nowMs() < until) {
+    const lines = readLogLines(inst.log).filter((l) => l.includes("code=GOSSIP_ACK_FAULT_DROPPED"));
+    if (lines.length) {
+      const dropped = lines.map((l) => /msg=(\w+)/.exec(l)?.[1] ?? null);
+      return { target: dropped.includes(msgId), dropped };
+    }
+    await sleep(250);
+  }
+  return { target: false, dropped: null };
+}
+
 // ── 16 群状态已写库 + ACK 丢失 → 重发/重连幂等收敛 ─────────────────────────────
 //
 // 产品事实：`GroupStateV2` 没有回执帧（`network/transport/pending_keys.rs:218-223` 写明：
@@ -4388,6 +4426,7 @@ async function scenario16() {
 
   // ② 状态写库之后 A 用 K162 发 m16；B 真实落库后第一份 GroupAck 被产品 fault 开关丢弃。
   await stopAll();
+  await disableRelayForFaultWindow();
   const m16 = await seedGroupMessage({
     senderLabel: "A", gid: G16, name: G16_NAME_NEW, memberLabels: ["A", "B", "C"],
     keyRaw: k2, seq: 10, content: `e2ee-v2 16 状态落库后 ACK 丢失 ${RUN_TAG}`,
@@ -4408,19 +4447,41 @@ async function scenario16() {
     "A m16=1 行 sent；outbox B/C 各 1 pending（B 行 payload 可读）、D 0；B/C 0 行",
     JSON.stringify({ aMsgs: rowsOf(A, m16.msgId), aOut: { B: outboxOf(A, m16.msgId, ctx.crypto.B.deviceId).map((x) => x.status), C: outboxOf(A, m16.msgId, ctx.crypto.C.deviceId).map((x) => x.status), D: outboxOf(A, m16.msgId, ctx.crypto.D.deviceId).length }, payloadB: payloadB16?.length ?? null }));
 
-  launch(A);
-  await bootWait(A, "16 ACK 丢失 A ");
-  launch(B, { GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK: "1" });
-  await bootWait(B, "16 ACK 丢失 B ");
-  await waitMsgOn(B, m16.msgId, m16.content, 90_000, "16 B 落库 m16（ACK 将丢）");
-  await waitFor(() => readLogLines(B.log).some((l) => l.includes("GOSSIP_ACK_FAULT_DROPPED") && l.includes(m16.msgId)),
-    30_000, "16 B 日志出现 GOSSIP_ACK_FAULT_DROPPED（第一份 Ack 被丢弃）");
+  // 产品 fault 是进程级一次性「第一份 Gossip 回执丢弃」。旧群补递（relay cache / 其他 LAN 节点）
+  // 若先于 m16 到达会抢走 fault（run-…11-21-31 实测），所以这里先关本机中继缓存，再做有界重试：
+  // 每次停机把 A 的 m16→B 按原 payload 重新置 pending、本地回 sent，再由 A 的真实 outbox 重发；
+  // 日志里 DROPPED 一落在别的 msg 上就立刻停掉这次（不空等），重试时上一轮已回放旧帧的节点正处
+  // 30s 补递间隔内；若 B 已落库 m16，重发走真实去重 + 重新 Ack，fault 仍可落在 m16 的回执上。
+  // 用尽尝试仍没有 DROPPED(m16) 时，下面 check 会按 bDropLog=0 判红（不掩盖）。
+  const FAULT_ATTEMPTS = 4;
+  const dropAttempts = [];
+  let faultOk = false;
+  for (let attempt = 1; attempt <= FAULT_ATTEMPTS; attempt++) {
+    if (attempt > 1) {
+      await armOutboxRow(A, m16.msgId, ctx.crypto.B.deviceId, payloadB16, G16);
+      await seedRetry(A, (db) => {
+        db.prepare("UPDATE messages SET status='sent' WHERE msg_id=?1").run(m16.msgId);
+      });
+    }
+    launch(A);
+    await bootWait(A, `16 ACK 丢失 A（第 ${attempt} 次） `);
+    launch(B, { GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK: "1" });
+    await bootWait(B, `16 ACK 丢失 B（第 ${attempt} 次） `);
+    await waitMsgOn(B, m16.msgId, m16.content, 90_000, `16 B 落库 m16（第 ${attempt} 次，ACK 将丢）`);
+    const drop = await waitAckFaultDrop(B, m16.msgId, 20_000);
+    dropAttempts.push({ attempt, target: drop.target, dropped: drop.dropped });
+    if (drop.target) { faultOk = true; break; }
+    await stopOne(A);
+    await stopOne(B);
+  }
   // 稳定现场：**先停 A/B，再只读盘**。Hello/建链触发的立即重发可能已让 B 去重并重新 Ack，
   // 「读 A 的 outbox」与「读 A 的本地消息状态」落在两次独立读之间就会看到移动中的状态
   // （2026-12-21 全轮 16 红：aBRow=pending 而 aLocal 已 delivered）。所以不在活进程上跨 ACK 窗口读；
   // B 已落库 + DROPPED 日志是停机后仍可复核的盘面事实。
-  await stopOne(A);
-  await stopOne(B);
+  if (faultOk) {
+    await stopOne(A);
+    await stopOne(B);
+  }
   const bAfterDrop = snap(B, G16);
   const bDropLog = countLogFields(B.log, "code=GOSSIP_ACK_FAULT_DROPPED", { msg: m16.msgId });
   check("16 群状态写库后首份 ACK 被产品 fault 丢弃（停机稳定现场）：B 恰 1 行 m16（内容/sender 正确）、未读比基线 +1、状态仍 v2/K162/active；B 日志 GOSSIP_ACK_FAULT_DROPPED≥1；A/B 均已停机、C 尚无 m16 行",
@@ -4431,7 +4492,7 @@ async function scenario16() {
       && bDropLog >= 1
       && rowsOf(C, m16.msgId).length === 0,
     "B m16=1 行/unread+1/v2 active；DROPPED≥1；C 0 行（A/B 已停机）",
-    JSON.stringify({ bRows: rowsOf(B, m16.msgId), bUnread: [bUnreadPre, convUnread(B, G16)], bDropLog, cRows: rowsOf(C, m16.msgId).length, badB: v2Mirror(B, G16, bAfterDrop) }));
+    JSON.stringify({ bRows: rowsOf(B, m16.msgId), bUnread: [bUnreadPre, convUnread(B, G16)], bDropLog, dropAttempts, cRows: rowsOf(C, m16.msgId).length, badB: v2Mirror(B, G16, bAfterDrop) }));
 
   // 「ACK 丢失」的确定性现场（同 18B）：B 已提交（上一断言已证），首份 Ack 确实被产品 fault 丢弃；
   // 但 Hello 触发的立即重发可能在停机前就已被 B 去重并重新 Ack 把 A 行收尾。因此停机把发送侧
@@ -4457,6 +4518,8 @@ async function scenario16() {
     "B 已提交；A→B pending（原 payload）、A 本地 sent；DROPPED≥1；C 0 行",
     JSON.stringify({ b: { rows: rowsOf(B, m16.msgId).length, unread: [bUnreadPre, convUnread(B, G16)] }, aBRow: aBRowLost.map((x) => x.status), payloadSame: aBRowLostPayload === payloadB16, aLocal: aLocalLost, bDropLog, cRows: rowsOf(C, m16.msgId).length }));
 
+  // 故障窗口结束：恢复默认中继策略（后续重连/19A 等依赖真实中继/历史同步的路径保持原语义）。
+  await restoreRelayAfterFaultWindow();
   // ③ C 上线收同一 m16；随后重连 B（去掉 fault 开关）→ A 重发 m16，B 去重后重新 ACK。
   launch(A);
   await bootWait(A, "16 ACK 丢失 A 重启 ");
@@ -4468,6 +4531,24 @@ async function scenario16() {
   await bootWait(B, "16 B 重连重发 ");
   await waitOutboxClear(A, m16.msgId, ctx.crypto.B.deviceId, 90_000);
   await waitFor(() => rowsOf(A, m16.msgId)[0]?.status === "delivered", 60_000, "16 A 本地 m16 delivered");
+  await waitStable(() => rowsOf(B, m16.msgId), 1500, 15000);
+  // B 进程是刚重启的：A 的第一次重发走「DB 里已有该 msg」的静默去重 + Ack，不写
+  // GOSSIP_DUPLICATE_ACK；该日志只在 B 的**内存去重集**已有 m16 时才出现（此前它能出现，
+  // 是因为 C 的中继缓存恰好把 m16 再回放给 B；2026-12-24 全轮里这种回放并不保证发生，
+  // 且中继已在故障窗口关闭）。因此再做一次**确定性的真实重发**：B 保持在线，停 A、
+  // 按原 payload 把 m16→B 重新置 pending、本地回 sent，再启动 A；A 的 outbox 再投一次，
+  // B 此刻内存里已有 m16 ⇒ 必走 GOSSIP_DUPLICATE_ACK 并重新 Ack，A 行再次收尾。
+  await stopOne(A);
+  await armOutboxRow(A, m16.msgId, ctx.crypto.B.deviceId, payloadB16, G16);
+  await seedRetry(A, (db) => {
+    db.prepare("UPDATE messages SET status='sent' WHERE msg_id=?1").run(m16.msgId);
+  });
+  launch(A);
+  await bootWait(A, "16 重复投递 A ");
+  await waitOutboxClear(A, m16.msgId, ctx.crypto.B.deviceId, 90_000);
+  await waitFor(() => rowsOf(A, m16.msgId)[0]?.status === "delivered", 60_000, "16 重复投递后 A 本地 m16 delivered");
+  await waitFor(() => readLogLines(B.log).some((l) => l.includes("code=GOSSIP_DUPLICATE_ACK") && l.includes(`msg=${m16.msgId}`)),
+    20_000, "16 B 在线日志出现 GOSSIP_DUPLICATE_ACK(msg=m16)（真实重发触发去重）");
   await waitStable(() => rowsOf(B, m16.msgId), 1500, 15000);
   const bAfterRetry = snap(B, G16);
   const cAfterRetry = snap(C, G16);
@@ -4902,6 +4983,7 @@ async function scenario18() {
   const bUnreadBase = Object.fromEntries(ORDER.map((l) => [l, convUnread(NODES[l], G18B)]));
   const bClockBase = Object.fromEntries(ORDER.map((l) => [l, convClock(NODES[l], G18B)]));
   await stopAll();
+  await disableRelayForFaultWindow();
   const m18b = await seedGroupMessage({
     senderLabel: "A", gid: G18B, name: G18B_NAME, memberLabels: ORDER, keyRaw: k1b,
     seq: 10, content: `e2ee-v2 18 接收事务提交后崩溃 b ${RUN_TAG}`,
@@ -4917,13 +4999,33 @@ async function scenario18() {
     "A m18b=sent、outbox B/C/D pending；B/C/D 0 行；B 未读/时钟为基线",
     JSON.stringify({ a: rowsOf(A, m18b.msgId).map((m) => m.status), out: ["B", "C", "D"].map((l) => outboxOf(A, m18b.msgId, ctx.crypto[l].deviceId).map((x) => x.status)), recv: ["B", "C", "D"].map((l) => rowsOf(NODES[l], m18b.msgId).length), b: { unread: convUnread(B, G18B), clock: convClock(B, G18B) } }));
 
-  launch(A);
-  await bootWait(A, "18 提交后崩溃 A ");
-  launch(B, { GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK: "1" });
-  await bootWait(B, "18 提交后崩溃 B ");
-  await waitMsgOn(B, m18b.msgId, m18b.content, 90_000, "18 B 提交 m18b");
-  await waitFor(() => readLogLines(B.log).some((l) => l.includes("GOSSIP_ACK_FAULT_DROPPED") && l.includes(m18b.msgId)),
-    30_000, "18 B 日志出现 GOSSIP_ACK_FAULT_DROPPED(m18b)（提交后首份 Ack 被丢弃）");
+  // 同 16：进程级一次性 DROP_FIRST 可能被旧群补递抢先消费（先关了中继缓存）；若日志里的
+  // DROPPED 落在别的 msg 上，立刻停掉重新按原 payload 重发 m18b（B 已落库时是真实去重 +
+  // 重新 Ack，fault 仍可落在 m18b 的回执上），最多 4 次；用尽仍无 DROPPED(m18b) 时下面
+  // check 会按缺失判红（不掩盖）。最后一次尝试保留 A/B 运行，以便照常做真实 SIGKILL 取证。
+  const FAULT_ATTEMPTS_18B = 4;
+  const dropAttempts18b = [];
+  let faultOk18b = false;
+  for (let attempt = 1; attempt <= FAULT_ATTEMPTS_18B; attempt++) {
+    if (attempt > 1) {
+      await armOutboxRow(A, m18b.msgId, ctx.crypto.B.deviceId, payloadB18b, G18B);
+      await seedRetry(A, (db) => {
+        db.prepare("UPDATE messages SET status='sent' WHERE msg_id=?1").run(m18b.msgId);
+      });
+    }
+    launch(A);
+    await bootWait(A, `18 提交后崩溃 A（第 ${attempt} 次） `);
+    launch(B, { GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK: "1" });
+    await bootWait(B, `18 提交后崩溃 B（第 ${attempt} 次） `);
+    await waitMsgOn(B, m18b.msgId, m18b.content, 90_000, `18 B 提交 m18b（第 ${attempt} 次）`);
+    const drop = await waitAckFaultDrop(B, m18b.msgId, 20_000);
+    dropAttempts18b.push({ attempt, target: drop.target, dropped: drop.dropped });
+    if (drop.target) { faultOk18b = true; break; }
+    if (attempt < FAULT_ATTEMPTS_18B) {
+      await stopOne(A);
+      await stopOne(B);
+    }
+  }
   const killedPid = await hardKillOne("B");
   await sleep(300);
   seed(B.db, () => {});
@@ -4939,7 +5041,7 @@ async function scenario18() {
       && rowsOf(C, m18b.msgId).length === 0 && rowsOf(D, m18b.msgId).length === 0
       && allLogLines(B).some((l) => l.includes("GOSSIP_ACK_FAULT_DROPPED") && l.includes(m18b.msgId)),
     "杀后 B m18b=1 行/unread+1/clock=max(基线,seq)/last_msg 正确；C/D 0 行；B DROPPED(m18b) 在",
-    JSON.stringify({ pid: killedPid, b: { rows: rowsOf(B, m18b.msgId).length, unread: [bUnreadBase.B, convUnread(B, G18B)], clock: [bClockBase.B, convClock(B, G18B)], last: bConvKilled?.last_msg }, c: rowsOf(C, m18b.msgId).length, d: rowsOf(D, m18b.msgId).length }));
+    JSON.stringify({ pid: killedPid, dropAttempts: dropAttempts18b, b: { rows: rowsOf(B, m18b.msgId).length, unread: [bUnreadBase.B, convUnread(B, G18B)], clock: [bClockBase.B, convClock(B, G18B)], last: bConvKilled?.last_msg }, c: rowsOf(C, m18b.msgId).length, d: rowsOf(D, m18b.msgId).length }));
 
   // 「ACK 丢失」的确定性现场：B 已提交（上面已证），停机把发送侧未确认状态按原 payload 重建。
   // 说明：产品 fault 确实丢了首份 Ack，但 Hello 触发的立即重发可能在被强杀前就让 B 重发 Ack 把
@@ -4961,6 +5063,8 @@ async function scenario18() {
     "B 已提交；A→B pending（原 payload）、A 本地 sent；DROPPED≥1；C/D 0 行",
     JSON.stringify({ b: { rows: rowsOf(B, m18b.msgId).length, unread: convUnread(B, G18B) }, aRow: aRowLost?.status ?? null, payloadSame: aRowLost?.payload === payloadB18b, pLen: payloadB18b?.length, aLen: aRowLost?.payload?.length, aLocal: aLocalLost, c: rowsOf(C, m18b.msgId).length, d: rowsOf(D, m18b.msgId).length }));
 
+  // 故障窗口结束：恢复默认中继策略（A/B 均已停机，下一条 raise 生效）。
+  await restoreRelayAfterFaultWindow();
   // A/B 重启（不再带 fault 开关）→ A 重发 m18b → B 幂等去重 + 重新 Ack。
   launch(A);
   await bootWait(A, "18 提交后崩溃 A 重启 ");
@@ -4968,6 +5072,23 @@ async function scenario18() {
   await bootWait(B, "18 提交后崩溃 B 重启 ");
   await waitOutboxClear(A, m18b.msgId, ctx.crypto.B.deviceId, 90_000);
   await waitFor(() => rowsOf(A, m18b.msgId)[0]?.status === "delivered", 60_000, "18 A 本地 m18b delivered");
+  await waitStable(() => rowsOf(B, m18b.msgId), 1500, 15000);
+  // B 重启后 A 的第一次重发走「DB 已有行」的静默去重 + Ack，不写 GOSSIP_DUPLICATE_ACK；那条
+  // 日志只在 B 内存去重集已有 m18b 时出现。为免依赖 C/D 上线后的二次副本（2026-12-24 全轮
+  // run-…11-13-16 实测 dupAck=0，随后 C 一上线 B 才在回放上记 DUP_ACK），这里做一次确定性的
+  // 真实重发：B 保持在线，停 A、按原 payload 把 m18b→B 重新置 pending / 本地回 sent，再启动 A；
+  // B 内存里已有 m18b ⇒ 必走 GOSSIP_DUPLICATE_ACK 并重新 Ack，A 行再次收尾。
+  await stopOne(A);
+  await armOutboxRow(A, m18b.msgId, ctx.crypto.B.deviceId, payloadB18b, G18B);
+  await seedRetry(A, (db) => {
+    db.prepare("UPDATE messages SET status='sent' WHERE msg_id=?1").run(m18b.msgId);
+  });
+  launch(A);
+  await bootWait(A, "18 重复投递 A ");
+  await waitOutboxClear(A, m18b.msgId, ctx.crypto.B.deviceId, 90_000);
+  await waitFor(() => rowsOf(A, m18b.msgId)[0]?.status === "delivered", 60_000, "18 重复投递后 A 本地 m18b delivered");
+  await waitFor(() => allLogLines(B).some((l) => l.includes("code=GOSSIP_DUPLICATE_ACK") && l.includes(`msg=${m18b.msgId}`)),
+    20_000, "18 B 日志出现 GOSSIP_DUPLICATE_ACK(msg=m18b)（真实重发触发去重）");
   await waitStable(() => rowsOf(B, m18b.msgId), 1500, 15000);
   const bAfterRestart = snap(B, G18B);
   const bConvAfterRestart = convRow(B, G18B);

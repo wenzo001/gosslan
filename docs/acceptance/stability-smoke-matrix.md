@@ -208,11 +208,26 @@
   非群主 B 转发已签名状态并重启续行」是 TCP 上的一跳成员转发；BLE/多跳中继恢复仍明确未验证。
   修复前完整 `--round=e2ee-v2` 复跑两次均在**既有**场景 16/18 的时序抖动处提前中止
   （`run-2026-12-24T11-13-16-472Z`：18 的 `DUP_ACK` 日志读早；`run-2026-12-24T11-21-31-214Z`：16 的 ACK_FAULT
-  未触发；旧 188 条断言未改，24/25 在整轮里 NOT-RUN，不是新增代码所致）；修复后目标场景实跑：25 于
-  `run-2026-12-24T11-59-03-053Z` 6/6 PASS（包含真实 Hello 投递 v2 状态/群钥、重启、旧库升级），24 于
-  `run-2026-12-24T11-57-48-408Z` 4/4 PASS、同顺序跑再 4/4 PASS；`--round=groupcrash`
+  未触发；旧 188 条断言未改，24/25 在整轮里 NOT-RUN，不是新增代码所致）。**两处根因已于 2026-12-24 晚间定位并
+  在 harness 修掉（产品码未改）**：16 的进程级一次性 `GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK` 被**旧群中继缓存补递**
+  抢先消费（`11-21-31`：A 重启 1s 内收到 8 条旧群消息并 `补递群消息 peer=B 条数=2`，B 的 `DROPPED` 落在
+  `g-e2e-v2-mixed` 的 135ad… 上，m16 的 ACK 正常送达）；18 的 `GOSSIP_DUPLICATE_ACK` 只在 B **内存去重集**
+  已有 m18b 时记录，B 重启后的第一次重发走「DB 已有行」静默去重 + Ack，`11-13-16` 的 `DUP_ACK` 实际到
+  11:21:14 才由 C 的中继回放触发（断言读在 11:21:14 前，随后终局又复用旧变量 `dupAck=0`）。现在故障窗口只对
+  这两个场景临时 `relay_policy=off`（取证后恢复默认；19A 依赖中继/历史同步的恢复路径不受影响），配**有界重试**
+  （最多 4 次；日志 DROPPED 落在别的 msg 上立即停机重发目标消息，用尽仍按缺失判红，不掩盖）和**确定性真实
+  重发**（B 在线时停 A、按原 payload 重置 pending/本地 sent 再启动 A ⇒ B 内存去重必记 `DUP_ACK`），读日志前
+  均有界 `waitFor`。证据：`--scenario=16,18` `run-2026-12-24T13-43-37-807Z` **21/21 PASS**；
+  `run-2026-12-24T13-47-11-529Z` 完整轮 16 **10/10 PASS**、18 **11/11 PASS**（18B 第 1 次 DROPPED 被旧 msg
+  45424d1d… 抢先、第 2 次重试命中 m18b，正是重试要兜住的形状），但该轮 19A 因**中继被永久关掉**改变了 C 的
+  恢复路径（C 从 B 历史同步拿到 mBad，历史同步不发 GroupAck，A 的 failed 行无人提升）而在 19 超时；已改为
+  故障窗口结束即恢复默认中继策略后重跑完整轮：**`run-2026-12-24T14-02-33-087Z` 198/198 PASS（887.6s，24 步）**
+  ——16 10/10、18 11/11（本轮两次故障尝试均第 1 次命中目标 m16/m18b）、19 9/9、21 12/12、25 6/6、24 4/4；
+  证据/边界见 `e2ee-full-round-report.md`。
+  修复前目标场景实跑：25 于 `run-2026-12-24T11-59-03-053Z` 6/6 PASS（包含真实 Hello 投递 v2 状态/群钥、
+  重启、旧库升级），24 于 `run-2026-12-24T11-57-48-408Z` 4/4 PASS、同顺序跑再 4/4 PASS；`--round=groupcrash`
   `run-2026-12-24T12-01-22-273Z` 26/26 PASS（A 崩溃后重启，仅靠拨号建链/Hello 的整份重登记让 B 自己学到群钥，
-  证明去掉心跳全量重发后离线/重连恢复仍成立）。修复后未跑完整轮，16/18 的既有抖动与完整轮 188+ 需另行处理；
+  证明去掉心跳全量重发后离线/重连恢复仍成立）；
   `scripts/e2e/rounds/e2ee-v2.mjs` +
   `scripts/e2e/e2ee-v2-fixtures.mjs`；`npm run test:e2e:e2ee-v2`，反向自证 `--round=e2ee-v2 --lie`
   只翻 01 的一条期望明文）。
@@ -304,11 +319,18 @@
   各 1 行 completed recipient、各 1 条 delivered 气泡、file_transfers done（恰一次）。
   16 群状态已写库但 ACK 丢失（10 条；产品事实：`GroupStateV2` 没有回执帧，不能凭空造一个）：A 提交移除 D/K161→K162/
   epoch2/改名/v2 且 B/C 真实 Hello 验签接受（B/C 的 gsv2 与 A 逐字同一封套）；B 落库 m16 后首份 GroupAck 被产品自带
-  fault `GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK=1` 丢弃（B 日志 `GOSSIP_ACK_FAULT_DROPPED`）。**先停 A/B 再只读盘**——不在
+  fault `GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK=1` 丢弃（B 日志 `GOSSIP_ACK_FAULT_DROPPED`）。⚠️ 该 fault 是**进程级
+  一次性**的「第一份 Gossip 回执丢弃」：旧群中继缓存/其他 LAN 节点会在重连时补递旧群信封，先到就会抢走 fault
+  （`run-2026-12-24T11-21-31-214Z` 全轮实测 `DROPPED` 落在 mixed 的 135ad… 上、等 m16 的 30s 超时）。故障窗口
+  因此临时 `relay_policy=off`（只关替别人转发/记住旧群信封；取证后恢复默认），并最多重试 4 次：日志 DROPPED
+  若落在别的 msg 上就立刻停机、按原 payload 重设 A 的 m16→B pending / 本地 sent 再由真实 outbox 重发；用尽仍
+  无 DROPPED(m16) 按缺失判红。**先停 A/B 再只读盘**——不在
   活进程上跨「Hello 触发的立即重发可能已到达的第二份 ACK」窗口读 A 的 outbox/本地状态（2026-12-21 全轮 16 红的竞态
   根因就是两次读落在 ACK 前后）；停机后确认 B 落库 1 行/未读+1/v2 active、A/B 已停机、C 尚无 m16 行；随后按原 payload
   把 A 的 m16→B 行重置回 pending、A 本地退回 sent（同 18B：fault 后立即重发可能抢先收尾，故确定性重建「发送侧未获
-  ACK」盘面）。A 重启、C 上线收 m16；B 重连（去掉 fault 开关）后由真实重发/去重/重 Ack 收敛：A 的 B 行 delivered、
+  ACK」盘面）。A 重启、C 上线收 m16；B 重连（去掉 fault 开关）后 A 的第一次重发走「DB 已有该行」的静默去重 + Ack
+  （不写 DUP_ACK）；故再停 A、按原 payload 重置 m16→B pending / 本地 sent 并重启（B 保持在线、内存里已有 m16）⇒
+  **真实重发**触发 `GOSSIP_DUPLICATE_ACK(msg=m16)`（有界 `waitFor`）并重新 Ack 收尾：A 的 B 行 delivered、
   A 本地 delivered、B 仍 1 行且未读不变、**本次重连日志** `GOSSIP_DUPLICATE_ACK(msg=m16)`≥1；A 重启后 Hello 把同一 v2
   原样重投（B 日志 `GROUP_STATE_V2_FORWARDED`），A/B/C 的 state 逐字不变、系统提示集合不变（无重复移除/改名提示）、
   K161 退役/K162 当前、pending[D] 不变；D 两次上线收到同一移除状态仅首次删库/floor=2、第二次 `REMOVAL_REJECTED`
@@ -324,9 +346,13 @@
   18 接收者崩溃在接收事务提交前/后（11 条）：G18 首轮真实收完 m18a 后停机把 B 的库整体回滚到 pre-receive 快照
   （m18a 0 行、未读/时钟回到基线、last_msg 无残留；A 的 B 行按同一时间线重置 pending）→ 重启重投后完整应用恰一次
   （1 行、未读 +1、时钟推进到 max(基线,seq)、last_msg=m18a），无半条消息/重复；新群 G18B 上 B 带 Ack fault 启动，
-  真实落库 m18b 后首份 Ack 被丢、随即真 SIGKILL；停机把 A 的 m18b→B 行按原 payload 重建 pending（fault 后 Hello
-  触发的立即重发可能已抢先收尾，故确定性重建"发送侧未获 ACK"现场），A/B 重启重发 → B 去重（仍 1 行、未读/时钟
-  不再推进）、`GOSSIP_DUPLICATE_ACK` 重新 Ack → A 行 delivered；C/D 上线后两群终局四端各 1 行、B 未读各 +1、
+  **故障窗口同样临时 `relay_policy=off` + 有界重试**（最多 4 次；DROPPED 落在别的 msg 上立刻停机按原 payload
+  重置 m18b→B 重发；`run-2026-12-24T13-47-11-529Z` 全轮实测第 1 次被旧 msg 45424d1d… 抢先、第 2 次命中 m18b，
+  证明重试必要且有效），真实落库 m18b 后目标 Ack 被丢、随即真 SIGKILL；停机把 A 的 m18b→B 行按原 payload 重建
+  pending（fault 后 Hello 触发的立即重发可能已抢先收尾，故确定性重建"发送侧未获 ACK"现场），A/B 重启重发 →
+  B 去重（仍 1 行、未读/时钟不再推进）；B 重启后的第一次重发是 DB 已有行的静默去重 + Ack（不写 DUP_ACK），故再停
+  A 按原 payload 重置 pending / 本地 sent 并重启（B 在线、内存已有 m18b）⇒ 真实重发触发 `GOSSIP_DUPLICATE_ACK`
+  （有界 `waitFor`）并重新 Ack → A 行 delivered；取证后恢复默认中继策略，C/D 上线后两群终局四端各 1 行、B 未读各 +1、
   G18B 的 B 未读 +1/时钟=max(基线,seq)。边界：首轮/第二轮的消息+outbox 是停机同形写入；接收事务、投影、去重、
   Ack、SIGKILL/WAL 恢复由真实进程完成；"提交前崩溃"用 WAL/主库快照整体回滚表达（未做事务窗口内的真杀）。
   19 单条 outbox/gfk 损坏隔离（9 条）：19A 只把 `mBad→C` 的 group_outbox payload 改成非法 JSON → 真实 flush 日志
