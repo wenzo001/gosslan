@@ -407,6 +407,11 @@ async fn flush_pending_removal_states(state: &AppState, peer: &str) {
     match ids {
         Ok(ids) => {
             for group_id in ids {
+                // 崩溃可能落在「移人/换钥事务提交」与「发布最新签名状态」之间：此时 pending
+                // 已在事务内落盘，但 gsv2 还停在包含被移除者的旧版本，直接发送会被 stale 检查
+                // 挡下。先走一次群主发布路径把已提交的当前名册补签成最新状态（已是最新时
+                // prepare 返回 changed=false，不产生新版本也不给当前成员重复扇出），再定向重投。
+                publish_group_state_v2(state, &group_id, Some(peer)).await;
                 publish_group_state_v2_to_removed_peer(state, &group_id, peer).await;
             }
         }

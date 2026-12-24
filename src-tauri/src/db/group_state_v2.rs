@@ -984,6 +984,7 @@ mod group_state_v2_tests {
         MEMBER_V2_VERSION,
     };
     use rusqlite::{params, Connection};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const GROUP: &str = "group-v2";
     const OWNER: &str = "owner-device";
@@ -991,6 +992,7 @@ mod group_state_v2_tests {
     const ADMIN_B: &str = "admin-b-device";
     const MEMBER: &str = "member-device";
     const NEWCOMER: &str = "newcomer-device";
+    static NEXT_REMOVAL_DB: AtomicU64 = AtomicU64::new(0);
 
     fn accept_group_state_v2(
         conn: &Connection,
@@ -1077,11 +1079,10 @@ mod group_state_v2_tests {
         conn
     }
 
-    fn conn_with_legacy_group(_actors: &GroupActors) -> Connection {
-        let conn = mem_with_schema();
+    fn seed_legacy_group(conn: &Connection) {
         // 成员与管理员顺序都与候选状态相反，用来证明比较按集合而非序列。
         create_group(
-            &conn,
+            conn,
             GROUP,
             "Engineering",
             OWNER,
@@ -1093,8 +1094,13 @@ mod group_state_v2_tests {
             ],
         )
         .expect("建 legacy 群");
-        replace_group_admins(&conn, GROUP, &[ADMIN_A.to_string(), ADMIN_B.to_string()])
+        replace_group_admins(conn, GROUP, &[ADMIN_A.to_string(), ADMIN_B.to_string()])
             .expect("写 legacy 管理员");
+    }
+
+    fn conn_with_legacy_group(_actors: &GroupActors) -> Connection {
+        let conn = mem_with_schema();
+        seed_legacy_group(&conn);
         conn
     }
 
@@ -2500,15 +2506,15 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
     // ---- 被移除者的签名状态接收路径（设计 §6.5） ----
 
     /// 真实处于 v2 且已安装群钥的发送方：剩余成员都能给出 v2 自证与好友公钥。
-    fn sender_with_online_key(actors: &GroupActors) -> Connection {
+    fn seed_online_sender(conn: &Connection, actors: &GroupActors) {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let sender = conn_with_legacy_group(actors);
-        remember_members(&sender, actors);
-        set_setting(&sender, &format!("gk:{GROUP}"), &STANDARD.encode([1u8; 32])).unwrap();
+        seed_legacy_group(conn);
+        remember_members(conn, actors);
+        set_setting(conn, &format!("gk:{GROUP}"), &STANDARD.encode([1u8; 32])).unwrap();
         // 群主转让后原群主变成对端：`prepare_owner_group_state_v2` 需要它的 X25519 公钥封装新钥。
-        super::add_friend(&sender, OWNER, OWNER, None).unwrap();
+        super::add_friend(conn, OWNER, OWNER, None).unwrap();
         super::update_friend_pubkeys(
-            &sender,
+            conn,
             OWNER,
             Some(&actors.owner.x25519_public_b64()),
             Some(&actors.owner.ed25519_public_b64()),
@@ -2519,15 +2525,20 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             (ADMIN_B, &actors.admin_b),
             (MEMBER, &actors.member),
         ] {
-            super::add_friend(&sender, id, id, None).unwrap();
+            super::add_friend(conn, id, id, None).unwrap();
             super::update_friend_pubkeys(
-                &sender,
+                conn,
                 id,
                 Some(&identity.x25519_public_b64()),
                 Some(&identity.ed25519_public_b64()),
             )
             .unwrap();
         }
+    }
+
+    fn sender_with_online_key(actors: &GroupActors) -> Connection {
+        let sender = mem_with_schema();
+        seed_online_sender(&sender, actors);
         sender
     }
 
@@ -2853,6 +2864,253 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
         assert_eq!(
             get_setting(&conn, "gsv2-left-pending:peer-c"),
             Some("{not-json".to_string())
+        );
+    }
+
+    fn temp_removal_db_path() -> std::path::PathBuf {
+        let n = NEXT_REMOVAL_DB.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "gosslan-removal-tx-{}-{}.db",
+            std::process::id(),
+            n
+        ))
+    }
+
+    fn remove_removal_db_files(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(file));
+        }
+    }
+
+    /// 审计发现 #2（崩溃边界）：`gsv2-left-pending:{peer}` 必须与成员移除/换钥在同一事务
+    /// 提交，不能在事务提交后才由发送 helper 补写。这里真实落盘一个文件库，跑生产事务助手
+    /// 后**不发布新状态、不发任何通知**（模拟提交后立刻被杀），重开库验证：
+    /// - 成员已移除、群钥已轮换，且 pending 已持久化（与同 peer 其他群的 pending 合并）；
+    /// - 旧共享群枚举已找不到被移除者，Hello 重投只能靠持久化 pending 定向补发；
+    /// - 崩溃前 gsv2 仍是含被移除者的旧状态；重试时先补签发布，再把移除状态投给接收端；
+    /// - 移除状态被真实验收（删群 + 版本下限），重放被拒；投递成功本身不清 pending，
+    ///   只有模拟确认失效后才清掉该群登记，且同 peer 其他群不受影响。
+    #[test]
+    fn removal_transaction_persists_pending_intent_across_reopen_and_replays_after_retry() {
+        let actors = GroupActors::generate();
+        let path = temp_removal_db_path();
+        remove_removal_db_files(&path);
+        let first = {
+            let owner = Connection::open(&path).expect("建库");
+            owner.execute_batch(SCHEMA).expect("建表");
+            seed_online_sender(&owner, &actors);
+            // 同 peer 已有另一个群的 pending：事务里的登记必须合并，不能整份覆盖。
+            super::mark_pending_removal_state(&owner, MEMBER, "other-group").unwrap();
+            let first = super::prepare_owner_group_state_v2(&owner, GROUP, OWNER, &actors.owner)
+                .unwrap()
+                .unwrap()
+                .0;
+            assert_eq!(first.state.state_version, 1);
+            assert!(first.state.members.iter().any(|m| m == MEMBER));
+
+            let tx = owner.unchecked_transaction().unwrap();
+            let (remaining, rotated_key) =
+                crate::commands::remove_member_and_mark_removal_pending_in_tx(&tx, GROUP, MEMBER)
+                    .expect("移人事务（含 pending 落盘）应成功");
+            assert!(
+                !remaining.iter().any(|m| m == MEMBER),
+                "事务返回的剩余成员不得再包含被移除者"
+            );
+            assert_ne!(rotated_key, [1u8; 32], "移人事务必须真的轮换群钥");
+            tx.commit().unwrap();
+            // 模拟提交后、发布新状态和移除通知之前进程被杀：直接关连接，不执行任何发送。
+            drop(owner);
+            first
+        };
+
+        let owner = Connection::open(&path).expect("重开库");
+        let group = get_group_checked(&owner, GROUP).unwrap().unwrap();
+        assert!(
+            !group.members.iter().any(|m| m == MEMBER),
+            "重开后成员移除必须已提交"
+        );
+        assert_eq!(
+            super::pending_removal_state_groups(&owner, MEMBER),
+            Ok(vec!["other-group".to_string(), GROUP.to_string()]),
+            "pending 必须已在移人事务内落盘并合并同 peer 的其他群"
+        );
+        assert!(
+            get_setting(&owner, &format!("gsv2-left-pending:{MEMBER}"))
+                .is_some_and(|raw| raw.contains(GROUP)),
+            "持久化 settings 键 gsv2-left-pending:{{peer}} 必须命中本群"
+        );
+        assert_eq!(
+            super::shared_group_ids_v2(&owner, OWNER, MEMBER),
+            Ok(Vec::<String>::new()),
+            "被移除者已不在共享群枚举里：Hello 重投只能靠持久化 pending 找到目标"
+        );
+        let stale = get_group_state_v2(&owner, GROUP).unwrap().unwrap();
+        assert_eq!(
+            stale.state.state_version, first.state.state_version,
+            "崩溃点在发布之前时，落库的 gsv2 仍是旧版本"
+        );
+        assert!(
+            stale.state.members.iter().any(|m| m == MEMBER),
+            "旧状态仍包含被移除者，不能直接当移除通知发给他"
+        );
+
+        // 模拟 Hello 重投时先补齐发布（即 flush 里的 publish_group_state_v2 落库步）：
+        // 按当前群行补签下一版，名册与密钥封装都不再含被移除者。
+        let (removed, changed) =
+            super::prepare_owner_group_state_v2(&owner, GROUP, OWNER, &actors.owner)
+                .unwrap()
+                .expect("补齐发布必须能签出最新移除状态");
+        assert!(changed);
+        assert_eq!(removed.state.state_version, stale.state.state_version + 1);
+        assert!(!removed.state.members.iter().any(|m| m == MEMBER));
+        assert!(
+            removed
+                .state
+                .key_wraps
+                .iter()
+                .all(|w| w.member_id != MEMBER),
+            "移除状态不得再给被移除者任何密钥封装"
+        );
+        assert_eq!(
+            super::pending_removal_state_groups(&owner, MEMBER),
+            Ok(vec!["other-group".to_string(), GROUP.to_string()]),
+            "发布/投递成功不是失效证据（无回执），pending 必须保留到确认失效"
+        );
+
+        // 模拟定向发送到被移除者：接收端走真实签名移除入口，删本地群并记版本下限。
+        let receiver = anchored_receiver(&actors, &first);
+        assert_eq!(
+            super::apply_direct_group_state_v2_removal(&receiver, &removed, &[], MEMBER),
+            Ok(true),
+            "被移除者必须能验收这份移除状态并清理幽灵群"
+        );
+        assert!(get_group_checked(&receiver, GROUP).unwrap().is_none());
+        assert_eq!(
+            get_setting(&receiver, &format!("gsv2-floor:{GROUP}")),
+            Some(removed.state.state_version.to_string()),
+            "已验证的移除状态版本必须进入防重放下限"
+        );
+        assert!(
+            super::apply_direct_group_state_v2_removal(&receiver, &removed, &[], MEMBER).is_err(),
+            "同一移除状态重放必须被拒，不能再次接受或复活幽灵群"
+        );
+
+        // 发送成功也不清 pending；只有确认失效（rejoined / group gone / issuer changed）后，
+        // 发送 helper 才会调用 clear_pending_removal_state 清掉该群，同 peer 其他群保留。
+        assert_eq!(
+            super::pending_removal_state_groups(&owner, MEMBER),
+            Ok(vec!["other-group".to_string(), GROUP.to_string()])
+        );
+        super::clear_pending_removal_state(&owner, MEMBER, GROUP).unwrap();
+        assert_eq!(
+            super::pending_removal_state_groups(&owner, MEMBER),
+            Ok(vec!["other-group".to_string()]),
+            "清除必须只针对确认失效的那个群"
+        );
+        super::clear_pending_removal_state(&owner, MEMBER, "other-group").unwrap();
+        assert_eq!(
+            get_setting(&owner, &format!("gsv2-left-pending:{MEMBER}")),
+            None,
+            "最后一个群清除后 settings 键必须消失"
+        );
+        drop(owner);
+        remove_removal_db_files(&path);
+    }
+
+    /// pending 落盘失败必须回滚同一事务里的成员移除/群钥轮换/新群状态，不能留下
+    /// 「成员已移除但无持久化移除意图」的半状态。用 SQLite 触发器只让 `gsv2-left-pending:*`
+    /// 写入失败，证明失败点正是 pending 落盘且失败可重试（不依赖其它写入先失败）。
+    #[test]
+    fn pending_removal_write_failure_rolls_back_member_removal_and_rotation() {
+        let actors = GroupActors::generate();
+        let owner = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&owner, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        let members_before = get_group_checked(&owner, GROUP).unwrap().unwrap().members;
+        let key_before = get_setting(&owner, &format!("gk:{GROUP}"));
+        let epoch_before = get_setting(&owner, &format!("gk-epoch:{GROUP}"));
+        let state_before = stored_raw(&owner);
+        assert!(members_before.iter().any(|m| m == MEMBER));
+        assert_eq!(super::pending_removal_state_groups(&owner, MEMBER), Ok(Vec::new()));
+
+        owner
+            .execute_batch(
+                "CREATE TRIGGER fail_left_pending_insert BEFORE INSERT ON settings
+                 WHEN NEW.key LIKE 'gsv2-left-pending:%'
+                 BEGIN SELECT RAISE(ABORT, 'simulated pending write failure'); END;
+                 CREATE TRIGGER fail_left_pending_update BEFORE UPDATE ON settings
+                 WHEN OLD.key LIKE 'gsv2-left-pending:%'
+                 BEGIN SELECT RAISE(ABORT, 'simulated pending write failure'); END;",
+            )
+            .expect("创建只拦截 pending 写入的故障触发器");
+
+        let tx = owner.unchecked_transaction().unwrap();
+        let err = crate::commands::remove_member_and_mark_removal_pending_in_tx(&tx, GROUP, MEMBER)
+            .expect_err("pending 写失败必须让整个移人事务失败");
+        assert!(
+            err.contains("simulated pending write failure"),
+            "失败必须来自 pending 写入，而不是更早的成员移除/换钥：{err}"
+        );
+        drop(tx); // 回滚整个事务
+
+        assert_eq!(
+            get_group_checked(&owner, GROUP).unwrap().unwrap().members,
+            members_before,
+            "pending 写失败后成员移除必须整体回滚"
+        );
+        assert_eq!(
+            get_setting(&owner, &format!("gk:{GROUP}")),
+            key_before,
+            "pending 写失败后群钥轮换必须整体回滚"
+        );
+        assert_eq!(
+            get_setting(&owner, &format!("gk-epoch:{GROUP}")),
+            epoch_before,
+            "pending 写失败后群钥 epoch 不得推进"
+        );
+        assert_eq!(
+            stored_raw(&owner),
+            state_before,
+            "pending 写失败后签名状态不得改变"
+        );
+        assert_eq!(
+            get_group_state_v2(&owner, GROUP),
+            Ok(Some(first)),
+            "pending 写失败后已验证的签名状态对象不得改变"
+        );
+        assert_eq!(
+            super::pending_removal_state_groups(&owner, MEMBER),
+            Ok(Vec::new()),
+            "失败的 pending 写入不得留下半条记录"
+        );
+
+        // 去掉故障后同一事务可重试成功，证明上面的失败只来自 pending 落盘。
+        owner
+            .execute_batch(
+                "DROP TRIGGER fail_left_pending_insert;
+                 DROP TRIGGER fail_left_pending_update;",
+            )
+            .unwrap();
+        let tx = owner.unchecked_transaction().unwrap();
+        let (remaining, rotated_key) =
+            crate::commands::remove_member_and_mark_removal_pending_in_tx(&tx, GROUP, MEMBER)
+                .expect("去掉 pending 写入故障后重试应成功");
+        tx.commit().unwrap();
+        assert!(!remaining.iter().any(|m| m == MEMBER));
+        assert_ne!(
+            get_setting(&owner, &format!("gk:{GROUP}")),
+            key_before,
+            "重试成功后群钥必须已轮换"
+        );
+        assert_ne!(rotated_key, [1u8; 32]);
+        assert_eq!(
+            super::pending_removal_state_groups(&owner, MEMBER),
+            Ok(vec![GROUP.to_string()]),
+            "重试成功后 pending 必须落盘"
         );
     }
 

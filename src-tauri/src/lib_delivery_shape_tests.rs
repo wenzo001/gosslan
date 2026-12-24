@@ -1010,17 +1010,37 @@ fn member_left_and_member_removed_share_one_rotation_path() {
 
     let commands = include_str!("commands/groups.rs");
     let removed = rust_fn_body(commands, "pub async fn group_remove_member(");
-    let removed_rotate = removed.find("rotate_group_key_for_remaining(").unwrap_or_else(|| {
+    let removed_helper_call = removed
+        .find("remove_member_and_mark_removal_pending_in_tx(")
+        .unwrap_or_else(|| {
+            panic!(
+                "group_remove_member 没有调用原子移人事务助手 ⇒ 成员移除/换钥/移除 pending 可能被拆开提交"
+            )
+        });
+    let removed_helper = rust_fn_body(
+        commands,
+        "pub(crate) fn remove_member_and_mark_removal_pending_in_tx(",
+    );
+    let removed_rotate = removed_helper
+        .find("rotate_group_key_for_remaining(")
+        .unwrap_or_else(|| {
         panic!(
             "group_remove_member 没有走共用换钥助手 ⇒ 移人与退群各有一份换钥逻辑（只修一条路会漏另一条）"
         )
     });
-    let removed_member = removed
+    let removed_member = removed_helper
         .find("db::remove_group_member(")
         .expect("group_remove_member 不再移除成员表 ⇒ 本判据的成员变更锚点要跟着改");
+    let removed_commit = removed
+        .find("tx.commit()")
+        .expect("group_remove_member 缺少事务提交");
     assert!(
         removed_member < removed_rotate,
         "group_remove_member 先换钥后移除目标（移除 {removed_member} / 换钥 {removed_rotate}）⇒ 被移除者也收到新钥"
+    );
+    assert!(
+        removed_helper_call < removed_commit,
+        "原子移人事务助手必须在提交之前调用（helper {removed_helper_call} / commit {removed_commit}）"
     );
 }
 
@@ -1244,11 +1264,11 @@ fn v2_group_governance_commands_recheck_owner_only_under_lock() {
         (
             "pub async fn group_remove_member(",
             "GROUP_REMOVE_OWNER_ONLY",
-            "db::remove_group_member(",
+            // 成员移除/换钥/移除 pending 的原子写集收在事务助手里；调用点必须在判权之后、
+            // 提交之前。助手内部的顺序与 pending 落盘另由 signed_group_state_v2_removal_path 守住。
+            "remove_member_and_mark_removal_pending_in_tx(",
             "db::get_group_checked(&tx, &group_id)",
             &[
-                "delete_group_outbox_for_peer_in_tx",
-                "rotate_group_key_for_remaining",
                 "resend_group_key_to",
                 "Message::GroupMemberRemoved",
                 "insert_group_system_message",
@@ -2367,6 +2387,9 @@ fn forwarded_group_state_is_non_signing_member_bound_and_anchor_gated() {
 /// - 发送端只发已落库封套（不新签），发送前写 `gsv2-left-pending:{peer}`；`try_send` 的 Ok
 ///   只是入队、不算送达确认（GroupStateV2 无回执帧），故保留到「重新入群/群已删/不再由本机
 ///   签发」等确认失效才清除；
+/// - `group_remove_member` 的成员移除/换钥/`gsv2-left-pending:{peer}` 登记必须在同一个
+///   `tx.commit()` 之内（pending 写失败要回滚移人与换钥）；提交后才发布新状态并定向补发；
+///   Hello 重投前会先补齐发布，修复「提交后、发布前崩溃」留下的旧状态；
 /// - `group_remove_member` 在新状态发布（`resend_group_key_to` 末尾的 publish）之后定向补发；
 /// - Hello 在正常成员同步之后重投 pending；send guard 与 helper 的锚点逐条非空。
 #[test]
@@ -2633,10 +2656,22 @@ fn signed_group_state_v2_removal_path_is_wired_lock_safe_and_retried_on_hello() 
 
     // Hello 在正常成员同步之后重投 pending。
     let flush = rust_fn_body(&view, "async fn flush_pending_removal_states(");
+    let flush_flat = code_flat(&flush);
     assert!(
-        flush.contains("db::pending_removal_state_groups(")
-            && flush.contains("publish_group_state_v2_to_removed_peer(state, &group_id, peer).await"),
+        flush_flat.contains("db::pending_removal_state_groups(")
+            && flush_flat
+                .contains("publish_group_state_v2_to_removed_peer(state,&group_id,peer).await"),
         "flush_pending_removal_states 必须读持久化列表并重投"
+    );
+    let republish_at = flush_flat
+        .find("publish_group_state_v2(state,&group_id,Some(peer)).await")
+        .expect("Hello 重投前必须先补齐群主发布：提交后、发布前崩溃时 gsv2 还是含被移除者的旧版本");
+    let removal_send_at = flush_flat
+        .find("publish_group_state_v2_to_removed_peer(state,&group_id,peer).await")
+        .expect("Hello 重投必须定向发送移除状态");
+    assert!(
+        republish_at < removal_send_at,
+        "必须先按当前群行补齐发布、再定向重投移除状态（republish {republish_at} / send {removal_send_at}）⇒ 否则旧状态会被 stale 检查挡下，pending 永远投不出去"
     );
     let identity = rust_fn_body(&view, "async fn handle_identity_and_friend_messages(");
     let (hello, _) = identity
@@ -2665,6 +2700,53 @@ fn signed_group_state_v2_removal_path_is_wired_lock_safe_and_retried_on_hello() 
         "resend_group_key_to 必须在末尾发布最新签名状态（group_remove_member 依赖它先落库）"
     );
     let remove = rust_fn_body(commands, "pub async fn group_remove_member(");
+    let helper = rust_fn_body(
+        commands,
+        "pub(crate) fn remove_member_and_mark_removal_pending_in_tx(",
+    );
+    let helper_flat = code_flat(&helper);
+    let outbox_del_at = helper_flat
+        .find("db::delete_group_outbox_for_peer_in_tx(")
+        .expect("移人事务必须先清掉指向被移除者的待发群消息");
+    let member_del_at = helper_flat
+        .find("db::remove_group_member(")
+        .expect("移人事务缺少成员表删除");
+    let rotate_at = helper_flat
+        .find("rotate_group_key_for_remaining(")
+        .expect("移人事务缺少群钥轮换");
+    let mark_pending_at = helper_flat
+        .find("db::mark_pending_removal_state(")
+        .expect("移人事务缺少 gsv2-left-pending:{peer} 落盘");
+    assert!(
+        outbox_del_at < member_del_at
+            && member_del_at < rotate_at
+            && rotate_at < mark_pending_at,
+        "移人事务顺序必须是 清 outbox → 移成员 → 换钥 → 登记移除 pending（outbox {outbox_del_at} / remove {member_del_at} / rotate {rotate_at} / pending {mark_pending_at}）"
+    );
+    let tx_at = remove
+        .find("unchecked_transaction()")
+        .expect("group_remove_member 必须开事务");
+    let helper_call_at = remove
+        .find("remove_member_and_mark_removal_pending_in_tx(")
+        .expect("group_remove_member 必须调用原子移人事务助手");
+    let commit_at = remove
+        .find("tx.commit()")
+        .expect("group_remove_member 必须提交移人事务");
+    assert!(
+        tx_at < helper_call_at && helper_call_at < commit_at,
+        "成员移除/换钥/移除 pending 登记必须在 tx.commit() 之前完成（tx {tx_at} / helper {helper_call_at} / commit {commit_at}）"
+    );
+    assert!(
+        code_flat(&remove[helper_call_at..commit_at]).contains(
+            "remove_member_and_mark_removal_pending_in_tx(&tx,&group_id,&device_id)?;"
+        ),
+        "pending 落盘失败必须用 `?` 传播并阻止提交/后续发布，不能只记日志"
+    );
+    assert_eq!(
+        remove.matches("remove_member_and_mark_removal_pending_in_tx(").count(),
+        1,
+        "group_remove_member 只允许一处原子移人事务调用"
+    );
     let resend_at = remove
         .find("resend_group_key_to(s, &group_id, &remaining, key).await")
         .expect("group_remove_member 必须先给剩余成员发新钥/发布新状态");
@@ -2675,8 +2757,8 @@ fn signed_group_state_v2_removal_path_is_wired_lock_safe_and_retried_on_hello() 
         .find("Message::GroupMemberRemoved")
         .expect("v1 的 GroupMemberRemoved 控制帧必须保留");
     assert!(
-        resend_at < to_removed_at && to_removed_at < legacy_at,
-        "顺序必须是 剩余成员换钥/发布新状态 → 给被移除者补发签名状态 → v1 控制帧（resend {resend_at} / removed {to_removed_at} / legacy {legacy_at}）"
+        commit_at < resend_at && resend_at < to_removed_at && to_removed_at < legacy_at,
+        "顺序必须是 提交移人事务 → 剩余成员换钥/发布新状态 → 给被移除者补发签名状态 → v1 控制帧（commit {commit_at} / resend {resend_at} / removed {to_removed_at} / legacy {legacy_at}）"
     );
     assert_eq!(
         remove
@@ -3010,7 +3092,7 @@ fn group_management_authorization_is_checked_before_the_write() {
         (
             "pub async fn group_remove_member(",
             "只有群主或管理员可以移除成员",
-            "db::remove_group_member(",
+            "remove_member_and_mark_removal_pending_in_tx(",
         ),
         (
             "pub async fn group_appoint_admin(",

@@ -565,6 +565,22 @@ pub(crate) fn rotate_group_key_for_remaining(
     Ok((group.members, key))
 }
 
+/// 移人事务的原子写集：清掉指向被移除者的待发群消息 → 移出成员表 → 轮换群钥 →
+/// 在同一事务内登记 `gsv2-left-pending:{peer}`。任一步失败都随事务回滚，不能留下
+/// 「成员已移除/已换钥，但移除通知没有 durable intent」的状态（提交后崩溃会留下幽灵群）。
+/// 提交后才发布新签名状态并定向补发；发送 helper 对已登记的 pending 幂等。
+pub(crate) fn remove_member_and_mark_removal_pending_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    group_id: &str,
+    device_id: &str,
+) -> Result<(Vec<String>, [u8; 32]), String> {
+    db::delete_group_outbox_for_peer_in_tx(tx, group_id, device_id).map_err(|e| e.to_string())?;
+    db::remove_group_member(tx, group_id, device_id).map_err(|e| e.to_string())?;
+    let rotated = rotate_group_key_for_remaining(tx, group_id).map_err(|e| e.to_string())?;
+    db::mark_pending_removal_state(tx, device_id, group_id)?;
+    Ok(rotated)
+}
+
 /// 加人入群：仅创建者。本地落成员后，用**当前**群密钥重发给全体成员（含新成员）。
 ///
 /// ⚠️ 这里刻意**不轮换**群密钥：
@@ -725,9 +741,10 @@ pub async fn group_remove_member(
         if !current.is_manager(&s.device_id) || current.creator == device_id || !current.members.contains(&device_id) {
             return Err(crate::error_codes::coded(crate::error_codes::GROUP_REMOVE_OWNER_ONLY, "群成员或权限已变化"));
         }
-        db::delete_group_outbox_for_peer_in_tx(&tx, &group_id, &device_id).map_err(|e| e.to_string())?;
-        db::remove_group_member(&tx, &group_id, &device_id).map_err(|e| e.to_string())?;
-        let (remaining, key) = rotate_group_key_for_remaining(&tx, &group_id).map_err(|e| e.to_string())?;
+        // 成员移除、换钥、`gsv2-left-pending:{peer}` 必须在同一事务里提交：提交后到定向
+        // 补发之间崩溃时，Hello 重投仍能从持久化 pending 找到该群并补发移除状态。
+        let (remaining, key) =
+            remove_member_and_mark_removal_pending_in_tx(&tx, &group_id, &device_id)?;
         tx.commit().map_err(|e| e.to_string())?;
         s.group_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(group_id.clone(), key);
         (remaining, key)
@@ -736,6 +753,7 @@ pub async fn group_remove_member(
     // `resend_group_key_to` 末尾已调用 `publish_group_state_v2`：新签名状态已落库并只扇出给
     // 剩余成员。被移除者不在名册里，收不到那份状态；把同一份已提交封套（不含他的密钥封装）
     // 定向补给他，让他按 §6.5 删除本地群而不是留下幽灵群。投递失败会持久化待发，等 Hello 重投。
+    // 注意：本调用前若崩溃，事务内已登记的 pending 会让 Hello 重试先补齐发布再定向补发。
     crate::network::transport::publish_group_state_v2_to_removed_peer(s, &group_id, &device_id).await;
     let removed_msg = Message::GroupMemberRemoved {
         group_id: group_id.clone(),
