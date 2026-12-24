@@ -303,6 +303,15 @@ pub struct PeerVersion {
     /// 发送队列拒收的群。断线后的新 Hello 始终重新检查共同群。
     #[serde(skip)]
     pub(crate) pending_group_states: std::collections::HashSet<String>,
+    /// 已成功入队、但尚未经一次心跳复送的群钥（`group_id`）。
+    ///
+    /// GroupKey 没有回执帧：发送成功只代表帧进了链路 mpsc 队列，链路抖动/瞬态
+    /// 丢帧时无法从对端得到确认。这里按 peer 记住这类「已发未确认」的群钥，由
+    /// 下一次心跳**只向该 peer 复送一次**后清除；新 Hello 重建 `PeerVersion`
+    /// 即整份重置。它与 `pending_group_keys` 分开：后者表示「还没成功送出」，
+    /// 会阻塞群资料先发；本集合只做一次有界的丢帧兜底，不退化成每轮心跳全量重发。
+    #[serde(skip)]
+    pub(crate) unconfirmed_group_keys: std::collections::HashSet<String>,
 }
 
 /// 一条已建立的 TCP 连接。
@@ -1482,7 +1491,9 @@ pub struct AppState {
     /// 待发群密钥：peer_id -> 待补发的 group_id 集合。
     /// `redistribute_group_keys` 在 TCP link 尚未建立（announce 先于 ensure_link）
     /// 时发送会失败，此前被静默丢弃导致成员永久拿不到群密钥。
-    /// 此处登记失败项，由建链 / Hello / 心跳的 flush_pending_group_keys 重试。
+    /// 此处只登记**发送失败/尚未成功送出**的项：建链 / Hello 会重新登记该 peer
+    /// 全部共同群，心跳只冲刷本表并复送一次 `PeerVersion::unconfirmed_group_keys`，
+    /// 不再调用 `requeue_group_keys_for_peer` 做全量重发（验收 §8.9 / 场景 24）。
     pub pending_group_keys: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     /// **我发起过的内容补拉**：cid(sha256) -> 登记时刻（ms）。
     ///

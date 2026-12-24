@@ -461,6 +461,41 @@ pub(crate) fn mark_pending_group_key(
         .insert(group_id.to_string());
 }
 
+/// 把「已成功入队、但还没有得到任何确认」的群钥按 peer 记进现有 `PeerVersion`。
+/// 只影响心跳的一次有界复送；新 Hello 替换 `PeerVersion` 时自然清空。
+fn mark_unconfirmed_group_key_in(
+    versions: &mut HashMap<String, crate::state::PeerVersion>,
+    peer_id: &str,
+    group_id: &str,
+) {
+    if let Some(version) = versions.get_mut(peer_id) {
+        version.unconfirmed_group_keys.insert(group_id.to_owned());
+    }
+}
+
+pub(crate) fn remember_unconfirmed_group_key(state: &AppState, peer_id: &str, group_id: &str) {
+    let mut versions = state
+        .peer_versions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    mark_unconfirmed_group_key_in(&mut versions, peer_id, group_id);
+}
+
+/// 取走该 peer 的待复送群钥（排序后返回）；同一批群钥只会被取走一次 ⇒ 有界。
+fn take_unconfirmed_group_keys(
+    versions: &mut HashMap<String, crate::state::PeerVersion>,
+    peer_id: &str,
+) -> Vec<String> {
+    let mut ids: Vec<String> = versions
+        .get_mut(peer_id)
+        .map(|version| std::mem::take(&mut version.unconfirmed_group_keys))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// 取指定 peer 的待发 group_id 快照（无登记项时为空）。
 fn pending_group_key_ids(pending: &HashMap<String, HashSet<String>>, peer_id: &str) -> Vec<String> {
     match pending.get(peer_id) {
@@ -596,7 +631,7 @@ async fn redistribute_group_keys(state: &AppState, peer_id: &str) {
             continue;
         }
         match try_send_group_key(state, peer_id, &g.id).await {
-            Ok(()) => {}
+            Ok(()) => remember_unconfirmed_group_key(state, peer_id, &g.id),
             Err(GroupKeySendErr::NoLink) => {
                 // announce 先于 ensure_link 执行时 link 尚未建立，此前会静默丢弃
                 // 且后续 is_new/key_changed 不再触发 → 成员永久拿不到群密钥。
@@ -644,7 +679,7 @@ pub(crate) fn group_ids_containing(groups: &[crate::state::Group], peer_id: &str
     ids
 }
 
-/// 链路建立 / Hello / 心跳时，把该 peer 所属的群**全部重新登记**一遍密钥。
+/// 链路建立 / Hello 时，把该 peer 所属的群**全部重新登记**一遍密钥。
 ///
 /// 为什么必须重发而不是"发出去过就算了"（2026-09-24 真机群不同步的根因之一）：
 /// `try_send` 返回 Ok 只代表帧进了那条链路的 mpsc 队列（A1-L1 已经把这个教训写进过注释），
@@ -653,6 +688,10 @@ pub(crate) fn group_ids_containing(groups: &[crate::state::Group], peer_id: &str
 /// 之后每一条群消息都因解不开被静默丢弃（且 msg_id 已进去重表，重发多少次都没人消费）。
 /// 接收侧 `handle_group_key` 是幂等的（upsert 群与密钥），所以每次建链多一发小帧
 /// 远比"这个群永远不同步"便宜。
+///
+/// ⚠️ 只在**拨号建链与 Hello** 调用（整份同步，含离线 backlog）、以及 announce 发现
+/// 新节点/公钥变化时调用；**心跳不得调用**（否则就是 O(peers×groups) 每 5s 全量重发，
+/// 违反验收 §8.9 / 场景 24）。心跳只走 `retry_unconfirmed_group_keys` + `flush_pending_group_keys`。
 fn requeue_group_keys_for_peer(state: &AppState, peer_id: &str) {
     let ids = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -699,10 +738,41 @@ pub async fn flush_pending_group_keys(state: &AppState, peer_id: &str) {
             // 仍无链路：保留登记项，等待下一次 flush（Hello / 心跳 / 建链）
             continue;
         }
-        let mut pending = state
-            .pending_group_keys
+        {
+            let mut pending = state
+                .pending_group_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            clear_pending_group_key(&mut pending, peer_id, &gid);
+        }
+        // 成功入队不等于对端收到（GroupKey 无回执）：登记一次「下一轮心跳复送」。
+        if result.is_ok() {
+            remember_unconfirmed_group_key(state, peer_id, &gid);
+        }
+    }
+}
+
+/// 心跳专用：把上一轮已成功入队、尚未经一次心跳复送的群钥只向该 peer 再送一次。
+///
+/// 没有回执帧就无法证明对端已收到；一次有界复送覆盖「帧进了队列但链路抖动/瞬态
+/// 丢帧」，成功后即从集合移除，不会退化成每轮心跳全量重发。复送遇到无链路或读库
+/// 失败则转入 `pending_group_keys`，由后续心跳继续补发直到真正送出。
+async fn retry_unconfirmed_group_keys(state: &AppState, peer_id: &str) {
+    let ids = {
+        let mut versions = state
+            .peer_versions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        clear_pending_group_key(&mut pending, peer_id, &gid);
+        take_unconfirmed_group_keys(&mut versions, peer_id)
+    };
+    for gid in ids {
+        let result = try_send_group_key(state, peer_id, &gid).await;
+        if should_retain_pending_group_key(&result) {
+            let mut pending = state
+                .pending_group_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            mark_pending_group_key(&mut pending, peer_id, &gid);
+        }
     }
 }

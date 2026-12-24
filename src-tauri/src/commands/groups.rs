@@ -190,8 +190,12 @@ pub async fn distribute_group_key(
             admins: admins.clone(),
             clock,
         };
-        if !crate::network::transport::sign_current_group_key(s, &mut msg, &key)
-            || try_send(s, m, &msg).await.is_err() {
+        let sent = crate::network::transport::sign_current_group_key(s, &mut msg, &key)
+            && try_send(s, m, &msg).await.is_ok();
+        if sent {
+            // 无回执帧：成功入队后留一次心跳复送兜底（见 pending_keys.rs）。
+            remember_unconfirmed_group_key(s, m, &group_id);
+        } else {
             // 目标成员尚无 TCP link（建群时 ensure_link 可能尚未执行）：
             // 不再静默丢弃，登记待发，由建链 / Hello / 心跳的
             // flush_pending_group_keys 补发（与 redistribute_group_keys 同一机制）。
@@ -532,8 +536,12 @@ pub(crate) async fn resend_group_key_to(s: &AppState, group_id: &str, members: &
             admins: admins.clone(),
             clock,
         };
-        if !crate::network::transport::sign_current_group_key(s, &mut msg, &key)
-            || try_send(s, m, &msg).await.is_err() {
+        let sent = crate::network::transport::sign_current_group_key(s, &mut msg, &key)
+            && try_send(s, m, &msg).await.is_ok();
+        if sent {
+            // 无回执帧：成功入队后留一次心跳复送兜底（见 pending_keys.rs）。
+            remember_unconfirmed_group_key(s, m, group_id);
+        } else {
             // 目标成员尚无 TCP link：登记待发，由建链 / Hello / 心跳的
             // flush_pending_group_keys 补发（与 redistribute_group_keys 同一机制）。
             let mut pending = s

@@ -94,6 +94,7 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
                     app_version,
                     group_state_key: proven.then_some(hello_e),
                     pending_group_states: Default::default(),
+                    unconfirmed_group_keys: Default::default(),
                 },
             );
             // 对齐单聊逻辑时钟：避免离线期间的时钟落差让后续新消息序号偏小。
@@ -151,8 +152,12 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
             }
             touch_peer(state, &device_id).await;
             flush_outbox(state, &device_id).await;
-            // 心跳也是一次"链路确实活着"的重发机会（见 `requeue_group_keys_for_peer` 的注释）。
-            requeue_group_keys_for_peer(state, &device_id);
+            // 心跳只做有界补发：上一轮成功入队后尚未复送一次的群钥（防瞬态丢帧），
+            // 以及真正还没成功送出的 pending 群钥。**不再**调用
+            // `requeue_group_keys_for_peer` —— 那会把该 peer 所在全部群重新登记，
+            // 每 5s 心跳退化成 O(peers×groups) 全量密钥重发（§8.9 / 场景 24）。
+            // 整份同步（含离线 backlog）仍由拨号建链与 Hello 负责。
+            retry_unconfirmed_group_keys(state, &device_id).await;
             flush_pending_group_keys(state, &device_id).await;
             retry_group_states_v2(state, &device_id).await;
             flush_group_outbox(state, &device_id).await;

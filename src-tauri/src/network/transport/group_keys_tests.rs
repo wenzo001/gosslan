@@ -310,6 +310,65 @@
         assert!(pending_group_key_ids(&pending, "peer-b").is_empty());
     }
 
+    /// 心跳的群钥复送是**按 peer、有界**的：已成功入队但未确认的群钥只被取走一次
+    /// （排序后复送一轮），新 Hello 重建 `PeerVersion` 即清空；复送失败（NoLink /
+    /// DbUnreadable）必须并回 `pending_group_keys` 继续补发，成功则不再入队。
+    /// 反证：若 `take_unconfirmed_group_keys` 不清空（或 Hello 不重置），稳态心跳就会
+    /// 退化成每轮全量重发；若失败不并回 pending，丢帧/断链后群钥会永久缺席。
+    #[test]
+    fn unconfirmed_group_key_retry_is_bounded_per_peer_and_reset_by_hello() {
+        let mut versions: HashMap<String, crate::state::PeerVersion> = HashMap::new();
+        versions.insert("peer-b".into(), Default::default());
+        versions.insert("peer-c".into(), Default::default());
+        mark_unconfirmed_group_key_in(&mut versions, "peer-b", "g2");
+        mark_unconfirmed_group_key_in(&mut versions, "peer-b", "g1");
+        mark_unconfirmed_group_key_in(&mut versions, "peer-b", "g1"); // 幂等
+        mark_unconfirmed_group_key_in(&mut versions, "peer-c", "g1");
+        mark_unconfirmed_group_key_in(&mut versions, "unknown", "g1");
+        assert_eq!(
+            take_unconfirmed_group_keys(&mut versions, "peer-b"),
+            vec!["g1".to_string(), "g2".to_string()]
+        );
+        assert!(
+            take_unconfirmed_group_keys(&mut versions, "peer-b").is_empty(),
+            "一轮心跳只复送一次，不得无限重发"
+        );
+        assert_eq!(
+            take_unconfirmed_group_keys(&mut versions, "peer-c"),
+            vec!["g1".to_string()]
+        );
+        assert!(
+            !versions.contains_key("unknown"),
+            "没有本次 Hello 的 peer 不得被凭空建出 PeerVersion"
+        );
+
+        // 新 Hello 重建 PeerVersion ⇒ 旧待复送集合清空（整份同步重新开始）。
+        versions.insert("peer-b".into(), Default::default());
+        assert!(take_unconfirmed_group_keys(&mut versions, "peer-b").is_empty());
+
+        // 复送失败（无链路 / 读库失败）必须并回 pending，由后续 flush 继续补发。
+        for result in [
+            Err(GroupKeySendErr::NoLink),
+            Err(GroupKeySendErr::DbUnreadable),
+        ] {
+            let mut pending: HashMap<String, HashSet<String>> = HashMap::new();
+            if should_retain_pending_group_key(&result) {
+                mark_pending_group_key(&mut pending, "peer-b", "g1");
+            }
+            assert_eq!(
+                pending_group_key_ids(&pending, "peer-b"),
+                vec!["g1".to_string()]
+            );
+        }
+        // 复送成功 ⇒ 不再入 pending（下一轮心跳不再重复）。
+        let mut pending: HashMap<String, HashSet<String>> = HashMap::new();
+        let result: Result<(), GroupKeySendErr> = Ok(());
+        if should_retain_pending_group_key(&result) {
+            mark_pending_group_key(&mut pending, "peer-b", "g1");
+        }
+        assert!(pending_group_key_ids(&pending, "peer-b").is_empty());
+    }
+
     // ---------- 群成员公钥解析（peers 优先、friends 回落） ----------
 
     // ---------- 显示名判据（与前端 utils/memberName.ts 同一顺序、同一兜底） ----------

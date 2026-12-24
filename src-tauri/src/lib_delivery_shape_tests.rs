@@ -240,7 +240,8 @@
         );
     }
 
-    /// 群密钥必须**先于**群消息补发，且每次建链 / Hello / 心跳都重新登记（2026-09-24 RC2）。
+    /// 群密钥必须**先于**群消息补发；拨号建链 / Hello 整份重新登记共同群（2026-09-24 RC2），
+    /// 心跳只复送一次「已入队未确认」与失败 pending 的群钥（§8.9 / 场景 24 禁全量重发）。
     ///
     /// 三个触发点顺序错任何一处，表现都一样：`handle_gossip` 在解密之前就把 msg_id 登进
     /// 去重表 ⇒ 密钥后到时那条群消息已经被"见过"挡掉，之后 group_outbox 重发多少次都
@@ -258,9 +259,39 @@
                 .matches("requeue_group_keys_for_peer(state,&device_id);")
                 .count();
         assert_eq!(
-            calls, 3,
-            "三处触发点（拨号建链 / Hello / 心跳）都要先重新登记密钥；少一处 = 那条路径上\\
-             链路抖动丢过的 GroupKey 永远不会再发（GroupKey 没有回执帧）"
+            calls, 2,
+            "两处整份同步触发点（拨号建链 / Hello）都要重新登记全部共同群；少一处 = 那条\\
+             路径上链路抖动丢过的 GroupKey 可能永远不再发。心跳不得再调用它做全量登记"
+        );
+        let view = crate::network::transport_src_for_guards();
+        let identity = rust_fn_body(&view, "async fn handle_identity_and_friend_messages(");
+        let (hello, heartbeat) = identity
+            .split_once("Message::Heartbeat {")
+            .expect("Hello / Heartbeat 分界不见了");
+        assert!(
+            hello.contains("requeue_group_keys_for_peer(state, &device_id);"),
+            "Hello 必须整份重新登记该 peer 的共同群（含离线 backlog）"
+        );
+        assert!(
+            !heartbeat.contains("requeue_group_keys_for_peer("),
+            "心跳路径出现 requeue_group_keys_for_peer ⇒ 每 5s 把每个共享群群钥全量重发，\\
+             违反 §8.9（验收场景 24 严格断言必须为 0 帧）"
+        );
+        let retry_at = heartbeat
+            .find("retry_unconfirmed_group_keys(")
+            .expect("心跳缺有界复送：已入队未确认的群钥要在下一轮心跳复送一次（防瞬态丢帧）");
+        let pending_at = heartbeat
+            .find("flush_pending_group_keys(")
+            .expect("心跳缺 pending 群钥补发：发送失败/离线 backlog 仍要在心跳重试");
+        let states_at = heartbeat
+            .find("retry_group_states_v2(")
+            .expect("心跳缺等待群钥的群资料重试");
+        let outbox_at = heartbeat
+            .find("flush_group_outbox(")
+            .expect("心跳缺群消息补发");
+        assert!(
+            retry_at < pending_at && pending_at < states_at && states_at < outbox_at,
+            "心跳顺序必须是 有界复送 → pending 群钥 → 待群钥群资料 → 群消息（键先于消息）"
         );
         // 每一处 flush_group_outbox 之前必须已经有 flush_pending_group_keys（同一串里）
         let mut seen_ok = 0;
@@ -2155,6 +2186,8 @@ fn group_state_v2_builder_is_pure_and_wired_to_owner_sync() {
     let identity = rust_fn_body(&view, "async fn handle_identity_and_friend_messages(");
     let (hello, heartbeat) = identity.split_once("Message::Heartbeat {").unwrap();
     assert!(hello.find("flush_pending_group_keys(").unwrap() < hello.find("sync_group_states_after_hello(").unwrap());
+    assert!(!heartbeat.contains("requeue_group_keys_for_peer("), "心跳不得全量重登记群密钥");
+    assert!(heartbeat.contains("retry_unconfirmed_group_keys("), "心跳只复送一次已入队未确认的群钥");
     assert!(heartbeat.contains("retry_group_states_v2("));
     assert!(!heartbeat.contains("sync_group_states_after_hello("));
     for function in ["pub async fn distribute_group_key(", "pub async fn rename_group(", "async fn resend_group_key_to(", "pub async fn transfer_group_creator("] {
