@@ -176,6 +176,69 @@ test("GroupFilesPanel：内层列表不得再吃 BaseModal 的 16px 横向缩进
   assert.ok(check(symmetricPad, css).length > 0, "左右同值内距（忽略图标内缩）必须失败");
 });
 
+test("文件名全链路保留：粘贴图/转发/重发/收藏发送都显式携带原名，不拿托管副本路径当名字", () => {
+  const api = read("src/api/index.ts");
+  const media = read("src/stores/chat/media.ts");
+  const chatWindow = read("src/components/ChatWindow.vue");
+  const messageItem = read("src/components/MessageItem.vue");
+  const favorite = read("src/components/FavoritePanel.vue");
+  const check = (overrides: { chatWindow?: string; favorite?: string } = {}) => {
+    const win = overrides.chatWindow ?? chatWindow;
+    const fav = overrides.favorite ?? favorite;
+    const issues: string[] = [];
+    if (!/sendFileAuto:[\s\S]{0,700}displayName: displayName \?\? null/.test(api)) {
+      issues.push("api.sendFileAuto 没把 displayName 传给后端");
+    }
+    if (!/sendGroupFile:[\s\S]{0,500}displayName: displayName \?\? null/.test(api)) {
+      issues.push("api.sendGroupFile 没把 displayName 传给后端");
+    }
+    if (!/saveOutgoingImage:[\s\S]{0,300}name: name \?\? null/.test(api)) {
+      issues.push("api.saveOutgoingImage 没把原名传给后端");
+    }
+    if (!media.includes("api.sendFileAuto(convId, path, msgId, localId, displayName?.trim() || undefined)")) {
+      issues.push("sendFileTo 没把 displayName 传给 sendFileAuto");
+    }
+    if (!media.includes("api.sendGroupFile(groupId, path, msgId, displayName?.trim() || undefined)")) {
+      issues.push("sendGroupFileTo 没把 displayName 传给 sendGroupFile");
+    }
+    if (!media.includes("const { path, name } = await api.saveOutgoingImage(dataUrl, displayName);")
+      || !media.includes("sendFileTo(convId, path, undefined, \"image\", name)")
+      || !media.includes("api.sendGroupFile(convId.slice(6), path, undefined, name)")) {
+      issues.push("粘贴图片的显示名没有从 saveOutgoingImage 流到单聊/群发送入口");
+    }
+    if (!win.includes("chat.sendImage(convId, dataUrl, file.name || undefined)")) {
+      issues.push("粘贴图片没把原文件名传给 sendImage");
+    }
+    if (!win.includes("const displayName = parseFileMeta(f.content)?.name;")) {
+      issues.push("单条转发没从原消息 content.name 取显示名");
+    }
+    if (!win.includes("const displayName = parseFileMeta(m.content)?.name;")) {
+      issues.push("批量逐条转发没从原消息 content.name 取显示名");
+    }
+    if (!messageItem.includes("const displayName = fileMeta.value?.name;")
+      || !messageItem.includes("chat.sendGroupFileTo(msg.conv_id.replace(/^group:/, \"\"), path, undefined, displayName)")
+      || !messageItem.includes("chat.sendFileTo(msg.conv_id, path, undefined, undefined, displayName)")) {
+      issues.push("重发失败文件没沿用原消息的 fileMeta.name");
+    }
+    if (!fav.includes("const displayName = parseFileMeta(f.content)?.name;")
+      || fav.includes("const displayName = metaOf(f)?.name;")
+      || !fav.includes("chat.sendGroupFileTo(convId.slice(6), f.media_path, undefined, displayName)")
+      || !fav.includes("chat.sendFileTo(convId, f.media_path, undefined, undefined, displayName)")) {
+      issues.push("从收藏转发必须传收藏载荷里 content.name 的真实原名；metaOf 的「文件/File」兜底不得当线上文件名");
+    }
+    return issues;
+  };
+  assert.deepEqual(check(), [], check().join("\n"));
+  // 反例自证：摘掉转发的显示名传递，必须被抓住。
+  const gutted = chatWindow.replace("const displayName = parseFileMeta(f.content)?.name;", "const displayName = undefined;");
+  assert.notEqual(gutted, chatWindow, "反例锚点没命中：单条转发的显示名行变了");
+  assert.ok(check({ chatWindow: gutted }).length > 0, "摘掉转发显示名后判据仍绿 ⇒ 空转");
+  // 反例自证②：收藏转发退回 `metaOf(f)?.name`（缺名时是本地化「文件/File」）必须被抓住。
+  const guttedFav = favorite.replace("const displayName = parseFileMeta(f.content)?.name;", "const displayName = metaOf(f)?.name;");
+  assert.notEqual(guttedFav, favorite, "反例锚点没命中：收藏转发的显示名行变了");
+  assert.ok(check({ favorite: guttedFav }).length > 0, "收藏名退回 metaOf 兜底后判据仍绿 ⇒ 空转");
+});
+
 test("CSP：HEIC 转换与 data URL 图片复制不得调用 fetch(data:...)", () => {
   const composer = read("src/components/chat/MessageComposer.vue");
   const copyImage = read("src/utils/copyImage.ts");

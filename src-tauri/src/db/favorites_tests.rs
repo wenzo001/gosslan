@@ -1496,6 +1496,104 @@ mod tests {
         assert!(hits("查不到").is_empty());
     }
 
+    /// 2026-12-18 用户实报：搜索文件只看到「[文件]」、搜原名也找不到。
+    /// 文件/图片载荷是 JSON，索引必须认 `$.name`（用户可见文件名），且不能把 JSON 键名/
+    /// 哈希/本机副本路径当正文匹配 —— 否则搜 "name"/"sha256" 会把全部文件消息捞出来。
+    #[test]
+    fn search_history_indexes_media_file_names_without_json_keys() {
+        let conn = mem();
+        for cid in ["c1", "c2", "c3", "c4"] {
+            ensure_conversation(&conn, cid, "single", cid, None).unwrap();
+        }
+        let mut file = rec_as(
+            "m-file",
+            "c1",
+            "file",
+            r#"{"name":"季度周报.pdf","path":"/app/sent/file-3f2504e0.pdf","size":2048,"sha256":"deadbeefcafe"}"#,
+        );
+        file.ts = 1_000;
+        let mut image = rec_as(
+            "m-img",
+            "c2",
+            "image",
+            r#"{"name":"海边日落.png","path":"/app/sent/file-1111.png","size":9,"sha256":"cafebabe"}"#,
+        );
+        image.ts = 2_000;
+        insert_message(&conn, &file).unwrap();
+        insert_message(&conn, &image).unwrap();
+        // 无有效 name 的媒体（name 缺失/null/非字符串/纯空白）：索引必须是空串，
+        // 绝不能回落整个 JSON —— 否则搜 "name"/"sha256"/"path"/副本 uuid 会把它们全捞出来。
+        let mut nameless_missing = rec_as(
+            "m-nameless-missing",
+            "c3",
+            "image",
+            r#"{"path":"/app/sent/file-9a8b7c6d.png","size":9,"sha256":"feedfacecafe","subtype":"image"}"#,
+        );
+        nameless_missing.ts = 3_000;
+        let mut nameless_null = rec_as(
+            "m-nameless-null",
+            "c3",
+            "file",
+            r#"{"name":null,"path":"/app/sent/file-8a7b6c5d.pdf","size":9,"sha256":"beadfacecafe"}"#,
+        );
+        nameless_null.ts = 3_100;
+        let mut nameless_blank = rec_as(
+            "m-nameless-blank",
+            "c3",
+            "file",
+            r#"{"name":"   ","path":"/app/sent/file-7a6b5c4d.pdf","size":9,"sha256":"cafed00d"}"#,
+        );
+        nameless_blank.ts = 3_200;
+        insert_message(&conn, &nameless_missing).unwrap();
+        insert_message(&conn, &nameless_null).unwrap();
+        insert_message(&conn, &nameless_blank).unwrap();
+        // 旧版非 JSON（data URL）载荷仍按原文回落，不把历史消息搜丢。
+        let mut legacy = rec_as(
+            "m-legacy",
+            "c4",
+            "image",
+            "data:image/png;base64,LEGACYTOKEN",
+        );
+        legacy.ts = 4_000;
+        insert_message(&conn, &legacy).unwrap();
+
+        let hits = |kw: &str| -> Vec<String> {
+            search_history(&conn, kw, None, None, None, 50)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.msg_id)
+                .collect()
+        };
+        assert_eq!(hits("周报"), vec!["m-file"], "必须按文件名命中文件消息");
+        assert_eq!(hits("日落"), vec!["m-img"], "图片文件名同样进索引");
+        assert_eq!(hits(".pdf"), vec!["m-file"], "扩展名也能搜到");
+        assert!(hits("name").is_empty(), "JSON 键名不是正文，不许把全部文件消息捞出来");
+        assert!(hits("sha256").is_empty(), "哈希键名不应命中");
+        assert!(hits("deadbeef").is_empty(), "哈希值不是用户可见内容");
+        assert!(hits("file-3f2504e0").is_empty(), "本机托管副本路径不应参与搜索");
+        assert!(
+            hits("name").is_empty(),
+            "name 缺失/null/纯空白的媒体不得把 JSON 键名当正文命中"
+        );
+        assert!(
+            hits("path").is_empty(),
+            "nameless 媒体的 path 键名/值都不能兜底成搜索内容"
+        );
+        assert_eq!(hits(".png"), vec!["m-img"], "只有带真实 name 的图片按扩展名命中");
+        assert!(hits("9a8b7c6d").is_empty(), "nameless 媒体的副本 uuid 不能命中");
+        assert!(hits("8a7b6c5d").is_empty());
+        assert!(hits("7a6b5c4d").is_empty());
+        assert!(hits("feedfacecafe").is_empty(), "nameless 媒体的哈希值不能命中");
+        assert!(hits("beadfacecafe").is_empty());
+        assert!(hits("cafed00d").is_empty());
+        assert!(hits("subtype").is_empty(), "JSON 键名（subtype）不能命中");
+        assert_eq!(
+            hits("LEGACYTOKEN"),
+            vec!["m-legacy"],
+            "非 JSON 的旧版载荷仍按原文匹配（只有这一档才回落原文）"
+        );
+    }
+
 
     /// update_conversation_profile 只更新 name/avatar，不修改 last_msg/last_ts。
     #[test]
@@ -2412,6 +2510,9 @@ mod tests {
         let conn = mem();
         insert_file_outbox(&conn, "t1", "b", None, "/tmp/a.txt", "a.txt", 10).unwrap();
         assert_eq!(list_pending_file_outbox(&conn, "b").unwrap().len(), 1);
+        // 2026-12-18：待投递查询必须把显示名一并带出（线上 FileOffer.name 用原名，不用副本路径 basename）。
+        let rows = list_pending_file_outbox_rows(&conn, "b").unwrap();
+        assert_eq!(rows[0].2, "a.txt", "outbox 待发项必须带用户显示名");
 
         mark_file_outbox_sending(&conn, "t1", 0).unwrap();
         assert!(list_pending_file_outbox(&conn, "b").unwrap().is_empty());

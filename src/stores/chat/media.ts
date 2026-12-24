@@ -27,15 +27,18 @@ export function createMediaModule(ctx: ChatContext) {
     refreshConversations,
   } = ctx.api;
 
-  /** 统一文件发送：后端自动路由（有直连走直连，无直连自动中继）。 */
+  /** 统一文件发送：后端自动路由（有直连走直连，无直连自动中继）。
+   *  `displayName` 是用户可见文件名（粘贴图原名 / 转发原消息名 / 收藏原名 / 重发原名）：
+   *  传入路径可能是 sent/file-<uuid> 托管副本，只按路径取 basename 会把名字换成 uuid。 */
   async function sendFileTo(
     convId: string,
     path: string,
     msgId?: string,
     kindHint?: "file" | "image",
+    displayName?: string,
   ) {
     if (convId.startsWith("group:")) return null;
-    const name = path.split(/[\\/]/).pop() ?? t("common.file");
+    const name = displayName?.trim() || path.split(/[\\/]/).pop() || t("common.file");
     // 乐观投影：点下即出现在底部。真实记录（后端返回前同步 emit 的 `message-received`）
     // 带同一个 `local_id`，到达后原地替换；元数据（size/subtype/sha256）以真实记录为准。
     const localId = crypto.randomUUID();
@@ -57,7 +60,7 @@ export function createMediaModule(ctx: ChatContext) {
     enqueueMessage(optimistic);
     const summaryBefore = captureSummary(convId);
     try {
-      const id = await api.sendFileAuto(convId, path, msgId, localId);
+      const id = await api.sendFileAuto(convId, path, msgId, localId, displayName?.trim() || undefined);
       void refreshTransfers();
       return id;
     } catch (e) {
@@ -75,9 +78,9 @@ export function createMediaModule(ctx: ChatContext) {
    *  本封装只负责触发后端传输；气泡/进度展示已由 `message/MessageFileBubble.vue`
    *  （按成员聚合的 delivery 状态 + 进度条 + 重新获取）与 `GroupFilesPanel.vue`
    *  （面板侧取消/重取，文案走 utils/cancelFeedback 同一份映射）承担。 */
-  async function sendGroupFileTo(groupId: string, path: string, msgId?: string) {
+  async function sendGroupFileTo(groupId: string, path: string, msgId?: string, displayName?: string) {
     try {
-      const id = await api.sendGroupFile(groupId, path, msgId);
+      const id = await api.sendGroupFile(groupId, path, msgId, displayName?.trim() || undefined);
       void refreshTransfers();
       return id;
     } catch (e) {
@@ -87,18 +90,20 @@ export function createMediaModule(ctx: ChatContext) {
   }
 
   /** 粘贴图片发送：data URL → 本地文件 → 文件传输（单聊/群聊复用同一条可靠链路）。
+   *  `displayName` = 原图片文件名（剪贴板带本地文件名时原样保留；没有则后端给人读的回落名，
+   *  不再用 `image-<uuid>` 当文件名）。
    *  发送初始化失败时删除已保存的孤儿图片。 */
-  async function sendImage(convId: string, dataUrl: string) {
-    const { path } = await api.saveOutgoingImage(dataUrl);
+  async function sendImage(convId: string, dataUrl: string, displayName?: string) {
+    const { path, name } = await api.saveOutgoingImage(dataUrl, displayName);
     try {
       if (convId.startsWith("group:")) {
-        // 本机刚生成、刚落盘的图片：没有"被转发的那条消息"，不带 msgId。
-        const id = await api.sendGroupFile(convId.slice(6), path);
+        // 本机刚生成、刚落盘的图片：没有"被转发的那条消息"，不带 msgId；显示名必须显式带上。
+        const id = await api.sendGroupFile(convId.slice(6), path, undefined, name);
         void refreshTransfers();
         return id;
       }
       // 单聊走同一条文件链路 ⇒ 与"发文件"共用乐观投影 / 收回 / 摘要回滚。
-      const id = await sendFileTo(convId, path, undefined, "image");
+      const id = await sendFileTo(convId, path, undefined, "image", name);
       // `sendFileTo` 已在失败时收回投影并给出原因；这里只补"孤儿图片"清理。
       if (id === null) await api.deleteFile(path).catch(() => {});
       return id;

@@ -89,13 +89,23 @@ fn decode_outgoing_image(data_url: &str) -> Result<(&'static str, Vec<u8>), Stri
 pub async fn save_outgoing_image(
     state: State<'_, Arc<AppState>>,
     data_url: String,
+    name: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let (ext, bytes) = decode_outgoing_image(&data_url)?;
-    let name = format!("image-{}.{ext}", Uuid::new_v4());
+    // 磁盘副本仍用 uuid 名（唯一、安全、无需信任原名）；**显示名**另算并随返回交给发送链路。
+    let disk_name = format!("image-{}.{ext}", Uuid::new_v4());
+    let display_name = name
+        .as_deref()
+        .and_then(file::normalize_display_name)
+        .unwrap_or_else(|| friendly_image_name(ext));
+    // 粘贴图原名可能没有扩展名（Chromium 剪贴板位图的 `File.name` 是 `blob`/`screenshot`）：
+    // 用解码后的真实扩展名补上，接收方按名字也能看出图片类型。
+    let display_name = file::normalize_offer_name(&display_name, std::path::Path::new(&disk_name))
+        .unwrap_or(display_name);
     // 自己发出去的图落**托管 sent 目录**：不进 downloads（接收目录，会被保留期清理）、
     // 也不进 cache（会被清缓存删掉）。2026-11-10 用户实报：自己发的图升级后打不开。
     let dir = state.inner().sent_dir.clone();
-    let path = dir.join(&name);
+    let path = dir.join(&disk_name);
     let size = bytes.len() as u64;
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -115,10 +125,79 @@ pub async fn save_outgoing_image(
     .map(|path| {
         serde_json::json!({
             "path": path.to_string_lossy().to_string(),
-            "name": name,
+            "name": display_name,
             "size": size,
         })
     })
+}
+
+/// 剪贴板位图没有本地文件名时的人类可读回落名（`image-20261218-153045.png`）。
+/// 不用 UUID：每次粘贴都长一样、可读、可排序；真实文件名由前端 `name` 传入时优先保留。
+fn friendly_image_name(ext: &str) -> String {
+    let ms = db::now_ms();
+    let stamp = time::OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000))
+        .map(|d| {
+            format!(
+                "{:04}{:02}{:02}-{:02}{:02}{:02}",
+                d.year(),
+                d.month() as u8,
+                d.day(),
+                d.hour(),
+                d.minute(),
+                d.second()
+            )
+        })
+        .unwrap_or_else(|_| ms.to_string());
+    format!("image-{stamp}.{ext}")
+}
+
+/// 消息载荷里的显示文件名（原消息的 `content.name`）；转发/重发时据此保住原名。
+fn message_file_name(s: &AppState, msg_id: &str) -> Option<String> {
+    let content = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::get_message_preview_source(&dbc, msg_id).map(|(_, content)| content)
+    }?;
+    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+    value
+        .get("name")?
+        .as_str()
+        .and_then(file::normalize_display_name)
+}
+
+/// 发送显示名解析的纯函数部分（不碰 DB，便于直接做行为测试）。
+///
+/// 优先级：显式传入（粘贴图原名 / 收藏原名 / 重发原名）高于被转发原消息的
+/// `content.name`，再高于源路径 basename（用户自己选文件；原件路径名就是本地名）。
+/// 无论哪一路，最终都过 `normalize_offer_name`：清洗 + 缺扩展名时按**实际文件**
+/// （`actual_path`）补齐。
+fn resolve_display_name_from(
+    explicit: Option<&str>,
+    forwarded: Option<&str>,
+    source_path: &str,
+    actual_path: &std::path::Path,
+) -> String {
+    let raw = explicit
+        .and_then(file::normalize_display_name)
+        .or_else(|| forwarded.and_then(file::normalize_display_name))
+        .unwrap_or_else(|| {
+            file::normalize_display_name(&file::derive_file_name(source_path))
+                .unwrap_or_else(|| "unnamed".to_string())
+        });
+    file::normalize_offer_name(&raw, actual_path).unwrap_or(raw)
+}
+
+/// 发送显示名解析的唯一出口：`msg_id` 在时回查原消息 `content.name`（前端漏传也保住原名）。
+/// `source_path` 是用户选定/原消息的路径（用于 basename 回落），`actual_path` 是 staging 后
+/// 真正要发/已落盘的文件（用于真实扩展名与类型判定）—— 两者在副本路径下不是同一个。
+fn resolve_send_display_name(
+    s: &AppState,
+    explicit: Option<&str>,
+    msg_id: Option<&str>,
+    source_path: &str,
+    actual_path: &std::path::Path,
+) -> String {
+    let forwarded = msg_id.and_then(|id| message_file_name(s, id));
+    resolve_display_name_from(explicit, forwarded.as_deref(), source_path, actual_path)
 }
 
 /// 发送前把**原件**复制进本机 `sent` 托管目录；消息、台账与补发队列都指向这份副本。
@@ -842,7 +921,7 @@ pub async fn flush_pending_files(state: &Arc<AppState>, peer_id: &str) {
         // 旧写法把 remove 手写在下面那个循环之后，panic 会跳过它 ⇒ 这个 peer
         // 之后的所有文件永远抢不到槽位，界面只停在「发送中 0%」且不报任何错。
         let _gate = PeerSendGuard::new(&st.file_sending, &peer);
-        for (transfer_id, local_path, sticker) in pending {
+        for (transfer_id, local_path, display_name, sticker) in pending {
             if !st.has_link(&peer).await {
                 break;
             }
@@ -917,6 +996,7 @@ pub async fn flush_pending_files(state: &Arc<AppState>, peer_id: &str) {
                 0,
                 0,
                 sticker,
+                Some(display_name.as_str()),
             )
             .await
             {
@@ -1977,6 +2057,8 @@ async fn send_file(
     path: String,
     local_id: Option<String>,
     sticker: bool,
+    display_name: Option<String>,
+    msg_id: Option<&str>,
 ) -> Result<String, String> {
     let s = state.inner();
     // 「和自己聊天」= 收件人就是本机 device_id：走**纯本地**落库（见 `persist_self_file`），
@@ -2011,14 +2093,24 @@ async fn send_file(
             "只能发送普通文件（文件夹和特殊文件发不了）",
         ));
     }
-    let name = file::derive_file_name(&path);
     // 用户 2026-12-09：自己发的文件必须有一份**应用托管副本**，原件被删/被临时目录清掉
     // 之后聊天里仍能打开。台账、消息载荷、补发队列都指向这份副本（见 `stage_outgoing_file`）。
     let staged = stage_outgoing_file(s, &path, sticker).await?;
+    // 显示名在 staging **之后**定：basename 回落仍用用户选定的源路径（`&path`），但
+    // 真实扩展名与实际类型只看 staging 后的文件（`staged.path`）—— staging 会把路径改成
+    // `sent/file-<uuid>.<ext>`，拿副本路径取名会变成 uuid（2026-12-18 用户实报）。
+    let name = resolve_send_display_name(
+        s,
+        display_name.as_deref(),
+        msg_id,
+        &path,
+        &staged.path,
+    );
     let staging_path = staged.path.to_string_lossy().to_string();
     let size = staged.size;
     let transfer_id = Uuid::new_v4().to_string();
-    let subtype = file::classify_file_subtype(&name);
+    // subtype/kind 只信实际文件（扩展名 + 文件头兜底），与用户改名/缺扩展名无关。
+    let subtype = file::classify_file_subtype_of_path(&staged.path);
     // kind 只区分 image / file；subtype 通过 content JSON 保留细分
     let kind = if subtype == "image" { "image" } else { "file" };
     if is_self {
@@ -2039,13 +2131,9 @@ async fn send_file(
     );
     // 注意：不能在持有 db 锁时调用 resolve_nickname（其内部会再次锁 db）。
     let nm = resolve_nickname(s, &friend_id);
-    let preview = if sticker {
-        "[表情]".to_string()
-    } else if kind == "image" {
-        "[图片]".to_string()
-    } else {
-        format!("[文件] {name}")
-    };
+    // 会话摘要走唯一一份 `protocol::preview_text`：与前端 `previewBody` / 搜索 / 通知同口径，
+    // 图片与文件都带显示名，表情仍是 `[表情]`。
+    let preview = crate::protocol::preview_text(&rec.kind, &rec.content);
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = dbc.unchecked_transaction().map_err(|e| {
@@ -2160,13 +2248,8 @@ fn persist_self_file(
     // 名字/头像在拿 db 锁之前取好（`self_display_name` 内部还要锁 db；持锁再取就是赌锁序）。
     let display_name = s.self_display_name();
     let avatar = s.self_avatar();
-    let preview = if sticker {
-        "[表情]".to_string()
-    } else if kind == "image" {
-        "[图片]".to_string()
-    } else {
-        format!("[文件] {name}")
-    };
+    // 与普通发送同一份摘要口径（图片/文件都带名字）。
+    let preview = crate::protocol::preview_text(&rec.kind, &rec.content);
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = dbc.unchecked_transaction().map_err(|e| {
@@ -2260,6 +2343,7 @@ pub async fn send_file_auto(
     path: String,
     msg_id: Option<String>,
     local_id: Option<String>,
+    display_name: Option<String>,
 ) -> Result<String, String> {
     let s = state.inner();
     // `msg_id` 给了 ⇒ 这是"转发一条已有消息"：路径必须归那条消息（SEC-01 同一判据）。
@@ -2267,6 +2351,7 @@ pub async fn send_file_auto(
     //
     // ⚠️ INV-P34：canonicalize 与 `owned_payload_rejection`（要拿 DB 锁）都是重活，
     // 整段进阻塞池 —— 留在 async 命令体里会占住 tokio worker（worker 棘轮实测 31→32）。
+    let forward_msg_id = msg_id.clone();
     if let Some(msg_id) = msg_id {
         let s2 = s.clone();
         let path2 = path.clone();
@@ -2291,7 +2376,16 @@ pub async fn send_file_auto(
             ));
         }
     }
-    send_file(state, friend_id, path, local_id, false).await
+    send_file(
+        state,
+        friend_id,
+        path,
+        local_id,
+        false,
+        display_name,
+        forward_msg_id.as_deref(),
+    )
+    .await
 }
 
 pub(crate) async fn send_file_auto_with_sticker(
@@ -2300,7 +2394,7 @@ pub(crate) async fn send_file_auto_with_sticker(
     path: String,
     local_id: Option<String>,
 ) -> Result<String, String> {
-    send_file(state, friend_id, path, local_id, true).await
+    send_file(state, friend_id, path, local_id, true, None, None).await
 }
 
 /// 传输表快照（10-22 审计 R-18 的一处）：整读进阻塞池。

@@ -824,7 +824,13 @@ fn create_group_file_receive_bubble(
     // 接收气泡：与发送端同一 msg_id（gfile-{transfer_id}），前端据 file-progress
     // 之外的状态事件推进。此处 status=sending，Done 校验通过后转 delivered。
     // 图片文件保持 kind="image"，业务语义不降级。
-    let subtype = file::classify_file_subtype(name);
+    // 类型按**实际落盘路径**判（`downloads/<safe_name>`）：显示名不再驱动分类。
+    let expected_path = state
+        .downloads_dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .join(name);
+    let subtype = file::classify_file_subtype_of_path(&expected_path);
     // 同口径收敛（见单聊 FileOffer 处的说明）
     let kind = if subtype == "image" { "image" } else { "file" };
     let conv_id = format!("group:{group_id}");
@@ -866,7 +872,8 @@ fn create_group_file_receive_bubble(
         // `attempt=None` pre-Offer 与 dispatch 的带轮次 Offer），无条件 touch 会让
         // 同一个群文件把群未读 +2，重试每轮再 +1（标准轴审查 2026-10-21 的回归）。
         // —— 这一点现在由 db 层入口按"本次是否真插入"裁决，调用点不再自己判断。
-        let preview = if sticker { "[表情]".to_string() } else { format!("[群文件] {name}") };
+        // 与单聊/前端搜索同一份摘要口径：图片与文件都带显示名，表情仍是 `[表情]`。
+        let preview = crate::protocol::preview_text(&rec.kind, &rec.content);
         let projection = db::ConversationProjection::Touch {
             kind: "group",
             name: name.to_string(),
@@ -1406,7 +1413,8 @@ async fn handle_group_file_done(
             )
             .unwrap_or(1)
         };
-        let subtype = file::classify_file_subtype(&gf.name);
+        // 完成回填同样只看实际落盘的成品（可能已带 ` (1)`/平台改写），不看显示名。
+        let subtype = file::classify_file_subtype_of_path(&final_path);
         let sticker = db::group_file_is_sticker(
             &state.db.lock().unwrap_or_else(|e| e.into_inner()),
             &transfer_id,

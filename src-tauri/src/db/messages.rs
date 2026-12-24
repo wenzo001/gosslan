@@ -1866,11 +1866,33 @@ pub fn search_history(
     // 静默类（表情回应/撤回）没有可搜正文。
     let unsearchable =
         crate::protocol::sql_kind_list(&["system"], |c| c == crate::protocol::KindClass::Silent);
+    // 2026-12-18：文件/图片消息的载荷是 JSON（`{name,path,size,sha256,...}`），
+    // 搜索口径只认**用户可见的文件名**（`$.name`）：
+    //   · 文件名一定进索引（搜「周报」能命中「季度周报.pdf」）；
+    //   · 不再让 JSON 键名/哈希/本机路径意外命中（以前搜 "name"/"path"/"sha256" 会把所有文件消息捞出来）；
+    //   · **无有效 name 的 JSON 媒体一律索引空串**（`name` 缺失/null/非字符串/纯空白都一样）——
+    //     不能回落 `content`，否则裸 JSON 会把 `"path"`/`"sha256"`/副本 uuid 全变成搜索词；
+    //   · 旧版**非 JSON** 载荷（data URL 等）才回落原文匹配，不把历史消息搜丢。
     let mut stmt = conn.prepare(&format!(
         "SELECT conv_id, msg_id, sender_id, kind, content, ts,
                 COUNT(*) OVER (PARTITION BY conv_id) AS total
          FROM messages
-         WHERE content LIKE ?1 ESCAPE '\\'
+         WHERE (CASE
+                  -- video/audio 是历史遗留 kind，display_kind 会归一成 file，同样按文件名搜。
+                  WHEN kind IN ('file', 'image', 'video', 'audio') THEN
+                    CASE
+                      -- 合法 JSON（对象/数组/标量）都不是旧版 data URL 载荷：只认对象里的文本 name。
+                      WHEN json_valid(content) THEN
+                        CASE
+                          WHEN json_type(content) = 'object'
+                           AND json_type(content, '$.name') = 'text'
+                          THEN trim(json_extract(content, '$.name'))
+                          ELSE ''
+                        END
+                      ELSE content
+                    END
+                  ELSE content
+                END) LIKE ?1 ESCAPE '\\'
            AND kind NOT IN ({unsearchable})
            -- 只搜**还在会话列表里**的会话：删除级联收口之前入库的历史孤儿
            -- （退群/删会话没清干净的消息）不该继续出现在搜索结果里——

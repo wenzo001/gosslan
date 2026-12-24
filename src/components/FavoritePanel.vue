@@ -262,17 +262,16 @@ const filtered = computed(() => {
 /** 收藏里的 content 快照（图片/文件是 `{name,path,size,subtype}` 那段 JSON）。 */
 function metaOf(f: FavoriteEntry): FileMeta | null {
   if (f.kind !== "image" && f.kind !== "file") return null;
-  try {
-    const m = JSON.parse(f.content) as Partial<FileMeta>;
-    return {
-      name: m.name ?? t("common.file"),
-      path: m.path ?? f.media_path ?? "",
-      size: m.size ?? f.media_size,
-      subtype: m.subtype ?? (f.kind === "image" ? "image" : "file"),
-    };
-  } catch {
-    return null;
-  }
+  // 走唯一一份 `parseFileMeta`：名字经过读取侧清洗（控制/bidi/零宽/折叠空白/字节上限），
+  // 类型不对/空名/畸形载荷与消息气泡同口径。收藏清单里的 `f.content` 可能来自对端/旧版本。
+  const m = parseFileMeta(f.content);
+  if (!m) return null;
+  return {
+    name: m.name ?? t("common.file"),
+    path: m.path ?? f.media_path ?? "",
+    size: m.size ?? f.media_size,
+    subtype: m.subtype ?? (f.kind === "image" ? "image" : "file"),
+  };
 }
 
 function displayName(f: FavoriteEntry): string {
@@ -645,8 +644,12 @@ async function doForward(convId: string) {
         app.toast(t("favorite.mediaGone"), "error");
         return;
       }
-      if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), f.media_path);
-      else await chat.sendFileTo(convId, f.media_path);
+      // 收藏副本路径是 `{favoriteId}.{ext}`；显示名必须取 content.name 里的原名。
+      // ⚠️ 不能用 `metaOf(f)?.name`：它在缺 name 时会补成本地化的「文件 / File」，
+      // 那会被当成线上文件名发给对方。只认真实原名；没有就让后端回落到副本 basename。
+      const displayName = parseFileMeta(f.content)?.name;
+      if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), f.media_path, undefined, displayName);
+      else await chat.sendFileTo(convId, f.media_path, undefined, undefined, displayName);
     } else {
       await chat.send(convId, f.content, f.kind);
     }

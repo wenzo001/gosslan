@@ -7,7 +7,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { displayPathFor, parseFileMeta } from "./fileMeta.ts";
+import { displayPathFor, parseFileMeta, sanitizeDisplayName } from "./fileMeta.ts";
 
 test("完整载荷：字段原样取出（含 sha256）", () => {
   assert.deepEqual(
@@ -53,6 +53,30 @@ test("畸形载荷返回 null（与 parseTodo 等解析器同一种约定）", (
 test("旧格式（data URL 正文）不算文件元信息 ⇒ null", () => {
   // 开发阶段遗留的 image 消息正文可能是 data URL，那不是 JSON
   assert.equal(parseFileMeta("data:image/png;base64,AAAA"), null);
+});
+
+test("显示名读取侧收口：控制/bidi/零宽/折叠空白/按 UTF-8 字节截断并保住扩展名", () => {
+  assert.equal(sanitizeDisplayName("  报告\t\n 2026   终稿 .pdf "), "报告 2026 终稿 .pdf");
+  assert.equal(sanitizeDisplayName("报告\u202Etxt\u200B.exe\uFEFF"), "报告txt.exe");
+  assert.equal(sanitizeDisplayName("a\u200Db\u2066c\u2069.png"), "abc.png");
+  assert.equal(sanitizeDisplayName("a\tb\nc.png"), "a b c.png", "换行/tab 折叠成空格而不是删掉");
+  assert.equal(sanitizeDisplayName("../x/y\u202E.png"), "y.png", "只取最后一段");
+  assert.equal(sanitizeDisplayName("\u200B\u202E   "), "", "只剩不可见字符 ⇒ 空名");
+  assert.equal(sanitizeDisplayName(".."), "");
+  const long = `${"名".repeat(300)}.pdf`;
+  const out = sanitizeDisplayName(long);
+  assert.ok(Buffer.byteLength(out, "utf8") <= 180, `按字节截断：${Buffer.byteLength(out, "utf8")} bytes`);
+  assert.ok(out.endsWith(".pdf"), "截断要保住扩展名");
+});
+
+test("parseFileMeta 对接收/旧库里的恶意名同样清洗（不能假设发送端洗过）", () => {
+  const meta = parseFileMeta(JSON.stringify({ name: "季度\u202E周报\u200B.png", path: "/x" }));
+  assert.equal(meta?.name, "季度周报.png");
+  const blank = parseFileMeta(JSON.stringify({ name: "\u200B\u202E ", path: "/x" }));
+  assert.equal(blank?.name, undefined, "只剩不可见字符的名字视为「没有名字」，由调用方回落");
+  const long = parseFileMeta(JSON.stringify({ name: `${"长".repeat(250)}.png` }));
+  assert.ok(Buffer.byteLength(long?.name ?? "", "utf8") <= 180);
+  assert.ok((long?.name ?? "").endsWith(".png"));
 });
 
 

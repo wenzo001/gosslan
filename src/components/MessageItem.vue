@@ -1682,11 +1682,13 @@ async function retrySend() {
   // "有名字没有字节"的一张图，而本机这条还转成绿色（假成功）。
   const path = fileMeta.value?.path;
   if (!path) return;
+  // 重发沿用原消息的显示文件名：`path` 往往是 sent/file-<uuid> 副本，不能拿它当名字。
+  const displayName = fileMeta.value?.name;
   try {
     if (channel === "group-file") {
-      await chat.sendGroupFileTo(msg.conv_id.replace(/^group:/, ""), path);
+      await chat.sendGroupFileTo(msg.conv_id.replace(/^group:/, ""), path, undefined, displayName);
     } else {
-      await chat.sendFileTo(msg.conv_id, path);
+      await chat.sendFileTo(msg.conv_id, path, undefined, undefined, displayName);
     }
     // 这两条命令自己负责 toast（成功会由后端 emit 出新的气泡与进度；
     // 与文本族不同，文件的一次重试是**新的一次传输**，所以旧那条失败行留在原地是事实，

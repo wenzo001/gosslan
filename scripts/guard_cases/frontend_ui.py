@@ -852,8 +852,10 @@ CASES: list[Case] = [
         "     这条钉的是那张表本身，不是接线 —— 上一条钉的是「谁调它」，两条各守一侧。"
         "     2026-11-04 标签改走 t() 后，锚点跟着新形状走（注入 = 把 image 档改名，使它落进 default）。",
         file=ROOT / "src" / "utils" / "messages.ts",
-        injections=[('    case "image":\n      return isStickerMeta(parseFileMeta(content)) ? t(PREVIEW_LABEL_KEYS.sticker) : t(PREVIEW_LABEL_KEYS.image);',
-                     '    case "image_unused":\n      return isStickerMeta(parseFileMeta(content)) ? t(PREVIEW_LABEL_KEYS.sticker) : t(PREVIEW_LABEL_KEYS.image);')],
+        # 2026-12-18：image 档改为带显示名的多行块（`[图片] 名字`）后，锚点跟着新形状走
+        # （注入 = 把 image 档改名，使它落进 default；有 name 的图片摘要会当场露出 JSON/原文）。
+        injections=[('    case "image": {\n      // 同上：`meta.name` 是清洗后的显示名，旧行/对端写坏的字符不会进入摘要。\n      const meta = parseFileMeta(content);',
+                     '    case "image_unused": {\n      // 同上：`meta.name` 是清洗后的显示名，旧行/对端写坏的字符不会进入摘要。\n      const meta = parseFileMeta(content);')],
         cmd=node_test("src/utils/messages.test.ts"),
         cwd=ROOT,
         expect_fail_hint="的预览里出现了载荷原文",
@@ -1124,11 +1126,12 @@ CASES: list[Case] = [
         why="后端 owned_payload_rejection 只在**给了 msg_id** 时才要求「这条路径归这条消息」，"
         "     不给就按「用户自己挑的文件」放行 —— 所以漏传不会报错，只会让两条入口一宽一严"
         "     （2026-10-29 审计 DUP-02 的残留：单条一直传、批量那条没传）。"
-        "     注入 = 把 group 那一支的第三个实参摘掉（函数与判据都还在，看代码看不出问题）。",
+        "     注入 = 把 group 那一支的 msg_id 实参摘掉、保留 displayName"
+        "     （文件发送照常，越权闸却只装在一半入口上，看代码看不出问题）。",
         file=ROOT / "src" / "components" / "ChatWindow.vue",
         injections=[(
-            """    if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), path, m.msg_id);""",
-            """    if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), path);""",
+            """    if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), path, m.msg_id, displayName);""",
+            """    if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), path, displayName);""",
         )],
         cmd=["node", "--test", "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
              "src/utils/messageKinds.test.ts"],

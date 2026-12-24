@@ -83,9 +83,11 @@ async fn handle_relay_file_offer(
     if from == state.device_id || total_chunks == 0 || size > i64::MAX as u64 {
         return;
     }
-    if file::safe_file_name(&name).is_none() {
+    // 接收名来自对端：直接换成 safe_file_name 的清洗结果（去控制/双向/零宽、折叠空白、
+    // 按 UTF-8 字节截断并保住扩展名），后续落盘/台账/气泡都只用这份名字。
+    let Some(name) = file::safe_file_name(&name) else {
         return;
-    }
+    };
     let is_friend = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
         db::get_friend(&dbc, &from).is_some()
@@ -742,7 +744,8 @@ async fn handle_relay_chunk(
                 ) {
                     crate::logging::log_write_failure(&state.logger, "record_local", e);
                 }
-                let subtype = file::classify_file_subtype(&name);
+                // 类型只看实际落盘的成品路径（`path_str`），不看显示名。
+                let subtype = file::classify_file_subtype_of_path(std::path::Path::new(&path_str));
                 let sticker = db::transfer_is_sticker(&dbc, &transfer_id).unwrap_or(false);
                 let mut content = serde_json::json!({
                     "name": name.clone(),
@@ -782,7 +785,8 @@ async fn handle_relay_chunk(
                     kind: "single",
                     name: nm.clone(),
                     avatar: None,
-                    preview: format!("[文件] {name}"),
+                    // 与发送侧/前端搜索同一份摘要口径：图片与文件都带显示名。
+                    preview: crate::protocol::preview_text(&rec.kind, &rec.content),
                     unread_inc: 1,
                 };
                 if let Err(e) = db::persist_message_and_project(&dbc, &rec, &projection) {

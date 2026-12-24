@@ -207,18 +207,12 @@ pub async fn send_file_from_path_at(
     from_seq: u32,
     from_bytes: u64,
 ) -> Result<(), SendFileError> {
-    send_file_from_path_at_with_sticker(
-        state,
-        peer_id,
-        transfer_id,
-        path,
-        from_seq,
-        from_bytes,
-        false,
-    )
-    .await
+    send_file_from_path_at_with_sticker(state, peer_id, transfer_id, path, from_seq, from_bytes, false, None).await
 }
 
+/// `display_name`：用户可见文件名（线上 `FileOffer.name`）。缺省才回落到 path 的 basename ——
+/// 托管副本路径是 `file-<uuid>.<ext>`，不能再拿它当名字（2026-12-18 用户实报名字变 uuid）。
+#[allow(clippy::too_many_arguments)]
 pub async fn send_file_from_path_at_with_sticker(
     state: &Arc<AppState>,
     peer_id: &str,
@@ -227,6 +221,7 @@ pub async fn send_file_from_path_at_with_sticker(
     from_seq: u32,
     from_bytes: u64,
     sticker: bool,
+    display_name: Option<&str>,
 ) -> Result<(), SendFileError> {
     send_file_from_path_at_inner(
         state,
@@ -236,6 +231,7 @@ pub async fn send_file_from_path_at_with_sticker(
         from_seq,
         from_bytes,
         sticker,
+        display_name.map(str::to_string),
         None,
         None,
     )
@@ -259,6 +255,7 @@ pub async fn send_file_from_path_for_archive(
         0,
         0,
         false,
+        None,
         Some(archive_name),
         Some(event_id),
     )
@@ -274,14 +271,15 @@ async fn send_file_from_path_at_inner(
     from_seq: u32,
     from_bytes: u64,
     sticker: bool,
+    display_name: Option<String>,
     archive_name: Option<String>,
     share_event_id: Option<String>,
 ) -> Result<(), SendFileError> {
-    let name = archive_name.unwrap_or_else(|| {
-        path.file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "unnamed".to_string())
-    });
+    // 显示名优先级（与代码一致）：共享归档名 > 显式用户原名 > path basename（兼容旧调用）。
+    // 归档路径只传 `archive_name`、普通发送只传 `display_name`，两者不会同时出现。
+    let name = archive_name
+        .or_else(|| display_name.and_then(|n| normalize_offer_name(&n, &path)))
+        .unwrap_or_else(|| derive_file_name(&path.to_string_lossy()));
     // 续传偏移超界（陈旧台账 / 文件被截断）⇒ 归零整份重发，否则 seek 超界 + 接收端
     // resume_receive 的 `from_bytes > size` 拒绝 ⇒ 两头卡死（2026-11-19 真机）。
     // 先用原始 size 夹一次；准备快照后再夹一次（快照 size 才是真正发出去的 size）。

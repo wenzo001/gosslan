@@ -690,19 +690,23 @@ export const api = {
   /** `msgId`：转发场景传「被转发的那条消息」，后端据此要求路径归属这条消息（SEC-01）；
    *  用户自己挑文件发送时不传。
    *  `localId`：乐观投影的持久本地身份；后端把它落到真实行的 `local_id`，
-   *  真实记录（`message-received`）到达时前端据此原地替换 `tmp-*`。 */
-  sendFileAuto: (friendId: string, path: string, msgId?: string, localId?: string) =>
+   *  真实记录（`message-received`）到达时前端据此原地替换 `tmp-*`。
+   *  `displayName`：用户可见文件名；路径可能是 `sent/file-<uuid>` 托管副本或收藏副本
+   *  （2026-12-18），传原名才能让发送方、接收方、群文件面板看到同一个名字。 */
+  sendFileAuto: (friendId: string, path: string, msgId?: string, localId?: string, displayName?: string) =>
     invoke<string>("send_file_auto", {
       friendId,
       path: pathArg(path, "send_file_auto.path"),
       msgId,
       localId,
+      displayName: displayName ?? null,
     }),
-  sendGroupFile: (groupId: string, path: string, msgId?: string) =>
+  sendGroupFile: (groupId: string, path: string, msgId?: string, displayName?: string) =>
     invoke<string>("send_group_file", {
       groupId,
       path: pathArg(path, "send_group_file.path"),
       msgId,
+      displayName: displayName ?? null,
     }),
   listCustomStickers: () => invoke<StickerEntry[]>("list_custom_stickers"),
   readStickerPreview: (id: string, thumb: boolean, maxBytes = 15 * 1024 * 1024) =>
@@ -719,8 +723,11 @@ export const api = {
     invoke<string>("forward_custom_sticker", { convId, msgId }),
   forwardFavoriteSticker: (convId: string, favoriteId: string) =>
     invoke<string>("forward_favorite_sticker", { convId, favoriteId }),
-  saveOutgoingImage: (dataUrl: string) =>
-    invoke<{ path: string; name: string; size: number }>("save_outgoing_image", { dataUrl }),
+  saveOutgoingImage: (dataUrl: string, name?: string) =>
+    invoke<{ path: string; name: string; size: number }>("save_outgoing_image", {
+      dataUrl,
+      name: name ?? null,
+    }),
   deleteFile: (path: string) =>
     invoke<void>("delete_file", { path: pathArg(path, "delete_file.path") }),
   /** 用系统默认应用打开本地文件：macOS 走 NSWorkspace（沙盒下 /usr/bin/open 被拦），

@@ -367,9 +367,214 @@ pub(crate) fn derive_file_name(raw_path: &str) -> String {
     name
 }
 
-/// 未用 MIME 魔数嗅探的原因：那要么需要给 FileOffer/RelayFileOffer 加 kind 字段
-/// （违反「不修改文件传输协议」），要么两端各自读字节嗅探（引入 sender/receiver 分歧）。
-/// 任务给出的图片/代码清单本身即扩展名，扩展名判定已足够保守且确定。
+/// 显示名 / 接收名的 UTF-8 字节上限（ext4 与 APFS 单个文件名上限都是 255 字节）。
+///
+/// 180 字节留足同名 ` (1)` 后缀与平台改写的余量；同时任何 UTF-8 名称的 UTF-16 单元数
+/// 不会超过字节数，因此也低于 Windows 的 255 UTF-16 上限。**按字节而不是字符**截断：
+/// 180 个汉字在 ext4/APFS 上是 540 字节，`open`/`rename` 会直接 `ENAMETOOLONG`。
+pub(crate) const MAX_DISPLAY_NAME_BYTES: usize = 180;
+
+/// 不占显示宽度、却能让界面看起来是另一个名字的格式字符：bidi 覆盖/隔离、零宽连接符、
+/// 软连字符、BOM 等。控制字符由 `char::is_control()` 另行剔除。
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// 把已清洗的名称按 UTF-8 **字节**截到 `MAX_DISPLAY_NAME_BYTES`，尽量保住扩展名。
+fn truncate_display_name(name: &str) -> String {
+    if name.len() <= MAX_DISPLAY_NAME_BYTES {
+        return name.to_string();
+    }
+    // 扩展名最多 24 字节（含点）：`报告.pdf` 的 `.pdf` 必须留下（分类/打开都靠它）。
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 24)
+        .map(|e| format!(".{e}"));
+    let (stem_full, ext_suffix) = match ext.as_deref() {
+        Some(suffix) if suffix.len() < name.len() => (&name[..name.len() - suffix.len()], suffix),
+        _ => (name, ""),
+    };
+    let mut budget = MAX_DISPLAY_NAME_BYTES.saturating_sub(ext_suffix.len());
+    let mut stem = String::new();
+    for c in stem_full.chars() {
+        if c.len_utf8() > budget {
+            break;
+        }
+        budget -= c.len_utf8();
+        stem.push(c);
+    }
+    let stem = stem.trim_end();
+    if stem.is_empty() {
+        // 理论上到不了（扩展名已限长、预算至少 156 字节）；兜底只按字节截，不拼半截扩展名。
+        let mut out = String::new();
+        let mut left = MAX_DISPLAY_NAME_BYTES;
+        for c in name.chars() {
+            if c.len_utf8() > left {
+                break;
+            }
+            left -= c.len_utf8();
+            out.push(c);
+        }
+        return out.trim_end().to_string();
+    }
+    format!("{stem}{ext_suffix}")
+}
+
+/// 用户可见文件名的**唯一规范化出口**（发送名、接收落盘名、读库展示名共用）。
+///
+/// 2026-12-18 用户实报：发出去的文件/图片名字变成 `file-<uuid>.pdf` / `image-<uuid>.png`。
+/// 托管副本为了唯一与安全必须用 uuid 落盘，但**显示名 / 线上 FileOffer.name 不能跟着路径走** ——
+/// 统一在这里收口：保留用户原本的可读名（中文、空格、括号都不动），只做安全边界：
+///   · 只取最后一段（前端可能误传完整路径；也能挡住 `/` `\` 穿越）；
+///   · 去掉控制字符、NUL 与不可见格式字符（bidi 覆盖/零宽/BOM 等）；
+///   · 所有空白（换行/tab/全角空白/连续空格）折叠成一个半角空格，首尾 trim；
+///     空串 / `.` / `..` 视为无效（返回 None 让调用方回落）；
+///   · 超长按 **UTF-8 字节**截断（不是字符，避免 ext4/APFS 落盘 `ENAMETOOLONG`），
+///     并尽量保住扩展名（分类/打开都靠它）。
+///
+/// ⚠️ 接收侧、读库侧（`protocol::media_file_name` / 前端 `parseFileMeta`）都必须再过一遍：
+/// 旧版本/恶意对端发来的名字不能假设已经在发送端洗过。
+pub(crate) fn normalize_display_name(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut cleaned = String::with_capacity(base.len());
+    let mut pending_space = false;
+    for c in base.chars() {
+        // ⚠️ 空白判定必须排在 `is_control()` 之前：`\n`/`\t`/`\r` 也是 Cc 控制字符，
+        // 先按控制符 continue 会把它们直接删掉而不是折叠成空格（"a\nb" → "ab"）。
+        if c.is_whitespace() {
+            // 前导空白直接丢；中间连续空白只记一位；尾随空白永不落进结果。
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if c.is_control() || is_invisible_format_char(c) {
+            continue;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(c);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+    Some(truncate_display_name(trimmed))
+}
+
+/// 显示名是否自带一个“像扩展名”的后缀：1–10 个字符、且不全是数字
+/// （`报告 v1.2` 的 `.2` 是版本号，不当扩展名）。
+fn display_name_has_extension(name: &str) -> bool {
+    match Path::new(name).extension().and_then(|e| e.to_str()) {
+        Some(e) if !e.is_empty() && e.chars().count() <= 10 => {
+            !e.chars().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// 显示名的完整收口：规范化 + **显式名缺扩展名时按实际文件补齐**。
+///
+/// 例：粘贴图的 `File.name` 是 `blob`/`screenshot`，实际落盘是 `image-<uuid>.png` ⇒
+/// 显示名变成 `blob.png`/`screenshot.png`；`报告 v1.2`（`.2` 是版本号不是扩展名）发的是 PDF ⇒
+/// `报告 v1.2.pdf`。已有扩展名（`.jpg`、`.rs`、`.pdf`、`.tar.gz` 的 `.gz`）原样保留 ——
+/// 用户可能故意给文件改了名，真正类型判定另走 `classify_file_subtype_of_path`，与显示名无关。
+pub(crate) fn normalize_offer_name(raw: &str, actual_path: &Path) -> Option<String> {
+    let base = normalize_display_name(raw)?;
+    if display_name_has_extension(&base) {
+        return Some(base);
+    }
+    let actual_ext = actual_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()));
+    let Some(ext) = actual_ext else {
+        return Some(base);
+    };
+    normalize_display_name(&format!("{base}.{ext}"))
+}
+
+/// 文件头魔法数兜底：扩展名缺失/不可信时，只读前 32 字节判断它是不是常见图片。
+/// 解析器/解码器认的格式在别的模块，这里只做字节级 `image` 判定。
+fn file_head_looks_like_image(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 32];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    let b = &head[..n];
+    if b.len() >= 8 && b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return true;
+    }
+    if b.len() >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff {
+        return true;
+    }
+    if b.len() >= 6 && (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")) {
+        return true;
+    }
+    if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        return true;
+    }
+    if b.len() >= 14 && b.starts_with(b"BM") && &b[6..10] == b"\0\0\0\0" {
+        return true;
+    }
+    if b.len() >= 4 && (&b[..4] == b"II*\0" || &b[..4] == b"MM\0*") {
+        return true;
+    }
+    if b.len() >= 12
+        && &b[4..8] == b"ftyp"
+        && matches!(
+            &b[8..12],
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"avif" | b"avis"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// 附件 `subtype` / `kind` 的判定入口：**只看实际文件（staged 副本 / 已落盘成品）**，
+/// 不看显示名。显示名可能被用户改名、缺扩展名或与实际内容不一致；拿它判类型会把
+/// 扩展名缺省的粘贴图判成普通文件，或让改名后的文件走错渲染分支。
+///
+/// 先按真实路径扩展名分类；扩展名给不出结论时嗅探文件头（常见图片格式）。接收端
+/// 旧客户端发来无扩展名的图片同样能落到 `image`。
+pub(crate) fn classify_file_subtype_of_path(path: &Path) -> &'static str {
+    let by_ext = classify_file_subtype(&path.to_string_lossy());
+    if by_ext != "file" {
+        return by_ext;
+    }
+    if file_head_looks_like_image(path) {
+        "image"
+    } else {
+        "file"
+    }
+}
+
+/// 纯扩展名分类。线上/落盘的实际类型判定走 `classify_file_subtype_of_path`：先按真实
+/// 文件扩展名，扩展名给不出结论时再嗅探图片文件头 —— 两端调用同一份实现，不往
+/// FileOffer/RelayFileOffer 增加 kind 字段（不改文件传输协议）。
 ///
 /// ⚠️ `md`（Markdown）是**文档**而非代码，刻意排除在 `code` 之外——若把 .md 归为 code，
 /// 接收端会按「代码附件」渲染成代码预览块而非文件卡片（用户明确反馈：复制 md 文件发送
@@ -553,13 +758,14 @@ pub(crate) fn unique_path(dir: &Path, name: &str) -> PathBuf {
 /// 平台差异对用户无感的含义是：同一个文件，两个平台都收得下来。
 /// 穿越类的问题（`/` `\` `..` NUL）仍然**拒绝**，那不是平台差异，是安全问题。
 pub(crate) fn safe_file_name(name: &str) -> Option<String> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('\0') {
-        return None;
-    }
+    // 穿越类仍然**拒绝**（而不是悄悄改写成 basename）：对端发 `../x` 是攻击信号。
     if name.contains('/') || name.contains('\\') {
         return None;
     }
-    crate::private_fs::rewrite_for_local_platform(name)
+    // 接收名与显示名同一份清洗：去控制/双向/零宽字符、折叠空白、按 UTF-8 字节截断并保住
+    // 扩展名 —— 旧版/恶意对端直接发 200 个汉字或带 bidi 覆盖的名字，不能等到写盘/展示才炸。
+    let normalized = normalize_display_name(name)?;
+    crate::private_fs::rewrite_for_local_platform(&normalized)
 }
 
 /// `transfer_id` 同样来自远端协议，而且**会被直接拼进落盘路径**（`{transfer_id}.part`）——

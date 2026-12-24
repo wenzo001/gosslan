@@ -433,7 +433,7 @@ async fn send_sticker_path(
     let is_group = conv_id.starts_with("group:");
     let result = if is_group {
         let group_id = conv_id.strip_prefix("group:").unwrap_or(&conv_id);
-        crate::commands::send_group_file_impl(state, group_id.to_string(), path, None, None, None, true).await
+        crate::commands::send_group_file_impl(state, group_id.to_string(), path, None, None, None, None, true).await
     } else {
         crate::commands::send_file_auto_with_sticker(state, conv_id, path, None).await
     };

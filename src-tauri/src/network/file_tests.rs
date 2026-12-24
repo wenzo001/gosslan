@@ -413,6 +413,40 @@ mod tests {
         assert_eq!(safe_file_name("report.txt").as_deref(), Some("report.txt"));
     }
 
+    /// 接收名来自对端：控制符/bidi/零宽/换行/超长要在 `safe_file_name` 这一道就收口，
+    /// 不能等写盘（ext4/APFS 255 字节 ⇒ `ENAMETOOLONG`）或界面展示才出问题。
+    #[test]
+    fn safe_file_name_sanitizes_received_names_and_bounds_utf8_bytes() {
+        assert_eq!(
+            safe_file_name("报告\u{202E}txt\u{200B}.pdf").as_deref(),
+            Some("报告txt.pdf"),
+            "bidi 覆盖 + 零宽空格不得进入落盘名/显示名"
+        );
+        assert_eq!(
+            safe_file_name("a\tb\nc.png").as_deref(),
+            Some("a b c.png"),
+            "换行/tab/连续空白折叠成一个空格"
+        );
+        assert_eq!(
+            safe_file_name("\u{200B}\u{202E}   "),
+            None,
+            "只剩不可见字符/空白 ⇒ 视为非法，不落一个空名"
+        );
+        let long = format!("{}.pdf", "名".repeat(200));
+        let safe = safe_file_name(&long).unwrap();
+        assert!(
+            safe.len() <= 180,
+            "接收名必须按 UTF-8 字节截断（不是字符）：实际 {} 字节",
+            safe.len()
+        );
+        assert!(safe.ends_with(".pdf"), "截断要保住扩展名：{safe}");
+        assert_eq!(
+            safe_file_name("  报告  终稿 .pdf  ").as_deref(),
+            Some("报告 终稿 .pdf"),
+            "首尾 trim、内部连续空白折叠"
+        );
+    }
+
     #[test]
     fn derive_file_name_normal() {
         // 正常路径有扩展名 → 直接取

@@ -286,10 +286,14 @@ pub async fn send_group_file(
     scope: Option<String>,
     todo_id: Option<String>,
     msg_id: Option<String>,
+    display_name: Option<String>,
 ) -> Result<String, String> {
-    send_group_file_impl(state, group_id, path, scope, todo_id, msg_id, false).await
+    send_group_file_impl(state, group_id, path, scope, todo_id, msg_id, display_name, false).await
 }
 
+/// 入参是群文件消息的全部字段（含显示名）+ sticker 开关；与其它同形入口一样直传，
+/// 不为凑参数上限造一个只用一次的包装结构体。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_group_file_impl(
     state: State<'_, Arc<AppState>>,
     group_id: String,
@@ -297,6 +301,7 @@ pub(crate) async fn send_group_file_impl(
     scope: Option<String>,
     todo_id: Option<String>,
     msg_id: Option<String>,
+    display_name: Option<String>,
     sticker: bool,
 ) -> Result<String, String> {
     let s = state.inner();
@@ -334,11 +339,13 @@ pub(crate) async fn send_group_file_impl(
             "只能发送普通文件",
         ));
     }
-    let name = file::derive_file_name(&path);
     // 与单聊同一条口径（用户 2026-12-09）：群文件/待办图片/转发也都先落到 `sent`，
     // 原件被删后发送方仍能打开；后续的 sha / 台账 / 投递一律用这份副本。
     let staged = stage_outgoing_file(s, &path, sticker).await?;
     let p = staged.path.clone();
+    // 显示名里 basename 回落用用户选定的源路径，但真实扩展名/类型只看 staging 后的 `p`：
+    // 副本名是 `file-<uuid>.<ext>`，不能拿它当群文件/消息名（2026-12-18 用户实报）。
+    let name = resolve_send_display_name(s, display_name.as_deref(), msg_id.as_deref(), &path, &p);
     let path = p.to_string_lossy().to_string();
     let size = staged.size;
     // 文件级 SHA-256：256KB 分块流式计算放阻塞线程池（不整读内存、不卡 async runtime）
@@ -460,10 +467,10 @@ pub(crate) async fn send_group_file_impl(
 
     // 发送者本地气泡先落库：无论成员当前是否在线，用户看到的都是「发送中/待投递」，
     // 而不是一个报错后又偷偷排队的隐藏任务。
-    // 图片文件保持 kind="image"，预览摘要为 [图片]，其余走 kind="file"。
+    // 图片文件保持 kind="image"；subtype/kind 由实际文件（`p`）决定，不看显示名。
     // `scope == "todo"` 时跳过：待办图片是任务的一部分，不该在聊天时间线里另起一条文件消息。
     if scope != "todo" {
-        let subtype = file::classify_file_subtype(&name);
+        let subtype = file::classify_file_subtype_of_path(&p);
         let kind = if subtype == "image" { "image" } else { "file" };
         let content = {
             let mut c = serde_json::json!({ "name": name, "path": path, "size": size, "sha256": sha256, "subtype": subtype, "sticker": sticker });
@@ -496,13 +503,8 @@ pub(crate) async fn send_group_file_impl(
             let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
             // 落库 + 会话投影 **同一事务**（F4）。
             // 落库失败必须留痕（审计 2026-10-16）：公告卡片没落库而日志无痕 ⇒ 用户只看见"发不出去/没公告"。
-            let preview = if sticker {
-                "[表情]".to_string()
-            } else if kind == "image" {
-                "[图片]".to_string()
-            } else {
-                format!("[群文件] {name}")
-            };
+            // 与单聊/接收/前端搜索同一份摘要口径（`preview_text`）：图片与文件都带显示名。
+            let preview = crate::protocol::preview_text(&rec.kind, &rec.content);
             // INV-EXCEPTION: INV-P36 — 这里折成空群名是安全的：下游 `db/conversations.rs` 对
             // `kind=='group'` 先从 `groups` 表查真名，UPDATE 分支再用 `CASE WHEN` 保住原会话名
             // ⇒ 这一次折叠写不坏会话行（逐行复读确认，理由登记在 `docs/protocol-invariants.md`）。
@@ -633,6 +635,7 @@ pub async fn send_todo_image(
         Some("todo".to_string()),
         Some(todo_id),
         // 待办图片是本机生成的落盘文件，不是转发 —— 无消息可认领。
+        None,
         None,
     )
     .await

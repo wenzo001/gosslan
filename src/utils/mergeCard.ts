@@ -75,12 +75,10 @@ export function mergeSummary(content: string): string {
  * 解析不出名字（畸形载荷 / 老版本载荷 / 旧格式 dataURL）就退回纯类型。
  */
 function mediaLine(prefix: string, content: string): string {
-  try {
-    const name = (JSON.parse(content) as { name?: unknown }).name;
-    if (typeof name === "string" && name.trim()) return `${prefix} ${name.trim()}`;
-  } catch {
-    /* 解析不出就只给类型 */
-  }
+  // 走唯一一份 `parseFileMeta`：名字经过读取侧清洗（控制/bidi/零宽/折叠空白/字节上限），
+  // 解析不出名字（畸形/旧 dataURL/无 name）就只给类型。
+  const name = parseFileMeta(content)?.name;
+  if (name) return `${prefix} ${name}`;
   return prefix;
 }
 
@@ -133,12 +131,8 @@ function mediaSafeContent(m: MessageRecord): string {
 
 /** 媒体条目的文件名（卡片详情用它给出可读行；拉取时也要带给对端）。 */
 export function mediaName(item: MergedItem): string {
-  try {
-    const name = (JSON.parse(item.content) as { name?: unknown }).name;
-    return typeof name === "string" ? name : "";
-  } catch {
-    return "";
-  }
+  // 读取侧清洗：卡片可能来自旧版本/对端，名字里的控制符、bidi、零宽、超长都不能上屏。
+  return parseFileMeta(item.content)?.name ?? "";
 }
 
 /** 媒体条目的内容指纹（= cid）。读侧按它取本机字节 / 向卡片发送者发起拉取；旧载荷没有则返回空。 */

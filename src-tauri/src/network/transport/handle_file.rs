@@ -719,6 +719,10 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                     }
                 }
                 Ok(Some((name, size, path, sender_id))) => {
+                    // 接收名来自对端：即使上游 `safe_file_name` 已清洗，读库/展示边界再收一次
+                    // （旧行/其他入口进来的名字不能假设已经洗过）。
+                    let name = file::normalize_display_name(&name)
+                        .unwrap_or_else(|| "unnamed".to_string());
                     if crate::network::file::share_archive::complete_archive_receive(
                         state,
                         &transfer_id,
@@ -754,7 +758,8 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                     let nm = resolve_nickname(state, &sender_id);
                     let rec = {
                         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                        let subtype = file::classify_file_subtype(&name);
+                        // 类型只看实际落盘的成品路径（扩展名 + 文件头兜底），不看显示名。
+                        let subtype = file::classify_file_subtype_of_path(&path);
                         let sticker = db::transfer_is_sticker(&dbc, &transfer_id).unwrap_or(false);
                         // 与发送端同口径（`commands::send_file`，4.22.1 起；现为 send_file_auto 的私有实现）：kind 只区分
                         // image|file，细分留 content.subtype —— 接收端不再按文件名
@@ -802,13 +807,8 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                         if !refold {
                             // 落库 + 会话投影 **同一事务**（F4）。
                             // 落库失败必须留痕（审计 2026-10-16）：吞掉后界面没这张文件卡、日志无痕。
-                            let preview = if sticker {
-                                "[表情]".to_string()
-                            } else if kind == "image" {
-                                "[图片]".to_string()
-                            } else {
-                                format!("[文件] {name}")
-                            };
+                            // 与发送侧/前端搜索同一份摘要口径：图片与文件都带显示名。
+                            let preview = crate::protocol::preview_text(&rec.kind, &rec.content);
                             let projection = db::ConversationProjection::Touch {
                                 kind: "single",
                                 name: nm.clone(),

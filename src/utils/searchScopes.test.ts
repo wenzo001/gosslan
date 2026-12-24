@@ -424,6 +424,27 @@ test("全局搜索：任务分区有图标标题、点命中走 open-conversatio
   }
 });
 
+test("收藏搜索：文件/图片按载荷里的原始文件名入索引与展示，不用副本路径 uuid", () => {
+  assert.match(
+    registrySrc,
+    /parseFileMeta\(f\.content\)\?\.name/,
+    "收藏的文件/图片命中必须从 content.name 取用户原名作为索引与标题",
+  );
+  assert.match(registrySrc, /title: fileName \|\| body/, "命中标题必须直接显示原文件名，而不是「[文件]」标签");
+  assert.doesNotMatch(
+    registrySrc,
+    /f\.media_path\?*\s*\.split|f\.media_path \? .*split/,
+    "不许拿收藏副本路径（{收藏id}.{ext}）的 basename 当文件名/索引",
+  );
+  // 反例自证：回到拿 media_path basename 当文件名时必须被抓住。
+  const broken = registrySrc.replace(
+    /parseFileMeta\(f\.content\)\?\.name/,
+    "(f.media_path ? (f.media_path.split(/[\\\\/]/).pop() ?? '') : '')",
+  );
+  assert.notEqual(broken, registrySrc, "反例锚点没命中：favorites provider 取名字的方式变了");
+  assert.doesNotMatch(broken, /parseFileMeta\(f\.content\)\?\.name/, "反例自证：换回副本路径后判据仍绿 ⇒ 空转");
+});
+
 test("反例自证：把任务分区从注册表摘掉，面板那条判据必须红", () => {
   const noTodoScope = dialogSrc.replace('hitsOfScope(globalHits.value, "todos")', "todoHitsRaw");
   assert.notEqual(noTodoScope, dialogSrc, "反例自证：todos 的 hitsOfScope 没被替换到，锚点已漂");

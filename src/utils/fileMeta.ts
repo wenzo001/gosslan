@@ -20,6 +20,86 @@ export function isStickerMeta(meta: Partial<FileMeta> | null | undefined): boole
   return meta?.sticker === true;
 }
 
+/** 显示名 / 接收名的 UTF-8 字节上限：与 Rust `MAX_DISPLAY_NAME_BYTES` 同值，低于 ext4/APFS 的 255。 */
+const MAX_DISPLAY_NAME_BYTES = 180;
+/** 控制字符（C0/C1）、bidi 覆盖/隔离、零宽连接符、BOM、软连字符等不可见格式字符。 */
+const INVISIBLE_CHAR_RE =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]|[\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0001}\u{E0020}-\u{E007F}]/u;
+
+function utf8ByteLength(s: string): number {
+  let n = 0;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) ?? 0;
+    n += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+  }
+  return n;
+}
+
+/**
+ * 显示文件名的**读取侧收口**（与 Rust `normalize_display_name` 同一套语义）：
+ *
+ * - 只取最后一段（挡住 `/` `\` 穿越；前端可能拿到完整路径）；
+ * - 去控制字符、NUL、bidi 覆盖/隔离、零宽连接符、BOM 等不占宽度的字符；
+ * - 所有空白（换行/tab/全角空白/连续空格）折叠成一个空格并 trim；空串/`.`/`..` 视为无效；
+ * - 超长按 **UTF-8 字节**截到 180 并尽量保住扩展名（ext4/APFS 上限 255 字节；按字符截
+ *   180 个汉字仍有 540 字节，落盘会 `ENAMETOOLONG`）。
+ *
+ * 接收名来自对端：旧版本/恶意对端写进 `content.name` 的名字不能假设发送端已经洗过，
+ * 所以 `parseFileMeta`（以及绕过它的展示路径）都必须再过一遍这份收口。
+ */
+export function sanitizeDisplayName(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() ?? "";
+  let cleaned = "";
+  let pendingSpace = false;
+  for (const ch of base) {
+    // ⚠️ 空白判定必须排在控制符之前：`\n`/`\t`/`\r` 也是 Cc 控制字符，先按控制符删掉
+    // 会把 "a\nb" 变成 "ab" 而不是 "a b"。
+    if (/\s/u.test(ch)) {
+      if (cleaned) pendingSpace = true;
+      continue;
+    }
+    if (INVISIBLE_CHAR_RE.test(ch)) continue;
+    if (pendingSpace) {
+      cleaned += " ";
+      pendingSpace = false;
+    }
+    cleaned += ch;
+  }
+  cleaned = cleaned.trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") return "";
+  if (utf8ByteLength(cleaned) <= MAX_DISPLAY_NAME_BYTES) return cleaned;
+  // 保住最后一段扩展名（≤24 字节，与 Rust 同口径）；其余按 UTF-8 字节预算截断。
+  const dot = cleaned.lastIndexOf(".");
+  let ext = "";
+  if (dot > 0) {
+    const candidate = cleaned.slice(dot);
+    if (candidate.length > 1 && utf8ByteLength(candidate) <= 25 && !candidate.slice(1).includes(".")) {
+      ext = candidate;
+    }
+  }
+  const stemFull = ext ? cleaned.slice(0, cleaned.length - ext.length) : cleaned;
+  let budget = MAX_DISPLAY_NAME_BYTES - utf8ByteLength(ext);
+  let stem = "";
+  for (const ch of stemFull) {
+    const n = utf8ByteLength(ch);
+    if (n > budget) break;
+    budget -= n;
+    stem += ch;
+  }
+  stem = stem.trimEnd();
+  if (stem) return `${stem}${ext}`;
+  // 兜底：连一个字符都放不下时只按字节截正文，不拼半截扩展名。
+  let out = "";
+  let left = MAX_DISPLAY_NAME_BYTES;
+  for (const ch of cleaned) {
+    const n = utf8ByteLength(ch);
+    if (n > left) break;
+    left -= n;
+    out += ch;
+  }
+  return out.trimEnd();
+}
+
 export function parseFileMeta(content: string): Partial<FileMeta> | null {
   let payload: unknown;
   try {
@@ -30,7 +110,11 @@ export function parseFileMeta(content: string): Partial<FileMeta> | null {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   const p = payload as Record<string, unknown>;
   const out: Partial<FileMeta> = {};
-  if (typeof p.name === "string" && p.name) out.name = p.name;
+  if (typeof p.name === "string" && p.name) {
+    // 读库/展示边界再收一次：控制符/bidi/零宽/超长/路径前缀都不直接上屏或当文件名。
+    const name = sanitizeDisplayName(p.name);
+    if (name) out.name = name;
+  }
   if (typeof p.path === "string" && p.path) out.path = p.path;
   if (typeof p.size === "number" && Number.isFinite(p.size)) out.size = p.size;
   if (typeof p.subtype === "string" && p.subtype) out.subtype = p.subtype;

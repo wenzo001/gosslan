@@ -9,7 +9,7 @@ import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { api } from "@/api";
 import { loadThumbPreview } from "@/utils/filePreview";
-import { displayPathFor, parseFileMeta } from "@/utils/fileMeta";
+import { displayPathFor, parseFileMeta, sanitizeDisplayName } from "@/utils/fileMeta";
 import { openLocalFile, revealLocalFile, saveLocalFile } from "@/utils/localFile";
 import { PREVIEW_FAILURE_KEYS, shouldProbePresence } from "@/utils/mediaAvailability";
 import { isAndroid, isIOS } from "@/utils/platform";
@@ -55,7 +55,8 @@ export function useMessageFile(
     if (!raw) return null;
     const t = transfer.value;
     return {
-      name: raw.name || t?.name || $t("common.file"),
+      // 载荷名已由 parseFileMeta 清洗；传输台账名（旧行/接收名）同样要过读取侧收口。
+      name: raw.name || sanitizeDisplayName(t?.name ?? "") || $t("common.file"),
       // 台账路径优先（SEC-01）：收到文件的真实落盘位置只在 `file_transfers.path` 里，
       // 载荷里的 `path` 是**对端**写的。台账未到时**只有本机发出的消息**能用载荷路径
       // （那条是本机用户在对话框里选的），对端消息一律置空 —— 否则「另存为 / 转发」

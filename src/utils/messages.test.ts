@@ -167,11 +167,35 @@ for (const { locale, labels } of PREVIEW_LOCALES) {
   test(`previewText：文件/图片/代码显示特殊标记（${locale}）`, () => {
     applyPreference(locale);
     assert.equal(previewText(msg({ msg_id: "x", kind: "file", content: "{}" })), labels.file);
+    // 2026-12-18 用户实报：搜索/摘要里文件只剩「[文件]」看不到文件名 ⇒ 有原名时必须带上。
+    assert.equal(
+      previewText(msg({ msg_id: "x", kind: "file", content: '{"name":"季度周报.pdf","path":"/x/file-uuid.pdf","size":2048}' })),
+      `${labels.file} 季度周报.pdf`,
+    );
     // 旧格式 data URL 与新格式 JSON 元数据都应显示图片标签，不能泄露 JSON 内容
     assert.equal(previewText(msg({ msg_id: "x", kind: "image", content: "data:" })), labels.image);
     assert.equal(
-      previewText(msg({ msg_id: "x", kind: "image", content: '{"name":"a.png","path":"/x/a.png","size":1}' })),
+      previewText(msg({ msg_id: "x", kind: "image", content: '{"name":"海边日落.png","path":"/x/a.png","size":1}' })),
+      `${labels.image} 海边日落.png`,
+    );
+    // 接收/旧库里的恶意名：控制符/bidi/零宽/换行/超长不能进会话列表与通知摘要。
+    const evilName = `季度\u202E周报\u200B\n${"长".repeat(220)}.png`;
+    const evil = previewText(msg({ msg_id: "x", kind: "image", content: JSON.stringify({ name: evilName, path: "/x/a.png", size: 1 }) }));
+    assert.ok(evil.startsWith(`${labels.image} `), evil);
+    assert.ok(!evil.includes("\u202E") && !evil.includes("\u200B") && !evil.includes("\n"), "bidi/零宽/换行必须清洗");
+    assert.ok(evil.endsWith(".png"), "截断要保住扩展名");
+    assert.ok(
+      Buffer.byteLength(evil, "utf8") <= Buffer.byteLength(`${labels.image} `, "utf8") + 180,
+      "摘要里的显示名按 UTF-8 字节截断（不是字符）",
+    );
+    // 没有可用 name（缺失/null/只剩不可见字符/空白）⇒ 只留标签，不泄漏 JSON 或路径。
+    assert.equal(
+      previewText(msg({ msg_id: "x", kind: "image", content: JSON.stringify({ name: " \u202E\u200B ", path: "/secret/a.png" }) })),
       labels.image,
+    );
+    assert.equal(
+      previewText(msg({ msg_id: "x", kind: "file", content: JSON.stringify({ name: null, path: "/secret/a.pdf", sha256: "deadbeef" }) })),
+      labels.file,
     );
     assert.equal(previewText(msg({ msg_id: "x", kind: "code", content: "fn()" })), labels.code);
   });

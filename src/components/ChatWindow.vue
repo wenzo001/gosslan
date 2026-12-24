@@ -818,11 +818,8 @@ function buildLightboxImages(): LightboxImage[] {
       if (m.content.startsWith("data:")) {
         dataSrc = m.content; // 旧格式：base64 data URL 直接作为 src
       } else {
-        try {
-          name = (JSON.parse(m.content) as { name?: string }).name ?? "image.png";
-        } catch {
-          /* 异常内容按默认名处理 */
-        }
+        // 读取侧清洗（parseFileMeta → sanitizeDisplayName）：图片灯箱显示/另存的名字与气泡同口径。
+        name = parseFileMeta(m.content)?.name ?? "image.png";
       }
       return { msgId: m.msg_id, name, dataSrc };
     });
@@ -1612,7 +1609,8 @@ async function onSendImage(file: File) {
     // `save_outgoing_image` 的 reject（超 8MiB / 非法 MIME / 解码失败）以前会一路无人
     // 接手 —— 用户看到的就是"按了 Ctrl+V 什么也没发生"。
     const dataUrl = await fileToDataUrl(file);
-    await chat.sendImage(convId, dataUrl);
+    // 保留剪贴板/原图文件名（chromium 复制文件时会带原名）；裸位图没有名字时由后端给人读回落名。
+    await chat.sendImage(convId, dataUrl, file.name || undefined);
   } catch (e) {
     app.toastError(e, t("msg.sendFailed"));
   }
@@ -1742,15 +1740,17 @@ async function doForward(convId: string) {
         await chat.forwardStickerTo(convId, String(f.msgId));
         return;
       }
-      // 文件转发＝按本地路径把文件重发一遍（内容 JSON 只是元信息，直接转发会指向本机路径）
+      // 文件转发＝按本地路径把文件重发一遍（内容 JSON 只是元信息，直接转发会指向本机路径）。
+      // 显示名取原消息 content.name：路径很可能是托管副本 `file-<uuid>`，不能拿它当文件名。
       if (!f.filePath) {
         app.toast(t("chat.toast.fileNotForward"), "info");
         return;
       }
+      const displayName = parseFileMeta(f.content)?.name;
       if (convId.startsWith("group:")) {
-        await chat.sendGroupFileTo(convId.slice(6), f.filePath, f.msgId);
+        await chat.sendGroupFileTo(convId.slice(6), f.filePath, f.msgId, displayName);
       } else {
-        await chat.sendFileTo(convId, f.filePath, f.msgId);
+        await chat.sendFileTo(convId, f.filePath, f.msgId, undefined, displayName);
       }
     } else {
       await chat.send(convId, f.content, f.kind);
@@ -1901,10 +1901,12 @@ async function forwardOne(convId: string, m: MessageRecord) {
       app.toast(t(m.kind === "image" ? "chat.toast.imageNotForward" : "chat.toast.fileNotForward"), "info");
       return;
     }
+    // 显示名取原消息 content.name（路径是 sent/downloads 托管副本，basename 可能是 uuid）。
+    const displayName = parseFileMeta(m.content)?.name;
     // `msg_id` 随行：后端用它要求「这条路径归这条消息」（与单条转发、右键菜单同一个闸）。
     // 此前只在这条批量路径上漏传 ⇒ 同一份越权判据在两条入口上宽严不一（2026-10-29 审计 DUP-02）。
-    if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), path, m.msg_id);
-    else await chat.sendFileTo(convId, path, m.msg_id);
+    if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), path, m.msg_id, displayName);
+    else await chat.sendFileTo(convId, path, m.msg_id, undefined, displayName);
     return;
   }
   await chat.send(convId, m.content, m.kind);

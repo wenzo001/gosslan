@@ -10,7 +10,8 @@
 mod files_gate_tests {
     use super::{
         commit_each_no_short_circuit, group_file_local_state, inspect_drop_paths_blocking,
-        ledger_path_owns, path_under_any, staged_copy_name, transfer_id_of_owner,
+        ledger_path_owns, path_under_any, resolve_display_name_from, staged_copy_name,
+        transfer_id_of_owner,
     };
     use std::path::Path;
 
@@ -70,6 +71,252 @@ mod files_gate_tests {
 
     /// 副本名只保留**安全扩展名**：原件名可能含空格/路径分隔符/非 ASCII，
     /// 直接拿来当文件名在 Windows 上会创建失败；显示名另有消息里的 `name`。
+    /// 2026-12-18：显示名规范化（保留原名、只做安全收口）+ 发送链路必须携带显示名。
+    #[test]
+    fn normalize_display_name_keeps_user_name_and_send_paths_carry_it() {
+        use crate::network::file::normalize_display_name;
+        assert_eq!(
+            normalize_display_name("季度周报.pdf").as_deref(),
+            Some("季度周报.pdf")
+        );
+        assert_eq!(
+            normalize_display_name(r"C:\Users\me\报告 2026.PNG").as_deref(),
+            Some("报告 2026.PNG"),
+            "完整路径只取最后一段"
+        );
+        assert_eq!(normalize_display_name("../x/y.png").as_deref(), Some("y.png"));
+        assert_eq!(
+            normalize_display_name("a\nb\0c.txt").as_deref(),
+            Some("a bc.txt"),
+            "NUL/控制符必须清掉，换行按空白折叠成一个空格"
+        );
+        assert_eq!(normalize_display_name("   "), None);
+        assert_eq!(normalize_display_name(".."), None);
+        // 读取/展示侧同口径：控制符、bidi 覆盖/隔离、零宽连接符、BOM 全清；空白折叠。
+        assert_eq!(
+            normalize_display_name("  报告\t\n 2026   终稿 .pdf ").as_deref(),
+            Some("报告 2026 终稿 .pdf"),
+            "连续空白/换行/tab 折叠成一个空格，首尾 trim"
+        );
+        assert_eq!(
+            normalize_display_name("报告\u{202E}txt\u{200B}.exe\u{FEFF}").as_deref(),
+            Some("报告txt.exe"),
+            "bidi 覆盖 + 零宽空格 + BOM 不得留在显示名/落盘名里"
+        );
+        assert_eq!(
+            normalize_display_name("a\u{200D}b\u{2066}c\u{2069}.png").as_deref(),
+            Some("abc.png"),
+            "零宽连接符与 bidi 隔离符必须清掉"
+        );
+        assert_eq!(normalize_display_name("\u{200B}\u{202E}"), None, "只剩不可见字符视为无效");
+        let long = format!("{}.pdf", "名".repeat(300));
+        let norm = normalize_display_name(&long).unwrap();
+        assert!(
+            norm.len() <= 180 && norm.ends_with(".pdf"),
+            "超长必须按 UTF-8 字节截（180 个汉字 = 540 字节，ext4/APFS 会 ENAMETOOLONG）：{norm}"
+        );
+        assert!(std::str::from_utf8(norm.as_bytes()).is_ok(), "截断不能切坏 UTF-8");
+
+        // 源码形状：outbox 待发循环必须把显示名传给线上 Offer 的构造入口，
+        // 且单聊/群发送入口都要用 resolve_send_display_name（不是直接 derive 副本路径）。
+        let files = include_str!("files.rs");
+        let flush = body_of(files, "pub async fn flush_pending_files(");
+        assert!(
+            flush.contains("for (transfer_id, local_path, display_name, sticker) in pending"),
+            "outbox 补发循环必须取出显示名"
+        );
+        assert!(
+            flush.contains("Some(display_name.as_str())"),
+            "outbox 补发必须把显示名传给 send_file_from_path_at_with_sticker"
+        );
+        let send_body = body_of(files, "async fn send_file(");
+        assert!(
+            send_body.contains("resolve_send_display_name(")
+                && send_body.contains("&staged.path,"),
+            "单聊发送必须在 staging 后按实际副本解析显示名/扩展名"
+        );
+        assert!(
+            send_body.find("stage_outgoing_file(s, &path, sticker)").unwrap()
+                < send_body.find("resolve_send_display_name(").unwrap(),
+            "显示名解析必须拿到 staging 后的真实路径"
+        );
+        let group = include_str!("group_announcements.rs");
+        let group_body = body_of(group, "async fn send_group_file_impl(");
+        assert!(
+            group_body.contains("resolve_send_display_name(s, display_name.as_deref(), msg_id.as_deref(), &path, &p)"),
+            "群文件发送必须按实际副本解析显示名/扩展名"
+        );
+        let send_src = include_str!("../network/file/send.rs");
+        let inner = body_of(send_src, "async fn send_file_from_path_at_inner(");
+        assert!(
+            inner.contains("display_name.and_then(|n| normalize_offer_name(&n, &path))"),
+            "线上 FileOffer.name 必须用显式显示名（并按实际文件补扩展名），而非副本路径 basename"
+        );
+        assert!(
+            !inner.contains("path.file_name()"),
+            "线上名字不许再从托管副本路径的 basename 推"
+        );
+    }
+
+    /// 显示名可以缺扩展名/被改名，但 subtype/kind 必须只看**实际落盘文件**：
+    /// 粘贴图 `File.name = "blob"` 实际是 `image-<uuid>.png`，显示名要补 `.png` 且仍判 image；
+    /// 显式名没有扩展名（或写成别的扩展名）不能把图片判成普通文件，也不能把普通文件判成图片。
+    #[test]
+    fn display_name_extension_and_subtype_follow_actual_file_not_display_name() {
+        use crate::network::file::{
+            classify_file_subtype_of_path, normalize_offer_name,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "gosslan-display-name-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+        let jpg_bytes: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9";
+        // 无扩展名的真实图片（Chromium 剪贴板位图 / 用户去掉扩展名的文件）。
+        let extless_png = dir.join("blob");
+        let extless_jpg = dir.join("screenshot");
+        let png = dir.join("image-uuid.png");
+        let jpg = dir.join("screenshot.jpg");
+        let pdf = dir.join("report.pdf");
+        let code = dir.join("main.rs");
+        std::fs::write(&extless_png, png_bytes).unwrap();
+        std::fs::write(&extless_jpg, jpg_bytes).unwrap();
+        std::fs::write(&png, png_bytes).unwrap();
+        std::fs::write(&jpg, jpg_bytes).unwrap();
+        std::fs::write(&pdf, b"%PDF-1.7 plain bytes").unwrap();
+        std::fs::write(&code, b"fn main() {}").unwrap();
+
+        // 扩展名补齐：只补缺失的，不改用户已有扩展名。
+        assert_eq!(
+            resolve_display_name_from(Some("blob"), None, "/tmp/blob", &png),
+            "blob.png",
+            "粘贴图 File.name='blob' 必须补上真实扩展名"
+        );
+        assert_eq!(
+            resolve_display_name_from(Some("screenshot"), None, "/tmp/screenshot", &jpg),
+            "screenshot.jpg"
+        );
+        assert_eq!(
+            resolve_display_name_from(Some("报告 v1.2"), None, "/tmp/photo", &png),
+            "报告 v1.2.png",
+            "版本号样式的 .2 不算扩展名，应补真实扩展名"
+        );
+        assert_eq!(
+            resolve_display_name_from(Some("季度周报.pdf"), None, "/tmp/report", &pdf),
+            "季度周报.pdf",
+            "已有扩展名原样保留"
+        );
+        assert_eq!(
+            resolve_display_name_from(None, Some("blob"), "/app/sent/file-uuid.png", &png),
+            "blob.png",
+            "转发原消息的 content.name 缺扩展名时同样按实际文件补齐"
+        );
+        assert_eq!(
+            resolve_display_name_from(None, None, "/tmp/截图 2026.PNG", &png),
+            "截图 2026.PNG",
+            "没有显式名/转发名时回落到源路径 basename"
+        );
+        assert_eq!(
+            normalize_offer_name("blob", &png).as_deref(),
+            Some("blob.png")
+        );
+
+        // subtype/kind：只看实际文件（扩展名 + 文件头兜底），与显示名无关。
+        assert_eq!(classify_file_subtype_of_path(&png), "image");
+        assert_eq!(
+            classify_file_subtype_of_path(&extless_png),
+            "image",
+            "缺扩展名的真实 PNG 必须靠文件头判成 image"
+        );
+        assert_eq!(classify_file_subtype_of_path(&extless_jpg), "image");
+        assert_eq!(classify_file_subtype_of_path(&pdf), "file");
+        assert_eq!(classify_file_subtype_of_path(&code), "code");
+
+        // 接线：两条发送路径的 subtype 都必须取自 staging 后的实际文件。
+        let files = include_str!("files.rs");
+        assert!(
+            body_of(files, "async fn send_file(")
+                .contains("let subtype = file::classify_file_subtype_of_path(&staged.path);"),
+            "单聊发送必须按 staged 副本判 subtype"
+        );
+        let group = include_str!("group_announcements.rs");
+        assert!(
+            body_of(group, "async fn send_group_file_impl(")
+                .contains("let subtype = file::classify_file_subtype_of_path(&p);"),
+            "群文件发送必须按 staged 副本判 subtype"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P3：写库摘要（会话列表 last_msg）与前端/搜索口径一致 —— 图片/文件都带显示名，
+    /// 表情仍只显示 `[表情]`。直接跑 `preview_text`，并钉住六条写库路径真的调用它。
+    #[test]
+    fn stored_summaries_use_shared_preview_text_with_names() {
+        let image = r#"{"name":"海边日落.png","path":"/app/sent/file-1111.png","size":9,"sha256":"cafebabe","subtype":"image","sticker":false}"#;
+        assert_eq!(
+            crate::protocol::preview_text("image", image),
+            "[图片] 海边日落.png",
+            "图片摘要必须带显示名（旧写法只写 [图片]）"
+        );
+        assert_eq!(
+            crate::protocol::preview_text("file", r#"{"name":"季度周报.pdf","path":"/x","size":1}"#),
+            "[文件] 季度周报.pdf"
+        );
+        assert_eq!(
+            crate::protocol::preview_text("image", r#"{"name":"a.png","sticker":true}"#),
+            "[表情]",
+            "表情不暴露文件名"
+        );
+        assert_eq!(
+            crate::protocol::preview_text("image", r#"{"path":"/x/a.png","size":1}"#),
+            "[图片]",
+            "无 name 的旧载荷不泄漏 JSON/路径"
+        );
+
+        // 写库路径：单聊发送、自聊文件、单聊接收、群发送、群接收气泡、中继接收。
+        let files = include_str!("files.rs");
+        assert_eq!(
+            files.matches("let preview = crate::protocol::preview_text(&rec.kind, &rec.content);").count(),
+            2,
+            "单聊发送 + 自聊文件摘要必须走 preview_text"
+        );
+        for (label, src) in [
+            ("单聊接收", include_str!("../network/transport/handle_file.rs")),
+            ("群发送", include_str!("group_announcements.rs")),
+            ("群接收气泡", include_str!("../network/transport/group_file.rs")),
+        ] {
+            assert!(
+                src.contains("let preview = crate::protocol::preview_text(&rec.kind, &rec.content);"),
+                "{label}摘要必须走 preview_text"
+            );
+        }
+        assert!(
+            include_str!("../network/transport/relay_file.rs")
+                .contains("preview: crate::protocol::preview_text(&rec.kind, &rec.content),"),
+            "中继接收摘要必须走 preview_text"
+        );
+        // 反例自证：旧的写死标签（图片丢名字/群文件另起标签）不得回流到这些写库路径。
+        for (label, src) in [
+            ("单聊发送", files),
+            ("单聊接收", include_str!("../network/transport/handle_file.rs")),
+            ("群发送", include_str!("group_announcements.rs")),
+            ("群接收气泡", include_str!("../network/transport/group_file.rs")),
+            ("中继接收", include_str!("../network/transport/relay_file.rs")),
+        ] {
+            assert!(
+                !src.contains("format!(\"[文件] {name}\")")
+                    && !src.contains("format!(\"[群文件] {name}\")")
+                    && !src.contains("\"[图片]\".to_string()"),
+                "{label}仍在手写摘要标签 ⇒ 与 preview_text/搜索口径分叉"
+            );
+        }
+    }
+
     #[test]
     fn staged_copy_name_keeps_only_a_safe_extension() {
         let name = staged_copy_name(Path::new("/tmp/截图 2026.PNG"));

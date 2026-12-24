@@ -3,6 +3,7 @@ import type { FavoriteEntry, Friend, Group } from "@/types";
 import type { TodoRowsByConv } from "@/utils/todos";
 import { parseTodo } from "@/utils/todos";
 import { pinyinMatch } from "@/utils/pinyinMatch";
+import { parseFileMeta } from "@/utils/fileMeta";
 import { previewBody } from "@/utils/messages";
 
 /**
@@ -165,13 +166,16 @@ const favoritesProvider: GlobalSearchProvider = {
     const out: GlobalSearchHit[] = [];
     for (const f of ctx.favorites) {
       if (out.length >= this.limit) break;
-      const fileName = f.media_path ? (f.media_path.split(/[\\/]/).pop() ?? "") : "";
+      // 文件名取收藏载荷 `content.name`（用户原始文件名）；`media_path` 是 `{收藏id}.{ext}` 副本路径，
+      // 拿它的 basename 当索引/标题既搜不到原名，又会把 `[文件]` 以外的 uuid 泄漏给用户（2026-12-18）。
+      const fileName =
+        f.kind === "file" || f.kind === "image" ? (parseFileMeta(f.content)?.name ?? "") : "";
       const body = previewBody(f.kind, f.content, 0);
       if (!contains(`${body} ${fileName}`, kw)) continue;
       out.push({
         scope: this.key,
         key: `fav:${f.id}`,
-        title: body || fileName || t("favorite.untitled"),
+        title: fileName || body || t("favorite.untitled"),
         sub: ctx.nicknameOf(f.sender_id) || undefined,
         action: { type: "favorite", favId: f.id },
       });

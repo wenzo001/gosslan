@@ -543,10 +543,18 @@ export const PREVIEW_LABEL_KEYS = {
 
 export function previewBody(kind: string, content: string, textLimit = 30): string {
   switch (kind) {
-    case "file":
-      return t(PREVIEW_LABEL_KEYS.file);
-    case "image":
-      return isStickerMeta(parseFileMeta(content)) ? t(PREVIEW_LABEL_KEYS.sticker) : t(PREVIEW_LABEL_KEYS.image);
+    case "file": {
+      // 2026-12-18：附件摘要/搜索结果必须直接看到文件名，不能只剩一个 `[文件]` 标签。
+      // 名字已经过 `parseFileMeta` → `sanitizeDisplayName` 的读取侧收口（控制/bidi/零宽/超长）。
+      const name = parseFileMeta(content)?.name;
+      return name ? `${t(PREVIEW_LABEL_KEYS.file)} ${name}` : t(PREVIEW_LABEL_KEYS.file);
+    }
+    case "image": {
+      // 同上：`meta.name` 是清洗后的显示名，旧行/对端写坏的字符不会进入摘要。
+      const meta = parseFileMeta(content);
+      if (isStickerMeta(meta)) return t(PREVIEW_LABEL_KEYS.sticker);
+      return meta?.name ? `${t(PREVIEW_LABEL_KEYS.image)} ${meta.name}` : t(PREVIEW_LABEL_KEYS.image);
+    }
     case "code":
       return t(PREVIEW_LABEL_KEYS.code);
     // 合并转发：卡片是 JSON，截前 30 字符会得到 '{"title":"群聊的聊天记录"' 这种东西。

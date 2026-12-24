@@ -201,10 +201,49 @@ mod tests {
         // 对照 1：已知但没有专门分支的 kind ⇒ 正文本来就是给人看的，照旧截断
         assert_eq!(preview_text("text", "hello"), "hello");
         assert_eq!(preview_text("system", "X 加入了群聊"), "X 加入了群聊");
-        // 对照 2：4.22.1 之前写坏的历史行 ⇒ 归一化成 [文件]，不是"不支持"
+        // 对照 2：4.22.1 之前写坏的历史行 ⇒ 归一化成 [文件] + 原名，不是"不支持"
+        // 2026-12-18：文件摘要必须带文件名（用户实报搜索里只剩「[文件]」看不到文件名）。
         assert_eq!(
             preview_text("video", r#"{"name":"a.mp4","path":"/x/a.mp4","size":1}"#),
+            "[文件] a.mp4"
+        );
+    }
+
+    /// 读库/展示侧（`preview_text`）必须清洗接收名，并把图片显示名带进摘要：
+    /// 对端写进 `content.name` 的 bidi 覆盖/零宽/换行/超长不能进会话列表与系统通知；
+    /// 超长按 **UTF-8 字节**截到 180 并保住扩展名；无 name 的 JSON 只留 `[图片]`/`[文件]`。
+    #[test]
+    fn preview_text_sanitizes_received_media_names_and_shows_image_names() {
+        let malicious = format!("季度\u{202E}周报\u{200B}\n{}.png", "长".repeat(200));
+        let content = serde_json::json!({ "name": malicious, "path": "/dl/x", "size": 1 }).to_string();
+        let out = preview_text("file", &content);
+        assert!(out.starts_with("[文件] "), "{out}");
+        assert!(
+            !out.contains('\u{202E}') && !out.contains('\u{200B}') && !out.contains('\n'),
+            "bidi 覆盖/零宽/换行不得留在摘要里：{out:?}"
+        );
+        assert!(out.ends_with(".png"), "截断要保住扩展名：{out}");
+        assert!(
+            out.len() <= "[文件] ".len() + 180,
+            "摘要里的显示名按 UTF-8 字节截断（不是字符）：{} 字节",
+            out.len()
+        );
+        // 图片摘要与文件同口径：带显示名（旧写法只给 [图片]，搜索/聊天列表看不到图名）。
+        let img = serde_json::json!({
+            "name": "海边日落.png", "path": "/dl/a.png", "size": 9, "subtype": "image", "sticker": false
+        })
+        .to_string();
+        assert_eq!(preview_text("image", &img), "[图片] 海边日落.png");
+        let sticker = serde_json::json!({ "name": "cat.webp", "sticker": true }).to_string();
+        assert_eq!(preview_text("image", &sticker), "[表情]", "表情不暴露文件名");
+        // 无可用 name 的 JSON 不能回落原文；旧 data URL 等非 JSON 载荷仍按原口径。
+        assert_eq!(
+            preview_text("file", r#"{"path":"/x/secret.pdf","sha256":"deadbeef"}"#),
             "[文件]"
+        );
+        assert_eq!(
+            preview_text("image", r#"{"name":"  \u202e ","path":"/x"}"#),
+            "[图片]"
         );
     }
 

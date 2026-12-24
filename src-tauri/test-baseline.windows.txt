@@ -108,6 +108,7 @@ commands::files_gate_tests::cancel_content_fetch_wires_the_no_short_circuit_help
 commands::files_gate_tests::cancel_ledger_attempts_every_row_even_when_one_fails
 commands::files_gate_tests::cancel_ledger_counts_all_ok_and_all_failed
 commands::files_gate_tests::creator_recall_authority_is_wired_on_both_ends
+commands::files_gate_tests::display_name_extension_and_subtype_follow_actual_file_not_display_name
 commands::files_gate_tests::empty_root_list_denies_everything
 commands::files_gate_tests::every_path_based_send_stages_a_managed_copy
 commands::files_gate_tests::every_recall_site_goes_through_the_transactional_apply
@@ -119,6 +120,7 @@ commands::files_gate_tests::ledger_owned_path_is_allowed
 commands::files_gate_tests::missing_ledger_row_is_unbound_not_allowed
 commands::files_gate_tests::missing_recipient_row_for_peer_file_is_remote
 commands::files_gate_tests::my_recipient_row_still_maps_to_receiving_or_remote
+commands::files_gate_tests::normalize_display_name_keeps_user_name_and_send_paths_carry_it
 commands::files_gate_tests::open_file_native_does_not_run_on_the_ipc_thread
 commands::files_gate_tests::own_group_file_without_recipient_row_is_remote_not_an_error
 commands::files_gate_tests::owner_prefix_maps_to_transfer_id
@@ -129,6 +131,7 @@ commands::files_gate_tests::save_as_and_forward_share_the_same_ownership_gate
 commands::files_gate_tests::self_chat_media_is_persisted_locally_without_transfer_rows
 commands::files_gate_tests::sibling_dir_with_the_same_prefix_is_not_allowed
 commands::files_gate_tests::staged_copy_name_keeps_only_a_safe_extension
+commands::files_gate_tests::stored_summaries_use_shared_preview_text_with_names
 commands::frontend_error_line_tests::carries_a_named_code_so_the_whole_family_is_filterable
 commands::group_dnd_tests::accepts_only_bounded_boolean_maps
 commands::group_file_dispatch_tests::cancel_is_recorded_as_cancelled_not_failed
@@ -766,6 +769,7 @@ db::tests::repeated_ack_is_idempotent
 db::tests::repeated_delivery_of_same_msg_id_yields_single_side_effect
 db::tests::schema_and_settings
 db::tests::search_history_filters_sender_time_and_excludes_system
+db::tests::search_history_indexes_media_file_names_without_json_keys
 db::tests::search_history_treats_like_wildcards_as_literals
 db::tests::sender_not_in_recipient_states
 db::tests::set_group_creator_updates_creator_only
@@ -1340,6 +1344,7 @@ network::file::tests::retained_parts_are_pruned_oldest_first_within_budget
 network::file::tests::retryable_failure_at_the_budget_limit_gives_up
 network::file::tests::retryable_failure_within_budget_is_rescheduled
 network::file::tests::rotted_receive_directory_finishes_failed_never_done
+network::file::tests::safe_file_name_sanitizes_received_names_and_bounds_utf8_bytes
 network::file::tests::send_deadline_scales_with_size
 network::file::tests::send_finalize_closes_the_send_ledger
 network::file::tests::send_finalize_is_idempotent_and_done_is_never_downgraded
@@ -1736,6 +1741,7 @@ protocol::tests::parse_gossip_plaintext_treats_a_wrong_shaped_mentions_as_absenc
 protocol::tests::peer_protocol_newer_only_when_declared_higher
 protocol::tests::plaintext_carries_bot_only_when_some
 protocol::tests::preview_text_hides_payload_for_unknown_kind
+protocol::tests::preview_text_sanitizes_received_media_names_and_shows_image_names
 protocol::tests::reaction_payload_is_validated_before_sending
 protocol::tests::reaction_payload_roundtrips
 protocol::tests::recall_accepts_user_content_and_rejects_machine_events

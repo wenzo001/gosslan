@@ -1187,22 +1187,49 @@ pub fn bot_mark_from_value(item: Option<&serde_json::Value>) -> Option<BotMark> 
 /// ⚠️ 默认分支**不再无条件透传正文**（INV-P24 第 2 条）：`text`/`system` 的正文本来就是给
 /// 人看的 ⇒ 照旧截断；**表里没有的 kind**（对端版本比本机新，或 4.22.1 之前写坏的形态）
 /// 载荷多半是解不开的 JSON ⇒ 原样截断就等于"界面上出现一串 JSON 字符串"（用户明确要求禁止）。
+/// 文件/图片消息载荷里的用户可见文件名（`$.name`；非 JSON / 缺字段返回 None）。
+///
+/// 2026-12-18：会话摘要、通知、搜索结果都要能直接看到文件名，不能只剩 `[文件]` 标签。
+fn media_file_name(content: &str) -> Option<String> {
+    let raw = serde_json::from_str::<serde_json::Value>(content)
+        .ok()?
+        .get("name")?
+        .as_str()?
+        .to_string();
+    // 读库/展示侧同样收口：旧版本或恶意对端写进 content.name 的控制符、bidi 覆盖、
+    // 零宽字符、超长名不能直接进会话列表/系统通知/搜索摘要。
+    crate::network::file::normalize_display_name(&raw)
+}
+
 pub fn preview_text(kind: &str, content: &str) -> String {
     // 先过一层显示归一化：库里存着 4.22.1 之前接收端写坏的 `kind="video"/"audio"` 历史行，
     // 不归一化就会被当成"未知种类" ⇒ 一条真实视频消息在列表里显示成「[不支持的消息]」。
     // `display_kind` 与气泡渲染共用同一个函数，两侧口径不会分叉。
     let kind = display_kind(kind);
     match kind.as_str() {
-        "file" => "[文件]".to_string(),
+        "file" => {
+            let mut label = "[文件]".to_string();
+            if let Some(name) = media_file_name(content) {
+                label.push(' ');
+                label.push_str(&name);
+            }
+            label
+        }
         "image" => {
-            if serde_json::from_str::<serde_json::Value>(content)
-                .ok()
+            let parsed = serde_json::from_str::<serde_json::Value>(content).ok();
+            if parsed
+                .as_ref()
                 .and_then(|v| v.get("sticker").and_then(|s| s.as_bool()))
                 .unwrap_or(false)
             {
                 "[表情]".to_string()
             } else {
-                "[图片]".to_string()
+                let mut label = "[图片]".to_string();
+                if let Some(name) = media_file_name(content) {
+                    label.push(' ');
+                    label.push_str(&name);
+                }
+                label
             }
         }
         "code" => "[代码]".to_string(),

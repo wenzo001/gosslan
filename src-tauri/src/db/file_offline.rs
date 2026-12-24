@@ -40,23 +40,35 @@ pub fn insert_file_outbox_with_sticker(
 pub fn list_pending_file_outbox(conn: &Connection, peer_id: &str) -> Result<Vec<(String, String)>> {
     Ok(list_pending_file_outbox_rows(conn, peer_id)?
         .into_iter()
-        .map(|(id, path, _)| (id, path))
+        .map(|(id, path, _, _)| (id, path))
         .collect())
 }
 
+/// 待投递行：`(transfer_id, local_path, 显示名, sticker)`。
+///
+/// 2026-12-18：把 `name` 一并取出 —— 线上 `FileOffer.name` 必须用这里存的**用户可见原名**，
+/// 不能拿 `local_path` 的 basename：托管副本落盘名是 `file-<uuid>.<ext>`，拿路径当名字
+/// 会让接收端与群文件面板全看到 uuid（用户实报「发出去名字变了」）。
 pub fn list_pending_file_outbox_rows(
     conn: &Connection,
     peer_id: &str,
-) -> Result<Vec<(String, String, bool)>> {
+) -> Result<Vec<(String, String, String, bool)>> {
     let now = now_ms();
     let mut stmt = conn.prepare(
-        "SELECT transfer_id, local_path, sticker FROM file_outbox
+        "SELECT transfer_id, local_path, name, sticker FROM file_outbox
          WHERE peer_id = ?1 AND status = 'pending' AND next_attempt_at <= ?2 AND attempts < ?3
          ORDER BY created_at, id",
     )?;
     let rows = stmt.query_map(
         params![peer_id, now, crate::network::file::MAX_FILE_OUTBOX_RETRIES],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0)),
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+            ))
+        },
     )?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
