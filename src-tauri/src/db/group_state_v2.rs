@@ -830,6 +830,18 @@ fn accept_group_state_v2(
             ));
         }
     }
+    // 群主尚未收到转告的退群事实时签出的更高版本状态仍可能带着陈旧名册：若候选把本机
+    // 已持久化登记（`gsv2-departed`）的主动退群者重新写回名册/群钥封装，接受它会清掉
+    // 退群记录并把人重新加回。这里在候选/本地/legacy 校验都通过之后、任何状态/名册/群钥
+    // 写入之前 fail closed。只有候选不含任何已登记退群者时才允许继续，并在事务末尾清记录。
+    let reintroduced = departed_members_in_roster(&tx, group_id, &candidate.state.members)
+        .map_err(|e| format!("failed to read departed members for group {group_id:?}: {e}"))?;
+    if !reintroduced.is_empty() {
+        return Err(format!(
+            "rejected v2 group state for group {group_id:?}: state reintroduces departed member(s) {}",
+            reintroduced.join(", ")
+        ));
+    }
     let next = &candidate.state;
     if let Some(raw) = key {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -3595,5 +3607,181 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
         assert!(super::departed_members(&corrupt, GROUP).is_err());
         assert!(super::departed_members_in_roster(&corrupt, GROUP, &members_with_departed).is_err());
         assert!(super::record_voluntary_departure(&corrupt, GROUP, MEMBER).is_err());
+    }
+
+    /// 审计残留：群主尚未收到转告的退群事实时，若亲自签出更高的 `GroupStateV2` 且名册
+    /// 仍含已登记主动退群的成员，`accept_group_state_v2` 必须在任何状态/名册/群钥写入
+    /// 之前拒绝；只有不含退群者的状态才能推进并清掉 `gsv2-departed`，随后合法的
+    /// `gk-invite` 重邀与下一版签名状态仍可把成员重新加回。
+    #[test]
+    fn higher_signed_state_reintroducing_departed_member_is_rejected_until_owner_excludes_it() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        let initial = actors.initial();
+        // 普通成员收到真实 GroupMemberLeft：本机移除成员并持久化主动退群事实。
+        super::remove_group_member(&conn, GROUP, MEMBER).unwrap();
+        super::record_voluntary_departure(&conn, GROUP, MEMBER).unwrap();
+        assert_eq!(
+            super::departed_members(&conn, GROUP).unwrap(),
+            vec![MEMBER.to_string()]
+        );
+
+        let state_before = stored_raw(&conn);
+        let gk_before = get_setting(&conn, &format!("gk:{GROUP}"));
+        let epoch_before = get_setting(&conn, &format!("gk-epoch:{GROUP}"));
+        let departed_before = get_setting(&conn, &format!("gsv2-departed:{GROUP}"));
+        let mut roster_before = get_group_checked(&conn, GROUP).unwrap().unwrap().members;
+        roster_before.sort();
+        let mut expected_without = vec![
+            OWNER.to_string(),
+            ADMIN_A.to_string(),
+            ADMIN_B.to_string(),
+        ];
+        expected_without.sort();
+        assert_eq!(roster_before, expected_without);
+
+        // 旧群主在收到退群转告前签出的更高版本状态：签名、全员自证、4 份群钥封装全部
+        // 合法，只是名册仍带着 MEMBER（C）。它正是本残留描述的「陈旧更高签名状态」。
+        let stale_higher = actors.owner_signed(|state| {
+            state.state_version = 4;
+            state.key_epoch = 2;
+            state.name = "Engineering before leave".to_string();
+            state.key_wraps = vec![
+                GroupKeyWrapV2 {
+                    member_id: OWNER.to_string(),
+                    sealed_key: "wrap-owner".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: ADMIN_A.to_string(),
+                    sealed_key: "wrap-admin-a".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: ADMIN_B.to_string(),
+                    sealed_key: "wrap-admin-b".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: MEMBER.to_string(),
+                    sealed_key: "wrap-member".to_string(),
+                },
+            ];
+            state.clock += 1;
+        });
+        assert!(super::validate_group_state_v2(&stale_higher).is_ok());
+        let err = accept_group_state_v2(&conn, &stale_higher).unwrap_err();
+        assert!(
+            err.contains("departed") && err.contains(MEMBER),
+            "拒绝原因必须明确说明候选重新引入了已退群成员: {err}"
+        );
+
+        // 拒绝发生在任何写入之前：已接受状态/名册/群钥/epoch/退群记录逐字不变。
+        assert_eq!(stored_raw(&conn), state_before, "被拒状态不得覆盖 gsv2");
+        assert_eq!(get_group_state_v2(&conn, GROUP).unwrap(), Some(initial));
+        let mut roster_after = get_group_checked(&conn, GROUP).unwrap().unwrap().members;
+        roster_after.sort();
+        assert_eq!(roster_after, roster_before, "被拒状态不得把退群者写回名册");
+        assert_eq!(
+            get_setting(&conn, &format!("gk:{GROUP}")),
+            gk_before,
+            "被拒状态不得改当前群钥"
+        );
+        assert_eq!(
+            get_setting(&conn, &format!("gk-epoch:{GROUP}")),
+            epoch_before,
+            "被拒状态不得改群钥 epoch"
+        );
+        assert_eq!(
+            get_setting(&conn, &format!("gsv2-departed:{GROUP}")),
+            departed_before,
+            "被拒状态不得清掉退群记录"
+        );
+        assert_eq!(
+            super::departed_members(&conn, GROUP).unwrap(),
+            vec![MEMBER.to_string()]
+        );
+
+        // 群主处理退群后签出的状态（名册/自证/封装均不含 C）：接受并清除退群记录。
+        let excludes_departed = actors.owner_signed(|state| {
+            state.state_version = 4;
+            state.key_epoch = 2;
+            state.name = "Engineering after leave".to_string();
+            state.members.retain(|member| member != MEMBER);
+            state.v2_members.retain(|proof| proof.device_id != MEMBER);
+            state.key_wraps = vec![
+                GroupKeyWrapV2 {
+                    member_id: OWNER.to_string(),
+                    sealed_key: "wrap-owner".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: ADMIN_A.to_string(),
+                    sealed_key: "wrap-admin-a".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: ADMIN_B.to_string(),
+                    sealed_key: "wrap-admin-b".to_string(),
+                },
+            ];
+            state.clock += 1;
+        });
+        assert!(super::validate_group_state_v2(&excludes_departed).is_ok());
+        assert_eq!(accept_group_state_v2(&conn, &excludes_departed), Ok(()));
+        assert_eq!(
+            super::departed_members(&conn, GROUP).unwrap(),
+            Vec::<String>::new(),
+            "签名状态排除退群者后必须清掉记录，否则合法重邀被永久挡死"
+        );
+        assert_eq!(
+            get_group_state_v2(&conn, GROUP).unwrap(),
+            Some(excludes_departed)
+        );
+        let mut roster_without = get_group_checked(&conn, GROUP).unwrap().unwrap().members;
+        roster_without.sort();
+        assert_eq!(roster_without, expected_without);
+
+        // 合法显式重邀：既有 gk-invite 把 C 加回名册；退群记录已清，群主下一版含 C 的
+        // 更高签名状态不再被误拒。
+        super::invite_group_member(&conn, GROUP, MEMBER, OWNER).unwrap();
+        let mut roster_reinvited = get_group_checked(&conn, GROUP).unwrap().unwrap().members;
+        roster_reinvited.sort();
+        let mut expected_reinvited = vec![
+            OWNER.to_string(),
+            ADMIN_A.to_string(),
+            ADMIN_B.to_string(),
+            MEMBER.to_string(),
+        ];
+        expected_reinvited.sort();
+        assert_eq!(roster_reinvited, expected_reinvited);
+        let reinvited = actors.owner_signed(|state| {
+            state.state_version = 5;
+            state.key_epoch = 2;
+            state.name = "Engineering after re-invite".to_string();
+            state.key_wraps = vec![
+                GroupKeyWrapV2 {
+                    member_id: OWNER.to_string(),
+                    sealed_key: "wrap-owner".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: ADMIN_A.to_string(),
+                    sealed_key: "wrap-admin-a".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: ADMIN_B.to_string(),
+                    sealed_key: "wrap-admin-b".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: MEMBER.to_string(),
+                    sealed_key: "wrap-member".to_string(),
+                },
+            ];
+            state.clock += 1;
+        });
+        assert_eq!(accept_group_state_v2(&conn, &reinvited), Ok(()));
+        assert_eq!(get_group_state_v2(&conn, GROUP).unwrap(), Some(reinvited));
+        let mut roster_final = get_group_checked(&conn, GROUP).unwrap().unwrap().members;
+        roster_final.sort();
+        assert_eq!(roster_final, expected_reinvited);
+        assert_eq!(
+            super::departed_members(&conn, GROUP).unwrap(),
+            Vec::<String>::new()
+        );
     }
 }

@@ -3550,6 +3550,27 @@ fn stale_owner_legacy_grant_rejects_departed_member_and_relays_leave_to_owner() 
         set_state_at < clear_at && clear_at < commit_at,
         "清 departed 必须与签名状态同一事务、在 set 之后、commit 之前（set {set_state_at} / clear {clear_at} / commit {commit_at}）"
     );
+    let signed_departed_gate = accept_v2
+        .find("departed_members_in_roster(&tx, group_id, &candidate.state.members)")
+        .expect("accept_group_state_v2 缺 departed 拒绝门 ⇒ 陈旧更高签名状态会重新引入退群者");
+    let first_key_write = accept_v2
+        .find("install_group_key_in_tx(&tx, group_id, &encoded)")
+        .expect("accept_group_state_v2 的群钥写锚点不见了");
+    let first_state_write = accept_v2
+        .find("set_group_state_v2(&tx, candidate)")
+        .expect("accept_group_state_v2 的签名状态写锚点不见了");
+    assert!(
+        signed_departed_gate < first_key_write
+            && signed_departed_gate < first_state_write
+            && signed_departed_gate < clear_at,
+        "候选含已登记退群者必须在任何群钥/签名状态写入与清记录之前被拒（gate {signed_departed_gate} / key {first_key_write} / state {first_state_write} / clear {clear_at}）"
+    );
+    assert!(
+        accept_v2.contains("failed to read departed members")
+            && accept_v2.contains("reintroduced.is_empty()")
+            && accept_v2.contains("state reintroduces departed member(s)"),
+        "departed 读取失败必须 fail closed；候选重新引入退群者必须返回明确原因且不继续写入"
+    );
 
     let membership = include_str!("network/transport/group_membership.rs");
     let left = rust_fn_body(membership, "async fn handle_group_member_left(");
