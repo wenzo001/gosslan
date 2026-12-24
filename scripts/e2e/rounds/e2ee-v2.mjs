@@ -6836,6 +6836,11 @@ function departedSetting26(inst, gid) {
   if (raw === null) return null;
   try { return JSON.parse(raw); } catch { return ["<bad-json>"]; }
 }
+function historyState26(inst, gid) {
+  const raw = setting(inst, `ghsync:group:${gid}`);
+  if (raw === null) return null;
+  try { return JSON.parse(raw); } catch { return { status: "<bad-json>" }; }
+}
 
 async function leaveAsC26(targets, gid) {
   const c = ctx.crypto.C;
@@ -7136,6 +7141,148 @@ async function scenario26() {
       && ORDER.every((l) => dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G26]).c === 4),
     "四端 m27 各 1 行（明文/sender=C）；K1→null、K2→明文；members 各 4 个不同 id",
     JSON.stringify({ counts: m27Counts, k1: openGroupPayload(k1Raw, m27.payloadB64), k2: openGroupPayload(k2Raw, m27.payloadB64)?.slice(0, 16), members: ORDER.map((l) => [l, dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G26]).c]) }));
+
+  // ── 26 尾段（审计 finding #3）：前成员历史语义 + 当前成员换身份硬闸 ─────────────
+  // 设计 §6.4：历史页由持当前群钥的当前成员密封交出，是授权成员的证词；没有 sender-origin
+  // proof。前成员离群前的历史必须保留；当前成员换身份仍被硬闸拒绝且不能静默推进游标/写 done。
+  // ① C 离线；仍为当前成员的 D 用 K2 在 v2 群（v3/ABCD）发 m28/m29，只有在线 A/B 收到。
+  await stopOne(NODES.C);
+  const m28 = await seedGroupMessage({
+    senderLabel: "D", gid: G26, name: G26_NAME, memberLabels: ORDER, keyRaw: k2Raw,
+    seq: 70, content: `e2ee-v2 26 前成员历史一 ${RUN_TAG}`,
+  });
+  const m29 = await seedGroupMessage({
+    senderLabel: "D", gid: G26, name: G26_NAME, memberLabels: ORDER, keyRaw: k2Raw,
+    seq: 71, content: `e2ee-v2 26 前成员历史二 ${RUN_TAG}`,
+  });
+  for (const inst of [NODES.A, NODES.B]) {
+    await waitMsgOn(inst, m28.msgId, m28.content, 60_000, "26 前成员 D 历史 m28");
+    await waitMsgOn(inst, m29.msgId, m29.content, 60_000, "26 前成员 D 历史 m29");
+  }
+  await sleep(800);
+  check("26 前成员历史夹具：D 仍是当前成员（v3/ABCD/K2/active）时发 m28/m29，A/B 各恰 1 行（sender=D/明文）；C 已离线 0 行且库+WAL 无这两条明文",
+    rowsOf(NODES.C, m28.msgId).length === 0 && rowsOf(NODES.C, m29.msgId).length === 0
+      && !rawStorageHas(NODES.C, m28.content) && !rawStorageHas(NODES.C, m29.content)
+      && ["A", "B"].every((l) => {
+        const r28 = rowsOf(NODES[l], m28.msgId);
+        const r29 = rowsOf(NODES[l], m29.msgId);
+        return r28.length === 1 && r28[0].sender_id === ctx.crypto.D.deviceId && r28[0].content === m28.content
+          && r29.length === 1 && r29[0].sender_id === ctx.crypto.D.deviceId && r29[0].content === m29.content;
+      })
+      && ["A", "B", "D"].every((l) => v2Mirror(NODES[l], G26).active),
+    "A/B m28/m29 各 1 行 sender=D；C 0 行且无明文；A/B/D active",
+    JSON.stringify({ A: [rowsOf(NODES.A, m28.msgId).length, rowsOf(NODES.A, m29.msgId).length], C: [rowsOf(NODES.C, m28.msgId).length, rowsOf(NODES.C, m29.msgId).length], cPlain: [rawStorageHas(NODES.C, m28.content), rawStorageHas(NODES.C, m29.content)] }));
+
+  // ② 群主 A 移除 D 并把 K2→K3：停机复刻 group_remove_member 已提交结果（v4/ABC/epoch3）。
+  //    C 的 ghsync 置 pending（新成员/重新入群同形），由真实清扫器跑历史同步；A/B/C 先由真实
+  //    Hello 收下 v4/K3（D 已不在 v4 名册 ⇒ 之后 D 的历史行属于“非当前成员证词”）。
+  await stopAll();
+  const k3Raw = ctx.keys.g26k3;
+  const k3b64 = k3Raw.toString("base64");
+  const env4 = makeEnvelope({
+    gid: G26, name: G26_NAME, adminLabels: ["B"], memberLabels: ["A", "B", "C"],
+    version: 4, epoch: 3, keyRaw: k3Raw, clock: nowMs(),
+  });
+  if (!verifyGroupStateEnvelope(env4)) throw new Error("夹具：G26 v4 群状态签名自检失败");
+  seedOwnerRemovedDBeforeForward({
+    gid: G26, env2: env4, oldKeyRaw: k2Raw, newKeyRaw: k3Raw, removedLabel: "D", epoch: 3,
+  });
+  await setSetting(NODES.C, `ghsync:group:${G26}`, JSON.stringify({ status: "pending", source: "", synced: 0, total: 0, updated_at: nowMs() }));
+  for (const l of ["A", "B", "C"]) launch(NODES[l]);
+  for (const l of ["A", "B", "C"]) await bootWait(NODES[l], "26 前成员同步 ");
+  await waitFor(() => ["A", "B", "C"].every((l) => {
+    const s = snap(NODES[l], G26);
+    return memberLabelsFromNames(s.members).join(",") === "A,B,C"
+      && memberLabelsFromNames(s.state?.state?.members ?? []).join(",") === "A,B,C"
+      && s.state?.state?.state_version === 4 && s.epoch === 3 && s.gk === k3b64
+      && v2Mirror(NODES[l], G26, s).active;
+  }), 120_000, "26 移除 D + 轮换 K2→K3：A/B/C 收敛 v4/ABC/epoch3/K3/active");
+  await waitFor(() => {
+    const st = historyState26(NODES.C, G26);
+    return st?.status === "done"
+      && rowsOf(NODES.C, m28.msgId).length === 1
+      && rowsOf(NODES.C, m29.msgId).length === 1;
+  }, 180_000, "26 C 经真实群历史同步取回前成员 D 的 m28/m29 且 sync=done");
+  await sleep(1200);
+  const cAfterSync = snap(NODES.C, G26);
+  const cHist1 = historyState26(NODES.C, G26);
+  const cD28 = rowsOf(NODES.C, m28.msgId);
+  const cD29 = rowsOf(NODES.C, m29.msgId);
+  const cMismatchD = readLogLines(NODES.C.log).filter((l) => l.includes("GROUP_HISTORY_V2_SENDER_MISMATCH") && l.includes(ctx.crypto.D.deviceId));
+  const cGapLinesBeforePhase2 = countLogFields(NODES.C.log, "code=GROUP_HISTORY_IDENTITY_GAP", { group: G26 });
+  const cDoneLinesBeforePhase2 = allLogLines(NODES.C).filter((l) => l.includes("群历史同步收口") && l.includes(`group=${G26}`)).length;
+  check("26 前成员历史保留：D 已被移除（C 当前名册 ABC、D 不在 v4 自证）后，C 经真实群历史同步取回 D 离群前的 m28/m29 各恰 1 行（sender=D/明文/会话正确），sync=done（不是 gap）；A/B 也各恰 1 行；C 日志对 D 的 SENDER_MISMATCH=0、无 IDENTITY_GAP",
+    memberLabelsFromNames(cAfterSync.members).join(",") === "A,B,C"
+      && !(cAfterSync.state?.state?.members ?? []).includes(ctx.crypto.D.deviceId)
+      && cD28.length === 1 && cD28[0].content === m28.content && cD28[0].sender_id === ctx.crypto.D.deviceId && cD28[0].conv_id === `group:${G26}`
+      && cD29.length === 1 && cD29[0].content === m29.content && cD29[0].sender_id === ctx.crypto.D.deviceId && cD29[0].conv_id === `group:${G26}`
+      && cHist1?.status === "done"
+      && ["A", "B"].every((l) => rowsOf(NODES[l], m28.msgId).length === 1 && rowsOf(NODES[l], m29.msgId).length === 1)
+      && cMismatchD.length === 0 && cGapLinesBeforePhase2 === 0,
+    "C: 名册 ABC 无 D；D m28/m29 各 1 行（sender=D）；sync=done；A/B 各 1；C 无 D mismatch/gap",
+    JSON.stringify({ C: brief(cAfterSync), hist: cHist1, d28: cD28.length, d29: cD29.length, dMismatch: cMismatchD.length, gapLines: cGapLinesBeforePhase2, doneLines: cDoneLinesBeforePhase2 }));
+
+  // ③ 当前成员换身份硬闸：C 停机；B 仍是当前成员时用 K3 发 m30（只被 A 收下）；B 停机。
+  //    C 的当前 B 身份锚点改成另一把钥（v2att:B 由 D 钥重签、friends B ed25519=D 钥）后上线，
+  //    ghsync 写回 pending（与手动重试同形，清扫器启动后约 60s 起跑）；B 的行被当前成员硬闸
+  //    拒绝，必须留下可见 gap（不是 done/pending），m30 不落库，但 D 的旧历史行仍保留。
+  await stopOne(NODES.C);
+  const m30 = await seedGroupMessage({
+    senderLabel: "B", gid: G26, name: G26_NAME, memberLabels: ["A", "B", "C"], keyRaw: k3Raw,
+    seq: 80, content: `e2ee-v2 26 当前成员换身份历史 ${RUN_TAG}`,
+  });
+  await waitMsgOn(NODES.A, m30.msgId, m30.content, 60_000, "26 当前成员 B 新历史 m30→A");
+  await stopOne(NODES.B);
+  const bId = ctx.crypto.B.deviceId;
+  const cOrigV2attB = setting(NODES.C, `v2att:${bId}`);
+  const cOrigFriendBEd = dbOne(NODES.C, "SELECT ed25519_pubkey e FROM friends WHERE device_id=?1", [bId])?.e ?? null;
+  const changedBAtt = signMemberAttestation({
+    deviceId: bId, edPriv: ctx.crypto.D.edPriv, ed25519Pub: ctx.crypto.D.ed25519Pub,
+  });
+  await seedRetry(NODES.C, (db) => {
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`v2att:${bId}`, JSON.stringify(changedBAtt));
+    db.prepare("UPDATE friends SET ed25519_pubkey=?1 WHERE device_id=?2").run(ctx.crypto.D.ed25519Pub, bId);
+  });
+  await setSetting(NODES.C, `ghsync:group:${G26}`, JSON.stringify({ status: "pending", source: "", synced: 0, total: 0, updated_at: nowMs() }));
+  check("26 当前成员换身份夹具：m30（sender=B/K3）在 A 恰 1 行、C 0 行；B 已停机；C 的当前 B 身份锚点改为另一把钥（v2att:B 由 D 钥重签、friends:B ed25519=D 钥 ≠ v4 状态自证 B 钥）；C 的 ghsync 写回 pending 待真实清扫",
+    rowsOf(NODES.A, m30.msgId).length === 1 && rowsOf(NODES.C, m30.msgId).length === 0
+      && !procs.has(NODES.B.n)
+      && changedBAtt.ed25519_pubkey === ctx.crypto.D.ed25519Pub && changedBAtt.device_id === bId
+      && setting(NODES.C, `v2att:${bId}`) === JSON.stringify(changedBAtt)
+      && dbOne(NODES.C, "SELECT ed25519_pubkey e FROM friends WHERE device_id=?1", [bId])?.e === ctx.crypto.D.ed25519Pub
+      && historyState26(NODES.C, G26)?.status === "pending",
+    "A:m30=1,C:m30=0,B 停机；C 的 B 锚点=另一把钥；C ghsync=pending",
+    JSON.stringify({ A: rowsOf(NODES.A, m30.msgId).length, C: rowsOf(NODES.C, m30.msgId).length, bAlive: procs.has(NODES.B.n), hist: historyState26(NODES.C, G26), cAttB: JSON.parse(setting(NODES.C, `v2att:${bId}`) ?? "null")?.ed25519_pubkey?.slice(0, 8), dPub: ctx.crypto.D.ed25519Pub.slice(0, 8) }));
+
+  launch(NODES.C);
+  await bootWait(NODES.C, "26 当前成员换身份历史 ");
+  await waitFor(() => historyState26(NODES.C, G26)?.status === "gap", 180_000, "26 C 群历史同步遇当前成员 B 身份不符 ⇒ 盘上 gap（不是 done/pending）");
+  await sleep(1500);
+  const cAfterGap = snap(NODES.C, G26);
+  const cHist2 = historyState26(NODES.C, G26);
+  const cMismatchB = readLogLines(NODES.C.log).filter((l) => l.includes("GROUP_HISTORY_V2_SENDER_MISMATCH") && l.includes(bId));
+  const cGapLogs = countLogFields(NODES.C.log, "code=GROUP_HISTORY_IDENTITY_GAP", { group: G26 });
+  const cDoneLinesAfter = allLogLines(NODES.C).filter((l) => l.includes("群历史同步收口") && l.includes(`group=${G26}`)).length;
+  check("26 当前成员换身份历史仍被硬闸拒绝且不静默跳过：C 经真实历史同步遇到 B 的行（当前成员但 C 的 B 锚点 ≠ v4 自证）被拒；m30 仍 0 行；C 盘上 gap（非 done/pending）、日志有 GROUP_HISTORY_V2_SENDER_MISMATCH(sender=B, rejected>0) 与 GROUP_HISTORY_IDENTITY_GAP，且没有多写一条“群历史同步收口”；D 的 m28/m29 仍各 1 行未被连带丢掉；A 仍 v4/K3/active 且 m30 恰 1 行",
+    cAfterGap.group !== null && cAfterGap.state?.state?.state_version === 4
+      && historyState26(NODES.C, G26)?.status === "gap" && cHist2?.status !== "done"
+      && rowsOf(NODES.C, m30.msgId).length === 0
+      && rowsOf(NODES.C, m28.msgId).length === 1 && rowsOf(NODES.C, m29.msgId).length === 1
+      && cMismatchB.length >= 1 && cMismatchB.some((l) => /rejected=[1-9]/.test(l))
+      && cGapLogs >= 1
+      && cDoneLinesAfter === cDoneLinesBeforePhase2
+      && rowsOf(NODES.A, m30.msgId).length === 1 && v2Mirror(NODES.A, G26).active,
+    "C: status=gap≠done；m30=0；D m28/m29=1；日志 SENDER_MISMATCH(B)+IDENTITY_GAP；无新增完成日志；A v4/K3/active",
+    JSON.stringify({ C: brief(cAfterGap), hist: cHist2, m30C: rowsOf(NODES.C, m30.msgId).length, d28: rowsOf(NODES.C, m28.msgId).length, d29: rowsOf(NODES.C, m29.msgId).length, mismatchB: cMismatchB.length, gapLogs: cGapLogs, doneBefore: cDoneLinesBeforePhase2, doneAfter: cDoneLinesAfter, m30A: rowsOf(NODES.A, m30.msgId).length }));
+
+  // 收尾清理：恢复 C 对 B 的原始身份锚点（下一场景还要用 B↔C 真实握手），G26 的 gap 状态保留。
+  await stopAll();
+  await seedRetry(NODES.C, (db) => {
+    if (cOrigV2attB === null) db.prepare("DELETE FROM settings WHERE key=?1").run(`v2att:${bId}`);
+    else db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`v2att:${bId}`, cOrigV2attB);
+    if (cOrigFriendBEd === null) db.prepare("UPDATE friends SET ed25519_pubkey=NULL WHERE device_id=?1").run(bId);
+    else db.prepare("UPDATE friends SET ed25519_pubkey=?1 WHERE device_id=?2").run(cOrigFriendBEd, bId);
+  });
 }
 
 // ── 主入口 ───────────────────────────────────────────────────────────────────
@@ -7181,6 +7328,7 @@ export async function runE2eeV2MultiNode() {
     ctx.keys.g21k1 = randomBytes(32);
     ctx.keys.g21k2 = randomBytes(32);
     ctx.keys.g26k1 = randomBytes(32);
+    ctx.keys.g26k3 = randomBytes(32);
     ctx.keys.g2v1Env = makeEnvelope({
       gid: G2, name: G2_NAME, adminLabels: ["B"], memberLabels: ORDER,
       version: 1, epoch: 1, keyRaw: ctx.keys.g2k1, clock: nowMs(),
@@ -7271,7 +7419,7 @@ export async function runE2eeV2MultiNode() {
     step("19 单条损坏隔离：19A 仅 mBad→C 的 group_outbox payload 改成非法 JSON → 真实 flush 隔离 + GROUP_OUTBOX_PAYLOAD_CORRUPT 恰 1 条（不重复重试）、同队列 mGood 与 mBad→B/D 照常送达，C 经真实群历史同步拿到同一 msg_id + 迟到 GroupAck 收尾账本、仍恰收一次；19B 仅 gfk:T19bad 损坏 → T19ok 仍四端完成；真实 B 离群轮换成功、T19ok gfk 重封到新钥、坏 gfk 保留、T19bad 接收端 0 行/tf failed+恢复日志；用当前新钥重封坏 gfk 后 T19bad 补投完成、B 清库", async () => {
       await scenario19();
     });
-    step("26 审计 Critical #1：群主离线时 C 主动退群并停机（真实 GroupMemberLeft 由 C 身份协议对端送达 B/D）；A 带陈旧名册 A,B,C,D/K1 回来 → B/D 写 gsv2-departed 拒绝陈旧 legacy GroupKeyGrant、用既有 GroupMemberLeft 转告 C 退群 → A 移除 C/轮换 K1→K2/发布 v2，A/B/D 收敛 active、C 停机与重启均无 K2/无明文；随后群主先处理退群再按 gk-invite 合法重邀 C，四端收敛 v3 且 C 用 K2 正常收发（不破坏 05 移除后重邀）", async () => {
+    step("26 审计 Critical #1 + finding #3：群主离线时 C 主动退群并停机（真实 GroupMemberLeft 由 C 身份协议对端送达 B/D）；A 带陈旧名册 A,B,C,D/K1 回来 → B/D 写 gsv2-departed 拒绝陈旧 legacy GroupKeyGrant、用既有 GroupMemberLeft 转告 C 退群 → A 移除 C/轮换 K1→K2/发布 v2，A/B/D 收敛 active、C 停机与重启均无 K2/无明文；随后群主先处理退群再按 gk-invite 合法重邀 C，四端收敛 v3 且 C 用 K2 正常收发（不破坏 05 移除后重邀）；尾段 D 发两条 K2 历史后被移除/轮换 K3（v4/ABC），离线 C 经真实群历史同步取回前成员 D 的旧消息各恰一次且 sync=done；再把当前成员 B 的身份锚点改成另一把钥、B 发新历史 m30 后停机，C 再同步时 B 的行被硬闸拒绝、m30 不落库且盘上 gap（非 done/pending），D 的旧历史仍保留", async () => {
       await scenario26();
     });
     step("21 本地设备身份真实更换（停机夹具只换 A 的 x25519_secret/ed25519_secret，device_id/群数据不动）：对端旧锚点拒绝 A 新 Hello、新身份 m21b 不落库；朋友层显式换钥后 A 新 Hello 被接受但群主无法重签（PREPARE_FAILED）、对端 v2 inactive、新身份群主签的 v2 被旧成员以 issuer key mismatch 拒绝；身份感知严格断言：A 本机不得假报 v2/不得静默保留群主权威、显式换钥后新身份 m21b 仍被拒（0 行/未读不变/GROUP_ENVELOPE_V2_SENDER_MISMATCH）、新身份 legacy GroupKeyGrant 被拒（群钥/epoch/state 不变）；恢复边界：仅朋友层可恢复，群身份迁移/重锚未实现（需恢复旧身份或重建群）", async () => {

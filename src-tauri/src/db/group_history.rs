@@ -32,6 +32,10 @@ pub fn group_history_state_key(group_id: &str) -> String {
 
 pub const GROUP_HISTORY_STATUS_PENDING: &str = "pending";
 pub const GROUP_HISTORY_STATUS_DONE: &str = "done";
+/// 有**当前成员**的历史行因当前身份与已接受 v2 状态自证不符被硬闸拒绝：历史没有补全，
+/// 但自动清扫也不该每 60 秒对着同一页空转重试。与 `stopped`（用户主动停止）分开存，
+/// 与 `pending`（还会自动重试）分开：`gap` 是“看得见、可手动重试的缺口”，不是完成。
+pub const GROUP_HISTORY_STATUS_GAP: &str = "gap";
 /// 用户明确在任务中心按了「停止」。
 ///
 /// 与 `pending` 分开是语义，不是状态机洁癖：`pending` 会被 60 秒清扫任务自动重跑，
@@ -51,12 +55,14 @@ pub fn read_group_history_state(
 
 /// 交给界面的六档状态（**折算结果，不是盘上那个 `status` 字段**）。
 ///
-/// 盘上仍然只有 `pending` / `stopped` / `done` 三个值；这里多出来的三档
-/// （`none` / `running` / `gap`）是给前端决定「历史补齐」入口用的：
+/// 盘上是 `pending` / `stopped` / `done` / `gap` 四个值；这里多出来的两档
+/// （`none` / `running`）是给前端决定「历史补齐」入口用的：
 /// - `none`：盘上没有记录 = **从未被要求同步过**。不能把它读成"已补全"：
 ///   升级前就在群里的老成员正是这一类，他们手里很可能只有旧版本同步来的半份历史。
 /// - `running`：此刻在飞（内存闸 `group_history_active`），盘上状态可能还是 `pending`。
 /// - `gap`：盘上 `pending` 且上一趟已经落进过一部分（`synced > 0`）⇒ 确实有个洞。
+///   盘上显式 `gap` 也折算到这一档：有当前成员身份不符的行被拒绝，历史不完整、不再自动
+///   空转重试，但界面仍露出「补齐历史」入口（手动同步可重试）。
 pub const GROUP_HISTORY_VIEW_NONE: &str = "none";
 pub const GROUP_HISTORY_VIEW_PENDING: &str = "pending";
 pub const GROUP_HISTORY_VIEW_RUNNING: &str = "running";
@@ -86,6 +92,7 @@ fn history_status_view(
         }
         GROUP_HISTORY_STATUS_STOPPED => GROUP_HISTORY_STATUS_STOPPED,
         GROUP_HISTORY_STATUS_DONE => GROUP_HISTORY_STATUS_DONE,
+        GROUP_HISTORY_STATUS_GAP => GROUP_HISTORY_VIEW_GAP,
         _ => GROUP_HISTORY_VIEW_NONE,
     }
 }
@@ -622,6 +629,13 @@ mod group_history_db_tests {
             group_history_status(&conn, "g1", false),
             GROUP_HISTORY_VIEW_GAP,
             "pending 且已经落过一部分 ⇒ 确实有洞"
+        );
+        // 当前成员身份不符的硬闸拒绝落成显式 `gap`：可见缺口，且不能读成 `done`/`none`。
+        write_group_history_state(&conn, "g1", GROUP_HISTORY_STATUS_GAP, "", 12, 100).unwrap();
+        assert_eq!(
+            group_history_status(&conn, "g1", false),
+            GROUP_HISTORY_VIEW_GAP,
+            "当前成员身份不符导致历史不完整 ⇒ 盘上 gap 必须折算成可见缺口"
         );
 
         write_group_history_state(&conn, "g1", GROUP_HISTORY_STATUS_STOPPED, "", 12, 100).unwrap();

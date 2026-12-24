@@ -856,7 +856,9 @@ pub struct TransferInfo {
 /// 负责人 2026-10-16 的需求形状：新进群的人要自动拿到群里的聊天与群任务。这件事可能
 /// 跑一半就断网、重启、或那台最全的成员下线 ⇒ 必须有一个**落在盘上**的判断依据
 /// （INV-P26：能从盘上证实的状态不许从界面上的读数倒推）。
-/// `status` 只有两个值：`pending`（还要继续，含"一趟没跑完"）与 `done`（这一趟收口了）。
+/// `status` 取值：`pending`（还要继续，含"一趟没跑完"）、`done`（这一趟收口了）、
+/// `stopped`（用户主动停止，可手动恢复）与 `gap`（当前成员身份不符导致历史不完整，
+/// 可见缺口、不自动空转重试，可手动重试）。
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GroupHistorySyncState {
     pub status: String,

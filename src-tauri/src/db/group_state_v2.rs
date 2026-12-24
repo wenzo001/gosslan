@@ -201,19 +201,32 @@ pub fn group_v2_sender_allowed(
         == Some(sender_ed25519))
 }
 
-/// 群历史同步页只有 `sender_id`、没有信封上的 Ed25519 公钥；已接受 v2 状态存在时，必须用
-/// 本机保存的**当前 Hello / 好友身份证据**（`v2att:{sender}` 与 `friends.ed25519_pubkey`）
-/// 验证发送者仍绑定在状态成员自证上。
+/// 群历史同步页只有 `sender_id`、没有信封上的 Ed25519 公钥；已接受 v2 状态存在时，对
+/// **当前成员**用本机保存的当前 Hello / 好友身份证据（`v2att:{sender}` 与
+/// `friends.ed25519_pubkey`）核对其仍绑定在状态成员自证上；对**不在当前名册里**的发送者
+/// 按设计 §6.4 的「已授权当前成员证词」接收。
+///
+/// 设计 §6.4 的边界（历史语义不变 / 没有 sender-origin proof）：
+/// - 群历史页由持有当前 epoch 群钥的**当前成员**密封交出，是授权成员的证词；
+/// - 历史条目没有原始发送者独立签名，本机这里也只有 `sender_id` 一个字段；
+/// - v2 不承诺按发送者证明历史，也不承诺“新成员看不到旧历史”。
+///
+/// 因此判定分两档（**不能**要求非当前 sender 仍在当前名册/当前身份证据里）：
+/// - **当前成员**（`member_ed25519_from_state` 找到唯一有效自证）：保持换身份硬闸——
+///   `sender_id == me` 时本机身份已通过入口校验，直接放行；否则至少存在一种当前身份证据
+///   （v2att、friend ed25519），且所有存在的证据都等于状态里该成员的已验签自证公钥
+///   ⇒ `Ok(true)`；缺失全部证据或任一证据不符 ⇒ `Ok(false)`。这堵的是「实时入站已经校验
+///   发送者当前公钥，但重连时群历史同步按 sender_id 直接把换身份后的消息重新灌回库里」
+///   那条旁路。
+/// - **非当前成员**（不在状态名册/没有状态内自证：已退群、被移除的前成员，或从未入群的
+///   任意 sender_id）：一律 `Ok(true)`。这里只有 `sender_id`，本机无法区分“前成员”与
+///   “任意未知 id”；若因不在当前名册/缺当前证据就拒绝，前成员离群前的历史会被静默丢掉
+///   （而页面照样推进游标、甚至写 `done`）。按当前成员证词接收，不声称这是发送者本人
+///   签过的历史。这不是“按发送者证明历史”，也没有放宽当前成员的身份硬闸。
 ///
 /// - 无 `gsv2:`（真 legacy 群）⇒ `Ok(true)`，保留旧行为；
-/// - 本地身份与状态 `me` 自证不符、状态/存储读取失败 ⇒ `Err`（调用方整页 fail closed）；
-/// - 发送者不在状态名册/自证无效 ⇒ `Ok(false)`；
-/// - `sender_id == me`：本机身份已通过入口校验，直接放行；
-/// - 至少存在一种当前身份证据，且所有存在的证据（v2att、friend ed25519）都等于状态里该成员
-///   的已验签自证公钥 ⇒ `Ok(true)`；缺失全部证据或任一证据不符 ⇒ `Ok(false)`（fail closed）。
-///
-/// 这堵的是「实时入站已经校验发送者当前公钥，但重连时群历史同步按 sender_id 直接把换身份
-/// 后的消息重新灌回库里」那条旁路。
+/// - 本地身份与状态 `me` 自证不符、状态/存储/身份证据读取失败 ⇒ `Err`（调用方整页
+///   fail closed，不得降级为 legacy 或只跳过坏行）。
 pub fn group_v2_history_sender_allowed(
     conn: &rusqlite::Connection,
     group_id: &str,
@@ -231,7 +244,10 @@ pub fn group_v2_history_sender_allowed(
     }
     let Some(expected) = crate::e2ee_v2::member_ed25519_from_state(&envelope.state, sender_id)
     else {
-        return Ok(false);
+        // 非当前成员：按 §6.4 的当前成员证词接收。只凭 `sender_id` 无法把“前成员”与
+        // “从未入群的任意 id”分开；拒绝它们会把前成员离群前的历史随游标一起静默丢掉。
+        // 当前成员仍走下面的换身份硬闸（`expected` 存在时）。
+        return Ok(true);
     };
     if sender_id == me {
         return Ok(true);
@@ -1673,9 +1689,10 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
         .is_err());
     }
 
-    /// 群历史同步页（只有 sender_id）：用当前 Hello 落库的 v2att 与 friends ed25519 锚点
-    /// 核对发送者仍绑定在状态成员自证上；换钥后的新 v2att / 朋友层新锚点 ⇒ 拒绝；
-    /// 无任何当前证据 ⇒ fail closed 拒绝；真 legacy（无 gsv2）保持旧行为。
+    /// 群历史同步页（只有 sender_id）对**当前成员**：用当前 Hello 落库的 v2att 与
+    /// friends ed25519 锚点核对发送者仍绑定在状态成员自证上；换钥后的新 v2att /
+    /// 朋友层新锚点 ⇒ 拒绝；无任何当前证据 ⇒ fail closed 拒绝；真 legacy（无 gsv2）
+    /// 保持旧行为。非当前成员/未知 sender 的证词规则见下一条测试。
     #[test]
     fn group_v2_history_sender_admission_uses_current_hello_and_friend_evidence() {
         let actors = GroupActors::generate();
@@ -1737,10 +1754,11 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             super::group_v2_history_sender_allowed(&no_anchors, GROUP, OWNER, MEMBER, &member_key_s),
             Ok(false)
         );
-        // 发送者不在状态名册里 ⇒ 拒绝。
+        // 非当前成员/未知 sender 的历史行按 §6.4 当前成员证词放行（不再要求当前名册成员资格）：
+        // 只有 sender_id、没有 sender-origin proof，拒绝会把前成员离群前的历史静默丢掉。
         assert_eq!(
             super::group_v2_history_sender_allowed(&conn, GROUP, NEWCOMER, MEMBER, &member_key_s),
-            Ok(false)
+            Ok(true)
         );
         // 本地身份已换 ⇒ Err（调用方整页 fail closed）。
         let err = super::group_v2_history_sender_allowed(
@@ -1764,6 +1782,103 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             ),
             Ok(true)
         );
+    }
+
+    /// 设计 §6.4 的群历史语义：历史页是“授权当前成员证词”，没有 sender-origin proof。
+    /// - **前成员**（已从当前已接受状态移除/退群）离群前的历史行必须保留，不得因“不在
+    ///   当前名册”被拒；即使本机已经没有他的当前身份锚点也按证词接收；
+    /// - 从未入群的任意 `sender_id` 同样按证词接收（只有 sender_id，无法与前成员区分）；
+    /// - 当前成员仍受换身份硬闸约束：锚点与状态自证不符/缺失仍拒绝；
+    /// - 本地身份不再是状态成员 / 状态损坏仍必须 `Err`，不得降级或放行。
+    #[test]
+    fn group_v2_history_sender_admission_preserves_former_member_and_unknown_testimony() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        let owner_key = member_key(&actors, OWNER);
+        let member_key_s = member_key(&actors, MEMBER);
+
+        // 一份“MEMBER 已离群”的更高版本签名状态（v4：OWNER/ADMIN_A/ADMIN_B）。
+        let without_member = actors.owner_signed(|state| {
+            state.state_version = 4;
+            state.members.retain(|m| m != MEMBER);
+            state.v2_members.retain(|a| a.device_id != MEMBER);
+            state.key_wraps.retain(|w| w.member_id != MEMBER);
+        });
+        assert!(!without_member.state.members.iter().any(|m| m == MEMBER));
+        assert_eq!(
+            crate::e2ee_v2::member_ed25519_from_state(&without_member.state, MEMBER),
+            None,
+            "夹具：MEMBER 已不在当前已接受状态名册/自证里"
+        );
+        super::set_group_state_v2(&conn, &without_member).unwrap();
+
+        // 本机仍以 OWNER 身份读取；前成员 MEMBER 的历史行必须放行（不再要求当前名册成员资格）。
+        assert_eq!(
+            super::group_v2_history_sender_allowed(&conn, GROUP, MEMBER, OWNER, &owner_key),
+            Ok(true),
+            "前成员离群前的历史行是当前成员证词，不得因不在当前名册被静默丢掉"
+        );
+        // 连它的当前身份锚点都被清掉/换成别的钥也不影响历史证词：§6.4 没有 sender-origin
+        // proof，历史页本身由当前成员用当前群钥密封交出。
+        super::clear_peer_v2_attestation(&conn, MEMBER).unwrap();
+        super::add_friend(&conn, MEMBER, MEMBER, None).unwrap();
+        super::update_friend_pubkeys(&conn, MEMBER, None, Some(&owner_key)).unwrap();
+        assert_eq!(
+            super::group_v2_history_sender_allowed(&conn, GROUP, MEMBER, OWNER, &owner_key),
+            Ok(true),
+            "前成员的历史行不依赖当前身份锚点（§6.4 无 sender-origin proof）"
+        );
+
+        // 从未入群的任意 sender_id 同样按当前成员证词接收：本机只有 sender_id，无法与
+        // 前成员区分，拒绝它会制造“同步 done 但历史静默缺行”的洞。
+        assert_eq!(
+            super::group_v2_history_sender_allowed(&conn, GROUP, NEWCOMER, OWNER, &owner_key),
+            Ok(true),
+            "未知/任意 sender 按当前成员证词放行，不能静默丢行"
+        );
+
+        // 当前成员仍走换身份硬闸：ADMIN_A 的 v2att 被换成新钥 ⇒ 拒绝（本机仍是 OWNER）。
+        let new_identity = Identity::generate();
+        let new_att = sign_member_v2(&new_identity, ADMIN_A, MEMBER_V2_VERSION, 0);
+        super::set_peer_v2_attestation(&conn, ADMIN_A, &new_att).unwrap();
+        assert_eq!(
+            super::group_v2_history_sender_allowed(&conn, GROUP, ADMIN_A, OWNER, &owner_key),
+            Ok(false),
+            "当前成员换钥后的 v2att 与状态自证不符必须拒绝"
+        );
+        // 当前成员缺全部当前证据也拒绝（缺锚点 ≠ 前成员）。
+        super::clear_peer_v2_attestation(&conn, ADMIN_A).unwrap();
+        super::add_friend(&conn, ADMIN_A, ADMIN_A, None).unwrap();
+        assert_eq!(
+            super::group_v2_history_sender_allowed(&conn, GROUP, ADMIN_A, OWNER, &owner_key),
+            Ok(false),
+            "当前成员缺全部当前身份证据必须 fail closed 拒绝"
+        );
+
+        // 本机自身已不在状态名册（身份失配）⇒ Err，整页 fail closed，不得按 legacy/证词放行。
+        let err = super::group_v2_history_sender_allowed(
+            &conn,
+            GROUP,
+            OWNER,
+            MEMBER,
+            &member_key_s,
+        )
+        .expect_err("本地身份不再是状态成员必须 Err");
+        assert!(
+            err.contains("local identity key does not match"),
+            "err={err}"
+        );
+        // 状态损坏 ⇒ Err，不得回退 legacy。
+        let corrupt = active_conn(&actors);
+        set_setting(&corrupt, &format!("gsv2:{GROUP}"), "{not-json").unwrap();
+        assert!(super::group_v2_history_sender_allowed(
+            &corrupt,
+            GROUP,
+            MEMBER,
+            OWNER,
+            &owner_key
+        )
+        .is_err());
     }
 
     #[test]

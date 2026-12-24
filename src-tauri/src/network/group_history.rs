@@ -389,6 +389,11 @@ enum PageAttempt {
     /// 只有落成的那一页才允许推动游标，否则"落库失败"会变成"那几条永远不再要"。
     Applied {
         inserted: usize,
+        /// 本页因**当前成员**当前身份与已接受 v2 状态成员自证不符（换身份硬闸）而被拒的
+        /// 历史行数（消息 + 文件台账）。前成员/未知 sender 按 §6.4 当前成员证词放行，
+        /// 不计在这里。非零 ⇒ 这一页不是完整落成：游标不得当完整页推进，整趟也不得写
+        /// `done`，必须留下可见缺口（盘上 `gap`）并结束这一趟，避免死循环。
+        identity_rejected: usize,
         has_more: bool,
         next_seq: i64,
         next_id: i64,
@@ -446,6 +451,8 @@ pub async fn run_group_history_sync(state: &Arc<AppState>, group_id: &str) -> Sy
     let mut synced = 0i64;
     let mut total_declared = 0i64;
     let mut pages = 0usize;
+    // 因当前成员身份不符被硬闸拒绝的历史行总数。非零 ⇒ 这一趟不算收口，不能写 `done`。
+    let mut identity_rejected_total = 0usize;
     // 横幅露过面没有：第一条 `running` 事件才算露面。"密钥未到"要不要喊那句错就取决于它
     // （见 `should_announce_key_missing`：没露过面就喊 = 把正常的进行中状态报成失败）。
     let mut banner_seen = false;
@@ -518,6 +525,7 @@ pub async fn run_group_history_sync(state: &Arc<AppState>, group_id: &str) -> Sy
         match attempt {
             PageAttempt::Applied {
                 inserted,
+                identity_rejected,
                 has_more,
                 next_seq,
                 next_id,
@@ -535,6 +543,14 @@ pub async fn run_group_history_sync(state: &Arc<AppState>, group_id: &str) -> Sy
                     None,
                 );
                 banner_seen = true;
+                if identity_rejected > 0 {
+                    // 当前成员身份不符是硬闸：这一页只落成了可放行的行，绝不能把它当完整
+                    // 页推进游标继续下一页/最终写 `done`（那样被拒行会被永久跳过）。结束
+                    // 这一趟，在循环外写可见的 `gap`：不是 `done`，也不是会被清扫器每 60 秒
+                    // 无限重试的 `pending`（手动同步可重试）。
+                    identity_rejected_total += identity_rejected;
+                    break;
+                }
                 if !has_more {
                     break;
                 }
@@ -682,6 +698,50 @@ pub async fn run_group_history_sync(state: &Arc<AppState>, group_id: &str) -> Sy
         }
     }
 
+    if identity_rejected_total > 0 {
+        // 缺口必须落在盘上且可见：既不能写 `done`（那会把被拒行永久当作不存在），也不能
+        // 留 `pending`（清扫器每 60 秒重取同一页，当前成员身份不变时只会无限空转）。
+        // `gap` 让界面继续露出「补齐历史」入口；手动同步会把标记写回 `pending` 再试。
+        let marked = {
+            let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            db::write_group_history_state(
+                &dbc,
+                group_id,
+                db::GROUP_HISTORY_STATUS_GAP,
+                &source,
+                synced,
+                total_declared,
+            )
+        };
+        if let Err(e) = marked {
+            state.logger.error(
+                "group",
+                format!("群历史缺口标记写失败 group={group_id}：{e} —— 下一轮清扫可能再次尝试"),
+            );
+        }
+        state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_HISTORY_IDENTITY_GAP group={group_id} source={source} rejected={identity_rejected_total} synced={synced} —— 当前成员身份与已接受 v2 状态自证不符，历史未完整；不写 done（盘上 gap，手动同步可重试）"
+            ),
+        );
+        emit_progress(
+            state,
+            group_id,
+            &source,
+            synced,
+            total_declared,
+            "failed",
+            Some("identity mismatch"),
+        );
+        return SyncOutcome::Incomplete {
+            synced,
+            reason: format!(
+                "有 {identity_rejected_total} 行历史因当前成员身份不符被拒，未写完成标记"
+            ),
+        };
+    }
+
     let marked = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
         db::write_group_history_state(
@@ -780,11 +840,15 @@ async fn try_one_page(
     let total_seen = body.total;
     let (has_more, next_seq, next_id) = (body.has_more, body.next_seq, body.next_id);
 
-    // 身份准入（已接受 v2 状态存在时）：历史页只有 sender_id，没有实时信封上的 Ed25519；
-    // 用本机保存的当前 Hello/friend 身份证据核对该 sender 仍是状态里已验签自证的那个人。
-    // 发送者当前身份与状态自证不符（例如群主/成员换钥后朋友层已显式换钥）的历史行整行
-    // 不落库，避免重连补拉绕过实时 `handle_gossip` 的同一道身份门。
+    // 身份准入（已接受 v2 状态存在时）：历史页只有 sender_id，没有实时信封上的 Ed25519。
+    // 对**当前成员**仍用本机保存的当前 Hello/friend 身份证据核对该 sender 是状态里已验签
+    // 自证的那个人；当前身份与状态自证不符（例如换钥后朋友层已显式换钥）的历史行不落库，
+    // 避免重连补拉绕过实时 `handle_gossip` 的同一道身份门。对**非当前成员**（前成员/未知
+    // sender）按设计 §6.4 的当前成员证词放行（只有 sender_id、没有 sender-origin proof）；
+    // 这里不能因为“已不在当前名册”而丢行。
     // 本地身份不符 / 状态读坏 / 证据读取失败 ⇒ 整页失败（fail closed，不写任何一行）。
+    // 当前成员被拒行非零 ⇒ 本页只算部分落成：`identity_rejected` 带回调用方，由它停在
+    // 缺口并写可见 `gap`（不推游标继续、不写 done）。
     let me = state.device_id.clone();
     let me_ed = state.identity.ed25519_public_b64();
     let mut history_rejected = 0usize;
@@ -843,7 +907,7 @@ async fn try_one_page(
         state.logger.warn(
             "group",
             format!(
-                "code=GROUP_HISTORY_V2_SENDER_MISMATCH group={group_id} source={source} rejected={history_rejected} senders=[{}] —— 发送者当前 Hello/好友身份公钥与已接受 v2 状态成员自证不符，相关历史行不落库",
+                "code=GROUP_HISTORY_V2_SENDER_MISMATCH group={group_id} source={source} rejected={history_rejected} senders=[{}] —— 发送者是当前成员但当前 Hello/好友身份公钥与已接受 v2 状态成员自证不符，相关历史行不落库；本页不能当作完整落成（不写 done，游标停在缺口）",
                 rejected_senders.join(",")
             ),
         );
@@ -895,6 +959,7 @@ async fn try_one_page(
     }
     PageAttempt::Applied {
         inserted: stats.inserted,
+        identity_rejected: history_rejected,
         has_more,
         next_seq,
         next_id,
@@ -1740,6 +1805,10 @@ mod group_history_engine_tests {
             "用户在任务中心按过停止 ⇒ 60 秒清扫不许自动把它重新排起来（否则「已停止」只维持一分钟）"
         );
         assert!(
+            !should_sync_group(Some(db::GROUP_HISTORY_STATUS_GAP)),
+            "当前成员身份不符的可见缺口（gap）不许被清扫器每 60 秒自动重跑成死循环；手动同步才会写回 pending"
+        );
+        assert!(
             !should_sync_group(None),
             "升级前就在群里的老成员不许被动开始拉历史"
         );
@@ -2120,6 +2189,81 @@ mod group_history_engine_tests {
             1,
             "本册生产码里 DONE 这个值现数到 {} 处（登记 1 处 = 收口那一次写）；多一处就是第二个家",
             body.matches("db::GROUP_HISTORY_STATUS_DONE").count()
+        );
+    }
+
+    /// 审计 finding #3（2026-12-25）：当前成员换身份的历史行仍被硬闸拒绝，但不能像缺文件那样
+    /// “留痕后照常推进游标/最终写 done”。这一格钉四件事：
+    /// ① `try_one_page` 把当前成员被拒行数随 `PageAttempt::Applied` 带回（不是只打日志）；
+    /// ② 调用方在 `identity_rejected > 0` 时先停缺口（在游标推进之前 `break`），不在同一趟
+    ///    继续下一页，也不会原地重取同一页；
+    /// ③ 缺口分支写盘上 `gap`、返回 `Incomplete`，且位于写 `done` 之前 ⇒ 有被拒行绝不写 done；
+    /// ④ `gap` 折算为界面可见缺口且清扫器不自动重跑（避免永久身份不符时无限循环）。
+    #[test]
+    fn an_identity_rejection_holds_the_cursor_and_records_a_visible_gap() {
+        let raw = include_str!("group_history.rs");
+        let page = crate::tests::rust_fn_body(raw, "async fn try_one_page(");
+        assert!(
+            page.contains("identity_rejected: history_rejected"),
+            "当前成员被拒行数必须随 PageAttempt::Applied 返回给游标控制方，不能只打日志后照常推进"
+        );
+
+        let body = engine_body();
+        let applied_at = body
+            .find("PageAttempt::Applied{inserted,identity_rejected")
+            .expect("Applied 分支必须显式携带 identity_rejected");
+        let next_arm = body[applied_at..]
+            .find("PageAttempt::DbFailure(reason)")
+            .map(|i| applied_at + i)
+            .expect("Applied 分支之后的 DbFailure 臂锚点不见了");
+        let applied = &body[applied_at..next_arm];
+        let hold = applied
+            .find("ifidentity_rejected>0{")
+            .expect("Applied 分支必须按 identity_rejected 停在缺口（不能静默推进游标）");
+        let advance = applied
+            .find("after_seq=next_seq")
+            .expect("游标推进锚点不见了");
+        assert!(
+            hold < advance,
+            "身份缺口检查必须早于游标推进：hold={hold} advance={advance}"
+        );
+        assert!(
+            applied[hold..advance].contains("break;"),
+            "命中身份缺口必须结束这一趟循环（不许原地重取同一页或继续下一页）"
+        );
+
+        let gap_write = body
+            .find("db::GROUP_HISTORY_STATUS_GAP,")
+            .expect("身份缺口必须写盘上 gap（可见失败），不能只打日志");
+        let done_write = body
+            .find("db::GROUP_HISTORY_STATUS_DONE,")
+            .expect("完成标记写入点还在");
+        assert!(
+            gap_write < done_write,
+            "gap 分支必须在 done 之前返回：出现被拒行时不许落到写 done"
+        );
+        let gap_to_done = &body[gap_write..done_write];
+        assert!(
+            gap_to_done.contains("returnSyncOutcome::Incomplete"),
+            "gap 分支必须返回 Incomplete（不写完成标记）"
+        );
+        let gap_guard = body
+            .find("ifidentity_rejected_total>0{")
+            .expect("gap 分支必须由被拒总数驱动");
+        assert!(
+            gap_guard < gap_write,
+            "被拒总数判断必须先于 gap 写入：guard={gap_guard} write={gap_write}"
+        );
+
+        // 盘上 gap 的折算：界面可见缺口；清扫器不自动重跑（否则永久身份不符会无限循环）。
+        assert!(
+            !should_sync_group(Some(db::GROUP_HISTORY_STATUS_GAP)),
+            "gap 必须不触发 60 秒清扫自动重试"
+        );
+        let db_book = include_str!("../db/group_history.rs");
+        assert!(
+            db_book.contains("GROUP_HISTORY_STATUS_GAP => GROUP_HISTORY_VIEW_GAP"),
+            "盘上 gap 必须折算成界面可见的 gap 档（不是 none/done）"
         );
     }
 

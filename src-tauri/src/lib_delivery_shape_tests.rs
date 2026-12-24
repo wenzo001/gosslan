@@ -1664,9 +1664,11 @@ fn group_message_admission_binds_sender_key_to_v2_state_proof() {
     );
 }
 
-/// 重连时的群历史补拉是群消息入库的第二条路径：历史页没有信封上的 Ed25519，必须用本机
-/// 保存的当前 Hello/friend 身份证据（v2att + friends.ed25519）核对该 sender 仍绑在已接受
-/// v2 状态成员自证上；不符的行不落库，本地身份/状态读坏时整页 fail closed。
+/// 重连时的群历史补拉是群消息入库的第二条路径：历史页没有信封上的 Ed25519，对**当前成员**
+/// 必须用本机保存的当前 Hello/friend 身份证据（v2att + friends.ed25519）核对该 sender 仍
+/// 绑在已接受 v2 状态成员自证上；不符的行不落库，本地身份/状态读坏时整页 fail closed。
+/// **非当前成员**（已退群/被移除的前成员或任意未知 sender_id）按设计 §6.4 的当前成员证词
+/// 放行——只有 sender_id、没有 sender-origin proof，不得因不在当前名册静默丢掉历史行。
 #[test]
 fn group_history_page_admission_binds_sender_to_v2_state_proof() {
     let history = include_str!("network/group_history.rs");
@@ -1703,6 +1705,29 @@ fn group_history_page_admission_binds_sender_to_v2_state_proof() {
     assert!(
         helper.contains("Ok(anchors > 0)") || helper.contains("anchors > 0"),
         "缺失全部当前身份证据必须 fail closed（不得凭 sender_id 放行）"
+    );
+    // §6.4：非当前成员（状态里找不到唯一有效自证）必须走证词放行，而不是 Ok(false)；
+    // 这段必须位于「当前成员换身份硬闸」（sender_id == me / anchors）之前。反例自证：
+    // 把该分支改回 Ok(false) 会让 non_current 里出现 return Ok(false) / 找不到 Ok(true) ⇒ 红。
+    let expected_at = helper
+        .find("let Some(expected) = crate::e2ee_v2::member_ed25519_from_state(&envelope.state, sender_id)")
+        .expect("历史发送者准入必须按当前状态自证区分「当前成员 / 非当前成员」");
+    let self_at = helper[expected_at..]
+        .find("if sender_id == me")
+        .map(|i| expected_at + i)
+        .expect("当前成员的 me 直通分支不见了");
+    let non_current_branch = &helper[expected_at..self_at];
+    assert!(
+        non_current_branch.contains("return Ok(true);"),
+        "非当前成员（前成员/未知 sender）必须按 §6.4 当前成员证词放行；拒绝会静默丢掉前成员历史"
+    );
+    assert!(
+        !non_current_branch.contains("return Ok(false);"),
+        "不得仅因发送者不在当前名册/缺当前证据就拒绝历史行（§6.4 没有 sender-origin proof）"
+    );
+    assert!(
+        helper[self_at..].contains("return Ok(false);"),
+        "当前成员身份证据不符仍必须是硬闸 Ok(false)（不得被证词规则放宽）"
     );
 }
 
