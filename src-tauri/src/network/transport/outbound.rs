@@ -283,6 +283,13 @@ pub async fn try_send(state: &AppState, peer_id: &str, msg: &Message) -> Result<
         }
     };
 
+    // E2E 专用故障注入：`GOSSLAN_E2E_DROP_FIRST_GROUP_STATE_V2=group[@version[@peer]]`
+    // 丢弃该进程内第一条匹配的 GroupStateV2（模拟已入队但链路抖动丢帧）。仅测试进程设置；
+    // 命中后仍返回 Ok，让调用方按「已入队」登记有界重投（与真实丢帧后的发送端状态一致）。
+    if group_state_v2_e2e_fault_drop(state, peer_id, msg) {
+        return Ok(());
+    }
+
     // ② 取健康阈值与 mesh 连接（两把锁分别取，不嵌套）。
     let (health_timeout_ms, max_failures) = {
         let pm = state.peer_manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -328,6 +335,56 @@ pub async fn try_send(state: &AppState, peer_id: &str, msg: &Message) -> Result<
         }
     }
     res
+}
+
+/// 只供 E2E 的丢帧故障开关：进程级一次性，匹配 group / 可选 version / 可选 peer。
+/// 生产环境不设置 `GOSSLAN_E2E_DROP_FIRST_GROUP_STATE_V2` 时永远返回 false（零行为变化）。
+fn group_state_v2_e2e_fault_drop(state: &AppState, peer_id: &str, msg: &Message) -> bool {
+    static DROP_FIRST: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let Ok(spec) = std::env::var("GOSSLAN_E2E_DROP_FIRST_GROUP_STATE_V2") else {
+        return false;
+    };
+    if spec.is_empty() {
+        return false;
+    }
+    let Message::GroupStateV2 { envelope, .. } = msg else {
+        return false;
+    };
+    let mut parts = spec.split('@');
+    let want_group = parts.next().unwrap_or("");
+    let want_version = parts.next().unwrap_or("");
+    let want_peer = parts.next().unwrap_or("");
+    if !want_group.is_empty() && want_group != envelope.state.group_id {
+        return false;
+    }
+    if !want_version.is_empty()
+        && want_version.parse::<u64>().ok() != Some(envelope.state.state_version)
+    {
+        return false;
+    }
+    if !want_peer.is_empty() && want_peer != peer_id {
+        return false;
+    }
+    if DROP_FIRST
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    state.logger.warn(
+        "group",
+        format!(
+            "code=GROUP_STATE_V2_FAULT_DROPPED group={} peer={peer_id} version={} （E2E 丢弃首条 GroupStateV2）",
+            envelope.state.group_id, envelope.state.state_version
+        ),
+    );
+    true
 }
 
 /// 为一条**有序字节流**（文件分片）解析它应当钉住的链路：选路结果里那条"实际会走的"连接。

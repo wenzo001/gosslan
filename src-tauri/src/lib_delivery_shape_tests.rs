@@ -1867,8 +1867,15 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
     );
     assert_eq!(
         arm.matches(".await").count(),
-        1,
-        "GroupStateV2 接收臂只允许一处 await（Ok(true) 后锁外的撤回重放）；新增异步副作用需同步更新守卫"
+        2,
+        "GroupStateV2 接收臂只允许两处 await：提交后锁外的待重放撤回 + 按 apply 结果回的 GroupStateAck；新增异步副作用需同步更新守卫"
+    );
+    let ack_send_at = arm
+        .find("send_group_state_ack(")
+        .expect("提交/幂等命中后必须回 GroupStateAck（发送端据此清 pending）");
+    assert!(
+        match_at < ack_send_at && arm[ack_send_at..].contains(".await"),
+        "GroupStateAck 必须在 match accepted 之后、真正 await 发送（抢在提交前回 ACK 会让丢事务变成永久假确认）"
     );
     for forbidden in [
         "handle_group_key(",
@@ -1951,8 +1958,15 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
     );
     assert_eq!(
         flat.matches(".await").count(),
-        1,
-        "签名状态接收臂只允许一处 await：Ok(true) 之后的待重放撤回"
+        2,
+        "签名状态接收臂只允许两处 await：Ok(true) 锁外的待重放撤回 + 按 apply 结果回的 GroupStateAck"
+    );
+    let ack_send_at = flat
+        .find("send_group_state_ack(")
+        .expect("签名状态接收臂提交/幂等命中后必须回 GroupStateAck");
+    assert!(
+        match_at < ack_send_at && flat[ack_send_at..].contains(".await"),
+        "GroupStateAck 必须在 match accepted 之后真正 await 发送"
     );
 
     let ok_true_at = flat
@@ -2480,12 +2494,25 @@ fn signed_group_state_v2_removal_path_is_wired_lock_safe_and_retried_on_hello() 
         "接受移除后必须先清内存群钥、再发事件（remove {key_remove_at} / emit {emit_at}）"
     );
     assert!(
-        flat[removal_at..].contains("Ok(true)=>{") && flat[removal_at..].contains("Ok(false)=>{}"),
-        "移除分支必须只在 Ok(true) 时清群钥/发事件，Ok(false) 不重复副作用"
+        flat[removal_at..].contains("Ok(true)=>{")
+            && flat[removal_at..].contains("Ok(false)=>{"),
+        "移除分支必须保留 Ok(true)/Ok(false) 两臂；只有 Ok(true) 清群钥/发事件，Ok(false) 只可回 ACK、不重复副作用"
+    );
+    let removal_ack_at = flat[removal_at..]
+        .find("send_group_state_ack(")
+        .expect("移除成功/已删幂等确认后必须回 GroupStateAck（发送端据此清 gsv2-left-pending）");
+    assert_eq!(
+        flat[removal_at..].matches(".await").count(),
+        1,
+        "移除分支只允许最终的一处 await：锁外回 GroupStateAck；DB 锁块/事件/日志均不得 await"
     );
     assert!(
-        !flat[removal_at..].contains(".await"),
-        "移除分支（DB 锁块 / 事件 / 日志）不得出现 await"
+        flat[removal_at + removal_ack_at..].contains(".await"),
+        "移除分支的 ACK 必须真正 await 发送"
+    );
+    assert!(
+        !flat[lock_at..block_end].contains(".await"),
+        "移除 DB 锁块内不得 await"
     );
     assert!(
         flat.contains("code=GROUP_STATE_V2_REMOVAL_REJECTED")

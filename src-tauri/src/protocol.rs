@@ -3237,6 +3237,19 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         transfers: Vec<crate::e2ee_v2::GroupStateEnvelopeV2>,
     },
+    /// 群状态送达确认（接收端提交 `GroupStateV2` 或幂等命中同状态后回给直连发送方）。
+    ///
+    /// 加法扩展：老端不认识 `type = "group_state_ack"` ⇒ 整帧降级成 `Message::Unknown`
+    /// （忽略、不断链、不重投）。本帧不携带密钥/名册/签名，**不改变任何群状态**：
+    /// 发送方只把它当作「该直连 peer 已持久化该版本」的证据，用于清除待重投登记与
+    /// 记录每 peer 已确认水位。发送方必须核对 `from == TCP peer_id`、`group_id` 与
+    /// `state_version` 确为本机签发/发送且仍未确认的版本；错群/错版本/错 peer 一律忽略。
+    GroupStateAck {
+        group_id: String,
+        state_version: u64,
+        /// ACK 发送方（接收状态的一端；必须等于 TCP 对端 device_id）。
+        from: String,
+    },
     /// 群文件发起（不含文件内容）。`sealed_file_key`：发送方为本 transfer
     /// 生成的随机 32B 文件会话密钥，用**群密钥** AEAD 封装（seal_symmetric）——
     /// 群内成员用本地 GroupKey 解封，群外与中继无法解开。

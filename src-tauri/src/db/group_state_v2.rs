@@ -645,6 +645,286 @@ pub(crate) fn clear_pending_removal_state(
     }
 }
 
+// ---- 群状态送达确认（GroupStateAck）的持久水位与有界重投登记 ----
+
+/// 心跳对同一未确认版本的最多发送次数（初始发送计入第 1 次）。
+/// 老端不认识 `GroupStateAck` ⇒ 永远不确认；次数用尽后停止心跳复送，但保留 pending
+/// 记录（不静默清掉），直到匹配 ACK 或 `confirmed >= pending.version` 才清除。
+pub(crate) const GROUP_STATE_RETRY_MAX_ATTEMPTS: u32 = 3;
+/// 第 1 次发送成功入队后的心跳退避；第 2 次之后拉长到 30s，第 3 次即封顶。
+const GROUP_STATE_RETRY_BACKOFF_MS: [i64; 2] = [5_000, 30_000];
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingGroupState {
+    pub version: u64,
+    #[serde(default)]
+    pub attempts: u32,
+    /// Unix ms；到期前心跳不重投（Hello 仍可按既有整份同步路径立即重发）。
+    #[serde(default)]
+    pub next_retry_at: i64,
+}
+
+/// 每 peer 的群状态送达跟踪，持久化在 settings `gsv2-ack:{peer}`（一个 JSON 对象）。
+///
+/// `confirmed` 是已被该 peer 明确确认的最高 `state_version`（按群）；`pending` 是本机
+/// 已签发/已发送但尚未获得匹配 ACK 的版本与重投退避。二者放在同一个 settings 值里，
+/// 确认水位与清 pending 才会原子生效；不新增表/队列/迁移。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PeerGroupStateDelivery {
+    #[serde(default)]
+    pub confirmed: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub pending: std::collections::BTreeMap<String, PendingGroupState>,
+}
+
+fn group_state_delivery_key(peer: &str) -> String {
+    format!("gsv2-ack:{peer}")
+}
+
+/// 读某 peer 的群状态送达跟踪；坏 JSON/读失败返回 `Err`（不折成空记录后覆盖）。
+pub(crate) fn group_state_ack_state(
+    conn: &Connection,
+    peer: &str,
+) -> Result<PeerGroupStateDelivery, String> {
+    match get_setting_checked(conn, &group_state_delivery_key(peer)).map_err(|e| e.to_string())? {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt group state delivery tracking for peer {peer:?}: {e}")),
+        None => Ok(PeerGroupStateDelivery::default()),
+    }
+}
+
+fn write_group_state_ack_state(
+    conn: &Connection,
+    peer: &str,
+    tracking: &PeerGroupStateDelivery,
+) -> Result<(), String> {
+    let key = group_state_delivery_key(peer);
+    if tracking.confirmed.is_empty() && tracking.pending.is_empty() {
+        delete_setting(conn, &key).map_err(|e| e.to_string())
+    } else {
+        set_setting(
+            conn,
+            &key,
+            &serde_json::to_string(tracking).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// 登记「该 peer 需要收到某个群状态版本」；幂等，同一版本保留已累计的重投次数。
+///
+/// - 已确认到该版本或更高 ⇒ 不登记，并清掉更旧的 pending（confirmed newer）；
+/// - 已有更高版本 pending ⇒ 不让旧版本把待确认水位回退；
+/// - 新版本（比 pending 高）⇒ 替换 pending 并重置重投预算。
+pub(crate) fn mark_group_state_pending(
+    conn: &Connection,
+    peer: &str,
+    group_id: &str,
+    version: u64,
+    now_ms: i64,
+) -> Result<(), String> {
+    if version == 0 {
+        return Ok(());
+    }
+    let mut tracking = group_state_ack_state(conn, peer)?;
+    let confirmed = tracking.confirmed.get(group_id).copied().unwrap_or(0);
+    if confirmed >= version {
+        let stale = tracking
+            .pending
+            .get(group_id)
+            .is_some_and(|p| p.version <= version);
+        if stale {
+            tracking.pending.remove(group_id);
+            write_group_state_ack_state(conn, peer, &tracking)?;
+        }
+        return Ok(());
+    }
+    match tracking.pending.get(group_id) {
+        Some(p) if p.version >= version => return Ok(()),
+        _ => {}
+    }
+    tracking.pending.insert(
+        group_id.to_string(),
+        PendingGroupState {
+            version,
+            attempts: 0,
+            next_retry_at: now_ms,
+        },
+    );
+    write_group_state_ack_state(conn, peer, &tracking)
+}
+
+/// 记录一次「已成功入队」的发送尝试并安排下一次心跳复送（有界退避）。
+///
+/// 只在 `try_send` 返回 Ok（帧已进队列）时调用；失败/无链路不消耗重试预算，
+/// pending 保持 due，由后续 Hello/心跳继续补发。
+pub(crate) fn note_group_state_send_attempt(
+    conn: &Connection,
+    peer: &str,
+    group_id: &str,
+    version: u64,
+    now_ms: i64,
+) -> Result<(), String> {
+    let mut tracking = group_state_ack_state(conn, peer)?;
+    let Some(pending) = tracking.pending.get_mut(group_id) else {
+        return Ok(());
+    };
+    if pending.version != version {
+        return Ok(());
+    }
+    pending.attempts = pending.attempts.saturating_add(1);
+    pending.next_retry_at = if pending.attempts >= GROUP_STATE_RETRY_MAX_ATTEMPTS {
+        i64::MAX
+    } else {
+        now_ms.saturating_add(GROUP_STATE_RETRY_BACKOFF_MS[(pending.attempts - 1) as usize])
+    };
+    write_group_state_ack_state(conn, peer, &tracking)
+}
+
+/// 取当前到点且仍有重投预算的 pending（按群 id 排序，便于测试与日志可复现）。
+pub(crate) fn due_group_state_pending(
+    conn: &Connection,
+    peer: &str,
+    now_ms: i64,
+    max_attempts: u32,
+) -> Result<Vec<(String, u64, u32)>, String> {
+    let tracking = group_state_ack_state(conn, peer)?;
+    let mut due: Vec<(String, u64, u32)> = tracking
+        .pending
+        .iter()
+        .filter(|(_, p)| p.attempts < max_attempts && p.next_retry_at <= now_ms)
+        .map(|(group, p)| (group.clone(), p.version, p.attempts))
+        .collect();
+    due.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(due)
+}
+
+/// 清掉某群的正常送达 pending（只在确认不再适用时调用，例如 peer 已不是当前成员/群已删除）。
+pub(crate) fn clear_group_state_pending(
+    conn: &Connection,
+    peer: &str,
+    group_id: &str,
+) -> Result<(), String> {
+    let mut tracking = group_state_ack_state(conn, peer)?;
+    if tracking.pending.remove(group_id).is_some() {
+        write_group_state_ack_state(conn, peer, &tracking)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GroupStateAckOutcome {
+    Accepted {
+        confirmed: u64,
+        cleared_pending: bool,
+        cleared_removal: bool,
+    },
+    Ignored(&'static str),
+}
+
+/// 核验并应用一条 `GroupStateAck`（调用方已核对 `from == TCP peer_id` 且不是本机）。
+///
+/// 只接受本机确实签发/发送过、且当前仍有效的版本：
+/// - `state_version` 不得超过当前已落库 `gsv2` 版本（没签发过的版本不认）；
+/// - 当前成员：该 peer 必须有该群的 pending 记录，或该版本等于当前已签发版本；
+///   允许迟到的旧版本 ACK 只推进 confirmed（不动更高 pending），但绝不凭 ACK 回退状态；
+/// - 已被移除者：仅当 `gsv2-left-pending:{peer}` 含本群且 ACK 版本等于当前移除状态版本
+///   （移除通知发的就是这份）才接受，随后清 `gsv2-left-pending`；
+/// - 错群/错版本/无 pending/已确认更高 ⇒ `Ignored`，不改任何持久化内容。
+///
+/// 清除 pending 只有两条路：匹配 ACK（本函数）或 `confirmed >= pending.version`
+/// （确认水位更高，见 `mark_group_state_pending` / 本函数更新 confirmed 后）。
+pub(crate) fn acknowledge_group_state_delivery(
+    conn: &Connection,
+    peer: &str,
+    group_id: &str,
+    state_version: u64,
+) -> Result<GroupStateAckOutcome, String> {
+    let Some(envelope) = get_group_state_v2(conn, group_id)? else {
+        return Ok(GroupStateAckOutcome::Ignored("unknown_group"));
+    };
+    let current_version = envelope.state.state_version;
+    if state_version == 0 || state_version > current_version {
+        return Ok(GroupStateAckOutcome::Ignored("version_not_issued"));
+    }
+    let mut tracking = group_state_ack_state(conn, peer)?;
+    let confirmed = tracking.confirmed.get(group_id).copied().unwrap_or(0);
+    if confirmed >= state_version {
+        return Ok(GroupStateAckOutcome::Ignored("stale_or_duplicate"));
+    }
+    let pending = tracking.pending.get(group_id).cloned();
+    let removal_pending = pending_removal_state_groups(conn, peer)?
+        .iter()
+        .any(|g| g == group_id);
+    let is_current_member = envelope.state.members.iter().any(|m| m == peer);
+    if is_current_member {
+        let Some(pending) = pending else {
+            return Ok(GroupStateAckOutcome::Ignored("no_pending_state"));
+        };
+        // 版本必须是「当前已签发版本」或「pending 记录覆盖的版本」；中间未登记版本不认。
+        if state_version != current_version && state_version > pending.version {
+            return Ok(GroupStateAckOutcome::Ignored("version_not_sent"));
+        }
+        let next_confirmed = confirmed.max(state_version);
+        tracking.confirmed.insert(group_id.to_string(), next_confirmed);
+        let cleared_pending = if pending.version <= state_version {
+            tracking.pending.remove(group_id);
+            true
+        } else {
+            false
+        };
+        write_group_state_ack_state(conn, peer, &tracking)?;
+        return Ok(GroupStateAckOutcome::Accepted {
+            confirmed: next_confirmed,
+            cleared_pending,
+            cleared_removal: false,
+        });
+    }
+    // 非当前成员：只有「确有待重投的移除通知且 ACK 版本 == 当前移除状态版本」才认。
+    if !removal_pending || state_version != current_version {
+        return Ok(GroupStateAckOutcome::Ignored("not_a_current_recipient"));
+    }
+    let next_confirmed = confirmed.max(state_version);
+    tracking.confirmed.insert(group_id.to_string(), next_confirmed);
+    let cleared_pending = tracking.pending.remove(group_id).is_some();
+    write_group_state_ack_state(conn, peer, &tracking)?;
+    clear_pending_removal_state(conn, peer, group_id)?;
+    Ok(GroupStateAckOutcome::Accepted {
+        confirmed: next_confirmed,
+        cleared_pending,
+        cleared_removal: true,
+    })
+}
+
+/// 移除通知重投的幂等确认：本机已删群、锚点已清，且持久化 `gsv2-floor` 已 ≥ 候选版本
+/// ⇒ 同一移除状态再次到达时无需再删一次，但仍可回 ACK（防首条 ACK 丢失后发送端永远留 pending）。
+///
+/// 不改变任何群状态；只读取当前状态/floor 并验证候选本身（签名/名册/密钥封装结构）。
+pub(crate) fn group_state_v2_removal_already_applied(
+    conn: &Connection,
+    candidate: &GroupStateEnvelopeV2,
+    me: &str,
+) -> Result<bool, String> {
+    validate_group_state_v2(candidate)?;
+    let group_id = candidate.state.group_id.as_str();
+    if candidate.state.members.iter().any(|m| m == me) {
+        return Ok(false);
+    }
+    if get_group_checked(conn, group_id)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    if get_group_state_v2(conn, group_id)?.is_some() {
+        return Ok(false);
+    }
+    let floor = get_setting_checked(conn, &format!("gsv2-floor:{group_id}"))
+        .map_err(|e| e.to_string())?
+        .and_then(|raw| raw.parse::<u64>().ok());
+    Ok(floor.is_some_and(|floor| floor >= candidate.state.state_version))
+}
+
 /// 非群主收到真实 `GroupMemberLeft` 后，把「某成员已主动退群」持久化在 settings
 /// `gsv2-departed:{group_id}`（JSON 数组）。群主离线期间，本机已接受签名状态仍可能是含
 /// 退群者的旧版本；记录用于拒绝旧群主回来时按陈旧名册重发的 legacy `GroupKeyGrant`
@@ -3898,5 +4178,291 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             super::departed_members(&conn, GROUP).unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    /// 审计发现 #4：`GroupStateAck` 的持久水位/待确认登记（settings `gsv2-ack:{peer}`）。
+    /// 真落盘一个文件库并重开，验证：
+    /// - pending 与重投退避跨进程重开仍在；
+    /// - 错群/错版本/错 peer 的 ACK 一律忽略且不改任何持久内容；
+    /// - 匹配 ACK 才推进 confirmed 并清 pending；重复 ACK 不再生效。
+    #[test]
+    fn group_state_ack_pending_survives_reopen_and_ignores_wrong_group_version_peer() {
+        let actors = GroupActors::generate();
+        let path = temp_removal_db_path();
+        remove_removal_db_files(&path);
+        let now = 100_000_i64;
+        {
+            let conn = Connection::open(&path).expect("建库");
+            conn.execute_batch(SCHEMA).expect("建表");
+            seed_online_sender(&conn, &actors);
+            let first = super::prepare_owner_group_state_v2(&conn, GROUP, OWNER, &actors.owner)
+                .unwrap()
+                .unwrap()
+                .0;
+            assert_eq!(first.state.state_version, 1);
+            super::mark_group_state_pending(&conn, ADMIN_A, GROUP, 1, now).unwrap();
+            super::note_group_state_send_attempt(&conn, ADMIN_A, GROUP, 1, now).unwrap();
+        }
+        let conn = Connection::open(&path).expect("重开库");
+        let tracking = super::group_state_ack_state(&conn, ADMIN_A).unwrap();
+        let pending = tracking
+            .pending
+            .get(GROUP)
+            .expect("pending 必须跨重开仍在");
+        assert_eq!(pending.version, 1);
+        assert_eq!(pending.attempts, 1);
+        assert_eq!(pending.next_retry_at, now + 5_000);
+        assert!(
+            super::due_group_state_pending(
+                &conn,
+                ADMIN_A,
+                now + 4_999,
+                super::GROUP_STATE_RETRY_MAX_ATTEMPTS
+            )
+            .unwrap()
+            .is_empty(),
+            "退避未到点不得重投"
+        );
+        assert_eq!(
+            super::due_group_state_pending(
+                &conn,
+                ADMIN_A,
+                now + 5_000,
+                super::GROUP_STATE_RETRY_MAX_ATTEMPTS
+            )
+            .unwrap(),
+            vec![(GROUP.to_string(), 1, 1)],
+            "退避到点应按群返回待重投版本与已用次数"
+        );
+
+        let raw_before = get_setting(&conn, &format!("gsv2-ack:{ADMIN_A}"));
+        assert_eq!(
+            super::acknowledge_group_state_delivery(&conn, ADMIN_A, "unknown-group", 1).unwrap(),
+            super::GroupStateAckOutcome::Ignored("unknown_group")
+        );
+        assert_eq!(
+            super::acknowledge_group_state_delivery(&conn, ADMIN_A, GROUP, 2).unwrap(),
+            super::GroupStateAckOutcome::Ignored("version_not_issued"),
+            "没签发过的更高版本不得被 ACK 确认"
+        );
+        assert_eq!(
+            super::acknowledge_group_state_delivery(&conn, ADMIN_B, GROUP, 1).unwrap(),
+            super::GroupStateAckOutcome::Ignored("no_pending_state"),
+            "另一个 peer 的 ACK 不得清 ADMIN_A 的 pending"
+        );
+        assert_eq!(
+            get_setting(&conn, &format!("gsv2-ack:{ADMIN_A}")),
+            raw_before,
+            "错群/错版本/错 peer 不得改动任何持久状态"
+        );
+        assert_eq!(
+            get_setting(&conn, &format!("gsv2-ack:{ADMIN_B}")),
+            None,
+            "错 peer 的 ACK 不得为它创建任何记录"
+        );
+
+        assert_eq!(
+            super::acknowledge_group_state_delivery(&conn, ADMIN_A, GROUP, 1).unwrap(),
+            super::GroupStateAckOutcome::Accepted {
+                confirmed: 1,
+                cleared_pending: true,
+                cleared_removal: false,
+            }
+        );
+        let after = super::group_state_ack_state(&conn, ADMIN_A).unwrap();
+        assert_eq!(after.confirmed.get(GROUP), Some(&1));
+        assert!(!after.pending.contains_key(GROUP), "匹配 ACK 必须清掉该群 pending");
+        assert_eq!(
+            super::acknowledge_group_state_delivery(&conn, ADMIN_A, GROUP, 1).unwrap(),
+            super::GroupStateAckOutcome::Ignored("stale_or_duplicate")
+        );
+        drop(conn);
+
+        let reopened = Connection::open(&path).expect("再次重开库");
+        assert_eq!(
+            super::group_state_ack_state(&reopened, ADMIN_A)
+                .unwrap()
+                .confirmed
+                .get(GROUP),
+            Some(&1),
+            "confirmed 水位必须持久化"
+        );
+        drop(reopened);
+        remove_removal_db_files(&path);
+    }
+
+    /// 老端不认 `GroupStateAck`（永不确认）时：心跳复送有界（最多 3 次成功入队），
+    /// 用尽后停止重投但**不**静默清 pending；新版本发布重置重投预算，迟到的旧 ACK
+    /// 只推进水位、不误清更高版本的 pending；`confirmed` 更高时旧版本不会再被登记。
+    #[test]
+    fn group_state_retry_is_bounded_without_ack_and_late_ack_only_advances_watermark() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(first.state.state_version, 1);
+        let t0 = 1_000_000_i64;
+        super::mark_group_state_pending(&sender, ADMIN_B, GROUP, 1, t0).unwrap();
+        super::note_group_state_send_attempt(&sender, ADMIN_B, GROUP, 1, t0).unwrap();
+        assert_eq!(
+            super::group_state_ack_state(&sender, ADMIN_B)
+                .unwrap()
+                .pending
+                .get(GROUP)
+                .unwrap()
+                .next_retry_at,
+            t0 + 5_000
+        );
+        super::note_group_state_send_attempt(&sender, ADMIN_B, GROUP, 1, t0 + 5_000).unwrap();
+        let second = super::group_state_ack_state(&sender, ADMIN_B).unwrap();
+        assert_eq!(second.pending.get(GROUP).unwrap().attempts, 2);
+        assert_eq!(
+            second.pending.get(GROUP).unwrap().next_retry_at,
+            t0 + 35_000
+        );
+        super::note_group_state_send_attempt(&sender, ADMIN_B, GROUP, 1, t0 + 35_000).unwrap();
+        let exhausted = super::group_state_ack_state(&sender, ADMIN_B).unwrap();
+        let pending = exhausted.pending.get(GROUP).expect("用尽后 pending 仍保留，不静默清掉");
+        assert_eq!(pending.attempts, 3);
+        assert_eq!(pending.next_retry_at, i64::MAX);
+        assert!(
+            super::due_group_state_pending(
+                &sender,
+                ADMIN_B,
+                i64::MAX - 1,
+                super::GROUP_STATE_RETRY_MAX_ATTEMPTS
+            )
+            .unwrap()
+            .is_empty(),
+            "老端无 ACK：3 次后心跳不得再重投"
+        );
+
+        // 新状态版本发布：重新获得一份重投预算（不是无限重试同一旧版本）。
+        super::rename_group(&sender, GROUP, "Engineering v2").unwrap();
+        let next = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(next.state.state_version, 2);
+        super::mark_group_state_pending(&sender, ADMIN_B, GROUP, 2, t0 + 100_000).unwrap();
+        let fresh = super::group_state_ack_state(&sender, ADMIN_B).unwrap();
+        assert_eq!(fresh.pending.get(GROUP).unwrap().version, 2);
+        assert_eq!(fresh.pending.get(GROUP).unwrap().attempts, 0);
+        assert_eq!(
+            super::due_group_state_pending(
+                &sender,
+                ADMIN_B,
+                t0 + 100_000,
+                super::GROUP_STATE_RETRY_MAX_ATTEMPTS
+            )
+            .unwrap(),
+            vec![(GROUP.to_string(), 2, 0)]
+        );
+        super::note_group_state_send_attempt(&sender, ADMIN_B, GROUP, 2, t0 + 100_000).unwrap();
+
+        // 迟到的 v1 ACK：只推进 confirmed=1；pending 仍是更新的 v2，不得误清。
+        assert_eq!(
+            super::acknowledge_group_state_delivery(&sender, ADMIN_B, GROUP, 1).unwrap(),
+            super::GroupStateAckOutcome::Accepted {
+                confirmed: 1,
+                cleared_pending: false,
+                cleared_removal: false,
+            }
+        );
+        let late = super::group_state_ack_state(&sender, ADMIN_B).unwrap();
+        assert_eq!(late.confirmed.get(GROUP), Some(&1));
+        assert_eq!(late.pending.get(GROUP).unwrap().version, 2);
+        // 匹配 v2 ACK 才收尾。
+        assert_eq!(
+            super::acknowledge_group_state_delivery(&sender, ADMIN_B, GROUP, 2).unwrap(),
+            super::GroupStateAckOutcome::Accepted {
+                confirmed: 2,
+                cleared_pending: true,
+                cleared_removal: false,
+            }
+        );
+        let done = super::group_state_ack_state(&sender, ADMIN_B).unwrap();
+        assert_eq!(done.confirmed.get(GROUP), Some(&2));
+        assert!(!done.pending.contains_key(GROUP));
+        // confirmed 已更高 ⇒ 旧版本不再登记 pending。
+        super::mark_group_state_pending(&sender, ADMIN_B, GROUP, 1, t0 + 200_000).unwrap();
+        let still = super::group_state_ack_state(&sender, ADMIN_B).unwrap();
+        assert!(
+            !still.pending.contains_key(GROUP),
+            "confirmed newer 后旧版本不得重新登记 pending"
+        );
+    }
+
+    /// 接收端瞬时 apply 失败（坏 `gsv2-departed` 读失败 → `Err`）不得被当成已接受；
+    /// 同一状态重试在故障消失后提交成功，随后才是可 ACK 的 `Ok(true)`。
+    #[test]
+    fn group_state_apply_transient_failure_is_retryable_and_only_ok_is_ackable() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        super::rename_group(&sender, GROUP, "Engineering v2").unwrap();
+        let next = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(next.state.state_version, 2);
+        let receiver = conn_with_legacy_group(&actors);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |_| {},
+            ),
+            Ok(true)
+        );
+        let first_raw = stored_raw(&receiver);
+        // 瞬时故障：departed 记录损坏 ⇒ 接受入口 Err；状态/名册/锚点都不得变化。
+        set_setting(
+            &receiver,
+            &format!("gsv2-departed:{GROUP}"),
+            "{not-json",
+        )
+        .unwrap();
+        let failed = super::apply_direct_group_state_v2(
+            &receiver,
+            &next,
+            &[],
+            None,
+            MEMBER,
+            &actors.member,
+            |_| {},
+        );
+        assert!(failed.is_err(), "瞬时 apply 失败必须返回 Err（上层因此不发 ACK）");
+        assert_eq!(stored_raw(&receiver), first_raw, "失败不得留下半份状态");
+        // 故障消失后同一帧重试：真正提交。
+        receiver
+            .execute(
+                "DELETE FROM settings WHERE key = ?1",
+                [format!("gsv2-departed:{GROUP}")],
+            )
+            .unwrap();
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &next,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |_| {},
+            ),
+            Ok(true),
+            "同一状态重试应转为 Ok(true)"
+        );
+        assert_eq!(get_group_state_v2(&receiver, GROUP).unwrap(), Some(next));
     }
 }

@@ -1409,6 +1409,9 @@ pub async fn handle_message(state: &Arc<AppState>, peer_id: &str, msg: Message) 
         // 前提同样是密钥已经先到（`GroupKey` 排在前面）。处理体在 `group_history` 引擎那册。
         | Message::GroupHistoryRequest { .. }
         | Message::GroupHistoryReply { .. }
+        // 群状态送达确认：与 GroupAck 同属群控制/元数据，按直连 peer 核对后只推进
+        // 发送侧的待确认水位/清 pending，不改任何群状态。
+        | Message::GroupStateAck { .. }
         // E2EE v2 群状态封套（2026-12-18）：与 `GroupKey` 同属群控制/元数据，走群族；
         // 直接发送方绑定与接受校验（含不换钥/不改 groups 表）都在 `handle_group_messages` 里。
         | Message::GroupStateV2 { .. }) => handle_group_messages(state, peer_id, m).await,

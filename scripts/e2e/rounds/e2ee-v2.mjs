@@ -97,6 +97,10 @@ const G21_NAME = "E2E-V2-Ident";
 // 回告群主完成移除/轮换；随后验证「群主先处理退群、再按 gk-invite 合法重邀 C」仍可用。
 const G26 = "g-e2e-v2-stale-leave";
 const G26_NAME = "E2E-V2-Stale-Leave";
+// 27（审计 finding #4）：GroupStateV2 送达确认 + 持久 pending/水位；稳定链路上首条状态帧
+// 被丢弃后由心跳复送恢复（不重连），接收端仅在提交/幂等命中后回 ACK，ACK 清 pending。
+const G27 = "g-e2e-v2-state-ack";
+const G27_NAME = "E2E-V2-State-Ack";
 const RUN_TAG = randomBytes(3).toString("hex");
 const LIE = process.argv.includes("--lie");
 const SCENARIO_ARG = process.argv.find((a) => a.startsWith("--scenario="));
@@ -283,6 +287,15 @@ function snap(inst, gid) {
       epochRaw, floor, left, pendingByPeer, v2att, friends, conv, msgs, outbox, retiredKeys, localEd25519,
     };
   } finally { db.close(); }
+}
+
+/// 某端为 peer 记录的群状态送达跟踪（settings `gsv2-ack:{peer}`，与生产同一份 JSON）：
+/// `confirmed[group]` = 已明确 ACK 的最高版本；`pending[group]` = 已签发/入队未确认版本 +
+/// 已用重投次数 + 下次心跳复送时间。无记录返回 null（不伪造默认值）。
+function ackTrackingOf(inst, peerId) {
+  const raw = setting(inst, `gsv2-ack:${peerId}`);
+  if (raw === null) return null;
+  try { return JSON.parse(raw); } catch { return { bad: "<bad-json>" }; }
 }
 
 /// `db::group_v2_active`（**实际保护能力**）的只读镜像（判据是 DB 里的真事实，不调用产品函数）。
@@ -1166,7 +1179,7 @@ async function bringUpG1() {
 
 /// 新开一个群 gid：四端基础行先落盘、只有 A 带签名 v1；B/C/D 必须经真实 Hello 收到并接受它。
 /// 这样 C/D 在后续场景里离线前已持有全部对端 v2att/好友锚点（真实握手所得，不靠夹具预填）。
-async function bringUpFreshGroup({ gid, name, keyRaw, env, prefix }) {
+async function bringUpFreshGroup({ gid, name, keyRaw, env, prefix, launchEnv = {} }) {
   await stopAll();
   for (const inst of ALL) {
     seedGroup(inst, {
@@ -1175,7 +1188,7 @@ async function bringUpFreshGroup({ gid, name, keyRaw, env, prefix }) {
     });
   }
   seedOwnerProofs();
-  for (const l of ["B", "C", "D", "A"]) launch(NODES[l]);
+  for (const l of ["B", "C", "D", "A"]) launch(NODES[l], launchEnv[l] ?? {});
   for (const inst of ALL) await bootWait(inst, prefix);
   await waitFor(() => ALL.every((inst) => {
     const s = snap(inst, gid);
@@ -1599,11 +1612,17 @@ async function scenario04() {
       && retiredMarker(NODES.D, G2, ctx.keys.g2k1),
     "D: 全删、floor=2、gk-left=A、K3 retired",
     brief(d) + ` retiredK3=${retiredMarker(NODES.D, G2, ctx.keys.g2k1)}`);
-  check("04 移除通知由 A 的 Hello 臂重投（日志 GROUP_STATE_V2_REMOVAL_SENT 命中 g2/D/version=2），且 A 按设计保留 pending（无回执帧）",
+  await waitFor(() => snap(NODES.A, G2).pendingByPeer.D === null
+    && countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G2, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1,
+  60_000, "04 D 删群后回 GroupStateAck(v2) ⇒ A 清 gsv2-left-pending:D");
+  check("04 移除通知由 A 的 Hello 臂重投（日志 GROUP_STATE_V2_REMOVAL_SENT 命中 g2/D/version=2）；D 真删群后回 GROUP_STATE_ACK_SENT，A 收下匹配 ACK（ACK_ACCEPTED）并清掉 gsv2-left-pending:D、confirmed=2",
     countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G2, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1
-      && JSON.stringify(snap(NODES.A, G2).pendingByPeer.D) === JSON.stringify([G2]),
-    "A 日志 ≥1 条 SENT(g2,D,v2)；pending 仍=[g2]",
-    JSON.stringify({ sent: countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G2, peer: ctx.crypto.D.deviceId, version: "2" }), pending: snap(NODES.A, G2).pendingByPeer.D }));
+      && snap(NODES.A, G2).pendingByPeer.D === null
+      && ackTrackingOf(NODES.A, ctx.crypto.D.deviceId)?.confirmed?.[G2] === 2
+      && countLogFields(NODES.D.log, "code=GROUP_STATE_ACK_SENT", { group: G2, peer: ctx.crypto.A.deviceId, version: "2" }) >= 1
+      && countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G2, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1,
+    "A SENT≥1；D ACK_SENT≥1；A ACK_ACCEPTED≥1、pending[D]=null、confirmed[D][g2]=2",
+    JSON.stringify({ sent: countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G2, peer: ctx.crypto.D.deviceId, version: "2" }), pending: snap(NODES.A, G2).pendingByPeer.D, track: ackTrackingOf(NODES.A, ctx.crypto.D.deviceId) }));
 
   // 移除后新消息（K4）只发给 A/B/C
   const m6 = await seedGroupMessage({
@@ -1639,22 +1658,22 @@ async function scenario04() {
     "K3→null；K4→明文；D 无当前群钥",
     JSON.stringify({ k3: openGroupPayload(ctx.keys.g2k1, m6.payloadB64), k4: openGroupPayload(ctx.keys.g2k2, m6.payloadB64)?.slice(0, 16), dGk: snap(NODES.D, G2).gk }));
 
-  // 重启续行：A 重启后 pending 仍在、Hello 再次重投；D 已是无群状态 → 幂等拒绝，不复活幽灵
+  // 重启续行：ACK 已清 pending ⇒ A 重启后不再重投移除通知；D 仍是无群状态、不复活幽灵
   await stopOne(NODES.A);
   const pendingAfterStop = snap(NODES.A, G2).pendingByPeer.D;
   launch(NODES.A);
   await bootWait(NODES.A, "04 A 重启 ");
-  await waitFor(() => countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G2, sender: ctx.crypto.A.deviceId }) >= 1,
-    60_000, "04 A 重启后重投移除状态，D 已无锚点 ⇒ 幂等拒绝（GROUP_STATE_V2_REMOVAL_REJECTED）");
-  await sleep(800);
+  await sleep(1800);
   const dAfter = snap(NODES.D, G2);
-  check("04 A 重启后 gsv2-left-pending:D 仍在；重复投递被 D 幂等拒绝，D 仍无群无钥、floor=2（不复活幽灵）",
-    JSON.stringify(pendingAfterStop) === JSON.stringify([G2])
-      && JSON.stringify(snap(NODES.A, G2).pendingByPeer.D) === JSON.stringify([G2])
+  const removalSentAfterRestart = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G2, peer: ctx.crypto.D.deviceId, version: "2" });
+  check("04 ACK 清 pending 后 A 重启：gsv2-left-pending:D 保持 null，Hello 不再重投移除状态（本次启动 REMOVAL_SENT=0、无 REMOVAL_REJECTED）；D 仍无群无钥、floor=2（不复活幽灵）",
+    pendingAfterStop === null
+      && snap(NODES.A, G2).pendingByPeer.D === null
       && dAfter.group === null && dAfter.gk === null && dAfter.state === null && dAfter.floor === "2"
-      && countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G2, sender: ctx.crypto.A.deviceId }) >= 1,
-    "pending=[g2]；D 日志有 REJECTED、DB 仍删除且 floor=2",
-    JSON.stringify({ pendingAfterStop, pendingNow: snap(NODES.A, G2).pendingByPeer.D, rejected: countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G2, sender: ctx.crypto.A.deviceId }), D: brief(dAfter) }));
+      && removalSentAfterRestart === 0
+      && countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G2, sender: ctx.crypto.A.deviceId }) === 0,
+    "pending=null；本次启动 REMOVAL_SENT=0、REJECTED=0；D DB 仍删除且 floor=2",
+    JSON.stringify({ pendingAfterStop, pendingNow: snap(NODES.A, G2).pendingByPeer.D, removalSentAfterRestart, rejected: countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G2, sender: ctx.crypto.A.deviceId }), D: brief(dAfter) }));
   check("04 A 重启后 A/B/C 仍 active 且 state_version=2/K4，新消息 m6 不重复",
     ["A", "B", "C"].every((l) => {
       const s = snap(NODES[l], G2);
@@ -1669,15 +1688,15 @@ async function scenario05() {
   await stopAll();
   const pre = snapshotAll(G2);
   const aPre = pre.A; const dPre = pre.D;
-  check("05 重邀前落点：D 仍是删除态（无群/无 K4/floor=2/gk-left=A），A 的 gsv2-left-pending:D 仍在；A/B/C 在 G2 active v2（K4/epoch2）",
+  check("05 重邀前落点：D 仍是删除态（无群/无 K4/floor=2/gk-left=A），A 的 gsv2-left-pending:D 已由移除 ACK 清空；A/B/C 在 G2 active v2（K4/epoch2）",
     dPre.group === null && dPre.conv === null && dPre.gk === null && dPre.state === null
       && dPre.floor === "2" && dPre.left === ctx.crypto.A.deviceId
-      && JSON.stringify(aPre.pendingByPeer.D) === JSON.stringify([G2])
+      && aPre.pendingByPeer.D === null
       && ["A", "B", "C"].every((l) => {
         const s = pre[l];
         return v2Mirror(NODES[l], G2, s).active && s.state?.state?.state_version === 2 && s.epoch === 2;
       }),
-    "D 删除态 + A pending[D]=[g2] + A/B/C active v2/epoch2",
+    "D 删除态 + A pending[D]=null（ACK 已清） + A/B/C active v2/epoch2",
     JSON.stringify({ D: brief(dPre), pendingA: aPre.pendingByPeer.D, bad: allActive(G2, ["A", "B", "C"]) }));
 
   // 夹具：群主 A 重新邀请 D —— 只写 group_add_member 的落库结果：名册加回 D、显式加人推进
@@ -1734,9 +1753,9 @@ async function scenario05() {
     JSON.stringify({ invite: setting(NODES.A, invKey), seen: setting(NODES.D, `gk-seen:${Buffer.byteLength(G2, "utf8")}:${G2}${ctx.crypto.A.deviceId}`), left: d.left, allow: setting(NODES.D, `gk-allow:${G2}`), gk: d.gk === ctx.keys.g2k2.toString("base64") ? "K4" : d.gk, k3Retired: retiredMarker(NODES.D, G2, ctx.keys.g2k1), floor: d.floor }));
   const obsolete = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_PENDING_OBSOLETE", { group: G2, peer: ctx.crypto.D.deviceId, reason: "rejoined" });
   const outboxToD = ALL.map((i) => [i.label, outboxGroup(i, G2).filter((x) => x.peer_id === ctx.crypto.D.deviceId).length]);
-  check("05 A 的旧移除通知已被判定作废（pending 清空 + 日志 PENDING_OBSOLETE reason=rejoined）；四端没有面向 D 的旧待发行，D 无 outbox 残留",
-    a.pendingByPeer.D === null && obsolete >= 1 && outboxToD.every(([, n]) => n === 0) && d.outbox.length === 0,
-    "pending[D]=null / PENDING_OBSOLETE≥1 / outbox→D 全 0 / D outbox 0",
+  check("05 A 的旧移除通知已由移除 ACK 清空（pending 保持 null；重邀时已无待作废项，PENDING_OBSOLETE=0）；四端没有面向 D 的旧待发行，D 无 outbox 残留",
+    a.pendingByPeer.D === null && obsolete === 0 && outboxToD.every(([, n]) => n === 0) && d.outbox.length === 0,
+    "pending[D]=null / PENDING_OBSOLETE=0 / outbox→D 全 0 / D outbox 0",
     JSON.stringify({ pending: a.pendingByPeer.D, obsolete, outboxToD, dOutbox: d.outbox }));
 
   // 旧消息/历史：m6 是 D 被移除期间（04）的 K4 消息；D 重邀回来（首次入群标记触发）必须经
@@ -2646,10 +2665,13 @@ async function scenario12() {
   }, 120_000, "12 D 重连收到签名移除状态 → 删群/无 K62/floor=2");
   await waitFor(() => countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G6, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1,
     30_000, "12 A 日志命中 GROUP_STATE_V2_REMOVAL_SENT(G6,D,v2)");
+  await waitFor(() => snap(NODES.A, G6).pendingByPeer.D === null
+    && countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G6, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1,
+  60_000, "12 D 删群后回 GroupStateAck(v2) ⇒ A 清 gsv2-left-pending:D");
   await sleep(900);
   const dEnd = snap(NODES.D, G6);
   const dLog = readLogTail(NODES.D.log, 6000);
-  check("12 被移除的旧成员回来后被签名移除状态清库且拿不到新 epoch 内容：D 无群/无会话/无消息/无 gsv2/无 K62（gk null）、floor=2、K61 退役；m12/m12b 仍 0 行；D 日志不含两条新纪元明文；A/B/C 仍 v2/K62/active、groups=1/members=3（无幽灵）；A 仍保留 pending[D]=[G6]（无回执帧，按设计）",
+  check("12 被移除的旧成员回来后被签名移除状态清库且拿不到新 epoch 内容：D 无群/无会话/无消息/无 gsv2/无 K62（gk null）、floor=2、K61 退役；m12/m12b 仍 0 行；D 日志不含两条新纪元明文；A/B/C 仍 v2/K62/active、groups=1/members=3（无幽灵）；D 提交删群后回 ACK，A 已清 pending[D]（null）并记 confirmed=2",
     dEnd.group === null && dEnd.conv === null && dEnd.msgs.length === 0 && dEnd.gk === null
       && dEnd.state === null && dEnd.floor === "2" && dEnd.left === ctx.crypto.A.deviceId
       && retiredMarker(NODES.D, G6, ctx.keys.g6k1)
@@ -2663,9 +2685,10 @@ async function scenario12() {
           && dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G6]).c === 3
           && dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G6]).c === 3;
       })
-      && JSON.stringify(snap(NODES.A, G6).pendingByPeer.D) === JSON.stringify([G6]),
-    "D 全删/floor2/K61 retired/0 行/无明文；A/B/C v2/K62/active/groups1/members3；A pending[D]=[G6]",
-    JSON.stringify({ D: brief(dEnd), dHasPlain: dLog.includes(m12.content) || dLog.includes(m12b.content), pendingA: snap(NODES.A, G6).pendingByPeer.D, bad: allActive(G6, ["A", "B", "C"]), counts: ["A", "B", "C"].map((l) => [l, dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G6]).c]) }));
+      && snap(NODES.A, G6).pendingByPeer.D === null
+      && ackTrackingOf(NODES.A, ctx.crypto.D.deviceId)?.confirmed?.[G6] === 2,
+    "D 全删/floor2/K61 retired/0 行/无明文；A/B/C v2/K62/active/groups1/members3；A pending[D]=null/confirmed=2",
+    JSON.stringify({ D: brief(dEnd), dHasPlain: dLog.includes(m12.content) || dLog.includes(m12b.content), pendingA: snap(NODES.A, G6).pendingByPeer.D, trackA: ackTrackingOf(NODES.A, ctx.crypto.D.deviceId), bad: allActive(G6, ["A", "B", "C"]), counts: ["A", "B", "C"].map((l) => [l, dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G6]).c]) }));
 }
 
 /// 等某段只读现场连续 stableMs 不再变化（给群历史同步/重复帧一个暴露窗口后取稳定基线）。
@@ -2691,7 +2714,7 @@ async function waitStable(read, stableMs = 1500, timeout = 20000) {
 ///       系统提示不得多出第二份；
 ///   (b) 已删除的 D 被 A 的 Hello 臂重复重投同一份 v2 移除状态：D 的删除必须幂等，
 ///       floor/epoch 稳定、不得二次轮换或复活；
-///   (c) 重邀 D 后旧移除 pending 正确清空（PENDING_OBSOLETE reason=rejoined），
+///   (c) D 首次删库后回 GroupStateAck，旧移除 pending 已清（重邀时无待作废项），
 ///       真实进程签发 v3（仍 K72/epoch2）四端收敛，D 用 K72 发消息四端恰一次。
 async function scenario23() {
   const env1 = makeEnvelope({
@@ -2824,45 +2847,47 @@ async function scenario23() {
   }, 120_000, "23 D 第一次回来收到移除状态：无群/无 gk/floor=2");
   await waitFor(() => countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G7, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1,
     30_000, "23 A 第一次 REMOVAL_SENT(G7,D,v2)");
+  await waitFor(() => snap(NODES.A, G7).pendingByPeer.D === null
+    && countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G7, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1,
+  60_000, "23 D 第一次删群后回 GroupStateAck(v2) ⇒ A 清 gsv2-left-pending:D");
   await sleep(800);
   const dFirst = snap(NODES.D, G7);
   const sentFirst = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G7, peer: ctx.crypto.D.deviceId, version: "2" });
   const dEpochFirst = setting(NODES.D, `gk-epoch:${G7}`);
-  check("23 第一次移除通知：D 真删库（无 groups/group_members/conversations/messages、无 gsv2/gk）、gsv2-floor=2、gk-left=A、K71 退役；A 日志 REMOVAL_SENT(G7,D,v2)≥1；A 仍 v2/K72/epoch2/名册 ABC/pending[D]=[G7]",
+  check("23 第一次移除通知：D 真删库（无 groups/group_members/conversations/messages、无 gsv2/gk）、gsv2-floor=2、gk-left=A、K71 退役；A 日志 REMOVAL_SENT(G7,D,v2)≥1；D 删群后回 ACK_SENT(v2)，A 收下 ACK_ACCEPTED 清 pending[D] 并记 confirmed=2；A 仍 v2/K72/epoch2/名册 ABC",
     dFirst.group === null && dFirst.conv === null && dFirst.members.length === 0 && dFirst.msgs.length === 0
       && dFirst.gk === null && dFirst.state === null && dFirst.floor === "2"
       && dFirst.left === ctx.crypto.A.deviceId && retiredMarker(NODES.D, G7, ctx.keys.g7k1)
       && sentFirst >= 1
       && snap(NODES.A, G7).state?.state?.state_version === 2 && snap(NODES.A, G7).epoch === 2
       && snap(NODES.A, G7).gk === ctx.keys.g7k2.toString("base64")
-      && JSON.stringify(snap(NODES.A, G7).pendingByPeer.D) === JSON.stringify([G7]),
-    "D 全删/floor2/gk-left A/K71 retired；A sent≥1 且 v2/K72/epoch2/pending[D]=[G7]",
-    JSON.stringify({ D: brief(dFirst), sentFirst, pendingA: snap(NODES.A, G7).pendingByPeer.D, A: brief(snap(NODES.A, G7)) }));
+      && snap(NODES.A, G7).pendingByPeer.D === null
+      && ackTrackingOf(NODES.A, ctx.crypto.D.deviceId)?.confirmed?.[G7] === 2
+      && countLogFields(NODES.D.log, "code=GROUP_STATE_ACK_SENT", { group: G7, peer: ctx.crypto.A.deviceId, version: "2" }) >= 1,
+    "D 全删/floor2/gk-left A/K71 retired；A sent≥1、ACK_ACCEPTED 清 pending[D]=null/confirmed=2、v2/K72/epoch2",
+    JSON.stringify({ D: brief(dFirst), sentFirst, pendingA: snap(NODES.A, G7).pendingByPeer.D, trackA: ackTrackingOf(NODES.A, ctx.crypto.D.deviceId), A: brief(snap(NODES.A, G7)) }));
 
-  // D 重启一次：A 的 Hello 臂把同一份 v2 移除状态再投一次；D 已无锚点 → 幂等拒绝。
+  // D 重启一次：ACK 已清 pending，A 不再重投同一移除状态；D 保持删除态。
   await stopOne(NODES.D);
   launch(NODES.D);
   await bootWait(NODES.D, "23 D 第二次回来 ");
-  await waitFor(() => countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G7, peer: ctx.crypto.D.deviceId, version: "2" }) >= 2
-    && countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G7, sender: ctx.crypto.A.deviceId }) >= 1,
-  60_000, "23 同一移除状态第二次投递：A REMOVAL_SENT≥2 且 D 日志首现 REMOVAL_REJECTED");
-  await sleep(900);
+  await sleep(1800);
   const dSecond = snap(NODES.D, G7);
   const aAfterD2 = snap(NODES.A, G7);
   const sentSecond = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G7, peer: ctx.crypto.D.deviceId, version: "2" });
   const dRejected = countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G7, sender: ctx.crypto.A.deviceId });
-  check("23 同一移除状态被重复投给已删除的 D（A REMOVAL_SENT≥2、D 日志 REMOVAL_REJECTED≥1）：D 仍无群/无会话/无消息/无状态/无 gk、floor 仍=2、gk-epoch 保持首次删除后的 1（未二次轮换）；A 的 state_version=2/名册 ABC/K72/epoch2/pending[D]=[G7] 都不变，D 不复活",
+  check("23 ACK 清 pending 后 D 再上线：A 不再重投移除状态（REMOVAL_SENT 仍=1、D REMOVAL_REJECTED=0）；D 仍无群/无会话/无消息/无状态/无 gk、floor 仍=2、gk-epoch 保持首次删除后的 1（未二次轮换）；A 的 state_version=2/名册 ABC/K72/epoch2/pending[D]=null 都不变，D 不复活",
     dSecond.group === null && dSecond.conv === null && dSecond.members.length === 0 && dSecond.msgs.length === 0
       && dSecond.gk === null && dSecond.state === null && dSecond.floor === "2"
       && dEpochFirst === "1" && setting(NODES.D, `gk-epoch:${G7}`) === dEpochFirst
       && setting(NODES.D, `gk:${G7}`) === null
       && JSON.stringify(dSecond.state) === JSON.stringify(dFirst.state)
-      && sentSecond >= 2 && dRejected >= 1
+      && sentSecond === 1 && dRejected === 0
       && aAfterD2.state?.state?.state_version === 2 && aAfterD2.epoch === 2
       && aAfterD2.gk === ctx.keys.g7k2.toString("base64")
       && JSON.stringify(memberLabelsFromNames(aAfterD2.members)) === JSON.stringify(["A", "B", "C"])
-      && JSON.stringify(aAfterD2.pendingByPeer.D) === JSON.stringify([G7]),
-    "D 仍删除态/floor2/gk-epoch 与首次删除后同为 1（无二次轮换）；A sent≥2、v2/K72/epoch2/ABC/pending[D]=[G7]",
+      && aAfterD2.pendingByPeer.D === null,
+    "D 仍删除态/floor2/gk-epoch 与首次删除后同为 1（无二次轮换）；A sent=1/REJECTED=0、v2/K72/epoch2/ABC/pending[D]=null",
     JSON.stringify({ D1: brief(dFirst), D2: brief(dSecond), sentSecond, dRejected, gkEpochD: [dEpochFirst, setting(NODES.D, `gk-epoch:${G7}`)], A: brief(aAfterD2), pendingA: aAfterD2.pendingByPeer.D }));
 
   // 重邀 D：旧移除 pending 必须在重邀后清理，不能把 v2 移除通知继续当有效动作。
@@ -2876,16 +2901,15 @@ async function scenario23() {
       && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
       && s.epoch === 2 && s.gk === ctx.keys.g7k2.toString("base64") && v2Mirror(NODES[l], G7, s).active;
   }), 120_000, "23 重邀 D 后四端收敛到 A 签名 v3（ABCD/K72/epoch2/active）");
-  await waitFor(() => snap(NODES.A, G7).pendingByPeer.D === null
-    && countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_PENDING_OBSOLETE", { group: G7, peer: ctx.crypto.D.deviceId, reason: "rejoined" }) >= 1,
-  60_000, "23 A 的 pending[D] 清空且日志 PENDING_OBSOLETE(reason=rejoined)");
+  await waitFor(() => snap(NODES.A, G7).pendingByPeer.D === null,
+    10_000, "23 A 的 pending[D] 在重邀后仍为 null（已由 ACK 清空）");
   await waitStable(() => [systemRows(NODES.B, G7), systemRows(NODES.C, G7)], 1500, 15000);
   const fin = snapshotAll(G7);
   const sentV3 = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G7, peer: ctx.crypto.D.deviceId, version: "3" });
   const obsolete = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_PENDING_OBSOLETE", { group: G7, peer: ctx.crypto.D.deviceId, reason: "rejoined" });
   const finRemoval = Object.fromEntries(["A", "B", "C"].map((l) => [l, systemRows(NODES[l], G7).filter(isRemovalNotice).length]));
   const finOwner = Object.fromEntries(["A", "B", "C"].map((l) => [l, systemRows(NODES[l], G7).filter(isOwnerNotice).length]));
-  check("23 重邀 D 清空 pending 且不重复轮换/不再把旧移除通知当有效：A 重新签发 v3（issuer=A、creator=A、管理员 B、名册 ABCD、仍 K72/epoch2、wraps 四人）、四端同一封套 + active；A pending[D]=null + 日志 PENDING_OBSOLETE(reason=rejoined)≥1；从未发出 v3 移除通知（REMOVAL_SENT version=3=0）；D 保留 gsv2-floor=2 且重新持有 K72/K71 退役；A/B/C 移除类提示仍各 ≤1、群主提示=0（同一事件不因重试再出提示）",
+  check("23 重邀 D 时 pending 已由移除 ACK 清空（仍 null；无待作废项故 PENDING_OBSOLETE=0）且不重复轮换/不再把旧移除通知当有效：A 重新签发 v3（issuer=A、creator=A、管理员 B、名册 ABCD、仍 K72/epoch2、wraps 四人）、四端同一封套 + active；从无 v3 移除通知（REMOVAL_SENT version=3=0）；D 保留 gsv2-floor=2 且重新持有 K72/K71 退役；A/B/C 移除类提示仍各 ≤1、群主提示=0（同一事件不因重试再出提示）",
     new Set(ORDER.map((l) => JSON.stringify(fin[l].state))).size === 1
       && ORDER.every((l) => {
         const s = fin[l]; const st = s.state?.state;
@@ -2896,10 +2920,10 @@ async function scenario23() {
           && JSON.stringify((st?.key_wraps ?? []).map((w) => ctx.labelByRuntime[w.member_id]).sort()) === JSON.stringify(["A", "B", "C", "D"])
           && s.epoch === 2 && s.gk === ctx.keys.g7k2.toString("base64") && v2Mirror(NODES[l], G7, s).active;
       })
-      && fin.A.pendingByPeer.D === null && obsolete >= 1 && sentV3 === 0
+      && fin.A.pendingByPeer.D === null && obsolete === 0 && sentV3 === 0
       && fin.D.floor === "2" && retiredMarker(NODES.D, G7, ctx.keys.g7k1)
       && ["A", "B", "C"].every((l) => finRemoval[l] <= 1 && finOwner[l] === 0),
-    "四端同一 A 签名 v3：ABCD/K72/epoch2/active；pending null + OBSOLETE≥1；sentV3=0；D floor2；A/B/C 移除提示≤1",
+    "四端同一 A 签名 v3：ABCD/K72/epoch2/active；pending null + OBSOLETE=0；sentV3=0；D floor2；A/B/C 移除提示≤1",
     JSON.stringify({ A: brief(fin.A), D: brief(fin.D), pendingA: fin.A.pendingByPeer.D, obsolete, sentV3, finRemoval, finOwner, bad: allActive(G7) }));
 
   // 重邀后 D 用 K72 发消息：四端各恰一行、Ack 回收，证明恢复后的状态/密钥真的可用且不重复。
@@ -3387,10 +3411,13 @@ async function scenario13() {
   }, 120_000, "13 D 回来收到 v4 移除状态 → 删群/无 K83/floor=4");
   await waitFor(() => countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G8, peer: ctx.crypto.D.deviceId, version: "4" }) >= 1,
     30_000, "13 A 日志命中 GROUP_STATE_V2_REMOVAL_SENT(G8,D,v4)");
+  await waitFor(() => snap(NODES.A, G8).pendingByPeer.D === null
+    && countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G8, peer: ctx.crypto.D.deviceId, version: "4" }) >= 1,
+  60_000, "13 D 删群后回 GroupStateAck(v4) ⇒ A 清 gsv2-left-pending:D");
   await sleep(900);
   const dEnd = snap(NODES.D, G8);
   const dLog = readLogTail(NODES.D.log, 8000);
-  check("13 旧成员不能读新 epoch 内容：D 回来后按 v4 签名移除状态清库（group/conv/messages 全空、gsv2/gk 无、floor=4、K81 退役、gk-left=A）；D 对 m13a/m13b/m13new/Q/Y 全部 0 行且日志无这些明文；D 从未持有 K82/K83；A/B/C 仍 v4/K83/epoch3/active、groups=1/members=3（无幽灵）；A 保留 pending[D]=[G8]（无回执帧，按设计）",
+  check("13 旧成员不能读新 epoch 内容：D 回来后按 v4 签名移除状态清库（group/conv/messages 全空、gsv2/gk 无、floor=4、K81 退役、gk-left=A）；D 对 m13a/m13b/m13new/Q/Y 全部 0 行且日志无这些明文；D 从未持有 K82/K83；A/B/C 仍 v4/K83/epoch3/active、groups=1/members=3（无幽灵）；D 首次删群后回 ACK，A 已清 pending[D]（null）并记 confirmed=4",
     dEnd.group === null && dEnd.conv === null && dEnd.members.length === 0 && dEnd.msgs.length === 0
       && dEnd.gk === null && dEnd.state === null && dEnd.floor === "4"
       && dEnd.left === ctx.crypto.A.deviceId && retiredMarker(NODES.D, G8, ctx.keys.g8k1)
@@ -3404,9 +3431,10 @@ async function scenario13() {
           && dbOne(NODES[l], "SELECT COUNT(*) c FROM groups WHERE id=?1", [G8]).c === 1
           && dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G8]).c === 3;
       })
-      && JSON.stringify(snap(NODES.A, G8).pendingByPeer.D) === JSON.stringify([G8]),
-    "D 全删/floor4/K81 retired/0 行/无明文；A/B/C v4/K83/epoch3/active/groups1/members3；A pending[D]=[G8]",
-    JSON.stringify({ D: brief(dEnd), dHasPlain: [m13a.content, m13b.content, m13new.content, qContent, yContent].filter((c) => dLog.includes(c)).length, pendingA: snap(NODES.A, G8).pendingByPeer.D, bad: allActive(G8, ["A", "B", "C"]), counts: ["A", "B", "C"].map((l) => [l, dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G8]).c]) }));
+      && snap(NODES.A, G8).pendingByPeer.D === null
+      && ackTrackingOf(NODES.A, ctx.crypto.D.deviceId)?.confirmed?.[G8] === 4,
+    "D 全删/floor4/K81 retired/0 行/无明文；A/B/C v4/K83/epoch3/active/groups1/members3；A pending[D]=null/confirmed=4",
+    JSON.stringify({ D: brief(dEnd), dHasPlain: [m13a.content, m13b.content, m13new.content, qContent, yContent].filter((c) => dLog.includes(c)).length, pendingA: snap(NODES.A, G8).pendingByPeer.D, trackA: ackTrackingOf(NODES.A, ctx.crypto.D.deviceId), bad: allActive(G8, ["A", "B", "C"]), counts: ["A", "B", "C"].map((l) => [l, dbOne(NODES[l], "SELECT COUNT(*) c FROM group_members WHERE group_id=?1", [G8]).c]) }));
 }
 
 /// 22：长离线成员 D 先收到两份**已被 v4 取代**的旧状态（B 滞后持有 v2 改名、C 滞后持有
@@ -4368,15 +4396,15 @@ async function waitAckFaultDrop(inst, msgId, timeoutMs = 20_000) {
 
 // ── 16 群状态已写库 + ACK 丢失 → 重发/重连幂等收敛 ─────────────────────────────
 //
-// 产品事实：`GroupStateV2` 没有回执帧（`network/transport/pending_keys.rs:218-223` 写明：
-// 发送前把 group 记到 `gsv2-left-pending:{peer}`，每次 Hello 重投直到通知失效）；"已写库但确认
-// 丢失"在这里由三段真实证据组成：
+// 产品事实：`GroupStateV2` 现有 `GroupStateAck`（提交/幂等命中后回，清 pending；见 27 场景）；
+// 本场景聚焦「状态变更后那条群消息的 GroupAck 丢失」的幂等恢复，由三段真实证据组成：
 //   ① B 的 `gsv2` 已由真实进程验签落库（v2 生效、与 A 逐字同一封套）；
 //   ② 状态变更后 A 用新钥发的 m16，B 真实落库后第一份 GroupAck 被产品自带 fault 开关丢弃
 //      （`GOSSLAN_E2E_DROP_FIRST_GOSSIP_ACK=1`，B 日志 `GOSSIP_ACK_FAULT_DROPPED`）⇒ A 的 B 行仍 pending；
 //   ③ A/B 重连（B 重启后 Hello 重投同一 v2，outbox 重发 m16）→ B 按 msg_id 幂等去重并重新 ACK，
 //      A 的 B 行才 delivered；状态/系统提示/轮换/群钥都不重复、不回退。
-// 移除通知仍走 `gsv2-left-pending:D`：D 每次上线重收同一移除状态（无 ACK），第二次必须幂等拒绝。
+// 移除通知走 `gsv2-left-pending:D` + `GroupStateAck`：D 第一次上线真删库后回 ACK ⇒ A 清 pending；
+// D 第二次上线不再被重投（不会二次删库/轮换），也不复活。
 // 夹具边界：A 的移除+轮换+改名是停机复刻 `group_remove_member` 已提交结果；验签/解封/发送/去重/
 // Ack/删库全是真实进程。m16 的行与 outbox 同形落库（`persist_message_and_outbox` 同一事务的结果）。
 async function scenario16() {
@@ -4420,7 +4448,7 @@ async function scenario16() {
   await waitStable(() => [systemRows(B, G16), systemRows(C, G16)], 1200, 15000);
   const hBefore = Object.fromEntries(["A", "B", "C"].map((l) => [l, snap(NODES[l], G16)]));
   const sysBefore = Object.fromEntries(["A", "B", "C"].map((l) => [l, systemRows(NODES[l], G16)]));
-  check("16 群状态已写入 DB：A 落库 v2/名册 ABC/K162/epoch2、K161 退役、pending[D]=[G16]；B/C 经真实 Hello 验签接受同一封套（state 与 A 逐字相等、active=true、D 不在名册）—— 此时状态已写进 B/C 的 DB，而 GroupStateV2 本身没有回执帧",
+  check("16 群状态已写入 DB：A 落库 v2/名册 ABC/K162/epoch2、K161 退役、pending[D]=[G16]；B/C 经真实 Hello 验签接受同一封套（state 与 A 逐字相等、active=true、D 不在名册）—— 状态已写进 B/C 的 DB；D 离线尚未 ACK，故 A 的移除 pending 仍保留",
     JSON.stringify(hBefore.A.state) === JSON.stringify(hBefore.B.state)
       && JSON.stringify(hBefore.A.state) === JSON.stringify(hBefore.C.state)
       && hBefore.A.state?.state?.name === G16_NAME_NEW
@@ -4604,47 +4632,50 @@ async function scenario16() {
   }, 120_000, "16 D 第一次回来收到移除状态：无群/无 gk/floor=2");
   await waitFor(() => countLogFields(A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G16, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1,
     30_000, "16 A 第一次 REMOVAL_SENT(G16,D,v2)");
+  await waitFor(() => snap(A, G16).pendingByPeer.D === null
+    && countLogFields(A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G16, peer: ctx.crypto.D.deviceId, version: "2" }) >= 1,
+  60_000, "16 D 第一次删群后回 GroupStateAck(v2) ⇒ A 清 gsv2-left-pending:D");
   await sleep(800);
   const dFirst = snap(D, G16);
   const dEpochFirst = setting(D, `gk-epoch:${G16}`);
-  check("16 被移除者 D 首次重连：D 真删库（无 groups/group_members/conversations/messages、无 gsv2/gk）、gsv2-floor=2、gk-left=A、K161 退役；A 日志 REMOVAL_SENT(G16,D,v2)≥1；D 无 m16 行/无 K162 明文；A 仍 v2/K162/epoch2/名册 ABC/pending[D]=[G16]",
+  check("16 被移除者 D 首次重连：D 真删库（无 groups/group_members/conversations/messages、无 gsv2/gk）、gsv2-floor=2、gk-left=A、K161 退役；A 日志 REMOVAL_SENT(G16,D,v2)≥1；D 无 m16 行/无 K162 明文；A 仍 v2/K162/epoch2/名册 ABC；D 删群后回 GROUP_STATE_ACK_SENT，A 收下匹配 ACK（ACK_ACCEPTED）清 pending[D] 并记 confirmed=2",
     dFirst.group === null && dFirst.conv === null && dFirst.members.length === 0 && dFirst.msgs.length === 0
       && dFirst.gk === null && dFirst.state === null && dFirst.floor === "2"
       && dFirst.left === ctx.crypto.A.deviceId && retiredMarker(D, G16, k1)
       && rowsOf(D, m16.msgId).length === 0 && !rawStorageHas(D, m16.content)
       && snap(A, G16).state?.state?.state_version === 2 && snap(A, G16).epoch === 2
-      && snap(A, G16).gk === k2b64 && JSON.stringify(snap(A, G16).pendingByPeer.D) === JSON.stringify([G16]),
-    "D 全删/floor2/gk-left A/K161 retired/m16 0 行/无明文；A v2/K162/epoch2/pending[D]=[G16]",
-    JSON.stringify({ D: brief(dFirst), dMsgs: rowsOf(D, m16.msgId).length, dHasPlain: rawStorageHas(D, m16.content), pendingA: snap(A, G16).pendingByPeer.D }));
+      && snap(A, G16).gk === k2b64 && snap(A, G16).pendingByPeer.D === null
+      && ackTrackingOf(A, ctx.crypto.D.deviceId)?.confirmed?.[G16] === 2
+      && countLogFields(D.log, "code=GROUP_STATE_ACK_SENT", { group: G16, peer: ctx.crypto.A.deviceId, version: "2" }) >= 1,
+    "D 全删/floor2/gk-left A/K161 retired/m16 0 行/无明文；A v2/K162/epoch2/pending[D]=null/confirmed=2；D ACK_SENT(v2)≥1",
+    JSON.stringify({ D: brief(dFirst), dMsgs: rowsOf(D, m16.msgId).length, dHasPlain: rawStorageHas(D, m16.content), pendingA: snap(A, G16).pendingByPeer.D, trackA: ackTrackingOf(A, ctx.crypto.D.deviceId) }));
 
   await stopOne(D);
   launch(D);
   await bootWait(D, "16 D 第二次回来 ");
-  await waitFor(() => countLogFields(A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G16, peer: ctx.crypto.D.deviceId, version: "2" }) >= 2
-    && countLogFields(D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G16, sender: ctx.crypto.A.deviceId }) >= 1,
-  60_000, "16 同一移除状态第二次投递：A REMOVAL_SENT≥2 且 D 日志 REMOVAL_REJECTED≥1");
-  await sleep(900);
+  await sleep(1800);
   const dSecond = snap(D, G16);
   const aAfterD2 = snap(A, G16);
+  const dSentSecond = countLogFields(A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G16, peer: ctx.crypto.D.deviceId, version: "2" });
   const dRejected = countLogFields(D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G16, sender: ctx.crypto.A.deviceId });
-  check("16 同一移除状态重复投给已删除的 D（A REMOVAL_SENT≥2、D REMOVAL_REJECTED≥1）：D 仍无群/无会话/无消息/无状态/无 gk、floor 仍=2、gk-epoch 保持首次删除后的 1（未二次轮换）；A 的 v2/K162/epoch2/名册 ABC/pending[D]=[G16] 都不变、D 不复活",
+  check("16 ACK 已清 pending：D 第二次上线不再收到移除重投（A REMOVAL_SENT=1、D REMOVAL_REJECTED=0）；D 仍无群/无会话/无消息/无状态/无 gk、floor 仍=2、gk-epoch 保持首次删除后的 1（未二次轮换）；A 的 v2/K162/epoch2/名册 ABC/pending[D]=null 都不变、D 不复活",
     dSecond.group === null && dSecond.conv === null && dSecond.members.length === 0 && dSecond.msgs.length === 0
       && dSecond.gk === null && dSecond.state === null && dSecond.floor === "2"
       && dEpochFirst === "1" && setting(D, `gk-epoch:${G16}`) === dEpochFirst
-      && dRejected >= 1
+      && dSentSecond === 1 && dRejected === 0
       && JSON.stringify(dSecond.state) === JSON.stringify(dFirst.state)
       && aAfterD2.state?.state?.state_version === 2 && aAfterD2.epoch === 2 && aAfterD2.gk === k2b64
       && JSON.stringify(memberLabelsFromNames(aAfterD2.members)) === JSON.stringify(["A", "B", "C"])
-      && JSON.stringify(aAfterD2.pendingByPeer.D) === JSON.stringify([G16]),
-    "D 仍删除态/floor2/gk-epoch 仍 1（无二次轮换）；A v2/K162/epoch2/ABC/pending[D]=[G16]",
-    JSON.stringify({ D1: brief(dFirst), D2: brief(dSecond), dRejected, gkEpochD: [dEpochFirst, setting(D, `gk-epoch:${G16}`)], A: brief(aAfterD2), pendingA: aAfterD2.pendingByPeer.D }));
+      && aAfterD2.pendingByPeer.D === null,
+    "D 仍删除态/floor2/gk-epoch 仍 1（无二次轮换）；A v2/K162/epoch2/ABC/pending[D]=null、REMOVAL_SENT=1/REJECTED=0",
+    JSON.stringify({ D1: brief(dFirst), D2: brief(dSecond), dSentSecond, dRejected, gkEpochD: [dEpochFirst, setting(D, `gk-epoch:${G16}`)], A: brief(aAfterD2), pendingA: aAfterD2.pendingByPeer.D }));
 
   // ⑥ 终局：状态/提示/台账/消息都只在第一次落一次。
   const fin = snapshotAll(G16);
   const finSys = Object.fromEntries(["A", "B", "C"].map((l) => [l, systemRows(NODES[l], G16)]));
   const finRemoval = Object.fromEntries(["A", "B", "C"].map((l) => [l, finSys[l].filter(isRemovalNotice).length]));
   const finOwner = Object.fromEntries(["A", "B", "C"].map((l) => [l, finSys[l].filter(isOwnerNotice).length]));
-  check("16 终局（状态/提示/轮换/消息恰一次）：A/B/C 的 state 同一封套 v2（issuer=A、creator=A、名册 ABC、K162/epoch2、改名后群名）、active；K161 各端退役、K162 为当前钥；A 的 pending[D]=[G16]；A/B/C 移除类提示各 ≤1、群主提示各 0、系统消息 id 无重复、系统提示集合与基线一致；m16 在 A/B/C 各 1 行（内容/sender=A）、B/C 未读各=基线+1；A/B/C groups=1/members=3 distinct/conv=1；D 无群无钥且 0 行",
+  check("16 终局（状态/提示/轮换/消息恰一次）：A/B/C 的 state 同一封套 v2（issuer=A、creator=A、名册 ABC、K162/epoch2、改名后群名）、active；K161 各端退役、K162 为当前钥；A 的 pending[D]=null（ACK 已清）；A/B/C 移除类提示各 ≤1、群主提示各 0、系统消息 id 无重复、系统提示集合与基线一致；m16 在 A/B/C 各 1 行（内容/sender=A）、B/C 未读各=基线+1；A/B/C groups=1/members=3 distinct/conv=1；D 无群无钥且 0 行",
     new Set(["A", "B", "C"].map((l) => JSON.stringify(fin[l].state))).size === 1
       && ["A", "B", "C"].every((l) => {
         const s = fin[l];
@@ -4658,14 +4689,14 @@ async function scenario16() {
           && dbOne(NODES[l], "SELECT COUNT(*) c FROM conversations WHERE id=?1", [`group:${G16}`]).c === 1;
       })
       && convUnread(B, G16) === bUnreadPre + 1 && convUnread(C, G16) === cUnreadPre + 1
-      && JSON.stringify(fin.A.pendingByPeer.D) === JSON.stringify([G16])
+      && fin.A.pendingByPeer.D === null
       && ["A", "B", "C"].every((l) => finRemoval[l] <= 1 && finOwner[l] === 0
         && new Set(finSys[l].map((m) => m.msg_id)).size === finSys[l].length
         && JSON.stringify(finSys[l]) === JSON.stringify(sysBefore[l]))
       && outboxGroup(A, G16).every((x) => x.status === "delivered")
       && fin.D.group === null && fin.D.gk === null && fin.D.state === null
       && fin.D.floor === "2" && retiredMarker(D, G16, k1),
-    "A/B/C 同一 v2（ABC/K162/epoch2/改名）/active/K161 retired；提示各≤1 且不变；pending[D]=[G16]；m16 各 1 行；groups1/members3 distinct/conv1；outbox 无 pending；D 清空",
+    "A/B/C 同一 v2（ABC/K162/epoch2/改名）/active/K161 retired；提示各≤1 且不变；pending[D]=null；m16 各 1 行；groups1/members3 distinct/conv1；outbox 无 pending；D 清空",
     JSON.stringify({ A: brief(fin.A), B: brief(fin.B), C: brief(fin.C), D: brief(fin.D), finRemoval, finOwner, sysLens: Object.fromEntries(["A", "B", "C"].map((l) => [l, [sysBefore[l].length, finSys[l].length]])), out: outboxGroup(A, G16), bad: allActive(G16, ["A", "B", "C"]) }));
 }
 
@@ -7285,6 +7316,199 @@ async function scenario26() {
   });
 }
 
+// ── 27（审计 finding #4）：群状态 ACK + 持久 pending + 稳定链路丢首帧后的心跳复送 ──────
+//
+// 产品事实：`GroupStateV2` 送达后接收端回 `GroupStateAck {group_id,state_version,from}`；
+// 发送端把「已签发/入队未确认」按 peer 持久化在 settings `gsv2-ack:{peer}`（confirmed 水位 +
+// 有界重投 pending），只在匹配 ACK / confirmed newer 时清 pending；心跳对到点 pending 复送，
+// 老端不 ACK 时最多 3 次后停止。本场景只驱动真实进程 + 真实 TCP：
+//   ① 四端真实 Hello 接受 v1 → B/C/D 提交后回 ACK → A 的 confirmed 水位=1、无 G27 pending；
+//   ② C/D 停机（A↔B 链路保持），用 D 真实身份协议对端向 A 发真实 `group_member_left`
+//      → A 真移除 D、换钥、签发 v2；A 启动带一次性 fault 丢弃首条 G27@v2@B 状态帧 →
+//      B 停在 v1、A 的 pending[G27]=v2 attempts=1 已落盘、守卫日志 DROP；
+//   ③ 不重启 A/B：B 的下一轮 Heartbeat 触发 A 的 `retry_group_states_v2` 复送同一 v2 →
+//      B 提交并回 ACK → A confirmed=2、pending 清除；日志有 RETRY(trigger=heartbeat) 与
+//      ACK_ACCEPTED；PID 不变、DROP 仅一次（证明确实是心跳复送而非重连 Hello 顶掉）。
+async function leaveAsMember27(label, targets, gid) {
+  const c = ctx.crypto[label];
+  const results = [];
+  const sockets = [];
+  for (const target of targets) {
+    const inst = NODES[target];
+    const res = { label: target, connected: false, helloSeen: false, types: [], error: null };
+    results.push(res);
+    await new Promise((resolve) => {
+      const socket = net.connect({ host: "127.0.0.1", port: inst.port });
+      sockets.push(socket);
+      let settled = false;
+      const finish = (why) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (why && !res.error) res.error = why;
+        resolve();
+      };
+      const timer = setTimeout(() => finish("timeout waiting peer hello"), 20_000);
+      let buffer = Buffer.alloc(0);
+      socket.setNoDelay(true);
+      socket.on("connect", () => {
+        res.connected = true;
+        const nonce = randomBytes(32).toString("base64");
+        const signing = Buffer.from(JSON.stringify([
+          "gosslan-hello-v1", c.deviceId, 0, nonce, c.x25519Pub, c.ed25519Pub,
+        ]), "utf8");
+        const sig = sign(null, signing, c.edPriv).toString("base64");
+        socket.write(encodeFrame24({
+          type: "hello", device_id: c.deviceId, nickname: label, avatar: null,
+          device_type: "desktop", content_features: 0, protocol_version: 2,
+          app_version: "e2e-leave-peer-27", tcp_port: 0,
+          x25519_pubkey: c.x25519Pub, ed25519_pubkey: c.ed25519Pub,
+          conv_clock: 0, nonce, sig, v2_attestation: ctx.atts[label],
+        }));
+        socket.write(encodeFrame24({ type: "group_member_left", group_id: gid, from: c.deviceId }));
+        res.types.push("group_member_left");
+      });
+      socket.on("data", (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        for (;;) {
+          if (buffer.length < 4) return;
+          const len = buffer.readUInt32BE(0);
+          if (len > 70 * 1024 * 1024) { res.error = `frame too large ${len}`; finish(); return; }
+          if (buffer.length < 4 + len) return;
+          const payload = buffer.subarray(4, 4 + len);
+          buffer = buffer.subarray(4 + len);
+          let type = "<invalid>";
+          try { type = JSON.parse(payload.toString("utf8"))?.type ?? "<no-type>"; } catch { /* 坏帧只记录 */ }
+          if (!res.types.includes(type)) res.types.push(type);
+          if (type === "hello" && !res.helloSeen) {
+            res.helloSeen = true;
+            finish();
+          }
+        }
+      });
+      socket.on("error", (e) => { res.error = String(e?.message ?? e); finish(); });
+    });
+  }
+  return { results, close() { for (const s of sockets) { try { s.destroy(); } catch { /* 已断 */ } } } };
+}
+
+async function scenario27() {
+  await stopAll();
+  const k1Raw = ctx.keys.g27k1;
+  const k1b64 = k1Raw.toString("base64");
+  const aId = ctx.crypto.A.deviceId;
+  const bId = ctx.crypto.B.deviceId;
+  const env1 = makeEnvelope({
+    gid: G27, name: G27_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1Raw, clock: nowMs(),
+  });
+  await bringUpFreshGroup({
+    gid: G27, name: G27_NAME, keyRaw: k1Raw, env: env1, prefix: "27 ",
+    // 只丢 G27 的 v2 发给 B 的那一条；初始 v1 的 Hello 同步不受影响。
+    launchEnv: { A: { GOSSLAN_E2E_DROP_FIRST_GROUP_STATE_V2: `${G27}@2@${bId}` } },
+  });
+  await waitFor(() => ORDER.every((l) => v2Mirror(NODES[l], G27).active)
+    && ["B", "C", "D"].every((l) => {
+      const track = ackTrackingOf(NODES.A, ctx.crypto[l].deviceId);
+      return track?.confirmed?.[G27] === 1 && !track?.pending?.[G27];
+    }), 90_000, "27 四端 v1 active 且 A 的 gsv2-ack 水位 B/C/D=1、G27 pending 清空");
+  const start = snapshotAll(G27);
+  const bAckV1 = countLogFields(NODES.B.log, "code=GROUP_STATE_ACK_SENT", { group: G27, peer: aId, version: "1" });
+  const aAcceptedB1 = countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G27, peer: bId, version: "1" });
+  check("27 起点：四端经真实 Hello 接受 G27 v1（A 签名/ABCD/K271/epoch1/active）；B/C/D 提交后各回 GROUP_STATE_ACK_SENT；A 的持久 gsv2-ack 水位 B/C/D=1 且无 G27 pending（ACK 清 pending 的 E2E 正证据）",
+    ORDER.every((l) => {
+      const s = start[l];
+      return s.state?.state?.state_version === 1 && s.state?.issuer === aId
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === k1b64 && v2Mirror(NODES[l], G27, s).active;
+    })
+      && ["B", "C", "D"].every((l) => {
+        const track = ackTrackingOf(NODES.A, ctx.crypto[l].deviceId);
+        return track?.confirmed?.[G27] === 1 && !track?.pending?.[G27]
+          && countLogFields(NODES[l].log, "code=GROUP_STATE_ACK_SENT", { group: G27, peer: aId, version: "1" }) >= 1;
+      })
+      && aAcceptedB1 >= 1 && bAckV1 >= 1,
+    "四端 v1/active；A confirmed B/C/D=1 且 G27 pending 空；B 日志 ACK_SENT(v1)≥1；A 日志 ACK_ACCEPTED(B,v1)≥1",
+    JSON.stringify({ A: brief(start.A), B: brief(start.B), ackA: ["B", "C", "D"].map((l) => [l, ackTrackingOf(NODES.A, ctx.crypto[l].deviceId)]), bAckV1, aAcceptedB1, bad: allActive(G27) }));
+
+  const pidA0 = currentInstancePid(NODES.A);
+  const pidB0 = currentInstancePid(NODES.B);
+  // 只停 C/D，A↔B 链路保持；D 的退群由持有 D 真实身份的协议对端通过真实 TCP 发出。
+  await stopOne(NODES.C);
+  await stopOne(NODES.D);
+  await sleep(2500);
+  const leavePeer = await leaveAsMember27("D", ["A"], G27);
+  check("27 稳定链路触发真实状态变更：以 D 真实 device_id/Ed25519 私钥完成真实签名 Hello 后向 A 发 group_member_left（A 回 Hello 并接受）；A 随即真移除 D、K271→K272/epoch2 并签发 v2；A/B 进程仍是原 PID（未重启）",
+    leavePeer.results.length === 1 && leavePeer.results[0].connected && leavePeer.results[0].helloSeen
+      && leavePeer.results[0].types.includes("group_member_left") && !leavePeer.results[0].error
+      && currentInstancePid(NODES.A) === pidA0 && currentInstancePid(NODES.B) === pidB0
+      && !procs.has(NODES.C.n) && !procs.has(NODES.D.n),
+    "D→A Hello+group_member_left 已发并收到 A Hello；A/B PID 不变；C/D 停机",
+    JSON.stringify({ results: leavePeer.results, pids: [pidA0, currentInstancePid(NODES.A), pidB0, currentInstancePid(NODES.B)] }));
+
+  // 等 A 提交 v2 并触发首条状态帧被 fault 丢弃；B 必须仍停在 v1。
+  await waitFor(() => {
+    const a = snap(NODES.A, G27);
+    const b = snap(NODES.B, G27);
+    return a.state?.state?.state_version === 2
+      && JSON.stringify(memberLabelsFromNames(a.members)) === JSON.stringify(["A", "B", "C"])
+      && a.epoch === 2 && b.state?.state?.state_version === 1
+      && countLogFields(NODES.A.log, "code=GROUP_STATE_V2_FAULT_DROPPED", { group: G27, peer: bId, version: "2" }) >= 1;
+  }, 30_000, "27 A 提交 v2 且首条 G27@v2@B 状态帧被丢；B 仍 v1");
+  leavePeer.close();
+  await sleep(100);
+  const aDrop = snap(NODES.A, G27);
+  const bDrop = snap(NODES.B, G27);
+  const dropLog = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_FAULT_DROPPED", { group: G27, peer: bId, version: "2" });
+  const trackDrop = ackTrackingOf(NODES.A, bId);
+  const pendingDrop = trackDrop?.pending?.[G27] ?? null;
+  const bAckV2Before = countLogFields(NODES.B.log, "code=GROUP_STATE_ACK_SENT", { group: G27, peer: aId, version: "2" });
+  check("27 首条状态帧丢失现场（稳定链路）：A 已提交 v2（名册 ABC、K272、epoch2），B 的已接受签名状态仍 v1（未 active；新群钥/名册行可能已由先到的 GroupKey 更新，但签名状态未推进）；A 日志 FAULT_DROPPED(G27,B,v2) 恰 1；A 的持久 gsv2-ack:B：confirmed=1、pending G27=version2/attempts=1/next_retry_at 已安排；B 无 v2 ACK、A 尚无 G27 ACK_ACCEPTED(v2)；A/B PID 未变",
+    aDrop.state?.state?.state_version === 2 && aDrop.epoch === 2 && aDrop.gk !== k1b64
+      && JSON.stringify(memberLabelsFromNames(aDrop.members)) === JSON.stringify(["A", "B", "C"])
+      && bDrop.state?.state?.state_version === 1 && !v2Mirror(NODES.B, G27, bDrop).active
+      && dropLog === 1
+      && trackDrop?.confirmed?.[G27] === 1
+      && pendingDrop?.version === 2 && pendingDrop?.attempts === 1
+      && Number.isFinite(pendingDrop?.next_retry_at) && pendingDrop.next_retry_at > 0
+      && bAckV2Before === 0
+      && countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G27, peer: bId, version: "2" }) === 0
+      && currentInstancePid(NODES.A) === pidA0 && currentInstancePid(NODES.B) === pidB0,
+    "A v2/ABC/K272/epoch2；B 签名状态仍 v1/未 active；DROP=1；A 跟踪 confirmed=1/pending v2 attempts=1；无 v2 ACK；PID 不变",
+    JSON.stringify({ A: brief(aDrop), B: brief(bDrop), dropLog, track: trackDrop, bAckV2Before, pids: [pidA0, currentInstancePid(NODES.A), pidB0, currentInstancePid(NODES.B)] }));
+
+  // 不重启任何一端：等 B 的下一轮心跳触发 A 复送同一 v2，B 提交并回 ACK。
+  await waitFor(() => {
+    const b = snap(NODES.B, G27);
+    const track = ackTrackingOf(NODES.A, bId);
+    return b.state?.state?.state_version === 2 && v2Mirror(NODES.B, G27, b).active
+      && JSON.stringify(memberLabelsFromNames(b.members)) === JSON.stringify(["A", "B", "C"])
+      && track?.confirmed?.[G27] === 2 && !track?.pending?.[G27]
+      && countLogFields(NODES.A.log, "code=GROUP_STATE_V2_RETRY", { group: G27, peer: bId, version: "2", trigger: "heartbeat" }) >= 1
+      && countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G27, peer: bId, version: "2" }) >= 1;
+  // B 的 Keepalive 受 runtime_profile 节拍影响（Active 5s / Saver 15s / Dormant 60s），
+  // 全轮第 2 次实测在 45s 内未等到下一轮心跳（同一代码单跑 13.5s 通过）⇒ 上限放到 90s。
+  }, 90_000, "27 心跳复送同一 v2：B 接受/active 并回 ACK，A confirmed=2、G27 pending 清空");
+  await sleep(500);
+  const aEnd = snap(NODES.A, G27);
+  const bEnd = snap(NODES.B, G27);
+  const trackEnd = ackTrackingOf(NODES.A, bId);
+  const retryLog = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_RETRY", { group: G27, peer: bId, version: "2", trigger: "heartbeat" });
+  const ackAcceptedEnd = countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G27, peer: bId, version: "2" });
+  const bAckV2End = countLogFields(NODES.B.log, "code=GROUP_STATE_ACK_SENT", { group: G27, peer: aId, version: "2" });
+  const dropEnd = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_FAULT_DROPPED", { group: G27, peer: bId, version: "2" });
+  check("27 心跳 ACK 复送收敛（无重连）：A/B 仍未重启（PID 不变）；A 日志 FAULT_DROPPED 仍=1、GROUP_STATE_V2_RETRY(trigger=heartbeat, v2)≥1、ACK_ACCEPTED(B,v2)≥1；B 日志 ACK_SENT(v2)≥1；B 接受同一 A 签名 v2（名册 ABC/K272/epoch2）且 active、与 A 封套逐字一致；A 的 gsv2-ack:B confirmed=2 且 G27 pending 已清空",
+    currentInstancePid(NODES.A) === pidA0 && currentInstancePid(NODES.B) === pidB0
+      && dropEnd === 1 && retryLog >= 1 && ackAcceptedEnd >= 1 && bAckV2End >= 1
+      && bEnd.state?.state?.state_version === 2 && bEnd.epoch === 2 && bEnd.gk === aEnd.gk && bEnd.gk !== k1b64
+      && JSON.stringify(bEnd.state) === JSON.stringify(aEnd.state)
+      && JSON.stringify(memberLabelsFromNames(bEnd.members)) === JSON.stringify(["A", "B", "C"])
+      && v2Mirror(NODES.A, G27, aEnd).active && v2Mirror(NODES.B, G27, bEnd).active
+      && trackEnd?.confirmed?.[G27] === 2 && !trackEnd?.pending?.[G27],
+    "PID 不变；DROP=1/RETRY(heartbeat)≥1/ACK_ACCEPTED≥1/B ACK_SENT≥1；A/B 同一 v2 active；A confirmed=2、pending G27 清空",
+    JSON.stringify({ A: brief(aEnd), B: brief(bEnd), track: trackEnd, dropEnd, retryLog, ackAcceptedEnd, bAckV2End, sameState: JSON.stringify(aEnd.state) === JSON.stringify(bEnd.state), pids: [pidA0, currentInstancePid(NODES.A), pidB0, currentInstancePid(NODES.B)], bad: allActive(G27, ["A", "B"]) }));
+}
+
 // ── 主入口 ───────────────────────────────────────────────────────────────────
 export async function runE2eeV2MultiNode() {
   const selfcheck = selfCheckV2Fixtures();
@@ -7329,6 +7553,7 @@ export async function runE2eeV2MultiNode() {
     ctx.keys.g21k2 = randomBytes(32);
     ctx.keys.g26k1 = randomBytes(32);
     ctx.keys.g26k3 = randomBytes(32);
+    ctx.keys.g27k1 = randomBytes(32);
     ctx.keys.g2v1Env = makeEnvelope({
       gid: G2, name: G2_NAME, adminLabels: ["B"], memberLabels: ORDER,
       version: 1, epoch: 1, keyRaw: ctx.keys.g2k1, clock: nowMs(),
@@ -7407,8 +7632,11 @@ export async function runE2eeV2MultiNode() {
     step("15 B 接收中被强杀并离群：真实 handle_group_member_left/remove_group_member 取消 B 的 pending/sending 行并轮换 K151→K152；B 保持终态 cancelled、不再收到后续分片/最终文件（.part 不增长，已收前缀不承诺撤回）、DB 清空或终态；C/D 完成且 sha256 匹配、恰一次", async () => {
       await scenario15();
     });
-    step("16 群状态已写库但 ACK 丢失（GroupStateV2 无回执，改用状态变更后消息的真实 GroupAck fault 丢弃 + Hello 重投验证）：B 落库 m16 后首份 Ack 被丢 → A 的 B 行 pending；B/A 重启重连后同一 v2 原样重投（B 日志 FORWARDED）、m16 去重并重新 Ack、A 行 delivered；状态/提示/轮换/群钥零重复；D 两次收到同一移除状态仅首次删库、第二次幂等拒绝且不二次轮换", async () => {
+    step("16 状态写库后群消息 ACK 丢失（状态自身 ACK 见 27）：B 落库 m16 后首份 GroupAck 被产品 fault 丢弃 → A 的 B 行 pending；B/A 重启重连后同一 v2 原样重投（B 日志 FORWARDED）、m16 去重并重新 Ack、A 行 delivered；状态/提示/轮换/群钥零重复；D 首次上线删库并回 GroupStateAck 清 pending、第二次上线不再被重投且不二次轮换/不复活", async () => {
       await scenario16();
+    });
+    step("27 审计 finding #4（群状态 ACK + 持久 pending）：真实 Hello 交付 v1 后 B/C/D 提交即回 GroupStateAck，A 的 gsv2-ack 水位=1；C/D 停机保持 A↔B 稳定链路，D 身份协议对端发真实 GroupMemberLeft → A 签发 v2，A 带一次性 fault 丢弃首条 G27@v2@B 帧（B 停 v1、A pending 落盘）；不重启 A/B，下一轮心跳由 retry_group_states_v2 复送同一 v2 → B 提交并回 ACK → A confirmed=2 且 pending 清空（DROP=1/RETRY=heartbeat/PID 不变，证明确实是心跳 ACK 复送而非重连）", async () => {
+      await scenario27();
     });
     step("17 发送者入队提交后立刻崩溃（停机同形写入消息+outbox 表达提交与首次投递之间的崩溃）→ 四端重启后 m17a 恰一次、outbox 收尾；m17b/m17c 入队后 A 在 B 收到、C/D 离线时被真 SIGKILL → 盘上消息与 pending 行仍在；重启 A、C/D 上线后队列排空、四端各 1 行；A 再重启不重投不复活", async () => {
       await scenario17();

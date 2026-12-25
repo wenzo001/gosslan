@@ -172,10 +172,10 @@
   ⚠️ 边界两句：① 这一轮**依赖兄弟仓**在默认相对路径（`../gosslan-relay-server`，可
   `GOSSLAN_RELAY_SERVER_DIR` 覆盖），找不到就红、不静默跳过；② 它判的是**本机取件与落库**，
   群机器人「代发进群」那一半不在这里（那要两个真实进程 + 群密钥，属群文件/群聊那一族）。
-- E2EE v2 多节点轮 233 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 215；本册自带起机/预置、
-  不走双实例公共步骤，实跑一轮是 215 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
+- E2EE v2 多节点轮 237 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 219；本册自带起机/预置、
+  不走双实例公共步骤，实跑一轮是 219 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
   13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条 + 22 长离线旧状态 9 条 + 20 失钥 6 条 +
-  14 群文件轮换续传 10 条 + 15 群文件移除取消 9 条 + 16 状态写库后 ACK 丢失 10 条 + 17 入队提交后发送者崩溃 7 条 +
+  14 群文件轮换续传 10 条 + 15 群文件移除取消 9 条 + 16 状态写库后 ACK 丢失 10 条 + 27 群状态 ACK/持久 pending/稳定链路丢首帧心跳复送 4 条 + 17 入队提交后发送者崩溃 7 条 +
   18 接收事务提交前/后崩溃 11 条 + 19 单条 outbox/gfk 损坏隔离 9 条 + 21 本地设备身份真实更换 12 条 +
   25 旧库升级/全员 v2/重启/旧版兼容读 6 条 + 24 30 成员规模/心跳/队列/带宽 4 条 +
   26 旧群主陈旧名册/主动退群回落与合法重邀 17 条（含审计 finding #3 的前成员历史保留与当前成员换身份缺口：
@@ -242,9 +242,10 @@
   B/D 名册先降级非 active，A 回来后收到 C 的 `GroupMemberLeft` → 移除 C、K1→K2、epoch 2、发布
   state_version=2，B/D 接受后恢复 active，C 无群无钥且解不开新消息；04 D 离线时被移除并轮换
   （夹具写 A 侧提交结果与 `gsv2-left-pending:D`），D 回来经 A 的 Hello 臂重投签名移除状态 →
-  真删库、`gsv2-floor=2`、无 K4，重启 A 后幂等重投仍不复活；05 群主用新邀请把已移除 D 加回
-  （`gk-invite`/`gk-seen` 推进、真实 `GroupKeyGrant` + `GroupStateV2` 收敛到 v3、重获 K4、旧移除通知
-  作废、D 经历史同步补回 m6 恰一行、D 用 K4 发新消息四端恰一行、无幽灵）；06 群主 A→B 转让发生在
+  真删库、回 `GroupStateAck` 清 `gsv2-left-pending`、`gsv2-floor=2`、无 K4，重启 A 后不再重投仍不复活；
+  05 群主用新邀请把已移除 D 加回（`gk-invite`/`gk-seen` 推进、真实 `GroupKeyGrant` + `GroupStateV2`
+  收敛到 v3、重获 K4、旧移除 pending 已由 ACK 清空、D 经历史同步补回 m6 恰一行、D 用 K4 发新消息
+  四端恰一行、无幽灵）；06 群主 A→B 转让发生在
   C/D 离线时（B 接受旧主签名状态、B 改名签发下一版、C/D 重连沿 T1 链接收、B/C/D 收到新群主提示）；
   07 连续转让 A→B→C（旧群主 A/旧成员 D 在第二跳离线后重连，四端沿 `[T1,T2]` 链追平到 C 签发状态，
   两跳验签/issuer 衔接/版本严格递增）；08 成员转发已签名群状态（群主 A 移除 D 并轮换 K41→K42 后离线；
@@ -283,9 +284,10 @@
   不 Ack，再换同 message_id 的 K83 reseal → 恰 1 行；已 delivered 的 m13a/m13b/Q/Y 重放两次（C 存活
   mesh 去重、C 重启落库去重）行/ts/未读/时钟不变、Ack 不损坏；D 被清库且 0 行。23 同一状态/事件重复
   送达：C 先持 v2 后 B 每轮重启 Hello 都把同一份 A 签名 v2 原样转发（B 日志 `GROUP_STATE_V2_FORWARDED`
-  每轮 ≥1），C/B 的 state/系统提示/消息行/未读不变，A/B/C 移除类提示各 ≤1、id 唯一；D 两次收到同一
-  v2 移除状态仅首次删库、第二次 `REMOVAL_REJECTED`（floor=2/gk-epoch 保持 1、不二次轮换）；重邀 D
-  后 pending 清空（`PENDING_OBSOLETE reason=rejoined`）、四端收敛 v3/K72/epoch2、D 用 K72 发消息四端
+  每轮 ≥1），C/B 的 state/系统提示/消息行/未读不变，A/B/C 移除类提示各 ≤1、id 唯一；D 第一次收到
+  v2 移除状态真删库/floor=2 后回 `GroupStateAck`，A 清 `gsv2-left-pending` 并记 confirmed=2、D 再上线
+  不再重投（`REMOVAL_SENT` 仍=1、无 `REMOVAL_REJECTED`；floor=2/gk-epoch 保持 1、不二次轮换）；
+  重邀 D 时 pending 已由 ACK 清空（`PENDING_OBSOLETE` 无待作废项=0）、四端收敛 v3/K72/epoch2、D 用 K72 发消息四端
   各恰一次。边界补充：12/13/23 的移除/轮换仍由夹具写 A 的落库结果（IPC 不可进程外驱动）；13 的 Q/Y
   是只有 `group_outbox` 行、无本机 messages 行的签名待发探针帧（由真实 B 进程 flush/重签 reseal，
   C 真实解密/去重/Ack）；历史同步是真实恢复路径，12/13 的断言不把历史同步恢复当作重复落库。
@@ -351,10 +353,24 @@
   **真实重发**触发 `GOSSIP_DUPLICATE_ACK(msg=m16)`（有界 `waitFor`）并重新 Ack 收尾：A 的 B 行 delivered、
   A 本地 delivered、B 仍 1 行且未读不变、**本次重连日志** `GOSSIP_DUPLICATE_ACK(msg=m16)`≥1；A 重启后 Hello 把同一 v2
   原样重投（B 日志 `GROUP_STATE_V2_FORWARDED`），A/B/C 的 state 逐字不变、系统提示集合不变（无重复移除/改名提示）、
-  K161 退役/K162 当前、pending[D] 不变；D 两次上线收到同一移除状态仅首次删库/floor=2、第二次 `REMOVAL_REJECTED`
-  不二次轮换也不复活。边界：A 的移除/轮换/改名是停机复刻已提交结果，m16 为同形停机写入；首份 ACK 真被产品 fault
-  丢弃，「发送侧未确认」盘面在停机后按原 payload 重建；状态重投、验签、消息落库/去重/Ack/移除均由真实进程完成。
-  **该场景未覆盖 "群状态本身带 ACK"（协议不存在该帧）**，ACK 丢的是状态变更后那条群消息的真实回执。
+  K161 退役/K162 当前、pending[D] 仍为 [G16]（D 离线未 ACK）；D 第一次上线收到同一移除状态真删库/floor=2 后
+  回 `GroupStateAck`，A 收下匹配 ACK 清 pending[D] 并记 confirmed=2；D 第二次上线不再重投（`REMOVAL_SENT` 仍=1、
+  无 `REMOVAL_REJECTED`）也不二次轮换/复活。边界：A 的移除/轮换/改名是停机复刻已提交结果，m16 为同形停机写入；
+  首份群消息 ACK 真被产品 fault 丢弃，「发送侧未确认」盘面在停机后按原 payload 重建；状态重投、验签、消息落库/去重/
+  Ack/移除均由真实进程完成。**该场景的 fault 仍只丢状态变更后那条群消息的真实回执；群状态自身的 ACK、持久 pending
+  与稳定链路丢首帧后的心跳复送由 27 覆盖（见下）。**
+  27 审计 finding #4（群状态 ACK + 持久 pending，4 条）：四端真实 Hello 接受 G27 v1 后，B/C/D 提交即回
+  `GroupStateAck`（接收端 `GROUP_STATE_ACK_SENT`，仅 `apply_direct_group_state_v2` 的 `Ok(true)`/幂等 `Ok(false)`），
+  A 的持久 `gsv2-ack:{peer}` 水位 B/C/D=1 且 G27 pending 清空；C/D 停机保持 A↔B 稳定链路，D 真实身份协议对端
+  发 `group_member_left` → A 真实移除 D、K271→K272、签发 v2，A 以 `GOSSLAN_E2E_DROP_FIRST_GROUP_STATE_V2=G27@2@B`
+  丢弃首条 G27@v2@B 状态帧：B 仍 v1，A 的 pending G27=version2/attempts=1/next_retry_at 落盘，A 日志
+  `GROUP_STATE_V2_FAULT_DROPPED` 恰 1；不重启 A/B，B 下一轮心跳触发 A `retry_group_states_v2` 复送同一 v2
+  （`GROUP_STATE_V2_RETRY trigger=heartbeat`），B 提交并回 ACK，A `GROUP_STATE_ACK_ACCEPTED` 清 pending、
+  confirmed=2，A/B 同一封套 v2/ABC/K272/epoch2/active；A/B PID 不变且 DROP 仅 1 次 ⇒ 恢复不是重连 Hello。
+  持久 pending 跨重启/重开、错群/错版本/错 peer ACK 忽略、迟到旧 ACK 只推进水位、无 ACK 老端 3 次后停止
+  心跳复送（仍保留 pending 不静默清）、瞬时 apply 失败不 ACK 且同帧重试提交等行为半边由
+  `db::group_state_v2_tests::group_state_ack_*` / `group_state_retry_is_bounded_*` / `group_state_apply_transient_*`
+  与 `network::transport::tests::group_state_ack_is_only_for_ok_true_or_idempotent_ok_false` 覆盖。
   17 发送者入队提交后立刻崩溃（7 条）：停机同形写入消息行+逐成员 pending outbox（`persist_message_and_outbox` 的
   提交结果）且 A 从未运行 ⇒ 四端重启后 m17a 各恰 1 行、A 本地 delivered、outbox 收尾、B/C/D 未读各 +1，A 再重启
   不重复；随后再入队 m17b/m17c，A+B 在线、C/D 离线，B 收到 m17b 后把 A **真 SIGKILL**：杀后从盘上读回 m17b/m17c

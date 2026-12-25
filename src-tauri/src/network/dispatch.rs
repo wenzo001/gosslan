@@ -51,6 +51,8 @@ pub fn message_priority(msg: &Message) -> MessagePriority {
         | Message::FileCancel { .. }
         | Message::GroupFileCancel { .. }
         | Message::GroupAck { .. }
+        // 群状态送达确认与 GroupAck 同档：小控制帧，及时收尾发送端 pending。
+        | Message::GroupStateAck { .. }
         | Message::GroupReadReceipt { .. }
         | Message::FriendRequest { .. }
         | Message::FriendAccept { .. }

@@ -63,6 +63,91 @@ fn group_state_targets(
     recipients
 }
 
+/// 只对 `Ok(true)`（本次提交）与 `Ok(false)`（同一状态幂等命中）回 ACK；
+/// `Err`（校验失败/持久化失败/瞬时读库错误）绝不确认，让发送端保留 pending 重试。
+fn group_state_ack_version_for_apply(
+    applied: &Result<bool, String>,
+    state_version: u64,
+) -> Option<u64> {
+    matches!(applied, Ok(true) | Ok(false)).then_some(state_version)
+}
+
+/// 接收端提交/幂等接受群状态后回 `GroupStateAck`（尽力而为；发送失败由发送端重投）。
+async fn send_group_state_ack(
+    state: &AppState,
+    peer: &str,
+    group_id: &str,
+    state_version: u64,
+) {
+    let msg = Message::GroupStateAck {
+        group_id: group_id.to_string(),
+        state_version,
+        from: state.device_id.clone(),
+    };
+    match try_send(state, peer, &msg).await {
+        Ok(()) => state.logger.info(
+            "group",
+            format!(
+                "code=GROUP_STATE_ACK_SENT group={group_id} peer={peer} version={state_version}"
+            ),
+        ),
+        Err(e) => state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_STATE_ACK_SEND_FAILED group={group_id} peer={peer} version={state_version} err={e}"
+            ),
+        ),
+    }
+}
+
+fn record_group_state_pending(
+    state: &AppState,
+    group_id: &str,
+    state_version: u64,
+    peer_ids: &[String],
+) {
+    if peer_ids.is_empty() {
+        return;
+    }
+    let now = db::now_ms();
+    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    for peer in peer_ids {
+        if let Err(e) =
+            db::mark_group_state_pending(&dbc, peer, group_id, state_version, now)
+        {
+            state.logger.warn(
+                "group",
+                format!(
+                    "code=GROUP_STATE_ACK_PENDING_WRITE_FAILED group={group_id} peer={peer} version={state_version} err={e}"
+                ),
+            );
+        }
+    }
+}
+
+fn note_group_state_send_attempt(
+    state: &AppState,
+    peer: &str,
+    group_id: &str,
+    state_version: u64,
+) {
+    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = db::note_group_state_send_attempt(
+        &dbc,
+        peer,
+        group_id,
+        state_version,
+        db::now_ms(),
+    ) {
+        state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_STATE_ACK_RETRY_SCHEDULE_FAILED group={group_id} peer={peer} version={state_version} err={e}"
+            ),
+        );
+    }
+}
+
 /// 资料改变时扇出，单个成员重连且资料未变时仅向该成员重投。数据落库后才允许入队。
 ///
 /// 群主（或旧群主重投自己签过的转让）走 `db::prepare_owner_group_state_v2` 的签发/发布
@@ -117,6 +202,28 @@ pub(crate) async fn publish_group_state_v2(state: &AppState, group_id: &str, pee
         group_state_targets(&envelope.state.v2_members, &state.device_id, &known,
             if changed { None } else { peer })
     };
+    // 持久待确认：整群发布/改名/换钥（changed）或全员扇出时登记全部当前成员；
+    // 单成员 Hello 重投只登记该 peer。离线/尚未绑定的成员也登记，等 Hello/心跳补投。
+    let pending_targets: Vec<String> = if changed || peer.is_none() {
+        envelope
+            .state
+            .members
+            .iter()
+            .filter(|id| id.as_str() != state.device_id)
+            .cloned()
+            .collect()
+    } else {
+        peer.filter(|only| envelope.state.members.iter().any(|m| m == only))
+            .map(str::to_string)
+            .into_iter()
+            .collect()
+    };
+    record_group_state_pending(
+        state,
+        group_id,
+        envelope.state.state_version,
+        &pending_targets,
+    );
     for (id, key) in recipients {
         if group_state_peer_key(state, &id).as_deref() != Some(key.as_str()) {
             continue;
@@ -162,6 +269,9 @@ pub(crate) async fn publish_group_state_v2(state: &AppState, group_id: &str, pee
             {
                 hello.pending_group_states.insert(group_id.to_owned());
             }
+        } else {
+            // 入队成功只代表帧进了本机队列；登记一次有界心跳复送，收到匹配 ACK 才收尾。
+            note_group_state_send_attempt(state, &id, group_id, envelope.state.state_version);
         }
     }
 }
@@ -372,10 +482,18 @@ pub(crate) async fn publish_group_state_v2_to_removed_peer(
         return false;
     }
     // 发送前先落盘 pending：try_send Ok 只是入队，链路随后断掉时帧会跟着队列消失。
-    // 没有回执帧能证明对方已删群，故成功也保留 pending，直到上面的群行/名册确认它已失效。
+    // 成功也保留 pending，直到对端回 `GroupStateAck`（匹配群/版本/peer）或上面的
+    // 群行/名册确认它已失效；ACK 是「对方已删本地群」的直接证据。
+    record_group_state_pending(
+        state,
+        group_id,
+        envelope.state.state_version,
+        &[peer.to_string()],
+    );
     mark_removal_pending(state, peer, group_id);
     match try_send(state, peer, &msg).await {
         Ok(()) => {
+            note_group_state_send_attempt(state, peer, group_id, envelope.state.state_version);
             state.logger.info(
                 "group",
                 format!(
@@ -442,14 +560,112 @@ async fn sync_group_states_after_hello(state: &AppState, peer: &str) {
 
 /// 先取走失败集合，投递再次失败会重新登记。重读当前名册，绝不缓存并重发旧封套。
 async fn retry_group_states_v2(state: &AppState, peer: &str) {
-    let pending = state
+    let memory_pending = state
         .peer_versions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(peer)
         .map(|v| std::mem::take(&mut v.pending_group_states))
         .unwrap_or_default();
-    for group_id in pending {
+    let now = db::now_ms();
+    // 只处理到点且仍有重投预算的持久 pending；peer 已非当前成员/群已不在的旧登记直接清掉，
+    // 避免每轮心跳空转。失败集合里的群若也有持久登记，合并去重。
+    let mut targets: Vec<(String, u64, u32)> = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        match db::due_group_state_pending(&dbc, peer, now, db::GROUP_STATE_RETRY_MAX_ATTEMPTS) {
+            Ok(due) => {
+                let mut out = Vec::new();
+                for (group_id, version, _attempts) in due {
+                    let current = match db::get_group_state_v2(&dbc, &group_id) {
+                        Ok(Some(env)) if env.state.members.iter().any(|m| m == peer) => {
+                            Some(env)
+                        }
+                        Ok(_) => None,
+                        Err(e) => {
+                            state.logger.warn(
+                                "group",
+                                format!(
+                                    "code=GROUP_STATE_ACK_STATE_READ_FAILED group={group_id} peer={peer} err={e}"
+                                ),
+                            );
+                            continue;
+                        }
+                    };
+                    let Some(env) = current else {
+                        let _ = db::clear_group_state_pending(&dbc, peer, &group_id);
+                        continue;
+                    };
+                    let current_version = env.state.state_version;
+                    if current_version > version
+                        && db::mark_group_state_pending(
+                            &dbc,
+                            peer,
+                            &group_id,
+                            current_version,
+                            now,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if let Ok(tracking) = db::group_state_ack_state(&dbc, peer) {
+                        if let Some(pending) = tracking.pending.get(&group_id) {
+                            out.push((group_id, pending.version, pending.attempts));
+                        }
+                    }
+                }
+                out
+            }
+            Err(e) => {
+                state.logger.warn(
+                    "group",
+                    format!("code=GROUP_STATE_ACK_PENDING_READ_FAILED peer={peer} err={e}"),
+                );
+                Vec::new()
+            }
+        }
+    };
+    for group_id in memory_pending {
+        if targets.iter().any(|(id, _, _)| *id == group_id) {
+            continue;
+        }
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = db::group_state_ack_state(&dbc, peer)
+            .ok()
+            .and_then(|tracking| tracking.pending.get(&group_id).cloned());
+        let Some(pending) = pending else {
+            continue;
+        };
+        let is_member = match db::get_group_state_v2(&dbc, &group_id) {
+            Ok(Some(env)) => env.state.members.iter().any(|m| m == peer),
+            Ok(None) => false,
+            Err(e) => {
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_STATE_ACK_STATE_READ_FAILED group={group_id} peer={peer} err={e}"
+                    ),
+                );
+                continue;
+            }
+        };
+        if !is_member {
+            let _ = db::clear_group_state_pending(&dbc, peer, &group_id);
+            continue;
+        }
+        targets.push((group_id, pending.version, pending.attempts));
+    }
+    for (group_id, version, attempts) in targets {
+        if group_state_peer_key(state, peer).is_none() {
+            continue;
+        }
+        state.logger.info(
+            "group",
+            format!(
+                "code=GROUP_STATE_V2_RETRY group={group_id} peer={peer} version={version} attempt={} trigger=heartbeat",
+                attempts.saturating_add(1)
+            ),
+        );
         publish_group_state_v2(state, &group_id, Some(peer)).await;
     }
 }

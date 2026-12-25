@@ -349,6 +349,51 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
         } => {
             handle_group_file_cancel(state, peer_id, transfer_id, group_id, recipient, from).await;
         }
+        // 群状态送达确认：只认直连 peer 本人；核验/清 pending/推进 confirmed 全在 DB
+        // 入口里按当前已落库 gsv2 与 gsv2-left-pending 判定，错群/错版本/错 peer 一律忽略。
+        Message::GroupStateAck {
+            group_id,
+            state_version,
+            from,
+        } => {
+            if from != peer_id || from == state.device_id {
+                state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_STATE_ACK_IGNORED group={group_id} peer={peer_id} version={state_version} reason=from_mismatch from={from}"
+                    ),
+                );
+                return;
+            }
+            let outcome = {
+                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                db::acknowledge_group_state_delivery(&dbc, &from, &group_id, state_version)
+            };
+            match outcome {
+                Ok(db::GroupStateAckOutcome::Accepted {
+                    confirmed,
+                    cleared_pending,
+                    cleared_removal,
+                }) => state.logger.info(
+                    "group",
+                    format!(
+                        "code=GROUP_STATE_ACK_ACCEPTED group={group_id} peer={peer_id} version={state_version} confirmed={confirmed} cleared_pending={cleared_pending} cleared_removal={cleared_removal}"
+                    ),
+                ),
+                Ok(db::GroupStateAckOutcome::Ignored(why)) => state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_STATE_ACK_IGNORED group={group_id} peer={peer_id} version={state_version} reason={why}"
+                    ),
+                ),
+                Err(e) => state.logger.warn(
+                    "group",
+                    format!(
+                        "code=GROUP_STATE_ACK_FAILED group={group_id} peer={peer_id} version={state_version} err={e}"
+                    ),
+                ),
+            }
+        }
         // E2EE v2 群状态封套：群主直连（issuer == peer）或由当前成员原样转交。
         // 转发者必须出现在候选签名名册中，且本次 Hello 绑定的公钥等于状态里该成员的
         // v2 自证公钥；封套签名/签发者权限/版本单调/转让链全部交给 DB 接受入口。
@@ -423,6 +468,10 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                 );
                 (prior, prior_state_version, accepted)
             };
+            // ACK 只允许在 Ok(true)（本次提交）或 Ok(false)（同一状态幂等命中）之后发送；
+            // 移除分支另行按实际删群/已删幂等结果设置。Err 一律保持 None。
+            let mut ack_version =
+                group_state_ack_version_for_apply(&accepted, envelope.state.state_version);
             match accepted {
                 Ok(true) => {
                     if let Some((forwarder, _)) = forwarder {
@@ -497,14 +546,22 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                         .any(|m| m == &state.device_id);
                     // 移除通知只接受群主本人直连：转发路径只服务仍在名册中的当前成员。
                     if removing_self && forwarder.is_none() {
-                        let removal = {
+                        let (removal, already_applied) = {
                             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                            db::apply_direct_group_state_v2_removal(
+                            let removal = db::apply_direct_group_state_v2_removal(
                                 &dbc,
                                 &envelope,
                                 &transfers,
                                 &state.device_id,
-                            )
+                            );
+                            let already_applied = removal.is_err()
+                                && db::group_state_v2_removal_already_applied(
+                                    &dbc,
+                                    &envelope,
+                                    &state.device_id,
+                                )
+                                .unwrap_or(false);
+                            (removal, already_applied)
                         };
                         match removal {
                             Ok(true) => {
@@ -514,28 +571,48 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&envelope.state.group_id);
                                 emit_signed_self_removal(state, &envelope.state.group_id);
-                                return;
+                                ack_version = Some(envelope.state.state_version);
                             }
-                            Ok(false) => {}
+                            Ok(false) => {
+                                ack_version = Some(envelope.state.state_version);
+                            }
                             Err(removal_reason) => {
-                                state.logger.warn(
-                                    "group",
-                                    format!(
-                                        "code=GROUP_STATE_V2_REMOVAL_REJECTED group={} sender={peer_id} reason={removal_reason}",
-                                        envelope.state.group_id
-                                    ),
-                                );
+                                if already_applied {
+                                    // 首条 ACK 丢失后发送端重投同一移除状态：本地群早已删、
+                                    // floor 已覆盖该版本 ⇒ 幂等确认，绝不二次删库/轮换。
+                                    ack_version = Some(envelope.state.state_version);
+                                    state.logger.info(
+                                        "group",
+                                        format!(
+                                            "code=GROUP_STATE_V2_REMOVAL_ALREADY_APPLIED group={} sender={peer_id} version={}",
+                                            envelope.state.group_id, envelope.state.state_version
+                                        ),
+                                    );
+                                } else {
+                                    state.logger.warn(
+                                        "group",
+                                        format!(
+                                            "code=GROUP_STATE_V2_REMOVAL_REJECTED group={} sender={peer_id} reason={removal_reason}",
+                                            envelope.state.group_id
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
-                    state.logger.warn(
-                        "group",
-                        format!(
-                            "code=GROUP_STATE_V2_REJECTED group={} sender={peer_id} reason={reason}",
-                            envelope.state.group_id
-                        ),
-                    );
+                    if ack_version.is_none() {
+                        state.logger.warn(
+                            "group",
+                            format!(
+                                "code=GROUP_STATE_V2_REJECTED group={} sender={peer_id} reason={reason}",
+                                envelope.state.group_id
+                            ),
+                        );
+                    }
                 }
+            }
+            if let Some(version) = ack_version {
+                send_group_state_ack(state, peer_id, &envelope.state.group_id, version).await;
             }
         }
         _ => {}

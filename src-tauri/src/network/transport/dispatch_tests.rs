@@ -206,7 +206,9 @@ fn dispatch_arms_and_volume_arms_agree() {
         // + `GroupFileCancel`（2026-10-23 B3b：按成员取消，发送方 ↔ 接收方两个方向）
         // + `GroupStateV2`（2026-12-18 E2EE v2 群状态接线：直接发送方须为签发者，
         //   接收臂把接受判定交给 `db::apply_direct_group_state_v2`）
-        ("handle_group_messages", 16),
+        // + `GroupStateAck`（2026-12-25 群状态送达确认：只认直连 peer，匹配群/版本后
+        //   清 pending/推进 confirmed；接收端仅在 Ok(true)/Ok(false) 提交后回 ACK）
+        ("handle_group_messages", 17),
         ("handle_identity_and_friend_messages", 8),
         ("handle_messaging_arm", 4),
     ];

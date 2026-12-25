@@ -1624,6 +1624,50 @@ mod tests {
         }
     }
 
+    /// `GroupStateAck` 的线格式往返：只携带 group/version/from，绝不夹带状态或密钥。
+    /// 老端不认识 `type = "group_state_ack"` 时按既有未知帧路径降级为 `Message::Unknown`
+    /// （下面同时钉住同一前缀的未来类型仍走 Unknown，而不是被新变体吞掉）。
+    #[test]
+    fn group_state_ack_roundtrips_and_is_additive_only() {
+        let msg = Message::GroupStateAck {
+            group_id: "g-ack-1".into(),
+            state_version: 7,
+            from: "member-dev".into(),
+        };
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["type"], serde_json::json!("group_state_ack"));
+        assert_eq!(value["group_id"], serde_json::json!("g-ack-1"));
+        assert_eq!(value["state_version"], serde_json::json!(7));
+        assert_eq!(value["from"], serde_json::json!("member-dev"));
+        assert_eq!(
+            value.as_object().unwrap().len(),
+            4,
+            "ACK 只能有 type/group_id/state_version/from；不得夹带 envelope/密钥/名册"
+        );
+        assert_eq!(msg.wire_kind(), "group_state_ack");
+
+        let wire = serde_json::to_vec(&msg).unwrap();
+        match crate::network::transport::decode_frame(&wire).unwrap() {
+            Message::GroupStateAck {
+                group_id,
+                state_version,
+                from,
+            } => {
+                assert_eq!(group_id, "g-ack-1");
+                assert_eq!(state_version, 7);
+                assert_eq!(from, "member-dev");
+            }
+            other => panic!("应还原为 GroupStateAck，实得 {other:?}"),
+        }
+        // 老端读循环对不认识的 type 走同一条 Unknown 降级；未来同族类型不得被误认。
+        match crate::network::transport::decode_frame(
+            br#"{"type":"group_state_ack_v2","group_id":"g","state_version":1,"from":"x"}"#,
+        ) {
+            Ok(Message::Unknown { wire_type }) => assert_eq!(wire_type, "group_state_ack_v2"),
+            other => panic!("未来同族类型仍须降级为 Unknown，实得 {other:?}"),
+        }
+    }
+
     /// `attempt` 必须是**双向都不破坏**的可选字段（2026-09-23 attempt epoch）。
     ///
     /// 两个方向分开钉，因为它们的失效模式完全不同：

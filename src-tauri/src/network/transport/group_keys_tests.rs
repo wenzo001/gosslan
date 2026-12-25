@@ -693,3 +693,30 @@
             "异常空名册也不 panic；按旧名册去重报告"
         );
     }
+
+    /// 审计发现 #4：接收端只在 `apply_direct_group_state_v2` 返回 `Ok(true)`（本次提交）
+    /// 或 `Ok(false)`（同一状态幂等命中）后回 `GroupStateAck`；任何 `Err`（校验失败、
+    /// 持久化失败、瞬时读库/应用失败）都不得确认，发送端必须保留 pending 重试。
+    #[test]
+    fn group_state_ack_is_only_for_ok_true_or_idempotent_ok_false() {
+        assert_eq!(
+            group_state_ack_version_for_apply(&Ok(true), 7),
+            Some(7),
+            "本次提交成功后回 ACK，版本取实际接受的候选版本"
+        );
+        assert_eq!(
+            group_state_ack_version_for_apply(&Ok(false), 7),
+            Some(7),
+            "同一状态幂等命中（ACK 丢失后的重投）也必须回 ACK 收尾"
+        );
+        assert_eq!(
+            group_state_ack_version_for_apply(&Err("transient DB read failure".into()), 7),
+            None,
+            "瞬时 apply 失败不得回 ACK（否则发送端误清 pending 后永久落后）"
+        );
+        assert_eq!(
+            group_state_ack_version_for_apply(&Err("rejected state".into()), 7),
+            None,
+            "被拒绝的状态不得确认"
+        );
+    }
