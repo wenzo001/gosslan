@@ -7289,8 +7289,8 @@ async function scenario26() {
   for (const l of ["A", "B", "C"]) await bootWait(NODES[l], "26 前成员同步 ");
   await waitFor(() => ["A", "B", "C"].every((l) => {
     const s = snap(NODES[l], G26);
-    return memberLabelsFromNames(s.members).join(",") === "A,B,C"
-      && memberLabelsFromNames(s.state?.state?.members ?? []).join(",") === "A,B,C"
+    return memberLabelsFromNames(s.members).sort().join(",") === "A,B,C"
+      && memberLabelsFromNames(s.state?.state?.members ?? []).sort().join(",") === "A,B,C"
       && s.state?.state?.state_version === 4 && s.epoch === 3 && s.gk === k3b64
       && v2Mirror(NODES[l], G26, s).active;
   }), 120_000, "26 移除 D + 轮换 K2→K3：A/B/C 收敛 v4/ABC/epoch3/K3/active");
