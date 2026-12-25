@@ -1,9 +1,9 @@
 // BLE 的**读写循环**（三级抢占调度 + 帧级活性判据）。
-// 
+//
 // 为什么单独一册：这一册判的是"链路写满时谁被饿死"和"读活性算不算健康"（真机 2026-09-12 那条
 // 僵尸链路：只结束写循环、读还在跑 ⇒ 看门狗 45s 也不拆）。它既不属于 central 也不属于外设，
 // 两条角色跑的是同一对循环。
-// 
+//
 // 恒等判据（与 transport / file 两刀同一套）：`cargo test --features bluetooth --lib -- --list` 用例名差集 0 行、
 //   `verify-guards.py --list` 每条锚点恰好命中一次（锚点由 runner 沿 include! 树自动解析 ⇒ 不动 Case 的 file=）、
 //   clippy `-D warnings`、`cargo fmt --check`。
@@ -49,6 +49,21 @@ async fn ble_writer_loop<S: FrameSink + 'static>(
         };
         match msg {
             Some(msg) => {
+                // 旧 attempt / 已结束发送流的 1:1 文件帧不得顺着旧 BLE Low 队列漏出去
+                // （断链重连、换 attempt 时最容易出现）。判据与 TCP writer 同一份；
+                // 群文件/中继帧不匹配 Message::FileChunk|FileDone，原样通过。
+                if crate::network::file::file_data_frame_is_stale(&state, &msg, &peer_id) {
+                    if crate::logging::log_throttled("stale_file_frame_dropped", 5_000) {
+                        state.logger.info(
+                            "file",
+                            format!(
+                                "丢弃陈旧文件帧（旧 attempt 或发送流已结束）peer={peer_id} ep={ep} type={}",
+                                msg.wire_kind()
+                            ),
+                        );
+                    }
+                    continue;
+                }
                 let trace = is_logworthy_frame(&msg).then(|| frame_trace(&msg));
                 let Ok(bytes) = serde_json::to_vec(&msg) else {
                     continue;

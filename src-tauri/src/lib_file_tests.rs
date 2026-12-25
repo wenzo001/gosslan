@@ -21,7 +21,10 @@
 /// 挂错文件由"找不到函数名"当场红。变异：删掉任一行 ⇒ 对应那格红。
 #[test]
 fn every_cancel_channel_leaves_a_named_outcome() {
-    let dm = rust_fn_body(include_str!("commands/chat.rs"), "pub async fn cancel_message(");
+    let dm = rust_fn_body(
+        include_str!("commands/chat.rs"),
+        "pub async fn cancel_message(",
+    );
     assert!(
         dm.contains("code=DM_CANCEL msg_id="),
         "1:1 消息取消的结局没有码 ⇒ 「点了取消、对方还是收到了」时查不出是竞态还是没点到"
@@ -114,8 +117,11 @@ fn no_whole_file_scan_before_the_file_bubble() {
         body.contains("fill_message_sha256"),
         "投递任务算出的 cid 必须回填发送行，否则本地合并卡片按 cid 找不回字节"
     );
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        body.contains("backfilled") && body.contains("emit(\"message-received\"") && body.contains("MESSAGE_DELIVERY_LIVE"),
+        compact.contains("backfilled")
+            && compact.contains("emit(\"message-received\"")
+            && compact.contains("MESSAGE_DELIVERY_LIVE"),
         "回填改了库就必须通知前端：只写库时内存里那条记录仍是 cid 空的版本，\
              同一会话把刚发的文件转成合并卡片会丢掉对端的拉取钥匙（v4.22.16 的回归）"
     );
@@ -536,6 +542,80 @@ fn file_send_progress_counts_wire_not_queue() {
     );
 }
 
+/// **BLE 大文件流控接线判据**（2026-12-25 真机 1.85MB JPG）：窗口/确认/陈旧过滤必须
+/// 真的接在生产路径上，而不是只存在于纯函数单测里。
+///
+/// 纯模拟测试（`ble_flow_window_*`）可以全绿而生产 `stream_file` 照样一次灌满队列；
+/// 这里钉住四条接线：① 发送循环按窗口等待、进度/完成等待用接收端确认；② 接收端写完
+/// 一片回 `FileChunkAck`（老端门控）；③ 收到 ACK 推进本机记录；④ TCP/BLE 两条 writer
+/// 都在写前丢弃旧 attempt/已结束流的文件帧。
+#[test]
+fn ble_flow_control_is_wired_to_window_receiver_ack_and_stale_filter() {
+    let file = crate::network::file_src_for_guards();
+    let stream = code_flat(&rust_fn_body(&file, "async fn stream_file("));
+    assert!(
+        stream.contains("FileAckWindow::new(")
+            && stream.contains("ble_file_flow_window_chunks(")
+            && stream.contains("begin_file_flow(state,transfer_id,peer_id,attempt,from_bytes)"),
+        "stream_file 必须按能力/链路建立有界窗口与活跃流记录（缺一个 = 窗口是死代码）"
+    );
+    assert!(
+        stream.contains("while!w.can_send()")
+            && stream.contains("w.note_confirm(file_confirmed_bytes_at(state,&wire_key))")
+            && stream
+                .contains("wait_complete_ack(state,transfer_id,peer_id,receiver_progress,ack_rx)"),
+        "分片循环必须等接收端确认推进窗口，完成等待也必须拿到 receiver_progress 标志"
+    );
+    assert!(
+        stream.contains("wire_bytes.min(file_confirmed_bytes_at(state,&wire_key))"),
+        "新能力对端的进度必须钉在接收端确认上，不能退回本地写出/入队"
+    );
+    let wait = code_flat(&rust_fn_body(&file, "async fn wait_complete_ack("));
+    assert!(
+        wait.contains("file_confirmed_bytes_at(state,&wire_key)")
+            && wait.contains("file_confirmed_at(state,&wire_key)")
+            && wait.contains("if!use_receiver_progress"),
+        "等待完成必须按接收端确认水位/确认时刻判定，老端才回退本地写出"
+    );
+
+    let transport = crate::network::transport_src_for_guards();
+    let handle = code_flat(&rust_fn_body(&transport, "async fn handle_file_messages("));
+    assert!(
+        handle
+            .contains("file::note_file_chunk_confirm(state,&transfer_id,peer_id,attempt,received)"),
+        "FileChunkAck 分支必须把确认写进本机发送记录的当前 attempt"
+    );
+    assert!(
+        handle.contains("file::peer_supports_file_chunk_progress(state,peer_id)")
+            && handle.contains(
+                "Message::FileChunkAck{transfer_id:transfer_id.clone(),received,attempt,}"
+            ),
+        "接收端必须在 write_chunk Ok 后回 FileChunkAck，且只发给声明能力的对端"
+    );
+    let filter = code_flat(&rust_fn_body(
+        &file,
+        "pub(crate) fn file_data_frame_is_stale(",
+    ));
+    assert!(
+        filter.contains("Message::FileChunk{") && filter.contains("Message::FileDone{"),
+        "陈旧过滤必须同时覆盖分片与完成帧（旧 FileDone 也不能漏进新 attempt）"
+    );
+    let tcp_writer = code_flat(&rust_fn_body(&transport, "async fn writer_loop("));
+    assert!(
+        tcp_writer.contains("file_data_frame_is_stale(&state,&msg,&peer_id)"),
+        "TCP writer 写前必须丢弃旧 attempt/已结束流的文件帧"
+    );
+    let ble = crate::network::ble_src_for_guards();
+    let ble_writer = code_flat(&rust_fn_body(
+        &ble,
+        "async fn ble_writer_loop<S: FrameSink + 'static>(",
+    ));
+    assert!(
+        ble_writer.contains("file_data_frame_is_stale(&state,&msg,&peer_id)"),
+        "BLE writer 写前必须丢弃旧 attempt/已结束流的文件帧（断链重连最易残留）"
+    );
+}
+
 /// 重复 FileDone 不许静默（2026-09-23 审计 A5）：接收器已被清时，两个出口都得回 Ack。
 ///
 /// 旧代码只有 `if already_done { 回成功 Ack }` 而**没有 else** ⇒ 本机从没收下这份文件时
@@ -645,7 +725,9 @@ fn receive_finalize_slow_work_happens_outside_the_receiver_lock() {
     assert!(
         // 5.15.40：这一支会 emit ⇒ 载荷改成了码（`FILE_RECEIVE_SOURCE_MISMATCH`）；
         // 判据的意图不变：**塞回去必须留在锁内**（`recv.insert(..)` 与 return 在同一个块里）。
-        flat.contains("returnErr(crate::logging::FAIL_CODE_FILE_RECEIVE_SOURCE_MISMATCH.to_string());}"),
+        flat.contains(
+            "returnErr(crate::logging::FAIL_CODE_FILE_RECEIVE_SOURCE_MISMATCH.to_string());}"
+        ),
         "找不到来源不符分支 —— 护栏需要同步更新"
     );
     // 摘出来的那份接收器必须**交给核心**，不是就地收尾（就地收尾 = 慢活回到锁的同一作用域）
@@ -731,11 +813,7 @@ fn group_receive_finalize_slow_work_runs_off_the_async_worker() {
     // `place_unique` 是收尾那一步的**新家**（审计 P2 #42：硬链接原子占名，替掉
     // `exists()`+`rename` 的覆盖窗口）。它仍是同步文件操作，必须留在同一个阻塞闭包里 ——
     // 所以这里钉的是"落盘这一步在这个函数里"，而不是某个具体系统调用的字面量。
-    for slow in [
-        ".sync_all()",
-        "hasher.clone().finalize()",
-        "place_unique(",
-    ] {
+    for slow in [".sync_all()", "hasher.clone().finalize()", "place_unique("] {
         assert!(
                 core_flat.contains(slow),
                 "慢活 {slow} 必须在 finish_group_receive_into 里（挪走≠删掉，掉了它这份文件永远不会落盘）"
@@ -967,7 +1045,8 @@ fn file_cancel_frame_is_routed_and_not_after_the_catch_all() {
 fn file_cancel_and_user_cancel_share_one_local_home() {
     let cmds = all_commands_src();
     assert_eq!(
-        cmds.matches("pub(crate) async fn apply_local_cancel(").count(),
+        cmds.matches("pub(crate) async fn apply_local_cancel(")
+            .count(),
         1,
         "「本机按已取消收尾」必须只有一个家（第二个家就是下一处口径漂移的起点）"
     );
@@ -1037,7 +1116,8 @@ fn file_cancel_notice_is_gated_and_never_blocks_the_local_cancel() {
     // （群文件那一步的 `?` 就是这个意思）。发给一个猜出来的对端比不发更糟。
     let plan = rust_fn_body(cmds, "fn plan_cancel_notice(");
     assert!(
-        plan.contains("db::get_transfer_route(") && plan.contains("db::get_group_file(&dbc, transfer_id)?"),
+        plan.contains("db::get_transfer_route(")
+            && plan.contains("db::get_group_file(&dbc, transfer_id)?"),
         "通知名单必须从两本台账里读出来；两本都没有 ⇒ None（不许凭空造一个对端）"
     );
     // 顺序判据：先落本机终态，再发通知 —— 反过来就是"通知的 await 挡住了取消的响应"
@@ -1203,8 +1283,8 @@ fn image_dimensions_reads_common_headers_without_decoding() {
 
     // JPEG: SOI → APP0(len 4) → SOF0(h/w)
     let jpeg = [
-        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00,
-        0xB4, 0x01, 0x40, 0x03, 0x01, 0x11, 0x00,
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0xB4,
+        0x01, 0x40, 0x03, 0x01, 0x11, 0x00,
     ];
     assert_eq!(image_dimensions_from_bytes(&jpeg), Some((320, 180)));
 
@@ -1257,7 +1337,10 @@ fn attach_image_size_keeps_json_shape_when_dimensions_are_unknown() {
 fn both_group_file_entries_validate_the_transfer_id_before_any_side_effect() {
     let src = include_str!("network/transport/group_file.rs");
     for (anchor, first_side_effect) in [
-        ("async fn handle_group_file_offer(", "upsert_group_file_receive("),
+        (
+            "async fn handle_group_file_offer(",
+            "upsert_group_file_receive(",
+        ),
         (
             "pub(crate) async fn handle_group_file_cancel(",
             "cancel_group_receive(",
@@ -1285,10 +1368,7 @@ fn both_group_file_entries_validate_the_transfer_id_before_any_side_effect() {
 #[test]
 fn relay_key_is_registered_only_after_the_reassembly_begins() {
     let src = include_str!("network/transport/relay_file.rs");
-    let body = code_flat(&rust_fn_body(
-        src,
-        "async fn handle_relay_file_offer(",
-    ));
+    let body = code_flat(&rust_fn_body(src, "async fn handle_relay_file_offer("));
     let begin = body
         .find("begin_reassemble(")
         .expect("找不到 begin_reassemble ⇒ 锚点要跟着改");
@@ -1343,7 +1423,12 @@ fn share_file_requests_go_through_the_bounded_queue() {
 /// `write_group_chunk_blocking`（整函数都在锁里）。
 #[test]
 fn receiver_lock_holds_only_one_chunk_worth_of_work() {
-    const WHOLE_FILE: [&str; 4] = ["sync_all", "sha256_file_hex", "std::fs::read", "remove_file"];
+    const WHOLE_FILE: [&str; 4] = [
+        "sync_all",
+        "sha256_file_hex",
+        "std::fs::read",
+        "remove_file",
+    ];
     let check = |what: &str, text: &str, must_have: &[&str]| {
         for m in must_have {
             assert!(
@@ -1363,16 +1448,27 @@ fn receiver_lock_holds_only_one_chunk_worth_of_work() {
     let file = crate::network::file_src_for_guards();
     let one = rust_fn_body(&file, "pub fn write_chunk(");
     let block = rust_fn_body(&one, "let (received, cid, owner, report) = {");
-    assert!(block.len() > 200, "没取到 write_chunk 的锁块 ⇒ 锚点写法变了");
+    assert!(
+        block.len() > 200,
+        "没取到 write_chunk 的锁块 ⇒ 锚点写法变了"
+    );
     check(
         "1:1 write_chunk 锁块",
         &block,
-        &["file_receivers", "open_symmetric", "hasher.update", "write_all"],
+        &[
+            "file_receivers",
+            "open_symmetric",
+            "hasher.update",
+            "write_all",
+        ],
     );
 
     let tr = crate::network::transport_src_for_guards();
     let group = rust_fn_body(&tr, "fn write_group_chunk_blocking(");
-    assert!(group.len() > 200, "没取到 write_group_chunk_blocking ⇒ 锚点写法变了");
+    assert!(
+        group.len() > 200,
+        "没取到 write_group_chunk_blocking ⇒ 锚点写法变了"
+    );
     // 群侧的**解密不在这把锁里**（它在 `handle_group_file_chunk` 里、锁外做）⇒ 锁内只该有
     // 哈希更新与写一片。这条差别本身就是"只一片活"的正面证据。
     check(
@@ -1441,7 +1537,10 @@ fn disk_full_deletes_the_part_and_other_failures_keep_it() {
     // （原先它没有这个入参 ⇒ 只能一律保留 .part）。判据与单聊同形：条件按码判、
     // 删除在那一支里面、整个函数只删一次、三种结局分开说。
     let group = rust_fn_body(&file, "pub fn fail_taken_group_receive(");
-    assert!(group.len() > 200, "没取到 fail_taken_group_receive ⇒ 锚点写法变了");
+    assert!(
+        group.len() > 200,
+        "没取到 fail_taken_group_receive ⇒ 锚点写法变了"
+    );
     assert!(
         group.contains("reason == crate::logging::FAIL_CODE_DISK_FULL"),
         "群侧盘满例外不见了 ⇒ 那一档又会保留 .part（盘一直满、一直失败）"
@@ -1501,7 +1600,11 @@ fn every_db_write_failure_branch_only_logs_and_never_changes_control_flow() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files: Vec<std::path::PathBuf> = Vec::new();
     collect_rs_files(&root, &mut files);
-    assert!(files.len() > 50, "只读到 {} 个生产文件 ⇒ 走错了目录", files.len());
+    assert!(
+        files.len() > 50,
+        "只读到 {} 个生产文件 ⇒ 走错了目录",
+        files.len()
+    );
 
     let mut checked = 0usize;
     let mut offenders: Vec<String> = Vec::new();
@@ -1578,7 +1681,10 @@ fn every_db_write_failure_branch_only_logs_and_never_changes_control_flow() {
             std::fs::read_to_string(f)
                 .expect("读文件")
                 .lines()
-                .filter(|l| l.trim_start().starts_with("crate::logging::log_write_failure("))
+                .filter(|l| {
+                    l.trim_start()
+                        .starts_with("crate::logging::log_write_failure(")
+                })
                 .count()
         })
         .sum();
@@ -1586,7 +1692,12 @@ fn every_db_write_failure_branch_only_logs_and_never_changes_control_flow() {
         helper_uses >= 64,
         "全仓只有 {helper_uses} 处在用 log_write_failure ⇒ 有处转换被撤回了（`.ok();` 棘轮只认语句形态，`let _ =` 绕过它）"
     );
-    assert_eq!(offenders, Vec::<String>::new(), "\n{}", offenders.join("\n"));
+    assert_eq!(
+        offenders,
+        Vec::<String>::new(),
+        "\n{}",
+        offenders.join("\n")
+    );
 }
 
 /// 递归收集 `.rs`（跳过 `_tests.rs` / `tests.rs` 分册）。
@@ -1597,7 +1708,11 @@ fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             collect_rs_files(&p, out);
             continue;
         }
-        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
             out.push(p);
         }
@@ -1685,7 +1800,10 @@ fn file_command_rejections_are_traced_not_silent() {
     // B6 第七批起裸 `reject_file` 已并入带码版本，只剩一个函数定义 ⇒ 分母 = 调用点数。
     let calls = src.matches("reject_file_coded(").count() - 1;
     // 2026-12-10：自聊支持图片/文件后，`send/self_chat_unsupported` 那处拒绝已删除（7 → 6）。
-    assert_eq!(calls, 6, "留痕调用点数变了（{calls}）⇒ 本判据的分母要跟着改");
+    assert_eq!(
+        calls, 6,
+        "留痕调用点数变了（{calls}）⇒ 本判据的分母要跟着改"
+    );
     for (action, reason) in [
         ("delete", "outside_downloads"),
         ("cancel_content", "no_cid"),
@@ -1693,13 +1811,10 @@ fn file_command_rejections_are_traced_not_silent() {
         ("send", "not_friend"),
         ("send", "not_regular_file"),
     ] {
-        let paired = src
-            .split("reject_file_coded(")
-            .skip(1)
-            .any(|tail| {
-                let head = tail.split(';').next().unwrap_or("");
-                head.contains(&format!("\"{action}\"")) && head.contains(&format!("\"{reason}\""))
-            });
+        let paired = src.split("reject_file_coded(").skip(1).any(|tail| {
+            let head = tail.split(';').next().unwrap_or("");
+            head.contains(&format!("\"{action}\"")) && head.contains(&format!("\"{reason}\""))
+        });
         assert!(
             paired,
             "{action}/{reason} 没有并排出现在同一个 reject_file( … ) 里 ⇒ 这一格又变回静默"
@@ -1707,56 +1822,65 @@ fn file_command_rejections_are_traced_not_silent() {
     }
 }
 
-    /// 审计 2026-11-03 第 1 项：群文件发送进度必须按**已写出链路**的字节算（与单聊同一
-    /// `wire_progress_bytes` 口径），不许退回"入队即计入"——入队口径能领先一整条链路
-    /// 队列，用户会看到 100% 了字节还在本机。正控：把换算摘掉改回 `sent / size` 必须红。
-    #[test]
-    fn group_file_progress_is_wire_bytes_not_enqueued() {
-        let src = include_str!("commands/group_file_dispatch.rs");
-        let body = rust_fn_body(src, "async fn dispatch_group_file_to_peer(");
-        assert!(
-            body.contains("wire_progress_bytes("),
-            "群文件发送进度必须经 wire_progress_bytes 换算（与单聊同一证据点）"
-        );
-        assert!(
-            !body.contains("sent as f64 / size as f64"),
-            "入队口径（sent/size）不许回到群文件进度里"
-        );
-        // 正控：把换算摘掉 ⇒ 上面第二条必须红（在这里模拟摘掉后的形状）。
-        let gutted = body.replace("wire_progress_bytes(", "wire_progress_bytes_UNUSED(");
-        assert!(
-            !gutted.contains("wire_progress_bytes("),
-            "正控失效：摘掉换算后尺子仍然匹配 ⇒ 这把尺子在空集上恒绿"
-        );
-    }
+/// 审计 2026-11-03 第 1 项：群文件发送进度必须按**已写出链路**的字节算（与单聊同一
+/// `wire_progress_bytes` 口径），不许退回"入队即计入"——入队口径能领先一整条链路
+/// 队列，用户会看到 100% 了字节还在本机。正控：把换算摘掉改回 `sent / size` 必须红。
+#[test]
+fn group_file_progress_is_wire_bytes_not_enqueued() {
+    let src = include_str!("commands/group_file_dispatch.rs");
+    let body = rust_fn_body(src, "async fn dispatch_group_file_to_peer(");
+    assert!(
+        body.contains("wire_progress_bytes("),
+        "群文件发送进度必须经 wire_progress_bytes 换算（与单聊同一证据点）"
+    );
+    assert!(
+        !body.contains("sent as f64 / size as f64"),
+        "入队口径（sent/size）不许回到群文件进度里"
+    );
+    // 正控：把换算摘掉 ⇒ 上面第二条必须红（在这里模拟摘掉后的形状）。
+    let gutted = body.replace("wire_progress_bytes(", "wire_progress_bytes_UNUSED(");
+    assert!(
+        !gutted.contains("wire_progress_bytes("),
+        "正控失效：摘掉换算后尺子仍然匹配 ⇒ 这把尺子在空集上恒绿"
+    );
+}
 
-    /// 2026-11-10 用户实报：**自己发的图片升级后打不开**，还要点「重新获取」。
-    /// 根因是安卓导入的媒体落在 `cache_dir/imports`（会被清缓存删掉），粘贴图片落在
-    /// `downloads_dir`（会被保留期清理）。两者都改为本机已发媒体托管目录 `sent_dir`，
-    /// 并把它排除在自动清理之外；这条按源码形状钉住，防止退回。
-    #[test]
-    fn outgoing_media_lives_in_sent_dir_not_cache_or_downloads() {
-        let files = include_str!("commands/files.rs");
-        let save = rust_fn_body(files, "async fn save_outgoing_image(");
-        assert!(save.contains("sent_dir"), "粘贴发图必须落 sent_dir");
-        assert!(
-            !save.contains("downloads_dir"),
-            "粘贴发图不许再落 downloads（保留期会删掉自己发的图）"
-        );
+/// 2026-11-10 用户实报：**自己发的图片升级后打不开**，还要点「重新获取」。
+/// 根因是安卓导入的媒体落在 `cache_dir/imports`（会被清缓存删掉），粘贴图片落在
+/// `downloads_dir`（会被保留期清理）。两者都改为本机已发媒体托管目录 `sent_dir`，
+/// 并把它排除在自动清理之外；这条按源码形状钉住，防止退回。
+#[test]
+fn outgoing_media_lives_in_sent_dir_not_cache_or_downloads() {
+    let files = include_str!("commands/files.rs");
+    let save = rust_fn_body(files, "async fn save_outgoing_image(");
+    assert!(save.contains("sent_dir"), "粘贴发图必须落 sent_dir");
+    assert!(
+        !save.contains("downloads_dir"),
+        "粘贴发图不许再落 downloads（保留期会删掉自己发的图）"
+    );
 
-        let picker = include_str!("commands/mobile_picker.rs");
-        let imp = rust_fn_body(picker, "async fn import_picked_file(");
-        assert!(imp.contains("state.sent_dir.clone()"), "安卓导入必须落 sent_dir");
-        assert!(
-            !imp.contains("cache_dir.join(\"imports\")"),
-            "安卓导入不许退回 cache/imports（清缓存会把已发图片删掉）"
-        );
+    let picker = include_str!("commands/mobile_picker.rs");
+    let imp = rust_fn_body(picker, "async fn import_picked_file(");
+    assert!(
+        imp.contains("state.sent_dir.clone()"),
+        "安卓导入必须落 sent_dir"
+    );
+    assert!(
+        !imp.contains("cache_dir.join(\"imports\")"),
+        "安卓导入不许退回 cache/imports（清缓存会把已发图片删掉）"
+    );
 
-        let channel = include_str!("commands/channel.rs");
-        let clean = rust_fn_body(channel, "fn cleanable_dirs(");
-        assert!(!clean.contains("sent_dir"), "自动清理不得把 sent_dir 纳入删除面");
+    let channel = include_str!("commands/channel.rs");
+    let clean = rust_fn_body(channel, "fn cleanable_dirs(");
+    assert!(
+        !clean.contains("sent_dir"),
+        "自动清理不得把 sent_dir 纳入删除面"
+    );
 
-        // 正控：把新落点改回旧写法，上面的断言必须咬住。
-        let legacy = imp.replace("state.sent_dir.clone()", "state.cache_dir.join(\"imports\")");
-        assert!(!legacy.contains("state.sent_dir.clone()"));
-    }
+    // 正控：把新落点改回旧写法，上面的断言必须咬住。
+    let legacy = imp.replace(
+        "state.sent_dir.clone()",
+        "state.cache_dir.join(\"imports\")",
+    );
+    assert!(!legacy.contains("state.sent_dir.clone()"));
+}

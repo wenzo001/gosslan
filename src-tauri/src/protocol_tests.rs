@@ -20,7 +20,11 @@ mod tests {
     fn one_on_one_kind_is_passthrough_on_both_record_paths() {
         let gossip = include_str!("network/transport/gossip.rs");
         let messaging = include_str!("network/transport/handle_messaging.rs");
-        let flat = |src: &str| src.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let flat = |src: &str| {
+            src.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
         assert!(
             flat(gossip).contains("kind:kind.clone(),"),
             "gossip 直发路径的落库 kind 必须是线串原样（kind: kind.clone()）—— \
@@ -500,10 +504,10 @@ mod tests {
             seq: 1,
             encrypted: true,
             target: None,
-          delivery_origin: None,
-          origin_sig: None,
-          relay_replay: None,
-          group_reseal: None,
+            delivery_origin: None,
+            origin_sig: None,
+            relay_replay: None,
+            group_reseal: None,
         }
     }
 
@@ -520,8 +524,7 @@ mod tests {
 
         // A 构造 FriendRequest（target=C，用 C 的 X25519 公钥加密内容）
         let payload = r#"{"from_nickname":"Alice","from_avatar":null}"#;
-        let shared =
-            a.dh(&c.x25519_public_b64()).unwrap();
+        let shared = a.dh(&c.x25519_public_b64()).unwrap();
         let sealed = crate::crypto::seal(&shared, payload.as_bytes()).unwrap();
         let payload_b64 = B64.encode(&sealed);
         let mut env = engine.build_envelope(
@@ -649,7 +652,9 @@ mod tests {
         let legacy = r#"{"type":"share_tree_response","request_id":"r","from":"a","entries":[]}"#;
         let back: Message = serde_json::from_str(legacy).unwrap();
         match back {
-            Message::ShareTreeResponse { truncated, offset, .. } => {
+            Message::ShareTreeResponse {
+                truncated, offset, ..
+            } => {
                 assert!(!truncated, "旧端没有截断能力 ⇒ 默认 false");
                 assert_eq!(offset, None, "旧端没有分页能力 ⇒ offset 缺省 None");
             }
@@ -669,10 +674,20 @@ mod tests {
             0,
             "新端不再支持 TAR v1，不能继续发布旧能力位"
         );
-        assert_eq!(CONTENT_FEATURE_SHARE_ARCHIVE_ZIP & CONTENT_FEATURE_SHARE_ARCHIVE, 0);
-        assert!(super::share_archive_zip_supported(Some(CONTENT_FEATURE_SHARE_ARCHIVE_ZIP)));
-        assert!(!super::share_archive_zip_supported(Some(CONTENT_FEATURE_SHARE_ARCHIVE)));
-        assert!(!super::share_archive_zip_supported(None), "未知能力必须 fail closed");
+        assert_eq!(
+            CONTENT_FEATURE_SHARE_ARCHIVE_ZIP & CONTENT_FEATURE_SHARE_ARCHIVE,
+            0
+        );
+        assert!(super::share_archive_zip_supported(Some(
+            CONTENT_FEATURE_SHARE_ARCHIVE_ZIP
+        )));
+        assert!(!super::share_archive_zip_supported(Some(
+            CONTENT_FEATURE_SHARE_ARCHIVE
+        )));
+        assert!(
+            !super::share_archive_zip_supported(None),
+            "未知能力必须 fail closed"
+        );
         let command = include_str!("commands/share_archive.rs");
         assert!(command.contains("if caps.is_none()"));
         assert!(command.contains("SHARE_ARCHIVE_CAPABILITY_UNKNOWN"));
@@ -1017,8 +1032,8 @@ mod tests {
             &x25519_pubkey,
             &ed25519_pubkey,
         ));
-        let make_hello = |v2_attestation: Option<crate::e2ee_v2::MemberV2Attestation>| {
-            Message::Hello {
+        let make_hello =
+            |v2_attestation: Option<crate::e2ee_v2::MemberV2Attestation>| Message::Hello {
                 device_id: "dev-a".into(),
                 nickname: "A".into(),
                 avatar: None,
@@ -1034,8 +1049,7 @@ mod tests {
                 sig: sig.clone(),
                 session_v2: None,
                 v2_attestation,
-            }
-        };
+            };
         let with_attestation = serde_json::to_value(make_hello(Some(attestation.clone()))).unwrap();
         assert_eq!(
             with_attestation["v2_attestation"],
@@ -1430,24 +1444,58 @@ mod tests {
         });
         let msg: Message = serde_json::from_value(legacy.clone()).unwrap();
         assert!(serde_json::to_value(&msg).unwrap().get("grant").is_none());
-        let proof = |invitation| crate::protocol::GroupKeyGrant { invitation, key_epoch: 2, creator: "a".into(), sig: String::new() };
+        let proof = |invitation| crate::protocol::GroupKeyGrant {
+            invitation,
+            key_epoch: 2,
+            creator: "a".into(),
+            sig: String::new(),
+        };
         let sig = owner.sign_b64(&msg.group_key_signing_bytes(&proof(3)).unwrap());
-        for tampered in [crate::protocol::GroupKeyGrant { key_epoch: 3, ..proof(3) }, crate::protocol::GroupKeyGrant { creator: "b".into(), ..proof(3) }] {
-            assert!(!crate::crypto::verify_signature(&owner.ed25519_public_b64(), &msg.group_key_signing_bytes(&tampered).unwrap(), &sig));
+        for tampered in [
+            crate::protocol::GroupKeyGrant {
+                key_epoch: 3,
+                ..proof(3)
+            },
+            crate::protocol::GroupKeyGrant {
+                creator: "b".into(),
+                ..proof(3)
+            },
+        ] {
+            assert!(!crate::crypto::verify_signature(
+                &owner.ed25519_public_b64(),
+                &msg.group_key_signing_bytes(&tampered).unwrap(),
+                &sig
+            ));
         }
-        let valid = |frame: &Message, n| crate::crypto::verify_signature(
-            &owner.ed25519_public_b64(), &frame.group_key_signing_bytes(&proof(n)).unwrap(), &sig
-        );
+        let valid = |frame: &Message, n| {
+            crate::crypto::verify_signature(
+                &owner.ed25519_public_b64(),
+                &frame.group_key_signing_bytes(&proof(n)).unwrap(),
+                &sig,
+            )
+        };
         assert!(valid(&msg, 3));
         assert!(!valid(&msg, 4));
-        for field in ["group_id", "from", "to", "key", "group_name", "admins", "members", "clock"] {
+        for field in [
+            "group_id",
+            "from",
+            "to",
+            "key",
+            "group_name",
+            "admins",
+            "members",
+            "clock",
+        ] {
             let mut value = legacy.clone();
             value[field] = match field {
                 "members" | "admins" => serde_json::json!(["c"]),
                 "clock" => serde_json::json!(10),
                 _ => serde_json::json!("other"),
             };
-            assert!(!valid(&serde_json::from_value(value).unwrap(), 3), "{field}");
+            assert!(
+                !valid(&serde_json::from_value(value).unwrap(), 3),
+                "{field}"
+            );
         }
     }
 
@@ -1480,7 +1528,11 @@ mod tests {
             "无证明的旧式帧必须逐字保持旧线格式（不出现 proof 键）: {json}"
         );
         match serde_json::from_str::<Message>(&json).unwrap() {
-            Message::GroupMemberLeft { group_id, from, proof } => {
+            Message::GroupMemberLeft {
+                group_id,
+                from,
+                proof,
+            } => {
                 assert_eq!((group_id.as_str(), from.as_str()), ("g1", "dev-a"));
                 assert!(proof.is_none());
             }
@@ -1489,7 +1541,11 @@ mod tests {
         // 旧客户端发出的无 proof 帧（只有 group_id/from）必须仍可被本端解析为 proof=None。
         let old_json = r#"{"type":"group_member_left","group_id":"g1","from":"dev-a"}"#;
         match serde_json::from_str::<Message>(old_json).unwrap() {
-            Message::GroupMemberLeft { group_id, from, proof } => {
+            Message::GroupMemberLeft {
+                group_id,
+                from,
+                proof,
+            } => {
                 assert_eq!((group_id.as_str(), from.as_str()), ("g1", "dev-a"));
                 assert!(proof.is_none(), "旧帧缺 proof 字段必须按 None 处理");
             }
@@ -1512,7 +1568,11 @@ mod tests {
         };
         let proof_json = serde_json::to_string(&with_proof).unwrap();
         match serde_json::from_str::<Message>(&proof_json).unwrap() {
-            Message::GroupMemberLeft { group_id, from, proof: got } => {
+            Message::GroupMemberLeft {
+                group_id,
+                from,
+                proof: got,
+            } => {
                 assert_eq!((group_id.as_str(), from.as_str()), ("g1", "dev-a"));
                 assert_eq!(got, Some(proof));
             }
@@ -1566,8 +1626,8 @@ mod tests {
     fn group_state_v2_signed_envelope_roundtrips_on_the_wire() {
         use crate::crypto::Identity;
         use crate::e2ee_v2::{
-            sign_group_state, sign_member_v2, validate_group_state_v2,
-            verify_group_state_envelope, GroupKeyWrapV2, GroupStateV2, MEMBER_V2_VERSION,
+            sign_group_state, sign_member_v2, validate_group_state_v2, verify_group_state_envelope,
+            GroupKeyWrapV2, GroupStateV2, MEMBER_V2_VERSION,
         };
         let owner = Identity::generate();
         let member = Identity::generate();
@@ -1614,7 +1674,10 @@ mod tests {
         // 走真实帧解码入口（不是裸 serde）：已知的新类型不得被误降级成 Unknown。
         let decoded = crate::network::transport::decode_frame(&wire).unwrap();
         match decoded {
-            Message::GroupStateV2 { envelope: back, transfers } => {
+            Message::GroupStateV2 {
+                envelope: back,
+                transfers,
+            } => {
                 assert!(transfers.is_empty());
                 assert_eq!(back, envelope, "全部封套字段必须逐字往返");
                 assert!(verify_group_state_envelope(&back), "往返后签名仍须有效");
@@ -1628,9 +1691,7 @@ mod tests {
     #[test]
     fn group_state_v2_is_known_but_future_wire_types_still_degrade_to_unknown() {
         use crate::crypto::Identity;
-        use crate::e2ee_v2::{
-            sign_group_state, sign_member_v2, GroupStateV2, MEMBER_V2_VERSION,
-        };
+        use crate::e2ee_v2::{sign_group_state, sign_member_v2, GroupStateV2, MEMBER_V2_VERSION};
         let future = br#"{"type":"group_state_v3","envelope":{}}"#;
         match crate::network::transport::decode_frame(future) {
             Ok(Message::Unknown { wire_type }) => assert_eq!(wire_type, "group_state_v3"),
@@ -1655,7 +1716,11 @@ mod tests {
             clock: 0,
         };
         let envelope = sign_group_state(&owner, "owner-dev", state);
-        let wire = serde_json::to_vec(&Message::GroupStateV2 { envelope, transfers: vec![] }).unwrap();
+        let wire = serde_json::to_vec(&Message::GroupStateV2 {
+            envelope,
+            transfers: vec![],
+        })
+        .unwrap();
         match crate::network::transport::decode_frame(&wire) {
             Ok(Message::GroupStateV2 { .. }) => {}
             other => panic!("已知的 group_state_v2 必须被认出，实得 {other:?}"),
@@ -1747,6 +1812,98 @@ mod tests {
             Message::FileDone { attempt, .. } => assert_eq!(attempt, Some(9)),
             _ => panic!("expect file_done"),
         }
+    }
+
+    /// `FileChunkAck`（分片级接收进度确认）：能力位必须声明且独占、线格式可往返、
+    /// `attempt` 缺省/省略与 `FileChunk` 同一套向后兼容语义。
+    ///
+    /// 这条帧是 BLE 有界窗口与"按接收端确认等完成"的唯一进展信号；漏声明 = 对方永远
+    /// 收不到确认（窗口永久卡住），撞 bit = 老端可能收到不认识的帧。
+    #[test]
+    fn file_chunk_ack_frame_is_advertised_distinct_and_round_trips() {
+        use crate::protocol::{
+            content_features, CONTENT_FEATURE_CREATOR_RECALL, CONTENT_FEATURE_FILE_CANCEL,
+            CONTENT_FEATURE_FILE_CHUNK_PROGRESS, CONTENT_FEATURE_FILE_EPOCH,
+            CONTENT_FEATURE_FILE_RECEIPT, CONTENT_FEATURE_FLEX_DM_KIND,
+            CONTENT_FEATURE_FRIEND_WITHDRAW, CONTENT_FEATURE_GROUP_ADMINS,
+            CONTENT_FEATURE_GROUP_FILE_RESUME, CONTENT_FEATURE_GROUP_HISTORY,
+            CONTENT_FEATURE_MERGE, CONTENT_FEATURE_NUDGE, CONTENT_FEATURE_PULL,
+            CONTENT_FEATURE_RENDER, CONTENT_FEATURE_SHARE_ARCHIVE,
+            CONTENT_FEATURE_SHARE_ARCHIVE_ZIP,
+        };
+        assert_ne!(
+            content_features() & CONTENT_FEATURE_FILE_CHUNK_PROGRESS,
+            0,
+            "声明了 FILE_CHUNK_PROGRESS 能力却没 advertise ⇒ 永远收不到 FileChunkAck"
+        );
+        let earlier = CONTENT_FEATURE_PULL
+            | CONTENT_FEATURE_MERGE
+            | CONTENT_FEATURE_FILE_EPOCH
+            | CONTENT_FEATURE_FLEX_DM_KIND
+            | CONTENT_FEATURE_GROUP_HISTORY
+            | CONTENT_FEATURE_GROUP_FILE_RESUME
+            | CONTENT_FEATURE_NUDGE
+            | CONTENT_FEATURE_RENDER
+            | CONTENT_FEATURE_FILE_CANCEL
+            | CONTENT_FEATURE_CREATOR_RECALL
+            | CONTENT_FEATURE_FRIEND_WITHDRAW
+            | CONTENT_FEATURE_FILE_RECEIPT
+            | CONTENT_FEATURE_GROUP_ADMINS
+            | CONTENT_FEATURE_SHARE_ARCHIVE
+            | CONTENT_FEATURE_SHARE_ARCHIVE_ZIP;
+        assert_eq!(
+            CONTENT_FEATURE_FILE_CHUNK_PROGRESS & earlier,
+            0,
+            "能力位撞车：FILE_CHUNK_PROGRESS 复用了已被占用的 bit"
+        );
+        let with_attempt = Message::FileChunkAck {
+            transfer_id: "t-ack".into(),
+            received: 8192,
+            attempt: Some(3),
+        };
+        let json = serde_json::to_string(&with_attempt).unwrap();
+        assert!(
+            json.contains("\"type\":\"file_chunk_ack\""),
+            "线上帧名必须是 snake_case file_chunk_ack：{json}"
+        );
+        assert!(json.contains("\"received\":8192"), "{json}");
+        assert!(json.contains("\"attempt\":3"), "{json}");
+        match serde_json::from_str::<Message>(&json).unwrap() {
+            Message::FileChunkAck {
+                transfer_id,
+                received,
+                attempt,
+            } => {
+                assert_eq!(transfer_id, "t-ack");
+                assert_eq!(received, 8192);
+                assert_eq!(attempt, Some(3));
+            }
+            other => panic!("往返后帧形状变了：{other:?}"),
+        }
+        // 老端/不带轮次的形状：缺 attempt 键必须解析成 None，而不是第 0 轮。
+        let legacy: Message = serde_json::from_str(
+            r#"{"type":"file_chunk_ack","transfer_id":"t-legacy","received":4}"#,
+        )
+        .expect("缺 attempt 键的 FileChunkAck 必须可解析");
+        match legacy {
+            Message::FileChunkAck {
+                received, attempt, ..
+            } => {
+                assert_eq!(received, 4);
+                assert_eq!(attempt, None);
+            }
+            other => panic!("legacy 形状解析错：{other:?}"),
+        }
+        let no_attempt = Message::FileChunkAck {
+            transfer_id: "t-legacy".into(),
+            received: 4,
+            attempt: None,
+        };
+        let no_attempt_json = serde_json::to_string(&no_attempt).unwrap();
+        assert!(
+            !no_attempt_json.contains("attempt"),
+            "不带轮次时必须整个字段消失（与 FileChunk.attempt 同一兼容口径）：{no_attempt_json}"
+        );
     }
 
     /// 门控用了哪一位，`content_features()` 就必须声明哪一位。
@@ -2166,26 +2323,52 @@ mod tests {
 
         let offers = [
             Message::FileOffer {
-                transfer_id: "t".into(), from: "p".into(), name: "a.png".into(), size: 1,
-                sealed_file_key: "k".into(), file_sha256: "h".into(), from_seq: 0,
-                from_bytes: 0, attempt: None, sticker: true, share_event_id: None,
+                transfer_id: "t".into(),
+                from: "p".into(),
+                name: "a.png".into(),
+                size: 1,
+                sealed_file_key: "k".into(),
+                file_sha256: "h".into(),
+                from_seq: 0,
+                from_bytes: 0,
+                attempt: None,
+                sticker: true,
+                share_event_id: None,
             },
             Message::RelayFileOffer {
-                transfer_id: "t".into(), from: "p".into(), to: "me".into(), name: "a.png".into(),
-                size: 1, total_chunks: 1, chunk_size: 1, sealed_file_key: "k".into(),
-                file_sha256: "h".into(), sticker: true, share_event_id: None,
+                transfer_id: "t".into(),
+                from: "p".into(),
+                to: "me".into(),
+                name: "a.png".into(),
+                size: 1,
+                total_chunks: 1,
+                chunk_size: 1,
+                sealed_file_key: "k".into(),
+                file_sha256: "h".into(),
+                sticker: true,
+                share_event_id: None,
             },
             Message::GroupFileOffer {
-                transfer_id: "t".into(), group_id: "g".into(), sender_id: "p".into(),
-                name: "a.png".into(), size: 1, sha256: "h".into(), sealed_file_key: "k".into(),
-                scope: "chat".into(), todo_id: String::new(), attempt: None, sticker: true,
+                transfer_id: "t".into(),
+                group_id: "g".into(),
+                sender_id: "p".into(),
+                name: "a.png".into(),
+                size: 1,
+                sha256: "h".into(),
+                sealed_file_key: "k".into(),
+                scope: "chat".into(),
+                todo_id: String::new(),
+                attempt: None,
+                sticker: true,
             },
         ];
         for offer in offers {
             let json = serde_json::to_string(&offer).unwrap();
             let back = serde_json::from_str::<Message>(&json).unwrap();
             match back {
-                Message::FileOffer { sticker, .. } | Message::RelayFileOffer { sticker, .. } | Message::GroupFileOffer { sticker, .. } => assert!(sticker),
+                Message::FileOffer { sticker, .. }
+                | Message::RelayFileOffer { sticker, .. }
+                | Message::GroupFileOffer { sticker, .. } => assert!(sticker),
                 other => panic!("期望文件 Offer，实得 {other:?}"),
             }
         }
@@ -2308,8 +2491,17 @@ mod tests {
         // `kind IN (announcement, announcement_delete)`，库里没有独立的 todos / 公告表
         // ⇒ 撤掉那张卡 = 本体一起没了且不可恢复（墓碑是 G-Set），与负责人原话相反。
         for kind in ["announcement", "todo", "poll"] {
-            let err = recall_verdict("peer", "me", kind, "group:g", "group:g", now - 1, now, owner)
-                .expect_err("卡片没有独立真源，群主档也不许撤");
+            let err = recall_verdict(
+                "peer",
+                "me",
+                kind,
+                "group:g",
+                "group:g",
+                now - 1,
+                now,
+                owner,
+            )
+            .expect_err("卡片没有独立真源，群主档也不许撤");
             assert!(
                 err.contains("不在可撤的分母里"),
                 "{kind} 的拒绝要说清真源，实际：{err}"
@@ -2317,9 +2509,25 @@ mod tests {
         }
         // 静默行与系统提示不在分母里：撤它们要么会造成假同步（sys- id 各设备不同），
         // 要么会破坏墓碑集合。
-        for kind in ["system", "pin", "reaction", "remind", "todo_update", "recall"] {
-            let err = recall_verdict("peer", "me", kind, "group:g", "group:g", now - 1, now, owner)
-                .expect_err("静默行与系统提示不可撤");
+        for kind in [
+            "system",
+            "pin",
+            "reaction",
+            "remind",
+            "todo_update",
+            "recall",
+        ] {
+            let err = recall_verdict(
+                "peer",
+                "me",
+                kind,
+                "group:g",
+                "group:g",
+                now - 1,
+                now,
+                owner,
+            )
+            .expect_err("静默行与系统提示不可撤");
             assert!(
                 err.contains("不在可撤的分母里"),
                 "{kind} 的拒绝要说出分母，实际：{err}"
@@ -2342,8 +2550,17 @@ mod tests {
         }
         // 会话归属是两档共同的硬门槛。
         assert!(
-            recall_verdict("peer", "me", "text", "group:other", "group:g", now - 1, now, owner)
-                .is_err(),
+            recall_verdict(
+                "peer",
+                "me",
+                "text",
+                "group:other",
+                "group:g",
+                now - 1,
+                now,
+                owner
+            )
+            .is_err(),
             "跨会话撤回必须拒绝 —— 这条洞只在群主特权出现后才致命"
         );
         // 两档**共用同一份分母**：群主档多的只有「不看作者、不看时限」两件事。
@@ -2363,47 +2580,117 @@ mod tests {
     #[test]
     fn recall_receive_allowed_matrix() {
         assert!(
-            recall_receive_allowed(Some(("me", "group:g", "text")), "me", "group:g", true, false, true),
+            recall_receive_allowed(
+                Some(("me", "group:g", "text")),
+                "me",
+                "group:g",
+                true,
+                false,
+                true
+            ),
             "作者本人放行（今天的行为，不许因新判据而收窄）"
         );
         assert!(
-            !recall_receive_allowed(Some(("x", "group:g", "text")), "me", "group:g", true, false, true),
+            !recall_receive_allowed(
+                Some(("x", "group:g", "text")),
+                "me",
+                "group:g",
+                true,
+                false,
+                true
+            ),
             "普通成员替别人撤回必须拒"
         );
         assert!(
-            recall_receive_allowed(Some(("x", "group:g", "text")), "me", "group:g", true, true, true),
+            recall_receive_allowed(
+                Some(("x", "group:g", "text")),
+                "me",
+                "group:g",
+                true,
+                true,
+                true
+            ),
             "本机记录里他是群主 ⇒ 放行"
         );
         assert!(
-            !recall_receive_allowed(Some(("x", "group:g", "pin")), "me", "group:g", true, true, true),
+            !recall_receive_allowed(
+                Some(("x", "group:g", "pin")),
+                "me",
+                "group:g",
+                true,
+                true,
+                true
+            ),
             "群主档不得借 recall 通道撤静默行"
         );
         // ★ 作者那一半同样要过分母（2026-10-28 review 抓到的第二个洞）：接收侧此前只判
         // "sender == 原作者"，而 `recalled` 是**可见**提示行 ⇒ 对自己发的 pin / recall / system
         // 行发一条撤回，会把静默行变成屏幕上多出来的一行并改掉会话预览。
         // 发送端 Author 档拦了、接收端不拦 = 老端或改过的前端可以绕过。
-        for kind in ["pin", "reaction", "remind", "todo_update", "recall", "system", "todo"] {
+        for kind in [
+            "pin",
+            "reaction",
+            "remind",
+            "todo_update",
+            "recall",
+            "system",
+            "todo",
+        ] {
             assert!(
-                !recall_receive_allowed(Some(("me", "group:g", kind)), "me", "group:g", true, false, true),
+                !recall_receive_allowed(
+                    Some(("me", "group:g", kind)),
+                    "me",
+                    "group:g",
+                    true,
+                    false,
+                    true
+                ),
                 "作者本人也不该能撤 {kind}：它在分母之外，撤它的后果是凭空多一行可见提示"
             );
         }
         assert!(
-            !recall_receive_allowed(Some(("x", "group:g", "recalled")), "me", "group:g", true, true, true),
+            !recall_receive_allowed(
+                Some(("x", "group:g", "recalled")),
+                "me",
+                "group:g",
+                true,
+                true,
+                true
+            ),
             "已撤回行不在分母里"
         );
         assert!(
-            !recall_receive_allowed(Some(("me", "group:h", "text")), "me", "group:g", true, true, true),
+            !recall_receive_allowed(
+                Some(("me", "group:h", "text")),
+                "me",
+                "group:g",
+                true,
+                true,
+                true
+            ),
             "作者本人也不许跨会话撤回：conv_id 不同就是另一条会话的事"
         );
         assert!(
-            !recall_receive_allowed(Some(("x", "group:h", "text")), "me", "group:g", true, true, true),
+            !recall_receive_allowed(
+                Some(("x", "group:h", "text")),
+                "me",
+                "group:g",
+                true,
+                true,
+                true
+            ),
             "跨会话对群主档同样必须拒（这条闸少了它，A 群群主能清 B 群别人的消息）"
         );
         // 目标还没落库：群按"发送者是成员"，单聊放行 —— 这是"先撤后到"的兜底，不能收紧。
-        assert!(recall_receive_allowed(None, "me", "group:g", true, false, true));
-        assert!(!recall_receive_allowed(None, "me", "group:g", true, false, false));
-        assert!(recall_receive_allowed(None, "me", "peer-a", false, false, false));
+        assert!(recall_receive_allowed(
+            None, "me", "group:g", true, false, true
+        ));
+        assert!(!recall_receive_allowed(
+            None, "me", "group:g", true, false, false
+        ));
+        assert!(recall_receive_allowed(
+            None, "me", "peer-a", false, false, false
+        ));
     }
 
     /// 群主撤回的能力位：声明它**只为了算那句提示**，不门控任何帧。
@@ -2431,15 +2718,25 @@ mod tests {
             &members,
             "me",
         );
-        assert_eq!(unsupported, vec!["b".to_string()], "只有确知缺位的那位算 unsupported");
-        assert_eq!(unknown, 1, "离线 / 没交换过 Hello 的算 unknown，不许并进 unsupported");
+        assert_eq!(
+            unsupported,
+            vec!["b".to_string()],
+            "只有确知缺位的那位算 unsupported"
+        );
+        assert_eq!(
+            unknown, 1,
+            "离线 / 没交换过 Hello 的算 unknown，不许并进 unsupported"
+        );
 
         let hint = creator_recall_hint(&["小李".to_string()], 3);
         assert!(
             hint.contains("不会消失") && hint.contains("另有 3 位"),
             "提示必须说清后果，实际：{hint}"
         );
-        assert!(creator_recall_hint(&[], 0).is_empty(), "全员都认 ⇒ 一句都不该说");
+        assert!(
+            creator_recall_hint(&[], 0).is_empty(),
+            "全员都认 ⇒ 一句都不该说"
+        );
         let hint2 = creator_recall_hint(&[], 2);
         assert!(
             hint2.contains("版本未知") && !hint2.contains("版本较旧"),
@@ -2459,7 +2756,10 @@ mod tests {
         );
         for (kind, wire) in [
             (GossipKind::FriendRequestWithdraw, "friend_request_withdraw"),
-            (GossipKind::FriendRequestWithdrawAck, "friend_request_withdraw_ack"),
+            (
+                GossipKind::FriendRequestWithdrawAck,
+                "friend_request_withdraw_ack",
+            ),
         ] {
             assert_eq!(
                 serde_json::to_string(&kind).unwrap(),
@@ -2487,13 +2787,19 @@ mod tests {
     #[test]
     fn normalize_render_lang_is_lenient_and_never_panics() {
         // trim + lowercase，允许 [a-z0-9+#._-]
-        assert_eq!(normalize_render_lang(Some(" Rust ")).as_deref(), Some("rust"));
+        assert_eq!(
+            normalize_render_lang(Some(" Rust ")).as_deref(),
+            Some("rust")
+        );
         assert_eq!(
             normalize_render_lang(Some("TypeScript")).as_deref(),
             Some("typescript")
         );
         assert_eq!(normalize_render_lang(Some("c++")).as_deref(), Some("c++"));
-        assert_eq!(normalize_render_lang(Some("plaintext")).as_deref(), Some("plaintext"));
+        assert_eq!(
+            normalize_render_lang(Some("plaintext")).as_deref(),
+            Some("plaintext")
+        );
         // 空 / 缺省 ⇒ None
         assert_eq!(normalize_render_lang(None), None);
         assert_eq!(normalize_render_lang(Some("")), None);
@@ -2503,7 +2809,10 @@ mod tests {
         assert_eq!(normalize_render_lang(Some("中文")), None);
         assert_eq!(normalize_render_lang(Some("ru\nst")), None);
         // 首尾空白会被 trim 掉 ⇒ "rust\n" 归一成 rust（不是非法）
-        assert_eq!(normalize_render_lang(Some("rust\n")).as_deref(), Some("rust"));
+        assert_eq!(
+            normalize_render_lang(Some("rust\n")).as_deref(),
+            Some("rust")
+        );
         assert_eq!(normalize_render_lang(Some(&"a".repeat(33))), None);
         // 边界：32 个字符合法
         let max = "a".repeat(32);
@@ -2536,7 +2845,10 @@ mod tests {
         })
         .unwrap();
         assert!(some.contains("\"lang\":\"rust\""));
-        assert_eq!(parse_render_payload(&some).unwrap().lang.as_deref(), Some("rust"));
+        assert_eq!(
+            parse_render_payload(&some).unwrap().lang.as_deref(),
+            Some("rust")
+        );
     }
 
     #[test]
@@ -2545,7 +2857,10 @@ mod tests {
             gossip_plaintext_with_targets("code", "fn main(){}", None, None, Some("rust"), None);
         let v: serde_json::Value = serde_json::from_str(&pt).unwrap();
         assert_eq!(v["lang"], "rust");
-        assert_eq!(parse_gossip_plaintext(pt.as_bytes()).lang.as_deref(), Some("rust"));
+        assert_eq!(
+            parse_gossip_plaintext(pt.as_bytes()).lang.as_deref(),
+            Some("rust")
+        );
 
         // None ⇒ 键不存在（老语义：接收端按内容自动识别）。
         let old = gossip_plaintext("code", "fn main(){}", None);
@@ -2590,7 +2905,13 @@ mod tests {
     /// 关联时间只认真实的 `YYYY-MM-DD` 日历日：闰年合法、02-30/13 月/带时分一律拒收。
     #[test]
     fn todo_related_on_accepts_real_calendar_days_only() {
-        for ok in ["2026-11-04", "2024-02-29", "2000-02-29", "2026-12-31", "2026-01-01"] {
+        for ok in [
+            "2026-11-04",
+            "2024-02-29",
+            "2000-02-29",
+            "2026-12-31",
+            "2026-01-01",
+        ] {
             assert!(todo_related_on_is_valid(ok), "{ok} 应合法");
         }
         for bad in [
@@ -2705,8 +3026,14 @@ mod tests {
         p.reviewer_ids.clear();
         p.due_at = None;
         let text = serde_json::to_string(&p).unwrap();
-        assert!(text.contains("\"owner_id\":null"), "显式清空要能表达成 null");
-        assert!(text.contains("\"reviewer_ids\":[]"), "显式清空要能表达成空数组");
+        assert!(
+            text.contains("\"owner_id\":null"),
+            "显式清空要能表达成 null"
+        );
+        assert!(
+            text.contains("\"reviewer_ids\":[]"),
+            "显式清空要能表达成空数组"
+        );
     }
 
     // ---------------- 机器人代发标记（2026-12-03：两端看到的一样） ----------------
@@ -2737,7 +3064,10 @@ mod tests {
             md: true,
         };
         let marker = bot_marker(&bot, "evt-2");
-        assert!(marker.starts_with("bot-md:b2#evt-2"), "markdown 标记前缀不对：{marker}");
+        assert!(
+            marker.starts_with("bot-md:b2#evt-2"),
+            "markdown 标记前缀不对：{marker}"
+        );
         let back = parse_bot_marker(&marker).expect("标记必须能解析回来");
         assert_eq!(back.name, "推送 #1 号 ✅", "昵称里的 # 会把分段判据弄坏");
         assert!(back.md, "markdown 标记丢了");
@@ -2780,9 +3110,15 @@ mod tests {
     #[test]
     fn bot_mark_from_value_rejects_broken_shapes() {
         let v = serde_json::json!({ "id": "", "name": "x" });
-        assert!(bot_mark_from_value(Some(&v)).is_none(), "空 id 不许当成机器人");
+        assert!(
+            bot_mark_from_value(Some(&v)).is_none(),
+            "空 id 不许当成机器人"
+        );
         let v = serde_json::json!({ "not_id": 1 });
-        assert!(bot_mark_from_value(Some(&v)).is_none(), "缺 id 不许当成机器人");
+        assert!(
+            bot_mark_from_value(Some(&v)).is_none(),
+            "缺 id 不许当成机器人"
+        );
         assert!(bot_mark_from_value(None).is_none());
     }
 
@@ -2805,7 +3141,10 @@ mod tests {
         let (mid, sig) = (e.message_id.clone(), e.sender_sig.clone());
         e.set_delivery_origin(&id, DeliveryOrigin::Replay);
         assert_eq!(e.message_id, mid, "改写来源位不得改变 message_id");
-        assert_eq!(e.sender_sig, sig, "旧签名材料不含来源位，sender_sig 必须不变");
+        assert_eq!(
+            e.sender_sig, sig,
+            "旧签名材料不含来源位，sender_sig 必须不变"
+        );
         assert_eq!(e.trusted_delivery_label(), Some("backfill"));
 
         // 篡改来源位：origin_sig 验不过 ⇒ 不信任（回退 None，不当 live）
@@ -2827,14 +3166,18 @@ mod tests {
     fn b5_delivery_origin_wire_serde_and_legacy_compat() {
         let old_json = r#"{"type":"chat_message","msg_id":"m","from":"a","to":"b","kind":"text","content":"hi","ts":1,"seq":1}"#;
         match serde_json::from_str::<Message>(old_json).unwrap() {
-            Message::ChatMessage { delivery_origin, .. } => {
+            Message::ChatMessage {
+                delivery_origin, ..
+            } => {
                 assert_eq!(delivery_origin, None, "旧帧缺省不得推断为 live")
             }
             other => panic!("旧帧解析类型变了：{other:?}"),
         }
         let new_json = r#"{"type":"chat_message","msg_id":"m","from":"a","to":"b","kind":"text","content":"hi","ts":1,"seq":1,"delivery_origin":"replay"}"#;
         match serde_json::from_str::<Message>(new_json).unwrap() {
-            Message::ChatMessage { delivery_origin, .. } => {
+            Message::ChatMessage {
+                delivery_origin, ..
+            } => {
                 assert_eq!(delivery_origin, Some(DeliveryOrigin::Replay))
             }
             other => panic!("新帧解析类型变了：{other:?}"),
@@ -2844,7 +3187,8 @@ mod tests {
         enum LegacyMessage {
             ChatMessage { msg_id: String },
         }
-        match serde_json::from_str::<LegacyMessage>(new_json).expect("旧端须忽略未知字段") {
+        match serde_json::from_str::<LegacyMessage>(new_json).expect("旧端须忽略未知字段")
+        {
             LegacyMessage::ChatMessage { msg_id } => assert_eq!(msg_id, "m"),
         }
         // 信封：旧 JSON（无来源键/中继补递键）可解析为 None；None 时序列化不出现新键。
@@ -2958,7 +3302,10 @@ mod tests {
         assert!(!moved_sender.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
         // 6) 无效证明不丢消息/不拆链：忽略该证明，仍按发送方有效来源判定；
         //    无发送方来源 + 无效证明 ⇒ None（沿旧时间窗）。
-        assert_eq!(bad_sig.trusted_delivery_label_with_relay(false), Some("live"));
+        assert_eq!(
+            bad_sig.trusted_delivery_label_with_relay(false),
+            Some("live")
+        );
         let mut no_origin = e.clone();
         no_origin.delivery_origin = None;
         no_origin.origin_sig = None;
@@ -2966,7 +3313,10 @@ mod tests {
 
         // 7) 有效发送方 replay 标记（无中继证明）⇒ backfill。
         e.set_delivery_origin(&sender, crate::protocol::DeliveryOrigin::Replay);
-        assert_eq!(e.verified_delivery_origin(), Some(crate::protocol::DeliveryOrigin::Replay));
+        assert_eq!(
+            e.verified_delivery_origin(),
+            Some(crate::protocol::DeliveryOrigin::Replay)
+        );
         assert_eq!(e.trusted_delivery_label_with_relay(false), Some("backfill"));
 
         // 8) 多跳传播 replay 状态：B 补递证明在 C 处验过；C 转发时用自身身份重签，
@@ -2976,7 +3326,10 @@ mod tests {
         hop_c.set_relay_replay(&relay_c, "dev-c");
         assert!(hop_c.verified_relay_replay_by("dev-c", &relay_c.ed25519_public_b64()));
         assert!(!hop_c.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
-        assert_eq!(hop_c.trusted_delivery_label_with_relay(true), Some("backfill"));
+        assert_eq!(
+            hop_c.trusted_delivery_label_with_relay(true),
+            Some("backfill")
+        );
         // 未由 C 重签、原样保留 B 证明时，D 以链路对端 C 验证会失败（必须逐跳重签，不允许冒充）。
         let stale_proof = e.clone();
         assert!(stale_proof.verified_relay_replay_by("dev-b", &relay_b.ed25519_public_b64()));
@@ -3035,6 +3388,9 @@ mod tests {
         // 同一 message_id 经过中继改写后仍是同一业务身份 ⇒ 传播层去重只放一次（不重复通知）。
         let mut engine = crate::gossip_engine::GossipEngine::new(100, 10, 4, 6);
         assert!(engine.is_new(&e.message_id), "首次到达");
-        assert!(!engine.is_new(&hop.message_id), "带另一中继证明的同消息必须判重，不重复通知");
+        assert!(
+            !engine.is_new(&hop.message_id),
+            "带另一中继证明的同消息必须判重，不重复通知"
+        );
     }
 }

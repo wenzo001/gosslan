@@ -1,4 +1,4 @@
-// 职责边界：`handle_message` 的「1:1 文件收发」分支组 —— 只处理 `FileOffer`、`FileAccept`、`FileReject`、`FileCompleteAck`、`FileChunk`、`FileDone` 这些变体；不做路由、不起新连接，落库/发送都在各自臂体里（与原函数逐字相同）。
+// 职责边界：`handle_message` 的「1:1 文件收发」分支组 —— 只处理 `FileOffer`、`FileAccept`、`FileReject`、`FileCompleteAck`、`FileChunkAck`、`FileChunk`、`FileDone`、`FileCancel` 这些变体；不做路由、不起新连接，落库/发送都在各自臂体里（与原函数逐字相同）。
 // 为什么单独一册：`handle_message` 原来 1,540 行 / 38 个臂挤在一个函数里。已用 AST 现量过
 //   **match 之前没有裸 let 绑定、分支之间不共享局部量** ⇒ 按消息族拆出去是机械搬家而不是改控制流，
 //   依据与量法见 docs/large-file-split-plan.md §5.1。
@@ -31,11 +31,26 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
             if let Some(event_id) = share_event_id.as_deref() {
                 let valid = {
                     let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                    db::share_archive::event_by_id(&dbc, event_id).ok().flatten().is_some_and(|e|
-                        e.role == "downloader" && e.peer_id == from && e.transfer_id == transfer_id && e.status == "received")
+                    db::share_archive::event_by_id(&dbc, event_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|e| {
+                            e.role == "downloader"
+                                && e.peer_id == from
+                                && e.transfer_id == transfer_id
+                                && e.status == "received"
+                        })
                 };
                 if !valid {
-                    let _ = try_send(state, peer_id, &Message::FileReject { transfer_id, received: 0 }).await;
+                    let _ = try_send(
+                        state,
+                        peer_id,
+                        &Message::FileReject {
+                            transfer_id,
+                            received: 0,
+                        },
+                    )
+                    .await;
                     return;
                 }
             }
@@ -162,7 +177,11 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                     {
                         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                         if let Err(e) = db::set_transfer_sticker(&dbc, &transfer_id, sticker) {
-                            crate::logging::log_write_failure(&state.logger, "set_transfer_sticker", e);
+                            crate::logging::log_write_failure(
+                                &state.logger,
+                                "set_transfer_sticker",
+                                e,
+                            );
                         }
                     }
                     state.logger.info(
@@ -282,7 +301,16 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                 let fname = name.clone();
                 let sha = file_sha256.clone();
                 tokio::task::spawn_blocking(move || {
-                    file::resume_receive(&st, &tid, &from_owner, &fname, size, file_key, sha, from_bytes)
+                    file::resume_receive(
+                        &st,
+                        &tid,
+                        &from_owner,
+                        &fname,
+                        size,
+                        file_key,
+                        sha,
+                        from_bytes,
+                    )
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("续传校验任务被线程池中断: {e}")))
@@ -302,7 +330,11 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                     {
                         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                         if let Err(e) = db::set_transfer_sticker(&dbc, &transfer_id, sticker) {
-                            crate::logging::log_write_failure(&state.logger, "set_transfer_sticker", e);
+                            crate::logging::log_write_failure(
+                                &state.logger,
+                                "set_transfer_sticker",
+                                e,
+                            );
                         }
                     }
                     // 新建/续建的接收器一律以这份 Offer 的轮次为准（Offer 是权威，见
@@ -436,6 +468,25 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                 let _ = tx.send(success);
             }
         }
+        Message::FileChunkAck {
+            transfer_id,
+            received,
+            attempt,
+        } => {
+            // 只接受"本机正在向这个 peer 发送且 attempt 相同"的确认（记录由 stream_file 的
+            // WireLedger 生命周期持有）；没有活跃记录/上一轮迟到 ACK 都不许推进窗口。
+            // 不做 DB 查询：链路 peer_id 已由握手认证，记录键本身就带 (transfer_id, recipient)。
+            if !file::note_file_chunk_confirm(state, &transfer_id, peer_id, attempt, received)
+                && log_throttled("file_chunk_ack_unexpected", 5_000)
+            {
+                state.logger.info(
+                    "file",
+                    format!(
+                        "忽略无法匹配当前发送流的 FileChunkAck transfer={transfer_id} peer={peer_id} received={received} attempt={attempt:?}"
+                    ),
+                );
+            }
+        }
         Message::FileChunk {
             transfer_id,
             seq,
@@ -488,6 +539,31 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
             });
             match written {
                 Ok(received) => {
+                    // 分片已经真的写入 `.part`（write_chunk 只在 write_all 成功后返回 Ok）⇒
+                    // 立刻回报接收端确认，推进发送端 BLE 有界窗口。只对声明新能力的对端发；
+                    // 老端保持安静（它们没有 FileChunkAck，继续走本地写出的兼容判据）。
+                    if file::peer_supports_file_chunk_progress(state, peer_id) {
+                        if let Err(se) = try_send(
+                            state,
+                            peer_id,
+                            &Message::FileChunkAck {
+                                transfer_id: transfer_id.clone(),
+                                received,
+                                attempt,
+                            },
+                        )
+                        .await
+                        {
+                            if log_throttled("file_chunk_ack_send_failed", 5_000) {
+                                state.logger.warn(
+                                    "file",
+                                    format!(
+                                        "FileChunkAck 发送失败 transfer={transfer_id} peer={peer_id} received={received}: {se}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     // 节流：每 250ms 至多上报一次进度，避免大文件 IPC 事件风暴
                     let (total, should_emit) = {
                         // STB-03：片锁（同一 id 恒同片，与 write_chunk 的片一致）。
@@ -644,8 +720,15 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                 }
                 Ok(Some((name, size, path, sender_id))) => {
                     if crate::network::file::share_archive::complete_archive_receive(
-                        state, &transfer_id, &sender_id, name.clone(), size, &path,
-                    ).await {
+                        state,
+                        &transfer_id,
+                        &sender_id,
+                        name.clone(),
+                        size,
+                        &path,
+                    )
+                    .await
+                    {
                         return;
                     }
                     // 这一单是不是**我自己发起的补拉**的回程（cid 在 FileOffer 那一臂已认下）。
@@ -733,7 +816,8 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                                 preview,
                                 unread_inc: 1,
                             };
-                            if let Err(e) = db::persist_message_and_project(&dbc, &rec, &projection) {
+                            if let Err(e) = db::persist_message_and_project(&dbc, &rec, &projection)
+                            {
                                 state.logger.error(
                                     "file",
                                     format!("单聊文件卡片落库失败 msg={}：{e}", rec.msg_id),

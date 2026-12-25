@@ -193,12 +193,13 @@ fn friend_message_blocked_has_original_sender() {
 #[test]
 fn dispatch_arms_and_volume_arms_agree() {
     let view = crate::network::transport_src_for_guards();
-    // 台账是现读 `network/transport.rs` 的分发臂逐组数出来的（合计 47 个变体）：
-    //   file 7 = FileOffer / FileAccept / FileReject / FileCompleteAck / FileChunk / FileDone
+    // 台账是现读 `network/transport.rs` 的分发臂逐组数出来的（合计 48 个变体）：
+    //   file 8 = FileOffer / FileAccept / FileReject / FileCompleteAck / FileChunkAck / FileChunk / FileDone
     //          / FileCancel（2026-10-23 B3：对端取消的通知帧，两侧臂表必须同时出现，
     //           只加分发臂 = 帧掉进分册的 `_ => {{}}` 静默丢弃 —— 正是这条守卫存在的理由）
+    //          （FileChunkAck 2026-12-25：接收端分片级进度确认，发送端 BLE 有界窗口用它推进）
     let families: [(&str, usize); 5] = [
-        ("handle_file_messages", 7),
+        ("handle_file_messages", 8),
         ("handle_share_and_relay_messages", 12),
         // 16 = 上面那 11 个群帧 + `GroupHistoryRequest` / `GroupHistoryReply`
         //（2026-10-16 群历史同步：同一族的两个新臂，处理体借道 `network/group_history.rs`）
@@ -414,7 +415,10 @@ fn decrypt_failure_returns_before_any_ack_can_be_sent() {
     let persist = src
         .find("db::persist_message_and_project(")
         .expect("落库调用不见了 ⇒ 锚点失效");
-    assert!(decrypt < persist, "顺序变了：落库排在解密之前，先落库后解密会让未解开的密文进库");
+    assert!(
+        decrypt < persist,
+        "顺序变了：落库排在解密之前，先落库后解密会让未解开的密文进库"
+    );
     let window = &src[decrypt..persist];
     assert!(
         !window.contains(ACK),
@@ -455,7 +459,9 @@ fn decrypt_failure_returns_before_any_ack_can_be_sent() {
         // 只搬一处的话，这条反例会因"找不到落库调用"而 panic，
         // 看起来像"判据抓到了问题"，实际是尺子自己坏掉了（那正是本仓吃过的一次亏：
         // 判据空转比判据误报更难发现）。
-        early.find("db::persist_message_and_project(").expect("变异后锚点消失"),
+        early
+            .find("db::persist_message_and_project(")
+            .expect("变异后锚点消失"),
     );
     assert!(
         early[e_dec..e_per].contains(ACK),

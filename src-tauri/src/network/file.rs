@@ -71,6 +71,17 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
 /// BLE 上每个文件分块的大小（见 `chunk_size_for_path` 的完整推导）。
 pub const BLE_FILE_CHUNK: usize = 4 * 1024;
 
+/// BLE 文件分片**在飞窗口**：同一 transfer 在 BLE 写队列里最多同时压这么多片，
+/// 每收到一片接收端确认（`FileChunkAck.received` 推进）才放下一片。
+///
+/// 为什么必须有（2026-12-25 真机 1.85MB JPG）：旧实现把整份文件（453 片）一次塞进
+/// 1024 槽 Low 队列，本地 `write_frame` 成功被当成"进展"；接收端稍慢就落后几百片，
+/// 接收端 ACK/心跳在队列/处理上被拖住，最终发送端在 `FILE_ACK_IDLE` 里误判失败、
+/// 看门狗拆链重连、5 次重投仍失败。4 片 ≈ 16KiB ≈ BLE 上 0.7s 的在途量：足够喂满
+/// 帧间流水，又让"本地写出"最多领先接收端 4 片，接收端任何真实进展都会在 30s 内
+/// 变成发送端可见的确认。窗口按**接收端确认的字节数**推进（不是本地写出/入队）。
+pub const BLE_FILE_FLOW_WINDOW_CHUNKS: usize = 4;
+
 /// 一片分块**上线之后**占多少字节：`seal` 前置 12B nonce + Poly1305 16B tag，
 /// 整段再 base64（×4/3 向上取整）。
 ///
@@ -110,9 +121,13 @@ pub fn chunk_size_for_path(path: &str) -> usize {
 /// 更糟的是 `file_sending` 按 **peer** 去重、一次只跑一个发送任务（`commands/files.rs`）⇒
 /// 一个大文件在 BLE 上爬，会把同 peer 的**其它所有文件**一起堵在队列里。
 ///
-/// 16MiB 的取值：14KB/s 下 ≈ 20min，落在 10min 下限与 1h 上限之间 —— 再大就注定要跨 attempt
-/// 接力，而接力正是上面那条判死链的入口。
-pub const BLE_FILE_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
+/// **2026-12-25 收紧到 1MiB**：上一版 16MiB 的阈值按"14KB/s 下 20min"推导，但真机实测
+/// 1.85MB JPG 在 BLE 上 80s 只写完 453 片就再也等不到完成确认（接收端落后 + ACK 被
+/// 队列拖住 + 看门狗拆链），16MiB 内的文件事实上并不安全。1.85MB 必须不再默认走 BLE：
+/// 1MiB 是"小图/短文档"与"大文件"的现实分界（BLE 上约 1–2 分钟，且在单轮 10min 与
+/// 有界窗口内可完成）；超过它一律保持 pending 并显示原因，等 LAN/Routed/Relay 恢复。
+/// 这不是"BLE 上一律不发"：小文件与文本消息照旧。
+pub const BLE_FILE_SIZE_LIMIT: u64 = 1024 * 1024;
 
 /// 「这个文件在当前可用链路上该不该发」的判据（纯函数，便于钉住）。
 /// 返回 `Some(原因)` = 先别发：调用方保持 pending（不消耗 attempts、不落 failed），
@@ -455,8 +470,9 @@ pub struct SendFileError {
     pub retryable: bool,
     pub cancelled: bool,
     pub message: String,
-    /// 取消发生在**哪一段**（六个观测点各自的名字：`hash` / `offer-wait` / `chunk` /
-    /// `backpressure` / `done-send` / `ack-wait`）；非取消的错误是 `None`。
+    /// 取消发生在**哪一段**（八个观测点各自的名字：`hash` / `offer-wait` / `window` /
+    /// `chunk` / `backpressure` / `window-drain` / `done-send` / `ack-wait`）；
+    /// 非取消的错误是 `None`。
     ///
     /// 为什么要有它：那六个臂此前共用同一句"用户取消发送"、**没有一个打印自己是谁**，
     /// 于是判据⑩ 那条红只能靠"哪条日志没出现"反推落点（见
@@ -567,8 +583,14 @@ pub(crate) fn stall_tick(
     started_ms: i64,
     shown: &mut bool,
 ) -> crate::network::transport::Tick {
+    let key = file_peer_key(transfer_id, recipient);
+    // 两条独立证据取较新者：本地写出（legacy / 非 BLE）与接收端确认（新能力）。
+    // 有界窗口下"本地没再写出"可能只是窗口满了，接收端仍在处理；确认时刻才是对端
+    // 真实进展。只有两者都静默整整一个 abort 窗口才放弃本次尝试。
     let idle = db::now_ms()
-        - file_wire_progress_at(state, &file_peer_key(transfer_id, recipient)).max(started_ms);
+        - file_wire_progress_at(state, &key)
+            .max(file_confirmed_at(state, &key))
+            .max(started_ms);
     let abort = stall_verdict(idle) == StallVerdict::Abort;
     if abort {
         state.logger.warn(

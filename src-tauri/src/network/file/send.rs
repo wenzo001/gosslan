@@ -33,7 +33,11 @@ pub fn needs_send_snapshot(mtime_age_ms: i64) -> bool {
 /// 发送端据此 seek 超界读出 0 字节、接收端 `resume_receive` 的 `from_bytes > size` 直接拒绝 ⇒
 /// 两头卡死。偏移超界只可能是旧台账脏值或文件被截断，此时唯一正确的出路是整份重发。
 pub fn clamp_resume_to_size(from_bytes: u64, size: u64) -> u64 {
-    if from_bytes > size { 0 } else { from_bytes }
+    if from_bytes > size {
+        0
+    } else {
+        from_bytes
+    }
 }
 
 /// 准备发送源：活文件先复制成稳定快照，同一 transfer 的后续重试复用同一份。
@@ -60,7 +64,10 @@ fn prepare_send_source_blocking(
     }
     // 1) 命中缓存且未过期 ⇒ 复用（快照文件的 meta 就是稳定 size）。
     {
-        let mut snaps = state.send_snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snaps = state
+            .send_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(snap) = snaps.get(transfer_id) {
             if now - snap.created_ms < SEND_SNAPSHOT_TTL_MS && snap.path.exists() {
                 // 用登记时的 size，不再读磁盘（size 恒定正是这次修复的核心）。
@@ -101,10 +108,18 @@ fn prepare_send_source_blocking(
     let snap_size = std::fs::metadata(&snap_path)
         .map(|m| m.len())
         .map_err(|e| SendFileError::permanent(format!("读取快照大小失败：{e}")))?;
-    state.send_snapshots.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        transfer_id.to_string(),
-        crate::state::SendSnapshot { path: snap_path.clone(), size: snap_size, created_ms: now },
-    );
+    state
+        .send_snapshots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            transfer_id.to_string(),
+            crate::state::SendSnapshot {
+                path: snap_path.clone(),
+                size: snap_size,
+                created_ms: now,
+            },
+        );
     state.logger.warn(
         "file",
         format!(
@@ -127,7 +142,10 @@ pub(crate) fn clear_send_snapshot(state: &Arc<AppState>, transfer_id: &str) {
         if let Err(e) = std::fs::remove_file(&snap.path) {
             state.logger.warn(
                 "file",
-                format!("code=SEND_SNAPSHOT_CLEANUP_FAILED tid={transfer_id} path={}：{e}", snap.path.display()),
+                format!(
+                    "code=SEND_SNAPSHOT_CLEANUP_FAILED tid={transfer_id} path={}：{e}",
+                    snap.path.display()
+                ),
             );
         }
     }
@@ -189,7 +207,16 @@ pub async fn send_file_from_path_at(
     from_seq: u32,
     from_bytes: u64,
 ) -> Result<(), SendFileError> {
-    send_file_from_path_at_with_sticker(state, peer_id, transfer_id, path, from_seq, from_bytes, false).await
+    send_file_from_path_at_with_sticker(
+        state,
+        peer_id,
+        transfer_id,
+        path,
+        from_seq,
+        from_bytes,
+        false,
+    )
+    .await
 }
 
 pub async fn send_file_from_path_at_with_sticker(
@@ -201,7 +228,18 @@ pub async fn send_file_from_path_at_with_sticker(
     from_bytes: u64,
     sticker: bool,
 ) -> Result<(), SendFileError> {
-    send_file_from_path_at_inner(state, peer_id, transfer_id, path, from_seq, from_bytes, sticker, None, None).await
+    send_file_from_path_at_inner(
+        state,
+        peer_id,
+        transfer_id,
+        path,
+        from_seq,
+        from_bytes,
+        sticker,
+        None,
+        None,
+    )
+    .await
 }
 
 /// 共享归档复用同一字节流；event_id 让接收方把它与本地提交过的计划绑定。
@@ -213,7 +251,18 @@ pub async fn send_file_from_path_for_archive(
     archive_name: String,
     event_id: String,
 ) -> Result<(), SendFileError> {
-    send_file_from_path_at_inner(state, peer_id, transfer_id, path, 0, 0, false, Some(archive_name), Some(event_id)).await
+    send_file_from_path_at_inner(
+        state,
+        peer_id,
+        transfer_id,
+        path,
+        0,
+        0,
+        false,
+        Some(archive_name),
+        Some(event_id),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,7 +277,11 @@ async fn send_file_from_path_at_inner(
     archive_name: Option<String>,
     share_event_id: Option<String>,
 ) -> Result<(), SendFileError> {
-    let name = archive_name.unwrap_or_else(|| path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "unnamed".to_string()));
+    let name = archive_name.unwrap_or_else(|| {
+        path.file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unnamed".to_string())
+    });
     // 续传偏移超界（陈旧台账 / 文件被截断）⇒ 归零整份重发，否则 seek 超界 + 接收端
     // resume_receive 的 `from_bytes > size` 拒绝 ⇒ 两头卡死（2026-11-19 真机）。
     // 先用原始 size 夹一次；准备快照后再夹一次（快照 size 才是真正发出去的 size）。
@@ -275,7 +328,8 @@ async fn send_file_from_path_at_inner(
     let prep_tid = transfer_id.to_string();
     let prep_immutable = share_event_id.is_some();
     let (send_path, size, made_snapshot, file_sha256) = tokio::task::spawn_blocking(move || {
-        let (p, sz, snapped) = prepare_send_source_blocking(&prep_state, &prep_tid, &prep_path, prep_immutable)?;
+        let (p, sz, snapped) =
+            prepare_send_source_blocking(&prep_state, &prep_tid, &prep_path, prep_immutable)?;
         let sha = sha256_file_hex(&p).map_err(SendFileError::permanent)?;
         Ok::<_, SendFileError>((p, sz, snapped, sha))
     })
@@ -284,7 +338,7 @@ async fn send_file_from_path_at_inner(
     // 快照 size 才是真正发出去的字节数：再夹一次续传偏移（快照可能与预读的 pre_size 不同）。
     let from_bytes = clamp_resume_to_size(from_bytes, size);
     let _ = made_snapshot; // 建快照时已在 prepare 里打了 LIVE_FILE_SNAPSHOT 日志
-    // 📄 关键日志：文件发送入口（size 为实际发送源大小，活文件时即快照大小）
+                           // 📄 关键日志：文件发送入口（size 为实际发送源大小，活文件时即快照大小）
     state.logger.info(
         "file",
         format!(
@@ -337,7 +391,14 @@ async fn send_file_from_path_at_inner(
             db::get_message_record(&dbc, &msg_id)
         };
         if let Some(rec) = rec {
-            let _ = state.app.emit("message-received", &crate::state::DeliveredMessageEvent { record: &rec, delivery: crate::state::MESSAGE_DELIVERY_LIVE, origin_ts: None });
+            let _ = state.app.emit(
+                "message-received",
+                &crate::state::DeliveredMessageEvent {
+                    record: &rec,
+                    delivery: crate::state::MESSAGE_DELIVERY_LIVE,
+                    origin_ts: None,
+                },
+            );
         }
     }
     let receiver_pubkey = match resolve_effective_x25519(state, peer_id) {
@@ -668,6 +729,221 @@ pub(crate) fn wire_progress_bytes(
     enqueued.min(on_wire).min(size)
 }
 
+/// 这个对端是否声明了分片级确认能力（`CONTENT_FEATURE_FILE_CHUNK_PROGRESS`）。
+pub(crate) fn peer_supports_file_chunk_progress(state: &AppState, peer_id: &str) -> bool {
+    state
+        .peer_content_features
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(peer_id)
+        .copied()
+        .unwrap_or(0)
+        & crate::protocol::CONTENT_FEATURE_FILE_CHUNK_PROGRESS
+        != 0
+}
+
+/// 这条链路是否启用 BLE 有界在飞窗口：**只有 BLE + 对端支持分片确认**时才启用。
+///
+/// 非 BLE 链路保留原有的整队列流水（TCP 吸收背压、吞吐优先）；老对端没有
+/// `FileChunkAck`，无法知道远端进度，只能退回原语义（BLE-only 大文件已由
+/// `BLE_FILE_SIZE_LIMIT` 挡住，小文件仍能走旧路）。
+pub(crate) fn ble_file_flow_window_chunks(
+    path_kind: crate::mesh::PathKind,
+    peer_supports_progress: bool,
+) -> Option<usize> {
+    (peer_supports_progress && path_kind == crate::mesh::PathKind::Bluetooth)
+        .then_some(BLE_FILE_FLOW_WINDOW_CHUNKS)
+}
+
+/// BLE 文件发送的**有界在飞窗口**：按"已发送分片"与"接收端已确认字节"推进。
+///
+/// 不变量：
+///   · `in_flight() <= window_chunks`（收到确认前绝不再放下一片）；
+///   · `confirmed_bytes` 单调不减，且永远不超过真正发出去的字节；
+///   · 一片只有在 `end_offset <= confirmed_bytes` 后才从在飞队列退休 ——
+///     接收端确认的是**累计已写入 `.part` 的连续前缀字节数**。
+///
+/// 键之外不持锁：窗口只由发送任务自己推进（确认值来自共享表），所以纯结构可直接
+/// 用模拟慢链路/断链驱动，不依赖 `AppState` 或真实 BLE。
+#[derive(Debug, Clone)]
+pub(crate) struct FileAckWindow {
+    window_chunks: usize,
+    from_bytes: u64,
+    sent: std::collections::VecDeque<u64>,
+    sent_bytes: u64,
+    confirmed_bytes: u64,
+}
+
+impl FileAckWindow {
+    pub(crate) fn new(from_bytes: u64, window_chunks: usize) -> Self {
+        let window_chunks = window_chunks.max(1);
+        Self {
+            window_chunks,
+            from_bytes,
+            sent: std::collections::VecDeque::new(),
+            sent_bytes: from_bytes,
+            confirmed_bytes: from_bytes,
+        }
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.sent.len()
+    }
+
+    pub(crate) fn can_send(&self) -> bool {
+        self.in_flight() < self.window_chunks
+    }
+
+    /// 记录一片已交给链路队列（`plain_len` = 明文长度，用于把累计字节对到确认水位）。
+    pub(crate) fn note_sent(&mut self, plain_len: usize) {
+        debug_assert!(self.can_send(), "在飞窗口已满时不得再发分片");
+        self.sent_bytes = self.sent_bytes.saturating_add(plain_len as u64);
+        self.sent.push_back(self.sent_bytes);
+    }
+
+    /// 接收端确认了绝对前缀字节数 `received_bytes`；返回是否有新进展。
+    /// 低于/等于当前水位（迟到、重复、乱序的旧确认）一律忽略，绝不回退窗口。
+    pub(crate) fn note_confirm(&mut self, received_bytes: u64) -> bool {
+        let bounded = received_bytes.min(self.sent_bytes).max(self.from_bytes);
+        if bounded <= self.confirmed_bytes {
+            return false;
+        }
+        self.confirmed_bytes = bounded;
+        while let Some(end) = self.sent.front().copied() {
+            if end <= self.confirmed_bytes {
+                self.sent.pop_front();
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirmed_bytes(&self) -> u64 {
+        self.confirmed_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_bytes(&self) -> u64 {
+        self.sent_bytes.saturating_sub(self.confirmed_bytes)
+    }
+}
+
+/// 开始一轮 1:1 发送流：重建本 (transfer × recipient) 的进度记录，写入本轮 attempt
+/// 与接收端已持有的初始前缀（续传起点）。`WireLedger` 的 Drop 负责统一回收。
+///
+/// 为什么必须先建记录再发第一片：writer 的陈旧分片过滤与 `FileChunkAck` 的轮次校验
+/// 都以"表里存在活记录 + attempt 相等"为判据；缺记录 = 没有活跃流 ⇒ 旧片被丢弃。
+pub(crate) fn begin_file_flow(
+    state: &AppState,
+    transfer_id: &str,
+    recipient: &str,
+    attempt: Option<u32>,
+    from_bytes: u64,
+) {
+    let key = file_peer_key(transfer_id, recipient);
+    state
+        .file_wire_progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            crate::state::FileWireProgress {
+                at_ms: 0,
+                chunks: 0,
+                confirmed_bytes: from_bytes,
+                confirmed_at_ms: 0,
+                attempt,
+            },
+        );
+}
+
+/// 收到接收端的 `FileChunkAck`：只接受**当前活跃流且 attempt 相同**的确认。
+/// 返回是否被接受（用于调用点留痕；重复/迟到确认不推进水位但仍算一次对端存活证据）。
+pub(crate) fn note_file_chunk_confirm(
+    state: &AppState,
+    transfer_id: &str,
+    recipient: &str,
+    attempt: Option<u32>,
+    received: u64,
+) -> bool {
+    let key = file_peer_key(transfer_id, recipient);
+    let mut table = state
+        .file_wire_progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(p) = table.get_mut(&key) else {
+        return false;
+    };
+    if p.attempt != attempt {
+        return false;
+    }
+    if received > p.confirmed_bytes {
+        p.confirmed_bytes = received;
+    }
+    p.confirmed_at_ms = db::now_ms();
+    true
+}
+
+pub(crate) fn file_confirmed_bytes_at(state: &AppState, wire_key: &str) -> u64 {
+    state
+        .file_wire_progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(wire_key)
+        .map(|p| p.confirmed_bytes)
+        .unwrap_or(0)
+}
+
+pub(crate) fn file_confirmed_at(state: &AppState, wire_key: &str) -> i64 {
+    state
+        .file_wire_progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(wire_key)
+        .map(|p| p.confirmed_at_ms)
+        .unwrap_or(0)
+}
+
+/// writer 的陈旧分片过滤判据（纯函数，可直接用表项驱动）：
+///   · 没有活跃记录 ⇒ 没有对应的在途 1:1 发送流（已收尾 / 已换轮） ⇒ 丢弃；
+///   · attempt 与当前记录不同 ⇒ 上一轮残留 ⇒ 丢弃；
+///   · 记录 attempt 与帧都为 `None` ⇒ legacy 同轮，照常发送。
+pub(crate) fn data_frame_stale_for_entry(
+    entry: Option<&crate::state::FileWireProgress>,
+    attempt: Option<u32>,
+) -> bool {
+    match entry {
+        Some(p) => p.attempt != attempt,
+        None => true,
+    }
+}
+
+/// writer 写前判据：1:1 的 `FileChunk` / `FileDone` 若属于已结束或已被取代的发送流，
+/// 必须在**进入链路之前**丢弃，不能顺着旧队列漏进新链路/新 attempt。
+/// 群文件（`GroupFileChunk`）与中继帧不走这里，语义不变。
+pub(crate) fn file_data_frame_is_stale(state: &AppState, msg: &Message, recipient: &str) -> bool {
+    let (transfer_id, attempt) = match msg {
+        Message::FileChunk {
+            transfer_id,
+            attempt,
+            ..
+        } => (transfer_id.as_str(), *attempt),
+        Message::FileDone {
+            transfer_id,
+            attempt,
+        } => (transfer_id.as_str(), *attempt),
+        _ => return false,
+    };
+    let key = file_peer_key(transfer_id, recipient);
+    let table = state
+        .file_wire_progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    data_frame_stale_for_entry(table.get(&key), attempt)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_file(
     state: &Arc<AppState>,
@@ -689,6 +965,9 @@ async fn stream_file(
     // 按 (transfer, 收件人) 成键：单聊这里只有一个收件人，与旧口径等价。
     let _wire_ledger = WireLedger::install(state, transfer_id, peer_id);
     let wire_key = file_peer_key(transfer_id, peer_id);
+    // 先把本 (transfer × recipient) 的进度记录立起来（attempt + 初始前缀）。
+    // writer 的陈旧分片过滤、FileChunkAck 的轮次校验都以它为准；Drop 仍由 WireLedger 统一回收。
+    begin_file_flow(state, transfer_id, peer_id, attempt, from_bytes);
 
     let mut f = tokio::fs::File::open(&path)
         .await
@@ -700,6 +979,10 @@ async fn stream_file(
         .await
         .ok_or_else(|| SendFileError::retryable("未建立连接"))?;
     let chunk_size = chunk_size_for_path(link.path_kind.as_str());
+    // 接收端分片确认能力：有它才启用 BLE 有界窗口，也才让完成等待以"远端确认"为准。
+    let receiver_progress = peer_supports_file_chunk_progress(state, peer_id);
+    let flow_window = ble_file_flow_window_chunks(link.path_kind, receiver_progress);
+    let mut flow = flow_window.map(|w| FileAckWindow::new(from_bytes, w));
     let mut buf = vec![0u8; chunk_size];
     // 断点续传：从接收端已持有的前缀之后开始读（分片序号也从 from_seq 接着数）。
     if from_bytes > 0 {
@@ -712,6 +995,7 @@ async fn stream_file(
     // 本次尝试的起点（停滞判定的下界，见 `stall_tick`）+ 「停滞」提示的当前状态。
     let stream_started_ms = db::now_ms();
     let mut stalled_shown = false;
+    let mut last_stall_tick = std::time::Instant::now();
     // 进度节流：避免每片一次 SQLite 写 + IPC 事件（大文件会形成事件风暴卡死界面）
     let mut last_report = std::time::Instant::now() - Duration::from_secs(1);
 
@@ -745,6 +1029,39 @@ async fn stream_file(
     }
 
     loop {
+        // BLE 有界在飞窗口：只允许 `window` 片尚未被接收端确认。窗口满时**不读下一片、不发下一片**，
+        // 等接收端确认推进水位；等待期间照常响应取消/否定确认，并按 `FILE_STALL_TICK` 做停滞检查。
+        // 这一步是整条修复的核心：旧实现一次把整份文件（数百片）塞进 Low 队列，本机写成功
+        // 被当成进展；现在本地写出最多领先接收端 `BLE_FILE_FLOW_WINDOW_CHUNKS` 片。
+        if let Some(w) = flow.as_mut() {
+            while !w.can_send() {
+                tokio::select! {
+                    biased;
+                    _ = &mut *cancel_rx => return Err(SendFileError::cancelled_at("window", "用户取消发送")),
+                    _ = &mut ack_rx => return Err(SendFileError::retryable(
+                        "接收端提前终止该传输（分片校验失败/超出声明大小），下次按对端已收字节续传",
+                    )),
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                w.note_confirm(file_confirmed_bytes_at(state, &wire_key));
+                if last_stall_tick.elapsed() >= FILE_STALL_TICK {
+                    last_stall_tick = std::time::Instant::now();
+                    if stall_tick(
+                        state,
+                        transfer_id,
+                        peer_id,
+                        stream_started_ms,
+                        &mut stalled_shown,
+                    ) == crate::network::transport::Tick::Abort
+                    {
+                        return Err(SendFileError::retryable(
+                            "发送停滞（接收端长时间未确认分片），下次按对端已确认字节续传",
+                        ));
+                    }
+                }
+            }
+            w.note_confirm(file_confirmed_bytes_at(state, &wire_key));
+        }
         // 每片开始前先检查 cancel —— 用户点了"取消发送"就立刻停，不浪费那片 I/O。
         // biased: cancel 优先，避免与文件读公平竞争导致取消延迟。
         let n = tokio::select! {
@@ -794,6 +1111,10 @@ async fn stream_file(
                 r.map_err(SendFileError::retryable)?;
             }
         }
+        if let Some(w) = flow.as_mut() {
+            w.note_confirm(file_confirmed_bytes_at(state, &wire_key));
+            w.note_sent(n);
+        }
         seq += 1;
         sent += n as u64;
 
@@ -801,13 +1122,20 @@ async fn stream_file(
             last_report = std::time::Instant::now();
             // 进度按**已写出链路**的分块算，不按入队算：入队最多能领先一整条队列
             // （1024 片 ≈ 262MB），旧口径下用户看到 100% 时其实还有大半文件没上链路。
-            let on_wire = wire_progress_bytes(
+            let wire_bytes = wire_progress_bytes(
                 from_bytes,
                 chunk_size,
                 sent,
                 file_wire_chunks_at(state, &wire_key),
                 size,
             );
+            // 新能力对端：进度也钉在**接收端确认**上（有界窗口下最多只落后几片）。
+            // 老对端没有确认帧，保留"已写出链路"的旧口径。两处都不再使用"已入队"。
+            let on_wire = if receiver_progress {
+                wire_bytes.min(file_confirmed_bytes_at(state, &wire_key))
+            } else {
+                wire_bytes
+            };
             let progress = if size == 0 {
                 1.0
             } else {
@@ -837,6 +1165,38 @@ async fn stream_file(
                     total: size,
                 },
             );
+        }
+    }
+
+    // EOF 后先把最后一片也等到接收端确认，再发 FileDone。窗口保证此时在飞最多几片；
+    // 这样 FileDone 到达时接收端已持久化全部字节，"等完成确认"不会再把接收端处理尾巴
+    // 误当成静默。接收端不确认时仍由同一个停滞判据在有限时间内中止并交 outbox 续传。
+    if let Some(w) = flow.as_mut() {
+        while w.in_flight() > 0 {
+            tokio::select! {
+                biased;
+                _ = &mut *cancel_rx => return Err(SendFileError::cancelled_at("window-drain", "用户取消发送")),
+                _ = &mut ack_rx => return Err(SendFileError::retryable(
+                    "接收端提前终止该传输（分片校验失败/超出声明大小），下次按对端已收字节续传",
+                )),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            w.note_confirm(file_confirmed_bytes_at(state, &wire_key));
+            if last_stall_tick.elapsed() >= FILE_STALL_TICK {
+                last_stall_tick = std::time::Instant::now();
+                if stall_tick(
+                    state,
+                    transfer_id,
+                    peer_id,
+                    stream_started_ms,
+                    &mut stalled_shown,
+                ) == crate::network::transport::Tick::Abort
+                {
+                    return Err(SendFileError::retryable(
+                        "发送停滞（接收端长时间未确认最后分片），下次按对端已确认字节续传",
+                    ));
+                }
+            }
         }
     }
 
@@ -875,7 +1235,7 @@ async fn stream_file(
     let completed = tokio::select! {
         biased;
         _ = &mut *cancel_rx => return Err(SendFileError::cancelled_at("ack-wait", "用户取消发送")),
-        done = wait_complete_ack(state, transfer_id, peer_id, ack_rx) => done,
+        done = wait_complete_ack(state, transfer_id, peer_id, receiver_progress, ack_rx) => done,
     };
     // 进展记录与完成登记都由各自的守卫在离开作用域时回收（成功与所有失败路径同一处）。
     if !completed {
@@ -1029,43 +1389,58 @@ fn finalize_send_accepted(
     clear_send_snapshot(state, transfer_id);
 }
 
-/// 等 `FileCompleteAck`：按**链路上还有没有进展**判定，而不是固定墙钟。
+/// 等 `FileCompleteAck`：按**接收端确认是否还在推进**判定，而不是固定墙钟或本地写出。
 ///
-/// ## 为什么必须改（2026-09-13 审计抓到的真缺陷）
+/// ## 为什么不能再拿本地写出当进展（2026-12-25 1.85MB BLE 真机）
 ///
-/// 分块是**一次性全部入队**的（mpsc 容量 1024），而 `FileDone` 排在所有分块**后面**：
-/// 1MB 文件在 BLE 上把 256 个分块在 **1 秒内**塞满队列，30s 只走得掉约 30KB
-/// ⇒ 固定 30s **必然超时** ⇒ `retryable` ⇒ 每 5s 心跳从头重传（`seq` 也从 0 重来）
-/// ⇒ 接收方要么报「重复的文件传输」、要么报「文件分片顺序错误」
-/// ⇒ **BLE 上超过 ~20KB 的文件事实上永远传不完**（用户实测：500KB 图片传很久、最后报分片错误）。
+/// 旧判据只问"最近有没有分块真的离开本机链路"（`file_wire_progress` 的 `at_ms`）。
+/// 接收端只要比发送端慢一点，发送端仍可把最后一片写完 ⇒ 本地 `at_ms` 停止更新，
+/// 而接收端还在处理前面的分片/落最后一片 ⇒ `FILE_ACK_IDLE` 30s 一到就判失败、
+/// 重试 5 次仍失败。**本地 write_frame 成功只证明字节离开本机，不是对端收到的证据。**
 ///
 /// ## 现在的判据
 ///
-/// 每次超时只问一句：**这块传输最近有没有分块真的离开过链路**（`file_wire_progress`，
-/// 由两条 writer_loop 在**写成功**时刷新）。有 ⇒ 重置窗口继续等；没有 ⇒ 才判失败。
-/// 真断链 / 真丢包仍然会在 30s 安静之后失败，可靠性判据一点没放松。
+/// - 对端声明了 `CONTENT_FEATURE_FILE_CHUNK_PROGRESS`：以 `FileChunkAck.received` →
+///   `file_wire_progress.confirmed_bytes/confirmed_at_ms` 为准；窗口内每片确认都会刷新。
+///   30s 内确认水位/确认时刻都没动 ⇒ 才判失败。
+/// - 老对端没有确认帧：保留按本地写出刷新窗口的兼容语义（不把老端发死）。
+///
+/// 真断链 / 真丢包仍会在 30s 无确认之后失败，可靠性判据没有放松。
 async fn wait_complete_ack(
     state: &Arc<AppState>,
     transfer_id: &str,
     recipient: &str,
+    use_receiver_progress: bool,
     mut rx: tokio::sync::oneshot::Receiver<bool>,
 ) -> bool {
     // 与 writer 记账同键（见 `mark_file_wire_progress`）：读错键等于永远"没有进展"，
     // 30s 安静窗口会提前把还在正常传输的链路判死。
     let wire_key = file_peer_key(transfer_id, recipient);
-    let mut last_progress = file_wire_progress_at(state, &wire_key);
+    let mut last_wire = file_wire_progress_at(state, &wire_key);
+    let mut last_confirmed = file_confirmed_bytes_at(state, &wire_key);
+    let mut last_confirmed_at = file_confirmed_at(state, &wire_key);
     loop {
         match tokio::time::timeout(FILE_ACK_IDLE, &mut rx).await {
             // 明确收到确认（true）/ 明确的否定或发送端被 drop（false）
             Ok(Ok(true)) => return true,
             Ok(_) => return false,
             Err(_) => {
-                let now_progress = file_wire_progress_at(state, &wire_key);
-                if now_progress > last_progress {
-                    last_progress = now_progress;
-                    continue; // 还有分块在真的往链路上走 ⇒ 继续等，不算失败
+                let now_confirmed = file_confirmed_bytes_at(state, &wire_key);
+                let now_confirmed_at = file_confirmed_at(state, &wire_key);
+                if now_confirmed > last_confirmed || now_confirmed_at > last_confirmed_at {
+                    last_confirmed = now_confirmed;
+                    last_confirmed_at = now_confirmed_at;
+                    continue; // 接收端已确认更多字节（或仍有新确认）⇒ 继续等，不算失败
                 }
-                return false; // 安静了整整一个窗口 ⇒ 真的没进展
+                if !use_receiver_progress {
+                    // 老对端没有分片级确认：沿用兼容判据（本地写出）。
+                    let now_wire = file_wire_progress_at(state, &wire_key);
+                    if now_wire > last_wire {
+                        last_wire = now_wire;
+                        continue;
+                    }
+                }
+                return false; // 整整一个窗口没有任何接收端确认 ⇒ 真的没进展
             }
         }
     }

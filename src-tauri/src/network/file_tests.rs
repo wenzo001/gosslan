@@ -6,16 +6,16 @@
 #[cfg(test)]
 mod tests {
     use super::{
-        build_group_resume_receiver, chunk_exceeds_declared, chunk_seq_decision,
-        classify_file_subtype, clear_file_wire_progress_in, derive_file_name, file_peer_key,
+        ble_file_flow_window_chunks, build_group_resume_receiver, chunk_exceeds_declared,
+        chunk_seq_decision, clamp_resume_to_size, classify_file_subtype,
+        clear_file_wire_progress_in, data_frame_stale_for_entry, derive_file_name, file_peer_key,
         finish_group_receive_into, inbound_quota_verdict, needs_send_snapshot,
-        clamp_resume_to_size, prefix_identity_usable,
-        quota_error, receive_is_stale, PrefixIdentity,
-        safe_file_name, safe_transfer_id, sweepable_part_name, unique_path, wire_progress_bytes,
-        pull_part_stem, pull_part_sweep_decision, PullPartSkip, PullPartSweepVerdict,
-        ChunkSeq, QuotaBreach, WireLedger, FILE_RECEIVE_IDLE_ABORT_MS, MAX_CONCURRENT_RECEIVES,
-        MAX_FILE_OUTBOX_RETRIES, MAX_INCOMING_FILE_BYTES, MAX_INCOMING_TOTAL_BYTES,
-        PART_SWEEP_TTL_MS,
+        prefix_identity_usable, pull_part_stem, pull_part_sweep_decision, quota_error,
+        receive_is_stale, safe_file_name, safe_transfer_id, sweepable_part_name, unique_path,
+        wire_progress_bytes, ChunkSeq, FileAckWindow, PrefixIdentity, PullPartSkip,
+        PullPartSweepVerdict, QuotaBreach, WireLedger, BLE_FILE_CHUNK, BLE_FILE_FLOW_WINDOW_CHUNKS,
+        FILE_RECEIVE_IDLE_ABORT_MS, MAX_CONCURRENT_RECEIVES, MAX_FILE_OUTBOX_RETRIES,
+        MAX_INCOMING_FILE_BYTES, MAX_INCOMING_TOTAL_BYTES, PART_SWEEP_TTL_MS,
     };
 
     /// 24h 清扫只许删"本应用自己的"分片：UUID 形状 + 不在活跃表里。
@@ -62,7 +62,11 @@ mod tests {
         let uuid = "550e8400-e29b-41d4-a716-446655440000";
         let tid = format!("pull-{uuid}");
         let name = format!("{tid}.part");
-        assert_eq!(pull_part_stem(&name), Some(tid.as_str()), "补拉形态必须被认出来");
+        assert_eq!(
+            pull_part_stem(&name),
+            Some(tid.as_str()),
+            "补拉形态必须被认出来"
+        );
         let empty: HashSet<String> = HashSet::new();
         let old = Some(Duration::from_millis(PART_SWEEP_TTL_MS + 1));
         for status in ["failed", "cancelled", "done"] {
@@ -164,13 +168,7 @@ mod tests {
         let old = Some(Duration::from_millis(PART_SWEEP_TTL_MS + 1));
         for status in ["queued", "active"] {
             assert_eq!(
-                pull_part_sweep_decision(
-                    name,
-                    old,
-                    &empty,
-                    Some("failed"),
-                    &[status.to_string()]
-                ),
+                pull_part_sweep_decision(name, old, &empty, Some("failed"), &[status.to_string()]),
                 Some(PullPartSweepVerdict::Skip(PullPartSkip::ContentInProgress)),
                 "content_transfers={status} ⇒ 内容仍在流转，前缀不能删"
             );
@@ -210,11 +208,7 @@ mod tests {
             None,
             "名字像补拉但不是 UUID ⇒ 不认"
         );
-        assert_eq!(
-            pull_part_stem("draft.part"),
-            None,
-            "用户文件一律不认"
-        );
+        assert_eq!(pull_part_stem("draft.part"), None, "用户文件一律不认");
     }
 
     /// 不读日志内容的用例共用这一份。
@@ -615,14 +609,12 @@ mod tests {
         let file_key = crypto::random_key();
 
         // 发送端（send_file_from_path 同逻辑）：receiver 公钥封装
-        let shared = sender.dh(&receiver.x25519_public_b64())
-            .expect("ECDH 失败");
+        let shared = sender.dh(&receiver.x25519_public_b64()).expect("ECDH 失败");
         let sealed_key_b64 = base64::engine::general_purpose::STANDARD
             .encode(crypto::seal(&shared, &file_key).expect("封装失败"));
 
         // 接收端（handle_message FileOffer 同逻辑）：sender 公钥解封
-        let shared_rx = receiver.dh(&sender.x25519_public_b64())
-            .expect("ECDH 失败");
+        let shared_rx = receiver.dh(&sender.x25519_public_b64()).expect("ECDH 失败");
         let sealed = base64::engine::general_purpose::STANDARD
             .decode(&sealed_key_b64)
             .expect("base64 非法");
@@ -676,8 +668,7 @@ mod tests {
         let file_key = crypto::random_key();
 
         // 发送端：封装会话密钥 + 加密 chunk
-        let shared =
-            sender.dh(&receiver.x25519_public_b64()).unwrap();
+        let shared = sender.dh(&receiver.x25519_public_b64()).unwrap();
         let sealed_key_b64 = base64::engine::general_purpose::STANDARD
             .encode(crypto::seal(&shared, &file_key).unwrap());
         let plaintext = b"chunk travels through relay nodes";
@@ -688,8 +679,7 @@ mod tests {
         let forwarded = ciphertext_b64.clone();
 
         // 接收端：解封密钥 → 解密转发的密文
-        let shared_rx =
-            receiver.dh(&sender.x25519_public_b64()).unwrap();
+        let shared_rx = receiver.dh(&sender.x25519_public_b64()).unwrap();
         let opened_key: [u8; 32] = crypto::open(
             &shared_rx,
             &base64::engine::general_purpose::STANDARD
@@ -725,8 +715,7 @@ mod tests {
 
         // 发送端生命周期：random_key → 封装 → 逐片加密
         let file_key = crypto::random_key();
-        let shared =
-            sender.dh(&receiver.x25519_public_b64()).unwrap();
+        let shared = sender.dh(&receiver.x25519_public_b64()).unwrap();
         let sealed_key_b64 = base64::engine::general_purpose::STANDARD
             .encode(crypto::seal(&shared, &file_key).unwrap());
         let wire_chunks: Vec<Vec<u8>> = chunks
@@ -735,8 +724,7 @@ mod tests {
             .collect();
 
         // 接收端生命周期：解封密钥 → 逐片解密重组 → 大小校验
-        let shared_rx =
-            receiver.dh(&sender.x25519_public_b64()).unwrap();
+        let shared_rx = receiver.dh(&sender.x25519_public_b64()).unwrap();
         let restored_key: [u8; 32] = crypto::open(
             &shared_rx,
             &base64::engine::general_purpose::STANDARD
@@ -795,16 +783,42 @@ mod tests {
     /// 钉的是**判据**而不是接线：BLE 上分片被压到 4KiB、带宽 ≈14KB/s，600MB 要十几小时，
     /// 而单轮 deadline 封顶 1h ⇒ 必然反复超窗重投 ⇒ 重新选路 + 重新编号 ⇒ 接收端 Gap 判死，
     /// 并且 `file_sending` 按 peer 去重，会把同 peer 的其它文件一起堵死。
+    ///
+    /// 2026-12-25 真机 1.85MB JPG 在 BLE 上 80s 后失联（本地写完 453 片却等不到完成）⇒
+    /// 阈值从 16MiB 收紧到 1MiB：**1.85MB 必须不再默认走 BLE**，而小 BLE 文件照旧。
     #[test]
     fn ble_only_link_must_not_start_a_hopeless_large_file() {
         use crate::mesh::PathKind::*;
         let mb = 1024 * 1024;
         // 阈值内照发：这道闸不是"BLE 上一律不发文件"，那会牺牲既有的小图能力。
-        assert_eq!(refuse_reason_for_best_link(Some(Bluetooth), 4 * mb), None);
+        assert_eq!(
+            refuse_reason_for_best_link(Some(Bluetooth), 4 * 1024),
+            None,
+            "小 BLE 文件必须仍可发送"
+        );
+        assert_eq!(
+            refuse_reason_for_best_link(Some(Bluetooth), 256 * 1024),
+            None,
+            "阈值内的图片/短文档不得被误拦"
+        );
         assert_eq!(
             refuse_reason_for_best_link(Some(Bluetooth), BLE_FILE_SIZE_LIMIT),
             None,
             "边界取「不超过就发」，别把阈值当成开区间悄悄改语义"
+        );
+        // 真机回归：1.85MB JPG 在 BLE-only 下必须被挡住，不能静默开始然后 5 次重投失败。
+        let reason_185 = refuse_reason_for_best_link(Some(Bluetooth), 1_850_000);
+        assert!(
+            reason_185.is_some(),
+            "1.85MB 在只有蓝牙时必须拒绝启动（2026-12-25 真机 BLE 大文件失败）"
+        );
+        assert!(
+            reason_185.unwrap().contains("蓝牙"),
+            "原因必须点名蓝牙不适合，不能说成普通网络故障"
+        );
+        assert!(
+            refuse_reason_for_best_link(Some(Bluetooth), 4 * mb).is_some(),
+            "超过 1MiB 的 BLE-only 文件不再默认发送"
         );
         // 超阈值 ⇒ 不启动，且原因是给用户看的句子（要能看出是"等更好的链路"不是故障）
         let reason = refuse_reason_for_best_link(Some(Bluetooth), 600 * mb);
@@ -819,6 +833,334 @@ mod tests {
         assert_eq!(refuse_reason_for_best_link(Some(Relay), 2048 * mb), None);
         // 完全没有链路时这里不表态（调用方另有 has_link 分支，两处不许互相抢判据）
         assert_eq!(refuse_reason_for_best_link(None, 600 * mb), None);
+    }
+
+    /// BLE 窗口只在"蓝牙链路 + 对端会回分片确认"时启用；其它路径保持原流水。
+    #[test]
+    fn ble_flow_window_is_enabled_only_for_bluetooth_with_confirmed_peer() {
+        use crate::mesh::PathKind::*;
+        assert_eq!(
+            ble_file_flow_window_chunks(Bluetooth, true),
+            Some(BLE_FILE_FLOW_WINDOW_CHUNKS),
+            "BLE + 分片确认能力 ⇒ 必须启用有界窗口"
+        );
+        assert_eq!(
+            ble_file_flow_window_chunks(Bluetooth, false),
+            None,
+            "老对端没有 FileChunkAck：不能凭空等一个永远不会来的确认"
+        );
+        assert_eq!(ble_file_flow_window_chunks(Lan, true), None);
+        assert_eq!(ble_file_flow_window_chunks(Routed, true), None);
+        assert_eq!(ble_file_flow_window_chunks(Relay, true), None);
+    }
+
+    /// 窗口只按**接收端确认的连续字节**退休在飞分片；本地 note_sent 不算确认。
+    #[test]
+    fn file_ack_window_only_advances_on_receiver_confirmed_bytes() {
+        let mut w = FileAckWindow::new(10_000, 2);
+        assert!(w.can_send(), "空窗口可发");
+        assert!(!w.note_confirm(10_000), "无在飞分片时确认不得凭空推进");
+        w.note_sent(4096);
+        w.note_sent(4096);
+        assert_eq!(w.in_flight(), 2);
+        assert!(!w.can_send(), "窗口满时不得再放分片");
+        // 只确认了半片（低于第一片结束偏移）⇒ 水位前进但一片都不能退休。
+        assert!(w.note_confirm(10_000 + 4095));
+        assert_eq!(w.in_flight(), 2, "未确认完整分片不得放行");
+        assert_eq!(w.confirmed_bytes(), 10_000 + 4095);
+        assert!(w.note_confirm(10_000 + 4096));
+        assert_eq!(w.in_flight(), 1, "第一片确认后只退休一片");
+        assert!(w.can_send(), "窗口腾出一格才允许下一片");
+        assert!(!w.note_confirm(10_000 + 100), "迟到/倒退的确认不得回退水位");
+        assert_eq!(w.confirmed_bytes(), 10_000 + 4096);
+        w.note_sent(100);
+        assert!(w.note_confirm(u64::MAX), "确认水位必须钳到已发送字节");
+        assert_eq!(w.in_flight(), 0);
+        assert_eq!(w.in_flight_bytes(), 0);
+        assert_eq!(w.confirmed_bytes(), 10_000 + 4096 + 4096 + 100);
+    }
+
+    /// **慢 BLE 链路 + 1MB+**：有限 tick 内完成；Low 队列/在飞永远 ≤ 窗口；
+    /// High 的 ACK/心跳永远先于排队分片被写循环取走。
+    ///
+    /// 仿真直接驱动生产 `FileAckWindow`：窗口只由接收端处理完分片后回的
+    /// `FileChunkAck(received)` 推进；本地"入队"从不被当成进展。接收端每片 3 tick
+    /// 才处理完（比发送端慢），旧实现会把数百片一次灌进队列并误把本地写出当进展；
+    /// 现在发送端必须在窗口满时停下等确认。
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn ble_flow_window_completes_slow_1mb_link_and_never_starves_control() {
+        use std::collections::VecDeque;
+        const FILE_BYTES: usize = 1_200_000; // > 1MB
+        const RECEIVER_TICKS: usize = 3;
+        let window_chunks = BLE_FILE_FLOW_WINDOW_CHUNKS;
+        assert!(FILE_BYTES > 1024 * 1024, "必须覆盖 1MB+ 的大文件");
+        let chunks: Vec<usize> = {
+            let mut v = vec![BLE_FILE_CHUNK; FILE_BYTES / BLE_FILE_CHUNK];
+            if FILE_BYTES % BLE_FILE_CHUNK != 0 {
+                v.push(FILE_BYTES % BLE_FILE_CHUNK);
+            }
+            v
+        };
+        enum Control {
+            Heartbeat(usize),
+            Ack(u64),
+        }
+        let mut win = FileAckWindow::new(0, window_chunks);
+        let mut next = 0usize;
+        let mut low_q: VecDeque<usize> = VecDeque::new();
+        let mut high_q: VecDeque<Control> = VecDeque::new();
+        let mut processing: Option<(usize, usize)> = None;
+        let mut received = 0u64;
+        let mut confirmed = 0u64;
+        let mut max_low_q = 0usize;
+        let mut max_in_flight = 0usize;
+        let mut high_preempted_low = 0usize;
+        let mut max_heartbeat_delay = 0usize;
+        let mut ticks = 0usize;
+        let mut next_heartbeat_tick = 5usize;
+        while confirmed < FILE_BYTES as u64 {
+            ticks += 1;
+            assert!(
+                ticks < 100_000,
+                "1MB+ 慢链路必须在有限 tick 内完成，实际 tick={ticks}"
+            );
+            // 只有窗口有空位才入队下一片（本地写出/入队不推进 confirmed）。
+            while win.can_send() && next < chunks.len() {
+                low_q.push_back(next);
+                win.note_sent(chunks[next]);
+                next += 1;
+            }
+            max_low_q = max_low_q.max(low_q.len());
+            max_in_flight = max_in_flight.max(win.in_flight());
+            if ticks == next_heartbeat_tick {
+                high_q.push_back(Control::Heartbeat(ticks));
+                next_heartbeat_tick += 17;
+            }
+            // 写循环：biased High > Low。High 有帧时绝不允许 Low 分片插队。
+            if let Some(ctrl) = high_q.pop_front() {
+                if !low_q.is_empty() {
+                    high_preempted_low += 1;
+                }
+                match ctrl {
+                    Control::Heartbeat(enqueued_tick) => {
+                        max_heartbeat_delay = max_heartbeat_delay.max(ticks - enqueued_tick);
+                    }
+                    Control::Ack(bytes) => {
+                        if bytes > confirmed {
+                            confirmed = bytes;
+                            assert!(win.note_confirm(bytes), "接收端确认必须推进窗口");
+                        }
+                    }
+                }
+                continue;
+            }
+            assert!(
+                high_q.is_empty(),
+                "High 非空却走到 Low 分支 = 控制帧被分片压住"
+            );
+            if processing.is_none() {
+                if let Some(idx) = low_q.pop_front() {
+                    processing = Some((idx, RECEIVER_TICKS));
+                }
+            }
+            if let Some((idx, remaining)) = processing.as_mut() {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    let done = *idx;
+                    processing = None;
+                    received += chunks[done] as u64;
+                    // 只有真正写入后才回确认（与 handle_file 的 write_chunk Ok 分支一致）。
+                    high_q.push_back(Control::Ack(received));
+                }
+            }
+        }
+        assert_eq!(confirmed, FILE_BYTES as u64);
+        assert_eq!(received, FILE_BYTES as u64);
+        assert_eq!(next, chunks.len(), "所有分片都必须发出");
+        assert_eq!(win.in_flight(), 0);
+        assert_eq!(win.confirmed_bytes(), FILE_BYTES as u64);
+        assert!(
+            max_low_q <= window_chunks,
+            "Low 队列最多只能压 {window_chunks} 片，实际 {max_low_q}"
+        );
+        assert!(
+            max_in_flight <= window_chunks,
+            "在飞分片最多 {window_chunks}，实际 {max_in_flight}"
+        );
+        assert!(high_preempted_low > 0, "必须观察到控制帧抢占排队分片");
+        assert!(
+            max_heartbeat_delay <= 1,
+            "High 心跳最多等前面一条 High 帧；不得排在 Low 分片后面（实际等待 {max_heartbeat_delay} tick）"
+        );
+        assert!(
+            ticks <= chunks.len() * (RECEIVER_TICKS + 2),
+            "慢接收端下总 tick 必须线性有限（{} > {}）",
+            ticks,
+            chunks.len() * (RECEIVER_TICKS + 2)
+        );
+    }
+
+    /// **断链/重试**：旧链路队列清空；新 attempt 从接收端已确认偏移续传（不是 0）；
+    /// 旧 attempt 分片与新 attempt 槽位同时存在时被 writer 过滤/接收端丢弃。
+    #[test]
+    fn ble_flow_disconnect_drops_old_queue_and_resumes_from_confirmed_offset() {
+        use crate::state::FileWireProgress;
+        use std::collections::VecDeque;
+        const FILE_BYTES: usize = 1024 * 1024 + 12_345;
+        let window_chunks = BLE_FILE_FLOW_WINDOW_CHUNKS;
+        let chunks: Vec<usize> = {
+            let mut v = vec![BLE_FILE_CHUNK; FILE_BYTES / BLE_FILE_CHUNK];
+            if FILE_BYTES % BLE_FILE_CHUNK != 0 {
+                v.push(FILE_BYTES % BLE_FILE_CHUNK);
+            }
+            v
+        };
+        let confirmed_chunks = 2usize;
+        let confirmed_offset: u64 = chunks[..confirmed_chunks].iter().map(|n| *n as u64).sum();
+
+        // attempt 1：窗口塞满 4 片；接收端只确认了前 2 片，链路就断了。
+        let mut win1 = FileAckWindow::new(0, window_chunks);
+        let mut old_low_q: VecDeque<usize> = VecDeque::new();
+        for (i, chunk) in chunks.iter().enumerate().take(window_chunks) {
+            old_low_q.push_back(i);
+            win1.note_sent(*chunk);
+        }
+        assert_eq!(win1.in_flight(), window_chunks);
+        assert!(!win1.can_send());
+        assert!(win1.note_confirm(confirmed_offset));
+        assert_eq!(win1.confirmed_bytes(), confirmed_offset);
+        let old_pending = old_low_q.len();
+        assert!(
+            old_pending >= window_chunks - 1,
+            "旧队列里必须还有未确认分片"
+        );
+        // 断链：旧队列与正在处理的片一起丢弃（不是带着旧片进新链路）。
+        old_low_q.clear();
+        assert!(old_low_q.is_empty());
+
+        // 新 attempt 的活跃流记录：旧 attempt 分片在 writer 与接收端都被判旧。
+        let old_entry = FileWireProgress {
+            at_ms: 0,
+            chunks: 0,
+            confirmed_bytes: confirmed_offset,
+            confirmed_at_ms: 1,
+            attempt: Some(1),
+        };
+        let new_entry = FileWireProgress {
+            attempt: Some(2),
+            confirmed_bytes: confirmed_offset,
+            confirmed_at_ms: 0,
+            ..old_entry
+        };
+        assert!(
+            !data_frame_stale_for_entry(Some(&old_entry), Some(1)),
+            "attempt 1 活跃时，同轮分片必须放行"
+        );
+        assert!(
+            data_frame_stale_for_entry(Some(&new_entry), Some(1)),
+            "attempt 2 活跃后，旧 attempt 分片必须在 writer 被丢弃 —— 不能顺着旧队列混进新链路"
+        );
+        assert!(
+            !super::frame_is_current(Some(1), 2),
+            "即使旧片漏到接收端，attempt 过滤也会把它判为陈旧"
+        );
+
+        // 续传起点 = 接收端已确认偏移（不是 0），新段序号从 0 重编。
+        let resume_from = win1.confirmed_bytes();
+        assert!(resume_from > 0, "不得从 0 重发");
+        assert_eq!(resume_from, confirmed_offset);
+        let resume_idx = confirmed_chunks;
+        let mut win2 = FileAckWindow::new(resume_from, window_chunks);
+        assert!(
+            !win2.note_confirm(confirmed_offset - 1),
+            "旧 attempt 的迟到确认不得回退/推进新窗口"
+        );
+
+        let mut next = resume_idx;
+        let mut low_q: VecDeque<usize> = VecDeque::new();
+        let mut processing: Option<(usize, usize)> = None;
+        let mut high_q: VecDeque<u64> = VecDeque::new();
+        let mut received = resume_from;
+        let mut delivered: Vec<(usize, u32)> = Vec::new();
+        let mut ticks = 0usize;
+        while win2.confirmed_bytes() < FILE_BYTES as u64 {
+            ticks += 1;
+            assert!(ticks < 100_000, "续传必须有限时间完成");
+            while win2.can_send() && next < chunks.len() {
+                low_q.push_back(next);
+                win2.note_sent(chunks[next]);
+                next += 1;
+            }
+            if let Some(bytes) = high_q.pop_front() {
+                if bytes > win2.confirmed_bytes() {
+                    win2.note_confirm(bytes);
+                }
+                continue;
+            }
+            if processing.is_none() {
+                if let Some(idx) = low_q.pop_front() {
+                    processing = Some((idx, 2));
+                }
+            }
+            if let Some((idx, remaining)) = processing.as_mut() {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    let done = *idx;
+                    processing = None;
+                    assert!(
+                        done >= resume_idx,
+                        "新 attempt 不得重发已确认前缀里的分片（idx={done} resume_idx={resume_idx}）"
+                    );
+                    delivered.push((done, 2));
+                    received += chunks[done] as u64;
+                    high_q.push_back(received);
+                }
+            }
+        }
+        assert_eq!(received, FILE_BYTES as u64);
+        assert_eq!(next, chunks.len());
+        assert!(
+            delivered.iter().all(|(_, attempt)| *attempt == 2),
+            "新链路上只能出现新 attempt 的分片"
+        );
+        assert_eq!(
+            delivered.first().map(|(idx, _)| *idx),
+            Some(resume_idx),
+            "新 attempt 必须从接收端确认的偏移续传"
+        );
+        assert_eq!(win2.in_flight(), 0);
+        assert_eq!(win2.confirmed_bytes(), FILE_BYTES as u64);
+    }
+
+    /// writer 的陈旧帧判据必须区分：同轮放行、旧轮丢弃、无活跃流丢弃、legacy 同轮放行。
+    #[test]
+    fn file_data_frames_from_old_attempt_or_finished_stream_are_stale() {
+        use crate::state::FileWireProgress;
+        let active = FileWireProgress {
+            at_ms: 0,
+            chunks: 0,
+            confirmed_bytes: 0,
+            confirmed_at_ms: 0,
+            attempt: Some(2),
+        };
+        assert!(!data_frame_stale_for_entry(Some(&active), Some(2)));
+        assert!(data_frame_stale_for_entry(Some(&active), Some(1)));
+        assert!(data_frame_stale_for_entry(Some(&active), None));
+        let legacy = FileWireProgress {
+            attempt: None,
+            ..active
+        };
+        assert!(
+            !data_frame_stale_for_entry(Some(&legacy), None),
+            "老对端同轮帧必须照常发送（升级不许把老端发死）"
+        );
+        assert!(data_frame_stale_for_entry(Some(&legacy), Some(1)));
+        assert!(
+            data_frame_stale_for_entry(None, Some(2)),
+            "流已收尾/没有活跃记录 ⇒ 残留分片必须被 writer 丢弃"
+        );
+        assert!(data_frame_stale_for_entry(None, None));
     }
 
     /// 大文件的发送期限必须随体积伸缩，**且按线上字节估**（2026-09-23 真机 600MB 复核）。
@@ -1056,7 +1398,10 @@ mod tests {
             receive_one_chunk(&mut r, seq as u32, &sealed);
         }
         let verdict = finish_verdict(&mut r);
-        assert_eq!(verdict.unwrap_err(), crate::error_codes::FILE_INTEGRITY_FAILED);
+        assert_eq!(
+            verdict.unwrap_err(),
+            crate::error_codes::FILE_INTEGRITY_FAILED
+        );
         let _ = std::fs::remove_file(&part_path);
     }
 
@@ -1681,7 +2026,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         // 一段 = 线上锁内的全部工作（解密 + 哈希 + 写）。
-        let run = |path: std::path::PathBuf, key: [u8; 32], sealed: Vec<u8>, lock: Option<&'static std::sync::Mutex<()>>, warm: bool| {
+        let run = |path: std::path::PathBuf,
+                   key: [u8; 32],
+                   sealed: Vec<u8>,
+                   lock: Option<&'static std::sync::Mutex<()>>,
+                   warm: bool| {
             let mut f = std::fs::File::create(&path).unwrap();
             let mut hasher = sha2::Sha256::new();
             let one = |f: &mut std::fs::File, hasher: &mut sha2::Sha256| {
@@ -2156,7 +2505,11 @@ mod tests {
         let r = receiver_holding("b1-bad", &bytes, bytes.len() as u64, &"f".repeat(64));
         let err = finish_receiver_into(&db, throwaway_logger(), "self-dev", "xfer-b1-bad", r)
             .expect_err("SHA 不符必须判失败，不许落盘");
-        assert_eq!(err, crate::error_codes::FILE_INTEGRITY_FAILED, "实得：{err}");
+        assert_eq!(
+            err,
+            crate::error_codes::FILE_INTEGRITY_FAILED,
+            "实得：{err}"
+        );
 
         let dbc = db.lock().unwrap();
         let rec = crate::content::store::get(&dbc, &cid, "dev-a", Direction::Receive)
@@ -2395,7 +2748,9 @@ mod tests {
             payload.len() as u64,
             &real_sha.to_uppercase(),
         );
-        assert!(finish_receiver_into(&db, throwaway_logger(), "self-dev", "t-upper", upper).is_ok());
+        assert!(
+            finish_receiver_into(&db, throwaway_logger(), "self-dev", "t-upper", upper).is_ok()
+        );
         assert_eq!(row("t-upper").0, "done");
     }
 
@@ -2786,7 +3141,8 @@ mod tests {
         let logger = capture_logger("clean");
 
         let r = receiver_holding("note-ok", &bytes, bytes.len() as u64, &cid);
-        finish_receiver_into(&db, &logger, "self-dev", "xfer-note-ok", r).expect("两张表都在，收尾应成功");
+        finish_receiver_into(&db, &logger, "self-dev", "xfer-note-ok", r)
+            .expect("两张表都在，收尾应成功");
         assert!(
             logger.snapshot(None).is_empty(),
             "正常路径不该留痕，实得 {:?}",
@@ -2806,7 +3162,11 @@ mod tests {
         let r = receiver_holding("note-size", &bytes, 256, &sha_hex(&bytes));
         let err = finish_receiver_into(&db, &logger, "self-dev", "xfer-note-size", r)
             .expect_err("字节数不符必须判失败");
-        assert_eq!(err, crate::error_codes::FILE_RECEIVE_INCOMPLETE, "实得：{err}");
+        assert_eq!(
+            err,
+            crate::error_codes::FILE_RECEIVE_INCOMPLETE,
+            "实得：{err}"
+        );
         let notes = file_error_notes(&logger);
         assert_eq!(notes.len(), 1, "实得 {notes:?}");
         assert!(
@@ -3443,7 +3803,12 @@ mod tests {
     #[test]
     fn a_retry_of_the_same_transfer_is_not_counted_against_the_quota() {
         assert_eq!(
-            inbound_quota_verdict(MAX_CONCURRENT_RECEIVES, MAX_INCOMING_TOTAL_BYTES, true, 1024),
+            inbound_quota_verdict(
+                MAX_CONCURRENT_RECEIVES,
+                MAX_INCOMING_TOTAL_BYTES,
+                true,
+                1024
+            ),
             Ok(())
         );
         // 但单文件上限是硬边界：换个 transfer_id 也不许拿超大字号的单。
@@ -3634,7 +3999,10 @@ mod tests {
         assert!(needs_send_snapshot(0), "刚刚写过的文件 = 活文件 ⇒ 快照");
         assert!(needs_send_snapshot(5_000), "5 秒前写过 ⇒ 快照");
         assert!(needs_send_snapshot(29_999), "阈值内 ⇒ 快照");
-        assert!(!needs_send_snapshot(30_000), "恰好到阈值 ⇒ 不算活文件（边界）");
+        assert!(
+            !needs_send_snapshot(30_000),
+            "恰好到阈值 ⇒ 不算活文件（边界）"
+        );
         assert!(!needs_send_snapshot(3_600_000), "一小时前的老文件 ⇒ 不快照");
         assert!(needs_send_snapshot(-1), "未来 mtime（时钟异常）⇒ 保守快照");
     }
@@ -3646,11 +4014,14 @@ mod tests {
         assert_eq!(clamp_resume_to_size(0, 1000), 0, "从头发送保持 0");
         assert_eq!(clamp_resume_to_size(500, 1000), 500, "合法偏移原样保留");
         assert_eq!(clamp_resume_to_size(1000, 1000), 1000, "恰好等于 size 合法");
-        assert_eq!(clamp_resume_to_size(262_144, 998), 0, "真机超界场景 ⇒ 整份重发");
+        assert_eq!(
+            clamp_resume_to_size(262_144, 998),
+            0,
+            "真机超界场景 ⇒ 整份重发"
+        );
         assert_eq!(clamp_resume_to_size(1001, 1000), 0, "超 1 字节也归零");
         assert_eq!(clamp_resume_to_size(50, 0), 0, "空文件 ⇒ 归零");
     }
-
 }
 
 #[cfg(test)]
@@ -3900,7 +4271,10 @@ mod send_complete_guard_tests {
         assert_eq!(root.entries.len(), 2, "根层只返回 root.txt 与 a 目录");
         let level = list_share_dir(tmp.path(), "a/b/c/d/e/f/g/h/i", 0);
         assert_eq!(level.entries.len(), 2);
-        assert!(level.entries.iter().any(|e| e.path.ends_with("visible.txt") && !e.is_dir));
+        assert!(level
+            .entries
+            .iter()
+            .any(|e| e.path.ends_with("visible.txt") && !e.is_dir));
         assert!(!level.truncated, "深层文件没有撞到旧全局上限");
     }
 
@@ -3910,15 +4284,22 @@ mod send_complete_guard_tests {
         use super::walk_share_dir;
         let old: crate::protocol::Message = serde_json::from_str(
             r#"{"type":"share_tree_request","request_id":"r","from":"a","to":"b"}"#,
-        ).unwrap();
-        assert!(matches!(old, crate::protocol::Message::ShareTreeRequest { path: None, .. }));
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            crate::protocol::Message::ShareTreeRequest { path: None, .. }
+        ));
 
         let tmp = tempfile::TempDir::new().unwrap();
         let deep = tmp.path().join("one/two/three");
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("visible.txt"), b"payload").unwrap();
         let tree = walk_share_dir(tmp.path());
-        assert!(tree.entries.iter().any(|e| e.path == "one/two/three/visible.txt"));
+        assert!(tree
+            .entries
+            .iter()
+            .any(|e| e.path == "one/two/three/visible.txt"));
 
         let handler = include_str!("transport/handle_share.rs");
         assert!(handler.contains("let legacy_tree = path.is_none();"));
@@ -3949,7 +4330,10 @@ mod send_complete_guard_tests {
         let archive = walk_share_archive(tmp.path());
         assert_eq!(archive.status, super::ShareWalkStatus::Complete);
         assert!(archive.entries.len() > SHARE_TREE_MAX_ENTRIES);
-        assert!(archive.entries.iter().any(|e| e.path == "a/b/c/d/e/f/g/h/i/visible.txt"));
+        assert!(archive
+            .entries
+            .iter()
+            .any(|e| e.path == "a/b/c/d/e/f/g/h/i/visible.txt"));
     }
 
     /// 截断必须留痕，而且只在真的截断时记。
@@ -3972,9 +4356,6 @@ mod send_complete_guard_tests {
             "截断必须带可检索码，否则用户在界面看到少了一半文件时无从解释"
         );
     }
-
-
-
 }
 
 /// 审计 P2 #25：`transfer_id` 来自对端，拼 `.part` 路径前必须消毒。
@@ -4103,10 +4484,7 @@ mod send_inflight_guard_tests {
             RetryVerdict::Cancelled,
             "取消不许被重试上限改写成失败（INV-P26 原样）"
         );
-        assert!(
-            !e.retryable,
-            "取消不进重试队列：否则一条真取消会被反复补发"
-        );
+        assert!(!e.retryable, "取消不进重试队列：否则一条真取消会被反复补发");
     }
 
     /// 终态契约没有回归 + 挡住时**必须能说出来**（判据⑩ 的锁死层原先是无声的）。
@@ -4115,8 +4493,10 @@ mod send_inflight_guard_tests {
         use crate::db;
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(db::SCHEMA).unwrap();
-        db::upsert_transfer(&conn, "t1", "peer-a", "t1.bin", 10, "send", "active", None, 0.4)
-            .unwrap();
+        db::upsert_transfer(
+            &conn, "t1", "peer-a", "t1.bin", 10, "send", "active", None, 0.4,
+        )
+        .unwrap();
         // 真取消：落 cancelled + 墓碑（这一格同时是"用户取消仍写 cancelled"的判据）
         db::finalize_file_failure(&conn, "t1", db::FileJobEnd::Cancelled).unwrap();
         let (status, tombstone): (String, i64) = conn
@@ -4126,11 +4506,16 @@ mod send_inflight_guard_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(status, "cancelled", "真取消必须落成 cancelled（不是 failed）");
+        assert_eq!(
+            status, "cancelled",
+            "真取消必须落成 cancelled（不是 failed）"
+        );
         assert_eq!(tombstone, 1, "取消必须写墓碑");
         // 晚到的成功 attempt：SQL 照旧挡住（不许放宽），但这次**有档位可读**
-        let late = db::upsert_transfer(&conn, "t1", "peer-a", "t1.bin", 10, "send", "done", None, 1.0)
-            .unwrap();
+        let late = db::upsert_transfer(
+            &conn, "t1", "peer-a", "t1.bin", 10, "send", "done", None, 1.0,
+        )
+        .unwrap();
         assert_eq!(
             late,
             db::TransferUpsert::BlockedByTombstone {
@@ -4139,13 +4524,29 @@ mod send_inflight_guard_tests {
             "★ 晚到的 done 必须被挡住，且被挡这件事必须是一个可读的档位（旧实现是无声 Ok）"
         );
         let refusal = late.refusal().expect("拒绝必须有原因文本");
-        assert!(refusal.contains("cancel_terminal=1"), "原因里要写清是谁挡的：{refusal}");
-        assert!(refusal.contains("current=cancelled"), "原因里要写当前状态：{refusal}");
+        assert!(
+            refusal.contains("cancel_terminal=1"),
+            "原因里要写清是谁挡的：{refusal}"
+        );
+        assert!(
+            refusal.contains("current=cancelled"),
+            "原因里要写当前状态：{refusal}"
+        );
         // 幂等重复写不算拒绝（否则每次进度 tick 都会报一条假警告）
         assert_eq!(
-            db::upsert_transfer(&conn, "t1", "peer-a", "t1.bin", 10, "send", "cancelled", None, 1.0)
-                .unwrap()
-                .refusal(),
+            db::upsert_transfer(
+                &conn,
+                "t1",
+                "peer-a",
+                "t1.bin",
+                10,
+                "send",
+                "cancelled",
+                None,
+                1.0
+            )
+            .unwrap()
+            .refusal(),
             None,
             "同一状态重写 = 幂等，不许留 Warn"
         );
@@ -4162,11 +4563,12 @@ mod send_inflight_guard_tests {
                 .join("\n")
         };
         let read = |rel: &str| {
-            strip(&std::fs::read_to_string(format!(
-                "{}/src/{rel}",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .unwrap_or_else(|e| panic!("读不到 {rel}：{e}（搬家了就要同批改这条判据，别让它空转）")))
+            strip(
+                &std::fs::read_to_string(format!("{}/src/{rel}", env!("CARGO_MANIFEST_DIR")))
+                    .unwrap_or_else(|e| {
+                        panic!("读不到 {rel}：{e}（搬家了就要同批改这条判据，别让它空转）")
+                    }),
+            )
         };
         let cmds = read("commands/files.rs");
         let share = read("network/transport/handle_share.rs");
@@ -4194,16 +4596,28 @@ mod send_inflight_guard_tests {
             3,
             "生产里的登记点应当只有那三家（多了就是有人绕过闸抄了一份）"
         );
-        for (name, src) in [("send.rs", &send), ("relay_push.rs", &relay), ("群投递", &group)] {
+        for (name, src) in [
+            ("send.rs", &send),
+            ("relay_push.rs", &relay),
+            ("群投递", &group),
+        ] {
             assert_eq!(
                 src.matches("CancelSlotInstall::AlreadyInFlight").count(),
                 1,
                 "{name} 必须显式处理撞键（不许退回\"顶掉别人\"那一族）"
             );
         }
-        // 六个取消臂各自的阶段名：一个不多一个不少，且不留下任何匿名取消
+        // 八个取消臂各自的阶段名：一个不多一个不少，且不留下任何匿名取消
+        // （window / window-drain 是 BLE 有界窗口与 EOF 排空等待里新增的两个观测点）
         for stage in [
-            "hash", "offer-wait", "chunk", "backpressure", "done-send", "ack-wait",
+            "hash",
+            "offer-wait",
+            "window",
+            "chunk",
+            "backpressure",
+            "window-drain",
+            "done-send",
+            "ack-wait",
         ] {
             assert_eq!(
                 send.matches(&format!("cancelled_at(\"{stage}\"")).count(),
@@ -4213,8 +4627,8 @@ mod send_inflight_guard_tests {
         }
         assert_eq!(
             send.matches("cancelled_at(").count(),
-            6,
-            "取消臂总数必须是 6（分母现数，别手抄）"
+            8,
+            "取消臂总数必须是 8（分母现数，别手抄）"
         );
         assert_eq!(
             send.matches("SendFileError::cancelled(\"").count(),

@@ -99,6 +99,22 @@ async fn writer_loop(
         };
         match msg {
             Some(msg) => {
+                // 陈旧 1:1 文件帧（旧 attempt / 发送流已收尾）在**进入链路之前**丢弃：
+                // 它们可能还排在旧 Low 队列里（断链重试、换 attempt、或发送任务已结束）。
+                // 判据读当前活跃流记录（file_wire_progress.attempt）；群文件/中继帧原样通过。
+                // 放在写成功记账之前，所以陈旧片也不会污染进度/停滞证据。
+                if crate::network::file::file_data_frame_is_stale(&state, &msg, &peer_id) {
+                    if crate::logging::log_throttled("stale_file_frame_dropped", 5_000) {
+                        state.logger.info(
+                            "file",
+                            format!(
+                                "丢弃陈旧文件帧（旧 attempt 或发送流已结束）peer={peer_id} type={}",
+                                msg.wire_kind()
+                            ),
+                        );
+                    }
+                    continue;
+                }
                 // ⚠️ **写必须可被打断**（D8-4）：对端不读时发送缓冲满，`write_all` 会长时间
                 // 阻塞；而 shutdown/cancel 只有在回到循环顶部才会被轮询 ⇒ 退出流程与
                 // watchdog 的"精确拆链路"在写阻塞场景下都会失效（STOP_TASK_TIMEOUT 兜底
@@ -269,10 +285,9 @@ async fn reader_loop(
                 // 日志里只有一行「掉线（链路断开）」，分不清是对端关了写侧、本地 read 出错、
                 // 还是被上面的 shutdown/cancel 分支打断（那两条也是静默 break）。
                 // 没有这一行，只能靠猜去动传输层 —— 而这一层猜错的代价是丢块/乱序。
-                state.logger.info(
-                    "link",
-                    format!("读循环结束 peer={peer_id} err={e:?}"),
-                );
+                state
+                    .logger
+                    .info("link", format!("读循环结束 peer={peer_id} err={e:?}"));
                 break;
             }
         }
@@ -664,10 +679,21 @@ mod file_service_tests {
             "3 个 job 要全部跑完（串行 FIFO）",
         )
         .await;
-        assert_eq!(peak.load(Ordering::SeqCst), 1, "同一对端同一时刻只许一个文件服务在飞");
-        assert_eq!(*order.lock().unwrap_or_else(|e| e.into_inner()), ["a", "b", "c"], "必须严格 FIFO，且不重排");
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "同一对端同一时刻只许一个文件服务在飞"
+        );
+        assert_eq!(
+            *order.lock().unwrap_or_else(|e| e.into_inner()),
+            ["a", "b", "c"],
+            "必须严格 FIFO，且不重排"
+        );
         // 同一对端再起第二任 worker 必须被拒（不许并行两份队列）
-        assert!(fs.start_worker("dev-a", |_| async {}).is_none(), "已有 worker 时不得再起一份");
+        assert!(
+            fs.start_worker("dev-a", |_| async {}).is_none(),
+            "已有 worker 时不得再起一份"
+        );
     }
 
     /// ② 同 cid 合并；不同 cid、不同对端**不许**合并。
@@ -675,9 +701,21 @@ mod file_service_tests {
     async fn merges_only_the_same_cid_of_the_same_peer() {
         let fs = FileService::new(8);
         assert_eq!(fs.submit(job("x", "dev-a", "t1")), ServeTicket::Accepted);
-        assert_eq!(fs.submit(job("x", "dev-a", "t2")), ServeTicket::Merged, "同 cid 重复请求要合并");
-        assert_eq!(fs.submit(job("y", "dev-a", "t3")), ServeTicket::Accepted, "不同 cid 不许被合并掉");
-        assert_eq!(fs.submit(job("x", "dev-b", "t4")), ServeTicket::Accepted, "不同对端不许互相吞");
+        assert_eq!(
+            fs.submit(job("x", "dev-a", "t2")),
+            ServeTicket::Merged,
+            "同 cid 重复请求要合并"
+        );
+        assert_eq!(
+            fs.submit(job("y", "dev-a", "t3")),
+            ServeTicket::Accepted,
+            "不同 cid 不许被合并掉"
+        );
+        assert_eq!(
+            fs.submit(job("x", "dev-b", "t4")),
+            ServeTicket::Accepted,
+            "不同对端不许互相吞"
+        );
         assert_eq!(fs.queued_len("dev-a"), 2);
         assert_eq!(fs.queued_len("dev-b"), 1);
     }
@@ -688,8 +726,16 @@ mod file_service_tests {
         let fs = FileService::new(2);
         assert_eq!(fs.submit(job("c1", "dev-a", "t1")), ServeTicket::Accepted);
         assert_eq!(fs.submit(job("c2", "dev-a", "t2")), ServeTicket::Accepted);
-        assert_eq!(fs.submit(job("c3", "dev-a", "t3")), ServeTicket::RejectedFull, "超容量必须显式拒绝");
-        assert_eq!(fs.queued_len("dev-a"), 2, "被拒的那条不许偷偷进队列（有界性）");
+        assert_eq!(
+            fs.submit(job("c3", "dev-a", "t3")),
+            ServeTicket::RejectedFull,
+            "超容量必须显式拒绝"
+        );
+        assert_eq!(
+            fs.queued_len("dev-a"),
+            2,
+            "被拒的那条不许偷偷进队列（有界性）"
+        );
 
         let done = Arc::new(AtomicUsize::new(0));
         let d2 = done.clone();
@@ -702,8 +748,17 @@ mod file_service_tests {
         })
         .expect("worker 应起来");
         // 消化掉至少一个 ⇒ 容量恢复 ⇒ 同一条 cid 后来还能重新排队（"队列满丢单"必须有可验证的重投路径）
-        wait_until(move || done.load(Ordering::SeqCst) >= 1, 2_000, "worker 要消费掉一个 job").await;
-        assert_eq!(fs.submit(job("c3", "dev-a", "t3")), ServeTicket::Accepted, "容量恢复后必须能再入队");
+        wait_until(
+            move || done.load(Ordering::SeqCst) >= 1,
+            2_000,
+            "worker 要消费掉一个 job",
+        )
+        .await;
+        assert_eq!(
+            fs.submit(job("c3", "dev-a", "t3")),
+            ServeTicket::Accepted,
+            "容量恢复后必须能再入队"
+        );
     }
 
     /// ④ 断线 / 快速重连：旧 worker 的清理不许动新 worker 的登记（不污染新会话）。
@@ -711,11 +766,16 @@ mod file_service_tests {
     async fn a_retiring_old_worker_does_not_kick_the_new_one() {
         let fs = FileService::new(4);
         let g1 = fs
-            .start_worker("dev-a", |_| async { tokio::time::sleep(std::time::Duration::from_millis(50)).await })
+            .start_worker("dev-a", |_| async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await
+            })
             .expect("第一任 worker");
         // 模拟"这代 worker 退出"的清理（生产里由 Drop guard 做）：只允许摘自己那一代
         fs.unregister_worker("dev-a", g1 + 999);
-        assert!(fs.has_worker("dev-a"), "别的代号的清理不许把现役 worker 摘掉");
+        assert!(
+            fs.has_worker("dev-a"),
+            "别的代号的清理不许把现役 worker 摘掉"
+        );
         fs.unregister_worker("dev-a", g1);
         assert!(!fs.has_worker("dev-a"), "自己那一代的清理必须生效");
     }
@@ -725,14 +785,23 @@ mod file_service_tests {
     async fn worker_exits_and_unregisters_after_shutdown_and_panic() {
         let fs = FileService::new(4);
         // (a) 正常关停：submit 不再被接受，注册被摘
-        let g = fs
-            .start_worker("dev-a", |_| async {})
-            .expect("worker 起来");
+        let g = fs.start_worker("dev-a", |_| async {}).expect("worker 起来");
         assert!(fs.has_worker("dev-a"));
         fs.close_peer("dev-a");
-        wait_until({ let fs = fs.clone(); move || !fs.has_worker("dev-a") }, 2_000, "关停后必须摘除注册")
-            .await;
-        assert_eq!(fs.submit(job("z", "dev-a", "tz")), ServeTicket::Accepted, "关闭后应能重建队列（下一次请求另起 worker）");
+        wait_until(
+            {
+                let fs = fs.clone();
+                move || !fs.has_worker("dev-a")
+            },
+            2_000,
+            "关停后必须摘除注册",
+        )
+        .await;
+        assert_eq!(
+            fs.submit(job("z", "dev-a", "tz")),
+            ServeTicket::Accepted,
+            "关闭后应能重建队列（下一次请求另起 worker）"
+        );
         let _ = g;
 
         // (b) 执行器 panic：guard 必须在 unwind 时摘掉登记，不能留永久占位
@@ -741,7 +810,10 @@ mod file_service_tests {
         fs2.start_worker("dev-b", |_| async { panic!("模拟任务内 panic") })
             .expect("worker 起来");
         wait_until(
-            { let fs2 = fs2.clone(); move || !fs2.has_worker("dev-b") },
+            {
+                let fs2 = fs2.clone();
+                move || !fs2.has_worker("dev-b")
+            },
             2_000,
             "panic 之后注册必须被清掉（否则该对端永远不会再被服务）",
         )
@@ -756,29 +828,55 @@ mod file_service_tests {
         let s2 = seen.clone();
         fs.start_worker("dev-a", move |j: FileServeJob| {
             let s2 = s2.clone();
-            async move { s2.lock().unwrap_or_else(|e| e.into_inner()).push((j.cid, j.transfer_id)) }
+            async move {
+                s2.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((j.cid, j.transfer_id))
+            }
         })
         .expect("worker");
-        assert_eq!(fs.submit(job("c1", "dev-a", "tid-1")), ServeTicket::Accepted);
-        assert_eq!(fs.submit(job("c1", "dev-a", "tid-1")), ServeTicket::Merged, "同 cid 同 tid 的重复帧要合并");
-        assert_eq!(fs.submit(job("c2", "dev-a", "tid-2")), ServeTicket::Accepted);
+        assert_eq!(
+            fs.submit(job("c1", "dev-a", "tid-1")),
+            ServeTicket::Accepted
+        );
+        assert_eq!(
+            fs.submit(job("c1", "dev-a", "tid-1")),
+            ServeTicket::Merged,
+            "同 cid 同 tid 的重复帧要合并"
+        );
+        assert_eq!(
+            fs.submit(job("c2", "dev-a", "tid-2")),
+            ServeTicket::Accepted
+        );
         wait_until(
-            { let s3 = seen.clone(); move || s3.lock().unwrap_or_else(|e| e.into_inner()).len() == 2 },
+            {
+                let s3 = seen.clone();
+                move || s3.lock().unwrap_or_else(|e| e.into_inner()).len() == 2
+            },
             2_000,
             "两条都要被执行",
         )
         .await;
         assert_eq!(
             *seen.lock().unwrap_or_else(|e| e.into_inner()),
-            vec![("c1".to_string(), "tid-1".to_string()), ("c2".to_string(), "tid-2".to_string())],
+            vec![
+                ("c1".to_string(), "tid-1".to_string()),
+                ("c2".to_string(), "tid-2".to_string())
+            ],
             "cid 与 transfer_id 必须成对传递 —— 配错就是应答错到别的单上"
         );
         wait_until(
-            { let fs = fs.clone(); move || fs.queued_len("dev-a") == 0 },
+            {
+                let fs = fs.clone();
+                move || fs.queued_len("dev-a") == 0
+            },
             2_000,
             "两条跑完后队列要清空（cid 不许被永久拉黑）",
         )
         .await;
-        assert_eq!(fs.submit(job("c1", "dev-a", "tid-9")), ServeTicket::Accepted);
+        assert_eq!(
+            fs.submit(job("c1", "dev-a", "tid-9")),
+            ServeTicket::Accepted
+        );
     }
 }

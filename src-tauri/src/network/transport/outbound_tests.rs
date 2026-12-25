@@ -324,4 +324,51 @@
         );
     }
 
+    /// 新需求（Bluetooth-only 不再抑制中继）：relay 与 BLE 并存时，真实发送顺序必须先
+    /// Relay（即使 BLE 先插入）；消息确实落在 Relay 的 High 通道而不是 BLE，但 BLE 链路
+    /// 仍保留在 failover 列表里（不拆、不丢）。消息 `try_send` 与文件 `resolve_stream_link`
+    /// 共用同一个 `route_order`，所以这一条同时钉住两条真实发送路径的选路。
+    #[tokio::test]
+    async fn route_order_plus_send_prefers_healthy_relay_over_bluetooth() {
+        let ble_ep = MeshEndpoint::Ble(crate::mesh::BleEndpoint::new("node-1"));
+        let (ble, mut ble_h, _ble_n) = make_link_endpoint(ble_ep.clone(), PathKind::Bluetooth);
+        let (relay, mut relay_h, _relay_n) = make_link("203.0.113.9:443", PathKind::Relay);
+        // 故意把 BLE 放在下标 0：旧的“按插入顺序”会把消息黏在 BLE 上。
+        let links = vec![ble, relay];
+        let conns = vec![
+            mesh_conn_endpoint("peer", ble_ep, Some(1_000), PathKind::Bluetooth),
+            mesh_conn("peer", "203.0.113.9:443", Some(1_000), PathKind::Relay),
+        ];
+        let order = route_order(&links, "peer", &conns, 1_000, 15_000, 3);
+        assert_eq!(order[0], 1, "relay 健康时必须排在 BLE 前（不论插入顺序）");
+        assert_eq!(order.len(), 2, "BLE 链路不许被拆/丢，保留做 failover");
+        assert!(order.contains(&0));
+
+        let senders: Vec<(
+            mpsc::Sender<Message>,
+            mpsc::Sender<Message>,
+            mpsc::Sender<Message>,
+        )> = links
+            .iter()
+            .map(|l| (l.high.clone(), l.normal.clone(), l.low.clone()))
+            .collect();
+        assert!(send_over_order(
+            &senders,
+            &order,
+            &msg("relay-vs-ble"),
+            crate::network::dispatch::MessagePriority::High,
+        )
+        .await
+        .is_ok());
+        assert!(
+            matches!(relay_h.try_recv(), Ok(Message::Heartbeat { .. })),
+            "relay 已建立时发送必须落在 Relay 通道"
+        );
+        assert!(
+            ble_h.try_recv().is_err(),
+            "同时有健康 Relay 时不得仍把消息投给 BLE"
+        );
+    }
+
+
     // ---- Hello 握手身份认证（P0 安全修复回归）----

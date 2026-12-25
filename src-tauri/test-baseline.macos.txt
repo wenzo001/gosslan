@@ -1217,6 +1217,7 @@ network::dispatch::tests::ack_is_high_priority
 network::dispatch::tests::ble_yield_fragments_allows_preemption
 network::dispatch::tests::chat_message_is_normal_priority
 network::dispatch::tests::file_cancel_outranks_the_chunk_stream_it_stops
+network::dispatch::tests::file_chunk_ack_and_heartbeat_preempt_queued_chunks
 network::dispatch::tests::file_chunk_is_low_priority
 network::dispatch::tests::file_offer_is_normal_priority
 network::dispatch::tests::group_state_v2_is_normal_control_like_group_key
@@ -1278,6 +1279,9 @@ network::file::tests::ack_writer_note_fires_only_for_the_complete_ack_frame
 network::file::tests::active_pull_part_sweep_keeps_even_when_old
 network::file::tests::all_recipients_share_one_session_key
 network::file::tests::ble_file_chunk_actually_fits_the_ble_fragment_layer
+network::file::tests::ble_flow_disconnect_drops_old_queue_and_resumes_from_confirmed_offset
+network::file::tests::ble_flow_window_completes_slow_1mb_link_and_never_starves_control
+network::file::tests::ble_flow_window_is_enabled_only_for_bluetooth_with_confirmed_peer
 network::file::tests::ble_only_link_must_not_start_a_hopeless_large_file
 network::file::tests::case_insensitive_and_multidot_and_chinese
 network::file::tests::chunk_length_may_fill_declared_size_but_must_not_exceed_it
@@ -1295,8 +1299,10 @@ network::file::tests::empty_file_sha256_matches_known_value
 network::file::tests::every_declared_ledger_stage_has_a_real_call_site
 network::file::tests::every_inbound_entry_goes_through_the_admission_gate
 network::file::tests::fail_receive_stays_silent_for_unknown_and_mismatched_transfer
+network::file::tests::file_ack_window_only_advances_on_receiver_confirmed_bytes
 network::file::tests::file_cancel_keys_are_scoped_per_recipient
 network::file::tests::file_chunk_encrypt_roundtrip
+network::file::tests::file_data_frames_from_old_attempt_or_finished_stream_are_stale
 network::file::tests::file_offer_sealed_key_roundtrip
 network::file::tests::fresh_pull_part_sweep_keeps_even_when_terminal
 network::file::tests::full_transfer_lifecycle_still_completes
@@ -1468,14 +1474,22 @@ network::transport::outbox_reachability_tests::discovery_online_counts_as_reacha
 network::transport::outbox_reachability_tests::online_window_comes_from_the_discovery_timeout
 network::transport::relay_wiring_tests::cap_counts_existing_relay_circuits
 network::transport::relay_wiring_tests::epoch_day_is_day_granular
+network::transport::relay_wiring_tests::existing_relay_and_inflight_peers_are_not_reselected
+network::transport::relay_wiring_tests::healthy_established_relay_circuits_are_not_rotated
 network::transport::relay_wiring_tests::in_flight_peers_are_skipped_not_just_counted
 network::transport::relay_wiring_tests::inflight_guard_removes_the_peer_on_drop
 network::transport::relay_wiring_tests::negotiate_times_out_when_peer_never_speaks
 network::transport::relay_wiring_tests::negotiation_fails_closed_when_identity_does_not_match
+network::transport::relay_wiring_tests::overloaded_phase_group_rotates_without_exceeding_cap_eight
 network::transport::relay_wiring_tests::picks_only_friends_without_any_link
 network::transport::relay_wiring_tests::pre_pairing_writes_stay_far_below_the_pending_cap
+network::transport::relay_wiring_tests::relay_link_roles_only_fast_direct_suppresses_relay_and_never_counts_bluetooth
+network::transport::relay_wiring_tests::relay_pair_phase_is_symmetric_and_wall_clock_based
 network::transport::relay_wiring_tests::relay_window_covers_round_period
+network::transport::relay_wiring_tests::sixteen_eligible_candidates_all_get_a_turn_under_cap_eight
 network::transport::relay_wiring_tests::two_peers_negotiate_and_exchange_frames_through_the_pipe
+network::transport::relay_wiring_tests::two_sides_with_many_peers_and_different_orders_eventually_overlap
+network::transport::relay_wiring_tests::unbound_or_empty_key_friends_are_not_relay_candidates
 network::transport::session_v2::tests::confirmed_session_binds_both_hellos_and_rejects_replay_reflection_and_plaintext
 network::transport::share_path_tests::shared_path_resolution_refuses_escapes_and_falls_back_to_nothing
 network::transport::tests::accept_binds_encryption_key_but_defers_unverified_anchor
@@ -1607,6 +1621,7 @@ network::transport::tests::retry_is_allowed_only_for_frames_this_device_should_c
 network::transport::tests::route_order_empty_when_no_links
 network::transport::tests::route_order_keeps_all_links_when_none_healthy
 network::transport::tests::route_order_plus_send_delivers_on_healthy_link_after_lan_degraded
+network::transport::tests::route_order_plus_send_prefers_healthy_relay_over_bluetooth
 network::transport::tests::route_order_prefers_lan_over_routed_regardless_of_insertion
 network::transport::tests::route_order_single_link_is_unchanged
 network::transport::tests::route_order_skips_unhealthy_lan_when_routed_is_healthy
@@ -1696,6 +1711,7 @@ protocol::tests::envelope_encrypted_flag_roundtrip
 protocol::tests::every_dm_gated_kind_is_advertised_by_us
 protocol::tests::every_gated_kind_is_advertised_by_us
 protocol::tests::file_cancel_frame_is_advertised_distinct_and_round_trips
+protocol::tests::file_chunk_ack_frame_is_advertised_distinct_and_round_trips
 protocol::tests::file_epoch_feature_is_advertised
 protocol::tests::file_frame_attempt_field_is_wire_compatible_both_ways
 protocol::tests::friend_request_envelope_encrypt_sign_decrypt_and_target_integrity
@@ -1865,6 +1881,7 @@ tests::ble_connect_cheap_path_requires_an_existing_connection
 tests::ble_dial_is_deduplicated_and_disconnects_on_failure
 tests::ble_failure_states_carry_named_codes
 tests::ble_file_transfer_respects_link_limits
+tests::ble_flow_control_is_wired_to_window_receiver_ack_and_stale_filter
 tests::ble_handshake_skips_leading_frames_without_processing_them
 tests::ble_link_has_a_designated_dialer
 tests::ble_start_does_not_block_on_the_peripheral_state_wait

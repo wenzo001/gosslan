@@ -45,6 +45,21 @@ const RELAY_NEGOTIATE_TIMEOUT_SECS: u64 = 10;
 /// 可以是 29。全开既不必要（聊天与群消息本来就靠 Gossip 洪泛跨跳送达，**一条电路进网即可
 /// 触达全网**）也不经济。超出的好友走既有的多跳路径。
 const MAX_RELAY_CIRCUITS: usize = 8;
+/// 会合相位槽数：每个候选按稳定的 pair 哈希落在一个相位，同一时刻只有一个相位“到期”。
+///
+/// 每个相位窗口的长度 = [`RELAY_NEGOTIATE_TIMEOUT_SECS`]（10s，一次登记在服务器上的
+/// 停留时长）：窗口内任一端拨出的一次会合，登记都能覆盖到窗口起始附近另一端拨出的
+/// 尝试（两端 tick 都是 2s，最多相差一个 tick）。完整轮转周期 = 4 × 10s = 40s。
+///
+/// 为什么不是“每 tick 取 DB 前 8 个再轮换”：DB 顺序两端不同，且两端本地轮次游标/起跑
+/// 时间不同 ⇒ 两边可能长期各拨各的一半（相位锁死）。用 pair 派生的绝对相位后，**同一对
+/// 好友在两端落在同一个 wall-clock 窗口**，不依赖本地顺序或历史。
+const RELAY_PHASE_SLOTS: u64 = 4;
+/// 一个相位窗口的毫秒数（= 协商登记窗口）。到达下一个窗口时上一窗口的拨号已到 10s 超时。
+const RELAY_PHASE_WINDOW_MS: i64 = (RELAY_NEGOTIATE_TIMEOUT_SECS as i64) * 1000;
+/// 一个完整轮转的毫秒数（测试用它表达“确定性上界”；不要在测试里另算一份）。
+#[cfg(test)]
+const RELAY_PHASE_CYCLE_MS: i64 = RELAY_PHASE_WINDOW_MS * RELAY_PHASE_SLOTS as i64;
 
 /// 一次"经服务器"的拨号所需信息。`None` = 直连，此时 `connect_to_peer` 行为与今天逐字节一致。
 pub struct RelayDial {
@@ -86,13 +101,16 @@ pub fn relay_epoch_day(now_ms: i64) -> u64 {
 
 /// 挑出这一轮该建中继电路的好友。三条排除规则都是**判据**，不是偏好：
 ///
-/// - `connected`：已有任意链路（LAN / 手动跨网段 / 别的电路）⇒ 不必绕公网。
+/// - `connected`：已有**健康高速直连**（LAN / 已配置 Routed TCP / 已建立 Relay）⇒ 不必绕公网。
 ///   这条是"局域网能连上时中转自然闲置"在**建立侧**的保证；选路侧另有 `pick_link` 的
 ///   LAN 恒优先兜着（`mesh/selection.rs`）。两边都成立才叫"闲置"。
+///   ⚠️ **只有 Bluetooth 链路时不算“已有链路”**：BLE 带宽低一个量级，peer 仍必须进 relay
+///   候选并主动拨中继；而且拨中继绝不拆 BLE（允许 BLE 与 relay 并存，见 `relay_link_roles`）。
 /// - `via_relay`：已在本服务器上有电路 **或正在拨号** ⇒ 不重复开，且计入上限
 ///   （只计数不跳过会让同一个对端每轮都被重新选中，把配额耗在重复拨号上）。
-/// - 没有绑定 Ed25519 公钥的好友根本不进候选（见 `db::list_bound_friend_identities`）：
-///   不给陌生人走公网是 ADR-0020 D4 —— 今天"TOFU 未验证也能拿链路"在局域网可接受，公网不可。
+/// - 没有绑定 Ed25519 公钥的好友根本不进候选（见 `db::list_bound_friend_identities`）；
+///   这里再兜一层空公钥，防止脏行绕过。不给陌生人走公网是 ADR-0020 D4 —— 今天
+///   "TOFU 未验证也能拿链路"在局域网可接受，公网不可。
 pub fn pick_relay_targets(
     identities: &[(String, String)],
     my_id: &str,
@@ -102,7 +120,7 @@ pub fn pick_relay_targets(
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (id, pk) in identities {
-        if id == my_id || connected.contains(id) || held.contains(id) {
+        if id == my_id || pk.is_empty() || connected.contains(id) || held.contains(id) {
             continue;
         }
         // 已有电路/在途也算进配额：本函数只决定"本轮还想新增几条"。
@@ -114,26 +132,180 @@ pub fn pick_relay_targets(
     out
 }
 
-/// 当前链路快照：谁已有链路、谁已有到 `server` 的中继电路。
+/// 两端必须算出同一个相位：只依赖**无序 pair** 的 device_id，不依赖本机是 A 还是 B、
+/// 也不依赖好友表顺序。FNV-1a 之后做一轮 splitmix64 finalizer —— FNV 低位对末字符
+/// 敏感（device_id 常以连续数字结尾），不搅匀会出现相位全部挤在少数槽。
+fn relay_pair_hash(a: &str, b: &str) -> u64 {
+    let (x, y) = if a <= b { (a, b) } else { (b, a) };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in x.bytes().chain(std::iter::once(0)).chain(y.bytes()) {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// 某一对好友的稳定相位（`0..RELAY_PHASE_SLOTS`）。
+fn relay_pair_phase(a: &str, b: &str) -> u64 {
+    relay_pair_hash(a, b) % RELAY_PHASE_SLOTS
+}
+
+/// 当前 wall-clock 落在哪个相位窗口。用 `now_ms` 的绝对时间，不用任务启动后的
+/// 本地 tick 计数 ⇒ 两端起跑时间不同也落在同一相位/窗口（误差 ≤ 一个 tick）。
+fn relay_due_phase(now_ms: i64) -> u64 {
+    if now_ms <= 0 {
+        0
+    } else {
+        ((now_ms / RELAY_PHASE_WINDOW_MS) as u64) % RELAY_PHASE_SLOTS
+    }
+}
+
+/// 每个候选跨 tick 保留的尝试账本。只由会合任务持有，不落盘、不参与身份/密码学。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RelayAttempt {
+    /// 已交给拨号任务的次数（失败/超时同样计入）。数值越小越先被选中。
+    attempts: u32,
+    /// 上一次开始拨号的 wall-clock ms（0 = 从未）。同 attempts 时最久没试的优先。
+    last_attempt_ms: i64,
+}
+
+/// 候选调度器（纯逻辑，输入显式；单测不需要 socket / AppState）。
+#[derive(Debug, Default)]
+struct RelaySchedule {
+    attempts: HashMap<String, RelayAttempt>,
+}
+
+impl RelaySchedule {
+    /// 选出这个 tick 要拨的目标，并登记本轮的尝试。
+    ///
+    /// 规则（全部确定性）：
+    /// 1. 清洗：只保留仍在 bound friends 表里的 peer 的账本（好友删除/解绑后不残留）。
+    /// 2. 相位：`pair_hash(my_id, peer_id) % RELAY_PHASE_SLOTS == relay_due_phase(now_ms)`
+    ///    的 peer 才在本次 tick 到期。pair_hash 对两端对称 ⇒ 同一对好友在两端同一
+    ///    wall-clock 窗口到期，与好友表顺序、本机是发起方还是接收方无关。
+    /// 3. 到期组内按 `(attempts, last_attempt_ms, pair_hash, peer_id)` 升序：从没试过的
+    ///    优先，其次最久没试的；**失败/超时的 peer 因为 attempts 增加会自动让位**。
+    ///    cap 仍由 `pick_relay_targets` 统一裁决：held（已建电路+在途）先占配额，只补空位；
+    ///    到期组超过空位时本轮取不完的，下个周期 attempts 更小/更久没试者优先。
+    /// 4. 选中即记账（attempts+1、last_attempt_ms=now），即使拨号马上失败/超时，也在
+    ///    下一轮让位；已建电路/在途的 peer 由 connected/held 排除，健康电路不会被“轮换”。
+    ///
+    /// 不在到期组时不选（不做空闲填充）：保持两端选择集合一致；同一相位窗口内两端的
+    /// 尝试最多相差一个 tick，而窗口长度等于 10s 登记时长 ⇒ 两端登记窗口重叠。
+    pub fn pick_targets(
+        &mut self,
+        identities: &[(String, String)],
+        my_id: &str,
+        connected: &HashSet<String>,
+        held: &HashSet<String>,
+        cap: usize,
+        now_ms: i64,
+    ) -> Vec<(String, String)> {
+        let bound: HashSet<&str> = identities.iter().map(|(id, _)| id.as_str()).collect();
+        self.attempts.retain(|id, _| bound.contains(id.as_str()));
+
+        let due_phase = relay_due_phase(now_ms);
+        let mut due: Vec<(String, String)> = identities
+            .iter()
+            .filter(|(id, _)| relay_pair_phase(my_id, id) == due_phase)
+            .cloned()
+            .collect();
+        due.sort_by(|(a_id, _), (b_id, _)| {
+            let a = self.attempts.get(a_id).copied().unwrap_or_default();
+            let b = self.attempts.get(b_id).copied().unwrap_or_default();
+            (
+                a.attempts,
+                a.last_attempt_ms,
+                relay_pair_hash(my_id, a_id),
+                a_id.as_str(),
+            )
+                .cmp(&(
+                    b.attempts,
+                    b.last_attempt_ms,
+                    relay_pair_hash(my_id, b_id),
+                    b_id.as_str(),
+                ))
+        });
+
+        let targets = pick_relay_targets(&due, my_id, connected, held, cap);
+        for (peer_id, _) in &targets {
+            let entry = self.attempts.entry(peer_id.clone()).or_default();
+            entry.attempts = entry.attempts.saturating_add(1);
+            entry.last_attempt_ms = now_ms;
+        }
+        targets
+    }
+}
+
+/// 一条 peer 的链路类型里，哪些会阻止我们再拨中继。
 ///
-/// 一次锁内快照，而不是对每个好友各调一次 `has_link`：后者会在 N 次加解锁之间看到
-/// 不一致的世界，并据此把同一对多开一条电路。
-async fn relay_link_snapshot(
-    state: &AppState,
-    server: SocketAddr,
+/// 只有**高速直连**算“已有链路、不必再开中继”：LAN、已配置 Routed TCP、已建立 Relay。
+/// Bluetooth **绝不**算：只有 BLE 时 peer 仍要进 relay 候选。这里只回答“要不要跳过/
+/// 是否已有 relay”，不碰任何链路本身 ⇒ 不会拆 BLE，relay 与 BLE 可以并存。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RelayLinkRoles {
+    /// 已有健康高速直连（LAN/Routed/Relay 任一）⇒ 候选排除。
+    fast_direct: bool,
+    /// 已有 Relay 电路 ⇒ 计入 held（占 cap、不重拨）。
+    relay: bool,
+}
+
+fn relay_link_roles(kinds: &[PathKind]) -> RelayLinkRoles {
+    RelayLinkRoles {
+        fast_direct: kinds
+            .iter()
+            .any(|k| matches!(k, PathKind::Lan | PathKind::Routed | PathKind::Relay)),
+        relay: kinds.contains(&PathKind::Relay),
+    }
+}
+
+/// 从“peer → 该 peer 当前链路类型”构建候选筛选用的两个集合（纯函数，便于单测）。
+/// 语义同 `relay_link_snapshot`：`connected` = 已有高速直连；`via_relay` = 已有 relay 电路。
+fn relay_links_snapshot<'a>(
+    links: impl IntoIterator<Item = (&'a str, &'a [PathKind])>,
 ) -> (HashSet<String>, HashSet<String>) {
-    let links = state.links.lock().await;
     let mut connected = HashSet::new();
     let mut via_relay = HashSet::new();
-    for (peer, list) in links.iter() {
-        if !list.is_empty() {
-            connected.insert(peer.clone());
+    for (peer, kinds) in links {
+        let roles = relay_link_roles(kinds);
+        if roles.fast_direct {
+            connected.insert(peer.to_string());
         }
-        if list.iter().any(|l| l.endpoint == MeshEndpoint::Tcp(server)) {
-            via_relay.insert(peer.clone());
+        if roles.relay {
+            via_relay.insert(peer.to_string());
         }
     }
     (connected, via_relay)
+}
+
+/// 当前链路快照：谁已有高速直连、谁已有 relay 电路。
+///
+/// 一次锁内快照，而不是对每个好友各调一次 `has_link`：后者会在 N 次加解锁之间看到
+/// 不一致的世界，并据此把同一对多开一条电路。
+///
+/// ⚠️ 与旧实现的关键区别：不再把 `!list.is_empty()` 当“已有链路”。BLE-only 的 peer
+/// 必须继续成为 relay 候选；LAN / Routed / Relay 才跳过。健康度由链路表生命周期保证
+/// （读循环/看门狗拆掉的链路会从 links 移除），Bluetooth 是否健康不影响这里。
+async fn relay_link_snapshot(state: &AppState) -> (HashSet<String>, HashSet<String>) {
+    let links = state.links.lock().await;
+    let per_peer: Vec<(&str, Vec<PathKind>)> = links
+        .iter()
+        .map(|(peer, list)| {
+            (
+                peer.as_str(),
+                list.iter().map(|l| l.path_kind).collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    relay_links_snapshot(
+        per_peer
+            .iter()
+            .map(|(peer, kinds)| (*peer, kinds.as_slice())),
+    )
 }
 
 /// 关掉开关 / 换了服务器地址时，把**上一台服务器**上的电路撤掉。返回撤了几条。
@@ -203,6 +375,9 @@ pub async fn relay_rendezvous_task(state: Arc<AppState>, mut shutdown: watch::Re
     // 共享给拨号任务：名额由 `InflightGuard` 在任务退出（含 panic/abort）时归还。
     let inflight: std::sync::Arc<std::sync::Mutex<HashSet<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
+    // 跨 tick 的候选轮转账本：每个 peer 已尝试次数 + 上次尝试时刻。以前没有它，
+    // 失败/超时后仍在 DB 前 8 里，永远重拨同一批、后面的人一次也轮不到。
+    let mut schedule = RelaySchedule::default();
 
     // 打洞会合属于"主动类"：插电 2s / 电池 6s / 锁屏 120s。
     // 锁屏时放慢不会丢链路（已建的电路不受影响），恢复时 `Cadence` 立刻补一轮。
@@ -242,9 +417,10 @@ pub async fn relay_rendezvous_task(state: Arc<AppState>, mut shutdown: watch::Re
         let Some(cfg) = cfg else {
             if let Some(old) = prev_server.take() {
                 let n = drop_relay_circuits(&state, old).await;
-                state
-                    .logger
-                    .info("relay", format!("code=RELAY_CIRCUIT_DROPPED reason=disabled server={old} circuits={n}"));
+                state.logger.info(
+                    "relay",
+                    format!("code=RELAY_CIRCUIT_DROPPED reason=disabled server={old} circuits={n}"),
+                );
             }
             continue;
         };
@@ -271,23 +447,25 @@ pub async fn relay_rendezvous_task(state: Arc<AppState>, mut shutdown: watch::Re
                 }
             }
         };
-        let (connected, via_relay) = relay_link_snapshot(&state, cfg.addr).await;
+        let (connected, via_relay) = relay_link_snapshot(&state).await;
         // 在途的与"已有电路"同等对待：既不该重开、也确实占着一个名额。
         let held: HashSet<String> = {
             let inflight = inflight.lock().unwrap_or_else(|e| e.into_inner());
             via_relay.iter().chain(inflight.iter()).cloned().collect()
         };
-        let targets = pick_relay_targets(
+        let now_ms = db::now_ms();
+        let targets = schedule.pick_targets(
             &identities,
             &state.device_id,
             &connected,
             &held,
             MAX_RELAY_CIRCUITS,
+            now_ms,
         );
         if targets.is_empty() {
             continue;
         }
-        let day = relay_epoch_day(db::now_ms());
+        let day = relay_epoch_day(now_ms);
         let my_pk = state.identity.ed25519_public_b64();
         let my_id = state.device_id.clone();
         let my_signing = state.identity.signer();
@@ -755,6 +933,547 @@ mod relay_wiring_tests {
         assert_eq!(relay_epoch_day(d), 1);
         assert_eq!(relay_epoch_day(d * 2 + 12345), 2);
         assert_eq!(relay_epoch_day(d * 7 + 10), relay_epoch_day(d * 7 + 900));
+    }
+
+    // ─────────────────── 候选公平调度（纯逻辑 + 无 socket 仿真） ───────────────────
+
+    fn bound_peers(prefix: &str, n: usize) -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| (format!("{prefix}-{i}"), format!("pk-{prefix}-{i}")))
+            .collect()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum DialEnds {
+        /// 对端不在线 / 立即拒绝：拨号在下一 tick 前结束，不占下一轮的 in-flight。
+        Immediately,
+        /// 对端不说话：占满 10s 协商窗口后才超时。
+        Timeout,
+    }
+
+    /// 单个会合任务的纯逻辑仿真：只模拟 relay task 自己维护的三样东西 ——
+    /// `RelaySchedule` 账本、在途集合、已建立电路；每 tick 把同一套输入交给
+    /// `RelaySchedule::pick_targets`，不创建 socket、不连接真实服务器。
+    struct RelayPeerSim {
+        me: String,
+        identities: Vec<(String, String)>,
+        /// 健康高速直连（LAN / Routed）—— 与旧 `connected` 同义。
+        fast_linked: HashSet<String>,
+        /// 已建立的健康 relay 电路（稳定持有，不参与轮转）。
+        established_relay: HashSet<String>,
+        schedule: RelaySchedule,
+        /// 在途拨号：peer -> 到期 ms。
+        inflight: HashMap<String, i64>,
+        attempts: Vec<(i64, String)>,
+        peak_occupied: usize,
+    }
+
+    impl RelayPeerSim {
+        fn new(me: &str, identities: Vec<(String, String)>) -> Self {
+            Self {
+                me: me.to_string(),
+                identities,
+                fast_linked: HashSet::new(),
+                established_relay: HashSet::new(),
+                schedule: RelaySchedule::default(),
+                inflight: HashMap::new(),
+                attempts: Vec::new(),
+                peak_occupied: 0,
+            }
+        }
+
+        fn tick(&mut self, now_ms: i64, fail: DialEnds) {
+            self.inflight.retain(|_, expires_at| *expires_at > now_ms);
+            let mut connected = self.fast_linked.clone();
+            connected.extend(self.established_relay.iter().cloned());
+            let mut held = self.established_relay.clone();
+            held.extend(self.inflight.keys().cloned());
+            let targets = self.schedule.pick_targets(
+                &self.identities,
+                &self.me,
+                &connected,
+                &held,
+                MAX_RELAY_CIRCUITS,
+                now_ms,
+            );
+            let occupied = self.established_relay.len() + self.inflight.len() + targets.len();
+            self.peak_occupied = self.peak_occupied.max(occupied);
+            assert!(
+                occupied <= MAX_RELAY_CIRCUITS,
+                "并发占用（已建 {} + 在途 {} + 新拨 {}）突破 cap={}",
+                self.established_relay.len(),
+                self.inflight.len(),
+                targets.len(),
+                MAX_RELAY_CIRCUITS
+            );
+            for (peer, _) in targets {
+                assert!(
+                    !self.inflight.contains_key(&peer),
+                    "在途 peer 被重选：{peer}"
+                );
+                assert!(
+                    !self.established_relay.contains(&peer),
+                    "已建 relay 的 peer 被重选/轮换：{peer}"
+                );
+                assert!(
+                    !self.fast_linked.contains(&peer),
+                    "已有高速直连的 peer 被选中：{peer}"
+                );
+                self.attempts.push((now_ms, peer.clone()));
+                if matches!(fail, DialEnds::Timeout) {
+                    self.inflight
+                        .insert(peer, now_ms + (RELAY_NEGOTIATE_TIMEOUT_SECS as i64) * 1000);
+                }
+            }
+        }
+
+        fn tried(&self) -> HashSet<String> {
+            self.attempts.iter().map(|(_, peer)| peer.clone()).collect()
+        }
+
+        fn first_attempt_ms(&self) -> HashMap<String, i64> {
+            let mut first = HashMap::new();
+            for (now, peer) in &self.attempts {
+                first.entry(peer.clone()).or_insert(*now);
+            }
+            first
+        }
+
+        fn attempts_of(&self, peer: &str) -> usize {
+            self.attempts.iter().filter(|(_, p)| p == peer).count()
+        }
+    }
+
+    fn run_ticks(sim: &mut RelayPeerSim, start_ms: i64, ticks: usize, fail: DialEnds) {
+        let step = (RELAY_RENDEZVOUS_SECS as i64) * 1000;
+        for i in 0..ticks {
+            sim.tick(start_ms + i as i64 * step, fail);
+        }
+    }
+
+    fn ticks_per_cycle() -> usize {
+        (RELAY_PHASE_CYCLE_MS / (RELAY_RENDEZVOUS_SECS as i64 * 1000)) as usize
+    }
+
+    /// 16 个候选、cap=8：失败不会卡在头部；完整相位周期内每个候选都至少被拨一次，
+    /// 任何时刻并发占用不超过 8，而且首轮不再恰好是 DB 的前 8 个。
+    #[test]
+    fn sixteen_eligible_candidates_all_get_a_turn_under_cap_eight() {
+        for fail in [DialEnds::Immediately, DialEnds::Timeout] {
+            let identities = bound_peers("peer", 16);
+            let mut sim = RelayPeerSim::new("me-a", identities.clone());
+            run_ticks(&mut sim, 0, ticks_per_cycle() + 2, fail);
+            let tried = sim.tried();
+            assert_eq!(
+                tried.len(),
+                16,
+                "16 个候选都必须在完整相位周期内被尝试，实得 {}（{fail:?}）",
+                tried.len()
+            );
+            assert!(
+                sim.peak_occupied <= MAX_RELAY_CIRCUITS,
+                "并发占用峰值 {} 越过 cap={MAX_RELAY_CIRCUITS}",
+                sim.peak_occupied
+            );
+
+            let mut first: Vec<(i64, String)> = sim
+                .first_attempt_ms()
+                .into_iter()
+                .map(|(peer, at)| (at, peer))
+                .collect();
+            first.sort();
+            let first8: HashSet<String> = first.into_iter().take(8).map(|(_, peer)| peer).collect();
+            let db_head8: HashSet<String> = identities
+                .iter()
+                .take(8)
+                .map(|(id, _)| id.clone())
+                .collect();
+            assert_ne!(
+                first8, db_head8,
+                "调度必须打散 DB 顺序，不能每次都拨前 8 个"
+            );
+            assert!(
+                tried.iter().any(|peer| !db_head8.contains(peer)),
+                "必须有 DB 头部之外的候选被拨到（{fail:?}）"
+            );
+        }
+    }
+
+    /// 29 个候选（>8，且至少一个相位组超过 cap=8）：同一相位组内按 attempts 轮转；
+    /// 两轮内所有候选都被拨到，占用峰值压到 8 但绝不越过。
+    #[test]
+    fn overloaded_phase_group_rotates_without_exceeding_cap_eight() {
+        let identities = bound_peers("peer", 29);
+        let phase_three: HashSet<String> = identities
+            .iter()
+            .filter(|(id, _)| relay_pair_phase("me-b", id) == 3)
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert!(
+            phase_three.len() > MAX_RELAY_CIRCUITS,
+            "测试前提：该相位组必须超过 cap（实得 {}）",
+            phase_three.len()
+        );
+
+        let mut sim = RelayPeerSim::new("me-b", identities);
+        run_ticks(&mut sim, 0, ticks_per_cycle() * 2 + 2, DialEnds::Timeout);
+        let tried = sim.tried();
+        assert_eq!(
+            tried.len(),
+            29,
+            "两轮内 29 个候选都应被尝试，实得 {}",
+            tried.len()
+        );
+        assert_eq!(
+            sim.peak_occupied, MAX_RELAY_CIRCUITS,
+            "应有相位组把 cap=8 占满"
+        );
+        assert!(
+            sim.attempts.len() > 29,
+            "第二周期仍应重试失败候选，而不是停在首轮（实得 {} 次尝试）",
+            sim.attempts.len()
+        );
+        // 首轮没能挤进 cap 的组员必须在后续周期的相位窗口里被补上。
+        let first = sim.first_attempt_ms();
+        let late: Vec<i64> = phase_three
+            .iter()
+            .filter_map(|peer| first.get(peer).copied())
+            .filter(|at| *at >= RELAY_PHASE_WINDOW_MS * 3)
+            .collect();
+        assert!(
+            !late.is_empty(),
+            "超过 cap 的组员应在后续周期被轮转到（phase3 首次尝试时刻 {:?}）",
+            phase_three
+                .iter()
+                .filter_map(|peer| first.get(peer).copied())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// 健康 relay 电路稳定持有：已建立 relay 的 peer 永远不再进候选，也不被拆/轮换。
+    #[test]
+    fn healthy_established_relay_circuits_are_not_rotated() {
+        let identities = bound_peers("peer", 29);
+        let established: HashSet<String> = id_set(&["peer-0", "peer-5", "peer-12"]);
+        let mut sim = RelayPeerSim::new("me-b", identities);
+        sim.established_relay = established.clone();
+        run_ticks(&mut sim, 0, ticks_per_cycle() * 2 + 2, DialEnds::Timeout);
+
+        for peer in &established {
+            assert_eq!(
+                sim.attempts_of(peer),
+                0,
+                "已建 relay 的 {peer} 不得被重新拨/轮换"
+            );
+        }
+        let expected: HashSet<String> = sim
+            .identities
+            .iter()
+            .map(|(id, _)| id.clone())
+            .filter(|id| !established.contains(id))
+            .collect();
+        assert_eq!(
+            sim.tried(),
+            expected,
+            "除健康 relay 外的 26 个候选都必须被公平尝试"
+        );
+        assert!(sim.peak_occupied <= MAX_RELAY_CIRCUITS);
+    }
+
+    /// 已建 relay / 在途都跳过且都占配额：held 满 8 时本轮一个都不补；腾出一个名额
+    /// 也只补 1 个，绝不把 held/connected 里的 peer 重选回来。
+    #[test]
+    fn existing_relay_and_inflight_peers_are_not_reselected() {
+        let identities = bound_peers("peer", 16);
+        let connected = id_set(&["peer-0", "peer-1"]);
+        let mut held: HashSet<String> = id_set(&[
+            "peer-2", "peer-3", "peer-4", "peer-5", "peer-6", "peer-7", "peer-8", "peer-9",
+        ]);
+        let mut schedule = RelaySchedule::default();
+
+        let full: Vec<(String, String)> =
+            schedule.pick_targets(&identities, "me", &connected, &held, MAX_RELAY_CIRCUITS, 0);
+        assert!(
+            full.is_empty(),
+            "held({}) 已占满 cap=8，本轮不能补新目标：{full:?}",
+            held.len()
+        );
+
+        held.remove("peer-9");
+        let targets = schedule.pick_targets(
+            &identities,
+            "me",
+            &connected,
+            &held,
+            MAX_RELAY_CIRCUITS,
+            10_000,
+        );
+        assert!(
+            targets.len() <= 1,
+            "腾出 1 个名额后本轮最多补 1 个，实得 {targets:?}"
+        );
+        assert!(
+            targets
+                .iter()
+                .all(|(id, _)| !held.contains(id) && !connected.contains(id)),
+            "不得重选已有电路/在途/高速直连 peer：{targets:?}"
+        );
+    }
+
+    /// 空公钥（未绑定/脏行）不得进候选，也不得占走 cap 名额。
+    #[test]
+    fn unbound_or_empty_key_friends_are_not_relay_candidates() {
+        let identities = vec![
+            ("peer-bound".to_string(), "pk-bound".to_string()),
+            ("peer-unbound".to_string(), String::new()),
+        ];
+        let empty = HashSet::new();
+        let out = pick_relay_targets(&identities, "me", &empty, &empty, MAX_RELAY_CIRCUITS);
+        assert_eq!(
+            out,
+            vec![("peer-bound".to_string(), "pk-bound".to_string())],
+            "没有绑定 Ed25519 公钥的 peer 不能走公网中继"
+        );
+
+        let mut schedule = RelaySchedule::default();
+        let mut seen = HashSet::new();
+        for now_ms in (0..=RELAY_PHASE_CYCLE_MS).step_by(2000) {
+            for (id, _) in schedule.pick_targets(
+                &identities,
+                "me",
+                &empty,
+                &empty,
+                MAX_RELAY_CIRCUITS,
+                now_ms,
+            ) {
+                seen.insert(id);
+            }
+        }
+        assert_eq!(seen, id_set(&["peer-bound"]));
+    }
+
+    /// 相位是 pair 对称的、由 wall-clock 决定的：不依赖本机方向/好友顺序/任务启动时刻。
+    #[test]
+    fn relay_pair_phase_is_symmetric_and_wall_clock_based() {
+        let phase = relay_pair_phase("gosslan-aaa", "gosslan-bbb");
+        assert!(phase < RELAY_PHASE_SLOTS);
+        assert_eq!(
+            phase,
+            relay_pair_phase("gosslan-bbb", "gosslan-aaa"),
+            "两端对同一对好友必须落到同一相位"
+        );
+        assert_eq!(relay_due_phase(-5), 0);
+        assert_eq!(relay_due_phase(0), 0);
+        assert_eq!(relay_due_phase(RELAY_PHASE_WINDOW_MS - 1), 0);
+        assert_eq!(relay_due_phase(RELAY_PHASE_WINDOW_MS), 1);
+        assert_eq!(relay_due_phase(RELAY_PHASE_WINDOW_MS * 4), 0);
+        assert_eq!(relay_due_phase(RELAY_PHASE_WINDOW_MS * 4 + 1), 0);
+        assert_eq!(
+            RELAY_PHASE_WINDOW_MS,
+            RELAY_NEGOTIATE_TIMEOUT_SECS as i64 * 1000
+        );
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn mutual_identities(
+        prefix: &str,
+        n: usize,
+        reverse_common: bool,
+    ) -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let common = bound_peers(prefix, n - 1);
+        let mut a = vec![("me-b".to_string(), "pk-me-b".to_string())];
+        a.extend(common.clone());
+        let mut b = vec![("me-a".to_string(), "pk-me-a".to_string())];
+        if reverse_common {
+            b.extend(common.into_iter().rev());
+        } else {
+            b.extend(common);
+        }
+        (a, b)
+    }
+
+    fn first_overlapping_mutual_attempt(
+        a_attempts: &[(i64, String)],
+        b_attempts: &[(i64, String)],
+    ) -> Option<(i64, i64)> {
+        let timeout_ms = (RELAY_NEGOTIATE_TIMEOUT_SECS as i64) * 1000;
+        let mut best: Option<(i64, i64)> = None;
+        for (ta, pa) in a_attempts {
+            if pa != "me-b" {
+                continue;
+            }
+            for (tb, pb) in b_attempts {
+                if pb != "me-a" {
+                    continue;
+                }
+                if (*ta - *tb).abs() < timeout_ms {
+                    let candidate = (*ta, *tb);
+                    if best.map_or(true, |(x, y)| candidate.0.max(candidate.1) < x.max(y)) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// 两端都 >8 个候选、好友表顺序不同、起跑时间不同、所有拨号反复失败/超时：
+    /// 必定在确定性上界（双方都在线后一个相位周期）内出现同一通道的双向重叠尝试。
+    ///
+    /// 同一 pair 的 channel_hash 由两端对称算出（此处直接用 relay_seal 验证）；
+    /// 两端各在对方窗口内拨出 ⇒ 服务器能把两条登记配成同一条电路。
+    #[test]
+    fn two_sides_with_many_peers_and_different_orders_eventually_overlap() {
+        let day = 20_260_000u64;
+        let timeout_ms = (RELAY_NEGOTIATE_TIMEOUT_SECS as i64) * 1000;
+        let channel_a = relay_seal::channel_hash("pk-me-a", "pk-me-b", "me-a", "me-b", day);
+        let channel_b = relay_seal::channel_hash("pk-me-b", "pk-me-a", "me-b", "me-a", day);
+        assert_eq!(channel_a, channel_b, "同一对好友的通道哈希必须两端一致");
+        let expected_channel_hex = relay_seal::channel_hex(&channel_a);
+        assert_eq!(expected_channel_hex.len(), 64);
+
+        let step_ms = (RELAY_RENDEZVOUS_SECS as i64) * 1000;
+        let ticks = ticks_per_cycle() * 2 + 10;
+        for n in [16usize, 29] {
+            for reverse_common in [false, true] {
+                for fail in [DialEnds::Immediately, DialEnds::Timeout] {
+                    for (start_a, start_b) in [
+                        (0i64, 0i64),
+                        (0, 7_000),
+                        (7_000, 0),
+                        (3_000, 17_000),
+                        (11_000, 11_000),
+                    ] {
+                        let (a_ids, b_ids) = mutual_identities("peer", n, reverse_common);
+                        let mut a = RelayPeerSim::new("me-a", a_ids);
+                        let mut b = RelayPeerSim::new("me-b", b_ids);
+                        let mut events: Vec<(i64, bool)> = Vec::new();
+                        for k in 0..ticks {
+                            events.push((start_a + k as i64 * step_ms, false));
+                            events.push((start_b + k as i64 * step_ms, true));
+                        }
+                        events.sort_by_key(|(now, _)| *now);
+                        for (now, is_b) in events {
+                            if is_b {
+                                b.tick(now, fail);
+                            } else {
+                                a.tick(now, fail);
+                            }
+                        }
+
+                        let overlap = first_overlapping_mutual_attempt(&a.attempts, &b.attempts);
+                        let Some((ta, tb)) = overlap else {
+                            panic!(
+                                "N={n} reverse={reverse_common} fail={fail:?} start=({start_a},{start_b}) \
+                                 未出现双向重叠；A→B={:?} B→A={:?}",
+                                a.attempts
+                                    .iter()
+                                    .filter(|(_, p)| p == "me-b")
+                                    .map(|(t, _)| *t)
+                                    .collect::<Vec<_>>(),
+                                b.attempts
+                                    .iter()
+                                    .filter(|(_, p)| p == "me-a")
+                                    .map(|(t, _)| *t)
+                                    .collect::<Vec<_>>(),
+                            );
+                        };
+                        assert!((ta - tb).abs() < timeout_ms);
+                        let both_online = start_a.max(start_b);
+                        assert!(
+                            ta.max(tb) <= both_online + RELAY_PHASE_CYCLE_MS,
+                            "N={n} reverse={reverse_common} fail={fail:?} start=({start_a},{start_b})：\
+                             重叠应在一个相位周期内出现，实得 A@{ta} B@{tb}，双方在线起点 {both_online}"
+                        );
+                        assert!(
+                            a.peak_occupied <= MAX_RELAY_CIRCUITS
+                                && b.peak_occupied <= MAX_RELAY_CIRCUITS,
+                            "两侧并发占用都不得超过 cap=8"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // ─────────────────── 候选筛选：Bluetooth-only 不再抑制中继 ───────────────────
+
+    /// 只有 BLE 链路时不抑制中继；LAN / Routed / Relay（含与 BLE 并存）才跳过。
+    #[test]
+    fn relay_link_roles_only_fast_direct_suppresses_relay_and_never_counts_bluetooth() {
+        let cases: &[(&str, &[PathKind], bool, bool)] = &[
+            ("ble-only", &[PathKind::Bluetooth], false, false),
+            ("lan", &[PathKind::Lan], true, false),
+            ("routed", &[PathKind::Routed], true, false),
+            ("relay", &[PathKind::Relay], true, true),
+            (
+                "ble+lan",
+                &[PathKind::Bluetooth, PathKind::Lan],
+                true,
+                false,
+            ),
+            (
+                "ble+routed",
+                &[PathKind::Bluetooth, PathKind::Routed],
+                true,
+                false,
+            ),
+            (
+                "ble+relay",
+                &[PathKind::Bluetooth, PathKind::Relay],
+                true,
+                true,
+            ),
+        ];
+        for (peer, kinds, expect_fast, expect_relay) in cases {
+            let roles = relay_link_roles(kinds);
+            assert_eq!(
+                roles.fast_direct, *expect_fast,
+                "{peer}: fast_direct 判定错误"
+            );
+            assert_eq!(roles.relay, *expect_relay, "{peer}: relay 判定错误");
+        }
+
+        // 端到端（纯逻辑）：BLE-only 的 peer 仍会被调度器在完整周期内拨到；
+        // 有 LAN/Routed/Relay 的 peer 一次都不会被选中。
+        let identities: Vec<(String, String)> = cases
+            .iter()
+            .map(|(peer, _, _, _)| ((*peer).to_string(), format!("pk-{peer}")))
+            .collect();
+        let (connected, via_relay) =
+            relay_links_snapshot(cases.iter().map(|(peer, kinds, _, _)| (*peer, *kinds)));
+        assert_eq!(
+            connected,
+            id_set(&[
+                "lan",
+                "routed",
+                "relay",
+                "ble+lan",
+                "ble+routed",
+                "ble+relay"
+            ])
+        );
+        assert_eq!(via_relay, id_set(&["relay", "ble+relay"]));
+
+        let mut schedule = RelaySchedule::default();
+        let mut tried = HashSet::new();
+        for now_ms in (0..=RELAY_PHASE_CYCLE_MS).step_by(2000) {
+            for (id, _) in schedule.pick_targets(
+                &identities,
+                "me",
+                &connected,
+                &via_relay,
+                MAX_RELAY_CIRCUITS,
+                now_ms,
+            ) {
+                tried.insert(id);
+            }
+        }
+        assert_eq!(
+            tried,
+            id_set(&["ble-only"]),
+            "只有 BLE-only 的 peer 应进中继候选；LAN/Routed/Relay 均跳过"
+        );
     }
 
     // ─────────────────── 经"假中继"的端到端 ───────────────────

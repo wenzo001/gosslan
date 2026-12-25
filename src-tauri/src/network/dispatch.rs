@@ -44,6 +44,9 @@ pub fn message_priority(msg: &Message) -> MessagePriority {
         // === High：链路控制，必须立即处理 ===
         Message::Ack { .. }
         | Message::Heartbeat { .. }
+        // 分片级进度确认：它推进发送端 BLE 在飞窗口。走 Low 会排在分片后面 ——
+        // 那正是"窗口虽小、确认却迟迟回不来"的新饥饿形状，必须钉在 High。
+        | Message::FileChunkAck { .. }
         | Message::FileAccept { .. }
         | Message::FileReject { .. }
         // 取消帧的目的就是"打断一条正占着队列的分片流"。留在 Low/Normal 等于让它排在
@@ -191,6 +194,57 @@ mod tests {
     fn ack_is_high_priority() {
         let msg = Message::Ack { msg_id: "m".into() };
         assert_eq!(message_priority(&msg), MessagePriority::High);
+    }
+
+    /// 分片级确认与心跳都必须排在已排队的分片前面：ACK 推进发送端 BLE 窗口，
+    /// 心跳维持读活性；任一被 Low 分片压住都会重现"本地写完却等不到完成"。
+    #[tokio::test]
+    async fn file_chunk_ack_and_heartbeat_preempt_queued_chunks() {
+        let chunk = make_chunk(0);
+        let chunk_ack = Message::FileChunkAck {
+            transfer_id: "t".into(),
+            received: 4096,
+            attempt: Some(1),
+        };
+        let heartbeat = Message::Heartbeat {
+            device_id: "dev-a".into(),
+        };
+        assert_eq!(
+            message_priority(&chunk_ack),
+            MessagePriority::High,
+            "FileChunkAck 必须在 High：走 Low 会排在它要推进的那批分片后面"
+        );
+        assert_eq!(message_priority(&heartbeat), MessagePriority::High);
+        assert!(message_priority(&chunk_ack) < message_priority(&chunk));
+
+        let (h_tx, mut h_rx) = mpsc::channel(32);
+        let (_n_tx, mut n_rx) = mpsc::channel(32);
+        let (l_tx, mut l_rx) = mpsc::channel(64);
+        for i in 0..40 {
+            l_tx.try_send(make_chunk(i)).unwrap();
+        }
+        h_tx.try_send(Message::FileChunkAck {
+            transfer_id: "t".into(),
+            received: 4096,
+            attempt: Some(1),
+        })
+        .unwrap();
+        h_tx.try_send(Message::Heartbeat {
+            device_id: "dev-a".into(),
+        })
+        .unwrap();
+        let order = simulate_ble_scheduler(&mut h_rx, &mut n_rx, &mut l_rx, 42).await;
+        assert!(
+            order[0].starts_with("H:chunk_ack") && order[1].starts_with("H:heartbeat"),
+            "两个 High 控制帧必须先于第一片 Low 发出，实际：{:?}",
+            &order[..4.min(order.len())]
+        );
+        let first_low = order.iter().position(|s| s.starts_with("L:"));
+        assert!(
+            first_low.is_some_and(|i| i >= 2),
+            "High 未清空之前不得调度 Low 分片：{:?}",
+            &order[..4.min(order.len())]
+        );
     }
 
     #[test]
@@ -397,6 +451,8 @@ mod tests {
     fn message_tag(m: &Message) -> String {
         match m {
             Message::Ack { msg_id } => format!("ack({msg_id})"),
+            Message::FileChunkAck { transfer_id, .. } => format!("chunk_ack({transfer_id})"),
+            Message::Heartbeat { .. } => "heartbeat".into(),
             Message::FileChunk { seq, .. } => format!("chunk({seq})"),
             Message::FileAccept { .. } => "accept".into(),
             Message::ChatMessage { msg_id, .. } => format!("chat({msg_id})"),

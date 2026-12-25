@@ -962,11 +962,10 @@ fn mark_conn_write_seen(state: &AppState, peer_id: &str, endpoint: &MeshEndpoint
 /// 记录「某个文件传输**给某个收件人**又有一帧真的离开了链路」：刷新时刻 **并** 累加一片。
 ///
 /// 为什么必须落在"写出"而不是"入队"：发送侧 mpsc 容量 1024，1MB 文件的分块会在
-/// **1 秒内**全部入队，而链路上要跑几分钟（BLE 上更久）。两个消费方共用这一个证据点：
-///   · `FileCompleteAck` 的等待窗口靠 `at_ms` 从"固定 30s 墙钟"改成"安静 30s 才算失败"
-///     （`file.rs::wait_complete_ack`）；
-///   · 发送进度靠 `chunks` 换算成字节（v4.22.37，`file.rs::wire_progress_bytes`）——
-///     在此之前进度条读的是入队量，于是 LAN 上最多 262MB 还堵在队列里时界面就 100% 了。
+/// **1 秒内**全部入队，而链路上要跑几分钟（BLE 上更久）。`at_ms`/`chunks` 是**本地写出**
+/// 证据，用于老对端兼容判据与进度换算（v4.22.37 的 `wire_progress_bytes`）；新能力对端
+/// 的窗口推进、完成等待与进度另由 `FileChunkAck` 驱动的 `confirmed_bytes`/`confirmed_at_ms`
+/// 为准 —— 本地 `write_frame` 成功只证明字节离开本机，不是对端收到的证据。
 /// 放在 writer_loop 里是唯一正确的位置 —— 它是"字节真的走了"的唯一证据点。
 ///
 /// TCP 与 BLE 两条写循环都要调（BLE 见 `network/ble.rs`）。
@@ -1012,6 +1011,7 @@ pub(crate) fn bump_file_wire_progress_in(
         .or_insert(crate::state::FileWireProgress {
             at_ms: now,
             chunks: 1,
+            ..Default::default()
         });
 }
 
@@ -1419,6 +1419,7 @@ pub async fn handle_message(state: &Arc<AppState>, peer_id: &str, msg: Message) 
         | Message::FileAccept { .. }
         | Message::FileReject { .. }
         | Message::FileCompleteAck { .. }
+        | Message::FileChunkAck { .. }
         | Message::FileChunk { .. }
         | Message::FileDone { .. }
         // 取消通知同属这一族（处理体在 `transport/handle_file.rs`）：它要动的是

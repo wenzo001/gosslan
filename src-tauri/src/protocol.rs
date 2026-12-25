@@ -215,6 +215,17 @@ pub const CONTENT_FEATURE_SHARE_ARCHIVE: u32 = 1 << 13;
 /// 与旧 TAR 位分开，避免格式变更后旧端误判支持并等待超时。
 pub const CONTENT_FEATURE_SHARE_ARCHIVE_ZIP: u32 = 1 << 14;
 
+/// 能力位：**能收发 `FileChunkAck`（1:1 文件分片级接收进度确认）**。
+///
+/// 为什么必须门控：`FileChunkAck` 是本版新增的 `Message` 变体。老端收到未知 type
+/// 会降级成 `Message::Unknown` 并安静忽略（链路保持），但发送端若收不到确认就会
+/// 一直按"未确认"等下去。所以只有对端声明过这一位时，接收端才回 ACK、发送端才把
+/// BLE 在飞窗口/完成等待建立在"接收端确认"上；老端继续走原来的本地写出语义。
+///
+/// 不复用 `CONTENT_FEATURE_FILE_EPOCH`：那位只回答"能解析 attempt 字段"，
+/// 这一位回答"能按分片回报已持久化的字节数"——两件事的红利完全不同。
+pub const CONTENT_FEATURE_FILE_CHUNK_PROGRESS: u32 = 1 << 15;
+
 /// 群历史一页的**条数**上限（服务端一页最多交几条消息）。
 /// 与下面那个字节上限同住 `protocol.rs`：一条页的预算只有一个家（INV-P23），
 /// 收发两侧都从这里取，不许在调用点各写一遍字面量。
@@ -250,6 +261,7 @@ pub fn content_features() -> u32 {
         | CONTENT_FEATURE_FILE_RECEIPT
         | CONTENT_FEATURE_GROUP_ADMINS
         | CONTENT_FEATURE_SHARE_ARCHIVE_ZIP
+        | CONTENT_FEATURE_FILE_CHUNK_PROGRESS
 }
 
 /// 是否能安全发起 ZIP 归档计划；未知能力必须 fail closed。
@@ -3088,6 +3100,22 @@ pub enum Message {
     FileCompleteAck {
         transfer_id: String,
         success: bool,
+    },
+    /// 分片级接收进度确认（接收端 → 发送端）：`received` = **已写入 `.part` 并计入
+    /// 已收字节**的连续前缀字节数（与 `FileReject.received` / 断点续传同一权威口径）。
+    ///
+    /// 为什么需要它（BLE 大文件真机 2026-12-25）：发送方本地 `write_frame` 成功只代表
+    /// 字节离开了本机，接收端可能还落后上百片；旧实现把本地写出当进展，于是 BLE 队列
+    /// 被一次灌满、ACK/心跳被压住、最终在静默窗口里误判失败。有了这帧，接收端每持久化
+    /// 一片就回报一次，发送端才能把在飞分片限制在有限窗口内，并以接收端确认为准等待完成。
+    ///
+    /// 兼容：只有对端声明了 `CONTENT_FEATURE_FILE_CHUNK_PROGRESS` 才发；`attempt`
+    /// 缺省 = 旧语义（与 `FileChunk.attempt` 同源），上一次尝试的迟到 ACK 不得推进本轮窗口。
+    FileChunkAck {
+        transfer_id: String,
+        received: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
     },
     /// 取消一条在途的 1:1 文件传输 —— **发送方与接收方都可以发**，收的一方据此立刻停手。
     ///
