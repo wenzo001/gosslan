@@ -301,6 +301,7 @@ mod tests {
                     v2_members: vec![],
                     key_wraps: vec![],
                     clock: 0,
+                    invite_batches: Default::default(),
                 },
                 issuer: "owner-dev".into(),
                 issuer_ed25519: "ed".into(),

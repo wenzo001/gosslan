@@ -894,6 +894,7 @@ mod group_history_db_tests {
                     v2_members: vec![sign_member_v2(&signer, "a", MEMBER_V2_VERSION, 0)],
                     key_wraps: vec![],
                     clock: 1,
+                                    invite_batches: Default::default(),
                 },
             )
         };

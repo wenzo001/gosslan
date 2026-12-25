@@ -15,7 +15,7 @@
 //! [`build_owner_group_state_v2`] 是群主侧的纯构建助手：从当前 [`Group`] 与成员自签证明
 //! 组装下一份状态并签名校验，但不落库、不发送，也不改变密钥/封装。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,13 @@ pub struct GroupStateV2 {
     pub v2_members: Vec<MemberV2Attestation>,
     pub key_wraps: Vec<GroupKeyWrapV2>,
     pub clock: i64,
+    /// 当前每个成员的邀请批次（群主本机 `gk-invite` 的签名快照）。
+    ///
+    /// 群主转让后旧群主不再在线，新群主只能从这份旧群主签过的状态里得知各成员
+    /// 当前的邀请批次；退群证明的批次闸据此校验。旧状态/旧签名没有该字段时反序列化
+    /// 为空映射，且空映射不参与序列化 ⇒ 旧状态字节与签名保持兼容（校验方回退本地账本）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub invite_batches: BTreeMap<String, u64>,
 }
 
 /// 带签发者身份与签名的群状态封套；`sig` 覆盖 `issuer`、`issuer_ed25519` 与 `state`。
@@ -388,6 +395,12 @@ pub fn validate_group_state_v2(env: &GroupStateEnvelopeV2) -> Result<(), &'stati
             return Err("duplicate key wrap for member");
         }
     }
+    // 邀请批次只允许指向当前成员；值由群主填写，这里不限制其大小（只要求键合法）。
+    for member in state.invite_batches.keys() {
+        if !members.contains(member.as_str()) {
+            return Err("invite batch is for a non-member");
+        }
+    }
     Ok(())
 }
 
@@ -471,6 +484,7 @@ pub fn build_owner_group_state_v2(
     local: Option<&GroupStateEnvelopeV2>,
     attestations: &[MemberV2Attestation],
     clock: i64,
+    invite_batches: Option<&BTreeMap<String, u64>>,
 ) -> Result<GroupStateEnvelopeV2, &'static str> {
     if group.creator != issuer {
         return Err("issuer is not the group creator");
@@ -519,6 +533,14 @@ pub fn build_owner_group_state_v2(
     if identity.ed25519_public_b64() != creator_attestation.ed25519_pubkey {
         return Err("identity key does not match the creator attestation key");
     }
+    if let Some(batches) = invite_batches {
+        if batches
+            .keys()
+            .any(|member| !group.members.iter().any(|current| current == member))
+        {
+            return Err("invite batch is for a non-member");
+        }
+    }
 
     let state_version = match local {
         Some(local) => local
@@ -529,6 +551,21 @@ pub fn build_owner_group_state_v2(
         None => 1,
     };
     let key_epoch = local.map(|local| local.state.key_epoch).unwrap_or(0);
+    // 新状态总是带齐当前每个成员的批次：显式传入的账本为准；缺项回退本地已接受状态里
+    // 的签名快照（转让/续签不丢），再缺省为 0。键只来自当前名册 ⇒ 不会把已移除成员写回。
+    let mut batches: BTreeMap<String, u64> = BTreeMap::new();
+    for member in &group.members {
+        let batch = invite_batches
+            .and_then(|b| b.get(member))
+            .copied()
+            .or_else(|| {
+                local
+                    .and_then(|l| l.state.invite_batches.get(member))
+                    .copied()
+            })
+            .unwrap_or(0);
+        batches.insert(member.clone(), batch);
+    }
     let state = GroupStateV2 {
         group_id: group.id.clone(),
         state_version,
@@ -540,6 +577,7 @@ pub fn build_owner_group_state_v2(
         v2_members: attestations.to_vec(),
         key_wraps: Vec::new(),
         clock,
+        invite_batches: batches,
     };
     let envelope = sign_group_state(identity, issuer, state);
     validate_group_state_v2(&envelope)?;
@@ -598,6 +636,7 @@ mod tests {
                     },
                 ],
                 clock: 1_700_000_000_000,
+                invite_batches: BTreeMap::new(),
             }
         }
 
@@ -661,6 +700,48 @@ mod tests {
         assert_state_tamper_rejected("v2_members", |s| s.v2_members[2].version += 1);
         assert_state_tamper_rejected("key_wraps", |s| s.key_wraps[0].sealed_key.push('!'));
         assert_state_tamper_rejected("clock", |s| s.clock += 1);
+    }
+
+    #[test]
+    fn invite_batches_are_member_scoped_signed_and_optional_for_old_states() {
+        let actors = GroupActors::generate();
+        // 旧状态（无 invite_batches 字段）反序列化后为空映射，重新序列化不写该字段 ⇒ 旧签名仍有效。
+        let legacy = actors.owner_signed();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("invite_batches"));
+        let back: GroupStateEnvelopeV2 = serde_json::from_str(&legacy_json).unwrap();
+        assert!(back.state.invite_batches.is_empty());
+        assert!(verify_group_state_envelope(&back));
+        assert_eq!(validate_group_state_v2(&back), Ok(()));
+        assert_eq!(serde_json::to_string(&back).unwrap(), legacy_json);
+
+        // 成员键合法、值任意：校验通过。
+        assert_validate_ok(&actors, "member-scoped invite batches", |s| {
+            s.invite_batches.insert(OWNER.into(), 0);
+            s.invite_batches.insert(MEMBER.into(), 1);
+            s.invite_batches.insert(ADMIN.into(), 7);
+        });
+        // 非当前成员（含已不在名册者）的批次键必须拒绝。
+        assert_validate_err(
+            &actors,
+            "non-member invite batch key",
+            |s| {
+                s.invite_batches.insert("stranger-device".into(), 1);
+            },
+            "invite batch is for a non-member",
+        );
+
+        // 批次字段参与签名：改值或删键都必须让旧签名失效。
+        let structured = actors.owner_signed_with(|s| {
+            s.invite_batches.insert(MEMBER.into(), 1);
+        });
+        assert!(verify_group_state_envelope(&structured));
+        let mut tampered = structured.clone();
+        tampered.state.invite_batches.insert(MEMBER.into(), 2);
+        assert!(!verify_group_state_envelope(&tampered));
+        let mut removed_batch = structured.clone();
+        removed_batch.state.invite_batches.clear();
+        assert!(!verify_group_state_envelope(&removed_batch));
     }
 
     #[test]
@@ -1499,9 +1580,16 @@ mod tests {
     fn build_owner_group_state_v2_first_state_is_version_one_and_validly_signed() {
         let (actors, group, attestations) = builder_fixture();
         let clock = 1_700_000_123_456;
-        let env =
-            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, &attestations, clock)
-                .expect("owner with complete attestations must build the first state");
+        let env = build_owner_group_state_v2(
+            &actors.owner,
+            OWNER,
+            &group,
+            None,
+            &attestations,
+            clock,
+            None,
+        )
+        .expect("owner with complete attestations must build the first state");
 
         assert_eq!(env.issuer, OWNER);
         assert_eq!(env.issuer_ed25519, actors.owner.ed25519_public_b64());
@@ -1533,7 +1621,7 @@ mod tests {
     fn build_owner_group_state_v2_increments_version_and_preserves_active_key_epoch() {
         let (actors, group, attestations) = builder_fixture();
         let first =
-            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, &attestations, 10)
+            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, &attestations, 10, None)
                 .expect("first state");
         let second = build_owner_group_state_v2(
             &actors.owner,
@@ -1542,6 +1630,7 @@ mod tests {
             Some(&first),
             &attestations,
             20,
+            None,
         )
         .expect("second state");
         assert_eq!(
@@ -1567,6 +1656,7 @@ mod tests {
             Some(&local),
             &attestations,
             30,
+            None,
         )
         .expect("next state");
         assert_eq!(next.state.state_version, 4);
@@ -1600,6 +1690,7 @@ mod tests {
             Some(&local),
             &attestations,
             40,
+            None,
         )
         .expect("current group roster must be signable over the local state");
         assert_eq!(env.state.name, "Renamed Engineering");
@@ -1615,18 +1706,18 @@ mod tests {
     fn build_owner_group_state_v2_rejects_non_owner_issuer() {
         let (actors, group, attestations) = builder_fixture();
         assert_eq!(
-            build_owner_group_state_v2(&actors.admin, ADMIN, &group, None, &attestations, 1)
+            build_owner_group_state_v2(&actors.admin, ADMIN, &group, None, &attestations, 1, None)
                 .unwrap_err(),
             "issuer is not the group creator"
         );
         assert_eq!(
-            build_owner_group_state_v2(&actors.owner, "", &group, None, &attestations, 1)
+            build_owner_group_state_v2(&actors.owner, "", &group, None, &attestations, 1, None)
                 .unwrap_err(),
             "issuer is not the group creator"
         );
         // 即使拿着真群主的身份，issuer 标签不是群主也必须拒绝。
         assert_eq!(
-            build_owner_group_state_v2(&actors.owner, ADMIN, &group, None, &attestations, 1)
+            build_owner_group_state_v2(&actors.owner, ADMIN, &group, None, &attestations, 1, None)
                 .unwrap_err(),
             "issuer is not the group creator"
         );
@@ -1640,7 +1731,7 @@ mod tests {
 
         // 仅把 issuer 写成 OWNER 不够：管理员/普通成员的身份不能签出群主状态。
         assert_eq!(
-            build_owner_group_state_v2(&actors.admin, OWNER, &group, None, &attestations, 1)
+            build_owner_group_state_v2(&actors.admin, OWNER, &group, None, &attestations, 1, None)
                 .unwrap_err(),
             wrong_key_message
         );
@@ -1652,19 +1743,20 @@ mod tests {
                 Some(&local),
                 &attestations,
                 1,
+                None,
             )
             .unwrap_err(),
             wrong_key_message
         );
         assert_eq!(
-            build_owner_group_state_v2(&actors.member, OWNER, &group, None, &attestations, 1)
+            build_owner_group_state_v2(&actors.member, OWNER, &group, None, &attestations, 1, None)
                 .unwrap_err(),
             wrong_key_message
         );
 
         // 阳性对照：真正的群主身份 + 同一组输入在无/有 local 时都仍然成功。
         let valid_first =
-            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, &attestations, 1)
+            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, &attestations, 1, None)
                 .expect("real creator identity must still build without local state");
         assert_eq!(
             valid_first.issuer_ed25519,
@@ -1678,6 +1770,7 @@ mod tests {
             Some(&local),
             &attestations,
             1,
+            None,
         )
         .expect("real creator identity must still build the next state");
         assert_eq!(valid_next.issuer_ed25519, actors.owner.ed25519_public_b64());
@@ -1710,6 +1803,7 @@ mod tests {
                 Some(&local),
                 &rotated_attestations,
                 1,
+                None,
             )
             .unwrap_err(),
             "existing member public key changed"
@@ -1724,6 +1818,7 @@ mod tests {
             None,
             &rotated_attestations,
             1,
+            None,
         )
         .expect("structurally valid first state with re-attested member key");
         assert_eq!(validate_group_state_v2(&first), Ok(()));
@@ -1733,7 +1828,7 @@ mod tests {
     fn build_owner_group_state_v2_rejects_missing_duplicate_nonmember_and_invalid_proofs() {
         let (actors, group, attestations) = builder_fixture();
         let build = |proofs: &[MemberV2Attestation]| {
-            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, proofs, 1)
+            build_owner_group_state_v2(&actors.owner, OWNER, &group, None, proofs, 1, None)
         };
 
         let mut missing = attestations.clone();
@@ -1822,6 +1917,7 @@ mod tests {
                 None,
                 &attestations,
                 1,
+                None,
             )
             .unwrap_err(),
             "creator must not be an admin"
@@ -1830,14 +1926,15 @@ mod tests {
         let mut empty = group.clone();
         empty.members.clear();
         assert_eq!(
-            build_owner_group_state_v2(&actors.owner, OWNER, &empty, None, &[], 1).unwrap_err(),
+            build_owner_group_state_v2(&actors.owner, OWNER, &empty, None, &[], 1, None)
+                .unwrap_err(),
             "group has no members"
         );
 
         let mut no_id = group.clone();
         no_id.id.clear();
         assert_eq!(
-            build_owner_group_state_v2(&actors.owner, OWNER, &no_id, None, &attestations, 1)
+            build_owner_group_state_v2(&actors.owner, OWNER, &no_id, None, &attestations, 1, None)
                 .unwrap_err(),
             "empty group id"
         );
@@ -1852,6 +1949,7 @@ mod tests {
                 Some(&foreign_local),
                 &attestations,
                 1,
+                None,
             )
             .unwrap_err(),
             "local state belongs to a different group"
@@ -1867,6 +1965,7 @@ mod tests {
                 Some(&mismatched_local_creator),
                 &attestations,
                 1,
+                None,
             )
             .unwrap_err(),
             "local state creator does not match the group creator"
@@ -1882,9 +1981,71 @@ mod tests {
                 Some(&max_version),
                 &attestations,
                 1,
+                None,
             )
             .unwrap_err(),
             "state version overflow"
+        );
+    }
+
+    #[test]
+    fn build_owner_group_state_v2_carries_invite_batches_for_every_current_member() {
+        let (actors, group, attestations) = builder_fixture();
+        let mut ledger = BTreeMap::new();
+        ledger.insert(MEMBER.to_string(), 4u64);
+        let env = build_owner_group_state_v2(
+            &actors.owner,
+            OWNER,
+            &group,
+            None,
+            &attestations,
+            10,
+            Some(&ledger),
+        )
+        .expect("owner with invite ledger must build");
+        assert_eq!(
+            env.state.invite_batches.get(MEMBER),
+            Some(&4),
+            "显式账本里的当前批次必须进签名状态"
+        );
+        assert_eq!(env.state.invite_batches.get(OWNER), Some(&0));
+        assert_eq!(env.state.invite_batches.get(ADMIN), Some(&0));
+        assert_eq!(
+            env.state.invite_batches.len(),
+            group.members.len(),
+            "新状态必须带齐每个当前成员的批次（含 0）"
+        );
+        assert!(verify_group_state_envelope(&env));
+        assert_eq!(validate_group_state_v2(&env), Ok(()));
+
+        // 后续状态未显式给批次时沿用本地已接受状态里的签名快照（不能把已传达的批次丢掉）。
+        let next = build_owner_group_state_v2(
+            &actors.owner,
+            OWNER,
+            &group,
+            Some(&env),
+            &attestations,
+            11,
+            None,
+        )
+        .expect("next state");
+        assert_eq!(next.state.invite_batches, env.state.invite_batches);
+
+        // 非当前成员键拒绝。
+        let mut bad = BTreeMap::new();
+        bad.insert("stranger-device".to_string(), 1u64);
+        assert_eq!(
+            build_owner_group_state_v2(
+                &actors.owner,
+                OWNER,
+                &group,
+                None,
+                &attestations,
+                10,
+                Some(&bad),
+            )
+            .unwrap_err(),
+            "invite batch is for a non-member"
         );
     }
 }

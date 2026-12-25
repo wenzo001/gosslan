@@ -172,8 +172,8 @@
   ⚠️ 边界两句：① 这一轮**依赖兄弟仓**在默认相对路径（`../gosslan-relay-server`，可
   `GOSSLAN_RELAY_SERVER_DIR` 覆盖），找不到就红、不静默跳过；② 它判的是**本机取件与落库**，
   群机器人「代发进群」那一半不在这里（那要两个真实进程 + 群密钥，属群文件/群聊那一族）。
-- E2EE v2 多节点轮 256 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 238；本册自带起机/预置、
-  不走双实例公共步骤，实跑一轮是 238 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
+- E2EE v2 多节点轮 264 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 246；本册自带起机/预置、
+  不走双实例公共步骤，实跑一轮是 246 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
   13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条 + 22 长离线旧状态 9 条 + 20 失钥 6 条 +
   14 群文件轮换续传 10 条 + 15 群文件移除取消 9 条 + 16 状态写库后 ACK 丢失 10 条 + 27 群状态 ACK/持久 pending/稳定链路丢首帧心跳复送 4 条 + 17 入队提交后发送者崩溃 7 条 +
   18 接收事务提交前/后崩溃 11 条 + 19 单条 outbox/gfk 损坏隔离 9 条 + 21 本地设备身份真实更换 12 条 +
@@ -427,6 +427,19 @@
   `duplicate_state_wrong_key_recovery_preserves_k1_sealed_outbox_and_gfk` 覆盖：有效钥幂等零写入、
   缺钥/错钥/错 epoch 恢复精确 K1、状态/名册/提示不变、错误钥退役、恢复失败 Err/回滚/不 installed（上层
   不 ACK）、错误 `gk:` 下待发 outbox/gfk 用恢复钥重封而不被误判损坏。
+  30 邀请批次随签名状态/转让链传递（8 条；2026-12-25 invite-batch transfer）：C 以批次 0 合法退群 → A
+  移除 C、轮换 K301→K302、发布 v2（ABD）；A 显式重邀 C（gk-invite:C 0→1）→ C 上线经真实 Grant(1)/v3
+  收敛，A/B/C/D 接受的 v3 带 invite_batches（ABCD，C=1），B 从 0→1 补种本机账本；停机复刻 A→B 转让
+  （v4，issuer=A/creator=B，invite_batches 仍 C=1）→ A/B/D 收敛，B 重启后仍为 v4/creator=B/active 且
+  gk-invite:C=1；离线 C（本地 v3/creator=A/gk-seen:A=1）先发旧批次 0 的签名退群证明 → B 作为新群主
+  留 PROOF_REJECTED(reason=invitation batch 0 is not current (1))、状态/名册/K/轮换全不变；同链路再发
+  当前批次 1 的证明 → B 接受并移除 C、K302→K303、epoch3、发布 v+1（ABD，issuer=B），A/D 收敛 active。
+  行为半边：`db::group_state_v2_tests::transfer_carries_current_invite_batches_to_new_owner_and_gates_leave_proofs`
+  / `accepting_states_seeds_invite_batches_without_lowering_and_legacy_states_fall_back` 与
+  `e2ee_v2::tests::invite_batches_are_member_scoped_signed_and_optional_for_old_states` /
+  `build_owner_group_state_v2_carries_invite_batches_for_every_current_member` 覆盖旧格式兼容、成员键限制、
+  签名覆盖、转让链保留、接受补种只升不降与旧证明拒绝；JS 夹具 `buildOwnerGroupState`/`makeTransferEnvelope`
+  仅非空时按 `clock` 后+BTreeMap 字典序写 `invite_batches`（旧夹具签名不变）。
   17 发送者入队提交后立刻崩溃（7 条）：停机同形写入消息行+逐成员 pending outbox（`persist_message_and_outbox` 的
   提交结果）且 A 从未运行 ⇒ 四端重启后 m17a 各恰 1 行、A 本地 delivered、outbox 收尾、B/C/D 未读各 +1，A 再重启
   不重复；随后再入队 m17b/m17c，A+B 在线、C/D 离线，B 收到 m17b 后把 A **真 SIGKILL**：杀后从盘上读回 m17b/m17c

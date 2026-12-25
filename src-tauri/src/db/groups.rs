@@ -523,6 +523,23 @@ pub(crate) fn invitation_number(conn: &Connection, group: &str, peer: &str) -> R
         .unwrap_or(Ok(0))
 }
 
+/// 用已验签群状态里的邀请批次抬高本机 `gk-invite` 计数（只升不降，返回是否写入）。
+///
+/// 群主转让后新群主本机没有旧群主的邀请账本；已接受状态里的 `invite_batches` 是旧群主
+/// 签过名的当前批次，接受时据此补种，之后新群主自己的重邀从该值继续递增。
+pub(crate) fn raise_invitation_number(
+    conn: &Connection,
+    group: &str,
+    peer: &str,
+    batch: u64,
+) -> Result<bool> {
+    if batch <= invitation_number(conn, group, peer)? {
+        return Ok(false);
+    }
+    set_setting(conn, &invitation_slot(group, peer), &batch.to_string())?;
+    Ok(true)
+}
+
 /// 本机作为**已加入成员**看到的「群主当前给自己的邀请批次」。
 ///
 /// 群主侧 `gk-invite:{len}:{group}{peer}` 只在邀请者本机；被邀请者收到的每个

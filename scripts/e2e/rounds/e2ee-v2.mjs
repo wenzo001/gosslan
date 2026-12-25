@@ -107,6 +107,10 @@ const G28_NAME = "E2E-V2-LeaveProof";
 // 当前 `gk:` 缺失/错误；C 只连 B 收到同一 v8 的转发重送时，必须先解封安装 K8 再回 ACK。
 const G29 = "g-e2e-v2-dup-state-key";
 const G29_NAME = "E2E-V2-DupStateKey";
+// 30（2026-12-25 邀请批次随签名状态/转让链传递）：C 重邀批次 1 → A→B 转让（B 离线期间
+// 未见过 v3）→ B 重启 → C 离线签当前批次 1 退群证明：旧批次 0 被拒、当前批次 1 被 B 接受。
+const G30 = "g-e2e-v2-invite-batch-xfer";
+const G30_NAME = "E2E-V2-InviteBatchXfer";
 const RUN_TAG = randomBytes(3).toString("hex");
 const LIE = process.argv.includes("--lie");
 const SCENARIO_ARG = process.argv.find((a) => a.startsWith("--scenario="));
@@ -440,7 +444,7 @@ function seedOwnerProofs() {
   });
 }
 
-function makeEnvelope({ gid, name, ownerLabel = "A", adminLabels, memberLabels, version, epoch, keyRaw, clock }) {
+function makeEnvelope({ gid, name, ownerLabel = "A", adminLabels, memberLabels, version, epoch, keyRaw, clock, inviteBatches = null }) {
   const owner = ctx.crypto[ownerLabel];
   return buildOwnerGroupState({
     groupId: gid, name, creator: owner.deviceId,
@@ -448,14 +452,14 @@ function makeEnvelope({ gid, name, ownerLabel = "A", adminLabels, memberLabels, 
     members: memberLabels.map((l) => ctx.crypto[l].deviceId),
     stateVersion: version, keyEpoch: epoch, groupKey: keyRaw,
     owner: { ...owner, memberNodes: ctx.nodeByRuntime },
-    attestations: Object.values(ctx.attsById), clock,
+    attestations: Object.values(ctx.attsById), clock, inviteBatches,
   });
 }
 
 /// 转让证明封套：签名者/密钥封装 AAD 绑定**旧群主**（fromLabel），`state.creator` 是新群主。
 /// 与 Rust `sign_group_transfer_v2` 的落库形状一致（version = 上一版 + 1、epoch 不变、
 /// 新群主从 admins 移除、key_wraps 覆盖全部成员）。
-function makeTransferEnvelope({ gid, name, fromLabel, toLabel, adminLabels, memberLabels, version, epoch, keyRaw, clock }) {
+function makeTransferEnvelope({ gid, name, fromLabel, toLabel, adminLabels, memberLabels, version, epoch, keyRaw, clock, inviteBatches = null }) {
   const from = ctx.crypto[fromLabel];
   const fromNode = { ...from, memberNodes: ctx.nodeByRuntime };
   return buildOwnerGroupState({
@@ -464,7 +468,7 @@ function makeTransferEnvelope({ gid, name, fromLabel, toLabel, adminLabels, memb
     members: memberLabels.map((l) => ctx.crypto[l].deviceId),
     stateVersion: version, keyEpoch: epoch, groupKey: keyRaw,
     owner: fromNode, issuerNode: fromNode,
-    attestations: Object.values(ctx.attsById), clock,
+    attestations: Object.values(ctx.attsById), clock, inviteBatches,
   });
 }
 
@@ -7940,6 +7944,276 @@ async function scenario28() {
     JSON.stringify({ v: vBeforeLeave + 1, inv: cInviteOnB, B: brief(bAfter), A: brief(aAfter), same: JSON.stringify(aAfter.state) === JSON.stringify(bAfter.state), bad: allActive(G28, ["A", "B"]) }));
 }
 
+// ── 30 邀请批次随群主签名的状态/转让链传递（2026-12-25）──────────────────────────
+//
+// 缺陷：`gk-invite:{len}:{group}{member}` 是**每台设备各自**的邀请账本。C 重邀（批次 1）后
+// A→B 转让；B 本机账本仍是 0 → C 用当前批次 1 签的退群证明被 B 拒绝
+// （`invitation batch 1 is not current (0)`）。旧群主 A 签名的 `GroupStateV2` 现在携带
+// `invite_batches`（每个当前成员一个批次）：接受签名状态/转让链时据此补种本机账本（只升不降），
+// 退群证明按签名状态里的批次校验：旧批次 0 被拒、当前批次 1 通过。
+// 「B 完全离线、只靠转让封套首次得知 C:1」的离线分支由 DB 单测
+// `transfer_carries_current_invite_batches_to_new_owner_and_gates_leave_proofs` 覆盖；本 e2e 走
+// 真实 Hello 的 v3 补种 → 转让保留 → B 重启 → C 离线签旧/新批次证明的完整链路。
+//   ① C 以批次 0 合法退群 → A 移除 C、轮换 K301→K302、发布 v2（ABD）；B/D 在线收敛。
+//   ② 全员停机后 A 显式重邀 C（gk-invite:C 0→1）→ B/C/D 重启经真实 Hello 先收 A 的
+//      Grant(ABCD) 补名册、再收 v3（ABCD，invite_batches:C=1）；A/B/C/D 接受 v3 时从签名
+//      状态补种各自本机账本（B 从 0→1）。
+//   ③ 停机复刻 A→B 转让落库：A 的 gsv2 换成夹具 t4（issuer=A/creator=B/ABCD/epoch2/K302/
+//      invite_batches:{A:0,B:0,C:1,D:0}）。A/B/D 上线经真实 Hello 接受 t4；B 作为新群主
+//      重签（issuer=B、版本 ≥5、invite_batches 仍 C=1）并广播，A/D 收敛同一封套；B 重启后
+//      仍保持该状态/active/C 批次 1 与 gk-invite:C=1。
+//   ④ C 一直离线（本地 v3/creator=A/gk-seen:A=1），写退群证明后由真实 C 身份直连 B：
+//      先发旧批次 0 → B 按签名状态批次 1 拒绝、名册/状态/K/轮换全不变；同一链路再发当前
+//      批次 1 → B 接受，移除 C、K302→K303、epoch3、发布 v5（ABD，issuer=B）；A/D 收敛 active。
+async function scenario30() {
+  await stopAll();
+  const k1Raw = ctx.keys.g30k1;
+  const k1b64 = k1Raw.toString("base64");
+  const aId = ctx.crypto.A.deviceId;
+  const bId = ctx.crypto.B.deviceId;
+  const cId = ctx.crypto.C.deviceId;
+  const dId = ctx.crypto.D.deviceId;
+  const groupLen = Buffer.byteLength(G30, "utf8");
+  const inviteSlot = `gk-invite:${groupLen}:${G30}${cId}`;
+  const seenSlotOnC = (ownerId) => `gk-seen:${groupLen}:${G30}${ownerId}`;
+  const env1 = makeEnvelope({
+    gid: G30, name: G30_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1Raw, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G30, name: G30_NAME, keyRaw: k1Raw, env: env1, prefix: "30 " });
+  const start = snapshotAll(G30);
+  check("30 起点：四端经真实 Hello 接受 G30 v1（A 签发/creator=A/管理员 B/名册 ABCD/K301/epoch1/active）；旧格式状态不含 invite_batches，A 的 gk-invite:C=0",
+    ORDER.every((l) => {
+      const s = start[l];
+      return s.state?.state?.state_version === 1 && s.state?.issuer === aId
+        && s.group?.creator === aId && s.state?.state?.creator === aId
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === k1b64 && s.epoch === 1 && v2Mirror(NODES[l], G30, s).active
+        && !Object.prototype.hasOwnProperty.call(s.state?.state ?? {}, "invite_batches");
+    })
+      && (setting(NODES.A, inviteSlot) ?? "0") === "0",
+    "四端 v1/ABCD/K301/epoch1/active；state 无 invite_batches；A gk-invite:C=0",
+    JSON.stringify({ A: brief(start.A), inv: setting(NODES.A, inviteSlot), bad: allActive(G30) }));
+
+  // ① C 以当前批次 0 合法退群：A 移除 C、轮换 K301→K302、发布 v2（ABD）；B/D 在线收敛。
+  await stopOne(NODES.C);
+  await sleep(1500);
+  const cLeave0 = signGroupMemberLeave(ctx.crypto.C, { groupId: G30, invitationNumber: 0, stateVersion: 1 });
+  seedLeftMember("C", G30, k1Raw, { stateVersion: 1, invitationNumber: 0, proof: cLeave0 });
+  const leavePeer0 = await sendMemberLeftAs("C", ["A"], G30, "C", cLeave0);
+  await waitFor(() => {
+    const a = snap(NODES.A, G30);
+    return a.state?.state?.state_version === 2
+      && JSON.stringify(memberLabelsFromNames(a.members)) === JSON.stringify(["A", "B", "D"])
+      && a.epoch === 2 && a.gk && a.gk !== k1b64 && v2Mirror(NODES.A, G30, a).active;
+  }, 120_000, "30 C 批次0 合法退群被 A 接受：移除 C、K301→K302、发布 v2（ABD）");
+  await waitFor(() => ["B", "D"].every((l) => {
+    const s = snap(NODES[l], G30);
+    return s.state?.state?.state_version === 2
+      && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "D"])
+      && s.epoch === 2 && v2Mirror(NODES[l], G30, s).active;
+  }), 120_000, "30 在线 B/D 接受 v2（ABD/K302/epoch2/active）");
+  await sleep(700);
+  leavePeer0.close();
+  const aAfterLeave = snap(NODES.A, G30);
+  const k2b64 = aAfterLeave.gk;
+  const k2Raw = Buffer.from(k2b64, "base64");
+  check("30 C 批次0 退群生效：A/B/D 同一 v2 封套（ABD/K302/epoch2/active）；C 停机删除态（无群/无钥/floor1/gk-left=A）且其本机仍保留批次0退群意图",
+    aAfterLeave.state?.state?.state_version === 2 && aAfterLeave.epoch === 2 && aAfterLeave.gk === k2b64
+      && v2Mirror(NODES.A, G30, aAfterLeave).active
+      && ["B", "D"].every((l) => {
+        const s = snap(NODES[l], G30);
+        return JSON.stringify(s.state) === JSON.stringify(aAfterLeave.state)
+          && s.gk === k2b64 && s.epoch === 2 && v2Mirror(NODES[l], G30, s).active;
+      })
+      && snap(NODES.C, G30).group === null && snap(NODES.C, G30).gk === null
+      && snap(NODES.C, G30).floor === "1" && snap(NODES.C, G30).left === aId,
+    "A/B/D v2/ABD/K302/epoch2/active 同封套；C 删除态/floor1/gk-left=A",
+    JSON.stringify({ A: brief(aAfterLeave), C: brief(snap(NODES.C, G30)), bad: allActive(G30, ["A", "B", "D"]) }));
+
+  // ② 全员停机后 A 重邀 C（gk-invite:C=1）；B/C/D 重启时先经 A 的 Grant(ABCD) 刷新名册
+  //    （否则旧名册 ABD 会被「入群邀请」门拒绝接受含 C 的 v3），随后 A 扇出 v3；四端接受 v3
+  //    时从签名状态补种本机账本（A 账本 1、B 账本 0→1、C gk-seen:A=1）。
+  await stopAll();
+  seedReinviteMember(NODES.A, G30, "C");
+  check("30 重邀夹具落点：A 显式加回 C（gk-invite:C 0→1、A 名册 ABCD）且尚未推进状态（仍 v2/不含 C）；B 停机且仍停在旧 v2（名册 ABD/未见过 C 的批次）、C 离线删除态",
+    setting(NODES.A, inviteSlot) === "1"
+      && JSON.stringify(memberLabelsFromNames(snap(NODES.A, G30).members)) === JSON.stringify(["A", "B", "C", "D"])
+      && snap(NODES.A, G30).state?.state?.state_version === 2
+      && snap(NODES.B, G30).state?.state?.state_version === 2
+      && snap(NODES.B, G30).state?.state?.members?.includes(cId) === false
+      && snap(NODES.C, G30).group === null
+      && ALL.every((inst) => !procs.has(inst.n)),
+    "invite=1/A 名册 ABCD/v2 未变/B 旧 v2 无 C/C 删除态/全员停机",
+    JSON.stringify({ inv: setting(NODES.A, inviteSlot), A: brief(snap(NODES.A, G30)), B: brief(snap(NODES.B, G30)), C: brief(snap(NODES.C, G30)) }));
+  for (const l of ["B", "C", "D"]) launch(NODES[l]);
+  for (const l of ["B", "C", "D"]) await bootWait(NODES[l], "30 重邀起 ");
+  await sleep(1000);
+  launch(NODES.A);
+  await bootWait(NODES.A, "30 重邀群主回来 ");
+  await waitFor(() => ORDER.every((l) => {
+    const s = snap(NODES[l], G30);
+    return s.state?.state?.state_version === 3
+      && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+      && s.epoch === 2 && s.gk === k2b64 && v2Mirror(NODES[l], G30, s).active;
+  }), 120_000, "30 重邀后 B/C 经真实 Grant(ABCD)+v3 与 A/D 收敛 v3（ABCD/K302/epoch2/active）");
+  await waitFor(() => setting(NODES.C, seenSlotOnC(aId)) === "1", 30_000, "30 C 记录 A 的 grant invitation=1");
+  await sleep(800);
+  const aReinvited = snap(NODES.A, G30);
+  const cReinvited = snap(NODES.C, G30);
+  const cStateVersion = cReinvited.state?.state?.state_version;
+  const bReinvited = snap(NODES.B, G30);
+  const reLayers = ORDER.map((l) => snap(NODES[l], G30));
+  check("30 重邀批次进签名状态并补种本机账本：A/B/C/D 同一 A 签发 v3（ABCD/K302/epoch2/active），invite_batches 恰 4 个当前成员键且 C=1、A/B/D=0；A/B 的 gk-invite:C 都=1（B 从签名状态补种）、C gk-seen:A=1",
+    new Set(reLayers.map((s) => JSON.stringify(s.state))).size === 1
+      && aReinvited.state?.issuer === aId && aReinvited.state?.state?.creator === aId
+      && aReinvited.state?.state?.state_version === 3
+      && Object.keys(aReinvited.state?.state?.invite_batches ?? {}).length === 4
+      && aReinvited.state?.state?.invite_batches?.[cId] === 1
+      && aReinvited.state?.state?.invite_batches?.[aId] === 0
+      && aReinvited.state?.state?.invite_batches?.[bId] === 0
+      && aReinvited.state?.state?.invite_batches?.[dId] === 0
+      && setting(NODES.A, inviteSlot) === "1"
+      && setting(NODES.B, inviteSlot) === "1"
+      && setting(NODES.C, seenSlotOnC(aId)) === "1"
+      && bReinvited.state?.state?.state_version === 3
+      && v2Mirror(NODES.B, G30, bReinvited).active,
+    "四端同一 v3/ABCD/C:1；A invite=1、B invite=1（补种）；C seen:A=1",
+    JSON.stringify({ A: brief(aReinvited), C: brief(cReinvited), B: brief(bReinvited), invA: setting(NODES.A, inviteSlot), invB: setting(NODES.B, inviteSlot), seenA: setting(NODES.C, seenSlotOnC(aId)), bad: allActive(G30) }));
+
+  // ③ A→B 转让（v4）：旧群主 A 签名的状态携带当前批次 C:1；B 离线期间没收到 v3，只能靠转让
+  //    封套得知 C 的当前批次。B 接受时补种 gk-invite:C=1，重启后仍保持。
+  await stopAll();
+  const t4 = makeTransferEnvelope({
+    gid: G30, name: G30_NAME, fromLabel: "A", toLabel: "B",
+    adminLabels: [], memberLabels: ORDER, version: 4, epoch: 2, keyRaw: k2Raw, clock: nowMs(),
+    inviteBatches: { [aId]: 0, [bId]: 0, [cId]: 1, [dId]: 0 },
+  });
+  ctx.keys.g30T4 = t4;
+  const t4Keys = Object.keys(t4.state.invite_batches ?? {});
+  check("30 转让夹具自检：v4 封套签名有效；state 字段顺序 clock→invite_batches，invite_batches 键按 BTreeMap 字典序（与 Rust 签名材料同形），C=1/其余 0",
+    verifyGroupStateEnvelope(t4)
+      && t4.state.invite_batches?.[cId] === 1 && t4Keys.length === 4
+      && JSON.stringify(t4Keys) === JSON.stringify([...t4Keys].sort())
+      && JSON.stringify(Object.keys(t4.state).slice(-2)) === JSON.stringify(["clock", "invite_batches"]),
+    "封套签名有效 / keys 排序 / clock 后紧跟 invite_batches / C=1",
+    JSON.stringify({ keys: t4Keys, tail: Object.keys(t4.state).slice(-2), batches: t4.state.invite_batches }));
+  seedOwnerTransferOn(NODES.A, G30, t4, "B");
+  for (const l of ["A", "B", "D"]) launch(NODES[l]);
+  for (const l of ["A", "B", "D"]) await bootWait(NODES[l], "30 转让 ");
+  // B 接受 A 签发的转让 v4 后，新群主首次 prepare 会以自己身份重签（issuer=B，版本 ≥5）并保留
+  // invite_batches；A/D 接受这份 B 签发状态。等待三方收敛到同一份 B 签发状态（creator=B、C:1）。
+  await waitFor(() => {
+    const states = ["A", "B", "D"].map((l) => snap(NODES[l], G30));
+    return new Set(states.map((s) => JSON.stringify(s.state))).size === 1
+      && states.every((s, i) => {
+        const l = ["A", "B", "D"][i];
+        return s.group?.creator === bId && s.state?.state?.creator === bId
+          && s.state?.issuer === bId && s.state?.state?.state_version >= 4
+          && s.state?.state?.invite_batches?.[cId] === 1
+          && s.gk === k2b64 && s.epoch === 2
+          && v2Mirror(NODES[l], G30, s).active;
+      });
+  }, 120_000, "30 A→B 转让后 A/B/D 收敛同一 B 签发状态（creator=B/issuer=B/v≥4/ABCD/C:1/K302/epoch2/active）");
+  await sleep(800);
+  // B 重启：补种的 gk-invite:C=1 与已接受转让状态都必须持久保存。
+  await stopOne(NODES.B);
+  await sleep(1500);
+  launch(NODES.B);
+  await bootWait(NODES.B, "30 B 重启 ");
+  await waitFor(() => {
+    const s = snap(NODES.B, G30);
+    return s.group?.creator === bId && s.state?.state?.creator === bId
+      && s.state?.issuer === bId
+      && s.state?.state?.state_version >= 4
+      && s.state?.state?.invite_batches?.[cId] === 1
+      && setting(NODES.B, inviteSlot) === "1"
+      && v2Mirror(NODES.B, G30, s).active;
+  }, 60_000, "30 B 重启后仍为 creator=B/active、签名状态 C 批次=1、本机 gk-invite:C=1");
+  await sleep(800);
+  const bBeforeLeave = snap(NODES.B, G30);
+  const bLeaveVersion = bBeforeLeave.state?.state?.state_version;
+  check("30 转让保留并交给新群主当前邀请批次：A/B/D 同一 B 签发状态（issuer=B/creator=B/v" + bLeaveVersion + "/ABCD/K302/epoch2/active，由 A 签发的 v4 转让封套续接而来），invite_batches 覆盖 ABCD 且 C=1；B 本机 gk-invite:C=1 经转让与重启仍保持、未被回落为 0；C 离线本地仍 v3/creator=A/seen:A=1",
+    JSON.stringify(bBeforeLeave.state) === JSON.stringify(snap(NODES.A, G30).state)
+      && JSON.stringify(bBeforeLeave.state) === JSON.stringify(snap(NODES.D, G30).state)
+      && bBeforeLeave.state?.issuer === bId && bBeforeLeave.state?.state?.creator === bId
+      && Object.keys(bBeforeLeave.state?.state?.invite_batches ?? {}).length === 4
+      && bBeforeLeave.state?.state?.invite_batches?.[cId] === 1
+      && bBeforeLeave.state?.state?.invite_batches?.[aId] === 0
+      && setting(NODES.B, inviteSlot) === "1"
+      && bBeforeLeave.state?.state?.key_epoch === 2
+      && bBeforeLeave.gk === k2b64 && bBeforeLeave.epoch === 2
+      && v2Mirror(NODES.B, G30, bBeforeLeave).active
+      && snap(NODES.C, G30).state?.state?.creator === aId
+      && setting(NODES.C, seenSlotOnC(aId)) === "1",
+    "A/B/D 同封套/issuer=B/creator=B/v" + bLeaveVersion + "/C:1；B gk-invite:C=1（重启后仍 1）/active；C 离线 v3/creator=A/seen:A=1",
+    JSON.stringify({ v: bLeaveVersion, invB: setting(NODES.B, inviteSlot), B: brief(bBeforeLeave), C: brief(snap(NODES.C, G30)), bad: allActive(G30, ["A", "B", "D"]) }));
+
+  // ④ C（离线，本地 v3/creator=A/gk-seen:A=1）退群：旧批次 0 先被 B 拒绝，当前批次 1 被接受。
+  const oldProof = signGroupMemberLeave(ctx.crypto.C, { groupId: G30, invitationNumber: 0, stateVersion: cStateVersion });
+  const cLeave1 = signGroupMemberLeave(ctx.crypto.C, { groupId: G30, invitationNumber: 1, stateVersion: cStateVersion });
+  seedLeftMember("C", G30, k2Raw, { stateVersion: cStateVersion, invitationNumber: 1, proof: cLeave1, ownerLabel: "A" });
+  const stalePeer = await sendMemberLeftAs("C", ["B"], G30, "C", oldProof);
+  await waitFor(() => allLogLines(NODES.B).some((l) => l.includes("code=GROUP_MEMBER_LEFT_PROOF_REJECTED")
+    && l.includes(`group=${G30}`) && l.includes(`reported=${cId}`)
+    && l.includes("invitation batch 0 is not current (1)")), 30_000, "30 旧批次0证明被 B 按签名状态当前批次1拒绝");
+  await sleep(700);
+  const bAfterStale = snap(NODES.B, G30);
+  const aAfterStale = snap(NODES.A, G30);
+  check("30 旧批次0证明被拒（不忽略批次闸）：B 作为新群主留 GROUP_MEMBER_LEFT_PROOF_REJECTED(reported=C, reason=invitation batch 0 is not current (1))；B/A 仍同封套 v" + bLeaveVersion + "（ABCD/K302/epoch2/active）、C 仍在名册、无轮换/状态推进/系统移除",
+    bAfterStale.state?.state?.state_version === bLeaveVersion
+      && JSON.stringify(bAfterStale.state) === JSON.stringify(bBeforeLeave.state)
+      && JSON.stringify(aAfterStale.state) === JSON.stringify(bBeforeLeave.state)
+      && JSON.stringify(memberLabelsFromNames(bAfterStale.members)) === JSON.stringify(["A", "B", "C", "D"])
+      && bAfterStale.gk === k2b64 && bAfterStale.epoch === 2
+      && v2Mirror(NODES.B, G30, bAfterStale).active,
+    "PROOF_REJECTED(batch 0 not current 1)；B/A 仍 v" + bLeaveVersion + "/ABCD/K302/epoch2/active",
+    JSON.stringify({ B: brief(bAfterStale), A: brief(aAfterStale), rejected: allLogLines(NODES.B).filter((l) => l.includes("GROUP_MEMBER_LEFT_PROOF_REJECTED")).slice(-2) }));
+
+  // 同一条已认证链路再发当前批次 1 的证明：B 校验签名/当前成员/当前批次1/状态版本/event → 移除 C。
+  stalePeer.send(cId, cLeave1);
+  await waitFor(() => {
+    const sb = snap(NODES.B, G30);
+    const sa = snap(NODES.A, G30);
+    return sb.state?.state?.state_version === bLeaveVersion + 1
+      && sb.state?.issuer === bId && sb.state?.state?.creator === bId
+      && JSON.stringify(memberLabelsFromNames(sb.members)) === JSON.stringify(["A", "B", "D"])
+      && sb.epoch === 3 && sb.gk && sb.gk !== k2b64 && v2Mirror(NODES.B, G30, sb).active
+      && sa.state?.state?.state_version === bLeaveVersion + 1
+      && JSON.stringify(memberLabelsFromNames(sa.members)) === JSON.stringify(["A", "B", "D"])
+      && sa.gk === sb.gk && sa.epoch === 3 && v2Mirror(NODES.A, G30, sa).active;
+  }, 120_000, "30 新群主 B 接受 C 当前批次1证明：移除 C、K302→K303、发布 v" + (bLeaveVersion + 1) + "（ABD）；A 收敛 active");
+  await waitFor(() => countLogFields(NODES.B.log, "code=GROUP_MEMBER_LEFT_PROOF_ACCEPTED", {
+    group: G30, reported: cId, owner: "true", event: cLeave1.event_id,
+  }) >= 1, 30_000, "30 新群主 B 留 GROUP_MEMBER_LEFT_PROOF_ACCEPTED(owner=true, event)");
+  await sleep(800);
+  stalePeer.close();
+  const bAfter = snap(NODES.B, G30);
+  const aAfter = snap(NODES.A, G30);
+  const dAfter = snap(NODES.D, G30);
+  const k3b64 = bAfter.gk;
+  check("30 当前批次1证明被新群主 B 接受：C（state_version=" + cStateVersion + "、invitation=1）的签名证明按已签名 invite_batches C=1 校验通过 → 移除 C、K302→K303、epoch3、发布 v" + (bLeaveVersion + 1) + "（ABD，issuer=B）；A/D 收敛同一封套 active；B 日志 PROOF_ACCEPTED(owner=true,event)；C 不在名册/wraps/v2_members/invite_batches",
+    bAfter.state?.state?.creator === bId && bAfter.state?.state?.state_version === bLeaveVersion + 1
+      && bAfter.state?.state?.key_epoch === 3
+      && JSON.stringify(memberLabelsFromNames(bAfter.members)) === JSON.stringify(["A", "B", "D"])
+      && JSON.stringify((bAfter.state?.state?.v2_members ?? []).map((x) => ctx.labelByRuntime[x.device_id]).sort()) === JSON.stringify(["A", "B", "D"])
+      && JSON.stringify((bAfter.state?.state?.key_wraps ?? []).map((w) => ctx.labelByRuntime[w.member_id]).sort()) === JSON.stringify(["A", "B", "D"])
+      && JSON.stringify(Object.keys(bAfter.state?.state?.invite_batches ?? {}).sort()) === JSON.stringify([aId, bId, dId].sort())
+      && !Object.prototype.hasOwnProperty.call(bAfter.state?.state?.invite_batches ?? {}, cId)
+      && bAfter.epoch === 3 && bAfter.gk === k3b64 && k3b64 !== k2b64
+      && retiredMarker(NODES.B, G30, k2Raw)
+      && v2Mirror(NODES.B, G30, bAfter).active
+      && JSON.stringify(aAfter.state) === JSON.stringify(bAfter.state)
+      && aAfter.gk === k3b64 && aAfter.epoch === 3 && v2Mirror(NODES.A, G30, aAfter).active
+      && JSON.stringify(dAfter.state) === JSON.stringify(bAfter.state)
+      && dAfter.gk === k3b64 && dAfter.epoch === 3 && v2Mirror(NODES.D, G30, dAfter).active
+      && countLogFields(NODES.B.log, "code=GROUP_MEMBER_LEFT_PROOF_ACCEPTED", {
+        group: G30, reported: cId, owner: "true", event: cLeave1.event_id,
+      }) >= 1,
+    "B: v" + (bLeaveVersion + 1) + "/ABD/epoch3/K303/issuer=B/active/K302 retired；A/D 同封套；PROOF_ACCEPTED(owner=true)",
+    JSON.stringify({ v: bLeaveVersion + 1, B: brief(bAfter), A: brief(aAfter), D: brief(dAfter), same: JSON.stringify(aAfter.state) === JSON.stringify(bAfter.state), bad: allActive(G30, ["A", "B", "D"]) }));
+}
+
 // ── 29 同一签名状态重送时从已验签状态恢复当前群钥（2026-12-25）──────────────────
 //
 // 缺陷：`apply_direct_group_state_v2` 在候选序列化字节 == 已存 `gsv2` 时**先** `Ok(false)`，
@@ -8408,6 +8682,7 @@ export async function runE2eeV2MultiNode() {
     ctx.keys.g28k1 = randomBytes(32);
     ctx.keys.g29k1 = randomBytes(32);
     ctx.keys.g29k8 = randomBytes(32);
+    ctx.keys.g30k1 = randomBytes(32);
     ctx.keys.g2v1Env = makeEnvelope({
       gid: G2, name: G2_NAME, adminLabels: ["B"], memberLabels: ORDER,
       version: 1, epoch: 1, keyRaw: ctx.keys.g2k1, clock: nowMs(),
@@ -8497,6 +8772,9 @@ export async function runE2eeV2MultiNode() {
     });
     step("29 同一签名状态重送恢复群钥：A 群主离线、B 持 v8/K8、C 有 v8 但 gk 缺失/错误 32 字节钥且只连 B —— B 转发同一 v8 时 C 先从已验签状态解封/安装 K8 再 ACK（无假 ACK），状态/名册/提示/版本不变；恢复后 C 收/发消息与群文件、排队 outbox/文件走既有路径成功，错误钥退役、epoch 校正；重启后持久 K8 仍有效且不再触发恢复", async () => {
       await scenario29();
+    });
+    step("30 邀请批次随签名状态/转让链传递：C 重邀批次1（A 签发 v3 携带 invite_batches C=1）→ A→B 转让（v4 仍带 C=1，B 重签保留）→ B 重启后 gk-invite:C=1 → C 离线发旧批次0证明被 B 按当前批次1拒绝、名册/状态/K 不变；同链路发当前批次1证明被接受 → 移除 C/轮换 K302→K303/发布下一版（ABD），A/D 收敛 active", async () => {
+      await scenario30();
     });
     step("17 发送者入队提交后立刻崩溃（停机同形写入消息+outbox 表达提交与首次投递之间的崩溃）→ 四端重启后 m17a 恰一次、outbox 收尾；m17b/m17c 入队后 A 在 B 收到、C/D 离线时被真 SIGKILL → 盘上消息与 pending 行仍在；重启 A、C/D 上线后队列排空、四端各 1 行；A 再重启不重投不复活", async () => {
       await scenario17();

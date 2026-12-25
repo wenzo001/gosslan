@@ -650,6 +650,7 @@ fn stale_owner_group_key_grant_cannot_roll_back_a_signed_v2_key() {
             wrap("peer", &peer.x25519_public_b64()),
         ],
         clock: 10,
+        invite_batches: Default::default(),
     };
     let envelope = sign_group_state(&owner, "owner", state);
     let installed = std::cell::Cell::new(None);
@@ -1206,6 +1207,7 @@ fn legacy_group_key_snapshot_cannot_overwrite_a_signed_group_name() {
             wrap("me", &me.x25519_public_b64()),
         ],
         clock: 10,
+        invite_batches: Default::default(),
     };
     let envelope = sign_group_state(&owner, "owner", state);
     assert_eq!(
@@ -1521,6 +1523,7 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
             wrap("peer", &peer.x25519_public_b64()),
         ],
         clock: 10,
+        invite_batches: Default::default(),
     };
     let envelope = sign_group_state(&owner, "owner", state);
     assert_eq!(
@@ -1988,6 +1991,7 @@ fn signed_state_authority_blocks_legacy_admin_and_rename_when_protection_incompl
                 wrap("peer", &peer.x25519_public_b64()),
             ],
             clock: 10,
+            invite_batches: Default::default(),
         },
     );
     assert_eq!(
@@ -2446,6 +2450,7 @@ fn signed_state_authority_rejects_grantless_snapshot_and_gossip_when_protection_
                 wrap("peer", &peer.x25519_public_b64()),
             ],
             clock: 10,
+            invite_batches: Default::default(),
         },
     );
     assert_eq!(
@@ -2718,6 +2723,7 @@ fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
             v2_members: vec![owner_proof, successor_proof.clone(), other_proof.clone()],
             key_wraps: Vec::new(),
             clock: 10,
+            invite_batches: Default::default(),
         },
     );
     assert_eq!(
@@ -3314,6 +3320,7 @@ fn group_protection_level_reports_legacy_unknown_v2_and_surfaces_read_errors() {
                 wrap("me", &me.x25519_public_b64()),
             ],
             clock: 10,
+            invite_batches: Default::default(),
         },
     );
     assert_eq!(

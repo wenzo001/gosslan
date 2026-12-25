@@ -206,7 +206,7 @@ export function unwrapGroupKey({ localX25519Raw, groupId, epoch, issuer, recipie
 /// 旧群主身份，和 Rust `sign_group_transfer_v2` 的线格式一致。
 export function buildOwnerGroupState({
   groupId, name, creator, admins, members, stateVersion, keyEpoch, groupKey,
-  owner, issuerNode = null, attestations, clock, includeWraps = true,
+  owner, issuerNode = null, attestations, clock, includeWraps = true, inviteBatches = null,
 }) {
   const issuer = issuerNode ?? owner;
   const sortedMembers = [...members].sort();
@@ -242,6 +242,15 @@ export function buildOwnerGroupState({
     key_wraps: keyWraps,
     clock,
   };
+  // 可选邀请批次快照：与 Rust `GroupStateV2.invite_batches` 同形——必须放在 `clock` 之后，
+  // 且 BTreeMap 序列化按成员 id 字典序（JS 对象插入序必须显式排序，否则签名材料不一致）。
+  // 空映射/未传时不写该字段：旧夹具签出的旧状态字节与旧签名保持兼容。
+  const batchKeys = Object.keys(inviteBatches ?? {});
+  if (batchKeys.length > 0) {
+    const sortedBatches = {};
+    for (const key of [...batchKeys].sort()) sortedBatches[key] = inviteBatches[key];
+    state.invite_batches = sortedBatches;
+  }
   const envelope = signGroupState({
     issuer: issuer.deviceId, edPriv: issuer.edPriv, ed25519Pub: issuer.ed25519Pub, state,
   });

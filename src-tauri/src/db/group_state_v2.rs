@@ -2,6 +2,8 @@
 // - settings KV（`gsv2:{group_id}`）中已接受的 v2 群状态：严格读取、写入与接受判定
 // - 签名群资料、成员关系、已有会话标题与本机群钥的原子应用
 
+use std::collections::BTreeMap;
+
 use crate::e2ee_v2::{accept_group_state_after, validate_group_state_v2, GroupStateEnvelopeV2};
 
 /// settings 里一份已接受 v2 群状态的存储键。按群 id 隔离，一个群一份。
@@ -1362,7 +1364,12 @@ pub(crate) fn verify_group_member_leave_proof(
                 proof.state_version, state.state_version
             ));
         }
-        let expected = invitation_number(conn, group_id, &proof.device_id).map_err(|e| e.to_string())?;
+        // 当前成员以**已接受签名状态**里的邀请批次为准（群主转让后新群主靠旧主签过的
+        // `invite_batches` 知道该成员当前批次）；旧状态没有该字段时回退本机 `gk-invite`。
+        let expected = match state.invite_batches.get(&proof.device_id) {
+            Some(batch) => *batch,
+            None => invitation_number(conn, group_id, &proof.device_id).map_err(|e| e.to_string())?,
+        };
         if proof.invitation_number != expected {
             return Err(format!(
                 "leave proof invitation batch {} is not current ({expected})",
@@ -1480,6 +1487,7 @@ fn accept_group_state_v2(
             }
             accept_group_state_after(anchor, step)?;
             remember_transfer_v2(&tx, step)?;
+            seed_invitation_batches_from_state(&tx, &step.state)?;
             anchor = Some(step);
         }
     }
@@ -1584,6 +1592,9 @@ fn accept_group_state_v2(
     }
     set_group_state_v2(&tx, candidate)
         .map_err(|e| format!("failed to persist v2 group state for group {group_id:?}: {e}"))?;
+    // 把旧群主签过名的当前邀请批次补种到本机账本（只升不降）：新群主 B 由此获得各成员
+    // 的当前批次；旧状态无 `invite_batches` 时为空映射，不改变本机已有计数。
+    seed_invitation_batches_from_state(&tx, &candidate.state)?;
     // 群主签名的更高版本状态已经提交：名册/群钥epoch 由这份权威状态与单调性决定，旧的
     // 主动退群记录不再用于拒绝旧快照。清除本群记录，合法的「群主先处理退群并发布不含
     // 退群者的状态，再按 gk-invite 重邀」才能沿用既有机制重新加回成员。
@@ -1594,6 +1605,35 @@ fn accept_group_state_v2(
     clear_group_leave_proofs(&tx, group_id).map_err(|e| e.to_string())?;
     clear_group_leave_self_proof(&tx, group_id).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
+}
+
+/// 用已接受（含转让链）签名状态里的 `invite_batches` 抬高本机 `gk-invite` 计数。
+///
+/// 只在验证通过、即将提交的同一事务内调用；只升不降（`raise_invitation_number`），
+/// 所以旧状态/低批次重放不会把账本改小。键已由 `validate_group_state_v2` 限定为当前成员。
+fn seed_invitation_batches_from_state(
+    conn: &Connection,
+    state: &crate::e2ee_v2::GroupStateV2,
+) -> Result<(), String> {
+    for (member, batch) in &state.invite_batches {
+        raise_invitation_number(conn, &state.group_id, member, *batch)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 已存状态的邀请批次快照与本次将签出的批次是否等价。
+///
+/// 旧状态没有 `invite_batches` 字段时按 0 处理：当前账本也全为 0 时等价（保留旧封套、
+/// 不因补字段推进版本）；只要有非零批次或更低的旧值就必须重签，把当前批次写进签名状态。
+fn saved_invite_batches_match(
+    saved: &BTreeMap<String, u64>,
+    current: &BTreeMap<String, u64>,
+) -> bool {
+    current
+        .iter()
+        .all(|(member, batch)| saved.get(member).copied().unwrap_or(0) == *batch)
+        && saved.keys().all(|member| current.contains_key(member))
 }
 
 /// 只在本机群主签发或重投自己签过的转让时返回封套。调用者持 DB 锁。
@@ -1628,6 +1668,19 @@ pub(crate) fn prepare_owner_group_state_v2(
                     && e.state.name == group.name
             })
             .map(|e| (e, false)));
+    }
+    // 当前每个成员的邀请批次：本机 `gk-invite` 账本与本地已接受状态里的签名快照取较大值
+    // （只升不降）；只覆盖当前名册，已移除成员不会写回状态。
+    let mut invite_batches: BTreeMap<String, u64> = BTreeMap::new();
+    for member in &group.members {
+        let mut batch = invitation_number(conn, group_id, member).map_err(|e| e.to_string())?;
+        if let Some(saved) = local
+            .as_ref()
+            .and_then(|e| e.state.invite_batches.get(member))
+        {
+            batch = batch.max(*saved);
+        }
+        invite_batches.insert(member.clone(), batch);
     }
     let mut proofs = Vec::with_capacity(group.members.len());
     for member in &group.members {
@@ -1671,6 +1724,9 @@ pub(crate) fn prepare_owner_group_state_v2(
             && s.name == group.name
             && s.v2_members == proofs
             && s.key_epoch == epoch
+            // 旧状态没有 invite_batches 字段且账本全为 0 时不算变化（不凭空推进版本）；
+            // 一旦有非零批次（重邀/转让带来的）就必须签出新状态把当前批次带出去。
+            && saved_invite_batches_match(&s.invite_batches, &invite_batches)
         {
             return Ok(Some((saved.clone(), false)));
         }
@@ -1682,6 +1738,7 @@ pub(crate) fn prepare_owner_group_state_v2(
         local.as_ref(),
         &proofs,
         get_clock(conn, &format!("group:{group_id}")),
+        Some(&invite_batches),
     )?;
     if let Some(encoded) = raw {
         let key: [u8; 32] = STANDARD.decode(encoded).map_err(|e| e.to_string())?
@@ -1801,6 +1858,7 @@ mod group_state_v2_tests {
         MEMBER_V2_VERSION,
     };
     use rusqlite::{params, Connection};
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const GROUP: &str = "group-v2";
@@ -1867,6 +1925,7 @@ mod group_state_v2_tests {
                     },
                 ],
                 clock: 1_700_000_000_000,
+                invite_batches: BTreeMap::new(),
             }
         }
 
@@ -5895,6 +5954,309 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
                 &member_key(&actors, OWNER),
             )
             .is_err()
+        );
+    }
+
+    /// 2026-12-25 发布阻塞项：邀请批次随群主签名的状态/转让链传递，新群主据此校验退群证明。
+    ///
+    /// 旧群主 A 重邀 C（`gk-invite:C=1`）后把群转让给离线期间只持有旧格式 v3 锚点的 B；
+    /// B 接受转让后从签名状态补种 `gk-invite:C=1`，旧批次 0 的证明被拒、当前批次 1 的
+    /// 证明通过；B 再重邀 C（1→2）并签发新状态后，批次 1 的旧证明失效、批次 2 通过。
+    #[test]
+    fn transfer_carries_current_invite_batches_to_new_owner_and_gates_leave_proofs() {
+        let actors = GroupActors::generate();
+        // ── 旧群主 A：v1 四成员批次全 0；移除 C；显式重邀 C（批次 1）→ v3 携带 C:1；
+        //    再转让 A→B（v4，仍由 A 签发）。
+        let sender = mem_with_schema();
+        seed_online_sender(&sender, &actors);
+        set_setting(&sender, &format!("gk-epoch:{GROUP}"), "2").unwrap();
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(first.state.state_version, 1);
+        assert_eq!(first.state.invite_batches.get(MEMBER), Some(&0));
+        assert_eq!(first.state.invite_batches.len(), 4, "新状态必须带齐四名当前成员的批次");
+        assert!(first.state.invite_batches.contains_key(ADMIN_A));
+        super::remove_group_member(&sender, GROUP, MEMBER).unwrap();
+        let without_member =
+            super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+                .unwrap()
+                .unwrap()
+                .0;
+        assert!(!without_member.state.invite_batches.contains_key(MEMBER));
+        assert_eq!(without_member.state.invite_batches.len(), 3);
+        super::invite_group_member(&sender, GROUP, MEMBER, OWNER).unwrap();
+        assert_eq!(
+            super::invitation_number(&sender, GROUP, MEMBER).unwrap(),
+            1,
+            "显式重邀必须推进旧群主本机账本"
+        );
+        let reinvited = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(reinvited.state.state_version, 3);
+        assert_eq!(
+            reinvited.state.invite_batches.get(MEMBER),
+            Some(&1),
+            "重邀后的当前批次必须进新签名状态"
+        );
+        assert_eq!(reinvited.state.invite_batches.get(OWNER), Some(&0));
+        let tx = sender.unchecked_transaction().unwrap();
+        super::sign_group_transfer_v2(&tx, GROUP, OWNER, &actors.owner, ADMIN_A).unwrap();
+        super::set_group_creator(&tx, GROUP, ADMIN_A).unwrap();
+        tx.commit().unwrap();
+        let transfer = get_group_state_v2(&sender, GROUP).unwrap().unwrap();
+        assert_eq!(transfer.issuer, OWNER);
+        assert_eq!(transfer.state.creator, ADMIN_A);
+        assert_eq!(transfer.state.state_version, 4);
+        assert_eq!(
+            transfer.state.invite_batches.get(MEMBER),
+            Some(&1),
+            "转让状态必须保留旧群主签过的当前批次"
+        );
+        assert_eq!(transfer.state.invite_batches.len(), 4);
+        assert_eq!(
+            super::group_transfers_v2(&sender, GROUP).unwrap().last(),
+            Some(&transfer),
+            "转让链必须原样保留带批次的转让封套"
+        );
+        assert_eq!(super::validate_group_state_v2(&transfer), Ok(()));
+
+        // ── 新群主 B：离线期间只持有旧格式 v3 锚点（无 invite_batches），本机 gk-invite:C=0。
+        let receiver = mem_with_schema();
+        seed_online_sender(&receiver, &actors);
+        set_setting(&receiver, &format!("gk-epoch:{GROUP}"), "2").unwrap();
+        assert_eq!(accept_group_state_v2(&receiver, &actors.initial()), Ok(()));
+        assert!(get_group_state_v2(&receiver, GROUP)
+            .unwrap()
+            .unwrap()
+            .state
+            .invite_batches
+            .is_empty());
+        assert_eq!(
+            super::invitation_number(&receiver, GROUP, MEMBER).unwrap(),
+            0,
+            "旧格式锚点不携带批次，B 本机账本仍为 0"
+        );
+        // 转让候选从 v3 旧锚点续接（issuer=A/creator=B），由真实接收入口解封并接受。
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &transfer,
+                &[],
+                None,
+                ADMIN_A,
+                &actors.admin_a,
+                |_| {},
+            ),
+            Ok(true)
+        );
+        let accepted = get_group_state_v2(&receiver, GROUP).unwrap().unwrap();
+        assert_eq!(accepted.state.creator, ADMIN_A);
+        assert_eq!(accepted.state.invite_batches.get(MEMBER), Some(&1));
+        assert_eq!(
+            super::invitation_number(&receiver, GROUP, MEMBER).unwrap(),
+            1,
+            "接受转让后新群主本机账本必须补种为 1"
+        );
+        assert_eq!(
+            get_group_checked(&receiver, GROUP).unwrap().unwrap().creator,
+            ADMIN_A
+        );
+
+        let verify_b = |proof: &crate::e2ee_v2::GroupMemberLeaveProofV2| {
+            super::verify_group_member_leave_proof(
+                &receiver,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                proof,
+                ADMIN_A,
+                &member_key(&actors, ADMIN_A),
+            )
+        };
+        let old0 = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            0,
+            4,
+            "evt-old-0",
+        );
+        let cur1 = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            1,
+            4,
+            "evt-cur-1",
+        );
+        let rejected0 = verify_b(&old0).unwrap_err();
+        assert!(
+            rejected0.contains("invitation batch 0 is not current (1)"),
+            "旧批次 0 必须被拒且原因指向当前批次 1：{rejected0}"
+        );
+        assert_eq!(
+            verify_b(&cur1),
+            Ok(super::LeaveProofStatus::Valid),
+            "新群主 B 必须接受 C 当前批次 1 的退群证明"
+        );
+
+        // ── 转让后 B 再重邀 C：移除 C → prepare v5（不含 C 的批次）→ 重邀（账本 1→2）
+        //    → prepare v6 携带 C:2；旧批次 1/0 证明失效，当前批次 2 通过。
+        super::remove_group_member(&receiver, GROUP, MEMBER).unwrap();
+        let after_leave =
+            super::prepare_owner_group_state_v2(&receiver, GROUP, ADMIN_A, &actors.admin_a)
+                .unwrap()
+                .unwrap()
+                .0;
+        assert_eq!(after_leave.state.state_version, 5);
+        assert!(!after_leave.state.invite_batches.contains_key(MEMBER));
+        super::invite_group_member(&receiver, GROUP, MEMBER, ADMIN_A).unwrap();
+        assert_eq!(
+            super::invitation_number(&receiver, GROUP, MEMBER).unwrap(),
+            2,
+            "转让后重邀必须从补种的批次 1 继续递增到 2"
+        );
+        let reinvited_b =
+            super::prepare_owner_group_state_v2(&receiver, GROUP, ADMIN_A, &actors.admin_a)
+                .unwrap()
+                .unwrap()
+                .0;
+        assert_eq!(reinvited_b.state.state_version, 6);
+        assert_eq!(reinvited_b.state.creator, ADMIN_A);
+        assert_eq!(reinvited_b.state.invite_batches.get(MEMBER), Some(&2));
+        assert!(crate::e2ee_v2::verify_group_state_envelope(&reinvited_b));
+        assert_eq!(super::validate_group_state_v2(&reinvited_b), Ok(()));
+        let stale1 = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            1,
+            6,
+            "evt-stale-1",
+        );
+        let stale0 = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            0,
+            6,
+            "evt-stale-0",
+        );
+        let cur2 = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            2,
+            6,
+            "evt-cur-2",
+        );
+        for (label, proof) in [("batch0", &stale0), ("batch1", &stale1)] {
+            let err = verify_b(proof).unwrap_err();
+            assert!(
+                err.contains("is not current (2)"),
+                "重邀后 {label} 旧证明必须被拒：{err}"
+            );
+        }
+        assert_eq!(
+            verify_b(&cur2),
+            Ok(super::LeaveProofStatus::Valid),
+            "重邀后的当前批次 2 证明必须通过"
+        );
+    }
+
+    /// 接受签名状态时批次只升不降；旧状态没有 `invite_batches` 时退群证明回退本机账本。
+    #[test]
+    fn accepting_states_seeds_invite_batches_without_lowering_and_legacy_states_fall_back() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        let slot = format!("gk-invite:{}:{GROUP}{MEMBER}", GROUP.len());
+        // active_conn 的 v3 旧状态没有 invite_batches：预期批次回退本机 gk-invite 账本。
+        set_setting(&conn, &slot, "2").unwrap();
+        let verify_owner = |proof: &crate::e2ee_v2::GroupMemberLeaveProofV2| {
+            super::verify_group_member_leave_proof(
+                &conn,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                proof,
+                OWNER,
+                &member_key(&actors, OWNER),
+            )
+        };
+        let legacy_current = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            2,
+            3,
+            "evt-legacy-current",
+        );
+        let legacy_stale = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            1,
+            3,
+            "evt-legacy-stale",
+        );
+        let err = verify_owner(&legacy_stale).unwrap_err();
+        assert!(
+            err.contains("invitation batch 1 is not current (2)"),
+            "旧格式状态必须按本机账本 2 拒绝批次 1：{err}"
+        );
+        assert_eq!(
+            verify_owner(&legacy_current),
+            Ok(super::LeaveProofStatus::Valid),
+            "旧格式状态回退本机账本时，当前批次 2 证明必须通过"
+        );
+
+        // 已有账本值 5 高于状态里的 1：接受只补种不回落。
+        set_setting(&conn, &slot, "5").unwrap();
+        let raised = actors.owner_signed(|s| {
+            s.state_version = 4;
+            s.invite_batches.insert(MEMBER.into(), 1);
+        });
+        assert_eq!(accept_group_state_v2(&conn, &raised), Ok(()));
+        assert_eq!(
+            super::invitation_number(&conn, GROUP, MEMBER).unwrap(),
+            5,
+            "接受较低批次的状态不得把本机已有更高账本改小"
+        );
+        // 另一个成员账本 0，状态里 3：接受后必须抬到 3。
+        assert_eq!(
+            super::invitation_number(&conn, GROUP, ADMIN_A).unwrap(),
+            0
+        );
+        let raised2 = actors.owner_signed(|s| {
+            s.state_version = 5;
+            s.invite_batches.insert(MEMBER.into(), 1);
+            s.invite_batches.insert(ADMIN_A.into(), 3);
+        });
+        assert_eq!(accept_group_state_v2(&conn, &raised2), Ok(()));
+        assert_eq!(
+            super::invitation_number(&conn, GROUP, ADMIN_A).unwrap(),
+            3,
+            "状态里的非零批次必须补种到本机账本"
+        );
+        assert_eq!(
+            super::invitation_number(&conn, GROUP, MEMBER).unwrap(),
+            5,
+            "补种不得把已有更高账本回落"
+        );
+        let lowered = actors.owner_signed(|s| {
+            s.state_version = 6;
+            s.invite_batches.insert(MEMBER.into(), 1);
+            s.invite_batches.insert(ADMIN_A.into(), 3);
+        });
+        assert_eq!(accept_group_state_v2(&conn, &lowered), Ok(()));
+        assert_eq!(
+            super::invitation_number(&conn, GROUP, MEMBER).unwrap(),
+            5,
+            "后续低批次状态也不得把账本改小"
         );
     }
 }
