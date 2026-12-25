@@ -7279,6 +7279,9 @@ async function scenario26() {
   const env4 = makeEnvelope({
     gid: G26, name: G26_NAME, adminLabels: ["B"], memberLabels: ["A", "B", "C"],
     version: 4, epoch: 3, keyRaw: k3Raw, clock: nowMs(),
+    // C was re-invited earlier in this scenario (batch 1); the signed state must carry
+    // that batch or the owner would legitimately re-sign v5 just to backfill it.
+    inviteBatches: { [ctx.crypto.C.deviceId]: 1 },
   });
   if (!verifyGroupStateEnvelope(env4)) throw new Error("夹具：G26 v4 群状态签名自检失败");
   seedOwnerRemovedDBeforeForward({
