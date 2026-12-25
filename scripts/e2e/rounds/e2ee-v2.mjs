@@ -7914,7 +7914,7 @@ async function scenario28() {
       && memberLabelsFromNames(sb.members).sort().join(",") === "A,B"
       && sb.epoch === 3 && sb.gk && sb.gk !== k2b64 && v2Mirror(NODES.B, G28, sb).active
       && sa.state?.state?.state_version === vBeforeLeave + 1
-      && memberLabelsFromNames(sa.members).join(",") === "A,B"
+      && memberLabelsFromNames(sa.members).sort().join(",") === "A,B"
       && sa.gk === sb.gk && sa.epoch === 3 && v2Mirror(NODES.A, G28, sa).active;
   }, 120_000, "28 转让后新群主 B 接受 C 的合法签名证明 → 移除 C、K282→K283、发布下一版；A 收敛 AB active");
   await waitFor(() => countLogFields(NODES.B.log, "code=GROUP_MEMBER_LEFT_PROOF_ACCEPTED", { group: G28, reported: cId, owner: "true", event: cLeaveProof2.event_id }) >= 1,
