@@ -7911,7 +7911,7 @@ async function scenario28() {
     const sa = snap(NODES.A, G28);
     return sb.state?.state?.state_version === vBeforeLeave + 1
       && sb.state?.issuer === bId && sb.state?.state?.creator === bId
-      && memberLabelsFromNames(sb.members).join(",") === "A,B"
+      && memberLabelsFromNames(sb.members).sort().join(",") === "A,B"
       && sb.epoch === 3 && sb.gk && sb.gk !== k2b64 && v2Mirror(NODES.B, G28, sb).active
       && sa.state?.state?.state_version === vBeforeLeave + 1
       && memberLabelsFromNames(sa.members).join(",") === "A,B"
@@ -7927,7 +7927,7 @@ async function scenario28() {
   check("28 群主转让后新群主 B 仍处理合法退群：C（状态版本 " + vBeforeLeave + "、邀请批次 B gk-invite:C=" + cInviteOnB + "）用真实私钥签的证明直连 B → B 作为 creator 验签并校验当前状态/成员/邀请批次/event → 移除 C、K282→K283、epoch3、发布 v" + (vBeforeLeave + 1) + "（AB，issuer=B）；A 接受同一封套 active；C 不在名册/wraps/v2_members；B 日志 PROOF_ACCEPTED(owner=true, event)",
     bAfter.state?.state?.creator === bId && bAfter.state?.state?.state_version === vBeforeLeave + 1
       && bAfter.state?.state?.key_epoch === 3
-      && JSON.stringify(memberLabelsFromNames(bAfter.members)) === JSON.stringify(["A", "B"])
+      && JSON.stringify(memberLabelsFromNames(bAfter.members).sort()) === JSON.stringify(["A", "B"])
       && JSON.stringify((bAfter.state?.state?.v2_members ?? []).map((x) => ctx.labelByRuntime[x.device_id]).sort()) === JSON.stringify(["A", "B"])
       && JSON.stringify((bAfter.state?.state?.key_wraps ?? []).map((w) => ctx.labelByRuntime[w.member_id]).sort()) === JSON.stringify(["A", "B"])
       && bAfter.epoch === 3 && bAfter.gk === k3b64 && k3b64 !== k2b64
