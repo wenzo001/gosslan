@@ -5,6 +5,7 @@
 /// 各收件人共用同一份签名信封。只在本机重封，绝不分发旧钥；附件由原发送者投递时签名。
 fn reseal_group_outbox_in_tx(
     tx: &rusqlite::Transaction<'_>, group_id: &str, old: &[u8; 32], new: &[u8; 32],
+    recover_with_new: bool,
 ) -> Result<()> {
     use crate::protocol::{GossipKind, Message};
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -27,7 +28,14 @@ fn reseal_group_outbox_in_tx(
                 return None;
             }
             let body = envelope.group_reseal.as_ref().map_or(&envelope.payload, |v| &v.0);
-            let clear = crate::crypto::open_symmetric(old, &STANDARD.decode(body).ok()?)?;
+            let sealed_raw = STANDARD.decode(body).ok()?;
+            let clear = match crate::crypto::open_symmetric(old, &sealed_raw) {
+                Some(clear) => clear,
+                // 从签名状态恢复群钥：本地旧的 `gk:` 可能是错误/损坏的钥，待发消息却仍用
+                // 恢复钥（或更早的有效钥）封着。旧钥解不开时再试恢复钥，避免把有效队列误判损坏。
+                None if recover_with_new => crate::crypto::open_symmetric(new, &sealed_raw)?,
+                None => return None,
+            };
             let sealed = crate::crypto::seal_symmetric(new, &clear)?;
             envelope.group_reseal = Some((STANDARD.encode(sealed), String::new()));
             serde_json::to_string(&Message::Gossip { envelope }).ok()

@@ -172,8 +172,8 @@
   ⚠️ 边界两句：① 这一轮**依赖兄弟仓**在默认相对路径（`../gosslan-relay-server`，可
   `GOSSLAN_RELAY_SERVER_DIR` 覆盖），找不到就红、不静默跳过；② 它判的是**本机取件与落库**，
   群机器人「代发进群」那一半不在这里（那要两个真实进程 + 群密钥，属群文件/群聊那一族）。
-- E2EE v2 多节点轮 246 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 228；本册自带起机/预置、
-  不走双实例公共步骤，实跑一轮是 228 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
+- E2EE v2 多节点轮 256 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 238；本册自带起机/预置、
+  不走双实例公共步骤，实跑一轮是 238 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
   13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条 + 22 长离线旧状态 9 条 + 20 失钥 6 条 +
   14 群文件轮换续传 10 条 + 15 群文件移除取消 9 条 + 16 状态写库后 ACK 丢失 10 条 + 27 群状态 ACK/持久 pending/稳定链路丢首帧心跳复送 4 条 + 17 入队提交后发送者崩溃 7 条 +
   18 接收事务提交前/后崩溃 11 条 + 19 单条 outbox/gfk 损坏隔离 9 条 + 21 本地设备身份真实更换 12 条 +
@@ -183,8 +183,16 @@
   改成另一把钥后其历史行仍被硬闸拒绝、m30 不落库且盘上 gap 非 done/pending、D 的旧历史不被连带丢掉）。
   28 签名退群证明（2026-12-25 发布阻塞项）8 条：管理员/普通成员的无证明转告、伪造证明、目标本人无证明
   直连全部被拒且零成员变更；合法 D 证明被 A 按当前成员自证公钥/邀请批次/状态版本/幂等 event 验签接受
-  → 移除 D、轮换 K281→K282、发布 v2；同 event_id 重放幂等不重复轮换；在线 B/C 收敛、D 不复活；
+   → 移除 D、轮换 K281→K282、发布 v2；同 event_id 重放幂等不重复轮换；在线 B/C 收敛、D 不复活；
   转让 A→B 后新群主 B 仍按当前状态/邀请批次验证并处理 C 的合法退群证明（移除 C/K282→K283/v+1、AB）。
+  29 同一签名状态重送恢复群钥（2026-12-25 duplicate-state key recovery）10 条：A 群主离线、B 持有
+  v8/K8；C 也有 v8 但 `gk:` 缺失（②）或被换成错误 32 字节钥且 epoch 写错（③），且只连 B。B 的 Hello
+  转发同一 v8 时，C 必须先验签并从本机 key_wrap 解封/安装规范 K8（`GROUP_STATE_V2_KEY_RECOVERED`
+  先于 `GROUP_STATE_ACK_SENT`、等待中任何 ACK 出现时 gk 已为 K8 ⇒ 无假 ACK），不能像旧实现那样同状态
+  先 `Ok(false)` 再 ACK；恢复不改 v8 字节/state_version/名册/群名/管理员/提示，错误钥退役、epoch 校正。
+  恢复后 C 用 K8 收/发文本与群文件（sha256 匹配、无 `.part`）；错误钥期间排队的 B→C 消息/群文件与
+  C→B 待发消息走既有投递路径补齐（证明错误 `gk:` 不会把 K8 封好的队列误判损坏）；最后 C 再重启，
+  持久 K8 仍有效、不再触发恢复（KEY_RECOVERED=0）、新消息仍可读。
   其中 20 保留
   1 条**严格断言**（gsv2 在而当前 `gk:` 缺失时 `group_v2_active` 不得为 true ⇒ 保护级别只能是 `unknown`，
   绝不假报 `v2`；同时管理权威仍在签名状态，见下），治理权威/保护能力拆分后该断言通过。
@@ -397,6 +405,28 @@
   `db::group_state_v2_tests::signed_leave_proof_*` / `old_batch_leave_proof_*` / `leave_proof_store_*` /
   `self_leave_proof_*` 与 `e2ee_v2::leave_proof_tests::*` 覆盖证明字段绑定、邀请批次失效、event 幂等、
   转让后新群主处理与持久化；源码守卫钉住 handler 必须在移除/换钥前验证明且无证明分支提前返回。
+  29 同一签名状态重送恢复群钥（10 条；2026-12-25 duplicate-state key recovery）：A 在 C/D 离线时把群推进到
+  v8/K8/epoch8（停机复刻已提交移人+轮换），B 经真实 Hello 接受；B 停机期间 C 只连 A 接受同一 v8（确保 B
+  尚未向 C 转发过 v8）。随后 A 离线、B 带 `routed_endpoints=[C]` 重启、C 带 `routed_endpoints=[B]` 重启：
+  ② C 的 `gk:` 被删（`gk-epoch` 仍 8）只连 B → B 的 Hello 原样转发同一 v8（`GROUP_STATE_V2_FORWARDED`），
+  C 验签并从已验签状态的本机 key_wrap 解封/安装 K8（`gk=K8` 规范 base64、epoch 8、K8 未退役、active），
+  日志 `GROUP_STATE_V2_KEY_RECOVERED` 早于 `GROUP_STATE_ACK_SENT`（等待条件每轮检查“ACK 出现时 gk 已为 K8”
+  ⇒ 旧实现同状态先 `Ok(false)` 再 ACK 的假 ACK 会直接报红）；B 持久 `gsv2-ack:C` confirmed=8/pending 清空
+  且有 `GROUP_STATE_ACK_ACCEPTED`；状态字节/state_version/名册/管理员/群名/提示逐字不变。B 用 K8 发 m29a
+  → C 落库明文、K1 解不开而 K8 解得开（真恢复不是回填字符串）。③ C 停机被换成错误 32 字节 `gk:` 且
+  `gk-epoch=7`；期间 B 的 K8 消息 m29b/群文件 T29a 与 C 的待发消息 m29c 入队。C 重启只连 B → 同一 v8 重送
+  把 gk 换回 K8、epoch 校正为 8、错误钥退役、K8 未退役，状态表面逐字不变；排队 m29b/m29c 与 T29a（落盘
+  sha256=源、无 `.part`）走既有投递路径成功，错误钥解不开 m29b 而 K8 解得开。④ C 用恢复的 K8 新发消息
+  m29d 与群文件 T29b 到 B（B 落库明文/文件 sha 匹配/无 `.part`，C 侧完成行符合预期）。⑤ C 再重启：持久
+  K8/v8 仍有效、本次启动 `GROUP_STATE_V2_KEY_RECOVERED=0`（有效钥下同一 v8 走幂等 `Ok(false)`）、仍
+  `ACK_SENT`，B 新发的 m29e 仍可读、既有 T29a 最终文件仍在且 sha256=源。行为半边另由
+  `db::group_state_v2_tests::duplicate_state_with_valid_current_key_is_idempotent_and_writes_nothing` /
+  `duplicate_state_recovers_missing_current_key_without_changing_state_or_roster` /
+  `duplicate_state_replaces_wrong_32_byte_key_retires_it_and_restores_epoch` /
+  `duplicate_state_key_recovery_write_failure_is_err_and_retryable` /
+  `duplicate_state_wrong_key_recovery_preserves_k1_sealed_outbox_and_gfk` 覆盖：有效钥幂等零写入、
+  缺钥/错钥/错 epoch 恢复精确 K1、状态/名册/提示不变、错误钥退役、恢复失败 Err/回滚/不 installed（上层
+  不 ACK）、错误 `gk:` 下待发 outbox/gfk 用恢复钥重封而不被误判损坏。
   17 发送者入队提交后立刻崩溃（7 条）：停机同形写入消息行+逐成员 pending outbox（`persist_message_and_outbox` 的
   提交结果）且 A 从未运行 ⇒ 四端重启后 m17a 各恰 1 行、A 本地 delivered、outbox 收尾、B/C/D 未读各 +1，A 再重启
   不重复；随后再入队 m17b/m17c，A+B 在线、C/D 离线，B 收到 m17b 后把 A **真 SIGKILL**：杀后从盘上读回 m17b/m17c

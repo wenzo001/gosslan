@@ -451,6 +451,19 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                             ),
                         );
                     }
+                    // 已接受状态的 `state_version` 与本地相同却返回 `Ok(true)`：只可能是
+                    // 同一份签名状态重送触发了群钥恢复（状态/名册未推进）。留具名码供验收
+                    // 证明「先恢复/安装群钥，后回 GroupStateAck」；失败时 apply 返回 Err，
+                    // 不会走到这里，也不会发 ACK。
+                    if prior_state_version == Some(envelope.state.state_version) {
+                        state.logger.info(
+                            "group",
+                            format!(
+                                "code=GROUP_STATE_V2_KEY_RECOVERED group={} sender={peer_id} version={}",
+                                envelope.state.group_id, envelope.state.state_version
+                            ),
+                        );
+                    }
                     // 只在状态真正提交、旧群存在且 creator 确实变了时补提示与撤回重放：
                     // 同一状态重放（Ok(false)）与普通资料更新都不重复插系统消息。
                     // 上面的 DB 锁块已结束，这里的 await 不持锁；顺序：系统消息 → 重放 → 事件。

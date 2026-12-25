@@ -103,6 +103,10 @@ const G27 = "g-e2e-v2-state-ack";
 const G27_NAME = "E2E-V2-State-Ack";
 const G28 = "g-e2e-v2-leave-proof";
 const G28_NAME = "E2E-V2-LeaveProof";
+// 29（2026-12-25 同一签名状态重送恢复群钥）：A 群主离线，B 持有 v8/K8；C 也有 v8 但
+// 当前 `gk:` 缺失/错误；C 只连 B 收到同一 v8 的转发重送时，必须先解封安装 K8 再回 ACK。
+const G29 = "g-e2e-v2-dup-state-key";
+const G29_NAME = "E2E-V2-DupStateKey";
 const RUN_TAG = randomBytes(3).toString("hex");
 const LIE = process.argv.includes("--lie");
 const SCENARIO_ARG = process.argv.find((a) => a.startsWith("--scenario="));
@@ -7929,6 +7933,426 @@ async function scenario28() {
     JSON.stringify({ v: vBeforeLeave + 1, inv: cInviteOnB, B: brief(bAfter), A: brief(aAfter), same: JSON.stringify(aAfter.state) === JSON.stringify(bAfter.state), bad: allActive(G28, ["A", "B"]) }));
 }
 
+// ── 29 同一签名状态重送时从已验签状态恢复当前群钥（2026-12-25）──────────────────
+//
+// 缺陷：`apply_direct_group_state_v2` 在候选序列化字节 == 已存 `gsv2` 时**先** `Ok(false)`，
+// 根本不校验/解封候选的本机 key_wrap；上层把 `Ok(false)` 当成功并回 GroupStateAck。
+// 结果：C 已有 v8 签名状态但当前 `gk:` 缺失/错误（磁盘损坏/错误轮换）时，B 转发的同一 v8
+// 只换来一个假 ACK —— C 永远解不开 K8，发送端还会把 pending 清掉。
+// 本场景全为真实进程 + 真实 TCP/密码学：
+//   ① A 在 C/D 离线时把群推进到 v8/K8/epoch8（停机复刻已提交的移人+轮换事务），B 经真实
+//      Hello 接受；C 只连 A 接受同一 v8（此时 B 还没给 C 发过 v8）。
+//   ② A 离线，B 持有 v8/K8；C 停机删 `gk:` 后只连 B。B 的 Hello 臂原样转发同一 v8；C 必须
+//      从已验签状态的本机 key_wrap 解封并安装 K8（不得先回 ACK），再回 GroupStateAck；随后
+//      B 用 K8 发消息、C 真能解密。
+//   ③ C 的 `gk:` 被换成**错误 32 字节钥**且 epoch 写错（模拟错误轮换）；停机期间 B 的 K8
+//      消息/群文件与 C 自己的待发消息都在排队。C 重启只连 B：同一 v8 重送把错误钥替换成
+//      规范 K8、退役错误钥、校正 epoch；恢复后排队消息/文件走既有投递路径成功，C 也能用
+//      恢复的 K8 新发消息/文件。
+//   ④ C 再重启：持久 K8/v8 仍有效（不再触发恢复/假 ACK），B 的新消息仍可解。
+async function scenario29() {
+  await stopAll();
+  const k1Raw = ctx.keys.g29k1;
+  const k8Raw = ctx.keys.g29k8;
+  const k1b64 = k1Raw.toString("base64");
+  const k8b64 = k8Raw.toString("base64");
+  const aId = ctx.crypto.A.deviceId;
+  const bId = ctx.crypto.B.deviceId;
+  const cId = ctx.crypto.C.deviceId;
+  const dId = ctx.crypto.D.deviceId;
+  const endpointsOf = (label) => JSON.parse(setting(NODES[label], "routed_endpoints") ?? "[]").map((x) => x.address);
+  const coreSurface = (inst, gid) => JSON.stringify({
+    stateRaw: setting(inst, `gsv2:${gid}`),
+    group: dbOne(inst, "SELECT id,name,creator,created_at FROM groups WHERE id=?1", [gid]),
+    members: dbAll(inst, "SELECT device_id FROM group_members WHERE group_id=?1 ORDER BY device_id", [gid]),
+    admins: dbAll(inst, "SELECT device_id FROM group_admins WHERE group_id=?1 ORDER BY device_id", [gid]),
+    conv: dbOne(inst, "SELECT id,kind,name FROM conversations WHERE id=?1", [`group:${gid}`]),
+    system: systemRows(inst, gid),
+  });
+  const findLog = (lines, prefix, fields) => lines.findIndex((line) => {
+    if (!line.includes(prefix)) return false;
+    const toks = new Map(Array.from(line.matchAll(/([a-z_]+)=(\S+)/g), (m) => [m[1], m[2]]));
+    return Object.entries(fields).every(([k, v]) => toks.get(k) === v);
+  });
+  // 无假 ACK：只要本次启动日志里出现 C→B 的 v8 ACK，C 的当前 gk 就必须已经等于 K8。
+  // 旧实现（同一状态先 Ok(false) 再 ACK）在 gk 缺失/错误时会在这里直接报红，而不是等超时。
+  const assertRecoveredBeforeAck = (label) => {
+    const ack = countLogFields(NODES.C.log, "code=GROUP_STATE_ACK_SENT", { group: G29, peer: bId, version: "8" });
+    if (ack > 0) {
+      const sc = snap(NODES.C, G29);
+      if (sc.gk !== k8b64) {
+        throw new Error(`29 ${label}：C 在 K8 安装前就回了 GroupStateAck(peer=B,v8)（ack=${ack}, gk=${sc.gk}）`);
+      }
+    }
+  };
+
+  const env1 = makeEnvelope({
+    gid: G29, name: G29_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1Raw, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G29, name: G29_NAME, keyRaw: k1Raw, env: env1, prefix: "29 " });
+  const start = snapshotAll(G29);
+  check("29 起点：四端经真实 Hello 接受 G29 v1（A 签名/creator=A/管理员 B/名册 ABCD/K291/epoch1/active）",
+    ORDER.every((l) => {
+      const s = start[l];
+      return s.state?.state?.state_version === 1 && s.state?.issuer === aId
+        && s.state?.state?.creator === aId
+        && JSON.stringify(memberLabelsFromNames(s.admins)) === JSON.stringify(["B"])
+        && JSON.stringify(memberLabelsFromNames(s.members)) === JSON.stringify(["A", "B", "C", "D"])
+        && s.gk === k1b64 && s.epoch === 1 && v2Mirror(NODES[l], G29, s).active;
+    }),
+    "四端 v1：issuer A/creator A/members ABCD/K291/epoch1/active",
+    JSON.stringify({ A: brief(start.A), bad: allActive(G29) }));
+
+  // ① A 在 C/D 离线时已提交「移除 D + 轮换到 K8/epoch8 + 签发 v8」；重启后经真实 Hello
+  //    把同一份已落库 v8 投给在线的 B。C/D 仍停 v1/K1 且离线。
+  await stopOne(NODES.C);
+  await stopOne(NODES.D);
+  await stopOne(NODES.A);
+  await sleep(1500);
+  const env8 = makeEnvelope({
+    gid: G29, name: G29_NAME, adminLabels: ["B"], memberLabels: ["A", "B", "C"],
+    version: 8, epoch: 8, keyRaw: k8Raw, clock: nowMs(),
+  });
+  ctx.keys.g29v8 = env8;
+  if (!verifyGroupStateEnvelope(env8)) throw new Error("夹具：G29 v8 签名自检失败");
+  seedOwnerRemovedDBeforeForward({
+    gid: G29, env2: env8, oldKeyRaw: k1Raw, newKeyRaw: k8Raw, removedLabel: "D", epoch: 8,
+  });
+  launch(NODES.A);
+  await bootWait(NODES.A, "29 群主发布 v8：");
+  await waitFor(() => {
+    const sb = snap(NODES.B, G29);
+    return sb.state?.state?.state_version === 8 && sb.state?.issuer === aId
+      && sb.state?.state?.creator === aId
+      && JSON.stringify(memberLabelsFromNames(sb.members)) === JSON.stringify(["A", "B", "C"])
+      && sb.epoch === 8 && sb.gk === k8b64 && v2Mirror(NODES.B, G29, sb).active;
+  }, 90_000, "29 B 经真实 Hello 接受 A 签名的 v8/K8/epoch8（名册 ABC）");
+  await sleep(800);
+  const aV8 = snap(NODES.A, G29);
+  const bV8 = snap(NODES.B, G29);
+  const cV1 = snap(NODES.C, G29);
+  const dV1 = snap(NODES.D, G29);
+  check("29 A 在 C/D 离线时把群推进到 v8/K8：A 重启后真实 Hello 发布 v8（issuer=A/creator=A/管理员 B/名册 ABC/epoch8/K8），B（管理员）接受并 active，A/B 封套逐字一致；C/D 仍停 v1/K1 且离线（没有提前拿到 v8/K8）",
+    aV8.state?.state?.state_version === 8 && aV8.state?.issuer === aId
+      && aV8.state?.state?.creator === aId
+      && JSON.stringify(memberLabelsFromNames(aV8.members)) === JSON.stringify(["A", "B", "C"])
+      && aV8.epoch === 8 && aV8.gk === k8b64 && v2Mirror(NODES.A, G29, aV8).active
+      && bV8.state?.state?.state_version === 8 && bV8.state?.issuer === aId
+      && bV8.state?.state?.creator === aId
+      && JSON.stringify(memberLabelsFromNames(bV8.admins)) === JSON.stringify(["B"])
+      && JSON.stringify(memberLabelsFromNames(bV8.members)) === JSON.stringify(["A", "B", "C"])
+      && bV8.epoch === 8 && bV8.gk === k8b64 && v2Mirror(NODES.B, G29, bV8).active
+      && JSON.stringify(bV8.state) === JSON.stringify(aV8.state)
+      && cV1.state?.state?.state_version === 1 && cV1.gk === k1b64
+      && dV1.state?.state?.state_version === 1 && dV1.gk === k1b64
+      && !procs.has(NODES.C.n) && !procs.has(NODES.D.n),
+    "A/B: v8/K8/ABC/epoch8/active 同封套；C/D: v1/K1 且离线",
+    JSON.stringify({ A: brief(aV8), B: brief(bV8), C: brief(cV1), D: brief(dV1), bad: allActive(G29, ["A", "B"]) }));
+
+  // ② C 只连 A（B 也只连 A）：C 从 A 直连接受 v8/K8，确保 B 此前没给 C 发过 v8/没有 C 的
+  //    ACK 水位；随后 A 离线，B/C 端点改成只互指。
+  //    ⚠️ 局域网发现不受 routed_endpoints 限制：B 必须停机，否则它会经 LAN 连上 C 并把 v8
+  //    提前转发（那样 C 的恢复就不是“B 第一次给 C 发 v8/第一次收到 C 的 ACK”）。
+  await stopOne(NODES.B);
+  await sleep(700);
+  await setRoutedEndpoints(NODES.C, ["A"]);
+  launch(NODES.C);
+  await bootWait(NODES.C, "29 C 只连 A 接受 v8：");
+  await waitFor(() => {
+    const sc = snap(NODES.C, G29);
+    return sc.state?.state?.state_version === 8 && sc.state?.issuer === aId
+      && JSON.stringify(memberLabelsFromNames(sc.members)) === JSON.stringify(["A", "B", "C"])
+      && sc.epoch === 8 && sc.gk === k8b64 && v2Mirror(NODES.C, G29, sc).active
+      && countLogFields(NODES.B.log, "code=GROUP_STATE_V2_FORWARDED", { group: G29, peer: cId, version: "8" }) === 0;
+  }, 120_000, "29 C 只连 A 接受 v8/K8 且 B 尚未向 C 转发过 v8");
+  await sleep(800);
+  const cV8 = snap(NODES.C, G29);
+  const bBeforeOffline = snap(NODES.B, G29);
+  check("29 C 已有 v8 且 K8 可用（A 在线时直连接受）：C 的 v8 封套与 B 逐字一致（issuer=A/creator=A/管理员 B/名册 ABC/epoch8/K8）、active；K291 已退役；B 尚未向 C 发过 v8（双方当时只连 A，B 日志无 G29@v8@C 转发）",
+    JSON.stringify(cV8.state) === JSON.stringify(bBeforeOffline.state)
+      && cV8.state?.issuer === aId && cV8.state?.state?.creator === aId
+      && JSON.stringify(memberLabelsFromNames(cV8.members)) === JSON.stringify(["A", "B", "C"])
+      && cV8.epoch === 8 && cV8.gk === k8b64
+      && retiredMarker(NODES.C, G29, k1Raw) && !retiredMarker(NODES.C, G29, k8Raw)
+      && v2Mirror(NODES.C, G29, cV8).active
+      && bBeforeOffline.state?.state?.state_version === 8 && bBeforeOffline.gk === k8b64
+      && v2Mirror(NODES.B, G29, bBeforeOffline).active
+      && countLogFields(NODES.B.log, "code=GROUP_STATE_V2_FORWARDED", { group: G29, peer: cId, version: "8" }) === 0,
+    "C/B 同 v8/K8/ABC/active；C K1 retired/K8 未退役；B 未向 C 转发过 v8",
+    JSON.stringify({ B: brief(bBeforeOffline), C: brief(cV8), same: JSON.stringify(cV8.state) === JSON.stringify(bBeforeOffline.state), bFwd: countLogFields(NODES.B.log, "code=GROUP_STATE_V2_FORWARDED", { group: G29, peer: cId, version: "8" }), bad: v2Mirror(NODES.C, G29, cV8) }));
+
+  await stopOne(NODES.A);
+  await stopOne(NODES.C);
+  await sleep(800);
+  await setRoutedEndpoints(NODES.B, ["C"]);
+  await setRoutedEndpoints(NODES.C, ["B"]);
+  await setSetting(NODES.C, `gk:${G29}`, null);
+  launch(NODES.B);
+  await bootWait(NODES.B, "29 B 只连 C 重启：");
+  const cMissing = snap(NODES.C, G29);
+  const surfMissing = coreSurface(NODES.C, G29);
+  const bDuringMissing = snap(NODES.B, G29);
+  check("29 缺钥现场：A 离线；B 仍持 v8/K8/active；C 库里有 v8 但当前 gk 被删（null），gk-epoch 仍 8、名册 ABC/管理员 B/群名不变，保护能力 active=false（why 含 missing current gk，缺钥不得假报 v2）；B/C 端点只互指",
+    !procs.has(NODES.A.n) && !procs.has(NODES.D.n)
+      && bDuringMissing.state?.state?.state_version === 8 && bDuringMissing.gk === k8b64
+      && v2Mirror(NODES.B, G29, bDuringMissing).active
+      && cMissing.gk === null && cMissing.state?.state?.state_version === 8
+      && cMissing.epoch === 8
+      && JSON.stringify(memberLabelsFromNames(cMissing.members)) === JSON.stringify(["A", "B", "C"])
+      && JSON.stringify(memberLabelsFromNames(cMissing.admins)) === JSON.stringify(["B"])
+      && cMissing.state?.state?.name === G29_NAME && cMissing.state?.state?.creator === aId
+      && !v2Mirror(NODES.C, G29, cMissing).active
+      && v2Mirror(NODES.C, G29, cMissing).why.includes("missing current gk")
+      && JSON.stringify(endpointsOf("B")) === JSON.stringify([`127.0.0.1:${NODES.C.port}`])
+      && JSON.stringify(endpointsOf("C")) === JSON.stringify([`127.0.0.1:${NODES.B.port}`]),
+    "A/D stopped；B v8/K8/active；C gk=null/v8/epoch8/ABC/active=false(missing current gk)；端点 B↔C",
+    JSON.stringify({ B: brief(bDuringMissing), C: brief(cMissing), cMirror: v2Mirror(NODES.C, G29, cMissing), endpointsB: endpointsOf("B"), endpointsC: endpointsOf("C") }));
+
+  // ③ C 只连 B 重启：B 的 Hello 臂原样转发同一 v8（A 离线，不是群主直连）。C 必须先从
+  //    已验签状态解封安装 K8，才允许 ACK；等待条件里持续检查“ACK 出现时 gk 已为 K8”。
+  launch(NODES.C);
+  await bootWait(NODES.C, "29 C 缺钥重启只连 B：");
+  await waitFor(() => {
+    assertRecoveredBeforeAck("缺钥");
+    const sc = snap(NODES.C, G29);
+    const track = ackTrackingOf(NODES.B, cId);
+    return sc.gk === k8b64 && sc.epoch === 8 && sc.state?.state?.state_version === 8
+      && JSON.stringify(memberLabelsFromNames(sc.members)) === JSON.stringify(["A", "B", "C"])
+      && v2Mirror(NODES.C, G29, sc).active
+      && track?.confirmed?.[G29] === 8 && !track?.pending?.[G29]
+      && countLogFields(NODES.C.log, "code=GROUP_STATE_V2_KEY_RECOVERED", { group: G29, sender: bId, version: "8" }) >= 1
+      && countLogFields(NODES.C.log, "code=GROUP_STATE_ACK_SENT", { group: G29, peer: bId, version: "8" }) >= 1;
+  }, 120_000, "29 C 从 B 转发的同一 v8 恢复 K8（先安装后 ACK，B confirmed=8/pending 清空）");
+  await sleep(800);
+  const cLogMissing = readLogLines(NODES.C.log);
+  const recIdxMissing = findLog(cLogMissing, "code=GROUP_STATE_V2_KEY_RECOVERED", { group: G29, sender: bId, version: "8" });
+  const ackIdxMissing = findLog(cLogMissing, "code=GROUP_STATE_ACK_SENT", { group: G29, peer: bId, version: "8" });
+  const cAfterMissing = snap(NODES.C, G29);
+  const trackMissing = ackTrackingOf(NODES.B, cId);
+  check("29 缺钥恢复（A 离线，只经 B 转发同一 v8）：C 收到 B 转发的 A 签名 v8 → 验签并解封本机 key_wrap 安装 K8（gk=K8 规范 base64、epoch8、K8 未退役、active）；C 先记 GROUP_STATE_V2_KEY_RECOVERED 再 ACK_SENT（索引恢复<ACK，且等待中任何 ACK 出现时 gk 已为 K8，无假 ACK）；B 日志 ACK_ACCEPTED 且持久 gsv2-ack:C confirmed=8/pending 清空；恢复不改 v8 状态字节/state_version/名册/群名/管理员/提示（表面快照逐字相同），A 离线",
+    recIdxMissing >= 0 && ackIdxMissing > recIdxMissing
+      && countLogFields(NODES.C.log, "code=GROUP_STATE_V2_FORWARD_ACCEPTED", { group: G29, sender: bId, issuer: aId, version: "8" }) >= 1
+      && countLogFields(NODES.B.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G29, peer: cId, version: "8" }) >= 1
+      && cAfterMissing.gk === k8b64 && cAfterMissing.epoch === 8
+      && cAfterMissing.state?.state?.state_version === 8 && cAfterMissing.state?.issuer === aId
+      && JSON.stringify(memberLabelsFromNames(cAfterMissing.members)) === JSON.stringify(["A", "B", "C"])
+      && JSON.stringify(memberLabelsFromNames(cAfterMissing.admins)) === JSON.stringify(["B"])
+      && cAfterMissing.state?.state?.name === G29_NAME
+      && v2Mirror(NODES.C, G29, cAfterMissing).active
+      && !retiredMarker(NODES.C, G29, k8Raw)
+      && coreSurface(NODES.C, G29) === surfMissing
+      && trackMissing?.confirmed?.[G29] === 8 && !trackMissing?.pending?.[G29]
+      && !procs.has(NODES.A.n) && !procs.has(NODES.D.n),
+    "C: gk=K8/epoch8/v8/active；KEY_RECOVERED<ACK_SENT；B ACK_ACCEPTED+confirmed8/pending空；核心表面逐字不变；A 离线",
+    JSON.stringify({ C: brief(cAfterMissing), recIdxMissing, ackIdxMissing, fwdAcc: countLogFields(NODES.C.log, "code=GROUP_STATE_V2_FORWARD_ACCEPTED", { group: G29, sender: bId, issuer: aId, version: "8" }), bAckAcc: countLogFields(NODES.B.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G29, peer: cId, version: "8" }), track: trackMissing, surfaceSame: coreSurface(NODES.C, G29) === surfMissing, bad: v2Mirror(NODES.C, G29, cAfterMissing) }));
+
+  // ④ 缺钥恢复后 C 用 K8 聊天：B 用 K8 发一条新消息，C 必须真正解密落库（不是只恢复字符串）。
+  const m29a = await seedGroupMessage({
+    senderLabel: "B", gid: G29, name: G29_NAME, memberLabels: ["A", "B", "C"], keyRaw: k8Raw,
+    seq: 30, content: `e2ee-v2 29 缺钥恢复后 B→C ${RUN_TAG}`,
+  });
+  r.m29a = m29a;
+  await waitMsgOn(NODES.C, m29a.msgId, m29a.content, 90_000, "29 C 缺钥恢复后读 B 用 K8 发的消息");
+  await waitOutboxClear(NODES.B, m29a.msgId, cId, 60_000);
+  await sleep(700);
+  const cAfterM29a = snap(NODES.C, G29);
+  check("29 缺钥恢复后 C 用 K8 正常聊天：B 用 K8 发出的 m29a 在 C 落库恰一行（明文/sender=B/群会话正确），B→C outbox 被真实 GroupAck 记为 delivered；K291 解不开 m29a 密文而 K8 解得开（密码学自证）；C 仍 v8/K8/epoch8/active",
+    rowsOf(NODES.C, m29a.msgId).length === 1
+      && rowsOf(NODES.C, m29a.msgId)[0].content === m29a.content
+      && rowsOf(NODES.C, m29a.msgId)[0].sender_id === bId
+      && rowsOf(NODES.C, m29a.msgId)[0].conv_id === `group:${G29}`
+      && outboxOf(NODES.B, m29a.msgId, cId).every((x) => x.status === "delivered")
+      && rowsOf(NODES.B, m29a.msgId)[0]?.status === "delivered"
+      && openGroupPayload(k1Raw, m29a.payloadB64) === null
+      && JSON.parse(openGroupPayload(k8Raw, m29a.payloadB64) ?? "null")?.content === m29a.content
+      && cAfterM29a.gk === k8b64 && cAfterM29a.epoch === 8
+      && v2Mirror(NODES.C, G29, cAfterM29a).active,
+    "C m29a 1 行明文/sender B；B→C outbox delivered + B 本地 delivered；K1→null/K8→明文；C v8/K8/epoch8/active",
+    JSON.stringify({ Crows: rowsOf(NODES.C, m29a.msgId), bOutbox: outboxOf(NODES.B, m29a.msgId, cId), k1: openGroupPayload(k1Raw, m29a.payloadB64), k8: openGroupPayload(k8Raw, m29a.payloadB64)?.slice(0, 20), C: brief(cAfterM29a), bad: v2Mirror(NODES.C, G29, cAfterM29a) }));
+
+  // ⑤ 错误 32 字节当前钥：停机把 C 的 gk 换成另一把 32 字节钥、gk-epoch 写错；同时预置
+  //    B→C 的 K8 消息 m29b、C→B 的待发消息 m29c、B→C 的 K8 群文件 T29a（B 在线，C 离线）。
+  await stopOne(NODES.C);
+  await sleep(800);
+  const surfWrong = coreSurface(NODES.C, G29);
+  let wrongRaw = randomBytes(32);
+  while (wrongRaw.equals(k8Raw) || wrongRaw.equals(k1Raw)) wrongRaw = randomBytes(32);
+  const wrongB64 = wrongRaw.toString("base64");
+  const m29b = await seedGroupMessage({
+    senderLabel: "B", gid: G29, name: G29_NAME, memberLabels: ["A", "B", "C"], keyRaw: k8Raw,
+    seq: 31, content: `e2ee-v2 29 错误钥恢复后 B→C ${RUN_TAG}`,
+  });
+  const m29c = await seedGroupMessage({
+    senderLabel: "C", gid: G29, name: G29_NAME, memberLabels: ["A", "B", "C"], keyRaw: k8Raw,
+    seq: 32, content: `e2ee-v2 29 C 错误钥期间排队 C→B ${RUN_TAG}`,
+  });
+  const src29a = makeSourceFile(path.join(RUN_DIR, "src", "29"), `e2e-v2-29-b2c-${RUN_TAG}.bin`, 256 * 1024);
+  const tid29a = `e2e-v2-29-b2c-${RUN_TAG}`;
+  const fk29a = randomBytes(32);
+  r.m29b = m29b; r.m29c = m29c;
+  r.t29a = { tid: tid29a, name: path.basename(src29a.path), size: src29a.size, sha256: src29a.sha256, fileKey: fk29a };
+  await seedGroupFileTransfer({
+    inst: NODES.B, gid: G29, tid: tid29a, name: path.basename(src29a.path), size: src29a.size,
+    sha256: src29a.sha256, srcPath: src29a.path, recipientLabels: ["A", "C"],
+    groupKeyRaw: k8Raw, fileKeyRaw: fk29a, bubble: true,
+  });
+  await setSetting(NODES.C, `gk:${G29}`, wrongB64);
+  await setSetting(NODES.C, `gk-epoch:${G29}`, "7");
+  const cWrong = snap(NODES.C, G29);
+  check("29 错误 32 字节钥现场：A 离线；B 持 v8/K8；C 的签名状态仍 v8/名册 ABC，但 gk 被换成另一把规范 32 字节 base64（≠K8/K291）、gk-epoch 被写错为 7 —— v2 active=false（错误钥/epoch 不得充当有效保护）；B 的 K8 消息 m29b/群文件 T29a 与 C 的待发 m29c 已入队等待 C 回来",
+    !procs.has(NODES.A.n) && !procs.has(NODES.D.n)
+      && cWrong.gk === wrongB64 && Buffer.from(wrongB64, "base64").length === 32
+      && wrongB64 !== k8b64 && wrongB64 !== k1b64
+      && cWrong.epoch === 7 && cWrong.state?.state?.state_version === 8
+      && JSON.stringify(memberLabelsFromNames(cWrong.members)) === JSON.stringify(["A", "B", "C"])
+      && !v2Mirror(NODES.C, G29, cWrong).active
+      && outboxGroup(NODES.B, G29).some((x) => x.msg_id === m29b.msgId && x.peer_id === cId && x.status === "pending")
+      && outboxGroup(NODES.C, G29).some((x) => x.msg_id === m29c.msgId && x.peer_id === bId && x.status === "pending")
+      && gfRows(NODES.B, tid29a).recipients.some((x) => x.recipient_id === cId && x.status === "pending"),
+    "C: wrong 32B gk/epoch7/v8/active=false；m29b/m29c/T29a 已在队列等待",
+    JSON.stringify({ C: brief(cWrong), mirror: v2Mirror(NODES.C, G29, cWrong), bOutbox: outboxGroup(NODES.B, G29).filter((x) => x.msg_id === m29b.msgId), cOutbox: outboxGroup(NODES.C, G29).filter((x) => x.msg_id === m29c.msgId), bRec: gfRows(NODES.B, tid29a).recipients }));
+
+  // ⑥ C 只连 B 重启：同一 v8 转发重送恢复规范 K8、退役错误钥、校正 epoch；恢复后排队消息/
+  //    群文件由既有投递路径补齐（不能因为错误 gk 把本来 K8 封好的队列误判损坏）。
+  launch(NODES.C);
+  await bootWait(NODES.C, "29 C 错误钥重启只连 B：");
+  await waitFor(() => {
+    assertRecoveredBeforeAck("错误钥");
+    const sc = snap(NODES.C, G29);
+    const track = ackTrackingOf(NODES.B, cId);
+    return sc.gk === k8b64 && sc.epoch === 8 && sc.state?.state?.state_version === 8
+      && v2Mirror(NODES.C, G29, sc).active
+      && track?.confirmed?.[G29] === 8 && !track?.pending?.[G29]
+      && countLogFields(NODES.C.log, "code=GROUP_STATE_V2_KEY_RECOVERED", { group: G29, sender: bId, version: "8" }) >= 1;
+  }, 120_000, "29 C 从 B 转发的同一 v8 用规范 K8 替换错误 32 字节钥并校正 epoch");
+  await waitMsgOn(NODES.C, m29b.msgId, m29b.content, 120_000, "29 错误钥恢复后 C 收排队的 B→C 消息 m29b");
+  await waitMsgOn(NODES.C, m29c.msgId, m29c.content, 120_000, "29 错误钥恢复后 B 收 C 排队的消息 m29c");
+  await waitFor(() => {
+    const f = gfRows(NODES.C, tid29a);
+    const p = finalPathOf("C", path.basename(src29a.path));
+    return f.recipients.some((x) => x.recipient_id === cId && x.status === "completed")
+      && f.transfer?.status === "done"
+      && p !== null && finalNamesOf("C", path.basename(src29a.path)).length === 1
+      && sha256File(p) === src29a.sha256 && partSizeOf("C", tid29a) < 0;
+  }, 120_000, "29 错误钥恢复后 C 收排队群文件 T29a（落盘 sha256 匹配、无 .part）");
+  await sleep(900);
+  const cLogWrong = readLogLines(NODES.C.log);
+  const recIdxWrong = findLog(cLogWrong, "code=GROUP_STATE_V2_KEY_RECOVERED", { group: G29, sender: bId, version: "8" });
+  const ackIdxWrong = findLog(cLogWrong, "code=GROUP_STATE_ACK_SENT", { group: G29, peer: bId, version: "8" });
+  const cAfterWrong = snap(NODES.C, G29);
+  const trackWrong = ackTrackingOf(NODES.B, cId);
+  const fC29a = gfRows(NODES.C, tid29a);
+  const fB29a = gfRows(NODES.B, tid29a);
+  check("29 错误 32 字节钥恢复且不误伤 K8 队列：C 只连 B 重启 → 同一 v8 重送把 gk 换回规范 K8、gk-epoch 校正为 8、旧错误钥登记退役、K8 未被退役、active=true；KEY_RECOVERED 在 ACK_SENT 之前（等待中无假 ACK）；B confirmed=8/pending 空；核心表面（v8 字节/名册/管理员/群名/提示）逐字不变；排队 m29b 在 C 落库明文正确、m29c 在 B 落库明文正确且 C→B outbox delivered、T29a 在 C 完成且 sha256=源/无 .part；错误钥解不开 m29b 密文而 K8 解得开",
+    recIdxWrong >= 0 && ackIdxWrong > recIdxWrong
+      && cAfterWrong.gk === k8b64 && cAfterWrong.epoch === 8
+      && v2Mirror(NODES.C, G29, cAfterWrong).active
+      && retiredMarker(NODES.C, G29, wrongRaw) && !retiredMarker(NODES.C, G29, k8Raw)
+      && coreSurface(NODES.C, G29) === surfWrong
+      && trackWrong?.confirmed?.[G29] === 8 && !trackWrong?.pending?.[G29]
+      && rowsOf(NODES.C, m29b.msgId).length === 1 && rowsOf(NODES.C, m29b.msgId)[0]?.content === m29b.content
+      && rowsOf(NODES.B, m29c.msgId).length === 1 && rowsOf(NODES.B, m29c.msgId)[0]?.content === m29c.content
+      && rowsOf(NODES.B, m29c.msgId)[0]?.sender_id === cId
+      && outboxOf(NODES.C, m29c.msgId, bId).every((x) => x.status === "delivered")
+      && fC29a.recipients.some((x) => x.recipient_id === cId && x.status === "completed")
+      && fC29a.transfer?.status === "done"
+      && fC29a.messages.length === 1
+      && finalNamesOf("C", path.basename(src29a.path)).length === 1
+      && partSizeOf("C", tid29a) < 0
+      && sha256File(finalPathOf("C", path.basename(src29a.path))) === src29a.sha256
+      && fB29a.recipients.some((x) => x.recipient_id === cId && x.status === "completed")
+      && fB29a.recipients.some((x) => x.recipient_id === aId && x.status === "pending")
+      && openGroupPayload(wrongRaw, m29b.payloadB64) === null
+      && JSON.parse(openGroupPayload(k8Raw, m29b.payloadB64) ?? "null")?.content === m29b.content
+      && !procs.has(NODES.A.n) && !procs.has(NODES.D.n),
+    "C: gk=K8/epoch8/active/wrong retired；KEY_RECOVERED<ACK_SENT；B confirmed8；核心表面不变；m29b/m29c/T29a 全部成功；wrong→null/K8→明文",
+    JSON.stringify({ C: brief(cAfterWrong), recIdxWrong, ackIdxWrong, wrongRetired: retiredMarker(NODES.C, G29, wrongRaw), k8Retired: retiredMarker(NODES.C, G29, k8Raw), surfaceSame: coreSurface(NODES.C, G29) === surfWrong, track: trackWrong, m29b: rowsOf(NODES.C, m29b.msgId).map((x) => x.content), m29c: rowsOf(NODES.B, m29c.msgId).map((x) => x.content), cOut: outboxOf(NODES.C, m29c.msgId, bId), fileC: { rec: fC29a.recipients.map((x) => x.status), tf: fC29a.transfer?.status, msgs: fC29a.messages.length, final: finalNamesOf("C", path.basename(src29a.path)), sha: sha256File(finalPathOf("C", path.basename(src29a.path)) ?? "") === src29a.sha256 }, fileB: fB29a.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]), wrongOpen: openGroupPayload(wrongRaw, m29b.payloadB64), k8Open: openGroupPayload(k8Raw, m29b.payloadB64)?.slice(0, 20), bad: v2Mirror(NODES.C, G29, cAfterWrong) }));
+
+  // ⑦ 恢复后的 K8 既能解也能发：C 用恢复的 K8 新发一条群消息与一个群文件给 B（A 离线）。
+  const m29d = await seedGroupMessage({
+    senderLabel: "C", gid: G29, name: G29_NAME, memberLabels: ["A", "B", "C"], keyRaw: k8Raw,
+    seq: 40, content: `e2ee-v2 29 恢复后 C→B 新消息 ${RUN_TAG}`,
+  });
+  const src29b = makeSourceFile(path.join(RUN_DIR, "src", "29"), `e2e-v2-29-c2b-${RUN_TAG}.bin`, 256 * 1024);
+  const tid29b = `e2e-v2-29-c2b-${RUN_TAG}`;
+  const fk29b = randomBytes(32);
+  r.m29d = m29d;
+  r.t29b = { tid: tid29b, name: path.basename(src29b.path), size: src29b.size, sha256: src29b.sha256, fileKey: fk29b };
+  await seedGroupFileTransfer({
+    inst: NODES.C, gid: G29, tid: tid29b, name: path.basename(src29b.path), size: src29b.size,
+    sha256: src29b.sha256, srcPath: src29b.path, recipientLabels: ["A", "B"],
+    groupKeyRaw: k8Raw, fileKeyRaw: fk29b, bubble: true,
+  });
+  await waitMsgOn(NODES.B, m29d.msgId, m29d.content, 120_000, "29 恢复后 C 用 K8 新发的消息到 B");
+  await waitFor(() => {
+    const f = gfRows(NODES.B, tid29b);
+    const p = finalPathOf("B", path.basename(src29b.path));
+    return f.recipients.some((x) => x.recipient_id === bId && x.status === "completed")
+      && f.transfer?.status === "done"
+      && p !== null && finalNamesOf("B", path.basename(src29b.path)).length === 1
+      && sha256File(p) === src29b.sha256 && partSizeOf("B", tid29b) < 0;
+  }, 120_000, "29 恢复后 C 用 K8 新发群文件 T29b 到 B（sha 匹配、无 .part）");
+  await waitFor(() => outboxOf(NODES.C, m29d.msgId, bId).every((x) => x.status === "delivered"), 60_000, "29 C 新消息 m29d→B outbox delivered");
+  await sleep(900);
+  const fB29b = gfRows(NODES.B, tid29b);
+  const fC29b = gfRows(NODES.C, tid29b);
+  const cAfterSend = snap(NODES.C, G29);
+  check("29 恢复后的 K8 真能加密发送（C 发消息/群文件）：C 用恢复的 K8 新发 m29d → B 落库恰一行（明文/sender=C）、m29d 的 K8 密文可解开；C 新发群文件 T29b → B 完成且落盘 sha256=源/无 .part、B 侧 recipient completed/done、C 侧 recipient B=completed/A（离线）pending；C 仍 v8/K8/epoch8/active",
+    rowsOf(NODES.B, m29d.msgId).length === 1 && rowsOf(NODES.B, m29d.msgId)[0]?.content === m29d.content
+      && rowsOf(NODES.B, m29d.msgId)[0]?.sender_id === cId
+      && outboxOf(NODES.C, m29d.msgId, bId).every((x) => x.status === "delivered")
+      && JSON.parse(openGroupPayload(k8Raw, m29d.payloadB64) ?? "null")?.content === m29d.content
+      && fB29b.recipients.some((x) => x.recipient_id === bId && x.status === "completed")
+      && fB29b.transfer?.status === "done" && fB29b.messages.length === 1
+      && finalNamesOf("B", path.basename(src29b.path)).length === 1
+      && sha256File(finalPathOf("B", path.basename(src29b.path))) === src29b.sha256
+      && partSizeOf("B", tid29b) < 0
+      && fC29b.recipients.some((x) => x.recipient_id === bId && x.status === "completed")
+      && fC29b.recipients.some((x) => x.recipient_id === aId && x.status === "pending")
+      && cAfterSend.state?.state?.state_version === 8 && cAfterSend.gk === k8b64 && cAfterSend.epoch === 8
+      && v2Mirror(NODES.C, G29, cAfterSend).active,
+    "B 收到 C 的 m29d 1 行明文/K8 密文可解；T29b B 完成 sha 匹配/无 .part、C 侧 B completed/A pending；C v8/K8/active",
+    JSON.stringify({ Bm29d: rowsOf(NODES.B, m29d.msgId), cOut: outboxOf(NODES.C, m29d.msgId, bId), fileB: { rec: fB29b.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]), tf: fB29b.transfer?.status, msgs: fB29b.messages.length, final: finalNamesOf("B", path.basename(src29b.path)), sha: sha256File(finalPathOf("B", path.basename(src29b.path)) ?? "") === src29b.sha256 }, fileC: fC29b.recipients.map((x) => [ctx.labelByRuntime[x.recipient_id], x.status]), C: brief(cAfterSend), bad: v2Mirror(NODES.C, G29, cAfterSend) }));
+
+  // ⑧ 重启持久：C 带已恢复/校正的持久 K8 再重启（仍只连 B），不触发 KEY_RECOVERED、状态/
+  //    名册不变，新消息继续可读。A 始终离线。
+  await stopOne(NODES.C);
+  await sleep(700);
+  const surfRestart = coreSurface(NODES.C, G29);
+  const m29e = await seedGroupMessage({
+    senderLabel: "B", gid: G29, name: G29_NAME, memberLabels: ["A", "B", "C"], keyRaw: k8Raw,
+    seq: 41, content: `e2ee-v2 29 C 重启后仍可读 ${RUN_TAG}`,
+  });
+  r.m29e = m29e;
+  launch(NODES.C);
+  await bootWait(NODES.C, "29 C 重启持久：");
+  await waitMsgOn(NODES.C, m29e.msgId, m29e.content, 120_000, "29 C 重启后读 B 用 K8 发的新消息 m29e");
+  await sleep(900);
+  const cRestart = snap(NODES.C, G29);
+  const recCountRestart = countLogFields(NODES.C.log, "code=GROUP_STATE_V2_KEY_RECOVERED", { group: G29, sender: bId, version: "8" });
+  const ackCountRestart = countLogFields(NODES.C.log, "code=GROUP_STATE_ACK_SENT", { group: G29, peer: bId, version: "8" });
+  check("29 恢复结果重启持久（A 仍离线，C 只连 B）：C 重启后 gk 仍为规范 K8、gk-epoch=8、K8 未退役、v8/名册 ABC/active 不变；核心表面逐字不变；本次启动 0 次 KEY_RECOVERED（K8 已有效 ⇒ 同一 v8 重放走幂等 Ok(false)，不再假装修复），仍回 ACK_SENT（幂等确认）；B 用 K8 新发的 m29e 在 C 落库恰一行、明文正确；既有 T29a 最终文件仍在且 sha256=源",
+    cRestart.gk === k8b64 && cRestart.epoch === 8
+      && cRestart.state?.state?.state_version === 8 && cRestart.state?.issuer === aId
+      && JSON.stringify(memberLabelsFromNames(cRestart.members)) === JSON.stringify(["A", "B", "C"])
+      && v2Mirror(NODES.C, G29, cRestart).active
+      && !retiredMarker(NODES.C, G29, k8Raw) && retiredMarker(NODES.C, G29, wrongRaw)
+      && coreSurface(NODES.C, G29) === surfRestart
+      && recCountRestart === 0 && ackCountRestart >= 1
+      && rowsOf(NODES.C, m29e.msgId).length === 1 && rowsOf(NODES.C, m29e.msgId)[0]?.content === m29e.content
+      && rowsOf(NODES.C, m29e.msgId)[0]?.sender_id === bId
+      && finalNamesOf("C", path.basename(src29a.path)).length === 1
+      && sha256File(finalPathOf("C", path.basename(src29a.path))) === src29a.sha256
+      && !procs.has(NODES.A.n) && !procs.has(NODES.D.n),
+    "重启后 C 仍 K8/epoch8/v8/active；核心表面不变；KEY_RECOVERED=0、ACK_SENT≥1；m29e 1 行明文；T29a 文件 sha 仍在；A 离线",
+    JSON.stringify({ C: brief(cRestart), recCountRestart, ackCountRestart, surfaceSame: coreSurface(NODES.C, G29) === surfRestart, m29e: rowsOf(NODES.C, m29e.msgId).map((x) => x.content), file: { names: finalNamesOf("C", path.basename(src29a.path)), sha: sha256File(finalPathOf("C", path.basename(src29a.path)) ?? "") === src29a.sha256 }, bad: v2Mirror(NODES.C, G29, cRestart) }));
+
+  // 还原 B/C 的 routed_endpoints，后续场景使用原始全互连端点。
+  await setRoutedEndpoints(NODES.B, ["A", "C", "D"]);
+  await setRoutedEndpoints(NODES.C, ["A", "B", "D"]);
+}
+
 // ── 主入口 ───────────────────────────────────────────────────────────────────
 export async function runE2eeV2MultiNode() {
   const selfcheck = selfCheckV2Fixtures();
@@ -7975,6 +8399,8 @@ export async function runE2eeV2MultiNode() {
     ctx.keys.g26k3 = randomBytes(32);
     ctx.keys.g27k1 = randomBytes(32);
     ctx.keys.g28k1 = randomBytes(32);
+    ctx.keys.g29k1 = randomBytes(32);
+    ctx.keys.g29k8 = randomBytes(32);
     ctx.keys.g2v1Env = makeEnvelope({
       gid: G2, name: G2_NAME, adminLabels: ["B"], memberLabels: ORDER,
       version: 1, epoch: 1, keyRaw: ctx.keys.g2k1, clock: nowMs(),
@@ -8061,6 +8487,9 @@ export async function runE2eeV2MultiNode() {
     });
     step("28 签名退群证明（发布阻塞项）：管理员/普通成员无证明转告与伪造证明均不能移除 v2 成员；目标本人无证明直连也被拒；合法 D 原始证明经真实 TCP 被 A 验签接受→移除 D/轮换 K281→K282/发布 v2；同 event_id 重复证明幂等不重复轮换；在线 B/C 收敛、D 不复活", async () => {
       await scenario28();
+    });
+    step("29 同一签名状态重送恢复群钥：A 群主离线、B 持 v8/K8、C 有 v8 但 gk 缺失/错误 32 字节钥且只连 B —— B 转发同一 v8 时 C 先从已验签状态解封/安装 K8 再 ACK（无假 ACK），状态/名册/提示/版本不变；恢复后 C 收/发消息与群文件、排队 outbox/文件走既有路径成功，错误钥退役、epoch 校正；重启后持久 K8 仍有效且不再触发恢复", async () => {
+      await scenario29();
     });
     step("17 发送者入队提交后立刻崩溃（停机同形写入消息+outbox 表达提交与首次投递之间的崩溃）→ 四端重启后 m17a 恰一次、outbox 收尾；m17b/m17c 入队后 A 在 B 收到、C/D 离线时被真 SIGKILL → 盘上消息与 pending 行仍在；重启 A、C/D 上线后队列排空、四端各 1 行；A 再重启不重投不复活", async () => {
       await scenario17();

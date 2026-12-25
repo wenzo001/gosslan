@@ -588,6 +588,30 @@ pub(crate) fn install_group_key_in_tx(
     group_id: &str,
     next: &str,
 ) -> Result<()> {
+    install_group_key_in_tx_mode(tx, group_id, next, false)
+}
+
+/// 从已验签的群状态恢复当前群钥时的事务内安装。
+///
+/// 与正常换钥 [`install_group_key_in_tx`] 同一套事务与重封语义，但把本地当前 `gk:` 当作
+/// **可能错误/损坏**：旧值若与恢复钥不同（含非法/非规范 base64）一律登记退役；旧钥解不开的
+/// 待发 outbox / gfk 再按恢复钥试一次 —— 已经用恢复钥封好的队列原样（重封为恢复钥密文）
+/// 保留，两种都解不开才按既有损坏隔离。这样既不让错误钥继续充当当前保护，也不会因为
+/// 本地 `gk:` 被写坏就把本来有效的待发队列误判成损坏。
+pub(crate) fn recover_group_key_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    group_id: &str,
+    next: &str,
+) -> Result<()> {
+    install_group_key_in_tx_mode(tx, group_id, next, true)
+}
+
+fn install_group_key_in_tx_mode(
+    tx: &rusqlite::Transaction<'_>,
+    group_id: &str,
+    next: &str,
+    recovering: bool,
+) -> Result<()> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let key = format!("gk:{group_id}");
     let previous = get_setting_checked(tx, &key)?;
@@ -599,31 +623,51 @@ pub(crate) fn install_group_key_in_tx(
         set_setting(tx, &format!("gk-epoch:{group_id}"), &epoch.to_string())?;
     }
     let decode = |s: &str| -> Option<[u8; 32]> { STANDARD.decode(s).ok()?.try_into().ok() };
-    if let Some(old) = previous.as_deref().and_then(decode) {
-        if let Some(previous) = &previous {
+    if let Some(previous) = previous.as_deref() {
+        if recovering {
+            // 恢复路径：即使旧值不是合法 32 字节（或非规范 base64），也不能再当当前保护。
             set_setting(tx, &retired_key_slot(group_id, previous), "1")?;
         }
-        let new = decode(next).ok_or(rusqlite::Error::InvalidQuery)?;
-        reseal_group_outbox_in_tx(tx, group_id, &old, &new)?;
-        let files = {
-            let mut stmt = tx.prepare(
-                "SELECT s.key,s.value FROM group_files f
-                 JOIN settings s ON s.key='gfk:' || f.transfer_id WHERE f.group_id=?1",
-            )?;
-            let rows = stmt.query_map([group_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned)))
-            })?;
-            rows.collect::<Result<Vec<_>>>()?
-        };
-        for (name, sealed) in files {
-            let Some(sealed) = sealed else { continue };
-            let Some(raw) = STANDARD.decode(sealed).ok()
-                .and_then(|ct| crate::crypto::open_symmetric(&old, &ct))
-                .filter(|raw| raw.len() == 32)
-            else { continue };
-            let wrapped = crate::crypto::seal_symmetric(&new, &raw)
-                .ok_or(rusqlite::Error::InvalidQuery)?;
-            set_setting(tx, &name, &STANDARD.encode(wrapped))?;
+        if let Some(old) = decode(previous) {
+            // 只有存在合法旧钥需要重封时才要求新钥可解码（保持首次写入/测试夹具接受
+            // 任意占位字符串的既有语义；恢复路径的 next 来自已解封的 32 字节钥）。
+            let new = decode(next).ok_or(rusqlite::Error::InvalidQuery)?;
+            if !recovering {
+                set_setting(tx, &retired_key_slot(group_id, previous), "1")?;
+            }
+            // 同一把 32 字节钥只是编码不规范（或恢复时已由正确旧钥/新钥封装）⇒ 无须重封；
+            // 正常换钥下 old == new 不会走到这里（previous != next 但原始字节相同也仍需规范化）。
+            if !recovering || old != new {
+                reseal_group_outbox_in_tx(tx, group_id, &old, &new, recovering)?;
+                let files = {
+                    let mut stmt = tx.prepare(
+                        "SELECT s.key,s.value FROM group_files f
+                         JOIN settings s ON s.key='gfk:' || f.transfer_id WHERE f.group_id=?1",
+                    )?;
+                    let rows = stmt.query_map([group_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned)))
+                    })?;
+                    rows.collect::<Result<Vec<_>>>()?
+                };
+                for (name, sealed) in files {
+                    let Some(sealed) = sealed else { continue };
+                    let Some(raw) = STANDARD.decode(sealed).ok()
+                        .and_then(|ct| {
+                            crate::crypto::open_symmetric(&old, &ct).or_else(|| {
+                                if recovering {
+                                    crate::crypto::open_symmetric(&new, &ct)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .filter(|raw| raw.len() == 32)
+                    else { continue };
+                    let wrapped = crate::crypto::seal_symmetric(&new, &raw)
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    set_setting(tx, &name, &STANDARD.encode(wrapped))?;
+                }
+            }
         }
     }
     set_setting(tx, &key, next)

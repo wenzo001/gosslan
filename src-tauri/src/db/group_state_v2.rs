@@ -419,6 +419,60 @@ fn group_wrap_context(group: &str, epoch: u64, issuer: &str, recipient: &str) ->
         .map_err(|e| e.to_string())
 }
 
+/// 本机当前群钥是否已经就是这份已验签状态所封装的当前钥。
+///
+/// 只读、严格：`gk:{group}` 必须与恢复出的 32 字节钥的**规范 base64** 逐字相等、未登记
+/// 退役，且 `gk-epoch:{group}` 与 `state.key_epoch` 一致。读库 / 解析 epoch 失败返回 `Err`
+/// （不折成“需要恢复”后覆盖）。
+fn local_group_key_matches_recovered(
+    conn: &Connection,
+    group_id: &str,
+    canonical_b64: &str,
+    key_epoch: u64,
+) -> Result<bool, String> {
+    if get_setting_checked(conn, &format!("gk:{group_id}"))
+        .map_err(|e| format!("failed to read current group key for group {group_id:?}: {e}"))?
+        .as_deref()
+        != Some(canonical_b64)
+    {
+        return Ok(false);
+    }
+    if get_setting_checked(conn, &retired_key_slot(group_id, canonical_b64))
+        .map_err(|e| format!("failed to read retired group key marker for group {group_id:?}: {e}"))?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    Ok(group_key_epoch(conn, group_id)
+        .map_err(|e| format!("failed to read group key epoch for group {group_id:?}: {e}"))?
+        == key_epoch)
+}
+
+/// 同一份已提交签名状态重送、但本机当前群钥缺失或错误时，从**已验签状态里本机的
+/// key_wrap** 恢复当前群钥。
+///
+/// 只用于非当前群主的成员：群主（签名状态的 creator）缺钥/错钥保持既有 fail-closed，
+/// 由调用方返回 `Err`（不 ACK，也不从同状态重送自愈）。
+/// 事务内只写群钥相关设置（`gk:` / `gk-epoch:` / 退役标记 / 换钥重封的 outbox 与 gfk）：
+/// 不推进 `state_version`，不改名册 / 群名 / 管理员 / 签名状态，也不清 departed / leave
+/// 记录或补提示。任何写入失败都整体回滚并返回 `Err`；调用方只在 `Ok(true)` 后回 ACK。
+fn recover_group_key_from_signed_state_v2(
+    conn: &Connection,
+    group_id: &str,
+    raw: [u8; 32],
+    key_epoch: u64,
+) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let encoded = STANDARD.encode(raw);
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    recover_group_key_in_tx(&tx, group_id, &encoded).map_err(|e| e.to_string())?;
+    set_setting(&tx, &format!("gk-epoch:{group_id}"), &key_epoch.to_string())
+        .map_err(|e| e.to_string())?;
+    // 恢复钥由已验签状态认证；此前错误轮换留下的退役标记不得继续拦住它成为有效保护。
+    delete_setting(&tx, &retired_key_slot(group_id, &encoded)).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 /// 接收 v2 群状态。`forwarder` 为 `None` 表示直连签发者本人（传输层已比对
 /// `envelope.issuer == peer_id` 与本次 Hello 公钥）；`Some((peer, hello_key))` 表示由
 /// 一名非签发者的当前成员原样转交（传输层已比对 Hello 公钥与成员自证）。
@@ -488,17 +542,17 @@ pub(crate) fn apply_direct_group_state_v2(
     {
         return Err("group membership requires a current invitation".into());
     }
-    if get_setting_checked(conn, &group_state_v2_key(&state.group_id)).map_err(|e| e.to_string())?
-        == Some(serde_json::to_string(candidate).map_err(|e| e.to_string())?)
-    {
-        return Ok(false);
-    }
-    for proof in &state.v2_members {
-        if !group_proof_matches_binding(conn, proof)?
-            || get_peer_v2_attestation(conn, &proof.device_id)
-                .is_some_and(|p| p.ed25519_pubkey != proof.ed25519_pubkey)
-        {
-            return Err("unsupported or conflicting member identity".into());
+    let same_state = get_setting_checked(conn, &group_state_v2_key(&state.group_id))
+        .map_err(|e| e.to_string())?
+        == Some(serde_json::to_string(candidate).map_err(|e| e.to_string())?);
+    if !same_state {
+        for proof in &state.v2_members {
+            if !group_proof_matches_binding(conn, proof)?
+                || get_peer_v2_attestation(conn, &proof.device_id)
+                    .is_some_and(|p| p.ed25519_pubkey != proof.ed25519_pubkey)
+            {
+                return Err("unsupported or conflicting member identity".into());
+            }
         }
     }
     let key = if state.key_epoch > 0 {
@@ -507,6 +561,38 @@ pub(crate) fn apply_direct_group_state_v2(
         let aad = group_wrap_context(&state.group_id, state.key_epoch, &candidate.issuer, me)?;
         Some(crate::crypto::unwrap_group_v2(identity, &aad, &wrap.sealed_key).ok_or("invalid group key wrap")?)
     } else { None };
+    if same_state {
+        // 同一份已提交封套重送：不再重复写状态 / 名册 / 群名 / 提示，也绝不因“状态相同”
+        // 跳过群钥校验。候选必须先验签（key_epoch>0 在解封前已验过），再确认本机当前群钥
+        // 确实可用；缺失 / 错误时从这份已验签状态的 key_wrap 恢复当前钥。
+        if state.key_epoch == 0 {
+            validate_group_state_v2(candidate)?;
+        }
+        let Some(raw) = key else {
+            return Ok(false);
+        };
+        let canonical_b64 = {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            STANDARD.encode(raw)
+        };
+        if local_group_key_matches_recovered(conn, &state.group_id, &canonical_b64, state.key_epoch)? {
+            return Ok(false);
+        }
+        if state.creator == me {
+            // 群主是签名状态的当前签发权威：本地当前群钥缺失/错误时保持既有的群主侧
+            // fail-closed（场景 20：不发布无钥状态、不接受 legacy grant、不发送待发群文件），
+            // 不从同状态重送自愈。必须返回 Err 而非 Ok(false)：后者会被上层当作成功 ACK，
+            // 又回到“假确认但没有当前钥”的缺陷。
+            return Err(
+                "local creator current group key is missing or invalid; refusing same-state recovery"
+                    .into(),
+            );
+        }
+        let recovered = raw;
+        recover_group_key_from_signed_state_v2(conn, &state.group_id, recovered, state.key_epoch)?;
+        installed(recovered);
+        return Ok(true);
+    }
     accept_group_state_v2(conn, candidate, transfers, key, forwarder.is_some())?;
     if let Some(raw) = key { installed(raw); }
     Ok(true)
@@ -1837,6 +1923,56 @@ mod group_state_v2_tests {
 
     fn stored_raw(conn: &Connection) -> Option<String> {
         get_setting(conn, &format!("gsv2:{GROUP}"))
+    }
+
+    fn settings_snapshot(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT key,value FROM settings ORDER BY key")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    fn table_dump(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let cols = stmt.column_count();
+        let rows = stmt
+            .query_map([], |r| {
+                let mut cells = Vec::with_capacity(cols);
+                for i in 0..cols {
+                    let v: rusqlite::types::Value = r.get(i)?;
+                    cells.push(format!("{v:?}"));
+                }
+                Ok(cells.join(","))
+            })
+            .unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap().join("\n")
+    }
+
+    /// 同一状态重放/群钥恢复都**不得**触碰的落库面：签名状态原始字节、群行/名册/管理员、
+    /// 会话、提示/消息，以及除 `gk:` / `gk-epoch:` / `gk-retired:` 之外的全部 settings
+    /// （含 departed / leave proof / transfer chain / ACK 水位）。
+    fn untouched_state_snapshot(conn: &Connection) -> String {
+        let gk_key = format!("gk:{GROUP}");
+        let epoch_key = format!("gk-epoch:{GROUP}");
+        let retired_prefix = format!("gk-retired:{GROUP}:");
+        let other_settings = settings_snapshot(conn)
+            .into_iter()
+            .filter(|(k, _)| {
+                k != &gk_key && k != &epoch_key && !k.starts_with(&retired_prefix)
+            })
+            .collect::<Vec<_>>();
+        format!(
+            "state={:?}\nsettings={other_settings:?}\ngroups={}\nmembers={}\nadmins={}\nconversations={}\nmessages={}",
+            stored_raw(conn),
+            table_dump(conn, "SELECT id,name,creator,created_at FROM groups ORDER BY id"),
+            table_dump(conn, "SELECT group_id,device_id FROM group_members ORDER BY group_id,device_id"),
+            table_dump(conn, "SELECT group_id,device_id FROM group_admins ORDER BY group_id,device_id"),
+            table_dump(conn, "SELECT id,kind,name,unread,updated_at FROM conversations ORDER BY id"),
+            table_dump(conn, "SELECT msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status FROM messages ORDER BY msg_id"),
+        )
     }
 
 fn member_key(actors: &GroupActors, member: &str) -> String {
@@ -4796,6 +4932,500 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             "同一状态重试应转为 Ok(true)"
         );
         assert_eq!(get_group_state_v2(&receiver, GROUP).unwrap(), Some(next));
+    }
+
+    /// 同一状态 + 当前群钥有效：幂等 `Ok(false)`，不调用 installed、不写任何 settings/表。
+    #[test]
+    fn duplicate_state_with_valid_current_key_is_idempotent_and_writes_nothing() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        let receiver = anchored_receiver(&actors, &first);
+        remember_members(&receiver, &actors);
+        receiver
+            .execute_batch(
+                "INSERT OR REPLACE INTO conversations(id,kind,name,unread,updated_at)
+                 VALUES('group:group-v2','group','Engineering',2,10);
+                 INSERT INTO messages(msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status)
+                 VALUES('notice-pre','group:group-v2','owner-device','group:group-v2','system','keep',10,1,'sent');",
+            )
+            .unwrap();
+        let before_settings = settings_snapshot(&receiver);
+        let before_surface = untouched_state_snapshot(&receiver);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |_| panic!("有效当前群钥 + 同一状态：幂等命中不得重装群钥或调用 installed"),
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            settings_snapshot(&receiver),
+            before_settings,
+            "幂等命中不得写任何 settings（含 gk / gk-epoch / 退役标记 / ACK 水位）"
+        );
+        assert_eq!(
+            untouched_state_snapshot(&receiver),
+            before_surface,
+            "幂等命中不得改状态/名册/群名/会话/提示"
+        );
+    }
+
+    /// 同一状态 + 当前群钥缺失：从已验签状态的本机 key_wrap 恢复精确密钥并 `Ok(true)`；
+    /// 状态/名册/群名/提示/版本/epoch 均不变；直连与转发（B 转交 A 签名状态）都能恢复。
+    #[test]
+    fn duplicate_state_recovers_missing_current_key_without_changing_state_or_roster() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        let receiver = anchored_receiver(&actors, &first);
+        remember_members(&receiver, &actors);
+        receiver
+            .execute_batch(
+                "INSERT OR REPLACE INTO conversations(id,kind,name,unread,updated_at)
+                 VALUES('group:group-v2','group','Engineering',2,10);
+                 INSERT INTO messages(msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status)
+                 VALUES('notice-pre','group:group-v2','owner-device','group:group-v2','system','keep',10,1,'sent');",
+            )
+            .unwrap();
+        let before_surface = untouched_state_snapshot(&receiver);
+        let raw_before = stored_raw(&receiver);
+        let epoch_before = get_setting(&receiver, &format!("gk-epoch:{GROUP}"));
+        let correct_b64 = STANDARD.encode([1u8; 32]);
+        receiver
+            .execute("DELETE FROM settings WHERE key = ?1", [format!("gk:{GROUP}")])
+            .unwrap();
+        assert_eq!(
+            super::group_v2_active(&receiver, GROUP, MEMBER, &member_key(&actors, MEMBER)),
+            Ok(false),
+            "缺当前群钥必须判为保护能力不完整"
+        );
+        let installed = std::cell::Cell::new(None);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |key| installed.set(Some(key)),
+            ),
+            Ok(true),
+            "同一状态但当前群钥缺失 ⇒ 必须真正恢复并返回 Ok(true)（上层才会在安装后 ACK）"
+        );
+        assert_eq!(installed.get(), Some([1u8; 32]), "恢复的密钥必须交运行时缓存 installed(raw)");
+        assert_eq!(get_setting(&receiver, &format!("gk:{GROUP}")), Some(correct_b64.clone()));
+        assert_eq!(
+            get_setting(&receiver, &format!("gk-epoch:{GROUP}")),
+            epoch_before,
+            "gk-epoch 必须与状态 key_epoch 一致"
+        );
+        assert!(
+            get_setting(&receiver, &super::retired_key_slot(GROUP, &correct_b64)).is_none(),
+            "恢复出的当前钥不能被退役标记拦住"
+        );
+        assert_eq!(stored_raw(&receiver), raw_before, "恢复不得改签名状态原始字节");
+        assert_eq!(
+            untouched_state_snapshot(&receiver),
+            before_surface,
+            "恢复不得改名册/群名/管理员/会话/提示/departed/leave/transfer/ACK 水位"
+        );
+        assert_eq!(
+            super::group_v2_active(&receiver, GROUP, MEMBER, &member_key(&actors, MEMBER)),
+            Ok(true),
+            "恢复后必须真正可保护（不是仅回了 ACK）"
+        );
+        // 恢复后再来同一状态：幂等 Ok(false)，不重复 installed。
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |_| panic!("已恢复到有效当前群钥后，同一状态重放必须幂等 Ok(false)"),
+            ),
+            Ok(false)
+        );
+
+        // 群主 A 离线、由当前成员 ADMIN_A 转发 A 签名的同一状态：缺失的 gk 同样恢复。
+        receiver
+            .execute("DELETE FROM settings WHERE key = ?1", [format!("gk:{GROUP}")])
+            .unwrap();
+        let admin_key = actors.admin_a.ed25519_public_b64();
+        let installed_forwarded = std::cell::Cell::new(None);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &first,
+                &[],
+                Some((ADMIN_A, admin_key.as_str())),
+                MEMBER,
+                &actors.member,
+                |key| installed_forwarded.set(Some(key)),
+            ),
+            Ok(true),
+            "转发重送的同一状态也必须从本机 key_wrap 恢复（不依赖签发者在线）"
+        );
+        assert_eq!(installed_forwarded.get(), Some([1u8; 32]));
+        assert_eq!(get_setting(&receiver, &format!("gk:{GROUP}")), Some(correct_b64));
+        assert_eq!(stored_raw(&receiver), raw_before);
+        assert_eq!(untouched_state_snapshot(&receiver), before_surface);
+        assert_eq!(
+            super::group_v2_active(&receiver, GROUP, MEMBER, &member_key(&actors, MEMBER)),
+            Ok(true)
+        );
+
+        // 群主（当前 creator/签发者）本地缺钥保持既有 fail-closed：不从同状态重送自愈，
+        // 且必须返回 Err（不能 Ok(false) 假 ACK）。
+        let owner_receiver = conn_with_legacy_group(&actors);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &owner_receiver,
+                &first,
+                &[],
+                None,
+                OWNER,
+                &actors.owner,
+                |_| {},
+            ),
+            Ok(true),
+            "夹具：群主先正常接受 v1 并安装 K1"
+        );
+        let owner_raw_before = stored_raw(&owner_receiver);
+        owner_receiver
+            .execute("DELETE FROM settings WHERE key = ?1", [format!("gk:{GROUP}")])
+            .unwrap();
+        let owner_installed = std::cell::Cell::new(None);
+        let owner_err = super::apply_direct_group_state_v2(
+            &owner_receiver,
+            &first,
+            &[],
+            None,
+            OWNER,
+            &actors.owner,
+            |key| owner_installed.set(Some(key)),
+        )
+        .expect_err("群主缺当前钥 + 同一状态必须 fail closed，不得自愈或假 ACK");
+        assert!(owner_err.contains("local creator"), "{owner_err}");
+        assert_eq!(owner_installed.get(), None, "群主 fail-closed 不得安装/缓存旧钥");
+        assert_eq!(
+            get_setting(&owner_receiver, &format!("gk:{GROUP}")),
+            None,
+            "群主缺钥保持空（既有场景 20 语义：不发布无钥状态/不发送待发文件）"
+        );
+        assert_eq!(stored_raw(&owner_receiver), owner_raw_before, "群主 fail-closed 不得改签名状态");
+        assert_eq!(
+            super::group_v2_active(&owner_receiver, GROUP, OWNER, &member_key(&actors, OWNER)),
+            Ok(false)
+        );
+    }
+
+    /// 同一状态 + 错误 32 字节当前群钥（且错误轮换把正确钥标记成退役、epoch 写错）：
+    /// 用签名状态里的 canonical 钥替换，退役错误钥、清掉恢复钥的陈旧退役标记、校正 epoch；
+    /// 状态/名册/群名/提示/版本逐字不变，错误钥不再能充当保护。
+    #[test]
+    fn duplicate_state_replaces_wrong_32_byte_key_retires_it_and_restores_epoch() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        let receiver = anchored_receiver(&actors, &first);
+        remember_members(&receiver, &actors);
+        let before_surface = untouched_state_snapshot(&receiver);
+        let raw_before = stored_raw(&receiver);
+        let correct_b64 = STANDARD.encode([1u8; 32]);
+        let wrong_b64 = STANDARD.encode([9u8; 32]);
+        set_setting(&receiver, &format!("gk:{GROUP}"), &wrong_b64).unwrap();
+        // 模拟错误轮换：把正确的 K1 记成退役，并把 epoch 写成与签名状态不一致的值。
+        set_setting(
+            &receiver,
+            &super::retired_key_slot(GROUP, &correct_b64),
+            "1",
+        )
+        .unwrap();
+        set_setting(&receiver, &format!("gk-epoch:{GROUP}"), "7").unwrap();
+        assert_eq!(
+            super::group_v2_active(&receiver, GROUP, MEMBER, &member_key(&actors, MEMBER)),
+            Ok(false),
+            "错误 32 字节钥/错误 epoch 不得被判为有效保护"
+        );
+        let installed = std::cell::Cell::new(None);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |key| installed.set(Some(key)),
+            ),
+            Ok(true),
+            "同一状态 + 错误 32 字节当前钥必须恢复并 Ok(true)"
+        );
+        assert_eq!(installed.get(), Some([1u8; 32]));
+        assert_eq!(
+            get_setting(&receiver, &format!("gk:{GROUP}")),
+            Some(correct_b64.clone()),
+            "当前群钥必须替换为签名状态解封出的规范 base64"
+        );
+        assert_eq!(
+            get_setting(&receiver, &format!("gk-epoch:{GROUP}")),
+            Some("1".to_string()),
+            "gk-epoch 必须校正为 state.key_epoch"
+        );
+        assert!(
+            get_setting(&receiver, &super::retired_key_slot(GROUP, &wrong_b64))
+                .is_some(),
+            "错误 32 字节钥必须被登记退役"
+        );
+        assert!(
+            get_setting(&receiver, &super::retired_key_slot(GROUP, &correct_b64))
+                .is_none(),
+            "签名状态认证的恢复钥不得被陈旧退役标记继续拦住"
+        );
+        assert_eq!(stored_raw(&receiver), raw_before, "恢复不得推进 state_version/改状态字节");
+        assert_eq!(
+            untouched_state_snapshot(&receiver),
+            before_surface,
+            "恢复不得重写名册/群名/管理员/会话/提示/departed/leave/transfer"
+        );
+        assert_eq!(
+            super::group_v2_active(&receiver, GROUP, MEMBER, &member_key(&actors, MEMBER)),
+            Ok(true),
+            "恢复后错误钥不再充当保护，正确钥 + epoch 生效"
+        );
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |_| panic!("错误钥已被替换后，同一状态重放必须幂等 Ok(false)"),
+            ),
+            Ok(false)
+        );
+    }
+
+    /// 恢复写入失败：返回 Err、不调用 installed（上层不会发成功 ACK）、事务回滚（gk 仍缺失、
+    /// 状态/名册原样）；故障解除后同一帧重试可成功恢复。
+    #[test]
+    fn duplicate_state_key_recovery_write_failure_is_err_and_retryable() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        let receiver = anchored_receiver(&actors, &first);
+        remember_members(&receiver, &actors);
+        let before_surface = untouched_state_snapshot(&receiver);
+        let raw_before = stored_raw(&receiver);
+        let correct_b64 = STANDARD.encode([1u8; 32]);
+        receiver
+            .execute("DELETE FROM settings WHERE key = ?1", [format!("gk:{GROUP}")])
+            .unwrap();
+        // 写 gk-epoch（恢复事务的最后一步）时失败 ⇒ 同事务里的 gk 写入也必须回滚。
+        receiver
+            .execute_batch(
+                "CREATE TRIGGER fail_recover_epoch BEFORE INSERT ON settings
+                 WHEN NEW.key='gk-epoch:group-v2' BEGIN SELECT RAISE(ABORT, 'disk failure'); END;",
+            )
+            .unwrap();
+        let installed = std::cell::Cell::new(None);
+        let failed = super::apply_direct_group_state_v2(
+            &receiver,
+            &first,
+            &[],
+            None,
+            MEMBER,
+            &actors.member,
+            |key| installed.set(Some(key)),
+        );
+        assert!(failed.is_err(), "恢复写入失败必须返回 Err（上层因此不发成功 ACK）");
+        assert_eq!(installed.get(), None, "写入失败不得调用 installed 更新运行时缓存");
+        assert_eq!(
+            get_setting(&receiver, &format!("gk:{GROUP}")),
+            None,
+            "恢复事务失败必须回滚已写的 gk"
+        );
+        assert_eq!(stored_raw(&receiver), raw_before, "失败不得改签名状态");
+        assert_eq!(untouched_state_snapshot(&receiver), before_surface, "失败不得改名册/提示等");
+        receiver.execute_batch("DROP TRIGGER fail_recover_epoch").unwrap();
+        let installed_retry = std::cell::Cell::new(None);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |key| installed_retry.set(Some(key)),
+            ),
+            Ok(true),
+            "故障解除后同一状态重试必须成功恢复并 Ok(true)"
+        );
+        assert_eq!(installed_retry.get(), Some([1u8; 32]));
+        assert_eq!(get_setting(&receiver, &format!("gk:{GROUP}")), Some(correct_b64));
+        assert_eq!(stored_raw(&receiver), raw_before);
+        assert_eq!(untouched_state_snapshot(&receiver), before_surface);
+        assert_eq!(
+            super::group_v2_active(&receiver, GROUP, MEMBER, &member_key(&actors, MEMBER)),
+            Ok(true)
+        );
+    }
+
+    /// 错误 32 字节 `gk:` 不能把本来用正确 K1 封好的待发 outbox / gfk 误判损坏：恢复重封
+    /// 先按错误旧钥解，失败再按恢复钥解；已用恢复钥封好的队列保留（重封到恢复钥），只有
+    /// 两把钥都解不开才按既有损坏隔离。
+    #[test]
+    fn duplicate_state_wrong_key_recovery_preserves_k1_sealed_outbox_and_gfk() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        let receiver = anchored_receiver(&actors, &first);
+        let correct = [1u8; 32];
+        let wrong = [9u8; 32];
+        // 待发 outbox：一条用正确 K1 封好的群 Gossip 帧（payload 与 group_reseal 都应由恢复
+        // 路径保留可解）；错误 `gk:` 只是设置层被写坏，不代表这条队列也坏了。
+        let outbox_payload = serde_json::to_string(&crate::protocol::Message::Gossip {
+            envelope: crate::protocol::GossipEnvelope {
+                message_id: "m-recover".into(),
+                nonce: "n-recover".into(),
+                sender_id: MEMBER.into(),
+                sender_pubkey: actors.member.x25519_public_b64(),
+                sender_ed25519: actors.member.ed25519_public_b64(),
+                sender_sig: "sig".into(),
+                ttl: 3,
+                kind: crate::protocol::GossipKind::Group,
+                group_id: Some(GROUP.into()),
+                group_name: None,
+                group_creator: None,
+                group_members: Vec::new(),
+                payload: STANDARD.encode(crate::crypto::seal_symmetric(&correct, b"clear").unwrap()),
+                ts: 1,
+                seq: 1,
+                encrypted: true,
+                target: None,
+                delivery_origin: None,
+                origin_sig: None,
+                relay_replay: None,
+                group_reseal: None,
+            },
+        })
+        .unwrap();
+        super::insert_group_outbox(&receiver, "m-recover", GROUP, ADMIN_A, &outbox_payload).unwrap();
+        // 待发群文件的 gfk：同样用正确 K1 封住 32 字节 file_key。
+        let file_key = [5u8; 32];
+        let gfk_name = "gfk:t-recover";
+        let gfk_before = STANDARD.encode(crate::crypto::seal_symmetric(&correct, &file_key).unwrap());
+        receiver
+            .execute(
+                "INSERT INTO group_files(transfer_id,group_id,sender_id,name,size,sha256,status,created_at)
+                 VALUES('t-recover',?1,?2,'f.bin',1,'sha','pending',1)",
+                rusqlite::params![GROUP, MEMBER],
+            )
+            .unwrap();
+        set_setting(&receiver, gfk_name, &gfk_before).unwrap();
+        set_setting(&receiver, &format!("gk:{GROUP}"), &STANDARD.encode(wrong)).unwrap();
+        set_setting(&receiver, &format!("gk-epoch:{GROUP}"), "7").unwrap();
+        let raw_before = stored_raw(&receiver);
+        let roster_before = get_group_checked(&receiver, GROUP).unwrap().unwrap().members;
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &receiver,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |key| assert_eq!(key, correct),
+            ),
+            Ok(true)
+        );
+        let row_status: String = receiver
+            .query_row(
+                "SELECT status FROM group_outbox WHERE msg_id='m-recover' AND peer_id=?1",
+                [ADMIN_A],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_status, "pending", "K1 封好的待发 outbox 不得被错误 gk 误判为损坏");
+        let stored_payload: String = receiver
+            .query_row(
+                "SELECT payload FROM group_outbox WHERE msg_id='m-recover' AND peer_id=?1",
+                [ADMIN_A],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let crate::protocol::Message::Gossip { envelope } =
+            serde_json::from_str(&stored_payload).unwrap()
+        else {
+            panic!("恢复后 outbox payload 仍是 Gossip 帧");
+        };
+        let body = envelope
+            .group_reseal
+            .as_ref()
+            .map(|v| v.0.as_str())
+            .unwrap_or(&envelope.payload);
+        let clear = crate::crypto::open_symmetric(
+            &correct,
+            &STANDARD.decode(body).unwrap(),
+        )
+        .expect("恢复后待发帧必须能用 K1 解开");
+        assert_eq!(clear, b"clear");
+        assert_eq!(
+            crate::crypto::open_symmetric(&wrong, &STANDARD.decode(body).unwrap()),
+            None,
+            "重封后的待发帧不得还能被错误旧钥解开"
+        );
+        let gfk_after = get_setting(&receiver, gfk_name).expect("gfk 必须保留");
+        let opened = crate::crypto::open_symmetric(&correct, &STANDARD.decode(&gfk_after).unwrap())
+            .expect("恢复后 gfk 必须能用 K1 解出 file_key");
+        assert_eq!(opened.as_slice(), &file_key);
+        assert_eq!(
+            crate::crypto::open_symmetric(&wrong, &STANDARD.decode(&gfk_after).unwrap()),
+            None,
+            "gfk 重封后不得还能被错误旧钥解开"
+        );
+        assert!(
+            get_setting(&receiver, &super::retired_key_slot(GROUP, &STANDARD.encode(wrong)))
+                .is_some(),
+            "错误旧钥必须退役"
+        );
+        assert_eq!(stored_raw(&receiver), raw_before, "outbox/gfk 重封不得改签名状态");
+        assert_eq!(
+            get_group_checked(&receiver, GROUP).unwrap().unwrap().members,
+            roster_before,
+            "outbox/gfk 重封不得改名册"
+        );
+        assert_eq!(
+            super::group_v2_active(&receiver, GROUP, MEMBER, &member_key(&actors, MEMBER)),
+            Ok(false),
+            "该夹具未补齐对端 v2att（只测队列/文件重封语义），不把 active 断言混进来"
+        );
     }
 
     // -----------------------------------------------------------------------
