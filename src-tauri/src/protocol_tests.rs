@@ -1472,13 +1472,51 @@ mod tests {
         let left = Message::GroupMemberLeft {
             group_id: "g1".into(),
             from: "dev-a".into(),
+            proof: None,
         };
         let json = serde_json::to_string(&left).unwrap();
+        assert!(
+            !json.contains("proof"),
+            "无证明的旧式帧必须逐字保持旧线格式（不出现 proof 键）: {json}"
+        );
         match serde_json::from_str::<Message>(&json).unwrap() {
-            Message::GroupMemberLeft { group_id, from } => {
+            Message::GroupMemberLeft { group_id, from, proof } => {
                 assert_eq!((group_id.as_str(), from.as_str()), ("g1", "dev-a"));
+                assert!(proof.is_none());
             }
             _ => panic!("expect group_member_left"),
+        }
+        // 旧客户端发出的无 proof 帧（只有 group_id/from）必须仍可被本端解析为 proof=None。
+        let old_json = r#"{"type":"group_member_left","group_id":"g1","from":"dev-a"}"#;
+        match serde_json::from_str::<Message>(old_json).unwrap() {
+            Message::GroupMemberLeft { group_id, from, proof } => {
+                assert_eq!((group_id.as_str(), from.as_str()), ("g1", "dev-a"));
+                assert!(proof.is_none(), "旧帧缺 proof 字段必须按 None 处理");
+            }
+            _ => panic!("expect legacy group_member_left"),
+        }
+        // 带证明的新帧必须原样往返；旧客户端不认识的 proof 字段只是被忽略（不 deny_unknown_fields）。
+        let identity = crate::crypto::Identity::generate();
+        let proof = crate::e2ee_v2::sign_group_member_leave_v2(
+            &identity,
+            "dev-a",
+            "g1",
+            3,
+            9,
+            "leave-event-1",
+        );
+        let with_proof = Message::GroupMemberLeft {
+            group_id: "g1".into(),
+            from: "dev-a".into(),
+            proof: Some(proof.clone()),
+        };
+        let proof_json = serde_json::to_string(&with_proof).unwrap();
+        match serde_json::from_str::<Message>(&proof_json).unwrap() {
+            Message::GroupMemberLeft { group_id, from, proof: got } => {
+                assert_eq!((group_id.as_str(), from.as_str()), ("g1", "dev-a"));
+                assert_eq!(got, Some(proof));
+            }
+            _ => panic!("expect group_member_left with proof"),
         }
     }
 

@@ -523,6 +523,25 @@ pub(crate) fn invitation_number(conn: &Connection, group: &str, peer: &str) -> R
         .unwrap_or(Ok(0))
 }
 
+/// 本机作为**已加入成员**看到的「群主当前给自己的邀请批次」。
+///
+/// 群主侧 `gk-invite:{len}:{group}{peer}` 只在邀请者本机；被邀请者收到的每个
+/// `GroupKeyGrant.invitation` 会由 `apply_group_key_snapshot` 记到
+/// `gk-seen:{len}:{group}{sender}`（签名 grant 的发送者即群主）。因此退群者取
+/// 「当前群主（签名状态 creator）给自己的那个槽位」：
+/// - 建群初始成员/未收到过群主 grant 时为 0（与群主侧默认 `gk-invite`=0 对齐）；
+/// - 群主重新邀请（`invite_group_member`）会推进 `gk-invite` 并由群主重发带新
+///   invitation 的 grant，被邀请者接受后 `gk-seen` 随之更新 ⇒ 旧批次的退群证明
+///   在重邀后不再匹配当前批次；
+/// - 群主转让后新群主使用它自己的 `gk-invite` 计数，其 grant 也会写同名槽位；
+///   缺失时默认 0 与新群主从未邀请过该成员时的计数一致。
+pub(crate) fn self_invitation_number(conn: &Connection, group: &str, owner: &str) -> Result<u64> {
+    let slot = format!("gk-seen:{}:{}{}", group.len(), group, owner);
+    get_setting_checked(conn, &slot)?
+        .map(|n| n.parse().map_err(|_| rusqlite::Error::InvalidQuery))
+        .unwrap_or(Ok(0))
+}
+
 /// 仅显式加人推进。心跳发钥、普通换钥和重启均不能充当重新邀请。
 pub(crate) fn invite_group_member(conn: &Connection, group: &str, peer: &str, actor: &str) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
@@ -750,6 +769,9 @@ pub fn apply_group_key_snapshot(
     if confirm || left.is_some() {
         tx.execute("DELETE FROM settings WHERE key IN (?1, ?2)",
             [format!("gk-allow:{group_id}"), format!("gk-left:{group_id}")])?;
+        // 重新入群（旧退群标记被清）后，本机上次自愿退群留下的原始证明作废；
+        // 否则再次被移除时仍可能被 `still_left` 当成当前退出意图重发。
+        clear_group_leave_self_proof(&tx, group_id).map_err(|_| rusqlite::Error::InvalidQuery)?;
     }
     let is_manager = known
         .as_ref()
@@ -976,6 +998,9 @@ pub(crate) fn delete_group_with_floor(
         "DELETE FROM settings WHERE key = ?1",
         params![departed_members_key(group_id)],
     )?;
+    // 本机退出/被移除后，收到的退群证明与群主已处理事件都不再有意义；保留
+    // `gsv2-leave-self`（退群者本机刚写下的原始证明，重启/重连后还要原样重发）。
+    clear_group_leave_relay_state(&tx, group_id).map_err(|_| rusqlite::Error::InvalidQuery)?;
     forget_group_state_v2(&tx, group_id)?;
     if let Some(floor) = removal_floor {
         let key = format!("gsv2-floor:{group_id}");

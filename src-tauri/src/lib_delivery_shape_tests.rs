@@ -698,10 +698,17 @@
             "必须先删 outbox 再改成员表，否则竞态里那一帧仍会被投出去"
         );
         // 主动退群：同一条规则。
+        let left_outbox_del = transport
+            .find("db::delete_group_outbox_for_peer_in_tx(&tx,&group_id,&from)")
+            .expect("退群路径必须清掉指向离群者的待补发 group_outbox（含在途的 remind 帧）");
+        let left_member_del = transport
+            .find("db::remove_group_member(&tx,&group_id,&from)")
+            .expect("退群路径的成员表删除点");
         assert!(
-            transport.contains("db::delete_group_outbox_for_peer_in_tx(&tx,&group_id,&from)?")
-                && transport.contains("db::remove_group_member(&tx,&group_id,&from)?"),
-            "退群路径也必须停投待补发消息"
+            left_outbox_del < left_member_del
+                && transport[left_outbox_del..left_member_del].contains("?")
+                && transport[left_member_del..].starts_with("db::remove_group_member(&tx,&group_id,&from)"),
+            "退群路径也必须先停投待补发消息再移除成员（outbox {left_outbox_del} / member {left_member_del}）"
         );
         // 我本人被移出：群与群密钥都要清 —— 迟到帧不可解密 ⇒ 不会被提醒也不能确认。
         let delete_groups = include_str!("db/groups.rs");
@@ -1603,15 +1610,16 @@ fn legacy_creator_change_and_removal_are_rejected_under_v2_authority() {
         !removed.contains("group_v2_active("),
         "handle_group_member_removed 不得按实际保护能力判权 ⇒ 缺群钥/缺证明会回退 legacy 让旧移除帧删群"
     );
-    // 主动退群仍由旧通道通知剩余成员/群主（退群者无法签发群主状态；群主收到后换钥并发布
-    // 签名状态，设计 §6.5 对退群的恢复路径仍依赖它）。不得被本轮移除门控一并挡死。
+    // 主动退群在 v2 治理权威下不再接受无证明通知：handle_group_member_left 必须按已接受
+    // 签名状态判权威并校验退群证明；真 legacy 群仍保留旧的无证明直接通道（见上方分支）。
     let left = rust_fn_body(membership, "async fn handle_group_member_left(");
     assert!(
-        !left.contains("group_v2_active(")
-            && !left.contains("group_v2_authority(")
-            && !left.contains("GROUP_LEGACY_REMOVAL_REJECTED")
-            && !left.contains("GROUP_LEGACY_CREATOR_CHANGE_REJECTED"),
-        "handle_group_member_left 不应被 v2 门控阻断（退群通知是群主换钥/发布新状态的入口）"
+        left.contains("db::group_v2_authority_state(")
+            && left.contains("db::verify_group_member_leave_proof(")
+            && left.contains("GROUP_MEMBER_LEFT_PROOF_REJECTED")
+            && left.contains("reason=missing_proof")
+            && !left.contains("group_v2_active("),
+        "handle_group_member_left 必须按已接受签名状态（治理权威）校验退群证明；缺证明不得改成员表，也不得按实际保护能力回退 legacy"
     );
 }
 
@@ -3681,27 +3689,55 @@ fn stale_owner_legacy_grant_rejects_departed_member_and_relays_leave_to_owner() 
     let arms = include_str!("network/transport/handle_group.rs");
     let group_arms = rust_fn_body(arms, "async fn handle_group_messages(");
     let left_arm_at = group_arms
-        .find("Message::GroupMemberLeft { group_id, from } => {")
-        .expect("handle_group_messages 的 GroupMemberLeft 分支不见了");
+        .find("Message::GroupMemberLeft { group_id, from, proof } => {")
+        .expect("handle_group_messages 的 GroupMemberLeft 分支必须解构 proof");
+    let handler_call = "handle_group_member_left(state, group_id, from, peer_id, proof.as_ref()).await";
     let handler_call_at = group_arms[left_arm_at..]
-        .find("handle_group_member_left(state, group_id, from).await")
-        .expect("GroupMemberLeft 分支不再调用 handle_group_member_left");
-    let relay_gate = &group_arms[left_arm_at..left_arm_at + handler_call_at];
+        .find(handler_call)
+        .expect("GroupMemberLeft 分支必须把 proof 与 TCP 对端 reporter 一起交给 handle_group_member_left");
+    let arm_body = &group_arms[left_arm_at..left_arm_at + handler_call_at];
+    assert!(
+        !arm_body.contains("from != peer_id") && !arm_body.contains("relay_allowed"),
+        "退群证明/转告授权不得只留在臂体里（必须与成员表/轮换写入在同一事务内校验）"
+    );
+
+    // 2026-12-25 发布阻塞项：v2 治理权威下每条退群（含转告）都必须带退群者本人签名的
+    // 原始证明，由 DB 校验函数按已接受状态自证公钥/邀请批次/状态版本/幂等 event 校验；
+    // 无证明/伪造证明/旧批次只留具名拒绝日志，绝不能改成员表或轮换群钥。
+    let handler = rust_fn_body(membership, "async fn handle_group_member_left(");
     for required in [
+        "db::group_v2_authority_state(&tx, &group_id, &state.device_id, &me_ed)",
+        "db::verify_group_member_leave_proof(",
+        "db::remove_group_member(&tx, &group_id, &from)",
+        "db::remember_group_leave_proof(&tx, &group_id, proof)",
+        "db::remember_group_leave_event(&tx, &group_id, &proof.event_id)",
+        "GROUP_MEMBER_LEFT_PROOF_REJECTED",
+        "GROUP_MEMBER_LEFT_PROOF_ACCEPTED",
+        "GROUP_MEMBER_LEFT_DUPLICATE",
         "GROUP_MEMBER_LEFT_RELAY_ACCEPTED",
         "GROUP_MEMBER_LEFT_RELAY_REJECTED",
-        "db::group_v2_authority(&dbc, &group_id, &state.device_id, &me_ed)",
-        "g.creator != from",
-        "g.members.iter().any(|m| m.as_str() == peer_id)",
-        "g.members.iter().any(|m| m == &from)",
+        "reason=missing_proof",
+        "reason=legacy_group",
     ] {
         assert!(
-            relay_gate.contains(required),
-            "转告退群的接收端授权检查缺 `{required}` ⇒ 任意好友可借转告移除成员，或合法回告被 from==peer_id 直接丢弃"
+            handler.contains(required),
+            "handle_group_member_left 缺 `{required}` ⇒ 无证明/伪造证明/旧证明可能移除成员或转告绕过校验"
         );
     }
+    let verify_at = handler
+        .find("db::verify_group_member_leave_proof(")
+        .expect("handle_group_member_left 缺退群证明校验调用");
+    let remove_at = handler
+        .find("db::remove_group_member(&tx, &group_id, &from)")
+        .expect("handle_group_member_left 缺成员移除锚点");
+    let rotate_at = handler
+        .find("rotate_group_key_for_remaining(")
+        .expect("handle_group_member_left 缺换钥锚点");
+    let missing_proof_at = handler
+        .find("reason=missing_proof")
+        .expect("handle_group_member_left 缺无证明拒绝分支");
     assert!(
-        relay_gate.find("relay_allowed").unwrap() < handler_call_at,
-        "转告授权必须在进入 handle_group_member_left（写成员表/轮换）之前完成"
+        missing_proof_at < remove_at && verify_at < remove_at && verify_at < rotate_at,
+        "无证明/无效证明必须在成员移除与换钥之前被拒（missing {missing_proof_at} / verify {verify_at} / remove {remove_at} / rotate {rotate_at}）"
     );
 }

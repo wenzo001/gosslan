@@ -28,6 +28,10 @@ pub const GROUP_STATE_V2_DOMAIN: &[u8] = b"gosslan-e2ee-v2-group-state";
 pub const MEMBER_V2_DOMAIN: &[u8] = b"gosslan-e2ee-v2-member";
 /// 当前成员 v2 能力证明的版本号。
 pub const MEMBER_V2_VERSION: u32 = 1;
+/// 主动退群证明的固定域前缀（与群状态、成员能力证明等其它签名用途隔离）。
+///
+/// 这是**线上协议值**，不随版本常量改名；旧证明与其它域签名不能互相冒用。
+pub const GROUP_MEMBER_LEAVE_V2_DOMAIN: &[u8] = b"gosslan-leave-v1";
 
 /// 成员自己签发的 v2 能力证明；`sig` 覆盖其余四个字段。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +74,22 @@ pub struct GroupStateEnvelopeV2 {
     pub sig: String,
 }
 
+/// 成员自己签发、可由其他成员原样转告群主的主动退群证明。
+///
+/// 绑定域前缀、群 id、退群者设备 id、当前邀请批次、退群者本机已接受的签名状态版本
+/// 与一次性事件 id；`sig` 覆盖其余全部字段。证明里**不带公钥**：校验方必须用已接受
+/// `GroupStateV2` 里该成员的有效自签能力证明所绑定的 Ed25519 公钥来验签（见
+/// `verify_group_member_leave_v2`），不能信任转发者或 `from` 自报的身份。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMemberLeaveProofV2 {
+    pub group_id: String,
+    pub device_id: String,
+    pub invitation_number: u64,
+    pub state_version: u64,
+    pub event_id: String,
+    pub sig: String,
+}
+
 /// 成员 v2 能力证明的签名材料：域前缀 + 全部四个字段的规范 JSON 元组。
 pub fn member_v2_signing_bytes(
     device_id: &str,
@@ -85,6 +105,81 @@ pub fn member_v2_signing_bytes(
         features,
     ))
     .unwrap_or_default()
+}
+
+/// 主动退群证明的签名材料：域前缀 + 群 id + 设备 id + 邀请批次 + 状态版本 + 事件 id。
+///
+/// 用 JSON 元组而不是拼接字符串：字段边界由序列化器保证，任一字段变化都会让旧签名失效。
+pub fn group_member_leave_v2_signing_bytes(
+    group_id: &str,
+    device_id: &str,
+    invitation_number: u64,
+    state_version: u64,
+    event_id: &str,
+) -> Vec<u8> {
+    serde_json::to_vec(&(
+        GROUP_MEMBER_LEAVE_V2_DOMAIN,
+        group_id,
+        device_id,
+        invitation_number,
+        state_version,
+        event_id,
+    ))
+    .unwrap_or_default()
+}
+
+/// 用成员自己的身份签发一份主动退群证明。
+///
+/// `event_id` 由调用方生成（随机 UUID，每次退群唯一）；本函数不读写数据库、不发网络帧。
+pub fn sign_group_member_leave_v2(
+    identity: &Identity,
+    device_id: &str,
+    group_id: &str,
+    invitation_number: u64,
+    state_version: u64,
+    event_id: &str,
+) -> GroupMemberLeaveProofV2 {
+    let sig = identity.sign_b64(&group_member_leave_v2_signing_bytes(
+        group_id,
+        device_id,
+        invitation_number,
+        state_version,
+        event_id,
+    ));
+    GroupMemberLeaveProofV2 {
+        group_id: group_id.to_string(),
+        device_id: device_id.to_string(),
+        invitation_number,
+        state_version,
+        event_id: event_id.to_string(),
+        sig,
+    }
+}
+
+/// 用**已接受群状态里该成员的自证公钥**校验退群证明签名。
+///
+/// 非法 base64、错误长度、错误公钥或任一绑定字段被改都返回 `false`，不 panic。
+/// 调用方还须校验群 id 与消息 `from`、当前成员关系、邀请批次与状态版本（见
+/// `db::verify_group_member_leave_proof`）；本函数只做密码学与字段完整性校验。
+pub fn verify_group_member_leave_v2(
+    proof: &GroupMemberLeaveProofV2,
+    member_ed25519_b64: &str,
+) -> bool {
+    if proof.group_id.is_empty()
+        || proof.device_id.is_empty()
+        || proof.event_id.is_empty()
+        || proof.event_id.len() > 128
+    {
+        return false;
+    }
+    let bytes = group_member_leave_v2_signing_bytes(
+        &proof.group_id,
+        &proof.device_id,
+        proof.invitation_number,
+        proof.state_version,
+        &proof.event_id,
+    );
+    verify_signature(member_ed25519_b64, &bytes, &proof.sig)
 }
 
 /// 群状态封套的签名材料：域前缀 + 签发者 id/公钥 + 整个 [`GroupStateV2`]。
@@ -1791,5 +1886,155 @@ mod tests {
             .unwrap_err(),
             "state version overflow"
         );
+    }
+}
+
+#[cfg(test)]
+mod leave_proof_tests {
+    use super::{
+        group_member_leave_v2_signing_bytes, sign_group_member_leave_v2,
+        verify_group_member_leave_v2, GroupMemberLeaveProofV2, GROUP_MEMBER_LEAVE_V2_DOMAIN,
+        MEMBER_V2_DOMAIN,
+    };
+    use crate::crypto::Identity;
+
+    const GROUP: &str = "g-leave";
+    const MEMBER: &str = "member-device";
+    const EVENT: &str = "event-0001";
+
+    fn proof() -> (Identity, GroupMemberLeaveProofV2) {
+        let identity = Identity::generate();
+        let proof = sign_group_member_leave_v2(&identity, MEMBER, GROUP, 2, 7, EVENT);
+        (identity, proof)
+    }
+
+    /// 域前缀是线上契约：必须精确等于 `gosslan-leave-v1`，且与成员证明域隔离。
+    #[test]
+    fn leave_proof_domain_is_gosslan_leave_v1_and_separate_from_member_domain() {
+        assert_eq!(GROUP_MEMBER_LEAVE_V2_DOMAIN, b"gosslan-leave-v1");
+        assert_ne!(GROUP_MEMBER_LEAVE_V2_DOMAIN, MEMBER_V2_DOMAIN);
+        let bytes = group_member_leave_v2_signing_bytes(GROUP, MEMBER, 2, 7, EVENT);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let tuple = parsed.as_array().expect("签名材料必须是 JSON 元组");
+        assert_eq!(tuple.len(), 6, "域前缀 + 五个绑定字段");
+        let domain: Vec<u8> = tuple[0]
+            .as_array()
+            .expect("域前缀按既有 v2 签名惯例序列化为字节数组")
+            .iter()
+            .map(|v| v.as_u64().expect("域字节") as u8)
+            .collect();
+        assert_eq!(domain, b"gosslan-leave-v1");
+        assert!(
+            tuple[1] == GROUP
+                && tuple[2] == MEMBER
+                && tuple[3] == 2
+                && tuple[4] == 7
+                && tuple[5] == EVENT,
+            "签名材料必须把域前缀与全部五个绑定字段放进同一元组: {tuple:?}"
+        );
+    }
+
+    #[test]
+    fn signed_leave_proof_roundtrips_and_verifies_under_member_key() {
+        let (identity, proof) = proof();
+        assert_eq!(proof.group_id, GROUP);
+        assert_eq!(proof.device_id, MEMBER);
+        assert_eq!(proof.invitation_number, 2);
+        assert_eq!(proof.state_version, 7);
+        assert_eq!(proof.event_id, EVENT);
+        assert!(!proof.sig.is_empty());
+        assert!(
+            verify_group_member_leave_v2(&proof, &identity.ed25519_public_b64()),
+            "成员自己公钥必须能验证刚签发的证明"
+        );
+        let json = serde_json::to_string(&proof).unwrap();
+        let back: GroupMemberLeaveProofV2 = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back, proof,
+            "证明必须可被原样序列化/反序列化（转告保存原样）"
+        );
+    }
+
+    /// 每个绑定字段都必须被签名覆盖：逐一篡改后验签必须失败。
+    #[test]
+    fn every_bound_field_and_signature_is_covered() {
+        let (identity, good) = proof();
+        let key = identity.ed25519_public_b64();
+        assert!(verify_group_member_leave_v2(&good, &key));
+
+        type ProofTamper = (&'static str, Box<dyn Fn(&mut GroupMemberLeaveProofV2)>);
+        let tamper: Vec<ProofTamper> = vec![
+            ("group_id", Box::new(|p| p.group_id.push_str("-other"))),
+            ("device_id", Box::new(|p| p.device_id.push_str("-other"))),
+            ("invitation_number", Box::new(|p| p.invitation_number += 1)),
+            ("state_version", Box::new(|p| p.state_version += 1)),
+            ("event_id", Box::new(|p| p.event_id.push_str("-other"))),
+            (
+                "sig",
+                Box::new(|p| p.sig = Identity::generate().sign_b64(b"other")),
+            ),
+        ];
+        for (field, mutate) in tamper {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert!(
+                !verify_group_member_leave_v2(&bad, &key),
+                "篡改 {field} 后必须验签失败"
+            );
+        }
+
+        assert!(
+            !verify_group_member_leave_v2(&good, &Identity::generate().ed25519_public_b64()),
+            "另一把公钥不能验证该证明"
+        );
+        let mut empty_event = good.clone();
+        empty_event.event_id.clear();
+        assert!(!verify_group_member_leave_v2(&empty_event, &key));
+        let mut overlong_event = good.clone();
+        overlong_event.event_id = "e".repeat(129);
+        assert!(!verify_group_member_leave_v2(&overlong_event, &key));
+    }
+
+    /// 同一设备/群/批次/状态版本但不同 event_id 必须是不同签名（唯一事件 id 参与签名）。
+    #[test]
+    fn distinct_event_ids_produce_distinct_proofs() {
+        let identity = Identity::generate();
+        let a = sign_group_member_leave_v2(&identity, MEMBER, GROUP, 0, 1, "event-a");
+        let b = sign_group_member_leave_v2(&identity, MEMBER, GROUP, 0, 1, "event-b");
+        assert_ne!(a.sig, b.sig);
+        assert!(verify_group_member_leave_v2(
+            &a,
+            &identity.ed25519_public_b64()
+        ));
+        assert!(verify_group_member_leave_v2(
+            &b,
+            &identity.ed25519_public_b64()
+        ));
+    }
+
+    /// 成员能力证明的签名不能冒充退群证明（域隔离）；空字段/非法签名不 panic。
+    #[test]
+    fn malformed_proofs_and_other_domains_are_rejected_without_panicking() {
+        let identity = Identity::generate();
+        let key = identity.ed25519_public_b64();
+        let member_bytes = super::member_v2_signing_bytes(MEMBER, &key, 1, 0);
+        let wrong_domain_sig = identity.sign_b64(&member_bytes);
+        let cross = GroupMemberLeaveProofV2 {
+            group_id: GROUP.into(),
+            device_id: MEMBER.into(),
+            invitation_number: 0,
+            state_version: 1,
+            event_id: EVENT.into(),
+            sig: wrong_domain_sig,
+        };
+        assert!(
+            !verify_group_member_leave_v2(&cross, &key),
+            "成员能力证明域的签名不能通过退群证明校验"
+        );
+        for bad in ["", "not base64!", "AAAA"] {
+            let mut p = proof().1;
+            p.sig = bad.into();
+            assert!(!verify_group_member_leave_v2(&p, &key));
+        }
     }
 }

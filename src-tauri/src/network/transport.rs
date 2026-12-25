@@ -1602,34 +1602,75 @@ async fn handle_group_key(
             // 记下主动退群者。旧群主回来时若仍按陈旧名册重发 legacy GroupKeyGrant，上面的
             // apply_group_key_snapshot 会整笔拒绝；这里把持久化的退群事实回告群主（唯一有
             // 权移除成员/轮换群钥/发布签名状态的一端）。TCP 对端是群主，报文的 from 是被
-            // 转告的退群者；接收端对「当前成员转告另一名当前非群主成员离开」有独立授权检查。
-            let departed_to_report = {
+            // 转告的退群者；接收端还会逐项校验转告授权与**原样保存的退群者签名证明**。
+            //
+            // 2026-12-25 发布阻塞项：这里绝不再用无证明的 GroupMemberLeft 回告。只回送
+            // 之前收到并原样保存的原始证明；证明缺失/存储损坏时留具名日志并跳过（v2 权威
+            // 下无证明转告不会改成员表，宁可等退群者本人重发也不伪造）。
+            let departed_report = {
                 let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
                 let sender_is_owner = known_group
                     .as_ref()
                     .is_some_and(|group| group.creator == from)
                     || grant.as_ref().is_some_and(|proof| proof.creator == from);
                 if sender_is_owner {
-                    db::departed_members_reintroduced(&dbc, &group_id, &all).unwrap_or_default()
+                    db::departed_members_reintroduced(&dbc, &group_id, &all).map(|departed| {
+                        departed
+                            .into_iter()
+                            .map(|d| {
+                                let proof = db::group_leave_proof_for(&dbc, &group_id, &d);
+                                (d, proof)
+                            })
+                            .collect::<Vec<_>>()
+                    })
                 } else {
-                    Vec::new()
+                    Ok(Vec::new())
+                }
+            };
+            let departed_to_report = match departed_report {
+                Ok(items) => items,
+                Err(e) => {
+                    state.logger.warn(
+                        "group",
+                        format!(
+                            "code=GROUP_STALE_GRANT_REJECTED group={group_id} sender={from} departed_read_error=1 relayed=0 err={e}"
+                        ),
+                    );
+                    return;
                 }
             };
             if !departed_to_report.is_empty() {
                 let mut relayed = 0usize;
-                for departed in &departed_to_report {
-                    if try_send(
-                        state,
-                        &from,
-                        &Message::GroupMemberLeft {
-                            group_id: group_id.clone(),
-                            from: departed.clone(),
-                        },
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        relayed += 1;
+                for (departed, proof) in &departed_to_report {
+                    match proof {
+                        Ok(Some(proof)) => {
+                            if try_send(
+                                state,
+                                &from,
+                                &Message::GroupMemberLeft {
+                                    group_id: group_id.clone(),
+                                    from: departed.clone(),
+                                    proof: Some(proof.clone()),
+                                },
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                relayed += 1;
+                            }
+                        }
+                        Ok(None) => state.logger.warn(
+                            "group",
+                            format!(
+                                "code=GROUP_MEMBER_LEFT_RELAY_PROOF_MISSING group={group_id} departed={departed} —— 无原始证明不回告，等待退群者本人重发"
+                            ),
+                        ),
+                        Err(e) => state.logger.warn(
+                            "group",
+                            format!(
+                                "code=GROUP_MEMBER_LEFT_RELAY_PROOF_READ_FAILED group={group_id} departed={departed} err={e}"
+                            ),
+                        ),
                     }
                 }
                 state.logger.warn(
@@ -1677,15 +1718,36 @@ async fn handle_group_key(
                 }
             }
             if still_left {
-                let _ = try_send(
-                    state,
-                    &from,
-                    &Message::GroupMemberLeft {
-                        group_id: group_id.clone(),
-                        from: state.device_id.clone(),
-                    },
-                )
-                .await;
+                // 退群者本机在删除本地群之前已把「退出意图 + 原始证明」写进 settings；
+                // 群主回来按陈旧名册重发 grant 时，用保存的**同一份**证明重发（不是重新
+                // 签一份）：转告/重试多次仍是同一 event_id，群主按幂等处理。真 legacy 群
+                // 没有证明（None），照旧发无证明直接通知。
+                let self_proof = {
+                    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    db::self_group_leave_proof(&dbc, &group_id)
+                };
+                match self_proof {
+                    Ok(proof) => {
+                        let _ = try_send(
+                            state,
+                            &from,
+                            &Message::GroupMemberLeft {
+                                group_id: group_id.clone(),
+                                from: state.device_id.clone(),
+                                proof,
+                            },
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        state.logger.warn(
+                            "group",
+                            format!(
+                                "code=GROUP_LEAVE_PROOF_READ_FAILED group={group_id} —— 本地退出证明损坏，不发送无证明退群：{e}"
+                            ),
+                        );
+                    }
+                }
                 return;
             }
             state.logger.warn(

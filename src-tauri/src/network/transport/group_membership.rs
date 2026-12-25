@@ -122,6 +122,11 @@ async fn handle_group_member_removed(
                     state.logger.error("group", format!("code=GROUP_REMOVAL_ROLLBACK group={group_id} err={e}"));
                     return;
                 }
+                // 被群主移除不是主动退群：清掉旧的本机退群证明，避免之后重连时把
+                // 上一次自愿退群的原始证明当作本次退出意图重发。
+                if let Err(e) = db::clear_group_leave_self_proof(&dbc, &group_id) {
+                    crate::logging::log_write_failure(&state.logger, "clear_group_leave_self_proof", e);
+                }
                 state.group_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&group_id);
             }
             let _ = state.app.emit("group-member-removed", &group_id);
@@ -235,21 +240,149 @@ pub(crate) fn member_left_should_rotate(changed: bool, local_is_creator: bool) -
     changed && local_is_creator
 }
 
+/// 一次成功应用的主动退群（事务提交后的副作用所需信息）。
+struct GroupLeaveApplied {
+    rotation: Option<(Vec<String>, [u8; 32])>,
+    departed_recorded: bool,
+    accepted_event_id: Option<String>,
+    local_is_owner: bool,
+    relay: bool,
+}
+
 /// 处理「成员主动退群」：把 `from` 从本地成员表移除（幂等）。
 /// 群主不允许直接退群（须先转让），因此忽略「群主退出」这类异常/伪造消息。
-async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from: String) {
+///
+/// `reporter` 是 TCP 对端（`peer_id`）：`reporter == from` 是退群者本人直连的直接通知；
+/// 否则是当前成员转告另一名成员的离开。信任边界（2026-12-25，发布阻塞项）：
+/// - 真 legacy 群（从未接受签名 gsv2）：保留旧行为——只接受本人直连的直接通知，
+///   忽略 proof 字段（兼容旧客户端/旧群），不开放转告。
+/// - 已接受签名 v2 状态（治理权威）：每条退群都必须带**退群者本人签名**的原始证明，
+///   由 `db::verify_group_member_leave_proof` 按当前已接受状态里的成员自证公钥、群 id、
+///   当前非群主成员关系、邀请批次/状态版本新鲜度与 event_id 幂等逐项校验；转告还要求
+///   转告者是当前成员。无证明、伪造证明、旧批次证明、非成员声称一律只留具名拒绝日志，
+///   不删成员、不换钥、不发布状态（可在重连/心跳重试时再送）。
+async fn handle_group_member_left(
+    state: &Arc<AppState>,
+    group_id: String,
+    from: String,
+    reporter: &str,
+    proof: Option<&crate::e2ee_v2::GroupMemberLeaveProofV2>,
+) {
     if from == state.device_id {
         return; // 本机发起的退群，本地已处理（本地群已删，换钥由群主做）
     }
-    let result = (|| -> rusqlite::Result<_> {
+    let me_ed = state.identity.ed25519_public_b64();
+    let relay = reporter != from.as_str();
+    let mut notices: Vec<(bool, String)> = Vec::new();
+    let result = (|| -> Result<Option<GroupLeaveApplied>, String> {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = dbc.unchecked_transaction()?;
-        let Some(g) = db::get_group_checked(&tx, &group_id)? else { return Ok(None) };
-        let local_is_creator = g.creator == state.device_id;
+        let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
+        let Some(g) = db::get_group_checked(&tx, &group_id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        // 治理权威以已接受签名状态为准；读库/验签失败 fail closed（绝不折回 legacy 放行）。
+        let authority = match db::group_v2_authority_state(&tx, &group_id, &state.device_id, &me_ed) {
+            Ok(authority) => authority,
+            Err(e) => {
+                notices.push((
+                    true,
+                    format!(
+                        "code=GROUP_MEMBER_LEFT_PROOF_REJECTED group={group_id} reporter={reporter} reported={from} reason=state_read_error err={e}"
+                    ),
+                ));
+                return Ok(None);
+            }
+        };
+        let v2 = authority.is_some();
+        let local_is_creator = authority
+            .as_ref()
+            .map(|(owner, _)| owner == &state.device_id)
+            .unwrap_or(g.creator == state.device_id);
+        if !v2 {
+            // 真 legacy 群：转告从未开放（旧行为），直接通知按旧版无证明路径继续。
+            if relay {
+                notices.push((
+                    true,
+                    format!(
+                        "code=GROUP_MEMBER_LEFT_RELAY_REJECTED group={group_id} reporter={reporter} reported={from} reason=legacy_group"
+                    ),
+                ));
+                return Ok(None);
+            }
+        } else {
+            let Some(proof) = proof else {
+                let code = if relay {
+                    "GROUP_MEMBER_LEFT_RELAY_REJECTED"
+                } else {
+                    "GROUP_MEMBER_LEFT_PROOF_REJECTED"
+                };
+                notices.push((
+                    true,
+                    format!(
+                        "code={code} group={group_id} reporter={reporter} reported={from} reason=missing_proof"
+                    ),
+                ));
+                if relay {
+                    notices.push((
+                        true,
+                        format!(
+                            "code=GROUP_MEMBER_LEFT_PROOF_REJECTED group={group_id} reporter={reporter} reported={from} reason=missing_proof"
+                        ),
+                    ));
+                }
+                return Ok(None);
+            };
+            match db::verify_group_member_leave_proof(
+                &tx,
+                &group_id,
+                &from,
+                reporter,
+                proof,
+                &state.device_id,
+                &me_ed,
+            ) {
+                Ok(db::LeaveProofStatus::Valid) => {}
+                Ok(db::LeaveProofStatus::DuplicateEvent) => {
+                    notices.push((
+                        true,
+                        format!(
+                            "code=GROUP_MEMBER_LEFT_DUPLICATE group={group_id} reporter={reporter} reported={from} event={}",
+                            proof.event_id
+                        ),
+                    ));
+                    if relay {
+                        notices.push((
+                            true,
+                            format!(
+                                "code=GROUP_MEMBER_LEFT_RELAY_REJECTED group={group_id} reporter={reporter} reported={from} reason=duplicate_event"
+                            ),
+                        ));
+                    }
+                    return Ok(None);
+                }
+                Err(reason) => {
+                    if relay {
+                        notices.push((
+                            true,
+                            format!(
+                                "code=GROUP_MEMBER_LEFT_RELAY_REJECTED group={group_id} reporter={reporter} reported={from} reason={reason}"
+                            ),
+                        ));
+                    }
+                    notices.push((
+                        true,
+                        format!(
+                            "code=GROUP_MEMBER_LEFT_PROOF_REJECTED group={group_id} reporter={reporter} reported={from} reason={reason}"
+                        ),
+                    ));
+                    return Ok(None);
+                }
+            }
+        }
         let changed = g.creator != from && g.members.contains(&from);
         if !changed { return Ok(None); }
-        db::delete_group_outbox_for_peer_in_tx(&tx, &group_id, &from)?;
-        db::remove_group_member(&tx, &group_id, &from)?;
+        db::delete_group_outbox_for_peer_in_tx(&tx, &group_id, &from).map_err(|e| e.to_string())?;
+        db::remove_group_member(&tx, &group_id, &from).map_err(|e| e.to_string())?;
         // 非群主收到真实退群通知：与移除成员同一事务持久化「主动退群」事实（仅已接受签名
         // v2 状态的群；真 legacy 群由 helper no-op）。群主离线时本机已接受状态仍是含退群者
         // 的旧版本；该记录让旧群主回来时按陈旧名册重发的 legacy GroupKeyGrant 被拒，并把
@@ -258,21 +391,50 @@ async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from:
             false
         } else {
             db::record_voluntary_departure(&tx, &group_id, &from)
-                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                .map_err(|e| e.to_string())?;
             true
         };
-        let rotation = if member_left_should_rotate(changed, local_is_creator) {
-            Some(crate::commands::rotate_group_key_for_remaining(&tx, &group_id)?)
+        let accepted_event_id = if v2 {
+            let proof = proof.expect("v2 路径已在上面校验 proof 存在");
+            // 原样保存原始证明（群主与非群主都留）；只有群主登记已处理 event_id。
+            // 两者与移除成员/轮换群钥同事务提交，崩溃重投时不会出现「移除了但没记
+            // event」或「记了 event 但没轮换」的半状态。
+            db::remember_group_leave_proof(&tx, &group_id, proof)?;
+            if local_is_creator {
+                db::remember_group_leave_event(&tx, &group_id, &proof.event_id)?;
+            }
+            Some(proof.event_id.clone())
         } else {
             None
         };
-        tx.commit()?;
+        let rotation = if member_left_should_rotate(changed, local_is_creator) {
+            Some(
+                crate::commands::rotate_group_key_for_remaining(&tx, &group_id)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        tx.commit().map_err(|e| e.to_string())?;
         if let Some((_, key)) = &rotation {
             state.group_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(group_id.clone(), *key);
         }
-        Ok(Some((rotation, departed_recorded)))
+        Ok(Some(GroupLeaveApplied {
+            rotation,
+            departed_recorded,
+            accepted_event_id,
+            local_is_owner: local_is_creator,
+            relay,
+        }))
     })();
-    let (rotation, departed_recorded) = match result {
+    for (warn, message) in notices {
+        if warn {
+            state.logger.warn("group", message);
+        } else {
+            state.logger.info("group", message);
+        }
+    }
+    let outcome = match result {
         Ok(Some(outcome)) => outcome,
         Ok(None) => return,
         Err(e) => {
@@ -280,7 +442,24 @@ async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from:
             return;
         }
     };
-    if departed_recorded {
+    if let Some(event_id) = &outcome.accepted_event_id {
+        if outcome.relay {
+            state.logger.info(
+                "group",
+                format!(
+                    "code=GROUP_MEMBER_LEFT_RELAY_ACCEPTED group={group_id} reporter={reporter} reported={from} event={event_id}"
+                ),
+            );
+        }
+        state.logger.info(
+            "group",
+            format!(
+                "code=GROUP_MEMBER_LEFT_PROOF_ACCEPTED group={group_id} reported={from} reporter={reporter} owner={} event={event_id}",
+                outcome.local_is_owner
+            ),
+        );
+    }
+    if outcome.departed_recorded {
         state.logger.info(
             "group",
             format!("code=GROUP_DEPARTED_RECORDED group={group_id} member={from} reason=voluntary_leave"),
@@ -289,7 +468,7 @@ async fn handle_group_member_left(state: &Arc<AppState>, group_id: String, from:
     let name = resolve_nickname(state, &from);
     insert_group_system_message(state, &group_id, &group_member_left_text(state, &name));
     let _ = state.app.emit("groups-updated", &group_id);
-    if let Some((remaining, key)) = rotation {
+    if let Some((remaining, key)) = outcome.rotation {
         crate::commands::resend_group_key_to(state, &group_id, &remaining, key).await;
     }
 }

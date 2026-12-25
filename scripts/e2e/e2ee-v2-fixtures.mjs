@@ -26,6 +26,7 @@ import { PKCS8, openDb, pubFromSecret } from "./core.mjs";
 export const MEMBER_V2_DOMAIN = "gosslan-e2ee-v2-member";
 export const GROUP_STATE_V2_DOMAIN = "gosslan-e2ee-v2-group-state";
 export const GROUP_KEY_WRAP_DOMAIN = "gosslan/v2/group-key-wrap";
+export const GROUP_MEMBER_LEAVE_V2_DOMAIN = "gosslan-leave-v1";
 export const MEMBER_V2_VERSION = 1;
 
 const X25519_PUB_PREFIX = "302a300506032b656e032100";
@@ -87,6 +88,33 @@ export function verifyMemberAttestation(a) {
     });
     return verify(null, memberSigningBytes(a), pub, Buffer.from(a.sig, "base64"));
   } catch { return false; }
+}
+
+/// 主动退群证明的签名材料：域前缀 + group_id + device_id + invitation_number +
+/// state_version + event_id（与 Rust `group_member_leave_v2_signing_bytes` 同形）。
+export function leaveProofSigningBytes(p) {
+  return Buffer.from(JSON.stringify([
+    domainBytes(GROUP_MEMBER_LEAVE_V2_DOMAIN), p.group_id, p.device_id,
+    p.invitation_number, p.state_version, p.event_id,
+  ]), "utf8");
+}
+
+/// 用成员真实 Ed25519 私钥签发一份主动退群证明；event_id 默认随机（每次退群唯一）。
+/// `node` 形如 `{ deviceId, edPriv }`；`stateVersion` / `invitationNumber` 默认
+/// 0/1 只适合初代群夹具，调用方应按该成员本机已接受状态与群主邀请批次显式传入。
+export function signGroupMemberLeave(node, {
+  groupId, invitationNumber = 0, stateVersion = 1,
+  eventId = randomBytes(16).toString("hex"),
+}) {
+  const base = {
+    group_id: groupId,
+    device_id: node.deviceId,
+    invitation_number: invitationNumber,
+    state_version: stateVersion,
+    event_id: eventId,
+  };
+  const sig = sign(null, leaveProofSigningBytes(base), node.edPriv).toString("base64");
+  return { ...base, sig };
 }
 
 export function groupStateSigningBytes(issuer, issuerEd25519, state) {

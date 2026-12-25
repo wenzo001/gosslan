@@ -1048,11 +1048,17 @@ pub async fn group_remove_admin(
 /// 退出群聊：群主须先转让（否则该群会永久失去管理权）。
 /// 退群后清理本地群记录 / 会话 / 群密钥，并广播 `GroupMemberLeft` 让其余成员更新成员表。
 /// 复用与「被移出群」同一套本地清理路径（`db::delete_group`）。
+///
+/// 已接受签名 v2 状态时，在删除本地群**之前**生成并持久化退群者本人签名的原始证明
+/// （`gsv2-leave-self:{group}`）：绑定群 id、设备 id、当前邀请批次、已接受状态版本与
+/// 随机 event_id。删除本地群/休眠后重启时仍能凭这份原始证明在重连/心跳触发的
+/// `handle_group_key → still_left` 路径重发给群主，离线退群也能被帮助收口。真 legacy 群
+/// 没有签名状态 ⇒ 仍发旧的 GroupMemberLeft（无 proof，旧客户端兼容）。
 #[tauri::command(async)]
 pub async fn leave_group(state: State<'_, Arc<AppState>>, group_id: String) -> Result<(), String> {
     let s = state.inner();
     // 先提交退出记录再通知；网络不可用时，本机退出仍立即生效。
-    let group = {
+    let (group, leave_proof) = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let group = db::get_group_checked(&dbc, &group_id).map_err(|e| e.to_string())?.ok_or_else(|| {
             crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
@@ -1063,15 +1069,51 @@ pub async fn leave_group(state: State<'_, Arc<AppState>>, group_id: String) -> R
                 "群主退群前请先转让群主",
             ));
         }
+        // 先写原始证明，再删本地群（delete_group 不清 `gsv2-leave-self`）：两步之间崩溃时
+        // 证明仍在，重新退群会覆盖为新 event_id；删除之后证明随退出意图一起保留供重发。
+        let leave_proof = match db::build_self_leave_proof(&dbc, &group_id, &s.device_id, &s.identity) {
+            Ok(Some(proof)) => {
+                db::remember_group_leave_self_proof(&dbc, &group_id, &proof).map_err(|e| e.to_string())?;
+                s.logger.info(
+                    "group",
+                    format!(
+                        "code=GROUP_LEAVE_PROOF_PERSISTED group={group_id} event={} state_version={} invitation={}",
+                        proof.event_id, proof.state_version, proof.invitation_number
+                    ),
+                );
+                Some(proof)
+            }
+            Ok(None) => {
+                // 真 legacy 群 / 尚未接受签名状态：旧的无证明退群通道仍可用；清掉可能
+                // 残留的旧证明，避免它被当作本次退出意图重发。
+                if let Err(e) = db::clear_group_leave_self_proof(&dbc, &group_id) {
+                    crate::logging::log_write_failure(&s.logger, "clear_group_leave_self_proof", e);
+                }
+                None
+            }
+            Err(e) => {
+                // 本地身份与已接受状态的自证不一致等：本地退出仍立即生效，但不写一份
+                // 注定验不过的证明；v2 权威的接收端会 fail closed（拒绝无证明通知）。
+                s.logger.warn(
+                    "group",
+                    format!("code=GROUP_LEAVE_PROOF_UNAVAILABLE group={group_id} err={e}"),
+                );
+                if let Err(e) = db::clear_group_leave_self_proof(&dbc, &group_id) {
+                    crate::logging::log_write_failure(&s.logger, "clear_group_leave_self_proof", e);
+                }
+                None
+            }
+        };
         db::delete_group(&dbc, &group_id).map_err(|e| e.to_string())?;
         s.group_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&group_id);
-        group
+        (group, leave_proof)
     };
     for m in &group.members {
         if m != &s.device_id {
             let msg = Message::GroupMemberLeft {
                 group_id: group_id.clone(),
                 from: s.device_id.clone(),
+                proof: leave_proof.clone(),
             };
             let _ = try_send(s, m, &msg).await;
         }

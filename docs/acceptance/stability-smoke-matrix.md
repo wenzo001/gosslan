@@ -172,15 +172,19 @@
   ⚠️ 边界两句：① 这一轮**依赖兄弟仓**在默认相对路径（`../gosslan-relay-server`，可
   `GOSSLAN_RELAY_SERVER_DIR` 覆盖），找不到就红、不静默跳过；② 它判的是**本机取件与落库**，
   群机器人「代发进群」那一半不在这里（那要两个真实进程 + 群密钥，属群文件/群聊那一族）。
-- E2EE v2 多节点轮 237 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 219；本册自带起机/预置、
-  不走双实例公共步骤，实跑一轮是 219 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
+- E2EE v2 多节点轮 246 条断言（`check-doc-numbers` 静态口径 = 公共 18 + 本册 228；本册自带起机/预置、
+  不走双实例公共步骤，实跑一轮是 228 条：01–08 核心 75 条 + 11 转让提示唯一性哨兵 1 条 + 12 换钥重封 6 条 +
   13 两轮轮换/乱序/重复 14 条 + 23 重复状态/事件 9 条 + 22 长离线旧状态 9 条 + 20 失钥 6 条 +
   14 群文件轮换续传 10 条 + 15 群文件移除取消 9 条 + 16 状态写库后 ACK 丢失 10 条 + 27 群状态 ACK/持久 pending/稳定链路丢首帧心跳复送 4 条 + 17 入队提交后发送者崩溃 7 条 +
   18 接收事务提交前/后崩溃 11 条 + 19 单条 outbox/gfk 损坏隔离 9 条 + 21 本地设备身份真实更换 12 条 +
   25 旧库升级/全员 v2/重启/旧版兼容读 6 条 + 24 30 成员规模/心跳/队列/带宽 4 条 +
-  26 旧群主陈旧名册/主动退群回落与合法重邀 17 条（含审计 finding #3 的前成员历史保留与当前成员换身份缺口：
+  26 旧群主陈旧名册/主动退群回落与合法重邀 18 条（含审计 finding #3 的前成员历史保留与当前成员换身份缺口：
   D 发两条 K2 历史后被移除/轮换 K3、离线 C 经真实群历史同步取回各恰一次且 sync=done；B 的当前身份锚点
   改成另一把钥后其历史行仍被硬闸拒绝、m30 不落库且盘上 gap 非 done/pending、D 的旧历史不被连带丢掉）。
+  28 签名退群证明（2026-12-25 发布阻塞项）8 条：管理员/普通成员的无证明转告、伪造证明、目标本人无证明
+  直连全部被拒且零成员变更；合法 D 证明被 A 按当前成员自证公钥/邀请批次/状态版本/幂等 event 验签接受
+  → 移除 D、轮换 K281→K282、发布 v2；同 event_id 重放幂等不重复轮换；在线 B/C 收敛、D 不复活；
+  转让 A→B 后新群主 B 仍按当前状态/邀请批次验证并处理 C 的合法退群证明（移除 C/K282→K283/v+1、AB）。
   其中 20 保留
   1 条**严格断言**（gsv2 在而当前 `gk:` 缺失时 `group_v2_active` 不得为 true ⇒ 保护级别只能是 `unknown`，
   绝不假报 `v2`；同时管理权威仍在签名状态，见下），治理权威/保护能力拆分后该断言通过。
@@ -257,19 +261,26 @@
   管理权威仍在签名状态（旧通道不再同步 A 的本地新名、旧管理员不得扩权）、A 的改名不能签成 v2 状态、
   C 升级重连后 A 重新签发 v2 并四端 active）。
   26 审计 Critical #1（旧群主归来按陈旧名册写回自愿退群者）：A 离线时 C 主动退群并停机——夹具复刻
-  `leave_group` 本地删除，退群控制帧由持有 C 真实 device_id/Ed25519 的协议对端完成真实签名 Hello 后
-  经真实 TCP 发出；B/D 的真实 `handle_group_member_left` 移除成员并持久化 settings
+  `leave_group` 本地删除并在删除前保存 C 本人 Ed25519 签名的原始退群证明（`gsv2-leave-self`，绑定
+  group_id/device_id/邀请批次 0/状态版本 1/随机 event_id）；退群控制帧由持有 C 真实 device_id/Ed25519
+  的协议对端完成真实签名 Hello 后经真实 TCP 发出（带该原始证明）。B/D 的真实
+  `handle_group_member_left` 按已接受 v1 状态里 C 的自证公钥验签、移除成员、持久化原始证明与
   `gsv2-departed:{G26}`=[C]（真实 handler 落 `GROUP_DEPARTED_RECORDED`），已接受签名状态仍是含 C 的 v1
   ⇒ 非 active。A 回来按陈旧名册 A,B,C,D/K1 在 Hello 重发 legacy `GroupKeyGrant`：B/D 的
-  `apply_group_key_snapshot` 在零写入前整笔拒绝，各落 `GROUP_STALE_GRANT_REJECTED`，并用既有
-  `GroupMemberLeft`（TCP 对端=B/D、from=C；接收端只允许「v2 治理权威 + 转告者/被转告者均为当前非群主
-  成员」的转告）回告 A；A 真实处理转告（`GROUP_MEMBER_LEFT_RELAY_ACCEPTED`）→ 移除 C、K1→K2、epoch2、
+  `apply_group_key_snapshot` 在零写入前整笔拒绝，各落 `GROUP_STALE_GRANT_REJECTED`，并把持久化的
+  **原始证明**原样用 `GroupMemberLeft`（TCP 对端=B/D、from=C、proof=C 原始签名）回告 A；接收端校验
+  「v2 治理权威 + 转告者当前成员 + 被转告者当前非群主成员 + 证明签名/群与设备绑定/当前邀请批次/
+  状态版本/event 幂等」；A 真实处理转告（`GROUP_MEMBER_LEFT_RELAY_ACCEPTED`）→ 移除 C、K1→K2、epoch2、
   发布 state_version=2、K1 retired；A/B/D 收敛 active 且封套一致、状态/wraps/v2_members 只覆盖 A,B,D、
   B/D departed 清空。C 停机与重启后均无群/无钥/0 行，库+WAL+日志无 K2 与明文，K1 解不开 K2 消息。
   合法路径：群主先处理退群并发布不含 C 的 v2 后，按既有 `gk-invite`（A gk-invite:C=1、C gk-seen=1）重邀 C，
   四端收敛 v3（A,B,C,D/K2/epoch2/active），C gk-left 清除并用 K2 发 m27 四端各恰 1 行——移除后重邀（05）
-  的 `gk-invite`/`gk-seen` 路径未改。边界：`leave_group` IPC 本体仍用夹具；群主在收到退群事实前**主动另签**
-  一版含陈旧名册的签名状态仍按群主权威接受（残余边界，见报告）。
+  的 `gk-invite`/`gk-seen` 路径未改。随后 C 停机（C 已重邀为当前成员、`gk-invite:C=1`），把 C 第一次
+  退群（v1、批次 0）签的另一份旧批次证明从 C 真实身份重放到 A：签名/群/设备/当前成员都合法，但
+  `invitation_number=0` ≠ 当前 `gk-invite:C=1` ⇒ A 以 `GROUP_MEMBER_LEFT_PROOF_REJECTED`（含
+  `invitation batch`）拒绝；A 仍 v3/ABCD/K2/epoch2/同一封套/active、无额外移除/轮换/发布。
+  边界：`leave_group` IPC 本体仍用夹具；群主在收到退群事实前主动另签一版含陈旧名册的更高
+  签名状态已被 `accept_group_state_v2` 的 departed 门拒绝（`473ffb12`），不再把已登记退群者写回。
   ✅ 转让提示唯一性哨兵（11，已由 `7f8b4482` 修复，保留强断言）：群主转让时每个接收端各自落库「新群主」
   系统消息，群历史同步按确定性事件 id 去重；两次转让后每端「新群主」提示 ≤2 条（每事件至多 1 条）且
   id 互不重复。群创建/加人/踢人/退群/转让/改名的 Tauri IPC 命令本体仍不可进程外驱动（夹具写其结果，
@@ -362,7 +373,7 @@
   27 审计 finding #4（群状态 ACK + 持久 pending，4 条）：四端真实 Hello 接受 G27 v1 后，B/C/D 提交即回
   `GroupStateAck`（接收端 `GROUP_STATE_ACK_SENT`，仅 `apply_direct_group_state_v2` 的 `Ok(true)`/幂等 `Ok(false)`），
   A 的持久 `gsv2-ack:{peer}` 水位 B/C/D=1 且 G27 pending 清空；C/D 停机保持 A↔B 稳定链路，D 真实身份协议对端
-  发 `group_member_left` → A 真实移除 D、K271→K272、签发 v2，A 以 `GOSSLAN_E2E_DROP_FIRST_GROUP_STATE_V2=G27@2@B`
+  发带 D 真实私钥签名的原始证明的 `group_member_left` → A 真实验签/移除 D、K271→K272、签发 v2，A 以 `GOSSLAN_E2E_DROP_FIRST_GROUP_STATE_V2=G27@2@B`
   丢弃首条 G27@v2@B 状态帧：B 仍 v1，A 的 pending G27=version2/attempts=1/next_retry_at 落盘，A 日志
   `GROUP_STATE_V2_FAULT_DROPPED` 恰 1；不重启 A/B，B 下一轮心跳触发 A `retry_group_states_v2` 复送同一 v2
   （`GROUP_STATE_V2_RETRY trigger=heartbeat`），B 提交并回 ACK，A `GROUP_STATE_ACK_ACCEPTED` 清 pending、
@@ -371,6 +382,21 @@
   心跳复送（仍保留 pending 不静默清）、瞬时 apply 失败不 ACK 且同帧重试提交等行为半边由
   `db::group_state_v2_tests::group_state_ack_*` / `group_state_retry_is_bounded_*` / `group_state_apply_transient_*`
   与 `network::transport::tests::group_state_ack_is_only_for_ok_true_or_idempotent_ok_false` 覆盖。
+  28 签名退群证明（8 条；2026-12-25 发布阻塞项）：管理员 B（停机后用真实身份协议对端）向 A（群主）与 D
+  （普通成员）无证明转告 C 退群 → 两端均 `GROUP_MEMBER_LEFT_RELAY_REJECTED reason=missing_proof`，
+  C 仍在名册、state v1/封套/K1/epoch1 不变；普通成员 C 用自己私钥伪造 `device_id=D` 的证明 → A 按已接受
+  状态里 D 的自证公钥验签拒绝；D 本人无证明直连 A → `PROOF_REJECTED reason=missing_proof`。以上全部零成员
+  变更/零轮换/零状态推进。随后 D 用真实私钥签合法证明（群/设备/邀请批次 0/状态版本 1/随机 event_id）直连
+  A → A 校验通过：移除 D、K281→K282、epoch2、发布 v2（ABC；wraps/v2_members 均 ABC）、K281 retired、
+  系统消息落库、原证明与 event_id 落库、`GROUP_MEMBER_LEFT_PROOF_ACCEPTED(owner=true)`；同证明/同 event
+  重放 → `GROUP_MEMBER_LEFT_DUPLICATE`、A 封套/K282/epoch2/名册逐字不变、applied 仍 1 条；在线 B/C 接受
+  v2 收敛 active，已退群 D 重启仍无群/无钥/floor=1/gk-left=A/库+WAL 无 K282；随后 A→B 转让（v3，
+  issuer=A/creator=B）经真实 Hello 被 B/C 接受（A/B/C 同一 B 签发状态/K282/epoch2/active），C 用 B 的当前
+  邀请批次（gk-invite:C=0）与状态版本签证明直连新群主 B → B 作为 creator 验签并移除 C、K282→K283、
+  epoch3、发布 v+1（AB，issuer=B），A 接受同一封套 active、C 不在名册/wraps/v2_members。行为半边：
+  `db::group_state_v2_tests::signed_leave_proof_*` / `old_batch_leave_proof_*` / `leave_proof_store_*` /
+  `self_leave_proof_*` 与 `e2ee_v2::leave_proof_tests::*` 覆盖证明字段绑定、邀请批次失效、event 幂等、
+  转让后新群主处理与持久化；源码守卫钉住 handler 必须在移除/换钥前验证明且无证明分支提前返回。
   17 发送者入队提交后立刻崩溃（7 条）：停机同形写入消息行+逐成员 pending outbox（`persist_message_and_outbox` 的
   提交结果）且 A 从未运行 ⇒ 四端重启后 m17a 各恰 1 行、A 本地 delivered、outbox 收尾、B/C/D 未读各 +1，A 再重启
   不重复；随后再入队 m17b/m17c，A+B 在线、C/D 离线，B 收到 m17b 后把 A **真 SIGKILL**：杀后从盘上读回 m17b/m17c

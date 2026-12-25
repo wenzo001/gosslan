@@ -581,6 +581,9 @@ pub(crate) fn apply_direct_group_state_v2_removal(
     }
     delete_group_with_floor(conn, group_id, Some(state.state_version))
         .map_err(|e| format!("failed to delete group {group_id:?} after signed removal: {e}"))?;
+    // 被群主签名移除不是主动退群：清掉本机可能残留的旧退出证明，避免之后重连时
+    // 把上一次自愿退群的旧证明当成本次退出意图重发。
+    clear_group_leave_self_proof(conn, group_id)?;
     Ok(true)
 }
 
@@ -1012,6 +1015,330 @@ pub(crate) fn departed_members_reintroduced(
         .collect())
 }
 
+// ---------------------------------------------------------------------------
+// 主动退群的签名证明（2026-12-25，发布阻塞项：无证明转告可踢人）
+//
+// 证明原样保存在既有 settings 里，不新增表/队列：
+// - `gsv2-leave-self:{group}`：退群者本机在删除本地群之前/同一事务提交前写下的
+//   「退出意图 + 原始证明」，供重启/重连/心跳后再次发给群主（离线退群仍能被帮助）。
+// - `gsv2-leave-proofs:{group}`：其他成员收到的有效原始证明（按成员只保留最新一份），
+//   群主回来时用它**原样转告**；非群主不得自行编造证明或把无证明转告当授权。
+// - `gsv2-leave-applied:{group}`：群主已处理的 event_id 列表，重复证明不再轮换/发布。
+// ---------------------------------------------------------------------------
+
+/// 收到的有效退群证明最多保留多少份（每个成员只留最新一份）。
+const MAX_RECEIVED_LEAVE_PROOFS: usize = 48;
+/// 群主已处理的退群 event_id 最多记住多少条（有界，防止 settings 无限增长）。
+const MAX_APPLIED_LEAVE_EVENTS: usize = 128;
+
+fn group_leave_proofs_key(group_id: &str) -> String {
+    format!("gsv2-leave-proofs:{group_id}")
+}
+
+fn group_leave_applied_key(group_id: &str) -> String {
+    format!("gsv2-leave-applied:{group_id}")
+}
+
+fn group_leave_self_key(group_id: &str) -> String {
+    format!("gsv2-leave-self:{group_id}")
+}
+
+/// 读取本机收到的有效退群证明；坏 JSON/读失败返回 `Err`（fail closed，绝不折成空列表）。
+pub(crate) fn group_leave_proofs(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Vec<crate::e2ee_v2::GroupMemberLeaveProofV2>, String> {
+    let key = group_leave_proofs_key(group_id);
+    match get_setting_checked(conn, &key).map_err(|e| e.to_string())? {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt stored leave proofs for group {group_id:?} at {key:?}: {e}")),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// 原样保存一份已校验的退群证明（按 device 只保留最新一次；同一 event_id 幂等）。
+pub(crate) fn remember_group_leave_proof(
+    conn: &Connection,
+    group_id: &str,
+    proof: &crate::e2ee_v2::GroupMemberLeaveProofV2,
+) -> Result<(), String> {
+    let mut proofs = group_leave_proofs(conn, group_id)?;
+    if proofs
+        .iter()
+        .any(|stored| stored.event_id == proof.event_id && stored == proof)
+    {
+        return Ok(());
+    }
+    // 同一成员重新入群后再次退群时，旧批次的证明不能覆盖/冒充最新证明；
+    // 只保留每位成员最新一次收到且通过校验的原始证明。
+    proofs.retain(|stored| stored.device_id != proof.device_id);
+    proofs.push(proof.clone());
+    if proofs.len() > MAX_RECEIVED_LEAVE_PROOFS {
+        proofs.drain(..proofs.len() - MAX_RECEIVED_LEAVE_PROOFS);
+    }
+    set_setting(
+        conn,
+        &group_leave_proofs_key(group_id),
+        &serde_json::to_string(&proofs).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 取某成员被保存的**原始**退群证明（转告时原样发送，不重新签名/不改字段）。
+pub(crate) fn group_leave_proof_for(
+    conn: &Connection,
+    group_id: &str,
+    member: &str,
+) -> Result<Option<crate::e2ee_v2::GroupMemberLeaveProofV2>, String> {
+    Ok(group_leave_proofs(conn, group_id)?
+        .into_iter()
+        .rev()
+        .find(|proof| proof.device_id == member))
+}
+
+/// 清掉本机收到的所有退群证明（签名状态已推进/群已删除）。
+pub(crate) fn clear_group_leave_proofs(conn: &Connection, group_id: &str) -> Result<(), String> {
+    if group_leave_proofs(conn, group_id)?.is_empty() {
+        return Ok(());
+    }
+    delete_setting(conn, &group_leave_proofs_key(group_id)).map_err(|e| e.to_string())
+}
+
+/// 读取退群者本机保存的「退出意图 + 原始证明」；坏 JSON/读失败返回 `Err`（fail closed）。
+pub(crate) fn self_group_leave_proof(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<crate::e2ee_v2::GroupMemberLeaveProofV2>, String> {
+    let key = group_leave_self_key(group_id);
+    match get_setting_checked(conn, &key).map_err(|e| e.to_string())? {
+        Some(raw) => serde_json::from_str(&raw).map(Some).map_err(|e| {
+            format!("corrupt local leave proof for group {group_id:?} at {key:?}: {e}")
+        }),
+        None => Ok(None),
+    }
+}
+
+/// 退群事务内持久化原始证明（先于本地群删除；delete_group 不清这个键）。
+pub(crate) fn remember_group_leave_self_proof(
+    conn: &Connection,
+    group_id: &str,
+    proof: &crate::e2ee_v2::GroupMemberLeaveProofV2,
+) -> Result<(), String> {
+    if proof.group_id != group_id {
+        return Err("leave proof belongs to another group".into());
+    }
+    set_setting(
+        conn,
+        &group_leave_self_key(group_id),
+        &serde_json::to_string(proof).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 清除本机上次退群时保存的证明（被移除/重新入群后不再重发旧退出意图）。
+pub(crate) fn clear_group_leave_self_proof(conn: &Connection, group_id: &str) -> Result<(), String> {
+    delete_setting(conn, &group_leave_self_key(group_id)).map_err(|e| e.to_string())
+}
+
+/// 群主已处理的退群 event_id 列表（坏 JSON/读失败返回 `Err`，fail closed）。
+pub(crate) fn group_leave_events_applied(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Vec<String>, String> {
+    let key = group_leave_applied_key(group_id);
+    match get_setting_checked(conn, &key).map_err(|e| e.to_string())? {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt applied leave events for group {group_id:?} at {key:?}: {e}")),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn leave_event_is_applied(
+    conn: &Connection,
+    group_id: &str,
+    event_id: &str,
+) -> Result<bool, String> {
+    Ok(group_leave_events_applied(conn, group_id)?
+        .iter()
+        .any(|applied| applied == event_id))
+}
+
+/// 在群主移除成员/轮换群钥的同一事务里登记 event_id（重复 event 不再处理/轮换）。
+pub(crate) fn remember_group_leave_event(
+    conn: &Connection,
+    group_id: &str,
+    event_id: &str,
+) -> Result<(), String> {
+    if event_id.is_empty() {
+        return Err("empty leave event id".into());
+    }
+    let mut events = group_leave_events_applied(conn, group_id)?;
+    if events.iter().any(|applied| applied == event_id) {
+        return Ok(());
+    }
+    events.push(event_id.to_string());
+    if events.len() > MAX_APPLIED_LEAVE_EVENTS {
+        events.drain(..events.len() - MAX_APPLIED_LEAVE_EVENTS);
+    }
+    set_setting(
+        conn,
+        &group_leave_applied_key(group_id),
+        &serde_json::to_string(&events).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 群删除时清掉收到的证明与已处理事件（保留 `gsv2-leave-self`：退群者还需它重发）。
+pub(crate) fn clear_group_leave_relay_state(conn: &Connection, group_id: &str) -> Result<(), String> {
+    clear_group_leave_proofs(conn, group_id)?;
+    if !group_leave_events_applied(conn, group_id)?.is_empty() {
+        delete_setting(conn, &group_leave_applied_key(group_id)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 校验一份入站退群证明在本机的治理/成员/新鲜度约束。
+///
+/// 两条角色路径（判定以**已接受签名状态**的 creator 为准，不以 TCP 对端自报为准）：
+/// - 本机是群主：证明签名必须由当前已接受状态里 `proof.device_id` 的已验签成员自证公钥
+///   验证；群 id / 消息 `from` / 当前非群主成员关系一致；`state_version` 必须
+///   `1..=本地已接受版本`（允许群主先接受了别的状态更新，但绝不允许未来版本）；
+///   `invitation_number` 必须等于群主本机该成员的当前 `gk-invite` 批次（重邀后旧
+///   批次证明立即失效）；event_id 已处理过返回 [`LeaveProofStatus::DuplicateEvent`]，
+///   绝不重复移除/轮换/发布。
+/// - 本机不是群主：无法读取群主的邀请计数器，因此以「证明状态版本必须等于本机已接受
+///   版本」作为新鲜度闸：重邀后状态版本前进，旧批次证明在非群主这里也不被接受；只做
+///   成员表同步/记录退群，不换钥、不发布状态。无证明或任何一项不符一律 `Err`，
+///   调用方不得改成员表。
+///
+/// `reporter` 是 TCP 对端（转告者）；`reported_from` 是帧里的 `from`。转告时要求
+/// 转告者是本机当前成员（状态名册与本地群行都包含），直接通知时二者必须相同。
+pub(crate) fn verify_group_member_leave_proof(
+    conn: &Connection,
+    group_id: &str,
+    reported_from: &str,
+    reporter: &str,
+    proof: &crate::e2ee_v2::GroupMemberLeaveProofV2,
+    me: &str,
+    me_ed25519: &str,
+) -> Result<LeaveProofStatus, String> {
+    let Some(envelope) = get_group_state_v2(conn, group_id)? else {
+        return Err("missing accepted v2 group state".into());
+    };
+    let state = &envelope.state;
+    if !local_identity_matches_state(state, me, me_ed25519) {
+        return Err("local identity does not match accepted v2 group state".into());
+    }
+    let local_is_owner = state.creator == me;
+    // 群主先按 event_id 判重：已处理过的证明即使成员已被移除、自证已不在新状态里，
+    // 也必须识别为重复证明而不是再次移除/轮换。
+    if local_is_owner && leave_event_is_applied(conn, group_id, &proof.event_id)? {
+        return Ok(LeaveProofStatus::DuplicateEvent);
+    }
+    if proof.group_id != group_id {
+        return Err("leave proof group_id does not match the group".into());
+    }
+    if proof.device_id != reported_from {
+        return Err("leave proof device_id does not match message from".into());
+    }
+    let Some(member_key) = crate::e2ee_v2::member_ed25519_from_state(state, &proof.device_id)
+    else {
+        return Err("leaver has no valid current member attestation".into());
+    };
+    if !crate::e2ee_v2::verify_group_member_leave_v2(proof, &member_key) {
+        return Err("invalid leave proof signature".into());
+    }
+    if !state.members.iter().any(|member| member == &proof.device_id) {
+        return Err("leaver is not a current signed member".into());
+    }
+    if state.creator == proof.device_id {
+        return Err("group owner must transfer before leaving".into());
+    }
+    let Some(group) = get_group_checked(conn, group_id).map_err(|e| e.to_string())? else {
+        return Err("group not found".into());
+    };
+    if group.creator != state.creator {
+        return Err("local group creator differs from accepted v2 state".into());
+    }
+    if !group.members.iter().any(|member| member == &proof.device_id) {
+        return Err("leaver is not in the local group roster".into());
+    }
+    if reporter != reported_from
+        && (!state.members.iter().any(|member| member == reporter)
+            || !group.members.iter().any(|member| member == reporter))
+    {
+        return Err("relay reporter is not a current member".into());
+    }
+    if local_is_owner {
+        if proof.state_version == 0 || proof.state_version > state.state_version {
+            return Err(format!(
+                "leave proof state_version {} is not accepted at owner state_version {}",
+                proof.state_version, state.state_version
+            ));
+        }
+        let expected = invitation_number(conn, group_id, &proof.device_id).map_err(|e| e.to_string())?;
+        if proof.invitation_number != expected {
+            return Err(format!(
+                "leave proof invitation batch {} is not current ({expected})",
+                proof.invitation_number
+            ));
+        }
+    } else if proof.state_version != state.state_version {
+        return Err(format!(
+            "leave proof state_version {} is not the accepted state_version {}",
+            proof.state_version, state.state_version
+        ));
+    }
+    Ok(LeaveProofStatus::Valid)
+}
+
+/// 校验结果：有效或 event_id 已被群主处理过（重复投递，必须幂等忽略）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaveProofStatus {
+    Valid,
+    DuplicateEvent,
+}
+
+/// 退群者本机生成原始证明：绑定当前已接受 gsv2 的 `state_version` 与本机从当前群主
+/// 收到的邀请批次；没有已接受签名状态时返回 `Ok(None)`（真 legacy 群走旧的无证明通道）。
+///
+/// 本地身份与状态中 `me` 的自证不一致时返回 `Err`（不能拿换掉的身份去签一份不会被
+/// 当前成员自证承认的证明；调用方记录后仍可完成本地退群，只是不发送无效证明）。
+pub(crate) fn build_self_leave_proof(
+    conn: &Connection,
+    group_id: &str,
+    me: &str,
+    identity: &crate::crypto::Identity,
+) -> Result<Option<crate::e2ee_v2::GroupMemberLeaveProofV2>, String> {
+    let Some(envelope) = get_group_state_v2(conn, group_id)? else {
+        return Ok(None);
+    };
+    let state = &envelope.state;
+    let my_key = identity.ed25519_public_b64();
+    let signed_me = state.members.iter().any(|member| member == me)
+        && state.v2_members.iter().any(|a| {
+            a.device_id == me
+                && a.ed25519_pubkey == my_key
+                && a.version == crate::e2ee_v2::MEMBER_V2_VERSION
+        });
+    if !signed_me {
+        return Err("local identity is not a current signed member of the group".into());
+    }
+    if state.creator == me {
+        return Err("group owner must transfer before leaving".into());
+    }
+    let invitation = self_invitation_number(conn, group_id, &state.creator).map_err(|e| e.to_string())?;
+    let event_id = uuid::Uuid::new_v4().to_string();
+    Ok(Some(crate::e2ee_v2::sign_group_member_leave_v2(
+        identity,
+        me,
+        group_id,
+        invitation,
+        state.state_version,
+        &event_id,
+    )))
+}
+
 fn group_proof_matches_binding(
     conn: &Connection,
     proof: &crate::e2ee_v2::MemberV2Attestation,
@@ -1175,6 +1502,11 @@ fn accept_group_state_v2(
     // 主动退群记录不再用于拒绝旧快照。清除本群记录，合法的「群主先处理退群并发布不含
     // 退群者的状态，再按 gk-invite 重邀」才能沿用既有机制重新加回成员。
     clear_departed_members(&tx, group_id).map_err(|e| e.to_string())?;
+    // 退群已经由权威状态收口：收到的原始退群证明与旧的本机退出意图都不该再被转告/重发。
+    // 群主已处理的 event_id（`gsv2-leave-applied`）保留用于幂等判重；重新入群后旧批次
+    // 证明仍会被邀请批次 / 状态版本（非群主路径）拒绝。
+    clear_group_leave_proofs(&tx, group_id).map_err(|e| e.to_string())?;
+    clear_group_leave_self_proof(&tx, group_id).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -4464,5 +4796,475 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             "同一状态重试应转为 Ok(true)"
         );
         assert_eq!(get_group_state_v2(&receiver, GROUP).unwrap(), Some(next));
+    }
+
+    // -----------------------------------------------------------------------
+    // 2026-12-25 发布阻塞项：签名退群证明（无证明转告不得改 v2 成员表）
+    // -----------------------------------------------------------------------
+
+    /// 证明绑定域/群/设备/邀请批次/状态版本/事件 id，且验签公钥必须来自已接受签名状态里
+    /// 该成员的有效自证；群主按当前邀请批次 + 幂等 event 校验，非群主按状态版本新鲜度校验。
+    #[test]
+    fn signed_leave_proof_binds_group_member_invitation_state_and_signature() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        let member_proof = |invitation: u64, state_version: u64, event: &str| {
+            crate::e2ee_v2::sign_group_member_leave_v2(
+                &actors.member,
+                MEMBER,
+                GROUP,
+                invitation,
+                state_version,
+                event,
+            )
+        };
+        let verify = |proof: &crate::e2ee_v2::GroupMemberLeaveProofV2,
+                      reported_from: &str,
+                      reporter: &str,
+                      me: &str| {
+            super::verify_group_member_leave_proof(
+                &conn,
+                GROUP,
+                reported_from,
+                reporter,
+                proof,
+                me,
+                &member_key(&actors, me),
+            )
+        };
+
+        // 群主：邀请批次 0、状态版本 <= 已接受状态（3）的合法证明通过；当前成员可转告。
+        let good = member_proof(0, 2, "evt-good");
+        assert_eq!(
+            verify(&good, MEMBER, MEMBER, OWNER),
+            Ok(super::LeaveProofStatus::Valid),
+            "群主必须接受签名有效、当前成员、当前邀请批次、非未来状态的退群证明"
+        );
+        assert_eq!(
+            verify(&good, MEMBER, ADMIN_A, OWNER),
+            Ok(super::LeaveProofStatus::Valid),
+            "当前成员转告原始证明必须通过"
+        );
+        assert!(
+            verify(&good, MEMBER, NEWCOMER, OWNER).is_err(),
+            "非当前成员不能转告他人退群"
+        );
+
+        // 群主自己是 creator，不能走退群：即使拿着自己签的证明也必须拒。
+        let owner_proof = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.owner,
+            OWNER,
+            GROUP,
+            0,
+            3,
+            "evt-owner",
+        );
+        assert!(verify(&owner_proof, OWNER, OWNER, OWNER).is_err());
+
+        // 帧里的 from 必须与证明绑定的设备一致。
+        assert!(
+            verify(&good, ADMIN_A, ADMIN_A, OWNER).is_err(),
+            "from 与 proof.device_id 不一致必须拒"
+        );
+        // 证明的 group_id 必须是本群（签名字段被改也会失效）。
+        let mut other_group = good.clone();
+        other_group.group_id = "other-group".into();
+        assert!(verify(&other_group, MEMBER, MEMBER, OWNER).is_err());
+        // 由错误私钥签（冒用 MEMBER 身份）必须被状态自证公钥验签拒绝，
+        // 不论签名者是普通成员还是管理员。
+        for forger in [&actors.admin_a, &actors.admin_b, &actors.owner] {
+            let forged = crate::e2ee_v2::sign_group_member_leave_v2(
+                forger,
+                MEMBER,
+                GROUP,
+                0,
+                2,
+                "evt-forged",
+            );
+            assert!(verify(&forged, MEMBER, MEMBER, OWNER).is_err());
+        }
+
+        // 任一绑定字段被篡改（不重签）都必须验签失败。
+        let tampered: Vec<(&str, crate::e2ee_v2::GroupMemberLeaveProofV2)> = vec![
+            ("group_id", {
+                let mut p = good.clone();
+                p.group_id = "other-group".into();
+                p
+            }),
+            ("device_id", {
+                let mut p = good.clone();
+                p.device_id = ADMIN_A.into();
+                p
+            }),
+            ("invitation_number", {
+                let mut p = good.clone();
+                p.invitation_number = 1;
+                p
+            }),
+            ("state_version", {
+                let mut p = good.clone();
+                p.state_version = 3;
+                p
+            }),
+            ("event_id", {
+                let mut p = good.clone();
+                p.event_id = "evt-other".into();
+                p
+            }),
+            ("sig", {
+                let mut p = good.clone();
+                p.sig = crate::crypto::Identity::generate().sign_b64(b"other");
+                p
+            }),
+        ];
+        for (field, bad) in tampered {
+            assert!(
+                verify(&bad, if field == "device_id" { ADMIN_A } else { MEMBER }, MEMBER, OWNER)
+                    .is_err(),
+                "篡改 {field} 后必须不能通过群主校验"
+            );
+        }
+
+        // 未来 state_version（4 > 已接受 3）拒绝；0 也拒绝。
+        assert!(verify(&member_proof(0, 4, "evt-future"), MEMBER, MEMBER, OWNER).is_err());
+        assert!(verify(&member_proof(0, 0, "evt-zero"), MEMBER, MEMBER, OWNER).is_err());
+
+        // 旧邀请批次：当前 gk-invite=1 时，旧批次 0 的证明失效；当前批次 1 的新证明通过。
+        set_setting(
+            &conn,
+            &format!("gk-invite:{}:{GROUP}{MEMBER}", GROUP.len()),
+            "1",
+        )
+        .unwrap();
+        assert!(
+            verify(&member_proof(0, 2, "evt-old-batch"), MEMBER, MEMBER, OWNER).is_err(),
+            "重邀后旧批次证明必须失效（旧 event 即使没处理过也不能移除当前成员）"
+        );
+        assert_eq!(
+            verify(&member_proof(1, 2, "evt-new-batch"), MEMBER, MEMBER, OWNER),
+            Ok(super::LeaveProofStatus::Valid),
+            "当前邀请批次的新证明必须通过"
+        );
+
+        // 非群主读不到群主的邀请计数：以「证明 state_version == 本机已接受版本」作新鲜度闸；
+        // 旧版本证明在非群主这里也不被接受（重邀后旧批次证明不能先在本机删掉已重邀成员）。
+        assert_eq!(
+            verify(&member_proof(0, 3, "evt-nonowner"), MEMBER, MEMBER, ADMIN_A),
+            Ok(super::LeaveProofStatus::Valid)
+        );
+        assert!(
+            verify(&member_proof(0, 2, "evt-nonowner-old"), MEMBER, MEMBER, ADMIN_A).is_err(),
+            "非群主只能接受与本机已接受状态同版本的新鲜证明"
+        );
+        // 非群主也不接受冒充者的转告。
+        assert!(verify(&good, MEMBER, NEWCOMER, ADMIN_A).is_err());
+        // 本地身份与状态自证不一致（换过身份/非成员）⇒ fail closed。
+        assert!(
+            super::verify_group_member_leave_proof(
+                &conn,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                &good,
+                NEWCOMER,
+                &member_key(&actors, NEWCOMER),
+            )
+            .is_err()
+        );
+    }
+
+    /// 原始证明原样保存/原样取回；坏 JSON fail closed；event_id 幂等；新证明覆盖同成员旧证明。
+    #[test]
+    fn leave_proof_store_preserves_original_and_event_id_is_idempotent() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        let first = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            0,
+            3,
+            "evt-first",
+        );
+        let second = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            0,
+            3,
+            "evt-second",
+        );
+        assert_eq!(
+            super::verify_group_member_leave_proof(
+                &conn,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                &first,
+                OWNER,
+                &member_key(&actors, OWNER),
+            ),
+            Ok(super::LeaveProofStatus::Valid)
+        );
+        super::remember_group_leave_proof(&conn, GROUP, &first).unwrap();
+        assert_eq!(
+            super::group_leave_proof_for(&conn, GROUP, MEMBER).unwrap(),
+            Some(first.clone()),
+            "转告必须取回原始证明（逐字段一致，不重签）"
+        );
+        // 同成员第二次退群的新证明覆盖旧证明；旧 event 不再作为转告候选。
+        super::remember_group_leave_proof(&conn, GROUP, &second).unwrap();
+        assert_eq!(
+            super::group_leave_proof_for(&conn, GROUP, MEMBER).unwrap(),
+            Some(second.clone())
+        );
+        assert_eq!(super::group_leave_proofs(&conn, GROUP).unwrap().len(), 1);
+
+        // 群主已处理 event：同一 event 再次校验返回 DuplicateEvent（幂等，不重复移除/轮换）。
+        super::remember_group_leave_event(&conn, GROUP, &second.event_id).unwrap();
+        assert!(super::leave_event_is_applied(&conn, GROUP, &second.event_id).unwrap());
+        assert_eq!(
+            super::verify_group_member_leave_proof(
+                &conn,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                &second,
+                OWNER,
+                &member_key(&actors, OWNER),
+            ),
+            Ok(super::LeaveProofStatus::DuplicateEvent),
+            "重复 event_id 必须被识别为重复，不得再次处理/轮换"
+        );
+        // 重复登记同一 event 不重复增长；不同 event 追加。
+        super::remember_group_leave_event(&conn, GROUP, &second.event_id).unwrap();
+        assert_eq!(
+            super::group_leave_events_applied(&conn, GROUP).unwrap(),
+            vec![second.event_id.clone()]
+        );
+        super::remember_group_leave_event(&conn, GROUP, "evt-other").unwrap();
+        assert_eq!(super::group_leave_events_applied(&conn, GROUP).unwrap().len(), 2);
+
+        // 坏存储 fail closed：不折成空列表放行，也不在转告时静默发无证明帧。
+        set_setting(&conn, &format!("gsv2-leave-proofs:{GROUP}"), "{not-json").unwrap();
+        assert!(super::group_leave_proofs(&conn, GROUP).is_err());
+        assert!(super::group_leave_proof_for(&conn, GROUP, MEMBER).is_err());
+        assert!(super::remember_group_leave_proof(&conn, GROUP, &first).is_err());
+        set_setting(&conn, &format!("gsv2-leave-applied:{GROUP}"), "{not-json").unwrap();
+        assert!(super::group_leave_events_applied(&conn, GROUP).is_err());
+        assert!(super::leave_event_is_applied(&conn, GROUP, "evt-first").is_err());
+        assert!(super::remember_group_leave_event(&conn, GROUP, "evt-new").is_err());
+        let verify_result = super::verify_group_member_leave_proof(
+            &conn,
+            GROUP,
+            MEMBER,
+            MEMBER,
+            &first,
+            OWNER,
+            &member_key(&actors, OWNER),
+        );
+        assert!(verify_result.is_err(), "已处理事件表损坏时必须 fail closed，不能当 Valid");
+    }
+
+    /// 退群者本机：从已接受状态生成证明（绑定当前 invitation/state_version/随机 event_id），
+    /// 保存后可在重启后原样取回；换身份/群主/legacy 群的边界符合约定。
+    #[test]
+    fn self_leave_proof_binds_current_state_and_survives_persistence() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        // 本机作为普通成员看到的邀请批次（群主 grant 的 gk-seen 槽位）——先为 0，
+        // 更新后生成的新证明绑定新批次。
+        let built = super::build_self_leave_proof(&conn, GROUP, MEMBER, &actors.member)
+            .unwrap()
+            .expect("已接受 v2 状态的成员必须能生成证明");
+        assert_eq!(built.group_id, GROUP);
+        assert_eq!(built.device_id, MEMBER);
+        assert_eq!(built.invitation_number, 0);
+        assert_eq!(built.state_version, 3);
+        assert!(!built.event_id.is_empty());
+        assert_eq!(
+            super::verify_group_member_leave_proof(
+                &conn,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                &built,
+                OWNER,
+                &member_key(&actors, OWNER),
+            ),
+            Ok(super::LeaveProofStatus::Valid)
+        );
+        super::remember_group_leave_self_proof(&conn, GROUP, &built).unwrap();
+        assert_eq!(
+            super::self_group_leave_proof(&conn, GROUP).unwrap(),
+            Some(built.clone()),
+            "删除本地群/重启后必须能原样取回同一份证明重发"
+        );
+        // 两次生成的 event_id 必须不同（随机唯一）。
+        let again = super::build_self_leave_proof(&conn, GROUP, MEMBER, &actors.member)
+            .unwrap()
+            .unwrap();
+        assert_ne!(again.event_id, built.event_id);
+
+        // 本机为群主：不得生成/走退群证明（必须先转让）。
+        assert!(super::build_self_leave_proof(&conn, GROUP, OWNER, &actors.owner).is_err());
+        // 身份与状态自证不一致（换了钥）⇒ 不能签出会被当前状态承认的证明。
+        assert!(super::build_self_leave_proof(&conn, GROUP, MEMBER, &actors.admin_a).is_err());
+        // 收到新的退群证明后，self 保存的证明与收到的证明分开存；坏 self 存储读失败。
+        set_setting(&conn, &format!("gsv2-leave-self:{GROUP}"), "{not-json").unwrap();
+        assert!(super::self_group_leave_proof(&conn, GROUP).is_err());
+        super::clear_group_leave_self_proof(&conn, GROUP).unwrap();
+        assert_eq!(super::self_group_leave_proof(&conn, GROUP).unwrap(), None);
+
+        // 真 legacy 群（无已接受 gsv2）⇒ 不生成证明（走旧的无证明直接通道）。
+        let legacy = conn_with_legacy_group(&actors);
+        assert_eq!(
+            super::build_self_leave_proof(&legacy, GROUP, MEMBER, &actors.member),
+            Ok(None)
+        );
+    }
+
+    /// 旧批次证明在「重邀后」失效；新批次当前证明有效；群主转让后新群主仍能处理合法退群。
+    #[test]
+    fn old_batch_leave_proof_is_invalid_after_rejoin_and_transfer_still_handles_valid_leave() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        let old = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            0,
+            2,
+            "evt-before-rejoin",
+        );
+        let owner_verify = |proof: &crate::e2ee_v2::GroupMemberLeaveProofV2, me: &str| {
+            super::verify_group_member_leave_proof(
+                &conn,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                proof,
+                me,
+                &member_key(&actors, me),
+            )
+        };
+        assert_eq!(
+            owner_verify(&old, OWNER),
+            Ok(super::LeaveProofStatus::Valid)
+        );
+
+        // 1) 群主处理退群并发布 v4（不含 MEMBER）。不登记 old event，单独验证邀请批次闸。
+        let v4 = actors.owner_signed(|s| {
+            s.state_version = 4;
+            s.members.retain(|m| m != MEMBER);
+            s.v2_members.retain(|a| a.device_id != MEMBER);
+            s.key_wraps.retain(|w| w.member_id != MEMBER);
+        });
+        assert_eq!(accept_group_state_v2(&conn, &v4), Ok(()));
+        assert!(get_group_checked(&conn, GROUP).unwrap().unwrap().members.iter().all(|m| m != MEMBER));
+
+        // 2) 既有 gk-invite 重邀：成员表加回 + 邀请批次 0→1；再接受含 MEMBER 的 v5。
+        super::invite_group_member(&conn, GROUP, MEMBER, OWNER).unwrap();
+        assert_eq!(
+            super::invitation_number(&conn, GROUP, MEMBER).unwrap(),
+            1,
+            "显式重邀必须推进邀请批次"
+        );
+        let v5 = actors.owner_signed(|s| s.state_version = 5);
+        assert_eq!(accept_group_state_v2(&conn, &v5), Ok(()));
+        assert!(get_group_checked(&conn, GROUP).unwrap().unwrap().members.iter().any(|m| m == MEMBER));
+
+        // 旧批次证明（invitation=0）在重邀后必须失效——即使它状态版本更低、签名/成员都合法。
+        let stale = owner_verify(&old, OWNER);
+        assert!(
+            stale.is_err(),
+            "重邀后旧批次证明必须无效，不得凭旧证明再次移除当前成员: {stale:?}"
+        );
+        let stale_text = format!("{stale:?}");
+        assert!(
+            stale_text.contains("invitation batch"),
+            "拒绝原因必须指向旧邀请批次而不是含糊失败: {stale_text}"
+        );
+
+        // 新批次证明（invitation=1、当前状态版本或更早）必须被接受。
+        let fresh = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            1,
+            5,
+            "evt-after-rejoin",
+        );
+        assert_eq!(
+            owner_verify(&fresh, OWNER),
+            Ok(super::LeaveProofStatus::Valid),
+            "重邀后的当前批次新证明必须有效"
+        );
+        let earlier_state_but_current_batch = crate::e2ee_v2::sign_group_member_leave_v2(
+            &actors.member,
+            MEMBER,
+            GROUP,
+            1,
+            4,
+            "evt-earlier-state",
+        );
+        assert_eq!(
+            owner_verify(&earlier_state_but_current_batch, OWNER),
+            Ok(super::LeaveProofStatus::Valid),
+            "群主在退群者签名后只要还没重邀/重排批次，较早 state_version 的合法证明仍应被接受（避免无关状态推进把合法退群永久卡死）"
+        );
+
+        // 3) 群主转让 OWNER → ADMIN_A：新群主（ADMIN_A 身份）仍能验证/处理合法退群。
+        let transfer = actors.owner_signed(|s| {
+            s.state_version = 6;
+            s.creator = ADMIN_A.to_string();
+            s.admins.retain(|a| a != ADMIN_A);
+        });
+        assert_eq!(accept_group_state_v2(&conn, &transfer), Ok(()));
+        assert_eq!(
+            get_group_checked(&conn, GROUP).unwrap().unwrap().creator,
+            ADMIN_A,
+            "转让后本地 creator 必须是新群主"
+        );
+        let to_new_owner = super::verify_group_member_leave_proof(
+            &conn,
+            GROUP,
+            MEMBER,
+            MEMBER,
+            &fresh,
+            ADMIN_A,
+            &member_key(&actors, ADMIN_A),
+        );
+        assert_eq!(
+            to_new_owner,
+            Ok(super::LeaveProofStatus::Valid),
+            "群主转让后，新群主仍必须能验证并处理合法成员退群（旧批次证明仍按邀请批次闸拒绝）"
+        );
+        assert!(
+            super::verify_group_member_leave_proof(
+                &conn,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                &old,
+                ADMIN_A,
+                &member_key(&actors, ADMIN_A),
+            )
+            .is_err(),
+            "转让后旧批次证明仍必须无效"
+        );
+        // 旧群主 A 已不是 creator：本条走非群主新鲜度闸（状态版本 5 < 当前 6 被拒）。
+        assert!(
+            super::verify_group_member_leave_proof(
+                &conn,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                &fresh,
+                OWNER,
+                &member_key(&actors, OWNER),
+            )
+            .is_err()
+        );
     }
 }

@@ -44,7 +44,7 @@ import {
 } from "../../e2e-logtail.mjs";
 import {
   buildOwnerGroupState, readNodeCrypto, signMemberAttestation, verifyGroupStateEnvelope,
-  selfCheckV2Fixtures, unwrapGroupKey, verifyMemberAttestation,
+  selfCheckV2Fixtures, signGroupMemberLeave, leaveProofSigningBytes, unwrapGroupKey, verifyMemberAttestation,
 } from "../e2ee-v2-fixtures.mjs";
 
 const ORDER = ["A", "B", "C", "D"];
@@ -101,6 +101,8 @@ const G26_NAME = "E2E-V2-Stale-Leave";
 // 被丢弃后由心跳复送恢复（不重连），接收端仅在提交/幂等命中后回 ACK，ACK 清 pending。
 const G27 = "g-e2e-v2-state-ack";
 const G27_NAME = "E2E-V2-State-Ack";
+const G28 = "g-e2e-v2-leave-proof";
+const G28_NAME = "E2E-V2-LeaveProof";
 const RUN_TAG = randomBytes(3).toString("hex");
 const LIE = process.argv.includes("--lie");
 const SCENARIO_ARG = process.argv.find((a) => a.startsWith("--scenario="));
@@ -773,12 +775,18 @@ async function killMidReceive(label, { tid, size, name, timeoutMs = 120_000 }) {
 /// 停机复刻 `leave_group` 的已提交本地结果（`db::delete_group` 的同形 SQL；随后 C 的进程真的
 /// 在收到 A 的 legacy GroupKey 时回 `GroupMemberLeft`，A 的真实 `handle_group_member_left`
 /// 才轮换群钥/重封 `gfk`/取消该成员的待发文件行）。
+/// 真实 `leave_group` 会在删除本地群之前用当前成员私钥签发并持久化 `gsv2-leave-self:{gid}`
+/// （绑定 state_version / 邀请批次 / 随机 event_id）；夹具按同一落库形状写这份**原始证明**，
+/// 之后由真实进程在 `still_left` 分支读回并原样重发（不是由夹具直接发帧）。
 /// 只清本地群数据：**保留** friends / v2att / conversation_clocks / content_transfers /
 /// file_transfers（`delete_group` 的既定边界；重启用启动恢复把 active 的接收镜像落 failed）。
-function seedLeftMember(label, gid, oldKeyRaw, { stateVersion = 1 } = {}) {
+function seedLeftMember(label, gid, oldKeyRaw, { stateVersion = 1, invitationNumber = 0, proof = null, ownerLabel = "A" } = {}) {
   const inst = NODES[label];
-  const creator = ctx.crypto.A.deviceId;
+  const creator = ctx.crypto[ownerLabel].deviceId;
   const oldFingerprint = sha256Hex(oldKeyRaw.toString("base64"));
+  const leaveProof = proof ?? signGroupMemberLeave(ctx.crypto[label], {
+    groupId: gid, invitationNumber, stateVersion,
+  });
   seed(inst.db, (db) => {
     // db::delete_group 的 settings / 群文件 / 成员 / 历史清理清单（逐表同形）。
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gk-left:${gid}`, creator);
@@ -804,9 +812,12 @@ function seedLeftMember(label, gid, oldKeyRaw, { stateVersion = 1 } = {}) {
     db.prepare("DELETE FROM settings WHERE key=?1").run(`gsv2-xfer:${gid}`);
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gsv2-floor:${gid}`, String(stateVersion));
     db.prepare("DELETE FROM settings WHERE key=?1").run(`gsv2:${gid}`);
+    db.prepare("DELETE FROM settings WHERE key IN (?1,?2)").run(`gsv2-leave-proofs:${gid}`, `gsv2-leave-applied:${gid}`);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gsv2-leave-self:${gid}`, JSON.stringify(leaveProof));
     db.prepare("DELETE FROM groups WHERE id=?1").run(gid);
     db.prepare("DELETE FROM conversations WHERE id=?1").run(`group:${gid}`);
   });
+  return leaveProof;
 }
 
 /// 只把某端的 routed_endpoints 收敛到给定成员（离线场景用来保证「只连 B」）。
@@ -1372,17 +1383,22 @@ async function scenario02() {
     JSON.stringify({ counts: Object.fromEntries(ALL.map((i) => [i.label, [r.m1, r.m2, r.m3, r.m4].map((m) => rowsOf(i, m.msgId).length)])), bad: allActive(G1), aAfter: brief(aAfter) }));
 }
 
-/// 模拟 `leave_group` 在 C 本地已完成：删群/删历史/删群钥/记 gk-left 与退役钥/抬 gsv2-floor。
+/// 模拟 `leave_group` 在 C 本地已完成：删群/删历史/删群钥/记 gk-left 与退役钥/抬 gsv2-floor，
+/// 并在删除前持久化 C 本人签名的原始退群证明（`gsv2-leave-self`）—— 重启后的真实 C 进程
+/// 在 `still_left` 分支读回它重发给 A，A 的真实 handler 按证明校验后移除/轮换/发布 v2。
 /// （命令本体是 Tauri IPC，进程外没有入口 —— 这是本轮明确记下的夹具边界。）
 function seedDepartedC() {
   const c = NODES.C;
   const oldFingerprint = sha256Hex(ctx.keys.g1v1.toString("base64"));
+  const leaveProof = signGroupMemberLeave(ctx.crypto.C, { groupId: G1, invitationNumber: 0, stateVersion: 1 });
   seed(c.db, (db) => {
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gk-left:${G1}`, ctx.crypto.A.deviceId);
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'1')").run(`gk-retired:${G1}:${oldFingerprint}`);
     db.prepare("DELETE FROM settings WHERE key=?1").run(`gk:${G1}`);
     db.prepare("DELETE FROM settings WHERE key IN (?1,?2)").run(`gsv2:${G1}`, `gsv2-xfer:${G1}`);
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'1')").run(`gsv2-floor:${G1}`);
+    db.prepare("DELETE FROM settings WHERE key IN (?1,?2)").run(`gsv2-leave-proofs:${G1}`, `gsv2-leave-applied:${G1}`);
+    db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)").run(`gsv2-leave-self:${G1}`, JSON.stringify(leaveProof));
     db.prepare("DELETE FROM group_members WHERE group_id=?1").run(G1);
     db.prepare("DELETE FROM group_admins WHERE group_id=?1").run(G1);
     db.prepare("DELETE FROM messages WHERE conv_id=?1").run(`group:${G1}`);
@@ -6873,7 +6889,7 @@ function historyState26(inst, gid) {
   try { return JSON.parse(raw); } catch { return { status: "<bad-json>" }; }
 }
 
-async function leaveAsC26(targets, gid) {
+async function leaveAsC26(targets, gid, proof) {
   const c = ctx.crypto.C;
   const results = [];
   const sockets = [];
@@ -6910,7 +6926,8 @@ async function leaveAsC26(targets, gid) {
           conv_clock: 0, nonce, sig, v2_attestation: ctx.atts.C,
         }));
         // 同一连接、有序字节流：紧接已认证 Hello 之后发真实 group_member_left 控制帧。
-        socket.write(encodeFrame24({ type: "group_member_left", group_id: gid, from: c.deviceId }));
+        // 帧里带 C 本人在退群时签发的原始证明（证明由 C 的真实私钥签，B/D/A 侧真实验签）。
+        socket.write(encodeFrame24({ type: "group_member_left", group_id: gid, from: c.deviceId, proof }));
         res.types.push("group_member_left");
       });
       socket.on("data", (chunk) => {
@@ -6935,7 +6952,18 @@ async function leaveAsC26(targets, gid) {
       socket.on("error", (e) => { res.error = String(e?.message ?? e); finish(); });
     });
   }
-  return { results, close() { for (const s of sockets) { try { s.destroy(); } catch { /* 已断 */ } } } };
+  return {
+    results,
+    close() { for (const s of sockets) { try { s.destroy(); } catch { /* 已断 */ } } },
+    // 复用同一条已认证链路再发一帧（避免同一真实身份重复入站被既有链路挡下）。
+    send(nextFrom, nextProof) {
+      for (const s of sockets) {
+        const frame = { type: "group_member_left", group_id: gid, from: nextFrom };
+        if (nextProof) frame.proof = nextProof;
+        s.write(encodeFrame24(frame));
+      }
+    },
+  };
 }
 
 async function scenario26() {
@@ -6957,7 +6985,7 @@ async function scenario26() {
   // 群主 A 离线；C 退群（停机 SQLite 复刻 leave_group 已提交的本地删除），真实 C 进程保持停机。
   await stopOne(NODES.A);
   await stopOne(NODES.C);
-  seedLeftMember("C", G26, k1Raw, { stateVersion: 1 });
+  const cLeaveProof = seedLeftMember("C", G26, k1Raw, { stateVersion: 1 });
   const aStale = snap(NODES.A, G26);
   const cLeft = snap(NODES.C, G26);
   check("26 夹具落点：A 离线且仍是陈旧名册 A,B,C,D / v1 / K1；C 本地群/会话/成员/消息/群钥/签名状态全无、gk-left=A、K1 retired、floor=1；B/D 仍在线尚未感知退群",
@@ -6971,7 +6999,7 @@ async function scenario26() {
     JSON.stringify({ A: brief(aStale), C: brief(cLeft), B: brief(snap(NODES.B, G26)), D: brief(snap(NODES.D, G26)) }));
   await sleep(2500); // B/D 收到 C 停机断链，避免旧健康镜像挡住 C 身份的新入站握手
 
-  const leavePeer = await leaveAsC26(["B", "D"], G26);
+  const leavePeer = await leaveAsC26(["B", "D"], G26, cLeaveProof);
   check("26 真实退群帧：以 C 的真实 device_id/Ed25519 私钥完成真实签名 Hello，再经真实 TCP 向 B/D 各发一条 group_member_left（B/D 均回 Hello 且接受连接）",
     leavePeer.results.length === 2
       && leavePeer.results.every((x) => x.connected && x.helloSeen && x.types.includes("group_member_left") && !x.error),
@@ -7173,11 +7201,41 @@ async function scenario26() {
     "四端 m27 各 1 行（明文/sender=C）；K1→null、K2→明文；members 各 4 个不同 id",
     JSON.stringify({ counts: m27Counts, k1: openGroupPayload(k1Raw, m27.payloadB64), k2: openGroupPayload(k2Raw, m27.payloadB64)?.slice(0, 16), members: ORDER.map((l) => [l, dbOne(NODES[l], "SELECT COUNT(DISTINCT device_id) c FROM group_members WHERE group_id=?1", [G26]).c]) }));
 
+  // ── 26 签名退群证明：重邀后旧批次证明必须失效（不得凭旧证明再次移除当前成员）──
+  // C 已合法重邀为 v3 当前成员：群主 A 的邀请批次 gk-invite:C=1、当前状态 v3。
+  // 把 C 第一次退群时（v1、邀请批次 0）签的**原始旧证明**从 C 真实身份重放到 A：
+  // 签名/群/设备/当前成员都合法，但邀请批次已不是当前批次 ⇒ 必须拒绝且零改动
+  // （名册仍 ABCD、v3 不变、K2/epoch2 不变、不重复移除/轮换/发布）。
+  await stopOne(NODES.C);
+  await sleep(1500);
+  const aBeforeOldProof = snap(NODES.A, G26);
+  // 换一个新 event_id 的「旧批次」证明（签名/群/设备/当前成员都合法，只是邀请批次仍是
+  // 重邀前的 0）：绕过 event_id 幂等路径，专门检验邀请批次新鲜度闸确实拒绝旧批次。
+  const staleBatchProof = signGroupMemberLeave(ctx.crypto.C, { groupId: G26, invitationNumber: 0, stateVersion: 1 });
+  const oldProofPeer = await leaveAsC26(["A"], G26, staleBatchProof);
+  await waitFor(() => allLogLines(NODES.A).some((l) => l.includes("code=GROUP_MEMBER_LEFT_PROOF_REJECTED")
+    && l.includes(cId) && l.includes("invitation batch")), 30_000, "26 A 拒绝重邀后的旧批次退群证明（邀请批次过期）");
+  await sleep(800);
+  oldProofPeer.close();
+  const aAfterOldProof = snap(NODES.A, G26);
+  const oldProofRejects = allLogLines(NODES.A).filter((l) => l.includes("code=GROUP_MEMBER_LEFT_PROOF_REJECTED")
+    && l.includes(cId) && l.includes("invitation batch")).length;
+  check("26 重邀后旧批次证明无效：C 已重邀回 v3/ABCD 后，重放 C 退群前（v1/邀请批次 0）签的原始证明（签名/群/设备/当前成员均合法）→ A 的 v2 证明校验按当前邀请批次 1 拒绝（GROUP_MEMBER_LEFT_PROOF_REJECTED, reason 含 invitation batch）；A 名册仍 A,B,C,D、state_version 仍 3、K2/epoch2 不变、封套逐字不变、C 未被移除、无额外轮换/发布",
+    oldProofRejects >= 1
+      && aAfterOldProof.state?.state?.state_version === 3
+      && JSON.stringify(aAfterOldProof.state) === JSON.stringify(aBeforeOldProof.state)
+      && memberLabelsFromNames(aAfterOldProof.members).join(",") === "A,B,C,D"
+      && aAfterOldProof.gk === k2b64 && aAfterOldProof.epoch === 2
+      && aAfterOldProof.gk === aBeforeOldProof.gk
+      && setting(NODES.A, invKey) === "1"
+      && v2Mirror(NODES.A, G26, aAfterOldProof).active,
+    "旧证明被拒（invitation batch）；A 仍 v3/ABCD/K2/epoch2/同一封套/active；gk-invite:C=1",
+    JSON.stringify({ oldProofRejects, before: brief(aBeforeOldProof), after: brief(aAfterOldProof), sameEnvelope: JSON.stringify(aAfterOldProof.state) === JSON.stringify(aBeforeOldProof.state), inv: setting(NODES.A, invKey), members: memberLabelsFromNames(aAfterOldProof.members) }));
+
   // ── 26 尾段（审计 finding #3）：前成员历史语义 + 当前成员换身份硬闸 ─────────────
   // 设计 §6.4：历史页由持当前群钥的当前成员密封交出，是授权成员的证词；没有 sender-origin
   // proof。前成员离群前的历史必须保留；当前成员换身份仍被硬闸拒绝且不能静默推进游标/写 done。
-  // ① C 离线；仍为当前成员的 D 用 K2 在 v2 群（v3/ABCD）发 m28/m29，只有在线 A/B 收到。
-  await stopOne(NODES.C);
+  // ① C 已离线（上一步 stopOne）；仍为当前成员的 D 用 K2 在 v2 群（v3/ABCD）发 m28/m29，只有在线 A/B 收到。
   const m28 = await seedGroupMessage({
     senderLabel: "D", gid: G26, name: G26_NAME, memberLabels: ORDER, keyRaw: k2Raw,
     seq: 70, content: `e2ee-v2 26 前成员历史一 ${RUN_TAG}`,
@@ -7329,7 +7387,7 @@ async function scenario26() {
 //   ③ 不重启 A/B：B 的下一轮 Heartbeat 触发 A 的 `retry_group_states_v2` 复送同一 v2 →
 //      B 提交并回 ACK → A confirmed=2、pending 清除；日志有 RETRY(trigger=heartbeat) 与
 //      ACK_ACCEPTED；PID 不变、DROP 仅一次（证明确实是心跳复送而非重连 Hello 顶掉）。
-async function leaveAsMember27(label, targets, gid) {
+async function leaveAsMember27(label, targets, gid, proof) {
   const c = ctx.crypto[label];
   const results = [];
   const sockets = [];
@@ -7365,7 +7423,7 @@ async function leaveAsMember27(label, targets, gid) {
           x25519_pubkey: c.x25519Pub, ed25519_pubkey: c.ed25519Pub,
           conv_clock: 0, nonce, sig, v2_attestation: ctx.atts[label],
         }));
-        socket.write(encodeFrame24({ type: "group_member_left", group_id: gid, from: c.deviceId }));
+        socket.write(encodeFrame24({ type: "group_member_left", group_id: gid, from: c.deviceId, proof }));
         res.types.push("group_member_left");
       });
       socket.on("data", (chunk) => {
@@ -7390,6 +7448,86 @@ async function leaveAsMember27(label, targets, gid) {
     });
   }
   return { results, close() { for (const s of sockets) { try { s.destroy(); } catch { /* 已断 */ } } } };
+}
+
+/// 以 `peerLabel` 的真实 Ed25519 身份完成签名 Hello，再向目标各发一条
+/// `group_member_left`（`from` 来自 `fromLabel`，可选 `proof`）。用于真实进程停机时
+/// 模拟已离群成员本人重发、或恶意成员/管理员伪造转告——接收端全部是真实生产 handler。
+async function sendMemberLeftAs(peerLabel, targets, gid, fromLabel, proof) {
+  const peer = ctx.crypto[peerLabel];
+  const from = ctx.crypto[fromLabel].deviceId;
+  const results = [];
+  const sockets = [];
+  for (const target of targets) {
+    const inst = NODES[target];
+    const res = { label: target, connected: false, helloSeen: false, types: [], error: null };
+    results.push(res);
+    await new Promise((resolve) => {
+      const socket = net.connect({ host: "127.0.0.1", port: inst.port });
+      sockets.push(socket);
+      let settled = false;
+      const finish = (why) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (why && !res.error) res.error = why;
+        resolve();
+      };
+      const timer = setTimeout(() => finish("timeout waiting peer hello"), 20_000);
+      let buffer = Buffer.alloc(0);
+      socket.setNoDelay(true);
+      socket.on("connect", () => {
+        res.connected = true;
+        const nonce = randomBytes(32).toString("base64");
+        const signing = Buffer.from(JSON.stringify([
+          "gosslan-hello-v1", peer.deviceId, 0, nonce, peer.x25519Pub, peer.ed25519Pub,
+        ]), "utf8");
+        const sig = sign(null, signing, peer.edPriv).toString("base64");
+        socket.write(encodeFrame24({
+          type: "hello", device_id: peer.deviceId, nickname: peerLabel, avatar: null,
+          device_type: "desktop", content_features: 0, protocol_version: 2,
+          app_version: "e2e-leave-proof-peer", tcp_port: 0,
+          x25519_pubkey: peer.x25519Pub, ed25519_pubkey: peer.ed25519Pub,
+          conv_clock: 0, nonce, sig, v2_attestation: ctx.atts[peerLabel],
+        }));
+        const frame = { type: "group_member_left", group_id: gid, from };
+        if (proof) frame.proof = proof;
+        socket.write(encodeFrame24(frame));
+        res.types.push("group_member_left");
+      });
+      socket.on("data", (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        for (;;) {
+          if (buffer.length < 4) return;
+          const len = buffer.readUInt32BE(0);
+          if (len > 70 * 1024 * 1024) { res.error = `frame too large ${len}`; finish(); return; }
+          if (buffer.length < 4 + len) return;
+          const payload = buffer.subarray(4, 4 + len);
+          buffer = buffer.subarray(4 + len);
+          let type = "<invalid>";
+          try { type = JSON.parse(payload.toString("utf8"))?.type ?? "<no-type>"; } catch { /* 坏帧只记录 */ }
+          if (!res.types.includes(type)) res.types.push(type);
+          if (type === "hello" && !res.helloSeen) {
+            res.helloSeen = true;
+            finish();
+          }
+        }
+      });
+      socket.on("error", (e) => { res.error = String(e?.message ?? e); finish(); });
+    });
+  }
+  return {
+    results,
+    close() { for (const s of sockets) { try { s.destroy(); } catch { /* 已断 */ } } },
+    // 复用同一条已认证链路再发一帧（避免同一真实身份重复入站被既有链路挡下）。
+    send(nextFrom, nextProof) {
+      for (const s of sockets) {
+        const frame = { type: "group_member_left", group_id: gid, from: nextFrom };
+        if (nextProof) frame.proof = nextProof;
+        s.write(encodeFrame24(frame));
+      }
+    },
+  };
 }
 
 async function scenario27() {
@@ -7437,7 +7575,10 @@ async function scenario27() {
   await stopOne(NODES.C);
   await stopOne(NODES.D);
   await sleep(2500);
-  const leavePeer = await leaveAsMember27("D", ["A"], G27);
+  // D 的真实进程已停机：夹具按 D 本机已接受状态（v1）与初始邀请批次（0）用 D 的真实
+  // Ed25519 私钥签发原始退群证明；A 侧用已接受状态里 D 的自证公钥逐项验签。
+  const dLeaveProof = signGroupMemberLeave(ctx.crypto.D, { groupId: G27, invitationNumber: 0, stateVersion: 1 });
+  const leavePeer = await leaveAsMember27("D", ["A"], G27, dLeaveProof);
   check("27 稳定链路触发真实状态变更：以 D 真实 device_id/Ed25519 私钥完成真实签名 Hello 后向 A 发 group_member_left（A 回 Hello 并接受）；A 随即真移除 D、K271→K272/epoch2 并签发 v2；A/B 进程仍是原 PID（未重启）",
     leavePeer.results.length === 1 && leavePeer.results[0].connected && leavePeer.results[0].helloSeen
       && leavePeer.results[0].types.includes("group_member_left") && !leavePeer.results[0].error
@@ -7509,6 +7650,285 @@ async function scenario27() {
     JSON.stringify({ A: brief(aEnd), B: brief(bEnd), track: trackEnd, dropEnd, retryLog, ackAcceptedEnd, bAckV2End, sameState: JSON.stringify(aEnd.state) === JSON.stringify(bEnd.state), pids: [pidA0, currentInstancePid(NODES.A), pidB0, currentInstancePid(NODES.B)], bad: allActive(G27, ["A", "B"]) }));
 }
 
+// ── 28 签名退群证明（2026-12-25 发布阻塞项：无证明转告不得移除 v2 成员）──────────────
+//
+// 原缺陷：`GroupMemberLeft { group_id, from }` 无任何证明，当前成员（甚至管理员）可转告
+// 另一名成员「已退群」；接收端只校验转告者/被转告者当前是成员，群主便移除诚实成员并轮换。
+// 本场景全部由真实进程处理帧 + 真实密码学验证：
+//   ① 群主 A、普通成员 D 在线，管理员 B/普通成员 C 停机后用各自真实身份协议对端发帧：
+//      B 无证明转告 C 退群 → A 与 D 都拒绝（A 是群主、D 是普通成员）；C 用自己私钥伪造
+//      「D 的退群证明」→ A 按已接受状态里 D 的自证公钥验签拒绝；D 本人无证明直接退群 →
+//      A 拒绝。以上全部不得改成员表/群钥/状态版本（无轮换、无状态推进）。
+//   ② D 用真实 Ed25519 私钥签一份合法证明（绑定群/设备/邀请批次 0/状态版本 1/随机 event），
+//      经真实 TCP 送达 A：A 校验通过 → 移除 D、K1→K2、发布 v2（ABC）；原证明与 event_id
+//      持久化；系统消息落库。
+//   ③ 重放同一份证明（同一 event_id）：A 识别为重复，不再移除/轮换/发布（v2/K2 不变）。
+//   ④ B/C 重启后经真实 Hello 收下 v2 收敛 active；已退群 D 重启仍无群无钥，不复活。
+async function scenario28() {
+  await stopAll();
+  const k1Raw = ctx.keys.g28k1;
+  const k1b64 = k1Raw.toString("base64");
+  const aId = ctx.crypto.A.deviceId;
+  const bId = ctx.crypto.B.deviceId;
+  const cId = ctx.crypto.C.deviceId;
+  const dId = ctx.crypto.D.deviceId;
+  const env1 = makeEnvelope({
+    gid: G28, name: G28_NAME, adminLabels: ["B"], memberLabels: ORDER,
+    version: 1, epoch: 1, keyRaw: k1Raw, clock: nowMs(),
+  });
+  await bringUpFreshGroup({ gid: G28, name: G28_NAME, keyRaw: k1Raw, env: env1, prefix: "28 " });
+  const start = snapshotAll(G28);
+  check("28 起点：四端经真实 Hello 接受 G28 v1（A 签名/creator=A/管理员 B/名册 ABCD/K281/epoch1/active）",
+    ORDER.every((l) => {
+      const s = start[l];
+      return s.state?.state?.state_version === 1 && s.state?.issuer === aId
+        && s.group?.creator === aId && s.state?.state?.creator === aId
+        && memberLabelsFromNames(s.members).join(",") === "A,B,C,D"
+        && s.gk === k1b64 && s.epoch === 1 && v2Mirror(NODES[l], G28, s).active;
+    }),
+    "四端 v1：issuer A/creator A/members ABCD/K281/epoch1/active",
+    JSON.stringify({ A: brief(start.A), bad: allActive(G28) }));
+
+  // 管理员 B 与普通成员 C 停机；A（群主）、D（被诽谤目标）在线。B/C 用真实身份对端发帧。
+  await stopOne(NODES.B);
+  await stopOne(NODES.C);
+  await sleep(2500);
+  const aBefore = snap(NODES.A, G28);
+  const dBefore = snap(NODES.D, G28);
+
+  // ① 管理员 B 无证明转告 C 退群 → A 与 D 都必须拒绝，C 仍在名册。
+  const unsignedRelay = await sendMemberLeftAs("B", ["A", "D"], G28, "C");
+  await waitFor(() => [NODES.A, NODES.D].every((inst) =>
+    countLogFields(inst.log, "code=GROUP_MEMBER_LEFT_RELAY_REJECTED", { group: G28, reporter: bId, reported: cId, reason: "missing_proof" }) >= 1),
+  30_000, "28 无证明转告被 A(群主)/D(普通成员) 拒绝并留具名日志");
+  await sleep(500);
+  unsignedRelay.close();
+  const relayRejA = countLogFields(NODES.A.log, "code=GROUP_MEMBER_LEFT_RELAY_REJECTED", { group: G28, reporter: bId, reported: cId, reason: "missing_proof" });
+  const relayRejD = countLogFields(NODES.D.log, "code=GROUP_MEMBER_LEFT_RELAY_REJECTED", { group: G28, reporter: bId, reported: cId, reason: "missing_proof" });
+  const aAfterRelay = snap(NODES.A, G28);
+  const dAfterRelay = snap(NODES.D, G28);
+  check("28 恶意管理员无证明转告不能移除成员：B（当前管理员）以真实签名 Hello 向 A/D 发 GroupMemberLeft(from=C, 无 proof) → A 与 D 的 RELAY_REJECTED(missing_proof) 各≥1；A/D 名册仍 A,B,C,D、C 仍是成员、state 仍 v1/K1/epoch1 逐字不变、无轮换/无状态推进",
+    relayRejA >= 1 && relayRejD >= 1
+      && memberLabelsFromNames(aAfterRelay.members).join(",") === "A,B,C,D"
+      && memberLabelsFromNames(dAfterRelay.members).join(",") === "A,B,C,D"
+      && aAfterRelay.members.includes(cId) && dAfterRelay.members.includes(cId)
+      && JSON.stringify(aAfterRelay.state) === JSON.stringify(aBefore.state)
+      && JSON.stringify(dAfterRelay.state) === JSON.stringify(dBefore.state)
+      && aAfterRelay.gk === k1b64 && dAfterRelay.gk === k1b64
+      && aAfterRelay.epoch === 1 && dAfterRelay.epoch === 1
+      && v2Mirror(NODES.A, G28, aAfterRelay).active && v2Mirror(NODES.D, G28, dAfterRelay).active,
+    "A/D RELAY_REJECTED(missing_proof)≥1；名册 ABCD 含 C；state v1/封套不变/K1/epoch1/active",
+    JSON.stringify({ relayRejA, relayRejD, A: brief(aAfterRelay), D: brief(dAfterRelay), cInA: aAfterRelay.members.includes(cId), cInD: dAfterRelay.members.includes(cId) }));
+
+  // ② 普通成员 C 伪造「D 的退群证明」：proof 的 device_id 是 D，但签名由 C 的私钥签。
+  const forged = { group_id: G28, device_id: dId, invitation_number: 0, state_version: 1, event_id: randomBytes(16).toString("hex"), sig: "" };
+  forged.sig = sign(null, leaveProofSigningBytes(forged), ctx.crypto.C.edPriv).toString("base64");
+  const forgedPeer = await sendMemberLeftAs("C", ["A"], G28, "D", forged);
+  await waitFor(() => allLogLines(NODES.A).some((l) => l.includes("code=GROUP_MEMBER_LEFT_PROOF_REJECTED")
+    && l.includes("invalid leave proof signature") && l.includes(dId)), 30_000, "28 伪造证明被 D 的自证公钥验签拒绝");
+  await sleep(500);
+  forgedPeer.close();
+
+  // ③ 目标成员 D 本人无证明直接退群（真实 D 身份、from=D、无 proof）→ A 拒绝。
+  await stopOne(NODES.D);
+  await sleep(2000);
+  const directUnsigned = await sendMemberLeftAs("D", ["A"], G28, "D");
+  await waitFor(() => countLogFields(NODES.A.log, "code=GROUP_MEMBER_LEFT_PROOF_REJECTED", { group: G28, reporter: dId, reported: dId, reason: "missing_proof" }) >= 1,
+    30_000, "28 无证明直接退群被 A 拒绝");
+  await sleep(500);
+
+  const aAfterAttacks = snap(NODES.A, G28);
+  const dAfterAttacks = snap(NODES.D, G28);
+  const forgedRej = allLogLines(NODES.A).filter((l) => l.includes("code=GROUP_MEMBER_LEFT_PROOF_REJECTED")
+    && l.includes("invalid leave proof signature") && l.includes(dId)).length;
+  const directRej = countLogFields(NODES.A.log, "code=GROUP_MEMBER_LEFT_PROOF_REJECTED", { group: G28, reporter: dId, reported: dId, reason: "missing_proof" });
+  check("28 普通成员伪造证明 + 目标本人无证明直接退群都不能移除 v2 成员：C 用自己私钥签 device_id=D 的 proof → A 以 D 的自证公钥验签拒绝（invalid leave proof signature）；D 无 proof 直连 → A 以 missing_proof 拒绝；A 仍 v1/ABCD/K1/epoch1/同一封套/active、D 仍在 A 名册；无任何轮换/成员变更",
+    forgedRej >= 1 && directRej >= 1
+      && aAfterAttacks.state?.state?.state_version === 1
+      && JSON.stringify(aAfterAttacks.state) === JSON.stringify(aBefore.state)
+      && memberLabelsFromNames(aAfterAttacks.members).join(",") === "A,B,C,D"
+      && aAfterAttacks.members.includes(dId)
+      && aAfterAttacks.gk === k1b64 && aAfterAttacks.epoch === 1
+      && v2Mirror(NODES.A, G28, aAfterAttacks).active
+      && JSON.stringify(dAfterAttacks.state) === JSON.stringify(dBefore.state),
+    "forgedRej≥1, directRej≥1；A 仍 v1/ABCD/K1/epoch1/同一封套/active 含 D；D 库仍 v1 封套",
+    JSON.stringify({ forgedRej, directRej, A: brief(aAfterAttacks), D: brief(dAfterAttacks) }));
+
+  // 攻击阶段结束：重启 B/C 真实进程并确认它们重新连上 A（攻击期间它们不在线，名册/状态未被
+  // 污染）。合法退群发生时 B/C 在线，随后应通过正常 GroupKey/GroupStateV2 同步接受 v2。
+  const bLinksBefore = allLogLines(NODES.A).filter((l) => l.includes(`+conn peer=${bId}`)).length;
+  const cLinksBefore = allLogLines(NODES.A).filter((l) => l.includes(`+conn peer=${cId}`)).length;
+  for (const l of ["B", "C"]) launch(NODES[l]);
+  for (const l of ["B", "C"]) await bootWait(NODES[l], "28 攻击后回来 ");
+  await waitFor(() => allLogLines(NODES.A).filter((l) => l.includes(`+conn peer=${bId}`)).length > bLinksBefore
+    && allLogLines(NODES.A).filter((l) => l.includes(`+conn peer=${cId}`)).length > cLinksBefore,
+  30_000, "28 攻击阶段后 B/C 重启并重新连上 A");
+  await sleep(1500);
+
+  // ④ 合法退群：D 停机前用真实私钥签证明（邀请批次 0、状态版本 1、随机 event_id）；
+  //    夹具把 D 本机写成已退群（删除本地群 + 保存同一份原始证明），再由 D 真实身份直连 A。
+  const dProof = signGroupMemberLeave(ctx.crypto.D, { groupId: G28, invitationNumber: 0, stateVersion: 1 });
+  seedLeftMember("D", G28, k1Raw, { stateVersion: 1, proof: dProof });
+  // 复用前面已认证的 D 原始链路发送合法证明：A 仍保有该连接，避免同一身份重复入站被
+  // 「已有 1 条链路」挡下（e2e 夹具自身的连接管理，不涉及产品路径）。
+  directUnsigned.send(dId, dProof);
+  await waitFor(() => {
+    const a = snap(NODES.A, G28);
+    return a.state?.state?.state_version === 2
+      && memberLabelsFromNames(a.members).join(",") === "A,B,C"
+      && a.epoch === 2 && a.gk && a.gk !== k1b64
+      && v2Mirror(NODES.A, G28, a).active;
+  }, 120_000, "28 A 接受 D 的合法签名证明：移除 D、K281→K282、发布 v2（ABC）");
+  await waitFor(() => countLogFields(NODES.A.log, "code=GROUP_MEMBER_LEFT_PROOF_ACCEPTED", { group: G28, reported: dId, owner: "true", event: dProof.event_id }) >= 1,
+    30_000, "28 A 留 GROUP_MEMBER_LEFT_PROOF_ACCEPTED(owner=true) 具名日志");
+  await sleep(800);
+  const aAfterLeave = snap(NODES.A, G28);
+  const k2b64 = aAfterLeave.gk;
+  const k2Raw = Buffer.from(k2b64, "base64");
+  const aStoredProofs = JSON.parse(setting(NODES.A, `gsv2-leave-proofs:${G28}`) ?? "null");
+  const aAppliedEvents = JSON.parse(setting(NODES.A, `gsv2-leave-applied:${G28}`) ?? "null");
+  check("28 合法签名退群证明被群主接受并只生效一次：A 校验 D 证明（签名/群/设备/当前非群主成员/邀请批次 0/状态版本 1/event 未处理）→ 移除 D、K281→K282、epoch2、发布 v2（名册/wraps/自证均 ABC）、K281 retired、系统消息落库；A 持久化原始证明（event/sig/批次/版本逐字一致）与已处理 event_id；GROUP_MEMBER_LEFT_PROOF_ACCEPTED(owner=true) 日志≥1",
+    aAfterLeave.state?.state?.state_version === 2
+      && aAfterLeave.state?.state?.creator === aId
+      && aAfterLeave.state?.state?.key_epoch === 2
+      && memberLabelsFromNames(aAfterLeave.members).join(",") === "A,B,C"
+      && JSON.stringify(memberLabelsFromNames(aAfterLeave.admins)) === JSON.stringify(["B"])
+      && JSON.stringify((aAfterLeave.state?.state?.v2_members ?? []).map((x) => ctx.labelByRuntime[x.device_id]).sort()) === JSON.stringify(["A", "B", "C"])
+      && JSON.stringify((aAfterLeave.state?.state?.key_wraps ?? []).map((w) => ctx.labelByRuntime[w.member_id]).sort()) === JSON.stringify(["A", "B", "C"])
+      && aAfterLeave.epoch === 2 && aAfterLeave.gk === k2b64 && aAfterLeave.gk !== k1b64
+      && retiredMarker(NODES.A, G28, k1Raw)
+      && aAfterLeave.msgs.some((m) => m.kind === "system")
+      && v2Mirror(NODES.A, G28, aAfterLeave).active
+      && Array.isArray(aStoredProofs) && aStoredProofs.length === 1
+      && aStoredProofs[0]?.event_id === dProof.event_id && aStoredProofs[0]?.sig === dProof.sig
+      && aStoredProofs[0]?.device_id === dId && aStoredProofs[0]?.invitation_number === 0
+      && aStoredProofs[0]?.state_version === 1
+      && Array.isArray(aAppliedEvents) && aAppliedEvents.includes(dProof.event_id),
+    "A: v2/ABC/epoch2/K2/K1 retired/active + 原始证明与 event_id 落库",
+    JSON.stringify({ A: brief(aAfterLeave), stored: aStoredProofs, applied: aAppliedEvents, dProofEvent: dProof.event_id, retiredK1: retiredMarker(NODES.A, G28, k1Raw), bad: allActive(G28, ["A"]) }));
+
+  // ⑤ 重放同一份证明（同 event_id）：幂等忽略，不再移除/轮换/发布。
+  const aBeforeDup = snap(NODES.A, G28);
+  directUnsigned.send(dId, dProof);
+  await waitFor(() => countLogFields(NODES.A.log, "code=GROUP_MEMBER_LEFT_DUPLICATE", { group: G28, reported: dId, event: dProof.event_id }) >= 1,
+    30_000, "28 重复证明被 A 识别为 duplicate event");
+  await sleep(700);
+  directUnsigned.close();
+  const aAfterDup = snap(NODES.A, G28);
+  const dupLogs = countLogFields(NODES.A.log, "code=GROUP_MEMBER_LEFT_DUPLICATE", { group: G28, reported: dId, event: dProof.event_id });
+  check("28 重复证明幂等（不重复轮换/发布）：同一 D 证明（同 event_id）再次直连 A → 日志 GROUP_MEMBER_LEFT_DUPLICATE(event=dProof.event_id)≥1；A 的 state_version 仍 2、封套逐字不变、K282/epoch2 不变、名册仍 ABC；已处理 event 列表仍只 1 条；不再移除/轮换",
+    dupLogs >= 1
+      && aAfterDup.state?.state?.state_version === 2
+      && JSON.stringify(aAfterDup.state) === JSON.stringify(aBeforeDup.state)
+      && aAfterDup.gk === aBeforeDup.gk && aAfterDup.gk === k2b64
+      && aAfterDup.epoch === 2
+      && memberLabelsFromNames(aAfterDup.members).join(",") === "A,B,C"
+      && (JSON.parse(setting(NODES.A, `gsv2-leave-applied:${G28}`) ?? "null") ?? []).length === 1,
+    "DUPLICATE≥1；A 仍 v2/ABC/同一封套/K2/epoch2；applied 仅 1 条",
+    JSON.stringify({ dupLogs, A: brief(aAfterDup), sameEnvelope: JSON.stringify(aAfterDup.state) === JSON.stringify(aBeforeDup.state), applied: JSON.parse(setting(NODES.A, `gsv2-leave-applied:${G28}`) ?? "null") }));
+
+  // ⑥ B/C 在线收下 v2 收敛 active；已退群 D 重启仍保持无群无钥、不复活。
+  await waitFor(() => ["A", "B", "C"].every((l) => {
+    const s = snap(NODES[l], G28);
+    return s.state?.state?.state_version === 2
+      && memberLabelsFromNames(s.members).join(",") === "A,B,C"
+      && s.gk === k2b64 && s.epoch === 2 && v2Mirror(NODES[l], G28, s).active;
+  }), 120_000, "28 在线 B/C 接受 v2（ABC/K2/epoch2/active）");
+  launch(NODES.D);
+  await bootWait(NODES.D, "28 离群者重启 ");
+  await sleep(2000);
+  const dEnd = snap(NODES.D, G28);
+  check("28 收敛与不复活：在线 B/C 接受 v2 后 A/B/C 同一封套（ABC/K282/epoch2/active），K281 retired；已退群 D 重启后仍无群/无会话/无消息/无当前钥/无签名状态、floor=1、gk-left=A、K281 retired、库+WAL 无 K282；A/B/C 无面向 D 的待发",
+    ["A", "B", "C"].every((l) => {
+      const s = snap(NODES[l], G28);
+      return s.state?.state?.state_version === 2 && s.state?.issuer === aId
+        && memberLabelsFromNames(s.members).join(",") === "A,B,C"
+        && s.gk === k2b64 && s.epoch === 2
+        && retiredMarker(NODES[l], G28, k1Raw)
+        && v2Mirror(NODES[l], G28, s).active;
+    })
+      && dEnd.group === null && dEnd.conv === null && dEnd.msgs.length === 0
+      && dEnd.gk === null && dEnd.state === null
+      && dEnd.floor === "1" && dEnd.left === aId
+      && retiredMarker(NODES.D, G28, k1Raw)
+      && !rawStorageHas(NODES.D, k2b64)
+      && ALL.every((inst) => outboxGroup(inst, G28).filter((x) => x.peer_id === dId).length === 0),
+    "A/B/C v2 active/K2/ABC/K1 retired；D 清空/floor1/gk-left A/K1 retired/无 K2/outbox→D=0",
+    JSON.stringify({ A: brief(snap(NODES.A, G28)), B: brief(snap(NODES.B, G28)), C: brief(snap(NODES.C, G28)), D: brief(dEnd), dK2: rawStorageHas(NODES.D, k2b64), bad: allActive(G28, ["A", "B", "C"]) }));
+
+  // ⑦ 群主转让后「新群主」仍能处理合法签名退群：A→B 转让（v3，creator=B）经真实 Hello 被
+  //    B/C 接受；随后 C 用当前 B 签发的状态版本 / B 的当前邀请批次签证明，直连新群主 B。
+  //    B 必须按自己作为 creator 的状态自证/群/设备/当前非群主成员/邀请批次/状态版本/event
+  //    校验通过 → 移除 C、K282→K283、epoch3、发布下一版（AB，B 签发）；A 接受同一封套 active。
+  await stopAll();
+  const t3 = makeTransferEnvelope({
+    gid: G28, name: G28_NAME, fromLabel: "A", toLabel: "B",
+    adminLabels: [], memberLabels: ["A", "B", "C"], version: 3, epoch: 2, keyRaw: k2Raw, clock: nowMs(),
+  });
+  ctx.keys.g28T3 = t3;
+  if (!verifyGroupStateEnvelope(t3)) throw new Error("夹具：G28 转让封套签名自检失败");
+  seedOwnerTransferOn(NODES.A, G28, t3, "B");
+  for (const l of ["A", "B", "C"]) launch(NODES[l]);
+  for (const l of ["A", "B", "C"]) await bootWait(NODES[l], "28 转让 ");
+  await waitFor(() => {
+    const labels = ["A", "B", "C"];
+    const states = labels.map((l) => snap(NODES[l], G28));
+    return states.every((s, i) => s.group?.creator === bId && s.state?.state?.creator === bId
+      && s.state?.state?.state_version >= 3 && s.gk === k2b64 && s.epoch === 2
+      && v2Mirror(NODES[labels[i]], G28, s).active)
+      && new Set(states.map((s) => JSON.stringify(s.state))).size === 1;
+  }, 120_000, "28 A→B 转让后 A/B/C 收敛同一 B 签发状态（creator=B/K2/epoch2/active）");
+  await sleep(800);
+  const preTransferLeave = ["A", "B", "C"].map((l) => snap(NODES[l], G28));
+  const vBeforeLeave = preTransferLeave[0].state?.state?.state_version;
+  const inviteSlotB = `gk-invite:${Buffer.byteLength(G28, "utf8")}:${G28}${cId}`;
+  const cInviteOnB = setting(NODES.B, inviteSlotB) ?? "0";
+  check("28 转让后落点：A→B 转让封套（issuer=A/creator=B/version3）经真实 Hello 被 B/C 接受；A/B/C 同一 B 签发当前状态（creator=B、state_version≥3、K282/epoch2/active），本地 group.creator=B；B 作为新群主对 C 的当前邀请批次仍为 0（C 未重邀）",
+    preTransferLeave.every((s, i) => s.group?.creator === bId && s.state?.state?.creator === bId
+      && s.state?.state?.state_version === vBeforeLeave && s.gk === k2b64 && s.epoch === 2
+      && v2Mirror(NODES[["A", "B", "C"][i]], G28, s).active),
+    "A/B/C 同一状态 creator=B/K2/epoch2/active；gk-invite:C=0",
+    JSON.stringify({ v: vBeforeLeave, inv: cInviteOnB, A: brief(preTransferLeave[0]), B: brief(preTransferLeave[1]), C: brief(preTransferLeave[2]) }));
+
+  await stopOne(NODES.C);
+  await sleep(1500);
+  const cLeaveProof2 = signGroupMemberLeave(ctx.crypto.C, { groupId: G28, invitationNumber: Number(cInviteOnB), stateVersion: vBeforeLeave });
+  seedLeftMember("C", G28, k2Raw, { stateVersion: vBeforeLeave, invitationNumber: Number(cInviteOnB), proof: cLeaveProof2, ownerLabel: "B" });
+  const leavePeerB = await sendMemberLeftAs("C", ["B"], G28, "C", cLeaveProof2);
+  await waitFor(() => {
+    const sb = snap(NODES.B, G28);
+    const sa = snap(NODES.A, G28);
+    return sb.state?.state?.state_version === vBeforeLeave + 1
+      && sb.state?.issuer === bId && sb.state?.state?.creator === bId
+      && memberLabelsFromNames(sb.members).join(",") === "A,B"
+      && sb.epoch === 3 && sb.gk && sb.gk !== k2b64 && v2Mirror(NODES.B, G28, sb).active
+      && sa.state?.state?.state_version === vBeforeLeave + 1
+      && memberLabelsFromNames(sa.members).join(",") === "A,B"
+      && sa.gk === sb.gk && sa.epoch === 3 && v2Mirror(NODES.A, G28, sa).active;
+  }, 120_000, "28 转让后新群主 B 接受 C 的合法签名证明 → 移除 C、K282→K283、发布下一版；A 收敛 AB active");
+  await waitFor(() => countLogFields(NODES.B.log, "code=GROUP_MEMBER_LEFT_PROOF_ACCEPTED", { group: G28, reported: cId, owner: "true", event: cLeaveProof2.event_id }) >= 1,
+    30_000, "28 新群主 B 留 GROUP_MEMBER_LEFT_PROOF_ACCEPTED(owner=true) 日志");
+  await sleep(800);
+  leavePeerB.close();
+  const bAfter = snap(NODES.B, G28);
+  const aAfter = snap(NODES.A, G28);
+  const k3b64 = bAfter.gk;
+  check("28 群主转让后新群主 B 仍处理合法退群：C（状态版本 " + vBeforeLeave + "、邀请批次 B gk-invite:C=" + cInviteOnB + "）用真实私钥签的证明直连 B → B 作为 creator 验签并校验当前状态/成员/邀请批次/event → 移除 C、K282→K283、epoch3、发布 v" + (vBeforeLeave + 1) + "（AB，issuer=B）；A 接受同一封套 active；C 不在名册/wraps/v2_members；B 日志 PROOF_ACCEPTED(owner=true, event)",
+    bAfter.state?.state?.creator === bId && bAfter.state?.state?.state_version === vBeforeLeave + 1
+      && bAfter.state?.state?.key_epoch === 3
+      && JSON.stringify(memberLabelsFromNames(bAfter.members)) === JSON.stringify(["A", "B"])
+      && JSON.stringify((bAfter.state?.state?.v2_members ?? []).map((x) => ctx.labelByRuntime[x.device_id]).sort()) === JSON.stringify(["A", "B"])
+      && JSON.stringify((bAfter.state?.state?.key_wraps ?? []).map((w) => ctx.labelByRuntime[w.member_id]).sort()) === JSON.stringify(["A", "B"])
+      && bAfter.epoch === 3 && bAfter.gk === k3b64 && k3b64 !== k2b64
+      && retiredMarker(NODES.B, G28, k2Raw)
+      && v2Mirror(NODES.B, G28, bAfter).active
+      && JSON.stringify(aAfter.state) === JSON.stringify(bAfter.state)
+      && aAfter.gk === k3b64 && aAfter.epoch === 3 && v2Mirror(NODES.A, G28, aAfter).active
+      && countLogFields(NODES.B.log, "code=GROUP_MEMBER_LEFT_PROOF_ACCEPTED", { group: G28, reported: cId, owner: "true", event: cLeaveProof2.event_id }) >= 1,
+    "B: v" + (vBeforeLeave + 1) + "/AB/epoch3/K3/issuer=B/active/K2 retired；A 同封套；PROOF_ACCEPTED(owner=true)",
+    JSON.stringify({ v: vBeforeLeave + 1, inv: cInviteOnB, B: brief(bAfter), A: brief(aAfter), same: JSON.stringify(aAfter.state) === JSON.stringify(bAfter.state), bad: allActive(G28, ["A", "B"]) }));
+}
+
 // ── 主入口 ───────────────────────────────────────────────────────────────────
 export async function runE2eeV2MultiNode() {
   const selfcheck = selfCheckV2Fixtures();
@@ -7554,6 +7974,7 @@ export async function runE2eeV2MultiNode() {
     ctx.keys.g26k1 = randomBytes(32);
     ctx.keys.g26k3 = randomBytes(32);
     ctx.keys.g27k1 = randomBytes(32);
+    ctx.keys.g28k1 = randomBytes(32);
     ctx.keys.g2v1Env = makeEnvelope({
       gid: G2, name: G2_NAME, adminLabels: ["B"], memberLabels: ORDER,
       version: 1, epoch: 1, keyRaw: ctx.keys.g2k1, clock: nowMs(),
@@ -7637,6 +8058,9 @@ export async function runE2eeV2MultiNode() {
     });
     step("27 审计 finding #4（群状态 ACK + 持久 pending）：真实 Hello 交付 v1 后 B/C/D 提交即回 GroupStateAck，A 的 gsv2-ack 水位=1；C/D 停机保持 A↔B 稳定链路，D 身份协议对端发真实 GroupMemberLeft → A 签发 v2，A 带一次性 fault 丢弃首条 G27@v2@B 帧（B 停 v1、A pending 落盘）；不重启 A/B，下一轮心跳由 retry_group_states_v2 复送同一 v2 → B 提交并回 ACK → A confirmed=2 且 pending 清空（DROP=1/RETRY=heartbeat/PID 不变，证明确实是心跳 ACK 复送而非重连）", async () => {
       await scenario27();
+    });
+    step("28 签名退群证明（发布阻塞项）：管理员/普通成员无证明转告与伪造证明均不能移除 v2 成员；目标本人无证明直连也被拒；合法 D 原始证明经真实 TCP 被 A 验签接受→移除 D/轮换 K281→K282/发布 v2；同 event_id 重复证明幂等不重复轮换；在线 B/C 收敛、D 不复活", async () => {
+      await scenario28();
     });
     step("17 发送者入队提交后立刻崩溃（停机同形写入消息+outbox 表达提交与首次投递之间的崩溃）→ 四端重启后 m17a 恰一次、outbox 收尾；m17b/m17c 入队后 A 在 B 收到、C/D 离线时被真 SIGKILL → 盘上消息与 pending 行仍在；重启 A、C/D 上线后队列排空、四端各 1 行；A 再重启不重投不复活", async () => {
       await scenario17();
