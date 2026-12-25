@@ -940,14 +940,43 @@ pub(crate) fn acknowledge_group_state_delivery(
     }
     let mut tracking = group_state_ack_state(conn, peer)?;
     let confirmed = tracking.confirmed.get(group_id).copied().unwrap_or(0);
-    if confirmed >= state_version {
-        return Ok(GroupStateAckOutcome::Ignored("stale_or_duplicate"));
-    }
     let pending = tracking.pending.get(group_id).cloned();
     let removal_pending = pending_removal_state_groups(conn, peer)?
         .iter()
         .any(|g| g == group_id);
     let is_current_member = envelope.state.members.iter().any(|m| m == peer);
+    if confirmed >= state_version {
+        // 重复 ACK 默认幂等忽略，但上一次 ACK 若在「水位已推进、pending/移除待办未清」之间
+        // 崩溃，重复 ACK 必须能修复这份合法残留。只修 <= 已确认水位的 pending，旧 ACK
+        // 不得碰更高的 pending；非当前成员的移除待办仅认当前移除版本。
+        let repair_pending = pending.as_ref().is_some_and(|p| p.version <= confirmed);
+        let repair_removal = !is_current_member
+            && removal_pending
+            && state_version == current_version;
+        if !repair_pending && !repair_removal {
+            return Ok(GroupStateAckOutcome::Ignored("stale_or_duplicate"));
+        }
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let cleared_pending = repair_pending
+            && tracking
+                .pending
+                .get(group_id)
+                .is_some_and(|p| p.version <= confirmed)
+            && {
+                tracking.pending.remove(group_id);
+                write_group_state_ack_state(&tx, peer, &tracking)?;
+                true
+            };
+        if repair_removal {
+            clear_pending_removal_state(&tx, peer, group_id)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(GroupStateAckOutcome::Accepted {
+            confirmed,
+            cleared_pending,
+            cleared_removal: repair_removal,
+        });
+    }
     if is_current_member {
         let Some(pending) = pending else {
             return Ok(GroupStateAckOutcome::Ignored("no_pending_state"));
@@ -964,7 +993,9 @@ pub(crate) fn acknowledge_group_state_delivery(
         } else {
             false
         };
-        write_group_state_ack_state(conn, peer, &tracking)?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        write_group_state_ack_state(&tx, peer, &tracking)?;
+        tx.commit().map_err(|e| e.to_string())?;
         return Ok(GroupStateAckOutcome::Accepted {
             confirmed: next_confirmed,
             cleared_pending,
@@ -978,8 +1009,11 @@ pub(crate) fn acknowledge_group_state_delivery(
     let next_confirmed = confirmed.max(state_version);
     tracking.confirmed.insert(group_id.to_string(), next_confirmed);
     let cleared_pending = tracking.pending.remove(group_id).is_some();
-    write_group_state_ack_state(conn, peer, &tracking)?;
-    clear_pending_removal_state(conn, peer, group_id)?;
+    // 水位推进与移除待办清理必须同事务：任一步失败都整体回滚，重复 ACK 可再次修复。
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    write_group_state_ack_state(&tx, peer, &tracking)?;
+    clear_pending_removal_state(&tx, peer, group_id)?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(GroupStateAckOutcome::Accepted {
         confirmed: next_confirmed,
         cleared_pending,
@@ -6258,5 +6292,82 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             5,
             "后续低批次状态也不得把账本改小"
         );
+    }
+
+    /// 审计 Task 2：移除 ACK 的 confirmed 水位与 `gsv2-left-pending` 清理必须同事务。
+    /// 用真实 SQLite 触发器让最后一步删除失败：水位必须回滚；去掉故障后同一个 ACK
+    /// 重试必须仍被接受并完成清理（不能被当成“已确认重复”而永久留下待办）。
+    #[test]
+    fn removal_ack_rolls_back_watermark_when_pending_clear_fails_and_retry_repairs() {
+        let actors = GroupActors::generate();
+        let path = temp_removal_db_path();
+        remove_removal_db_files(&path);
+        let owner = Connection::open(&path).expect("建库");
+        owner.execute_batch(SCHEMA).expect("建表");
+        seed_online_sender(&owner, &actors);
+        let first = super::prepare_owner_group_state_v2(&owner, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(first.state.state_version, 1);
+        let tx = owner.unchecked_transaction().unwrap();
+        crate::commands::remove_member_and_mark_removal_pending_in_tx(&tx, GROUP, MEMBER)
+            .expect("移人事务");
+        tx.commit().unwrap();
+        let removed = super::prepare_owner_group_state_v2(&owner, GROUP, OWNER, &actors.owner)
+            .unwrap()
+            .expect("移除状态")
+            .0;
+        assert_eq!(removed.state.state_version, 2);
+        assert!(!removed.state.members.iter().any(|m| m == MEMBER));
+        assert!(super::pending_removal_state_groups(&owner, MEMBER)
+            .unwrap()
+            .contains(&GROUP.to_string()));
+
+        let key = super::pending_removal_state_key(MEMBER);
+        owner
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_ack_clear BEFORE DELETE ON settings \
+                 WHEN OLD.key='{key}' BEGIN SELECT RAISE(ABORT,'inject ack clear failure'); END;"
+            ))
+            .unwrap();
+        assert!(
+            super::acknowledge_group_state_delivery(&owner, MEMBER, GROUP, 2).is_err(),
+            "清理移除待办失败时整个 ACK 必须返回 Err"
+        );
+        assert_eq!(
+            super::group_state_ack_state(&owner, MEMBER)
+                .unwrap()
+                .confirmed
+                .get(GROUP),
+            None,
+            "confirmed 水位不得先于待办清理提交"
+        );
+        assert!(super::pending_removal_state_groups(&owner, MEMBER)
+            .unwrap()
+            .contains(&GROUP.to_string()), "移除待办必须回滚保留");
+
+        owner.execute_batch("DROP TRIGGER fail_ack_clear").unwrap();
+        assert_eq!(
+            super::acknowledge_group_state_delivery(&owner, MEMBER, GROUP, 2).unwrap(),
+            super::GroupStateAckOutcome::Accepted {
+                confirmed: 2,
+                cleared_pending: false,
+                cleared_removal: true,
+            },
+            "同一 ACK 重试必须能修复残留并成功收尾"
+        );
+        let tracking = super::group_state_ack_state(&owner, MEMBER).unwrap();
+        assert_eq!(tracking.confirmed.get(GROUP), Some(&2));
+        assert!(super::pending_removal_state_groups(&owner, MEMBER)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            super::acknowledge_group_state_delivery(&owner, MEMBER, GROUP, 2).unwrap(),
+            super::GroupStateAckOutcome::Ignored("stale_or_duplicate"),
+            "清理成功后重复 ACK 必须幂等忽略"
+        );
+        drop(owner);
+        remove_removal_db_files(&path);
     }
 }
