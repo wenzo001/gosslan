@@ -7479,6 +7479,7 @@ async function sendMemberLeftAs(peerLabel, targets, gid, fromLabel, proof) {
       };
       const timer = setTimeout(() => finish("timeout waiting peer hello"), 20_000);
       let buffer = Buffer.alloc(0);
+      let pendingFrame = null;
       socket.setNoDelay(true);
       socket.on("connect", () => {
         res.connected = true;
@@ -7496,8 +7497,7 @@ async function sendMemberLeftAs(peerLabel, targets, gid, fromLabel, proof) {
         }));
         const frame = { type: "group_member_left", group_id: gid, from };
         if (proof) frame.proof = proof;
-        socket.write(encodeFrame24(frame));
-        res.types.push("group_member_left");
+        pendingFrame = encodeFrame24(frame);
       });
       socket.on("data", (chunk) => {
         buffer = Buffer.concat([buffer, chunk]);
@@ -7513,6 +7513,13 @@ async function sendMemberLeftAs(peerLabel, targets, gid, fromLabel, proof) {
           if (!res.types.includes(type)) res.types.push(type);
           if (type === "hello" && !res.helloSeen) {
             res.helloSeen = true;
+            // 真实对端只有完成 Hello 才会为这条连接建立 peer 路由；此前把 proof 紧贴
+            // Hello 发出，在已有旧链路/重连窗口下可能被对端丢弃。收到 Hello 回包后再发。
+            if (pendingFrame) {
+              socket.write(pendingFrame);
+              res.types.push("group_member_left");
+              pendingFrame = null;
+            }
             finish();
           }
         }
