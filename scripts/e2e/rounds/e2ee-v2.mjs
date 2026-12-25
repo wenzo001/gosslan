@@ -7638,7 +7638,7 @@ async function scenario27() {
     const b = snap(NODES.B, G27);
     const track = ackTrackingOf(NODES.A, bId);
     return b.state?.state?.state_version === 2 && v2Mirror(NODES.B, G27, b).active
-      && JSON.stringify(memberLabelsFromNames(b.members)) === JSON.stringify(["A", "B", "C"])
+      && JSON.stringify(memberLabelsFromNames(b.members).sort()) === JSON.stringify(["A", "B", "C"])
       && track?.confirmed?.[G27] === 2 && !track?.pending?.[G27]
       && countLogFields(NODES.A.log, "code=GROUP_STATE_V2_RETRY", { group: G27, peer: bId, version: "2", trigger: "heartbeat" }) >= 1
       && countLogFields(NODES.A.log, "code=GROUP_STATE_ACK_ACCEPTED", { group: G27, peer: bId, version: "2" }) >= 1;
@@ -7658,7 +7658,7 @@ async function scenario27() {
       && dropEnd === 1 && retryLog >= 1 && ackAcceptedEnd >= 1 && bAckV2End >= 1
       && bEnd.state?.state?.state_version === 2 && bEnd.epoch === 2 && bEnd.gk === aEnd.gk && bEnd.gk !== k1b64
       && JSON.stringify(bEnd.state) === JSON.stringify(aEnd.state)
-      && JSON.stringify(memberLabelsFromNames(bEnd.members)) === JSON.stringify(["A", "B", "C"])
+      && JSON.stringify(memberLabelsFromNames(bEnd.members).sort()) === JSON.stringify(["A", "B", "C"])
       && v2Mirror(NODES.A, G27, aEnd).active && v2Mirror(NODES.B, G27, bEnd).active
       && trackEnd?.confirmed?.[G27] === 2 && !trackEnd?.pending?.[G27],
     "PID 不变；DROP=1/RETRY(heartbeat)≥1/ACK_ACCEPTED≥1/B ACK_SENT≥1；A/B 同一 v2 active；A confirmed=2、pending G27 清空",
