@@ -216,6 +216,16 @@ pub fn remove_group_member(conn: &Connection, group_id: &str, device_id: &str) -
 }
 
 fn cancel_departed_file_recipients(conn: &Connection, group_id: &str) -> Result<()> {
+    let mut revoked = conn.prepare(
+        "SELECT transfer_id FROM group_files f WHERE group_id=?1 AND status IN ('sending','pending')
+         AND NOT EXISTS (SELECT 1 FROM group_members m WHERE m.group_id=f.group_id AND m.device_id=f.sender_id)",
+    )?;
+    let ids = revoked.query_map([group_id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>>>()?;
+    for id in ids {
+        cancel_group_file_recipients(conn, &id)?;
+        mark_group_file_cancelled(conn, &id)?;
+        delete_setting(conn, &format!("gfk:{id}"))?;
+    }
     let mut stmt = conn.prepare(
         "SELECT r.transfer_id, r.recipient_id FROM group_files f
          JOIN group_file_recipients r ON r.transfer_id=f.transfer_id
@@ -857,22 +867,16 @@ pub fn apply_group_key_snapshot(
     // 失败重试都不回退 legacy）；只有从未接受签名状态的真 legacy 群才允许旧群主快照改名。
     // 注意 `upsert_group_in_tx` 对 owner 也会写 name（`groups.creator = excluded.creator`），
     // 所以必须在 upsert 之前就决定要写入的群名，不能只在后面跳过 `rename_group_in_tx`。
-    let allow_legacy_name = legacy_group_rename_allowed(authority_owner.is_some());
-    let snapshot_name = if allow_legacy_name {
-        display_name
-    } else {
-        known
-            .as_ref()
-            .map(|group| group.name.as_str())
-            .unwrap_or(display_name)
-    };
-    upsert_group_in_tx(&tx, group_id, snapshot_name, sender_id, members)?;
-    replace_group_members_in_tx(&tx, group_id, members)?;
-    if is_owner {
-        replace_group_admins_in_tx(&tx, group_id, admins)?;
-    }
-    if got_group_name && is_owner && allow_legacy_name {
-        rename_group_in_tx(&tx, group_id, display_name)?;
+    // Grants carry a key epoch, but no signed roster version.
+    if legacy_group_rename_allowed(authority_owner.is_some()) {
+        upsert_group_in_tx(&tx, group_id, display_name, sender_id, members)?;
+        replace_group_members_in_tx(&tx, group_id, members)?;
+        if is_owner {
+            replace_group_admins_in_tx(&tx, group_id, admins)?;
+            if got_group_name {
+                rename_group_in_tx(&tx, group_id, display_name)?;
+            }
+        }
     }
     if let Some(key_b64) = group_key_b64 {
         install_group_key_in_tx(&tx, group_id, key_b64)?;

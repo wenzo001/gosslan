@@ -404,7 +404,14 @@ enum PageAttempt {
     DbFailure(String),
 }
 
-/// 跑一趟这一群的群历史同步。
+/// Completion is observable only after the database write succeeds.
+fn history_commit_result(result: rusqlite::Result<()>, synced: i64) -> Result<(), SyncOutcome> {
+    result.map_err(|e| SyncOutcome::Incomplete {
+        synced,
+        reason: format!("history completion write failed: {e}"),
+    })
+}
+
 pub async fn run_group_history_sync(state: &Arc<AppState>, group_id: &str) -> SyncOutcome {
     let (group_name, members) = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -531,6 +538,7 @@ pub async fn run_group_history_sync(state: &Arc<AppState>, group_id: &str) -> Sy
                 next_id,
                 total,
             } => {
+                state.logger.info("group", format!("code=GROUP_HISTORY_PAGE group={group_id} source={source} page={pages} cursor={after_seq}/{after_id} next={next_seq}/{next_id} inserted={inserted} identity_rejected={identity_rejected} more={has_more}"));
                 synced += inserted as i64;
                 total_declared = total.max(total_declared);
                 emit_progress(
@@ -753,13 +761,21 @@ pub async fn run_group_history_sync(state: &Arc<AppState>, group_id: &str) -> Sy
             total_declared,
         )
     };
-    if let Err(e) = marked {
-        // 收口了但标记写不上 ⇒ 下次还会再跑一趟（落库幂等，不会写重行）。
-        // 这不是故障，但必须看得见 —— 否则"我到底同步过没有"只剩界面读数能猜（INV-P26）。
+    if let Err(outcome) = history_commit_result(marked, synced) {
         state.logger.error(
             "group",
-            format!("群历史同步完成但标记写失败 group={group_id}：{e} —— 下次会再跑一趟（幂等）"),
+            format!("code=GROUP_HISTORY_DONE_WRITE_FAILED group={group_id} outcome={outcome:?}"),
         );
+        emit_progress(
+            state,
+            group_id,
+            &source,
+            synced,
+            total_declared,
+            "failed",
+            Some("history completion write failed"),
+        );
+        return outcome;
     }
     emit_progress(
         state,
@@ -1147,6 +1163,8 @@ pub fn spawn_sync(state: &Arc<AppState>, group_id: &str) -> bool {
             state: st.clone(),
             group_id: gid.clone(),
         };
+        st.logger
+            .info("group", format!("code=GROUP_HISTORY_START group={gid}"));
         let outcome = run_group_history_sync(&st, &gid).await;
         st.logger.info(
             "group",
@@ -1316,8 +1334,8 @@ async fn catch_up_with_peer(state: &Arc<AppState>, peer: &str) {
     if !peer_supports_group_history(state, peer) {
         return; // 老端：一个字节都不发（与候选筛选同一条闸）
     }
-    // 只问"我们共有、且我已经不再欠历史"的群：pending 的群清扫器本来就会补，
-    // 在飞的那一趟自己正在问同样的事。
+    // Resume persisted work on the first eligible Hello. A restart resets the sweep timer.
+    // spawn_sync only reserves the active slot and schedules the future; it never awaits here.
     let candidates: Vec<(String, crate::db::GroupHistorySummary)> = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
@@ -1331,16 +1349,23 @@ async fn catch_up_with_peer(state: &Arc<AppState>, peer: &str) {
             if !g.members.iter().any(|m| m == &state.device_id) {
                 continue;
             }
-            let status = db::read_group_history_state(&dbc, &g.id).map(|s| s.status);
-            if should_sync_group(status.as_deref()) {
-                continue;
-            }
             if state
                 .group_history_active
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&g.id)
             {
+                continue;
+            }
+            let status = db::read_group_history_state(&dbc, &g.id).map(|s| s.status);
+            if should_sync_group(status.as_deref()) {
+                spawn_sync(state, &g.id);
+                continue;
+            }
+            if matches!(
+                status.as_deref(),
+                Some(db::GROUP_HISTORY_STATUS_STOPPED | db::GROUP_HISTORY_STATUS_GAP)
+            ) {
                 continue;
             }
             match db::group_history_summary(&dbc, &g.id) {
@@ -1365,6 +1390,40 @@ async fn catch_up_with_peer(state: &Arc<AppState>, peer: &str) {
             continue;
         };
         if peer_is_ahead(mine, &reply) {
+            // Another peer may have filled the gap during the probe.
+            {
+                let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                let status = db::read_group_history_state(&dbc, &group_id);
+                if status.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.status.as_str(),
+                        db::GROUP_HISTORY_STATUS_STOPPED | db::GROUP_HISTORY_STATUS_GAP
+                    )
+                }) || !matches!(db::group_history_summary(&dbc, &group_id), Ok(current) if peer_is_ahead(current, &reply))
+                    || state
+                        .group_history_active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&group_id)
+                {
+                    continue;
+                }
+                if let Err(e) = db::write_group_history_state(
+                    &dbc,
+                    &group_id,
+                    db::GROUP_HISTORY_STATUS_PENDING,
+                    "",
+                    0,
+                    0,
+                ) {
+                    state.logger.error(
+                        "group",
+                        format!("code=GROUP_HISTORY_PENDING_WRITE_FAILED group={group_id} err={e}"),
+                    );
+                    continue;
+                }
+                spawn_sync(state, &group_id);
+            }
             state.logger.info(
                 "group",
                 format!(
@@ -1373,8 +1432,6 @@ async fn catch_up_with_peer(state: &Arc<AppState>, peer: &str) {
                     mine.total, mine.newest_seq, reply.total, reply.newest_seq
                 ),
             );
-            mark_history_pending(state, &group_id);
-            spawn_sync(state, &group_id);
         }
     }
 }
@@ -1797,6 +1854,59 @@ mod group_history_engine_tests {
 
     /// 只有明确写过的 `pending` 才跑（老群不许被这轮扫到）。
     #[test]
+    fn history_completion_write_failure_keeps_pending_and_can_retry() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);")
+            .unwrap();
+        db::write_group_history_state(&conn, "g", db::GROUP_HISTORY_STATUS_PENDING, "", 0, 0)
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER disk BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT,'disk'); END;",
+        )
+        .unwrap();
+        let finish = || {
+            history_commit_result(
+                db::write_group_history_state(&conn, "g", db::GROUP_HISTORY_STATUS_DONE, "a", 2, 2),
+                2,
+            )
+        };
+        assert!(matches!(
+            finish(),
+            Err(SyncOutcome::Incomplete { synced: 2, .. })
+        ));
+        assert!(should_sync_group(Some(
+            &db::read_group_history_state(&conn, "g").unwrap().status
+        )));
+        conn.execute_batch("DROP TRIGGER disk").unwrap();
+        assert!(finish().is_ok());
+        assert_eq!(
+            db::read_group_history_state(&conn, "g").unwrap().status,
+            "done"
+        );
+    }
+
+    #[test]
+    fn reconnect_resumes_pending_without_overwriting_stops_or_gaps() {
+        let src = include_str!("group_history.rs");
+        let body = src
+            .split_once("async fn catch_up_with_peer(")
+            .unwrap()
+            .1
+            .split_once("pub fn decide_manual_sync(")
+            .unwrap()
+            .0;
+        let pending = body
+            .split_once("if should_sync_group(status.as_deref()) {")
+            .unwrap()
+            .1
+            .split_once("continue;")
+            .unwrap()
+            .0;
+        assert!(pending.contains("spawn_sync(state, &g.id)"));
+        assert!(body.contains("GROUP_HISTORY_STATUS_STOPPED | db::GROUP_HISTORY_STATUS_GAP"));
+    }
+
+    #[test]
     fn only_an_explicit_pending_marker_starts_a_run() {
         assert!(should_sync_group(Some(db::GROUP_HISTORY_STATUS_PENDING)));
         assert!(!should_sync_group(Some(db::GROUP_HISTORY_STATUS_DONE)));
@@ -2177,6 +2287,11 @@ mod group_history_engine_tests {
         let mark = body
             .find("db::GROUP_HISTORY_STATUS_DONE,")
             .expect("写完成标记那一句必须还在");
+        let failure = body[mark..]
+            .find("ifletErr(outcome)=history_commit_result(marked,synced)")
+            .unwrap();
+        let exit = body[mark..].find("returnoutcome;").unwrap();
+        assert!(failure < exit && exit < body[mark..].find("SyncOutcome::Completed").unwrap());
         let last_incomplete = body
             .rfind("returnSyncOutcome::Incomplete")
             .expect("至少要有一条『没跑完』的出口");

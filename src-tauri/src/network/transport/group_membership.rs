@@ -153,6 +153,7 @@ async fn handle_group_member_removed(
     if !changed {
         return; // 幂等：已经不在成员表里就不重复插系统消息
     }
+    stop_departed_peer_files(state, &group_id, &to);
     let name = resolve_nickname(state, &to);
     insert_group_system_message(state, &group_id, &group_member_removed_text(state, &name));
     let _ = state.app.emit("groups-updated", &group_id);
@@ -465,8 +466,10 @@ async fn handle_group_member_left(
             format!("code=GROUP_DEPARTED_RECORDED group={group_id} member={from} reason=voluntary_leave"),
         );
     }
+    stop_departed_peer_files(state, &group_id, &from);
     let name = resolve_nickname(state, &from);
-    insert_group_system_message(state, &group_id, &group_member_left_text(state, &name));
+    insert_group_system_message_with_id(state, &group_id,
+        &departure_notice_id(state, &group_id, &from), &group_member_left_text(state, &name));
     let _ = state.app.emit("groups-updated", &group_id);
     if let Some((remaining, key)) = outcome.rotation {
         crate::commands::resend_group_key_to(state, &group_id, &remaining, key).await;

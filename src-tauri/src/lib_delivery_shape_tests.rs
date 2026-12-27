@@ -1860,7 +1860,7 @@ fn group_state_v2_receiver_binds_sender_accepts_only_through_store_and_emits_aft
     // 待重放撤回（`replay_pending_recalls_for_group`）。持锁块内不得出现 await。
     assert!(arm[accept_at..emit_at].contains("state.group_keys"));
     let store = rust_fn_body(all_db_src(), "pub(crate) fn apply_direct_group_state_v2(");
-    assert!(store.find("accept_group_state_v2(conn, candidate, transfers, key, forwarder.is_some())?").unwrap()
+    assert!(store.find("accept_group_state_v2(conn, candidate, transfers, key, forwarder.is_some(), me)?").unwrap()
         < store.find("installed(raw)").unwrap());
     let match_at = arm
         .find("match accepted {")
@@ -2018,9 +2018,10 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
     );
     for (anchor, at, expected) in [
         ("insert_group_owner_changed_notice(", insert_at, 1usize),
-        // 唯一剩下的一处裸 `insert_group_system_message(` 是签名移除提示；群主提示
+        // 签名移除提示也必须使用确定性事件 ID；群主提示
         // 必须全部走带确定性事件 id 的入口，不得再退回随机 sys-<uuid>。
-        ("insert_group_system_message(", insert_at + 1, 1),
+        ("insert_group_system_message_with_id(", insert_at + 1, 1),
+        ("insert_group_system_message(", insert_at + 1, 0),
         ("replay_pending_recalls_for_group(", replay_at, 1),
         (emit_anchor, emit_at, 1),
     ] {
@@ -2084,8 +2085,8 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
         .find("group_member_removed_text(")
         .expect("被签名状态移除的成员必须补一条「已被移出群聊」系统提示");
     let removed_insert_at = flat[..removed_text_at]
-        .rfind("insert_group_system_message(")
-        .expect("被移出提示必须经 insert_group_system_message 插入");
+        .rfind("insert_group_system_message_with_id(")
+        .expect("被移出提示必须使用确定的事件 ID");
     assert!(
         replay_at < removed_members_at
             && removed_members_at < removed_insert_at
@@ -2097,6 +2098,7 @@ fn signed_group_state_v2_transfer_restores_creator_notice_and_recall_replay() {
     assert!(
         removed_notice_call.contains("prior.as_ref().map(|g|g.members.as_slice())")
             && removed_notice_call.contains("&envelope.state.members")
+            && removed_notice_call.contains("departure_notice_id(state,&envelope.state.group_id,&removed)")
             && removed_notice_call.contains("resolve_nickname(state,&removed)"),
         "移除成员列表必须来自接受前读到的旧群名册与新签名名册；文案用 group_member_removed_text + resolve_nickname"
     );
@@ -2331,7 +2333,7 @@ fn forwarded_group_state_is_non_signing_member_bound_and_anchor_gated() {
         "state.members.iter().any(|m|m==peer)",
         "a.device_id==peer&&a.ed25519_pubkey==peer_key&&a.version==crate::e2ee_v2::MEMBER_V2_VERSION",
         "returnErr(\"forwarder is not a current member bound to the signed state\".into())",
-        "accept_group_state_v2(conn,candidate,transfers,key,forwarder.is_some())?",
+        "accept_group_state_v2(conn,candidate,transfers,key,forwarder.is_some(),me)?",
     ] {
         assert!(
             store_flat.contains(&code_flat(required)),
@@ -2342,7 +2344,7 @@ fn forwarded_group_state_is_non_signing_member_bound_and_anchor_gated() {
         .find("ifletSome((peer,peer_key))=forwarder{")
         .unwrap();
     let accept_call_at = store_flat
-        .find("accept_group_state_v2(conn,candidate,transfers,key,forwarder.is_some())?")
+        .find("accept_group_state_v2(conn,candidate,transfers,key,forwarder.is_some(),me)?")
         .unwrap();
     assert!(
         forward_check_at < accept_call_at,
@@ -2485,10 +2487,13 @@ fn signed_group_state_v2_removal_path_is_wired_lock_safe_and_retried_on_hello() 
         lock_at < removal_at && removal_at < removal_match_at,
         "移除调用必须包在 DB 锁块内，并在锁外 match 结果"
     );
-    let block_end = flat[lock_at..]
-        .find("};")
-        .map(|i| lock_at + i)
+    // The inner file-list match also ends in "};". Anchor the actual lock return.
+    let block_end = flat[removal_at..]
+        .find("(removal,already_applied,files)};")
+        .map(|i| removal_at + i)
         .expect("移除 DB 锁块缺少结束");
+    assert!(flat[lock_at..removal_at].contains("db::list_group_files(&dbc,"));
+    assert!(flat[removal_match_at..emit_at].contains("stop_revoked_group_files(state,&files,&state.device_id)"));
     assert!(
         block_end < removal_match_at,
         "移除 DB 锁块必须在 match removal / 发事件之前结束 ⇒ 锁不得跨 await/emit"
@@ -2700,7 +2705,9 @@ fn signed_group_state_v2_removal_path_is_wired_lock_safe_and_retried_on_hello() 
         mark_before_send < sent_at,
         "pending 写入必须早于 try_send（mark {mark_before_send} / send {sent_at}）"
     );
-    for reason in ["reason=rejoined", "reason=not_issuer", "reason=group_missing"] {
+    let deferred = publish_flat.split("ifenvelope.issuer!=state.device_id{").nth(1).unwrap().split("returnfalse;").next().unwrap();
+    assert!(deferred.contains("reason=not_issuer") && !deferred.contains("clear_removal_pending("));
+    for reason in ["reason=rejoined", "reason=group_missing"] {
         let at = publish_flat
             .find(reason)
             .unwrap_or_else(|| panic!("确认失效分支 `{reason}` 不见了"));

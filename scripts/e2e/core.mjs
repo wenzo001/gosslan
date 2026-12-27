@@ -728,7 +728,10 @@ export function launch(inst, extraEnv = {}) {
   const out = fs.openSync(path.join(RUN_DIR, `instance-${inst.label}.stdout.log`), "a");
   let p;
   try {
-    p = spawn(BIN, [], {
+    const binary = inst.label === "B" && process.env.GOSSLAN_E2E_LEGACY_B_BIN
+      ? process.env.GOSSLAN_E2E_LEGACY_B_BIN : BIN;
+    if (binary !== BIN) console.log(`[compat] B binary=${binary}`);
+    p = spawn(binary, [], {
       env: { ...process.env, GOSSLAN_INSTANCE: String(inst.n), GOSSLAN_AUTOSTART: "1", ...extraEnv },
       stdio: ["ignore", out, out],
       detached: false,

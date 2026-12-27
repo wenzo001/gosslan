@@ -1688,6 +1688,7 @@ mod tests {
             }],
             clock: 1_700_000_000_000,
                     invite_batches: Default::default(),
+                    removals: Default::default(),
         };
         let envelope = sign_group_state(&owner, "owner-dev", state);
         assert!(verify_group_state_envelope(&envelope));
@@ -1755,6 +1756,7 @@ mod tests {
             key_wraps: vec![],
             clock: 0,
                     invite_batches: Default::default(),
+                    removals: Default::default(),
         };
         let envelope = sign_group_state(&owner, "owner-dev", state);
         let wire = serde_json::to_vec(&Message::GroupStateV2 {

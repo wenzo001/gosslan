@@ -772,10 +772,12 @@ pub async fn group_remove_member(
         let _ = try_send(s, m, &removed_msg).await;
     }
     // ③ 群主自己也要看到这条系统消息（别人靠 ② 各自插入）
+    crate::network::transport::stop_departed_peer_files(s, &group_id, &device_id);
     let name = resolve_nickname(s, &device_id);
-    crate::network::transport::insert_group_system_message(
+    crate::network::transport::insert_group_system_message_with_id(
         s,
         &group_id,
+        &crate::network::transport::departure_notice_id(s, &group_id, &device_id),
         &crate::network::transport::group_member_removed_text(s, &name),
     );
     let _ = s.app.emit("groups-updated", &group_id);
@@ -1058,7 +1060,7 @@ pub async fn group_remove_admin(
 pub async fn leave_group(state: State<'_, Arc<AppState>>, group_id: String) -> Result<(), String> {
     let s = state.inner();
     // 先提交退出记录再通知；网络不可用时，本机退出仍立即生效。
-    let (group, leave_proof) = {
+    let (group, leave_proof, files) = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let group = db::get_group_checked(&dbc, &group_id).map_err(|e| e.to_string())?.ok_or_else(|| {
             crate::error_codes::coded(crate::error_codes::GROUP_NOT_FOUND, "群不存在")
@@ -1104,10 +1106,12 @@ pub async fn leave_group(state: State<'_, Arc<AppState>>, group_id: String) -> R
                 None
             }
         };
+        let files = db::list_group_files(&dbc, &group_id).map_err(|e| e.to_string())?;
         db::delete_group(&dbc, &group_id).map_err(|e| e.to_string())?;
         s.group_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&group_id);
-        (group, leave_proof)
+        (group, leave_proof, files)
     };
+    crate::network::transport::stop_revoked_group_files(s, &files, &s.device_id);
     for m in &group.members {
         if m != &s.device_id {
             let msg = Message::GroupMemberLeft {

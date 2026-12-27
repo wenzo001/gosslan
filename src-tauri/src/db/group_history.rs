@@ -895,6 +895,7 @@ mod group_history_db_tests {
                     key_wraps: vec![],
                     clock: 1,
                                     invite_batches: Default::default(),
+                                    removals: Default::default(),
                 },
             )
         };

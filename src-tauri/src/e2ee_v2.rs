@@ -70,6 +70,9 @@ pub struct GroupStateV2 {
     /// 为空映射，且空映射不参与序列化 ⇒ 旧状态字节与签名保持兼容（校验方回退本地账本）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub invite_batches: BTreeMap<String, u64>,
+    /// Outstanding removal notices, bound to (invitation batch, first exclusion version).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removals: BTreeMap<String, (u64, u64)>,
 }
 
 /// 带签发者身份与签名的群状态封套；`sig` 覆盖 `issuer`、`issuer_ed25519` 与 `state`。
@@ -396,6 +399,15 @@ pub fn validate_group_state_v2(env: &GroupStateEnvelopeV2) -> Result<(), &'stati
         }
     }
     // 邀请批次只允许指向当前成员；值由群主填写，这里不限制其大小（只要求键合法）。
+    for (peer, (_, version)) in &state.removals {
+        if peer.is_empty()
+            || members.contains(peer.as_str())
+            || *version == 0
+            || *version > state.state_version
+        {
+            return Err("invalid removal notice");
+        }
+    }
     for member in state.invite_batches.keys() {
         if !members.contains(member.as_str()) {
             return Err("invite batch is for a non-member");
@@ -578,6 +590,7 @@ pub fn build_owner_group_state_v2(
         key_wraps: Vec::new(),
         clock,
         invite_batches: batches,
+        removals: Default::default(),
     };
     let envelope = sign_group_state(identity, issuer, state);
     validate_group_state_v2(&envelope)?;
@@ -637,6 +650,7 @@ mod tests {
                 ],
                 clock: 1_700_000_000_000,
                 invite_batches: BTreeMap::new(),
+                removals: Default::default(),
             }
         }
 

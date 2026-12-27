@@ -503,9 +503,11 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                         &envelope.state.members,
                     );
                     for removed in removed_members {
-                        insert_group_system_message(
+                        stop_departed_peer_files(state, &envelope.state.group_id, &removed);
+                        insert_group_system_message_with_id(
                             state,
                             &envelope.state.group_id,
+                            &departure_notice_id(state, &envelope.state.group_id, &removed),
                             &group_member_removed_text(
                                 state,
                                 &resolve_nickname(state, &removed),
@@ -527,8 +529,15 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                         .any(|m| m == &state.device_id);
                     // 移除通知只接受群主本人直连：转发路径只服务仍在名册中的当前成员。
                     if removing_self && forwarder.is_none() {
-                        let (removal, already_applied) = {
+                        let (removal, already_applied, files) = {
                             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                            let files = match db::list_group_files(&dbc, &envelope.state.group_id) {
+                                Ok(files) => files,
+                                Err(e) => {
+                                    state.logger.warn("group_file", format!("code=GROUP_FILE_REVOKE_READ_FAILED group={} err={e}", envelope.state.group_id));
+                                    return;
+                                }
+                            };
                             let removal = db::apply_direct_group_state_v2_removal(
                                 &dbc,
                                 &envelope,
@@ -542,7 +551,7 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                                     &state.device_id,
                                 )
                                 .unwrap_or(false);
-                            (removal, already_applied)
+                            (removal, already_applied, files)
                         };
                         match removal {
                             Ok(true) => {
@@ -551,6 +560,7 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&envelope.state.group_id);
+                                stop_revoked_group_files(state, &files, &state.device_id);
                                 emit_signed_self_removal(state, &envelope.state.group_id);
                                 ack_version = Some(envelope.state.state_version);
                             }

@@ -43,7 +43,7 @@ import {
   BOOT_LINE, bootPhase, bootReady, countLog, countLogFields, readLogLines, readLogTail,
 } from "../../e2e-logtail.mjs";
 import {
-  buildOwnerGroupState, readNodeCrypto, signMemberAttestation, verifyGroupStateEnvelope,
+  offerTestSession, buildOwnerGroupState, readNodeCrypto, signMemberAttestation, verifyGroupStateEnvelope,
   selfCheckV2Fixtures, signGroupMemberLeave, leaveProofSigningBytes, unwrapGroupKey, verifyMemberAttestation,
 } from "../e2ee-v2-fixtures.mjs";
 
@@ -6898,80 +6898,7 @@ function historyState26(inst, gid) {
 }
 
 async function leaveAsC26(targets, gid, proof) {
-  const c = ctx.crypto.C;
-  const results = [];
-  const sockets = [];
-  for (const label of targets) {
-    const inst = NODES[label];
-    const res = { label, connected: false, helloSeen: false, types: [], error: null };
-    results.push(res);
-    await new Promise((resolve) => {
-      const socket = net.connect({ host: "127.0.0.1", port: inst.port });
-      sockets.push(socket);
-      let settled = false;
-      const finish = (why) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (why && !res.error) res.error = why;
-        resolve();
-      };
-      const timer = setTimeout(() => finish("timeout waiting peer hello"), 20_000);
-      let buffer = Buffer.alloc(0);
-      socket.setNoDelay(true);
-      socket.on("connect", () => {
-        res.connected = true;
-        const nonce = randomBytes(32).toString("base64");
-        const signing = Buffer.from(JSON.stringify([
-          "gosslan-hello-v1", c.deviceId, 0, nonce, c.x25519Pub, c.ed25519Pub,
-        ]), "utf8");
-        const sig = sign(null, signing, c.edPriv).toString("base64");
-        socket.write(encodeFrame24({
-          type: "hello", device_id: c.deviceId, nickname: "C", avatar: null,
-          device_type: "desktop", content_features: 0, protocol_version: 2,
-          app_version: "e2e-leave-peer-c", tcp_port: 0,
-          x25519_pubkey: c.x25519Pub, ed25519_pubkey: c.ed25519Pub,
-          conv_clock: 0, nonce, sig, v2_attestation: ctx.atts.C,
-        }));
-        // 同一连接、有序字节流：紧接已认证 Hello 之后发真实 group_member_left 控制帧。
-        // 帧里带 C 本人在退群时签发的原始证明（证明由 C 的真实私钥签，B/D/A 侧真实验签）。
-        socket.write(encodeFrame24({ type: "group_member_left", group_id: gid, from: c.deviceId, proof }));
-        res.types.push("group_member_left");
-      });
-      socket.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        for (;;) {
-          if (buffer.length < 4) return;
-          const len = buffer.readUInt32BE(0);
-          if (len > 70 * 1024 * 1024) { res.error = `frame too large ${len}`; finish(); return; }
-          if (buffer.length < 4 + len) return;
-          const payload = buffer.subarray(4, 4 + len);
-          buffer = buffer.subarray(4 + len);
-          let type = "<invalid>";
-          try { type = JSON.parse(payload.toString("utf8"))?.type ?? "<no-type>"; } catch { /* 坏帧只记录 */ }
-          if (!res.types.includes(type)) res.types.push(type);
-          if (type === "hello" && !res.helloSeen) {
-            res.helloSeen = true;
-            // 连接保持到真实 handler 把退群帧处理完（调用方等 DB 后再 close），避免 RST。
-            finish();
-          }
-        }
-      });
-      socket.on("error", (e) => { res.error = String(e?.message ?? e); finish(); });
-    });
-  }
-  return {
-    results,
-    close() { for (const s of sockets) { try { s.destroy(); } catch { /* 已断 */ } } },
-    // 复用同一条已认证链路再发一帧（避免同一真实身份重复入站被既有链路挡下）。
-    send(nextFrom, nextProof) {
-      for (const s of sockets) {
-        const frame = { type: "group_member_left", group_id: gid, from: nextFrom };
-        if (nextProof) frame.proof = nextProof;
-        s.write(encodeFrame24(frame));
-      }
-    },
-  };
+  return sendMemberLeftAs("C", targets, gid, "C", proof);
 }
 
 async function scenario26() {
@@ -7288,8 +7215,26 @@ async function scenario26() {
     gid: G26, env2: env4, oldKeyRaw: k2Raw, newKeyRaw: k3Raw, removedLabel: "D", epoch: 3,
   });
   await setSetting(NODES.C, `ghsync:group:${G26}`, JSON.stringify({ status: "pending", source: "", synced: 0, total: 0, updated_at: nowMs() }));
-  for (const l of ["A", "B", "C"]) launch(NODES[l]);
-  for (const l of ["A", "B", "C"]) await bootWait(NODES[l], "26 前成员同步 ");
+  const order26 = process.env.GOSSLAN_HISTORY_BOOT_ORDER ?? "ABC";
+  if ([...order26].sort().join("") !== "ABC") throw new Error("invalid history boot order");
+  const historyTrace = path.join(RUN_DIR, "history-26.jsonl");
+  let lastTrace = "";
+  function trace26() {
+    const c = snap(NODES.C, G26);
+    const sync = historyState26(NODES.C, G26);
+    const sample = JSON.stringify({
+      order26, m28: rowsOf(NODES.C, m28.msgId).length, m29: rowsOf(NODES.C, m29.msgId).length,
+      status: sync?.status, source: ctx.labelByRuntime[sync?.source], synced: sync?.synced, total: sync?.total,
+      version: c.state?.state?.state_version, epoch: c.epoch, members: memberLabelsFromNames(c.members),
+    });
+    if (sample !== lastTrace) {
+      fs.appendFileSync(historyTrace, JSON.stringify({ at: nowMs(), ...JSON.parse(sample) }) + "\n");
+      lastTrace = sample;
+    }
+  }
+  for (const l of order26) launch(NODES[l]);
+  for (const l of order26) await bootWait(NODES[l], "26 前成员同步 ");
+  trace26();
   await waitFor(() => ["A", "B", "C"].every((l) => {
     const s = snap(NODES[l], G26);
     return memberLabelsFromNames(s.members).sort().join(",") === "A,B,C"
@@ -7297,12 +7242,21 @@ async function scenario26() {
       && s.state?.state?.state_version === 4 && s.epoch === 3 && s.gk === k3b64
       && v2Mirror(NODES[l], G26, s).active;
   }), 120_000, "26 移除 D + 轮换 K2→K3：A/B/C 收敛 v4/ABC/epoch3/K3/active");
-  await waitFor(() => {
-    const st = historyState26(NODES.C, G26);
-    return st?.status === "done"
-      && rowsOf(NODES.C, m28.msgId).length === 1
-      && rowsOf(NODES.C, m29.msgId).length === 1;
-  }, 180_000, "26 C 经真实群历史同步取回前成员 D 的 m28/m29 且 sync=done");
+  try {
+    await waitFor(() => {
+      trace26();
+      const st = historyState26(NODES.C, G26);
+      return st?.status === "done"
+        && rowsOf(NODES.C, m28.msgId).length === 1
+        && rowsOf(NODES.C, m29.msgId).length === 1;
+    }, 180_000, "26 C 经真实群历史同步取回前成员 D 的 m28/m29 且 sync=done");
+  } finally {
+    for (const line of allLogLines(NODES.C)) {
+      if (!line.includes(G26) || !line.includes("GROUP_HISTORY_")) continue;
+      const fields = line.match(/(?:code=GROUP_HISTORY_\w+|(?:source|page|cursor|next|inserted|identity_rejected|more|synced|rejected)=[\w/-]+)/g);
+      if (fields) fs.appendFileSync(historyTrace, JSON.stringify({ at: line.match(/\d{2}:\d{2}:\d{2}(?:\.\d+)?/)?.[0], fields }) + "\n");
+    }
+  }
   await sleep(1200);
   const cAfterSync = snap(NODES.C, G26);
   const cHist1 = historyState26(NODES.C, G26);
@@ -7399,152 +7353,80 @@ async function scenario26() {
 //      B 提交并回 ACK → A confirmed=2、pending 清除；日志有 RETRY(trigger=heartbeat) 与
 //      ACK_ACCEPTED；PID 不变、DROP 仅一次（证明确实是心跳复送而非重连 Hello 顶掉）。
 async function leaveAsMember27(label, targets, gid, proof) {
-  const c = ctx.crypto[label];
-  const results = [];
-  const sockets = [];
-  for (const target of targets) {
-    const inst = NODES[target];
-    const res = { label: target, connected: false, helloSeen: false, types: [], error: null };
-    results.push(res);
-    await new Promise((resolve) => {
-      const socket = net.connect({ host: "127.0.0.1", port: inst.port });
-      sockets.push(socket);
-      let settled = false;
-      const finish = (why) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (why && !res.error) res.error = why;
-        resolve();
-      };
-      const timer = setTimeout(() => finish("timeout waiting peer hello"), 20_000);
-      let buffer = Buffer.alloc(0);
-      socket.setNoDelay(true);
-      socket.on("connect", () => {
-        res.connected = true;
-        const nonce = randomBytes(32).toString("base64");
-        const signing = Buffer.from(JSON.stringify([
-          "gosslan-hello-v1", c.deviceId, 0, nonce, c.x25519Pub, c.ed25519Pub,
-        ]), "utf8");
-        const sig = sign(null, signing, c.edPriv).toString("base64");
-        socket.write(encodeFrame24({
-          type: "hello", device_id: c.deviceId, nickname: label, avatar: null,
-          device_type: "desktop", content_features: 0, protocol_version: 2,
-          app_version: "e2e-leave-peer-27", tcp_port: 0,
-          x25519_pubkey: c.x25519Pub, ed25519_pubkey: c.ed25519Pub,
-          conv_clock: 0, nonce, sig, v2_attestation: ctx.atts[label],
-        }));
-        socket.write(encodeFrame24({ type: "group_member_left", group_id: gid, from: c.deviceId, proof }));
-        res.types.push("group_member_left");
-      });
-      socket.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        for (;;) {
-          if (buffer.length < 4) return;
-          const len = buffer.readUInt32BE(0);
-          if (len > 70 * 1024 * 1024) { res.error = `frame too large ${len}`; finish(); return; }
-          if (buffer.length < 4 + len) return;
-          const payload = buffer.subarray(4, 4 + len);
-          buffer = buffer.subarray(4 + len);
-          let type = "<invalid>";
-          try { type = JSON.parse(payload.toString("utf8"))?.type ?? "<no-type>"; } catch { /* 坏帧只记录 */ }
-          if (!res.types.includes(type)) res.types.push(type);
-          if (type === "hello" && !res.helloSeen) {
-            res.helloSeen = true;
-            finish();
-          }
-        }
-      });
-      socket.on("error", (e) => { res.error = String(e?.message ?? e); finish(); });
-    });
-  }
-  return { results, close() { for (const s of sockets) { try { s.destroy(); } catch { /* 已断 */ } } } };
+  return sendMemberLeftAs(label, targets, gid, label, proof);
 }
 
-/// 以 `peerLabel` 的真实 Ed25519 身份完成签名 Hello，再向目标各发一条
-/// `group_member_left`（`from` 来自 `fromLabel`，可选 `proof`）。用于真实进程停机时
-/// 模拟已离群成员本人重发、或恶意成员/管理员伪造转告——接收端全部是真实生产 handler。
 async function sendMemberLeftAs(peerLabel, targets, gid, fromLabel, proof) {
   const peer = ctx.crypto[peerLabel];
-  const from = ctx.crypto[fromLabel].deviceId;
-  const results = [];
-  const sockets = [];
+  const results = [], sockets = [], senders = [];
   for (const target of targets) {
-    const inst = NODES[target];
     const res = { label: target, connected: false, helloSeen: false, types: [], error: null };
     results.push(res);
     await new Promise((resolve) => {
-      const socket = net.connect({ host: "127.0.0.1", port: inst.port });
+      const socket = net.connect({ host: "127.0.0.1", port: NODES[target].port });
       sockets.push(socket);
-      let settled = false;
-      const finish = (why) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (why && !res.error) res.error = why;
-        resolve();
-      };
-      const timer = setTimeout(() => finish("timeout waiting peer hello"), 20_000);
-      let buffer = Buffer.alloc(0);
-      let pendingFrame = null;
+      const timer = setTimeout(() => fail(new Error("timeout waiting peer hello")), 20_000);
+      function finish() { clearTimeout(timer); resolve(); }
+      function fail(e) { res.error = e.message; socket.destroy(); finish(); }
+      let buffer = Buffer.alloc(0), accept, session, confirmed = false;
+      function write(raw) {
+        const bytes = session.seal(raw);
+        const prefix = Buffer.alloc(4);
+        prefix.writeUInt32BE(bytes.length);
+        socket.write(Buffer.concat([prefix, bytes]));
+      }
+      function send(from, proof) {
+        write(Buffer.from(JSON.stringify({ type: "group_member_left", group_id: gid, from, proof })));
+        res.types.push("group_member_left");
+      }
       socket.setNoDelay(true);
+      socket.on("error", fail);
+      socket.on("close", () => { if (!confirmed && !res.error) fail(new Error("closed before confirmation")); });
       socket.on("connect", () => {
         res.connected = true;
         const nonce = randomBytes(32).toString("base64");
-        const signing = Buffer.from(JSON.stringify([
-          "gosslan-hello-v1", peer.deviceId, 0, nonce, peer.x25519Pub, peer.ed25519Pub,
-        ]), "utf8");
-        const sig = sign(null, signing, peer.edPriv).toString("base64");
-        socket.write(encodeFrame24({
+        const signing = Buffer.from(JSON.stringify(["gosslan-hello-v1", peer.deviceId, 0, nonce, peer.x25519Pub, peer.ed25519Pub]));
+        const hello = {
           type: "hello", device_id: peer.deviceId, nickname: peerLabel, avatar: null,
           device_type: "desktop", content_features: 0, protocol_version: 2,
           app_version: "e2e-leave-proof-peer", tcp_port: 0,
           x25519_pubkey: peer.x25519Pub, ed25519_pubkey: peer.ed25519Pub,
-          conv_clock: 0, nonce, sig, v2_attestation: ctx.atts[peerLabel],
-        }));
-        const frame = { type: "group_member_left", group_id: gid, from };
-        if (proof) frame.proof = proof;
-        pendingFrame = encodeFrame24(frame);
+          conv_clock: 0, nonce, sig: sign(null, signing, peer.edPriv).toString("base64"), v2_attestation: ctx.atts[peerLabel],
+        };
+        accept = offerTestSession(hello, peer, ctx.crypto[target]);
+        socket.write(encodeFrame24(hello));
       });
       socket.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        for (;;) {
-          if (buffer.length < 4) return;
-          const len = buffer.readUInt32BE(0);
-          if (len > 70 * 1024 * 1024) { res.error = `frame too large ${len}`; finish(); return; }
-          if (buffer.length < 4 + len) return;
-          const payload = buffer.subarray(4, 4 + len);
-          buffer = buffer.subarray(4 + len);
-          let type = "<invalid>";
-          try { type = JSON.parse(payload.toString("utf8"))?.type ?? "<no-type>"; } catch { /* 坏帧只记录 */ }
-          if (!res.types.includes(type)) res.types.push(type);
-          if (type === "hello" && !res.helloSeen) {
-            res.helloSeen = true;
-            // 真实对端只有完成 Hello 才会为这条连接建立 peer 路由；此前把 proof 紧贴
-            // Hello 发出，在已有旧链路/重连窗口下可能被对端丢弃。收到 Hello 回包后再发。
-            if (pendingFrame) {
-              socket.write(pendingFrame);
-              res.types.push("group_member_left");
-              pendingFrame = null;
+        try {
+          buffer = Buffer.concat([buffer, chunk]);
+          while (buffer.length >= 4) {
+            const len = buffer.readUInt32BE();
+            if (len > 70 * 1024 * 1024) throw new Error("oversized session frame");
+            if (buffer.length < len + 4) return;
+            const bytes = buffer.subarray(4, len + 4);
+            buffer = buffer.subarray(len + 4);
+            if (!session) {
+              session = accept(JSON.parse(bytes));
+              write(Buffer.from("finished"));
+            } else if (!confirmed) {
+              if (!session.open(bytes).equals(Buffer.from("finished"))) throw new Error("invalid confirmation");
+              res.helloSeen = confirmed = true;
+              res.types.push("hello");
+              senders.push(send);
+              send(ctx.crypto[fromLabel].deviceId, proof);
+              finish();
+            } else {
+              res.types.push(JSON.parse(session.open(bytes)).type);
             }
-            finish();
           }
-        }
+        } catch (e) { fail(e); }
       });
-      socket.on("error", (e) => { res.error = String(e?.message ?? e); finish(); });
     });
   }
   return {
     results,
-    close() { for (const s of sockets) { try { s.destroy(); } catch { /* 已断 */ } } },
-    // 复用同一条已认证链路再发一帧（避免同一真实身份重复入站被既有链路挡下）。
-    send(nextFrom, nextProof) {
-      for (const s of sockets) {
-        const frame = { type: "group_member_left", group_id: gid, from: nextFrom };
-        if (nextProof) frame.proof = nextProof;
-        s.write(encodeFrame24(frame));
-      }
-    },
+    close() { for (const s of sockets) s.destroy(); },
+    send(from, proof) { for (const send of senders) send(from, proof); },
   };
 }
 

@@ -538,9 +538,12 @@ pub(crate) fn apply_direct_group_state_v2(
         return Err("local membership or creator mismatch".into());
     }
     // 过渡期仍由 GroupKey 处理入群。迟到的签名快照不能单独把刚退群的人加回来。
+    // Bootstrap still requires an exact local invitation in accept_group_state_v2.
+    // Once anchored, only our own membership must precede this signed update.
+    let seen = self_invitation_number(conn, &state.group_id, &state.creator)
+        .map_err(|e| e.to_string())?;
     if state.v2_members.len() != state.members.len()
-        || state.members.len() > current.members.len()
-        || state.members.iter().any(|m| !current.members.contains(m))
+        || state.invite_batches.get(me).is_some_and(|batch| *batch < seen)
     {
         return Err("group membership requires a current invitation".into());
     }
@@ -595,7 +598,7 @@ pub(crate) fn apply_direct_group_state_v2(
         installed(recovered);
         return Ok(true);
     }
-    accept_group_state_v2(conn, candidate, transfers, key, forwarder.is_some())?;
+    accept_group_state_v2(conn, candidate, transfers, key, forwarder.is_some(), me)?;
     if let Some(raw) = key { installed(raw); }
     Ok(true)
 }
@@ -945,6 +948,11 @@ pub(crate) fn acknowledge_group_state_delivery(
         .iter()
         .any(|g| g == group_id);
     let is_current_member = envelope.state.members.iter().any(|m| m == peer);
+    let matches_removal = match envelope.state.removals.get(peer) {
+        Some(&(batch, first)) => state_version >= first
+            && invitation_number(conn, group_id, peer).map_err(|e| e.to_string())? == batch,
+        None => state_version == current_version,
+    };
     if confirmed >= state_version {
         // 重复 ACK 默认幂等忽略，但上一次 ACK 若在「水位已推进、pending/移除待办未清」之间
         // 崩溃，重复 ACK 必须能修复这份合法残留。只修 <= 已确认水位的 pending，旧 ACK
@@ -952,7 +960,7 @@ pub(crate) fn acknowledge_group_state_delivery(
         let repair_pending = pending.as_ref().is_some_and(|p| p.version <= confirmed);
         let repair_removal = !is_current_member
             && removal_pending
-            && state_version == current_version;
+            && matches_removal;
         if !repair_pending && !repair_removal {
             return Ok(GroupStateAckOutcome::Ignored("stale_or_duplicate"));
         }
@@ -1003,7 +1011,7 @@ pub(crate) fn acknowledge_group_state_delivery(
         });
     }
     // 非当前成员：只有「确有待重投的移除通知且 ACK 版本 == 当前移除状态版本」才认。
-    if !removal_pending || state_version != current_version {
+    if !removal_pending || !matches_removal {
         return Ok(GroupStateAckOutcome::Ignored("not_a_current_recipient"));
     }
     let next_confirmed = confirmed.max(state_version);
@@ -1047,7 +1055,9 @@ pub(crate) fn group_state_v2_removal_already_applied(
     let floor = get_setting_checked(conn, &format!("gsv2-floor:{group_id}"))
         .map_err(|e| e.to_string())?
         .and_then(|raw| raw.parse::<u64>().ok());
-    Ok(floor.is_some_and(|floor| floor >= candidate.state.state_version))
+    // A retry may carry a newer roster, but must identify the same exclusion.
+    Ok(floor.is_some_and(|floor| floor >= candidate.state.state_version
+        || candidate.state.removals.get(me).is_some_and(|(_, first)| *first <= floor)))
 }
 
 /// 非群主收到真实 `GroupMemberLeft` 后，把「某成员已主动退群」持久化在 settings
@@ -1497,6 +1507,7 @@ fn accept_group_state_v2(
     transfers: &[GroupStateEnvelopeV2],
     key: Option<[u8; 32]>,
     forwarded: bool,
+    me: &str,
 ) -> Result<(), String> {
     let group_id = candidate.state.group_id.as_str();
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -1621,6 +1632,12 @@ fn accept_group_state_v2(
     set_group_creator(&tx, group_id, &next.creator).map_err(|e| e.to_string())?;
     replace_group_members_in_tx(&tx, group_id, &next.members).map_err(|e| e.to_string())?;
     replace_group_admins_in_tx(&tx, group_id, &next.admins).map_err(|e| e.to_string())?;
+    if next.creator == me {
+        for (peer, &(batch, _)) in &next.removals {
+            raise_invitation_number(&tx, group_id, peer, batch).map_err(|e| e.to_string())?;
+            mark_pending_removal_state(&tx, peer, group_id)?;
+        }
+    }
     if candidate.issuer != next.creator {
         remember_transfer_v2(&tx, candidate)?;
     }
@@ -1774,6 +1791,20 @@ pub(crate) fn prepare_owner_group_state_v2(
         get_clock(conn, &format!("group:{group_id}")),
         Some(&invite_batches),
     )?;
+    if let Some(saved) = &local {
+        for peer in saved.state.members.iter().chain(saved.state.removals.keys()) {
+            if group.members.contains(peer) || !pending_removal_state_groups(conn, peer)?.iter().any(|id| id == group_id) {
+                continue;
+            }
+            let batch = invitation_number(conn, group_id, peer).map_err(|e| e.to_string())?;
+            let first = saved.state.removals.get(peer).filter(|(old, _)| *old == batch)
+                .map_or(envelope.state.state_version, |(_, version)| *version);
+            envelope.state.removals.insert(peer.clone(), (batch, first));
+        }
+        if !envelope.state.removals.is_empty() {
+            envelope = crate::e2ee_v2::sign_group_state(identity, me, envelope.state);
+        }
+    }
     if let Some(encoded) = raw {
         let key: [u8; 32] = STANDARD.decode(encoded).map_err(|e| e.to_string())?
             .try_into().map_err(|_| "invalid group key")?;
@@ -1907,7 +1938,7 @@ mod group_state_v2_tests {
         conn: &Connection,
         candidate: &GroupStateEnvelopeV2,
     ) -> Result<(), String> {
-        super::accept_group_state_v2(conn, candidate, &[], None, false)
+        super::accept_group_state_v2(conn, candidate, &[], None, false, MEMBER)
     }
 
     struct GroupActors {
@@ -1960,6 +1991,7 @@ mod group_state_v2_tests {
                 ],
                 clock: 1_700_000_000_000,
                 invite_batches: BTreeMap::new(),
+                removals: Default::default(),
             }
         }
 
@@ -2765,6 +2797,13 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
         assert_eq!(accept(&last), Ok(true));
         assert_eq!(get_setting(&receiver, &slot), Some(STANDARD.encode([3; 32])));
         assert!(accept(&first).is_err());
+        super::remove_group_member(&sender, GROUP, ADMIN_B).unwrap();
+        let smaller = prepare().unwrap().0;
+        assert_eq!(accept(&smaller), Ok(true));
+        super::invite_group_member(&sender, GROUP, ADMIN_B, OWNER).unwrap();
+        let larger = prepare().unwrap().0;
+        assert_eq!(accept(&larger), Ok(true));
+        assert!(get_group_checked(&receiver, GROUP).unwrap().unwrap().members.iter().any(|id| id == ADMIN_B));
     }
 
     #[test]
@@ -2867,6 +2906,7 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
         assert_eq!(accept(&envelope), Ok(false));
         // 已收到该成员主动退群，不能让更早签出的改名快照重新加人。
         super::remove_group_member(&receiver, GROUP, ADMIN_B).unwrap();
+        super::record_voluntary_departure(&receiver, GROUP, ADMIN_B).unwrap();
         super::rename_group(&sender, GROUP, "Delayed").unwrap();
         let delayed = prepare();
         assert!(accept(&delayed).is_err());
@@ -4535,13 +4575,11 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
         let outcome = apply_owner_grant(&members_with_departed);
         assert!(
             outcome.applied,
-            "群主处理退群后按既有重邀机制重发的快照必须可以重新加回成员"
+            "允许合法密钥投递，但只有签名状态能更新名册"
         );
         let mut actual_members = get_group_checked(&conn, GROUP).unwrap().unwrap().members;
         actual_members.sort();
-        let mut expected_with = members_with_departed.clone();
-        expected_with.sort();
-        assert_eq!(actual_members, expected_with);
+        assert_eq!(actual_members, expected_without, "grant has no roster version");
         assert_eq!(get_setting(&conn, &format!("gk:{GROUP}")), gk_before);
         assert_eq!(
             super::departed_members(&conn, GROUP).unwrap(),
@@ -6298,6 +6336,33 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
     /// 用真实 SQLite 触发器让最后一步删除失败：水位必须回滚；去掉故障后同一个 ACK
     /// 重试必须仍被接受并完成清理（不能被当成“已确认重复”而永久留下待办）。
     #[test]
+    fn transfer_hands_pending_exclusion_to_successor_without_old_owner() {
+        let actors = GroupActors::generate();
+        let owner = mem_with_schema();
+        let successor = mem_with_schema();
+        seed_online_sender(&owner, &actors);
+        seed_online_sender(&successor, &actors);
+        let first = super::prepare_owner_group_state_v2(&owner, GROUP, OWNER, &actors.owner).unwrap().unwrap().0;
+        let apply = |e| super::apply_direct_group_state_v2(&successor, e, &[], None, ADMIN_A, &actors.admin_a, |_| {});
+        assert_eq!(apply(&first), Ok(true));
+        let tx = owner.unchecked_transaction().unwrap();
+        crate::commands::remove_member_and_mark_removal_pending_in_tx(&tx, GROUP, MEMBER).unwrap();
+        super::sign_group_transfer_v2(&tx, GROUP, OWNER, &actors.owner, ADMIN_A).unwrap();
+        super::set_group_creator(&tx, GROUP, ADMIN_A).unwrap();
+        tx.commit().unwrap();
+        let transfer = get_group_state_v2(&owner, GROUP).unwrap().unwrap();
+        drop(owner);
+        assert_eq!(transfer.state.removals.get(MEMBER), Some(&(0, 2)));
+        assert_eq!(apply(&transfer), Ok(true));
+        assert_eq!(super::pending_removal_state_groups(&successor, MEMBER).unwrap(), [GROUP]);
+        assert!(matches!(super::acknowledge_group_state_delivery(&successor, MEMBER, GROUP, 1).unwrap(),
+            super::GroupStateAckOutcome::Ignored(_)));
+        assert_eq!(super::pending_removal_state_groups(&successor, MEMBER).unwrap(), [GROUP]);
+        assert!(matches!(super::acknowledge_group_state_delivery(&successor, MEMBER, GROUP, 2).unwrap(),
+            super::GroupStateAckOutcome::Accepted { cleared_removal: true, .. }));
+    }
+
+    #[test]
     fn removal_ack_rolls_back_watermark_when_pending_clear_fails_and_retry_repairs() {
         let actors = GroupActors::generate();
         let path = temp_removal_db_path();
@@ -6324,6 +6389,12 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             .unwrap()
             .contains(&GROUP.to_string()));
 
+        assert_eq!(removed.state.removals.get(MEMBER), Some(&(0, 2)));
+        super::rename_group(&owner, GROUP, "Renamed").unwrap();
+        let newer = super::prepare_owner_group_state_v2(&owner, GROUP, OWNER, &actors.owner)
+            .unwrap().unwrap().0;
+        assert!(newer.state.state_version > 2);
+        assert_eq!(newer.state.removals, removed.state.removals);
         let key = super::pending_removal_state_key(MEMBER);
         owner
             .execute_batch(&format!(

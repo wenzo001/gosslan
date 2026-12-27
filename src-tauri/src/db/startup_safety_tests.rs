@@ -651,6 +651,7 @@ fn stale_owner_group_key_grant_cannot_roll_back_a_signed_v2_key() {
         ],
         clock: 10,
         invite_batches: Default::default(),
+        removals: Default::default(),
     };
     let envelope = sign_group_state(&owner, "owner", state);
     let installed = std::cell::Cell::new(None);
@@ -803,6 +804,32 @@ fn departure_blocks_stale_key_and_roster_but_accepts_owner_reinvite() {
 }
 
 #[test]
+fn removed_file_sender_cannot_resume_after_rejoining() {
+    let conn = db();
+    create_group(
+        &conn,
+        "g",
+        "group",
+        "owner",
+        &["owner".into(), "peer".into()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO group_files(transfer_id,group_id,sender_id,name,size,sha256,status,created_at)
+                  VALUES('in','g','peer','x',8,'x','sending',1)",
+        [],
+    )
+    .unwrap();
+    insert_group_file_recipient(&conn, "in", "owner").unwrap();
+    set_setting(&conn, "gfk:in", "wrapped").unwrap();
+    remove_group_member(&conn, "g", "peer").unwrap();
+    add_group_member(&conn, "g", "peer").unwrap();
+    assert!(is_group_file_cancelled(&conn, "in"));
+    assert!(is_group_file_recipient_cancelled(&conn, "in", "owner"));
+    assert_eq!(get_setting(&conn, "gfk:in"), None);
+}
+
+#[test]
 fn removed_file_recipient_stays_cancelled_after_rejoining() {
     let conn = db();
     let members = vec!["owner".into(), "peer".into()];
@@ -891,6 +918,14 @@ fn group_key_snapshot_rewraps_files_atomically_and_isolates_corrupt_rows() {
         group_delivery_current(&conn, "g1", "me", "owner", &[1; 32]).unwrap(),
         Some(false)
     );
+    let data = STANDARD.decode(read()).unwrap();
+    assert_eq!(
+        crate::crypto::open_symmetric(&[3; 32], &data).unwrap(),
+        [7; 32]
+    );
+    assert!(crate::crypto::open_symmetric(&[1; 32], &data).is_none());
+    assert_eq!(get_setting(&conn, "gfk:other").unwrap(), sealed);
+    assert_eq!(get_setting(&conn, "gfk:broken").unwrap(), "!");
     remove_group_member(&conn, "g1", "me").unwrap();
     assert_eq!(
         group_delivery_current(&conn, "g1", "me", "owner", &[3; 32]).unwrap(),
@@ -900,14 +935,8 @@ fn group_key_snapshot_rewraps_files_atomically_and_isolates_corrupt_rows() {
         group_delivery_current(&conn, "g1", "owner", "me", &[3; 32]).unwrap(),
         None
     );
-    let data = STANDARD.decode(read()).unwrap();
-    assert_eq!(
-        crate::crypto::open_symmetric(&[3; 32], &data).unwrap(),
-        [7; 32]
-    );
-    assert!(crate::crypto::open_symmetric(&[1; 32], &data).is_none());
-    assert_eq!(get_setting(&conn, "gfk:other").unwrap(), sealed);
-    assert_eq!(get_setting(&conn, "gfk:broken").unwrap(), "!");
+    assert_eq!(get_setting(&conn, "gfk:ok"), None);
+    assert_eq!(get_setting(&conn, "gfk:broken"), None);
 }
 
 #[test]
@@ -1208,6 +1237,7 @@ fn legacy_group_key_snapshot_cannot_overwrite_a_signed_group_name() {
         ],
         clock: 10,
         invite_batches: Default::default(),
+        removals: Default::default(),
     };
     let envelope = sign_group_state(&owner, "owner", state);
     assert_eq!(
@@ -1524,6 +1554,7 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
         ],
         clock: 10,
         invite_batches: Default::default(),
+        removals: Default::default(),
     };
     let envelope = sign_group_state(&owner, "owner", state);
     assert_eq!(
@@ -1782,8 +1813,8 @@ fn signed_v2_group_rejects_admin_key_grant_but_allows_owner_and_legacy_admin() {
         "v2 群主本人的 grant 必须照常生效（owner flow 不变）"
     );
     assert!(
-        roster().iter().any(|m| m == "newcomer"),
-        "群主 grant 应能加入 newcomer"
+        !roster().iter().any(|m| m == "newcomer"),
+        "已有签名状态时，群主 grant 只能恢复密钥，不能加入 newcomer"
     );
     assert_eq!(
         group_name(),
@@ -1992,6 +2023,7 @@ fn signed_state_authority_blocks_legacy_admin_and_rename_when_protection_incompl
             ],
             clock: 10,
             invite_batches: Default::default(),
+            removals: Default::default(),
         },
     );
     assert_eq!(
@@ -2224,10 +2256,7 @@ fn signed_state_authority_blocks_legacy_admin_and_rename_when_protection_incompl
         owner_outcome.applied,
         "签名权威的群主本人 grant 是 owner-only 管理路径，仍可生效"
     );
-    assert!(
-        has_newcomer(),
-        "群主 grant 应能按 owner-only 流程加入 newcomer"
-    );
+    assert!(!has_newcomer(), "保护不完整时也不得由 grant 加入 newcomer");
     assert_eq!(name(), "签名群名", "群主 legacy grant 也不得覆盖签名群名");
     assert_eq!(title(), "签名群名");
     assert_eq!(get_setting(&conn, "gsv2:g").unwrap(), valid_state);
@@ -2451,6 +2480,7 @@ fn signed_state_authority_rejects_grantless_snapshot_and_gossip_when_protection_
             ],
             clock: 10,
             invite_batches: Default::default(),
+            removals: Default::default(),
         },
     );
     assert_eq!(
@@ -2724,6 +2754,7 @@ fn v2_transfer_refuses_missing_member_proof_and_keeps_creator() {
             key_wraps: Vec::new(),
             clock: 10,
             invite_batches: Default::default(),
+            removals: Default::default(),
         },
     );
     assert_eq!(
@@ -3321,6 +3352,7 @@ fn group_protection_level_reports_legacy_unknown_v2_and_surfaces_read_errors() {
             ],
             clock: 10,
             invite_batches: Default::default(),
+            removals: Default::default(),
         },
     );
     assert_eq!(

@@ -615,6 +615,9 @@ async fn connect_to_peer(
         Ok(None) => (None, None),
         Err(_) => return DialOutcome::Failed("invalid v2 handshake".into()),
     };
+    if !session_v2::allow_session(state, device_id, send_session.is_some()) {
+        return DialOutcome::Failed("TCP session protection unavailable".into());
+    }
     mark_peer_keys_verified(state, device_id, x25519_pubkey, ed25519_pubkey);
     let peer_id: String = device_id.clone();
     let learned_hello: Option<Message> = Some(first);

@@ -6,6 +6,60 @@ use std::io::{self, ErrorKind};
 use tokio::io::{AsyncRead, AsyncWrite};
 use x25519_dalek::{PublicKey, StaticSecret};
 
+// Pin only after both encrypted Finished frames have been verified.
+fn check_session_floor(
+    conn: &rusqlite::Connection,
+    peer: &str,
+    confirmed: bool,
+) -> rusqlite::Result<bool> {
+    let key = format!("tcp-session-v2:{peer}");
+    match crate::db::get_setting_checked(conn, &key)? {
+        Some(_) => Ok(confirmed),
+        None if confirmed => {
+            crate::db::set_setting(conn, &key, "1")?;
+            Ok(true)
+        }
+        None => Ok(true),
+    }
+}
+
+pub(super) fn allow_session(state: &crate::state::AppState, peer: &str, confirmed: bool) -> bool {
+    let result = {
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        check_session_floor(&conn, peer, confirmed)
+    };
+    match result {
+        Ok(true) => true,
+        Ok(false) => {
+            state.logger.warn(
+                "transport",
+                format!("code=TCP_SESSION_DOWNGRADE_BLOCKED peer={peer}"),
+            );
+            false
+        }
+        Err(e) => {
+            state.logger.error(
+                "transport",
+                format!("code=TCP_SESSION_FLOOR_FAILED peer={peer} err={e}"),
+            );
+            false
+        }
+    }
+}
+
+#[test]
+fn confirmed_tcp_session_disallows_legacy_reconnect_only_for_that_peer() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    assert!(check_session_floor(&conn, "a", false).is_err());
+    conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
+        .unwrap();
+    assert!(check_session_floor(&conn, "a", false).unwrap());
+    assert!(check_session_floor(&conn, "a", true).unwrap());
+    assert!(!check_session_floor(&conn, "a", false).unwrap());
+    assert!(check_session_floor(&conn, "b", false).unwrap());
+    assert!(check_session_floor(&conn, "a", true).unwrap());
+}
+
 fn invalid() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "invalid v2 session")
 }

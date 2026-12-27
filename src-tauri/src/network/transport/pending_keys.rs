@@ -451,11 +451,10 @@ pub(crate) async fn publish_group_state_v2_to_removed_peer(
     }
     if envelope.issuer != state.device_id {
         // 接收端绑定 sender == issuer；本机不是这份状态的签发者（例如已转让给新群主）时无法代发。
-        clear_removal_pending(state, peer, group_id);
         state.logger.warn(
             "group",
             format!(
-                "code=GROUP_STATE_V2_REMOVAL_PENDING_DROPPED group={group_id} peer={peer} reason=not_issuer issuer={}",
+                "code=GROUP_STATE_V2_REMOVAL_DEFERRED group={group_id} peer={peer} reason=not_issuer issuer={}",
                 envelope.issuer
             ),
         );

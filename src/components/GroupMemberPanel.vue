@@ -276,7 +276,9 @@ const isOwner = computed(() => !!group.value && group.value.creator === myId.val
 /** 当前用户是否为管理员（群主任命，≤3）。 */
 const isAdmin = computed(() => !!group.value && group.value.admins.includes(myId.value));
 /** 群主或管理员 ⇒ 可改名/加人/踢人/发公告（与后端 is_manager 同口径）。 */
-const canManage = computed(() => isOwner.value || isAdmin.value);
+const canManage = computed(
+  () => isOwner.value || (isAdmin.value && protectionView.value === "legacy"),
+);
 /** 现任管理员数（任免按钮据此判断是否已达上限）。 */
 const adminCount = computed(() => group.value?.admins.length ?? 0);
 /** 群主且未满 3 个 ⇒ 还能再任命。 */
@@ -767,6 +769,11 @@ async function confirmAction() {
           <!-- 只读那一档不给读数：非群主改不了，报"多少/上限"是凭空噪声。 -->
           <CharCounter v-if="canManage" :text="nameDraft" :max="MAX_GROUP_NAME_CHARS" />
         </div>
+        <div v-if="protectionView === 'unknown'" class="text-caption text-[var(--gosslan-text-2)]">
+          <p>{{ protectionHint }}</p>
+          <button type="button" class="tap-safe text-[var(--gosslan-accent-ink)]"
+            @click="protectionQuery.refetch()">{{ t("group.protection.recheck") }}</button>
+        </div>
         <div v-if="canManage" class="flex items-center gap-2">
           <input
             v-model="nameDraft"
@@ -812,7 +819,7 @@ async function confirmAction() {
            "群详情中可查看公告"）。修改不再在面板内展开输入区（会挤掉成员列表），
            改为打开独立弹窗；修改旁提供「清除」入口（二次确认后同步全群）。 -->
       <div>
-        <template v-if="canManage">
+        <template v-if="isOwner || isAdmin">
           <div class="flex min-w-0 items-center gap-2">
             <span class="shrink-0 text-meta text-[var(--gosslan-text-2)]">{{ t("group.announce") }}</span>
             <span
@@ -1099,7 +1106,7 @@ async function confirmAction() {
       </button>
       <!-- 矮窗省掉这两句说明：它们只是操作提示，不承重；高度让给成员列表。 -->
       <p v-if="!denseHeight && !canManage" class="text-caption text-[var(--gosslan-text-2)]">
-        {{ t("group.manageHint") }}
+        {{ protectionView === "legacy" ? t("group.manageHint") : t("group.protection.ownerHint") }}
       </p>
       <p v-else-if="!denseHeight" class="text-caption text-[var(--gosslan-text-2)]">
         {{ t("group.leaveHint") }}

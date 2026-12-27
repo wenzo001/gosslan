@@ -490,6 +490,7 @@
                     key_wraps: vec![],
                     clock: 1,
                                     invite_batches: Default::default(),
+                                    removals: Default::default(),
                 },
             )
         };
@@ -576,6 +577,7 @@
             key_wraps: vec![],
             clock: 1,
                     invite_batches: Default::default(),
+                    removals: Default::default(),
         };
         let envelope = sign_group_state(&owner, "owner", state(4));
         let old_transfer = sign_group_state(&owner, "owner", state(3));
@@ -643,6 +645,7 @@
             key_wraps: vec![],
             clock: 1,
                     invite_batches: Default::default(),
+                    removals: Default::default(),
         };
         let envelope = sign_group_state(&owner, "owner", state);
         let member_key = member.ed25519_public_b64();

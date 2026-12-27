@@ -51,6 +51,42 @@ fn group_frame_is_current(state: &AppState, transfer_id: &str, attempt: Option<u
     file::group_frame_round_is_current(attempt, cur)
 }
 
+pub(crate) fn stop_revoked_group_files(state: &AppState, files: &[crate::state::GroupFile], departed: &str) {
+    for f in files {
+        if f.status == "completed" || f.status == "failed" { continue; }
+        let Some(id) = file::safe_transfer_id(&f.transfer_id) else { continue };
+        if f.sender_id == state.device_id {
+            if departed == state.device_id {
+                file::signal_cancel_slots(state, &id);
+            } else {
+                file::signal_cancel_slot(state, &id, departed);
+                continue;
+            }
+        } else if f.sender_id == departed || departed == state.device_id {
+            file::cancel_group_receive(state, &id);
+            let _ = state.app.emit("file-cancelled", &id);
+        } else {
+            continue;
+        }
+        state.group_file_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        file::emit_group_file_activity(state, &id);
+    }
+}
+
+pub(crate) fn stop_departed_peer_files(state: &AppState, group: &str, peer: &str) {
+    let files = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::list_group_files(&dbc, group)
+    };
+    match files {
+        Ok(files) => {
+            let active: Vec<_> = files.into_iter().filter(|f| f.status == "cancelled" || f.sender_id == state.device_id).collect();
+            stop_revoked_group_files(state, &active, peer);
+        }
+        Err(e) => state.logger.warn("group_file", format!("code=GROUP_FILE_REVOKE_READ_FAILED group={group} err={e}")),
+    }
+}
+
 /// 收到「取消这一格」的帧（B3b）：发送方与接收方都可能发，方向由**谁发**决定。
 ///
 /// 三种落法（都先把「这一帧是不是关于这一单的」验掉，再动手）：
@@ -140,7 +176,7 @@ pub(crate) async fn handle_group_file_cancel(
         );
         return;
     }
-    if recipient == state.device_id {
+    if recipient == state.device_id && gf.sender_id == from {
         // 我是接收方：发送方说这一格停了。删 `.part` 是阻塞活 ⇒ 挪出 worker（INV-P34）。
         let s2 = state.clone();
         let tid = transfer_id.clone();
@@ -1176,6 +1212,9 @@ async fn handle_group_file_done(
     };
 
     // 空文件：无 Chunk 阶段，Done 时才建立接收状态（0 字节 .part）
+    if gf.sender_id != sender_id || gf.group_id != group_id || gf.status == "cancelled" {
+        return;
+    }
     if !state
         .group_file_receivers
         .lock_key(&transfer_id)
@@ -2247,7 +2286,7 @@ async fn handle_group_file_chunk(
     // 只有该 transfer 的原始 sender 发来的 chunk 才合法。
     // 其他群成员（无 file_key）发送的垃圾 chunk 不得终止合法接收：
     // 直接忽略，不删 .part、不清 session、不改 recipient 状态。
-    if gf.sender_id != sender_id {
+    if gf.sender_id != sender_id || gf.group_id != group_id || gf.status == "cancelled" {
         return;
     }
 

@@ -112,6 +112,8 @@ test("成员面板接线：打开/切群按群分键查询，groups-updated 只�
   assert.match(panelSrc, /fetching: protectionQuery\.isFetching\.value/);
   assert.match(panelSrc, /failed: protectionQuery\.isError\.value/);
   assert.match(panelSrc, /data: protectionQuery\.data\.value/);
+  assert.match(panelSrc, /isOwner\.value \|\| \(isAdmin\.value && protectionView\.value === "legacy"\)/);
+  assert.doesNotMatch(panelSrc, /isOwner\.value \|\| isAdmin\.value/);
   assert.match(panelSrc, /groupProtectionView\(\{/);
   // 关面板 / 换群时清掉上一群缓存，重开不会先闪旧 v2。
   assert.match(panelSrc, /queryClient\.removeQueries\(\{ queryKey: groupProtectionKey\(prevGid\) \}\)/);

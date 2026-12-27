@@ -43,6 +43,15 @@ pub fn member_removed_action(
 /// 往指定群的会话插一条本地系统消息。
 ///
 /// 群的 conv_id 约定是 `group:{group_id}` —— 这个约定只有一处实现，避免各处手拼前缀。
+pub fn departure_notice_id(state: &AppState, group_id: &str, peer: &str) -> String {
+    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db::invitation_number(&dbc, group_id, peer) {
+        Ok(batch) if matches!(db::get_group_state_v2(&dbc, group_id), Ok(Some(_))) =>
+            format!("sys-departure:{}:{group_id}:{batch}:{peer}", group_id.len()),
+        _ => uuid::Uuid::new_v4().to_string(),
+    }
+}
+
 pub fn insert_group_system_message(state: &AppState, group_id: &str, text: &str) {
     crate::commands::insert_system_message(state, &format!("group:{group_id}"), text);
 }

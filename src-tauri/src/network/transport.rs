@@ -856,6 +856,9 @@ async fn handle_incoming(
         }
         _ => (None, None),
     };
+    if !session_v2::allow_session(&state, &peer_id, send_session.is_some()) {
+        return;
+    }
     if !generation_is_current(generation, state.network_generation()) {
         return;
     }

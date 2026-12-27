@@ -144,6 +144,56 @@ export function groupWrapContext(groupId, epoch, issuer, recipient) {
   return Buffer.from(JSON.stringify([GROUP_KEY_WRAP_DOMAIN, groupId, epoch, issuer, recipient]), "utf8");
 }
 
+// Exercise the same authenticated TCP session as the real client for leave-proof peers.
+export function offerTestSession(hello, local, remote) {
+  const secret = createPrivateKey({
+    key: Buffer.concat([Buffer.from(PKCS8.x25519, "hex"), randomBytes(32)]),
+    format: "der", type: "pkcs8",
+  });
+  const pub = Buffer.from(createPublicKey(secret).export({ format: "jwk" }).x, "base64url").toString("base64");
+  const transcript = (...args) => Buffer.from(JSON.stringify(["gosslan/tcp/v2/X25519-HKDF-SHA256-ChaCha20Poly1305", ...args]));
+  const target = remote.deviceId;
+  hello.session_v2 = [target, pub, sign(null, transcript(null, hello, target, pub), local.edPriv).toString("base64")];
+  return (reply) => {
+    const { session_v2: [to, key, sig], ...unsigned } = reply;
+    const publicKey = (prefix, raw) => createPublicKey({
+      key: Buffer.concat([Buffer.from(prefix, "hex"), Buffer.from(raw, "base64")]),
+      format: "der", type: "spki",
+    });
+    if (to !== local.deviceId || reply.device_id !== target || reply.ed25519_pubkey !== remote.ed25519Pub ||
+        !verify(null, transcript(hello, unsigned, to, key), publicKey(ED25519_PUB_PREFIX, remote.ed25519Pub), Buffer.from(sig, "base64"))) {
+      throw new Error("invalid signed session reply");
+    }
+    const shared = diffieHellman({ privateKey: secret, publicKey: publicKey(X25519_PUB_PREFIX, key) });
+    const hash = createHash("sha256").update(JSON.stringify([hello, reply])).digest("hex");
+    function direction(name) {
+      const context = Buffer.from(`gosslan/v2/tcp/${name}/${hash}`);
+      const key = deriveKey(shared, context);
+      let seq = 0n;
+      return (cipher) => {
+        const counter = Buffer.alloc(8);
+        counter.writeBigUInt64BE(seq++);
+        const instance = cipher(key);
+        instance.setAAD(Buffer.concat([context, counter]));
+        return instance;
+      };
+    }
+    const tx = direction("dial-to-accept"), rx = direction("accept-to-dial");
+    return {
+      seal(raw) {
+        const nonce = randomBytes(12);
+        const c = tx((k) => createCipheriv("chacha20-poly1305", k, nonce, { authTagLength: 16 }));
+        return Buffer.concat([nonce, c.update(raw), c.final(), c.getAuthTag()]);
+      },
+      open(bytes) {
+        const c = rx((k) => createDecipheriv("chacha20-poly1305", k, bytes.subarray(0, 12), { authTagLength: 16 }));
+        c.setAuthTag(bytes.subarray(-16));
+        return Buffer.concat([c.update(bytes.subarray(12, -16)), c.final()]);
+      },
+    };
+  };
+}
+
 function deriveKey(shared, aad) {
   return Buffer.from(hkdfSync("sha256", shared, Buffer.from("gosslan/e2ee/v2"), aad, 32));
 }
