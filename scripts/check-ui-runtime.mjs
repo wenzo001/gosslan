@@ -20988,6 +20988,10 @@ async function runOscillate(cdp, url, botMode = 0) {
         });
       }
       chat.messages[CONV] = many;
+      // 等初始路由落定，再进入真实会话，避免初始导航把已种好的 activeConv 清空。
+      const { mainRouter } = await import('/src/router/main.ts');
+      await mainRouter.isReady();
+      await mainRouter.push({ name: 'conversation', params: { convId: CONV } });
       chat.activeConv = CONV;
       await new Promise((r) => setTimeout(r, 1500));
       // ⚠️ 必须把**那条消息滚进视口**：虚拟列表只渲染视口附近的行。
