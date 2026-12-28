@@ -132,13 +132,27 @@ let ctx = null;
 let r = {}; // 本轮场景之间传递的 id / 内容
 
 // ── DB 读取/写入助手（每个助手自己开关句柄；不把连接跨断言持有）────────────────
+// Windows 上刚停机的实例首次读取 WAL 也可能报 IOERR_TRUNCATE。
+// 只重开只读连接并执行同一条查询，不重跑断言、写操作或已返回结果的查询。
+function readRows(inst, sql, params, method) {
+  for (let attempt = 0; ; attempt++) {
+    const db = openDb(inst.db, true);
+    try {
+      return db.prepare(sql)[method](...params);
+    } catch (e) {
+      if (process.platform !== "win32" || e.errcode !== 1546 || attempt >= 3) throw e;
+    } finally {
+      db.close();
+    }
+    console.warn(`SQLite IOERR_TRUNCATE reading ${inst.label}, reopening (${attempt + 1}/3)`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * (attempt + 1));
+  }
+}
 function dbAll(inst, sql, params = []) {
-  const db = openDb(inst.db, true);
-  try { return db.prepare(sql).all(...params); } finally { db.close(); }
+  return readRows(inst, sql, params, "all");
 }
 function dbOne(inst, sql, params = []) {
-  const db = openDb(inst.db, true);
-  try { return db.prepare(sql).get(...params) ?? null; } finally { db.close(); }
+  return readRows(inst, sql, params, "get") ?? null;
 }
 function setting(inst, key) {
   return dbOne(inst, "SELECT value FROM settings WHERE key=?1", [key])?.value ?? null;
