@@ -2,7 +2,7 @@
 // 从 transport.rs 搬出：`include!` 回同一模块 ⇒ 模块路径、可见性、测试全名一字不变。
 
 /// 只认最新 Hello 成功保存的自证，且当前 peer 身份仍与它一致。无签名版本位不参与。
-fn group_state_peer_key(state: &AppState, peer: &str) -> Option<String> {
+pub(crate) fn group_state_peer_key(state: &AppState, peer: &str) -> Option<String> {
     let key = state
         .peer_versions
         .lock()
@@ -591,7 +591,9 @@ async fn retry_group_states_v2(state: &AppState, peer: &str) {
                         }
                     };
                     let Some(env) = current else {
-                        let _ = db::clear_group_state_pending(&dbc, peer, &group_id);
+                        if let Err(e) = db::clear_group_state_pending(&dbc, peer, &group_id) {
+                            state.logger.warn("group", format!("code=GROUP_STATE_PENDING_CLEAR_FAILED group={group_id} peer={peer} err={e}"));
+                        }
                         continue;
                     };
                     let current_version = env.state.state_version;
@@ -649,7 +651,9 @@ async fn retry_group_states_v2(state: &AppState, peer: &str) {
             }
         };
         if !is_member {
-            let _ = db::clear_group_state_pending(&dbc, peer, &group_id);
+            if let Err(e) = db::clear_group_state_pending(&dbc, peer, &group_id) {
+                            state.logger.warn("group", format!("code=GROUP_STATE_PENDING_CLEAR_FAILED group={group_id} peer={peer} err={e}"));
+                        }
             continue;
         }
         targets.push((group_id, pending.version, pending.attempts));

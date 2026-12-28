@@ -285,6 +285,15 @@ for (const { locale, labels } of PREVIEW_LOCALES) {
     assert.equal(localizeLastMsg("[文件]"), labels.file);
     assert.equal(localizeLastMsg("[聊天记录] 3 条"), labels.mergeCount3);
     assert.equal(localizeLastMsg("[任务] 交周报"), `${labels.todo} 交周报`);
+    // 旧库 last_msg 里可能存着未清洗的不可见/控制/bidi 文件名；切语言时同样过读取侧收口。
+    assert.equal(
+      localizeLastMsg("[文件] 报告\u0007\u202Egnp.exe\n"),
+      `${labels.file} 报告gnp.exe`,
+    );
+    assert.equal(
+      localizeLastMsg("[图片] 海边\u200B日落.png"),
+      `${labels.image} 海边日落.png`,
+    );
     assert.equal(localizeLastMsg("普通消息"), "普通消息");
     // 正文恰好以标签开头（没有空格分隔）⇒ 不是 Rust 产的摘要，不误换
     assert.equal(localizeLastMsg("[文件]不是我发的"), "[文件]不是我发的");

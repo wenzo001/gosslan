@@ -261,7 +261,7 @@ export default {
       id: "messaging",
       name: "消息",
       tier: "L3",
-      paths: ["src-tauri/src/protocol.rs", "src-tauri/src/protocol_tests.rs", "src-tauri/src/gossip_engine.rs"],
+      paths: ["src-tauri/src/protocol.rs", "src-tauri/src/e2ee_v2.rs", "src-tauri/src/protocol_tests.rs", "src-tauri/src/gossip_engine.rs"],
       invariants: [
         "INV-001",
         "INV-002",
@@ -331,6 +331,7 @@ export default {
         "src-tauri/src/network/transport/peer_state.rs", // 分册：会话链路快照 + peers 在线状态 + 成员公钥（同模块）
         "src-tauri/src/network/transport/member_notices.rs", // 分册：成员变动的群内系统消息与文案（同模块）
         "src-tauri/src/network/transport/outbox_flush.rs", // 分册：单聊/群聊离线队列补发（同模块）
+        "src-tauri/src/network/transport/session_v2.rs",
         "src-tauri/src/network/transport/queue_policy.rs", // 分册：链路队列字节预算与槽数折算（同模块，2026-10-06 第二批搬出）
         "src-tauri/src/network/transport/link_state.rs", // 分册：conv_link 快照与连接登记表（同模块，2026-10-06 第二批搬出）
         "src-tauri/src/network/transport/relay_file.rs", // 分册：中继文件传输 offer/chunk（同模块，2026-10-06 第二批搬出）

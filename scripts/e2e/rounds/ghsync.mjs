@@ -274,11 +274,13 @@ export async function run() {
       const armEnd = body.indexOf("\n        \"", armStart + 1);
       const arm = body.slice(armStart, armEnd < 0 ? body.length : armEnd);
       const labels = [...arm.matchAll(/"(\[[^\]]{1,8}\])"\.to_string\(\)/g)].map((m) => m[1]);
-      if (labels.length === 1) return labels[0];
+      if (kind !== "image" && labels.length === 1) return labels[0];
       if (kind === "image" && labels.length >= 2) {
         let sticker = false;
         try { sticker = JSON.parse(content).sticker === true; } catch { /* 旧载荷不是 JSON */ }
-        return labels[sticker ? 0 : 1];
+        // 普通图片显示发送端的文件名。独立读取原夹具，接收端丢名或暴露路径都应失败。
+        const original = SEED_ROWS.find((r) => r.kind === "image");
+        return sticker ? labels[0] : `${labels[1]} ${JSON.parse(original.content).name}`;
       }
       return null;
     };

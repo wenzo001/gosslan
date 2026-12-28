@@ -8,6 +8,36 @@
 /// 而网络层重复送达的 Offer 往往落在正在收的那一段里（`fed_at_ms` 是新鲜的）。
 const GROUP_FILE_RETRY_RESET_MIN_IDLE_MS: i64 = 5_000;
 
+/// 群文件控制帧的发送者身份门。真 legacy 群保持既有成员表口径；一旦有已接受 v2
+/// 状态，必须把本次 Hello 绑定的当前 Ed25519 公钥钉到签名状态成员自证，不能只凭
+/// device_id 字符串仍在上报名册就接受 Offer/Chunk/Done/Cancel/Resume/完成 ACK。
+fn group_file_sender_identity_allowed(
+    state: &AppState,
+    group_id: &str,
+    sender_id: &str,
+    peer_key: Option<&str>,
+) -> bool {
+    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(group) = db::get_group(&dbc, group_id) else {
+        return false;
+    };
+    if !group.members.iter().any(|member| member == sender_id) {
+        return false;
+    }
+    let me_ed = state.identity.ed25519_public_b64();
+    matches!(
+        db::group_v2_sender_allowed(
+            &dbc,
+            group_id,
+            sender_id,
+            peer_key.unwrap_or_default(),
+            &state.device_id,
+            &me_ed,
+        ),
+        Ok(true)
+    )
+}
+
 /// 收到重复 GroupFileOffer 时该怎么办（纯函数，便于单测钉住三种结局）。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GroupOfferRetry {
@@ -142,6 +172,10 @@ pub(crate) async fn handle_group_file_cancel(
         );
         return;
     }
+    let peer_key = group_state_peer_key(state, peer_id);
+    if !group_file_sender_identity_allowed(state, &group_id, &from, peer_key.as_deref()) {
+        return;
+    }
     if gf.sender_id == state.device_id {
         // 我是发送方：只有本人能说"我不收了"。
         if recipient != from {
@@ -247,6 +281,10 @@ async fn handle_group_file_resume(
         return;
     };
     if gf.sender_id != state.device_id || gf.group_id != group_id {
+        return;
+    }
+    let peer_key = group_state_peer_key(state, peer_id);
+    if !group_file_sender_identity_allowed(state, &group_id, peer_id, peer_key.as_deref()) {
         return;
     }
     let key = file::file_peer_key(&transfer_id, peer_id);
@@ -358,15 +396,9 @@ async fn handle_group_file_offer(
     };
     // ⚠️ 重复 Offer 的处置必须排在权限校验**之后**（下面）：重试会重置接收段，
     // 若不过在群/成员校验，任何群成员都能拿一个已知 transfer_id 打断别人的接收。
-    // 权限：本地群存在，且 sender ∈ group_members（防群外 peer 伪造 Offer）
-    let (group_exists, sender_is_member) = {
-        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match db::get_group(&dbc, &group_id) {
-            Some(g) => (true, g.members.contains(&sender_id)),
-            None => (false, false),
-        }
-    };
-    if !group_exists || !sender_is_member {
+    // 权限：本地群存在、sender 在成员表，且其当前身份公钥仍匹配已接受 v2 状态。
+    let peer_key = group_state_peer_key(state, peer_id);
+    if !group_file_sender_identity_allowed(state, &group_id, &sender_id, peer_key.as_deref()) {
         return;
     }
     // 已有的 transfer 必须仍由同一个 sender 发往同一个群 —— 否则任何群成员都能拿一个
@@ -1193,15 +1225,9 @@ async fn handle_group_file_done(
     {
         return;
     }
-    // 权限：群存在 && sender 是群成员
-    let (group_exists, sender_is_member) = {
-        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match db::get_group(&dbc, &group_id) {
-            Some(g) => (true, g.members.contains(&sender_id)),
-            None => (false, false),
-        }
-    };
-    if !group_exists || !sender_is_member {
+    // 权限：群存在、sender 是成员，且当前身份仍匹配已接受 v2 状态。
+    let peer_key = group_state_peer_key(state, peer_id);
+    if !group_file_sender_identity_allowed(state, &group_id, &sender_id, peer_key.as_deref()) {
         return;
     }
     let Some(gf) = db::get_group_file(
@@ -2093,6 +2119,10 @@ async fn handle_group_file_complete_ack(
     if gf.sender_id != state.device_id || gf.group_id != group_id {
         return;
     }
+    let peer_key = group_state_peer_key(state, peer_id);
+    if !group_file_sender_identity_allowed(state, &group_id, &sender_id, peer_key.as_deref()) {
+        return;
+    }
 
     // ④ **先落持久化账本**：这一行是"跨进程还能恢复"的全部依据。
     //    ACK 帧是一次性的（对端不会为同一条 transfer 再发第二遍），落库失败就没有第二次机会
@@ -2261,14 +2291,8 @@ async fn handle_group_file_chunk(
     if !group_frame_is_current(state, &transfer_id, attempt) {
         return;
     }
-    let (group_exists, sender_is_member) = {
-        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        match db::get_group(&dbc, &group_id) {
-            Some(g) => (true, g.members.contains(&sender_id)),
-            None => (false, false),
-        }
-    };
-    if !group_exists || !sender_is_member {
+    let peer_key = group_state_peer_key(state, peer_id);
+    if !group_file_sender_identity_allowed(state, &group_id, &sender_id, peer_key.as_deref()) {
         return;
     }
     // 会话必须已经由合法 GroupFileOffer 建立；无 key 直接丢弃（不尝试其他密钥）

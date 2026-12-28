@@ -504,15 +504,17 @@ async fn handle_group_messages(state: &Arc<AppState>, peer_id: &str, msg: Messag
                     );
                     for removed in removed_members {
                         stop_departed_peer_files(state, &envelope.state.group_id, &removed);
-                        insert_group_system_message_with_id(
-                            state,
-                            &envelope.state.group_id,
-                            &departure_notice_id(state, &envelope.state.group_id, &removed),
-                            &group_member_removed_text(
+                        if let Some(notice_id) = departure_notice_id(state, &envelope.state.group_id, &removed) {
+                            insert_group_system_message_with_id(
                                 state,
-                                &resolve_nickname(state, &removed),
-                            ),
-                        );
+                                &envelope.state.group_id,
+                                &notice_id,
+                                &group_member_removed_text(
+                                    state,
+                                    &resolve_nickname(state, &removed),
+                                ),
+                            );
+                        }
                     }
                     let _ = state.app.emit("groups-updated", &envelope.state.group_id);
                 }

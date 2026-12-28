@@ -1672,6 +1672,48 @@ fn group_message_admission_binds_sender_key_to_v2_state_proof() {
     );
 }
 
+/// 2026-12-28 审查：群文件控制面（Offer/Chunk/Done/Cancel/Resume/完成 ACK）与群历史
+/// 请求/应答同样必须把链路对端当前 Ed25519 钉到已接受 v2 状态的成员自证。只凭
+/// device_id 仍在静态名册会让换过公钥的旧设备继续注文件/读历史/伪造回执。
+#[test]
+fn group_file_and_history_control_admission_binds_sender_key_to_v2_state_proof() {
+    let files = include_str!("network/transport/group_file.rs");
+    let helper = rust_fn_body(files, "fn group_file_sender_identity_allowed(");
+    assert!(
+        helper.contains("db::group_v2_sender_allowed(")
+            && helper.contains("state.identity.ed25519_public_b64()")
+            && helper.contains("peer_key.unwrap_or_default()"),
+        "群文件身份门必须同时核对当前本地身份、对端当前 Hello 公钥与签名状态成员自证"
+    );
+    for signature in [
+        "pub(crate) async fn handle_group_file_cancel(",
+        "async fn handle_group_file_resume(",
+        "async fn handle_group_file_offer(",
+        "async fn handle_group_file_done(",
+        "async fn handle_group_file_complete_ack(",
+        "async fn handle_group_file_chunk(",
+    ] {
+        let body = rust_fn_body(files, signature);
+        assert!(
+            body.contains("group_state_peer_key(")
+                && body.contains("group_file_sender_identity_allowed("),
+            "{signature} 缺少当前身份绑定门 ⇒ 换钥后的旧 device_id 仍可驱动群文件控制面"
+        );
+    }
+    let history = include_str!("network/group_history.rs");
+    for signature in [
+        "pub fn handle_reply(",
+        "pub async fn handle_request(",
+    ] {
+        let body = rust_fn_body(history, signature);
+        assert!(
+            body.contains("group_state_peer_key(")
+                && body.contains("db::group_v2_sender_allowed("),
+            "{signature} 缺少当前身份绑定门 ⇒ 换钥后的旧 device_id 仍可读/灌群历史"
+        );
+    }
+}
+
 /// 重连时的群历史补拉是群消息入库的第二条路径：历史页没有信封上的 Ed25519，对**当前成员**
 /// 必须用本机保存的当前 Hello/friend 身份证据（v2att + friends.ed25519）核对该 sender 仍
 /// 绑在已接受 v2 状态成员自证上；不符的行不落库，本地身份/状态读坏时整页 fail closed。
@@ -3634,9 +3676,12 @@ fn stale_owner_legacy_grant_rejects_departed_member_and_relays_leave_to_owner() 
     );
     assert!(
         accept_v2.contains("failed to read departed members")
-            && accept_v2.contains("reintroduced.is_empty()")
+            && accept_v2.contains("rejected_reintroductions.is_empty()")
+            && accept_v2.contains("candidate")
+            && accept_v2.contains(".invite_batches")
+            && accept_v2.contains("if signed_batch <= local_batch")
             && accept_v2.contains("state reintroduces departed member(s)"),
-        "departed 读取失败必须 fail closed；候选重新引入退群者必须返回明确原因且不继续写入"
+        "departed 读取失败必须 fail closed；候选重新引入退群者必须由签名 invite_batches 严格大于本机旧批次证明是退群后的合法重邀，否则返回明确原因且不继续写入"
     );
 
     let membership = include_str!("network/transport/group_membership.rs");

@@ -43,12 +43,51 @@ pub fn member_removed_action(
 /// 往指定群的会话插一条本地系统消息。
 ///
 /// 群的 conv_id 约定是 `group:{group_id}` —— 这个约定只有一处实现，避免各处手拼前缀。
-pub fn departure_notice_id(state: &AppState, group_id: &str, peer: &str) -> String {
-    let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    match db::invitation_number(&dbc, group_id, peer) {
-        Ok(batch) if matches!(db::get_group_state_v2(&dbc, group_id), Ok(Some(_))) =>
-            format!("sys-departure:{}:{group_id}:{batch}:{peer}", group_id.len()),
-        _ => uuid::Uuid::new_v4().to_string(),
+fn departure_notice_batch(
+    signed_removal: Option<&(u64, u64)>,
+    local_invitation: Option<u64>,
+) -> Option<u64> {
+    // 已接受签名状态里的 removals 批次是全体节点一致的权威值；离线跨过重邀周期的成员
+    // 本机 gk-invite 仍停在旧值，不能用它生成与在线端/群主端不同的确定性消息 id。
+    signed_removal
+        .map(|(batch, _)| *batch)
+        .or(local_invitation)
+}
+
+fn departure_notice_id_with_conn(
+    conn: &rusqlite::Connection,
+    group_id: &str,
+    peer: &str,
+) -> Result<String, String> {
+    let Some(envelope) = db::get_group_state_v2(conn, group_id)? else {
+        return Ok(uuid::Uuid::new_v4().to_string());
+    };
+    let signed = envelope.state.removals.get(peer);
+    let local = if signed.is_none() {
+        Some(db::invitation_number(conn, group_id, peer).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let batch = departure_notice_batch(signed, local).ok_or("missing departure batch")?;
+    Ok(format!(
+        "sys-departure:{}:{group_id}:{batch}:{peer}",
+        group_id.len()
+    ))
+}
+
+pub fn departure_notice_id(state: &AppState, group_id: &str, peer: &str) -> Option<String> {
+    let result = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        departure_notice_id_with_conn(&dbc, group_id, peer)
+    };
+    match result {
+        Ok(id) => Some(id),
+        Err(e) => {
+            state.logger.warn("group", format!(
+                "code=GROUP_DEPARTURE_NOTICE_ID_FAILED group={group_id} peer={peer} err={e}"
+            ));
+            None
+        }
     }
 }
 

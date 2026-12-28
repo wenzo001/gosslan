@@ -1,5 +1,8 @@
 /**
- * 群保护级别徽标的展示口径（只读提示，不参与发送 / 管理 / 换钥门控）。
+ * 群保护级别徽标的展示口径（只读提示，不参与发送 / 换钥门控）。
+ * 管理入口另用下方 `groupManagementAllowed`：它只看“本次读取是否失败”和可缓存的
+ * 成功数据，刷新中保留上一次成功档位以避免正在编辑的控件被卸载；读取失败时连群主
+ * 也隐藏（后端此时会 fail closed，不能显示看似可用但必然失败的管理按钮）。
  *
  * 后端 `get_group_protection_level` 有三种成功值：`"v2"`（整群确认处于新版保护且本机
  * 持有当前群钥）、`"legacy"`（从未接受签名状态的真旧版）与 `"unknown"`（已有签名治理
@@ -52,4 +55,30 @@ export function groupProtectionView(state: {
   if (state.failed) return "unknown";
   if (state.data === undefined) return null;
   return state.data === "v2" ? "v2" : state.data === "legacy" ? "legacy" : "unknown";
+}
+
+/**
+ * 成员面板管理入口的权限口径（与后端实际治理判断分别表达）：
+ * - 读取失败 ⇒ 管理入口一律关闭（包括群主；本地身份换钥/状态损坏时后端必然拒绝）。
+ * - 群主：成功回 `v2`/`unknown`/`legacy` 都保留管理入口；`unknown` 可能只是保护能力
+ *   暂不完整，群主的签名管理权并未因此交给 legacy 管理员。刷新期间保留上次成功数据。
+ * - 管理员：只有从未接受签名状态的真 legacy 群可管理；v2/unknown 不允许。
+ * - 首次查询尚未返回（`data === undefined`）时仅群主保留入口，不先向管理员开放。
+ */
+export function groupManagementAllowed(state: {
+  isOwner: boolean;
+  isAdmin: boolean;
+  failed: boolean;
+  data: unknown;
+}): boolean {
+  if (state.failed) return false;
+  if (state.isOwner) {
+    return (
+      state.data === undefined ||
+      state.data === "v2" ||
+      state.data === "legacy" ||
+      state.data === "unknown"
+    );
+  }
+  return state.isAdmin && state.data === "legacy";
 }

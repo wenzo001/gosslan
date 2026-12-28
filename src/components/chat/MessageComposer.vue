@@ -1537,10 +1537,16 @@ async function onPaste(e: ClipboardEvent) {
          不对称内距，多行文字顶部比左右少 8px、距工具条又只剩 4px，看起来挤在角上。 -->
     <div ref="composerCard" class="gosslan-composer relative rounded-[var(--gosslan-radius-2xl)] border border-[var(--gosslan-field-border)] bg-[var(--gosslan-panel)] p-3">
       <!-- 群聊 @ 成员选择：输入 @ 后浮出，↑↓ 导航 / Enter 或点击选中 -->
-      <OverlayScroll
+      <div
         v-if="mention && mentionFiltered.length > 0"
+        class="absolute bottom-full left-2 right-2 z-30 mb-2"
+      >
+      <!-- OverlayScroll 宿主由 .gosslan-os 强制 position:relative / height:100%；定位必须
+           落在真正的外层包裹上，否则 bottom-full 只相对流内静态位置偏移，列表底边会压进
+           输入卡（2026-12-28 UI 运行时探针 5px 交叠复现）。 -->
+      <OverlayScroll
         ref="mentionScrollRef"
-        class="surface-float absolute bottom-full left-2 right-2 z-30 mb-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] p-1"
+        class="surface-float rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] p-1"
         :style="{ maxHeight: `${MENTION_POP_MAX_H}px` }"
       >
         <div class="px-2 py-1 text-caption text-[var(--gosslan-text-2)]">{{ t("chat.composer.remind") }}</div>
@@ -1571,6 +1577,7 @@ async function onPaste(e: ClipboardEvent) {
           <span class="min-w-0 flex-1 truncate" :title="m.name"><HighlightText :text="m.name" :keyword="mentionKeyword" /></span>
         </button>
       </OverlayScroll>
+      </div>
       <!-- J2-2（旅程走查 2026-11-20）：对端离线时输入框上方给一行说明 —— 原来输入框
            不禁用也不提示，用户不知道消息发出去会发生什么（共享目录页有横幅，聊天窗没有对应物）。
            口径：不禁用（离线消息本来就该能发，入队等补发是系统既有行为），只说明白后果。

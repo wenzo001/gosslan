@@ -6,6 +6,46 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.27.6] - 2026-12-28
+
+### Fixes
+- Leave and removal notices use the signed invitation batch when available. A read failure is logged and no longer generates duplicate notices.
+
+## [7.27.5] - 2026-12-28
+
+### Fixes
+- Reconnecting members can receive signed leave notices. Older removal notices cannot delete a newly rejoined group.
+- Group history and file transfers check sender identity. Group controls, message input and scrolling have been updated.
+
+## [7.27.4] - 2026-12-28
+
+### Fixes
+- When a verified group key arrives before its roster, a delayed copy of the older roster can no longer replace that key during recovery.
+
+## [7.27.3] - 2026-12-28
+
+### Fixes
+- Joining a group, requesting history and reconnecting now use the same pending sync marker. Reconnect errors release the database lock before logging.
+
+## [7.27.2] - 2026-12-27
+
+### Fixes
+- The release notes now include English summaries of the recent group protection and recovery changes.
+
+## [7.27.1] - 2026-12-27
+
+### Fixes
+- Group cleanup failures now leave a diagnostic record. A missing leave proof returns an error instead of closing the app.
+- Older image messages can use the fallback preview again.
+
+## [7.27.0] - 2026-12-27
+
+### New and improved
+- Updated devices can establish mutually confirmed encrypted TCP sessions. Group details show the protection status and let you check again when it is unknown.
+- Owners approve membership and administrative changes in signed groups. Reconnecting members can recover keys and history. Pending removal notices follow ownership transfers.
+- Transfers stop when a participant loses access. Late key updates no longer replace newer rosters, and history sync only reports completion after saving its status.
+- Membership notices are deduplicated. Files retain their display names, and media previews, search and desktop scaling have been improved.
+
 ## [7.26.0] - 2026-12-18
 
 ### New & improved: large emoji, dialog/splitter polish and stability

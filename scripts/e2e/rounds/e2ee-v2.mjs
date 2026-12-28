@@ -752,6 +752,15 @@ async function hardKillOne(label) {
     while (pidAlive(pid) && nowMs() < until) await sleep(20);
   }
   if (pidAlive(pid)) throw new Error(`hardKill(${label})：pid ${pid} 在 SIGKILL 后仍活着`);
+  // Windows 上 PID 探测可能先于进程句柄发出退出信号。等写入者退出再采样，
+  // 否则最后一个在途分片可能被误算为离群后增长。自重启的 PID 不绑定旧句柄。
+  const child = procs.get(inst.n);
+  if (process.platform === "win32" && child?.pid === pid && child.exitCode == null && child.signalCode == null) {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`hardKill(${label})：未收到 pid ${pid} 退出信号`)), Math.max(0, until - nowMs()));
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+    });
+  }
   procs.delete(inst.n);
   return pid;
 }
@@ -769,7 +778,10 @@ async function killMidReceive(label, { tid, size, name, timeoutMs = 120_000 }) {
     if (len > 0) {
       const observed = len;
       const pid = await hardKillOne(label);
-      const partAtKill = partSizeOf(label, tid);
+      // 从重新打开的文件句柄取最终长度，避免使用目录缓存中的旧长度。
+      const fd = fs.openSync(path.join(recvDir(label), `${tid}.part`), "r");
+      let partAtKill;
+      try { partAtKill = fs.fstatSync(fd).size; } finally { fs.closeSync(fd); }
       if (partAtKill <= 0 || partAtKill >= size) {
         throw new Error(`${label} 强杀后 .part 长度不在 (0,size)：observed=${observed} partAtKill=${partAtKill} size=${size}`);
       }
@@ -1290,10 +1302,14 @@ async function scenario01() {
   const allM2 = ALL.map((i) => ({ l: i.label, rows: rowsOf(i, m2.msgId) }));
   // `--lie` 只翻这一条判据读的期望明文（预置/时序/投递一字不动）⇒ 红必须恰好落在这里，
   // 用来证明这些断言读的是真落库内容，不是「链路没跑也绿」。
-  const expectM1 = LIE ? `${m1.content}-LIE` : m1.content;
+  const matchesM1 = (expected) => allM1.every(({ rows }) => rows.length === 1 && rows[0].content === expected
+    && rows[0].sender_id === ctx.crypto.A.deviceId && rows[0].conv_id === `group:${G1}`);
+  if (LIE) {
+    if (!matchesM1(m1.content)) throw new Error("E2EE v2 M1 control failed");
+    console.log("E2EE v2 M1 control passed");
+  }
   check("01 A 发的群消息在四端各恰一行且明文/发送者/会话正确（不丢不重不串）",
-    allM1.every(({ rows }) => rows.length === 1 && rows[0].content === expectM1
-      && rows[0].sender_id === ctx.crypto.A.deviceId && rows[0].conv_id === `group:${G1}`),
+    matchesM1(LIE ? `${m1.content}-LIE` : m1.content),
     "四端各 1 行 / 明文 / sender=A / conv=group:g",
     JSON.stringify(allM1.map(({ l, rows }) => ({ l, n: rows.length, c: rows[0]?.content, s: ctx.labelByRuntime[rows[0]?.sender_id] ?? rows[0]?.sender_id }))));
   check("01 普通成员 C 发的群消息在四端各恰一行且明文/发送者/会话正确",
@@ -7774,21 +7790,46 @@ async function scenario28() {
     const labels = ["A", "B", "C"];
     const states = labels.map((l) => snap(NODES[l], G28));
     return states.every((s, i) => s.group?.creator === bId && s.state?.state?.creator === bId
-      && s.state?.state?.state_version >= 3 && s.gk === k2b64 && s.epoch === 2
+      // A 签的转让封套（issuer=A/creator=B/v3）本身就是新群主可用的合法当前状态。
+      // 新群主接收到它后不会凭空定时重签；下一次真实 Hello 才会由 B 签出 v4。
+      && ((s.state?.state?.state_version === 3 && s.state?.issuer === aId)
+        || (s.state.state.state_version > 3 && s.state?.issuer === bId))
+      && s.gk === k2b64 && s.epoch === 2
       && v2Mirror(NODES[labels[i]], G28, s).active)
       && new Set(states.map((s) => JSON.stringify(s.state))).size === 1;
-  }, 120_000, "28 A→B 转让后 A/B/C 收敛同一 B 签发状态（creator=B/K2/epoch2/active）");
+  }, 120_000, "28 A→B 转让封套被 A/B/C 接受并收敛（creator=B/K2/epoch2/active）");
+  // 走真实重启/Hello 让 B 以新群主身份签出下一版，避免把“自然先重签”当成退群前置。
+  await stopOne(NODES.B);
+  await sleep(1000);
+  launch(NODES.B);
+  await bootWait(NODES.B, "28 新群主重签 ");
+  await waitFor(() => {
+    const labels = ["A", "B", "C"];
+    const states = labels.map((l) => snap(NODES[l], G28));
+    return states.every((s, i) => s.group?.creator === bId && s.state?.state?.creator === bId
+      && s.state?.issuer === bId && s.state.state.state_version > 3
+      && s.gk === k2b64 && s.epoch === 2
+      && v2Mirror(NODES[labels[i]], G28, s).active)
+      && new Set(states.map((s) => JSON.stringify(s.state))).size === 1;
+  }, 120_000, "28 B 重启收到真实 Hello 后签出下一版并被 A/C 接受（issuer=B/creator=B/v>3/K2/epoch2/active）");
   await sleep(800);
   const preTransferLeave = ["A", "B", "C"].map((l) => snap(NODES[l], G28));
   const vBeforeLeave = preTransferLeave[0].state?.state?.state_version;
   const inviteSlotB = `gk-invite:${Buffer.byteLength(G28, "utf8")}:${G28}${cId}`;
   const cInviteOnB = setting(NODES.B, inviteSlotB) ?? "0";
-  check("28 转让后落点：A→B 转让封套（issuer=A/creator=B/version3）经真实 Hello 被 B/C 接受；A/B/C 同一 B 签发当前状态（creator=B、state_version≥3、K282/epoch2/active），本地 group.creator=B；B 作为新群主对 C 的当前邀请批次仍为 0（C 未重邀）",
+  const transferStored = ["A", "B", "C"].map((l) => {
+    try { return JSON.parse(setting(NODES[l], `gsv2-xfer:${G28}`) ?? "[]"); } catch { return []; }
+  });
+  check("28 转让后落点：A→B 转让封套（issuer=A/creator=B/v3）经真实 Hello 被 A/B/C 接受并持久化在转让链；B 重启经真实 Hello 签出并扇出下一版（issuer=B/creator=B/v>3/K282/epoch2/active），三端收敛同一封套且 group.creator=B；B 作为新群主对 C 的当前邀请批次仍为 0（C 未重邀）",
     preTransferLeave.every((s, i) => s.group?.creator === bId && s.state?.state?.creator === bId
-      && s.state?.state?.state_version === vBeforeLeave && s.gk === k2b64 && s.epoch === 2
+      && s.state?.issuer === bId && vBeforeLeave > 3
+      && s.state.state.state_version === vBeforeLeave
+      && s.gk === k2b64 && s.epoch === 2
+      && transferStored[i].some((e) => e.state?.state_version === 3
+        && e.issuer === aId && e.state?.creator === bId)
       && v2Mirror(NODES[["A", "B", "C"][i]], G28, s).active),
-    "A/B/C 同一状态 creator=B/K2/epoch2/active；gk-invite:C=0",
-    JSON.stringify({ v: vBeforeLeave, inv: cInviteOnB, A: brief(preTransferLeave[0]), B: brief(preTransferLeave[1]), C: brief(preTransferLeave[2]) }));
+    "A/B/C 同一 B 签发状态 creator=B/v>3/K2/epoch2/active；转让链含 A 签 v3；gk-invite:C=0",
+    JSON.stringify({ v: vBeforeLeave, inv: cInviteOnB, storedTransfer: transferStored.map((x) => x.map((e) => [e.state?.state_version, e.issuer])), A: brief(preTransferLeave[0]), B: brief(preTransferLeave[1]), C: brief(preTransferLeave[2]) }));
 
   await stopOne(NODES.C);
   await sleep(1500);
@@ -8720,6 +8761,9 @@ export async function runE2eeV2MultiNode() {
     return 0;
   } catch (e) {
     console.error(`\n✗ E2EE v2 四节点验收异常：${e.message}`);
+    if (e.code === "ERR_SQLITE_ERROR") {
+      console.error("SQLite", e.errcode, e.errstr, e.stack?.split("\n").filter((s) => s.trim().startsWith("at ")).slice(0, 8).join("\n"));
+    }
     writeDebugArtifacts(e.message);
     await stopAll().catch((e2) => {
       console.error("清理失败：", e2.message);

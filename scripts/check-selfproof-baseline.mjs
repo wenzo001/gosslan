@@ -143,7 +143,7 @@ if (!SYNC) {
  *   `✗ …自证红 N 条` / `✅ …自证…T 格…`          → 判据自查档的格级结论
  */
 function parseVerdict(out) {
-  const red = /✗ (\d+)\/(\d+) 条断言报红/.exec(out);
+  const red = /✗ (?:E2EE v2 四节点验收：)?(\d+)\/(\d+) 条断言报红/.exec(out);
   if (red) return { red: Number(red[1]), total: Number(red[2]), unit: "条断言", green: false };
   const green = /全绿（(\d+) 条断言）/.exec(out);
   if (green) return { red: 0, total: Number(green[1]), unit: "条断言", green: true };
@@ -162,9 +162,18 @@ function parseVerdict(out) {
 }
 
 function runEntry(name) {
-  const r = spawnSync("npm", ["run", name], { cwd: ROOT, encoding: "utf8", maxBuffer: 64 << 20 });
+  // Windows 的 npm.cmd 不能直接交给 spawnSync，沿用当前 Node 的 npm CLI。
+  const cli = process.env.npm_execpath || path.join(path.dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
+  const [command, ...args] = process.platform === "win32" ? [process.execPath, cli] : ["npm"];
+  const r = spawnSync(command, [...args, "run", name], { cwd: ROOT, encoding: "utf8", maxBuffer: 64 << 20 });
   const out = `${r.stdout || ""}\n${r.stderr || ""}`;
   const v = parseVerdict(out);
+  if (name === "test:e2e:e2ee-v2-selfproof" && !(r.status === 1 && v?.red === 1
+      && out.includes("❌ 01 A 发的群消息在四端各恰一行且明文/发送者/会话正确（不丢不重不串）")
+      && out.includes("E2EE v2 M1 control passed"))) {
+    console.error("  ✗ --lie 必须先通过真实 M1 对照，且只有期望明文变异断言失败");
+    return { name, exit: r.status ?? 1, red: null, total: null, unit: null, parseFail: true };
+  }
   if (!v) {
     console.error(`  ✗ ${name}：读不出结论行（四种已知形状都没命中）—— 退码 ${r.status}。`
       + `不猜，直接判工具坏。`);

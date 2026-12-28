@@ -143,6 +143,24 @@ const CDP_PORT = Number(process.env.GOSSLAN_PROBE_CDP || 9444);
  */
 const CDP_CALL_MS = Number(process.env.GOSSLAN_CDP_CALL_MS || 45_000);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/**
+ * 显式触摸滑动（touchStart → 多步 touchMove → touchEnd）。Chrome 153 无头里
+ * `Input.synthesizeScrollGesture(gestureSourceType:"touch")` 会在真实可滚容器上返回成功
+ * 却一格不滚（2026-12-28 实测：wheel/程序化正常、synthesize 位移恒 0），因此需要真滚动
+ * 的判据统一走 CDP 原始触摸事件序列；调用前必须已开启 touch emulation。
+ */
+async function touchSwipe(cdp, { x, y, dx = 0, dy = -220, steps = 10, holdMs = 16 }) {
+  const point = (px, py) => ({ x: Math.round(px), y: Math.round(py), radiusX: 1, radiusY: 1, force: 1, id: 1 });
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point(x, y)] });
+  for (let i = 1; i <= steps; i += 1) {
+    await sleep(holdMs);
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [point(x + (dx * i) / steps, y + (dy * i) / steps)],
+    });
+  }
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+}
 const nowMs = () => Date.now();
 
 // ── 断言账本（终局由台账推导，不看"有没有抛异常"）──────────────────
@@ -7875,16 +7893,19 @@ async function runScrollInput(cdp, url) {
   table.pageDown = pd.reading;
 
   // ④ 手势 + 惯性（yDistance 正值 = 向上滚）。**必须用 touch**：mouse 手势不 produce fling。
-  //    这一趟放在**最后**并单独 try/catch：本机实测 touch 手势会让探针页导航/关掉 CDP target
-  //    （"Inspected target navigated or closed"）⇒ 前面的几格不能被它连坐。
+  //    2026-12-28：synthesizeScrollGesture(touch) 在 Chrome 153 无头下返回成功但位移恒 0，
+  //    改为显式 touchStart→多步 touchMove→touchEnd，并从滚动中段向上滑（顶部/底部无法再滚）。
   try {
-    await cdp.eval("window.__sw2.reset(500)");
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    await cdp.eval(`(() => {
+      const cur = window.__probe.scroller();
+      cur.scrollTop = Math.floor(Math.max(0, cur.scrollHeight - cur.clientHeight) * 0.6);
+      return true;
+    })()`);
+    await sleep(350);
     await cdp.eval("window.__sw2.start()");
     const beforeSwipe = await cdp.eval("window.__sw2.top()");
-    await cdp.send("Input.synthesizeScrollGesture", {
-      x: rect.x, y: rect.y, xDistance: 0, yDistance: 600, speed: 1200,
-      gestureSourceType: "touch", preventFling: false,
-    });
+    await touchSwipe(cdp, { x: rect.x, y: rect.y, dy: -220, steps: 12, holdMs: 18 });
     const afterGesture = await cdp.eval("window.__sw2.top()");
     await sleep(400);
     const afterMomentum = await cdp.eval("window.__sw2.top()");
@@ -7896,6 +7917,8 @@ async function runScrollInput(cdp, url) {
   } catch (e) {
     table.swipe = { error: String(e && e.message || e).slice(0, 160), momentum: 0 };
     console.log("  · 手势趟不可用（本引擎/本页）：" + table.swipe.error);
+  } finally {
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
   }
 
   const moved = (m) => !!m && Math.abs(m.moved || 0) >= 100;
@@ -9113,14 +9136,12 @@ async function runCodeBlock(cdp, url) {
     const pre = document.querySelector('pre.code-pre');
     if (!pre) return null;
     const r = pre.getBoundingClientRect();
-    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + 20) };
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(100, r.height / 2)) };
   })()`);
   if (box) {
-    // yDistance 为负 = 手指向上滑 = 内容向上滚（与鼠标滚轮的符号相反）。
-    await cdp.send("Input.synthesizeScrollGesture", {
-      x: box.x, y: box.y, xDistance: 0, yDistance: -180,
-      gestureSourceType: "touch", speed: 300,
-    });
+    // Chrome 153 无头：synthesizeScrollGesture(touch) 在这个可滚 pre 上位移恒 0；改用
+    // 显式触摸序列，从代码区中间上滑，让浏览器自己把内部 pre 作为滚动目标。
+    await touchSwipe(cdp, { x: box.x, y: box.y, dy: -140, steps: 8, holdMs: 16 });
     await sleep(400);
   }
   const mobileAfter = await cdp.eval(measureExpr);
@@ -9304,10 +9325,9 @@ async function runCodeFold(cdp, url) {
         const preTouch = await cdp.eval("window.__probe.codefoldMeasure()");
         const pt2 = await cdp.eval("window.__probe.codefoldPoint()");
         if (pt2) {
-          await cdp.send("Input.synthesizeScrollGesture", {
-            x: pt2.x, y: pt2.y, xDistance: 0, yDistance: -180,
-            gestureSourceType: "touch", speed: 300,
-          });
+          // 同 codeblock：Chrome 153 无头的 synthesizeScrollGesture(touch) 不驱动滚动。
+          // 折叠态 pre 不滚，显式上滑必须由外层消息列表接管。
+          await touchSwipe(cdp, { x: pt2.x, y: pt2.y, dy: -220, steps: 12, holdMs: 16 });
         }
         await sleep(500);
         const afterTouch = await cdp.eval("window.__probe.codefoldMeasure()");
@@ -14946,6 +14966,19 @@ async function runTouchRoster(cdp, url) {  // 触摸仿真必须在**页面加�
     const mounted = await cdp.eval("window.__probe.install('/src/components/MessageItem.vue', '', "
       + JSON.stringify(JSON.stringify(props)) + ")");
     check("移动端触摸：消息行挂载成功", !!mounted && mounted.ok === true, "install ok", JSON.stringify(mounted));
+    // 浏览器只会对**可滚动祖先**把竖向触摸升级为滚动并发 pointercancel/touchcancel。
+    // 只挂一条消息在默认 host 里没有任何可滚动区，之前 cancel=0 是夹具问题。
+    const scrollFixture = await cdp.eval(`(() => {
+      const h = document.getElementById('probe-host');
+      h.style.height = '420px';
+      h.style.overflowY = 'auto';
+      h.style.boxSizing = 'border-box';
+      h.style.padding = '240px 0 900px';
+      return { scrollable: h.scrollHeight > h.clientHeight, scrollH: h.scrollHeight, clientH: h.clientHeight };
+    })()`);
+    check("移动端触摸：夹具提供真实可滚动祖先（否则 cancel 判据无前提）",
+      !!scrollFixture && scrollFixture.scrollable === true, "scrollHeight > clientHeight",
+      JSON.stringify(scrollFixture));
     const chip = await cdp.eval(`(() => {
       const b = document.querySelector('[data-reaction-chip]');
       if (!b) return null;
@@ -14990,22 +15023,16 @@ async function runTouchRoster(cdp, url) {  // 触摸仿真必须在**页面加�
         "addEventListener('touchcancel', () => { window.__cancelSeen.touch++; }, true);" +
         "return true; })()",
     );
-    await cdp.send("Input.synthesizeScrollGesture", {
-      x: chip.x,
-      y: chip.y,
-      xDistance: 0,
-      yDistance: -120,
-      gestureSourceType: "touch",
-      speed: 800,
-      preventFling: true,
-    });
+    await cdp.eval("window.__tapRosterScroll = document.getElementById('probe-host').scrollTop");
+    await touchSwipe(cdp, { x: chip.x, y: chip.y, dy: -180, steps: 10, holdMs: 16 });
     await sleep(700);
     const seen = await cdp.eval("window.__cancelSeen");
+    const rosterScrolled = await cdp.eval("document.getElementById('probe-host').scrollTop - window.__tapRosterScroll");
     check(
-      "移动端触摸：在胶囊上起手竖向滑，浏览器确实把这次触摸判成了滚动（收到 pointercancel/touchcancel）",
-      !!seen && seen.pointer + seen.touch > 0,
-      "cancel 计数 > 0",
-      JSON.stringify(seen),
+      "移动端触摸：在胶囊上起手竖向滑，浏览器确实把这次触摸判成滚动（scrollTop 前进且收到 pointercancel/touchcancel）",
+      !!seen && seen.pointer + seen.touch > 0 && rosterScrolled > 0,
+      "scrollTop 增大 且 cancel 计数 > 0",
+      JSON.stringify({ seen, rosterScrolled }),
     );
     const afterScroll = await cdp.eval("!!document.querySelector('[data-reaction-roster]')");
     check(
@@ -15015,12 +15042,23 @@ async function runTouchRoster(cdp, url) {  // 触摸仿真必须在**页面加�
       "afterScroll=" + afterScroll + " cancel=" + JSON.stringify(seen),
     );
     // 反控：同一个坐标**按住不动**超过 450ms 必须弹（上面那条"没弹"只有在"静止会弹"成立时才有意义）
-    await touch("touchStart", [chip]);
+    // 滚动已把胶囊移走，必须重读它滚动后的真实坐标；拿滚动前的旧坐标按住会落在空白处（假红）。
+    const chipAfterScroll = await cdp.eval(`(() => {
+      const b = document.querySelector('[data-reaction-chip]');
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+        visible: r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight };
+    })()`);
+    check("移动端触摸：滚动后回应胶囊仍在视口内且坐标可重读（反控前提）",
+      !!chipAfterScroll && chipAfterScroll.visible === true,
+      "visible=true", JSON.stringify(chipAfterScroll));
+    if (chipAfterScroll) await touch("touchStart", [chipAfterScroll]);
     await sleep(650);
     const afterStill = await cdp.eval("!!document.querySelector('[data-reaction-roster]')");
     check(
-      "移动端触摸：同一坐标按住不动仍会弹（证明上一条的『没弹』是取消生效，不是这条路径整个坏了）",
-      afterStill === true,
+      "移动端触摸：重读滚动后的胶囊坐标按住不动仍会弹（证明上一条的『没弹』是取消生效，不是这条路径整个坏了）",
+      !!chipAfterScroll && afterStill === true,
       "名单出现",
       "afterStill=" + afterStill,
     );
@@ -16633,6 +16671,15 @@ async function runNotifNav(cdp, url) {
   await cdp.eval("window.__probe.install('/src/layouts/ResponsiveLayout.vue', '', "
     + JSON.stringify(JSON.stringify({ router: true, hostHeight: "800px" })) + ")");
   await sleep(1200);
+  // 应用启动时的模块级 useRecentSearches 已经 load() 过一次（早于上面写 localStorage），
+  // 所以只在导航前写 key 不会进内存。这里走产品自己的记账入口种一条已提交搜索，再等
+  // 响应式刷新；随后点空搜索框才应展开最近搜索下拉。
+  await cdp.eval(`(async () => {
+    const { addRecentSearch } = await import('/src/composables/useRecentSearches.ts');
+    addRecentSearch('旧搜索词');
+    await window.__probe.vue.nextTick();
+    return true;
+  })()`);
   const seeded = await cdp.eval(`(async () => {
     const { useChatStore } = await import('/src/stores/useChatStore.ts');
     const { useAppStore } = await import('/src/stores/useAppStore.ts');
@@ -17111,6 +17158,15 @@ async function runCtxMenu(cdp, url) {
     check("成员浮窗发起聊天：发出 start-chat(bob)（关闭面板由父组件导航后负责，见下文 full-app e2e）",
       popoverState.hasStart && memberChatEvents.some((e) => e[0] === 'start-chat' && e[1] === 'bob'),
       "start-chat(bob)", JSON.stringify(memberChatEvents));
+    // 发起聊天会关闭成员资料浮窗；浮窗退场的 FocusScope 会把焦点还给头像触发器。
+    // 必须等退场 DOM 和延迟焦点归还都结束，否则它会关闭刚打开的成员右键菜单（误报）。
+    await cdp.eval(`(async () => {
+      for (let i = 0; i < 120 && document.querySelector('[data-member-popover]'); i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return true;
+    })()`);
     await cdp.eval("window.__probe.reset()");
     const rowHit = await cdp.eval(`(() => {
       const row = document.querySelector('[data-member-row][data-member-id="bob"]');
@@ -19222,7 +19278,11 @@ async function runContactJump(cdp, url) {
   await sleep(2200);
   await cdp.eval(PAGE_FIXTURE);
   // 真实用户多半有最近搜索历史：点击空搜索框应当稳定展开最近搜索，而不是闪一下关掉。
-  await cdp.eval("try { localStorage.setItem('gosslan:recent-searches', JSON.stringify(['旧搜索词'])); } catch (e) {}");
+  // 最近搜索是模块级单例，挂载前可能已经读过存储。通过生产入口同时更新内存与持久化。
+  await cdp.eval(`(async () => {
+    const { addRecentSearch } = await import('/src/composables/useRecentSearches.ts');
+    addRecentSearch('旧搜索词');
+  })()`);
   await cdp.eval(`(() => {
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
@@ -19325,6 +19385,18 @@ async function runContactJump(cdp, url) {
   // 有最近搜索历史时应稳定展开并保持打开，而不是「TRUE→FALSE」闪一下。
   await startDropTrace();
   const p2 = await inputPoint();
+  const atExpr = p2 ? `document.elementFromPoint(${p2.x}, ${p2.y})` : "null";
+  const preClick2 = await cdp.eval(`(async () => {
+    const { useRecentSearches } = await import('/src/composables/useRecentSearches.ts');
+    const recent = useRecentSearches().recentSearches.value;
+    const inputs = [...document.querySelectorAll('#probe-host input[role="searchbox"]')].map((el) => {
+      const r = el.getBoundingClientRect();
+      return { value: el.value, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height),
+        visible: r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden' };
+    });
+    const at = ${atExpr};
+    return { recent: [...recent], inputs, hit: at ? at.tagName + '.' + String(at.className).slice(0, 60) : null };
+  })()`);
   if (p2) await cdp.click(p2.x, p2.y);
   await sleep(500);
   const trace2 = await stopDropTrace();
@@ -19333,7 +19405,7 @@ async function runContactJump(cdp, url) {
       && !trace2.probe.some((e) => e.present && e.text.length === 0)
       && trace2.dropText.includes("旧搜索词"),
     "展开并保持打开，内容=旧搜索词",
-    JSON.stringify({ p2, trace2 }));
+    JSON.stringify({ p2, preClick2, trace2 }));
   // 反向：点真正的「外面」（右侧消息区）时仍要正常收起，不能为了防闪退把外点关闭也堵死。
   const mainPt = await cdp.eval(`(() => {
     const el = document.querySelector('#probe-host main') || document.body;
@@ -20047,7 +20119,8 @@ async function runBleed(cdp, url) {
     const bf = (el) => { const s = st(el); return s ? String(s.backdropFilter || s.webkitBackdropFilter || 'none') : 'none'; };
     const rect = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; };
     const main = host ? host.querySelector('main') : null;
-    const aside = host ? host.querySelector('aside') : null;
+    // NavRail 也是 <aside>，且排在会话列表前；只量真正的左列会话列表。
+    const aside = host ? host.querySelector('aside:not([role="navigation"])') : null;
     const chatRoot = main ? main.querySelector('[data-lang-menu-boundary]') : null;
     const body = chatRoot || main;
     const listArea = body ? body.querySelector('.vlist') : null;
@@ -20153,10 +20226,10 @@ async function runBleed(cdp, url) {
       if (isMobile) {
         const pts = gridPoints(layer.main.rect);
         const a = await sample(pts);
-        await cdp.eval(`(() => { const a = document.querySelector('#probe-host aside'); if (a) a.style.visibility = 'hidden'; return true; })()`);
+        await cdp.eval(`(() => { const a = document.querySelector('#probe-host aside:not([role="navigation"])'); if (a) a.style.visibility = 'hidden'; return true; })()`);
         await sleep(160);
         const b = await sample(pts);
-        await cdp.eval(`(() => { const a = document.querySelector('#probe-host aside'); if (a) a.style.visibility = ''; return true; })()`);
+        await cdp.eval(`(() => { const a = document.querySelector('#probe-host aside:not([role="navigation"])'); if (a) a.style.visibility = ''; return true; })()`);
         let maxD = 0, hit = 0, worst = null;
         for (let i = 0; i < pts.length; i++) {
           const x = hexRgb(a.hexes[i]), y = hexRgb(b.hexes[i]);
@@ -20208,6 +20281,9 @@ async function runBleed(cdp, url) {
         `aside.vis=${back.aside.vis} main.x=${Math.round(back.main.rect.x)} vw=${back.vw}`);
       await cdp.eval(`(async () => {
         const R = await import('/src/router/main.ts');
+        // 真正点击会话时 ResponsiveLayout 同时更新移动端视图和路由。
+        const { useAppStore } = await import('/src/stores/useAppStore.ts');
+        useAppStore(window.__pinia).setMobileView('chat');
         await R.mainRouter.push({ name: 'conversation', params: { convId: 'peer-demo' } });
         await new Promise((r) => setTimeout(r, 500));
       })()`);
@@ -20611,7 +20687,7 @@ async function runPaneFade(cdp, url) {
 
   const backToChats = `(async () => {
     const host = document.getElementById('probe-host');
-    const aside = host.querySelector('aside'), main = host.querySelector('main');
+    const aside = host.querySelector('aside:not([role="navigation"])'), main = host.querySelector('main');
     aside.style.cssText = ''; main.style.cssText = '';
     for (const an of document.getAnimations()) { try { an.cancel(); } catch {} }
     const R = await import('/src/router/main.ts');
@@ -20625,7 +20701,7 @@ async function runPaneFade(cdp, url) {
     const found = await cdp.eval(`(async () => {
       const targetAnimations = () => {
         const host = document.getElementById('probe-host');
-        const aside = host && host.querySelector('aside');
+        const aside = host && host.querySelector('aside:not([role="navigation"])');
         const main = host && host.querySelector('main');
         return document.getAnimations().filter((a) => a.effect &&
           (a.effect.target === aside || a.effect.target === main));
@@ -20657,7 +20733,7 @@ async function runPaneFade(cdp, url) {
       })()`);
       await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       const p = await cdp.eval(`(() => {
-        const aside = document.getElementById('probe-host').querySelector('aside');
+        const aside = document.getElementById('probe-host').querySelector('aside:not([role="navigation"])');
         const tx = new DOMMatrixReadOnly(getComputedStyle(aside).transform).m41;
         return -tx / (innerWidth * 0.3);
       })()`);
@@ -20667,7 +20743,7 @@ async function runPaneFade(cdp, url) {
     await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
     const pose = await cdp.eval(`(() => {
       const host = document.getElementById('probe-host');
-      const aside = host.querySelector('aside');
+      const aside = host.querySelector('aside:not([role="navigation"])');
       const main = host.querySelector('main');
       const as = getComputedStyle(aside);
       const ar = aside.getBoundingClientRect(), mr = main.getBoundingClientRect();
@@ -20730,7 +20806,7 @@ async function runPaneFade(cdp, url) {
     if (!fr) return null;
     if (unclip) {
       await cdp.eval(`(() => {
-        const a = document.getElementById('probe-host').querySelector('aside');
+        const a = document.getElementById('probe-host').querySelector('aside:not([role="navigation"])');
         const main = document.getElementById('probe-host').querySelector('main');
         a.style.setProperty('clip-path', 'inset(0 0 0 0)', 'important');
         // 不透明聊天列本来就会盖住列表；把主列临时半透明，像素量具才仍有可证伪的对照。
@@ -20743,7 +20819,7 @@ async function runPaneFade(cdp, url) {
     const shotName = `${unclip ? "unclip" : "clip"}-e${String(e).replace(".", "_")}-A.png`;
     fs.writeFileSync(path.join(shotDir, shotName), Buffer.from(a.data, "base64"));
     await cdp.eval(`(() => {
-      const a = document.getElementById('probe-host').querySelector('aside');
+      const a = document.getElementById('probe-host').querySelector('aside:not([role="navigation"])');
       a.style.setProperty('visibility', 'hidden', 'important');
       return true;
     })()`);
@@ -21369,12 +21445,13 @@ async function runListMetrics(cdp, url) {
     const hostR = host ? host.getBoundingClientRect() : null;
     const back = host ? host.querySelector('button[aria-label="返回"]') : null;
     const search = host ? host.querySelector('input[type="search"], input[placeholder]') : null;
+    const searchField = search ? search.closest('.gosslan-field') : null;
     return {
       host: host ? { l: +hostR.left.toFixed(1), r: +hostR.right.toFixed(1), w: +hostR.width.toFixed(1) } : null,
       header: rect(header), headerPadL: hPadL, headerPadR: hPadR,
       headerContentL: header ? +(header.getBoundingClientRect().left + hPadL).toFixed(1) : null,
       headerContentR: header ? +(header.getBoundingClientRect().right - hPadR).toFixed(1) : null,
-      back: rect(back), search: rect(search),
+      back: rect(back), search: rect(search), searchField: rect(searchField),
       scroller: scR, sbw,
       scPadL, scCls,
       row: rect(row),
@@ -21691,11 +21768,13 @@ async function runListMetrics(cdp, url) {
       "rowPadL == rowPadR > 0",
       `padL=${F.rowPadL} padR=${F.rowPadR}`);
     // 收藏面板没有 <header>（头部是自绘的返回键 + 标题行）：内容竖线用搜索框左缘代表。
-    const favLine = F.search ? F.search.l : (F.back ? F.back.l : null);
-    check("收藏面板：行内容线与搜索框左缘同为一条竖线",
+    // SearchField 的可见外框是 .gosslan-field（透明 input 本体左缘还含图标+内距，不能拿来
+    // 对行内容线）；旧测量拿 input.l=49 报假红，真实外框左缘 12 与行内容一致。
+    const favLine = F.searchField ? F.searchField.l : (F.search ? F.search.l : (F.back ? F.back.l : null));
+    check("收藏面板：行内容线与搜索框外壳左缘同为一条竖线",
       favLine !== null && !!F.row && Math.abs(favLine - (F.row.l + F.rowPadL)) <= 1,
-      "|搜索框左缘 - (row.l + rowPadL)| ≤ 1px",
-      `search.l=${favLine} back=${JSON.stringify(F.back)} row.l=${F.row && F.row.l} rowPadL=${F.rowPadL}`);
+      "|搜索框外壳左缘 - (row.l + rowPadL)| ≤ 1px",
+      `searchField.l=${favLine} search.l=${F.search && F.search.l} back=${JSON.stringify(F.back)} row.l=${F.row && F.row.l} rowPadL=${F.rowPadL}`);
     await shot("favorites-after");
     await injectOld();
     out.favoritesOld = await page(MEASURE_PANEL);
@@ -23678,10 +23757,26 @@ async function runStage6Mobile(cdp, url) {
     const base = first ? opaqueBg(first.parentElement || first) : { r: 255, g: 255, b: 255, a: 1 };
     const markBg = first ? over(parse(getComputedStyle(first).backgroundColor), base) : base;
     const markFg = first ? parse(getComputedStyle(first).color) : { r: 0, g: 0, b: 0, a: 1 };
-    const input = document.querySelector('input');
-    if (input) input.focus();
-    const inputCs = input ? getComputedStyle(input) : null;
     const dlg = document.querySelector('[role="dialog"]');
+    const input = dlg?.querySelector('.gosslan-field-input');
+    const field = input?.closest('.gosslan-field');
+    const readBorder = () => {
+      if (!field) return null;
+      field.getAnimations().filter(a => a.transitionProperty === 'border-color' ||
+        /border-.*-color/.test(a.transitionProperty)).forEach(a => a.finish());
+      const cs = getComputedStyle(field);
+      return { width: cs.borderTopWidth, style: cs.borderTopStyle, color: cs.borderTopColor };
+    };
+    input?.blur();
+    const blurred = readBorder();
+    input?.focus();
+    const focused = readBorder();
+    const sample = document.createElement('span');
+    sample.style.color = 'var(--gosslan-primary)';
+    field?.append(sample);
+    const primary = getComputedStyle(sample).color;
+    sample.remove();
+    const inputCs = input ? getComputedStyle(input) : null;
     const dr = dlg ? dlg.getBoundingClientRect() : null;
     return { marks: marks.length,
       markBg: markBg && [markBg.r, markBg.g, markBg.b].map((n) => Math.round(n)),
@@ -23691,6 +23786,7 @@ async function runStage6Mobile(cdp, url) {
       outlineStyle: inputCs ? inputCs.outlineStyle : '',
       outlineColor: inputCs ? inputCs.outlineColor : '',
       boxShadow: inputCs ? inputCs.boxShadow : '',
+      blurred, focused, primary, active: !!input && document.activeElement === input,
       overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       dialog: dr ? { l: Math.round(dr.left), r: Math.round(dr.right), t: Math.round(dr.top), b: Math.round(dr.bottom),
         vw: innerWidth, vh: innerHeight } : null };
@@ -23740,11 +23836,12 @@ async function runStage6Mobile(cdp, url) {
       const alpha = nums.length >= 4 ? nums[3] : 1;
       return m.outlineWidth === "0px" || alpha <= 0.01;
     };
-    check(`stage6·${s.tag}：C2 焦点提示来自文本控件的 1px inset（无 2px 可见外框）`,
-      outlineInvisible(light) && light.boxShadow.includes("inset"),
-      "outline 不可见（style=none 或 alpha≈0）/ boxShadow 含 inset",
-      JSON.stringify({ outlineWidth: light.outlineWidth, outlineStyle: light.outlineStyle,
-        outlineColor: light.outlineColor, boxShadow: light.boxShadow }));
+    // SearchField 在外层 .gosslan-field 画 1px 边框。失焦对照防止常亮边框蒙混过关。
+    check(`stage6·${s.tag}：C2 搜索框聚焦时 1px 边框变为主题色，输入框无重复外框`,
+      [light, dark].every(m => m.active && outlineInvisible(m) && m.boxShadow === "none"
+        && m.focused?.width === "1px" && m.focused.style === "solid"
+        && m.focused.color === m.primary && m.blurred?.color !== m.primary),
+      "两套主题下聚焦变色，失焦恢复", JSON.stringify({ light, dark }));
     rows.push({ size: s.tag, light, dark });
   }
   console.log("  · stage6 分档读数：" + JSON.stringify(rows.map((r) => ({
@@ -26634,7 +26731,8 @@ async function runContextGuard(cdp, url) {
    *
    * 故障注入（只给本机验收收尾）：GOSSLAN_CTXGUARD_FAIL=check|throw。
    */
-  const restoreWidth = await cdp.eval("window.innerWidth").catch(() => null);
+  const priorViewport = await cdp.eval("({width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio})");
+  const restoreWidth = priorViewport.width;
   try {
     // ───────────────────────── 桌面视口 ─────────────────────────
     await cdp.send("Emulation.setDeviceMetricsOverride", {
@@ -27204,7 +27302,7 @@ async function runContextGuard(cdp, url) {
       return { prevented: ev.defaultPrevented };
     })()`);
 
-    // ① 长按正文：不起自定义面板；contextmenu 也放行（应用侧证据；系统菜单本身 Chrome 给不了）
+    // ① 与 longPress.test.ts 相同，普通模式长按正文弹面板，进入选择文字后才放行原生选区。
     await touchStart(mBubble);
     await sleep(720);
     const holdText = await sheetState();
@@ -27212,16 +27310,16 @@ async function runContextGuard(cdp, url) {
     const textCtxRoot = await ctxEventOn("#probe-host .gosslan-bubble-text");
     await touchEnd();
     await sleep(200);
-    check("移动端·长按正文：**不弹** Gosslan 面板（长按留给系统原生选字）",
-      holdText.sheet === false && holdText.menu === false,
-      "sheet=false / menu=false", JSON.stringify(holdText));
-    check("移动端·target 被 WebKit 上提到气泡根：仍放行 contextmenu（同一次触摸起点是正文）",
-      !!textCtxRoot && textCtxRoot.prevented === false,
-      "prevented=false", JSON.stringify(textCtxRoot));
+    check("移动端·长按正文弹出自定义面板，提供复制和选择文字",
+      holdText.sheet && !holdText.menu && holdText.sheetText.includes(L.copyMsg),
+      "sheet=true / menu=false / 复制消息", JSON.stringify(holdText));
+    check("移动端·气泡根 contextmenu 不叠加系统菜单",
+      textCtxRoot?.prevented === true, "prevented=true", JSON.stringify(textCtxRoot));
     const textCtx = await ctxEventOn("#probe-host .gosslan-selectable");
-    check("移动端·正文上的 contextmenu 默认行为被放行（不 preventDefault；系统复制菜单依赖它）",
-      !!textCtx && textCtx.prevented === false,
-      "prevented=false", JSON.stringify(textCtx));
+    check("移动端·普通模式的正文 contextmenu 被拦截",
+      textCtx?.prevented === true, "prevented=true", JSON.stringify(textCtx));
+    await cdp.key("Escape", "Escape", "", 27);
+    await sleep(300);
 
     // ② 长按昵称（非正文）：弹自定义面板；contextmenu 被拦；系统菜单不与面板并存
     await touchStart(mNick);
@@ -27258,22 +27356,37 @@ async function runContextGuard(cdp, url) {
     await sleep(200);
     check("移动端·在非正文上滑动（超过抖动容差）：不弹面板", scrollState.sheet === false,
       "sheet=false", JSON.stringify(scrollState));
-    // 先按住再建立选区：模拟"选区手柄还在 / 已有选区"时长按非正文的时机。
-    await touchStart(mNick);
-    await sleep(120);
+    await touchStart(mBubble);
+    await sleep(720);
+    await touchEnd();
+    const choseText = await cdp.eval(`(async () => {
+      const { t } = await import('/src/i18n/index.ts');
+      const btn = [...document.querySelectorAll('button,[role="menuitem"]')]
+        .find(b => b.textContent.trim() === t('common.selectText'));
+      btn?.click();
+      return !!btn;
+    })()`);
+    await sleep(350);
     const presetSel = await selectText("all");
-    await sleep(620);
+    await touchStart(mBubble);
+    await sleep(720);
     const withSel = await sheetState();
+    const nativeCtx = await ctxEventOn("#probe-host .gosslan-selectable");
     await touchEnd();
     await clearSel();
-    check("移动端·已有选区（含拖动选区手柄的时机）：长按非正文也不叠第二个面板",
-      !!presetSel && withSel.sheet === false, "sheet=false", JSON.stringify({ withSel, presetSel }));
+    check("移动端·选择文字后选区非空，长按不叠面板并放行系统菜单",
+      choseText && !!presetSel?.text && !withSel.sheet && nativeCtx?.prevented === false,
+      "有选区 / sheet=false / prevented=false", JSON.stringify({ choseText, withSel, presetSel, nativeCtx }));
   } finally {
     // 视口 / 触摸 / 媒体仿真必须归还；即使断言失败或执行抛错也走这里。
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
     await cdp.send("Emulation.setEmulatedMedia", { media: "", features: [] }).catch(() => {});
     await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
     await sleep(180);
+    // 前一段也可能设置过视口，clear 只会恢复浏览器默认尺寸。
+    if (await cdp.eval("window.innerWidth") !== restoreWidth) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { ...priorViewport, mobile: false });
+    }
     const restored = await cdp.eval("window.innerWidth").catch(() => null);
     check("ctxguard 收尾：视口指标已归还（后续段不再继承 390/1100 的临时视口）",
       restoreWidth !== null && restored === restoreWidth,
@@ -27791,7 +27904,7 @@ async function runGroupAdmin(cdp, url) {
     window.__probe.app = null;
     return 'disposed';
   })()`);
-  const view = async (deviceId) => {
+  const view = async (deviceId, protection = 'legacy') => {
     await disposeInitial();
     await cdp.eval(`window.__probe.installMenu(${JSON.stringify(JSON.stringify({ open: true, groupId: 'g1' }))}, ${JSON.stringify(JSON.stringify({
       path: '/src/components/GroupMemberPanel.vue',
@@ -27808,6 +27921,11 @@ async function runGroupAdmin(cdp, url) {
       app.device = { device_id: ${JSON.stringify(deviceId)}, nickname: ${JSON.stringify(deviceId)}, avatar: null, device_type: 'desktop', tcp_port: 1, online: true, x25519_pubkey: '', ed25519_pubkey: '' };
       window.__probe.vue && await window.__probe.vue.nextTick();
       await new Promise((res) => setTimeout(res, 150));
+      const { groupProtectionKey } = await import('/src/utils/groupProtection.ts');
+      const key = groupProtectionKey('g1');
+      await window.__qc.cancelQueries({ queryKey: key });
+      window.__qc.setQueryData(key, ${JSON.stringify(protection)});
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       // 标题前缀（去掉 {name}）⇒ 中英两册都稳健。
       const prefix = (key) => t(key, { name: '\\u0000' }).split('\\u0000')[0];
       const titles = [...document.querySelectorAll('button[title]')].map((b) => b.getAttribute('title') || '');
@@ -27839,6 +27957,13 @@ async function runGroupAdmin(cdp, url) {
       && admin.renameInput && admin.addMember,
     "transfer=0 appoint=0 removeAdmin=0 kick=1 rename+add", JSON.stringify(admin));
 
+  for (const protection of ['v2', 'unknown']) {
+    const restricted = await view('bob', protection);
+    check(`群管理员·${protection}：禁止修改名册、管理角色和群名，仍可退群`,
+      restricted.transfer === 0 && restricted.appoint === 0 && restricted.removeAdmin === 0
+        && restricted.kick === 0 && !restricted.renameInput && !restricted.addMember && restricted.leave,
+      "管理操作全部关闭，允许退出", JSON.stringify(restricted));
+  }
   const member = await view('carol');
   console.log("  · 普通成员视角 → " + JSON.stringify(member));
   check("群管理员·普通成员：无任何管理按钮，只读群名，可退群",
@@ -29442,15 +29567,17 @@ async function runToast(cdp, url) {
 
   // 一条一条推（每条之间留一帧）：Reka 的 stack 序号按**挂载顺序**分配，
   // 一次性批量插入会让 v-for 的挂载顺序与"最新在前"相反，limit 会藏错那一条。
-  for (const text of ["信息一", "信息二", "信息三", "信息四"]) {
+  for (const text of ["信息一", "信息二", "信息三", "信息四", "信息五", "信息六"]) {
     await cdp.eval(`window.__pushToast(${JSON.stringify(text)}, 'info')`);
     await sleep(80);
   }
   await sleep(250);
   s = await read();
-  check("同屏最多 2 条：超出 limit=2 的旧条目被置 data-limited 且 inert，并且真的不可见",
-    s.visible === 2 && s.limited >= 1 && s.inertLimited === true && s.texts.includes("信息四"),
-    "visible=2 / limited>=1 / inert / 最新一条在",
+  // ToastList 现在直接淘汰旧条目，连隐藏的 DOM 都不应残留。
+  check("同屏最多 5 条：七条不同提示中只保留最新五条，最早两条从 DOM 移除",
+    s.total === 5 && s.visible === 5 && s.limited === 0
+      && ["信息二", "信息三", "信息四", "信息五", "信息六"].every(t => s.texts.includes(t)),
+    "total=visible=5 / 最旧两条已移除",
     JSON.stringify(s));
 
   // Esc 走 Reka 默认：关掉 toast 栈。这里真正要钉的回归是**不许 preventDefault** ——
@@ -29474,8 +29601,8 @@ async function runToast(cdp, url) {
   s = await read();
   const escPrevented = await cdp.eval("window.__escPrevented");
   check("Esc 按库默认收起 toast 栈，且不吞按键（defaultPrevented=false）",
-    beforeEsc === 2 && s.visible === 0 && escPrevented === false,
-    "Esc 前 2 条 / 后 0 条 / 未被 preventDefault",
+    beforeEsc === 5 && s.visible === 0 && escPrevented === false,
+    "Esc 前 5 条 / 后 0 条 / 未被 preventDefault",
     JSON.stringify({ beforeEsc, s, escPrevented }));
 
   await cdp.eval("window.__toastManager.add({ id: 'short-lived', title: '短命', status: 'info', duration: 80, type: 'background', data: { kind: 'info' } })");
@@ -33055,16 +33182,18 @@ async function runConcentric(cdp, url) {
     const hr = host.getBoundingClientRect();
     const br = btn.getBoundingClientRect();
     const bh = getComputedStyle(host);
-    const hostRight = hr.right - (parseFloat(bh.borderRightWidth) || 0);
+    const isMac = /Mac/.test(navigator.userAgent);
+    const edgeGap = isMac ? hr.right - (parseFloat(bh.borderRightWidth) || 0) - br.right
+      : br.left - hr.left - (parseFloat(bh.borderLeftWidth) || 0);
     const hostTop = hr.top + (parseFloat(bh.borderTopWidth) || 0);
     const radius = Math.min(br.width, br.height) / 2;
     const WINDOW_CORNER = 20; // 本应用 macOS contentView 圆角 R=20（= --gosslan-radius-xl；系统默认 16）
     return {
       gapTop: +(br.top - hostTop).toFixed(2),
-      gapRight: +(hostRight - br.right).toFixed(2),
+      gapEdge: +(edgeGap).toFixed(2),
       avatar: +br.width.toFixed(2),
       radius: +radius.toFixed(2),
-      devX: +Math.abs((hostRight - br.right) + radius - WINDOW_CORNER).toFixed(2),
+      devX: +Math.abs((edgeGap) + radius - WINDOW_CORNER).toFixed(2),
       devY: +Math.abs((br.top - hostTop) + radius - WINDOW_CORNER).toFixed(2),
       isMac: /Mac/.test(navigator.userAgent),
     };
@@ -33078,11 +33207,12 @@ async function runConcentric(cdp, url) {
     const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(shotDir, "concentric-desktop-1280.png"), Buffer.from(shot.data, "base64"));
 
-    // 反面对照：把右侧簇的右内距改回 12px，内距差必须 ≠ 0。
+    // 反面对照：把头像簇的侧边内距改回 12px，内距差必须 ≠ 0。
     rows.avatarCounter = await cdp.eval(`(() => {
       const slot = document.querySelector('[data-no-drag-region]');
       if (!slot) return null;
-      slot.style.paddingRight = '12px';
+      const side = /Mac/.test(navigator.userAgent) ? 'paddingRight' : 'paddingLeft';
+      slot.style[side] = '12px';
       const host = document.getElementById('probe-host');
       const btn = document.querySelector('.tap-safe.relative');
       const hr = host.getBoundingClientRect();
@@ -33090,9 +33220,10 @@ async function runConcentric(cdp, url) {
       const bh = getComputedStyle(host);
       const out = {
         gapTop: +(br.top - (hr.top + (parseFloat(bh.borderTopWidth) || 0))).toFixed(2),
-        gapRight: +((hr.right - (parseFloat(bh.borderRightWidth) || 0)) - br.right).toFixed(2),
+        gapEdge: +(side === 'paddingRight' ? hr.right - (parseFloat(bh.borderRightWidth) || 0) - br.right
+          : br.left - hr.left - (parseFloat(bh.borderLeftWidth) || 0)).toFixed(2),
       };
-      slot.style.paddingRight = '';
+      slot.style[side] = '';
       return out;
     })()`);
 
@@ -33114,17 +33245,17 @@ async function runConcentric(cdp, url) {
         && rows.mobileOrb.inset === 6,
       "mark 56/14 + inset 6", JSON.stringify(rows.mobileOrb));
 
-    check("右上角头像：右内距 == 纵向内距（各 6px，差 ≤1px）",
-      !!rows.avatar && Math.abs(rows.avatar.gapTop - rows.avatar.gapRight) <= 1,
-      "|gapTop - gapRight| <= 1", JSON.stringify(rows.avatar));
+    check("标题栏头像：侧边内距 == 纵向内距（各 6px，差 ≤1px）",
+      !!rows.avatar && Math.abs(rows.avatar.gapTop - rows.avatar.gapEdge) <= 1,
+      "|gapTop - gapEdge| <= 1", JSON.stringify(rows.avatar));
 
-    check("右上角头像与窗口圆角同心（圆心偏差 ≤1px；非 macOS 走等距 fallback）",
+    check("标题栏头像与窗口圆角同心（圆心偏差 ≤1px；非 macOS 走等距 fallback）",
       !!rows.avatar && (!rows.avatar.isMac || (rows.avatar.devX <= 1 && rows.avatar.devY <= 1)),
       "devX/devY <= 1（macOS）", JSON.stringify(rows.avatar));
 
-    check("反面对照：右内距改回 12px 后两向内距差必须 ≥5px（否则量具恒绿）",
-      !!rows.avatarCounter && Math.abs(rows.avatarCounter.gapTop - rows.avatarCounter.gapRight) >= 5,
-      "counter |gapTop - gapRight| >= 5", JSON.stringify(rows.avatarCounter));
+    check("反面对照：侧边内距改回 12px 后两向内距差必须 ≥5px（否则量具恒绿）",
+      !!rows.avatarCounter && Math.abs(rows.avatarCounter.gapTop - rows.avatarCounter.gapEdge) >= 5,
+      "counter |gapTop - gapEdge| >= 5", JSON.stringify(rows.avatarCounter));
   } finally {
     await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
   }
@@ -33702,12 +33833,31 @@ const TAP_HELPERS = `(() => {
       if (window.__tapClickOn) return true;
       window.__tapClickOn = true;
       window.__tapLastClick = null;
-      document.addEventListener('click', (e) => {
+      let pressed = false;
+      const begin = (e) => {
         const t = e.target && e.target.closest ? e.target.closest('[data-tap-probe]') : null;
-        window.__tapLastClick = t ? t.getAttribute('data-tap-probe') : null;
+        pressed = !!t;
+        if (t) window.__tapLastClick = t.getAttribute('data-tap-probe');
+        if (pressed) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      };
+      const finish = (e) => {
+        if (!pressed) return;
         e.preventDefault();
         e.stopImmediatePropagation();
-      }, true);
+      };
+      // 只拦 click 会漏掉 Reka SelectTrigger 在 pointerdown 就打开下拉的路径：菜单弹出后
+      // 后续点击落在菜单/遮罩，既记不到命中又把后续控件卸载/改筛选。命中量具必须从这次
+      // 按压的第一刻开始截住整条合成事件序列；__tapLastClick 在 begin 记一次，避免 release
+      // 落在菜单上把结果覆盖成 null。
+      for (const type of ['pointerdown', 'mousedown', 'touchstart']) {
+        document.addEventListener(type, begin, { capture: true, passive: false });
+      }
+      for (const type of ['pointerup', 'mouseup', 'touchend', 'click']) {
+        document.addEventListener(type, finish, { capture: true, passive: false });
+      }
       return true;
     },
   };

@@ -580,6 +580,18 @@ pub(crate) fn apply_direct_group_state_v2(
             use base64::{engine::general_purpose::STANDARD, Engine};
             STANDARD.encode(raw)
         };
+        // A grant may arrive before its signed roster. A delayed duplicate must not
+        // retire that authenticated key or ACK recovery of the superseded epoch.
+        let slot = observed_grant_slot(&state.group_id, &state.creator);
+        if let Some(stamp) = get_setting_checked(conn, &slot).map_err(|e| e.to_string())? {
+            let (epoch, digest): (u64, String) = serde_json::from_str(&stamp)
+                .map_err(|_| "invalid observed group key grant".to_string())?;
+            if state.key_epoch < epoch
+                || (state.key_epoch == epoch && crate::crypto::sha256_hex(canonical_b64.as_bytes()) != digest)
+            {
+                return Err("duplicate state conflicts with observed group key grant".into());
+            }
+        }
         if local_group_key_matches_recovered(conn, &state.group_id, &canonical_b64, state.key_epoch)? {
             return Ok(false);
         }
@@ -605,7 +617,7 @@ pub(crate) fn apply_direct_group_state_v2(
 
 /// 接收「群主签名的更高版本状态已不再包含本机」的移除通知（设计 §6.5）。
 ///
-/// 只在本地已有可验证的 `gsv2` 锚点与群行时接受：候选必须由当前锚点 `creator` 签发
+/// 本地必须仍有群行。以已验证的签名状态为锚点，首次接收则核对旧群主与邀请批次。候选由当前群主签发
 /// （或沿 `transfers` 的连续群主转让链接续）、`state_version` 严格更高、成员表不含 `me`，
 /// 且封套/成员证明全部通过 [`validate_group_state_v2`]。这里**不安装任何新群密钥**：
 /// 被移除者已不在名册中，候选没有发给它的密钥封装，本函数也不解封/写入 `gk:` 或 epoch；
@@ -627,41 +639,119 @@ pub(crate) fn apply_direct_group_state_v2_removal(
     if transfers.len() > MAX_TRANSFER_PROOFS {
         return Err("too many transfer proofs".into());
     }
-    let Some(local) = get_group_state_v2(conn, group_id)? else {
-        return Err("missing local v2 group state anchor".into());
-    };
-    if get_group_checked(conn, group_id)
+    let local = get_group_state_v2(conn, group_id)?;
+    let legacy = get_group_checked(conn, group_id)
         .map_err(|e| e.to_string())?
-        .is_none()
-    {
-        return Err("missing local group".into());
-    }
-    // 转让链只在内存里验签接续：被移除者不需要把链落库，也不会因此安装任何密钥。
-    // 链上每一步必须是真的群主转让（issuer != 新 creator），与正常接受路径同一口径。
-    let mut anchor = &local;
-    for step in transfers
-        .iter()
-        .filter(|e| e.state.state_version > local.state.state_version)
-    {
-        if step.state.group_id != group_id {
-            return Err("transfer proof group id differs from removal state".into());
-        }
-        if step.state.creator == step.issuer
-            || (step.state.key_epoch == 0 && !step.state.key_wraps.is_empty())
-            || (step.state.key_epoch > 0 && step.state.key_wraps.len() != step.state.members.len())
-            || step
-                .state
-                .v2_members
-                .iter()
-                .any(|a| a.version != crate::e2ee_v2::MEMBER_V2_VERSION)
+        .ok_or_else(|| "missing local group".to_string())?;
+    if let Some(local) = local.as_ref() {
+        // 转让链只在内存里验签接续：被移除者不需要把链落库，也不会因此安装任何密钥。
+        // 链上每一步必须是真的群主转让（issuer != 新 creator），与正常接受路径同一口径。
+        let mut anchor = local;
+        for step in transfers
+            .iter()
+            .filter(|e| e.state.state_version > local.state.state_version)
         {
-            return Err("invalid transfer proof".into());
+            if step.state.group_id != group_id {
+                return Err("transfer proof group id differs from removal state".into());
+            }
+            if step.state.creator == step.issuer
+                || (step.state.key_epoch == 0 && !step.state.key_wraps.is_empty())
+                || (step.state.key_epoch > 0 && step.state.key_wraps.len() != step.state.members.len())
+                || step
+                    .state
+                    .v2_members
+                    .iter()
+                    .any(|a| a.version != crate::e2ee_v2::MEMBER_V2_VERSION)
+            {
+                return Err("invalid transfer proof".into());
+            }
+            accept_group_state_after(Some(anchor), step)?;
+            anchor = step;
         }
-        accept_group_state_after(Some(anchor), step)?;
-        anchor = step;
+        accept_group_state_after(Some(anchor), candidate)
+            .map_err(|e| format!("rejected v2 removal state for group {group_id:?}: {e}"))?;
+    } else {
+        // 升级后尚未接受任何签名状态的成员：只信任本地 legacy 群行已绑定的 creator
+        // 及其连续签名转让链。无锚点移除只能删除本地群，绝不安装候选里的新群钥/新状态。
+        if !legacy.members.iter().any(|member| member == me) {
+            return Err("local member is not in the legacy group".into());
+        }
+        if let Some(raw) = get_setting_checked(conn, &format!("gsv2-floor:{group_id}"))
+            .map_err(|e| e.to_string())?
+        {
+            let floor: u64 = raw.parse().map_err(|_| "invalid group deletion floor".to_string())?;
+            if state.state_version <= floor {
+                return Err("state version predates group deletion".into());
+            }
+        }
+        // A deleted group may already have been re-invited by a newer grant before
+        // its first roster arrives. A prior exclusion cannot remove that membership.
+        let seen = self_invitation_number(conn, group_id, &legacy.creator)
+            .map_err(|e| e.to_string())?;
+        if state.removals.get(me).map_or(0, |(batch, _)| *batch) < seen {
+            return Err("removal predates current invitation".into());
+        }
+        let owner_key = get_friend_pubkeys_checked(conn, &legacy.creator)
+            .map_err(|e| e.to_string())?.and_then(|(_, ed)| ed);
+        let mut steps: Vec<&GroupStateEnvelopeV2> = transfers
+            .iter()
+            .filter(|step| step.state.state_version > 0)
+            .collect();
+        steps.sort_by_key(|step| step.state.state_version);
+        let mut expected_issuer = legacy.creator.clone();
+        let mut previous: Option<&GroupStateEnvelopeV2> = None;
+        for step in steps {
+            if previous.is_none() && step.issuer != expected_issuer {
+                if step.state.creator == expected_issuer {
+                    // 这条转让已反映在本地 legacy creator 上；链从它之后接续即可。
+                    continue;
+                }
+                return Err("invalid transfer proof".into());
+            }
+            if step.state.group_id != group_id || step.state.creator == step.issuer {
+                return Err("invalid transfer proof".into());
+            }
+            if step.state.key_epoch == 0 && !step.state.key_wraps.is_empty()
+                || step.state.key_epoch > 0
+                    && step.state.key_wraps.len() != step.state.members.len()
+                || step
+                    .state
+                    .v2_members
+                    .iter()
+                    .any(|a| a.version != crate::e2ee_v2::MEMBER_V2_VERSION)
+            {
+                return Err("invalid transfer proof".into());
+            }
+            match previous {
+                Some(anchor) => accept_group_state_after(Some(anchor), step)?,
+                None => {
+                    // Only the final issuer is bound to the live Hello. A historical
+                    // owner in a transfer proof needs an independent local anchor.
+                    if owner_key.as_deref() != Some(step.issuer_ed25519.as_str()) {
+                        return Err("missing trusted legacy owner for transfer".into());
+                    }
+                    accept_group_state_after(None, step)?;
+                }
+            }
+            expected_issuer = step.state.creator.clone();
+            previous = Some(step);
+        }
+        if previous.is_none() && owner_key.as_ref().is_some_and(|k| k != &candidate.issuer_ed25519) {
+            return Err("legacy owner identity changed".into());
+        }
+        if candidate.issuer != expected_issuer || state.creator != candidate.issuer {
+            return Err(format!(
+                "missing local v2 group state anchor; anchorless removal issuer is not the local legacy creator (expected {expected_issuer})"
+            ));
+        }
+        if let Some(previous) = previous {
+            if state.state_version <= previous.state.state_version {
+                return Err("state version must strictly increase".into());
+            }
+        }
+        accept_group_state_after(previous, candidate)
+            .map_err(|e| format!("rejected v2 removal state for group {group_id:?}: {e}"))?;
     }
-    accept_group_state_after(Some(anchor), candidate)
-        .map_err(|e| format!("rejected v2 removal state for group {group_id:?}: {e}"))?;
     // 群主本人必须仍是候选名册成员，且 issuer 字段绑定到名册里的那条自证公钥。
     if !state
         .v2_members
@@ -1269,7 +1359,66 @@ pub(crate) fn remember_group_leave_self_proof(
 
 /// 清除本机上次退群时保存的证明（被移除/重新入群后不再重发旧退出意图）。
 pub(crate) fn clear_group_leave_self_proof(conn: &Connection, group_id: &str) -> Result<(), String> {
-    delete_setting(conn, &group_leave_self_key(group_id)).map_err(|e| e.to_string())
+    delete_setting(conn, &group_leave_self_key(group_id)).map_err(|e| e.to_string())?;
+    delete_setting(conn, &group_leave_relay_key(group_id)).map_err(|e| e.to_string())
+}
+
+fn group_leave_relay_key(group_id: &str) -> String {
+    format!("gsv2-leave-relay:{group_id}")
+}
+
+/// 退群时记住当时仍在群内的其他成员。退群者本机已删群、无法再从群状态得知该把原始
+/// 退群证明重发给谁；这份名单让以后只连到非群主的成员也能收到同一份证明并转告群主。
+pub(crate) fn remember_group_leave_relay_peers(
+    conn: &Connection,
+    group_id: &str,
+    peers: &[String],
+) -> Result<(), String> {
+    let mut targets: Vec<String> = peers
+        .iter()
+        .filter(|peer| !peer.is_empty())
+        .cloned()
+        .collect();
+    targets.sort();
+    targets.dedup();
+    set_setting(
+        conn,
+        &group_leave_relay_key(group_id),
+        &serde_json::to_string(&targets).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 当前建链 peer 是该退群事件当时的成员时，返回仍需原样重投的 `(group_id, 原始证明)`。
+/// 坏记录/读库错误一律 `Err`（调用方只记录，不凭空构造证明）。
+pub(crate) fn leave_relay_proofs_for_peer(
+    conn: &Connection,
+    peer: &str,
+) -> Result<Vec<(String, crate::e2ee_v2::GroupMemberLeaveProofV2)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT key,value FROM settings WHERE key LIKE 'gsv2-leave-relay:%' ORDER BY key")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (key, raw) = row.map_err(|e| e.to_string())?;
+        let Some(group_id) = key.strip_prefix("gsv2-leave-relay:") else {
+            continue;
+        };
+        let targets: Vec<String> = serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt leave relay list for group {group_id:?}: {e}"))?;
+        if !targets.iter().any(|target| target == peer) {
+            continue;
+        }
+        if let Some(proof) = self_group_leave_proof(conn, group_id)? {
+            found.push((group_id.to_string(), proof));
+        }
+    }
+    Ok(found)
 }
 
 /// 群主已处理的退群 event_id 列表（坏 JSON/读失败返回 `Err`，fail closed）。
@@ -1464,7 +1613,13 @@ pub(crate) fn build_self_leave_proof(
     if state.creator == me {
         return Err("group owner must transfer before leaving".into());
     }
-    let invitation = self_invitation_number(conn, group_id, &state.creator).map_err(|e| e.to_string())?;
+    // 转让后新群主尚未发来自己的 grant 时，本机 gk-seen:{newOwner} 仍缺省；已接受签名
+    // 状态里的当前邀请批次才是群主校验时使用的权威值。旧格式状态没有该映射时才回退
+    // gk-seen。
+    let invitation = match state.invite_batches.get(me) {
+        Some(batch) => *batch,
+        None => self_invitation_number(conn, group_id, &state.creator).map_err(|e| e.to_string())?,
+    };
     let event_id = uuid::Uuid::new_v4().to_string();
     Ok(Some(crate::e2ee_v2::sign_group_member_leave_v2(
         identity,
@@ -1598,10 +1753,31 @@ fn accept_group_state_v2(
     // 写入之前 fail closed。只有候选不含任何已登记退群者时才允许继续，并在事务末尾清记录。
     let reintroduced = departed_members_in_roster(&tx, group_id, &candidate.state.members)
         .map_err(|e| format!("failed to read departed members for group {group_id:?}: {e}"))?;
-    if !reintroduced.is_empty() {
+    // 离线成员可能跳过「群主先排除退群者」的中间状态，只收到合法重邀后的更高版本。
+    // 签名状态里的 invite_batches 是群主签过的权威批次：只有它严格高于本机退群时
+    // 已记账的批次，才证明这次重新入群发生在退群之后（而不是旧群主还不知道退群的
+    // 陈旧快照）。无该字段或仍为旧批次的候选继续一律拒绝。
+    let mut rejected_reintroductions = Vec::new();
+    for departed in reintroduced {
+        let signed_batch = candidate
+            .state
+            .invite_batches
+            .get(&departed)
+            .copied()
+            .unwrap_or(0);
+        let local_batch = invitation_number(&tx, group_id, &departed).map_err(|e| {
+            format!(
+                "failed to read invitation batch for departed member {departed} in group {group_id:?}: {e}"
+            )
+        })?;
+        if signed_batch <= local_batch {
+            rejected_reintroductions.push(departed);
+        }
+    }
+    if !rejected_reintroductions.is_empty() {
         return Err(format!(
             "rejected v2 group state for group {group_id:?}: state reintroduces departed member(s) {}",
-            reintroduced.join(", ")
+            rejected_reintroductions.join(", ")
         ));
     }
     let next = &candidate.state;
@@ -3827,13 +4003,15 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             "仍包含本机的状态必须留给普通接受路径，不能走移除删除"
         );
 
-        // 首次联系式移除：本地没有 gsv2 锚点（即使有 legacy 群行）必须拒绝。
+        // 首次联系式移除：本地没有 gsv2 锚点，且签发者不是本地 legacy 群行绑定的
+        // creator（这里把可信 creator 改成了 ADMIN_A），仍必须拒绝。
         let anchorless = conn_with_legacy_group(&actors);
+        super::set_group_creator(&anchorless, GROUP, ADMIN_A).unwrap();
         let err = super::apply_direct_group_state_v2_removal(&anchorless, &removed, &[], MEMBER)
-            .expect_err("无锚点必须拒绝首条移除状态");
+            .expect_err("无锚点时签发者不匹配本地 legacy creator 必须拒绝");
         assert!(
-            err.contains("missing local v2 group state anchor"),
-            "错误应说明缺锚点: {err}"
+            err.contains("anchorless removal issuer is not the local legacy creator"),
+            "错误应说明无锚点移除只认本地 legacy creator: {err}"
         );
         let group = get_group_checked(&anchorless, GROUP)
             .unwrap()
@@ -3857,6 +4035,80 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             get_setting(&no_group, &format!("gk:{GROUP}")),
             Some(STANDARD.encode([1u8; 32]))
         );
+    }
+
+    /// 2026-12-28 审查：升级后尚未接受任何 gsv2 锚点、只留 legacy 群行的成员离线被移除，
+    /// 新客户端能验证 owner 直连签名状态却因为“缺锚点”永远不删群。只允许本地 legacy
+    /// creator 本人签名的移除直连（不安装任何新钥/新锚点），仍不改变首次 bootstrap 的
+    /// 拒绝；接受后写入防重放下限。老客户端离线重连时另走持久化旧移除通知。
+    #[test]
+    fn anchorless_legacy_member_accepts_owner_signed_self_removal_and_records_floor() {
+        let actors = GroupActors::generate();
+        let (first, removed) = owner_removal_state(&actors);
+        let receiver = conn_with_legacy_group(&actors);
+        let group_before = get_group_checked(&receiver, GROUP).unwrap().unwrap();
+        assert_eq!(group_before.creator, OWNER);
+        assert_eq!(get_group_state_v2(&receiver, GROUP), Ok(None));
+        assert_eq!(
+            super::apply_direct_group_state_v2_removal(&receiver, &removed, &[], MEMBER),
+            Ok(true)
+        );
+        assert!(
+            get_group_checked(&receiver, GROUP).unwrap().is_none(),
+            "owner 直连签名移除必须删除无锚点成员的本地群"
+        );
+        assert_eq!(get_group_state_v2(&receiver, GROUP), Ok(None));
+        assert_eq!(
+            get_setting(&receiver, &format!("gk:{GROUP}")),
+            None,
+            "移除路径不得安装候选里的新群钥"
+        );
+        assert_eq!(
+            get_setting(&receiver, &format!("gsv2-floor:{GROUP}")),
+            Some(removed.state.state_version.to_string()),
+            "无锚点接受也必须写入防重放下限"
+        );
+        assert_eq!(
+            get_setting(&receiver, &format!("gk-left:{GROUP}")),
+            Some(OWNER.to_string())
+        );
+        // 旧正常 bootstrap 仍不能被同一条状态冒充；移除后重放同一状态也必须拒绝。
+        assert!(super::apply_direct_group_state_v2_removal(&receiver, &removed, &[], MEMBER).is_err());
+        let direct = conn_with_legacy_group(&actors);
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &direct,
+                &first,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |_| {},
+            ),
+            Ok(true),
+            "群主直连的首次 bootstrap 必须保留"
+        );
+    }
+
+    #[test]
+    fn legacy_removal_preserves_reinvited_members_and_pinned_owners() {
+        let actors = GroupActors::generate();
+        let (_, old) = owner_removal_state(&actors);
+        let receiver = conn_with_legacy_group(&actors);
+        let seen = format!("gk-seen:{}:{GROUP}{OWNER}", GROUP.len());
+        set_setting(&receiver, &seen, "1").unwrap();
+        assert!(super::apply_direct_group_state_v2_removal(&receiver, &old, &[], MEMBER)
+            .unwrap_err().contains("predates current invitation"));
+        assert!(get_group_checked(&receiver, GROUP).unwrap().is_some());
+
+        let receiver = conn_with_legacy_group(&actors);
+        super::add_friend(&receiver, OWNER, OWNER, None).unwrap();
+        super::update_friend_pubkeys(&receiver, OWNER, None, Some(&actors.owner.ed25519_public_b64())).unwrap();
+        let other = GroupActors::generate();
+        let (_, changed) = owner_removal_state(&other);
+        assert!(super::apply_direct_group_state_v2_removal(&receiver, &changed, &[], MEMBER)
+            .unwrap_err().contains("identity changed"));
+        assert!(get_group_checked(&receiver, GROUP).unwrap().is_some());
     }
 
     #[test]
@@ -4779,6 +5031,111 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
         );
     }
 
+    /// 2026-12-28 审查：非群主离线跳过了「先排除退群者」的中间状态，回来时只收到
+    /// 「群主已按新邀请批次重邀」的更高签名状态。departed 门不能把它永久挡死：
+    /// 候选的 invite_batches 必须证明这次重邀确实发生在退群之后（批次数严格更大）。
+    #[test]
+    fn higher_signed_state_reinviting_departed_member_with_newer_batch_bypasses_skipped_state() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        super::remove_group_member(&conn, GROUP, MEMBER).unwrap();
+        super::record_voluntary_departure(&conn, GROUP, MEMBER).unwrap();
+        assert_eq!(
+            super::departed_members(&conn, GROUP).unwrap(),
+            vec![MEMBER.to_string()]
+        );
+        assert_eq!(
+            super::invitation_number(&conn, GROUP, MEMBER).unwrap(),
+            0,
+            "退群时本机账本仍在旧批次 0"
+        );
+        let reinvited = actors.owner_signed(|state| {
+            state.state_version = 5;
+            state.key_epoch = 2;
+            state.name = "Engineering after re-invite".to_string();
+            state.key_wraps = vec![
+                GroupKeyWrapV2 {
+                    member_id: OWNER.to_string(),
+                    sealed_key: "wrap-owner".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: ADMIN_A.to_string(),
+                    sealed_key: "wrap-admin-a".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: ADMIN_B.to_string(),
+                    sealed_key: "wrap-admin-b".to_string(),
+                },
+                GroupKeyWrapV2 {
+                    member_id: MEMBER.to_string(),
+                    sealed_key: "wrap-member".to_string(),
+                },
+            ];
+            state.invite_batches.insert(MEMBER.to_string(), 1);
+            state.clock += 1;
+        });
+        assert!(super::validate_group_state_v2(&reinvited).is_ok());
+        assert_eq!(
+            super::accept_group_state_v2(&conn, &reinvited, &[], None, false, ADMIN_B),
+            Ok(()),
+            "离线成员跳过中间排除状态后，必须接受群主签名且批次数证明重邀在后的新状态"
+        );
+        assert_eq!(get_group_state_v2(&conn, GROUP).unwrap(), Some(reinvited));
+        assert_eq!(super::departed_members(&conn, GROUP).unwrap(), Vec::<String>::new());
+        let mut members = get_group_checked(&conn, GROUP).unwrap().unwrap().members;
+        members.sort();
+        let mut expected = vec![
+            OWNER.to_string(),
+            ADMIN_A.to_string(),
+            ADMIN_B.to_string(),
+            MEMBER.to_string(),
+        ];
+        expected.sort();
+        assert_eq!(members, expected);
+        assert_eq!(super::invitation_number(&conn, GROUP, MEMBER).unwrap(), 1);
+    }
+
+    /// 2026-12-28 审查：退群时所有其他成员都离线、之后只连到非群主时，原始证明也必须
+    /// 能重投给当时仍在群里的成员（由其验证、记录 departed 并转告群主）。本地群删除
+    /// 后 relay 名单与原始证明仍在；无关 peer 不得到任何退群证明。
+    #[test]
+    fn self_leave_proof_relays_to_then_members_after_local_group_deletion() {
+        let actors = GroupActors::generate();
+        let conn = active_conn(&actors);
+        let proof = super::build_self_leave_proof(&conn, GROUP, MEMBER, &actors.member)
+            .unwrap()
+            .unwrap();
+        super::remember_group_leave_self_proof(&conn, GROUP, &proof).unwrap();
+        super::remember_group_leave_relay_peers(
+            &conn,
+            GROUP,
+            &[OWNER.to_string(), ADMIN_A.to_string()],
+        )
+        .unwrap();
+        super::delete_group(&conn, GROUP).unwrap();
+        assert!(
+            get_group_checked(&conn, GROUP).unwrap().is_none(),
+            "本地群应已删除"
+        );
+        let relayed = super::leave_relay_proofs_for_peer(&conn, ADMIN_A).unwrap();
+        assert_eq!(relayed.len(), 1);
+        assert_eq!(relayed[0].0, GROUP);
+        assert_eq!(relayed[0].1, proof, "转投必须是同一份原始证明（同 event_id）");
+        assert!(
+            super::leave_relay_proofs_for_peer(&conn, ADMIN_B)
+                .unwrap()
+                .is_empty(),
+            "不在退群时成员名单里的 peer 不得收到证明"
+        );
+        super::clear_group_leave_self_proof(&conn, GROUP).unwrap();
+        assert!(
+            super::leave_relay_proofs_for_peer(&conn, ADMIN_A)
+                .unwrap()
+                .is_empty(),
+            "清除退出意图后不得再重投"
+        );
+    }
+
     /// 审计发现 #4：`GroupStateAck` 的持久水位/待确认登记（settings `gsv2-ack:{peer}`）。
     /// 真落盘一个文件库并重开，验证：
     /// - pending 与重投退避跨进程重开仍在；
@@ -5108,6 +5465,35 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
             before_surface,
             "幂等命中不得改状态/名册/群名/会话/提示"
         );
+    }
+
+    #[test]
+    fn duplicate_state_cannot_retire_a_newer_grant_before_its_roster_arrives() {
+        let actors = GroupActors::generate();
+        let sender = sender_with_online_key(&actors);
+        let first = super::prepare_owner_group_state_v2(&sender, GROUP, OWNER, &actors.owner)
+            .unwrap().unwrap().0;
+        let receiver = anchored_receiver(&actors, &first);
+        remember_members(&receiver, &actors);
+        let newer = STANDARD.encode([8u8; 32]);
+        let grant = crate::protocol::GroupKeyGrant {
+            invitation: 0, key_epoch: 2, creator: OWNER.to_string(), sig: String::new(),
+        };
+        let result = super::apply_group_key_snapshot(
+            &receiver, GROUP, OWNER, Some(&actors.owner.ed25519_public_b64()), MEMBER,
+            &actors.member.ed25519_public_b64(), &first.state.name, &first.state.members,
+            &first.state.admins, 1_700_000_000_001, true, Some(&newer), Some(&grant),
+        ).unwrap();
+        assert!(result.applied);
+        let installed = std::cell::Cell::new(false);
+        let err = super::apply_direct_group_state_v2(
+            &receiver, &first, &[], None, MEMBER, &actors.member, |_| installed.set(true),
+        ).unwrap_err();
+        assert!(err.contains("observed group key grant"), "{err}");
+        assert!(!installed.get());
+        assert_eq!(get_setting(&receiver, &format!("gk:{GROUP}")), Some(newer.clone()));
+        assert_eq!(super::group_key_epoch(&receiver, GROUP).unwrap(), 2);
+        assert!(get_setting(&receiver, &super::retired_key_slot(GROUP, &newer)).is_none());
     }
 
     /// 同一状态 + 当前群钥缺失：从已验签状态的本机 key_wrap 恢复精确密钥并 `Ok(true)`；
@@ -6136,6 +6522,60 @@ fn member_key(actors: &GroupActors, member: &str) -> String {
         assert_eq!(
             get_group_checked(&receiver, GROUP).unwrap().unwrap().creator,
             ADMIN_A
+        );
+
+        // 已接受转让状态的普通成员 C：签名状态已带 invite_batches[C]=1，但尚未收到
+        // 新群主 B 的 grant，本机 gk-seen:B 仍缺省。它此刻生成的退群证明必须按已接受
+        // 签名状态的批次 1（而不是陈旧的本地 gk-seen）签发，否则新群主会永久拒绝。
+        let member_view = mem_with_schema();
+        seed_online_sender(&member_view, &actors);
+        set_setting(&member_view, &format!("gk-epoch:{GROUP}"), "2").unwrap();
+        assert_eq!(
+            accept_group_state_v2(&member_view, &actors.initial()),
+            Ok(())
+        );
+        assert_eq!(
+            super::self_invitation_number(&member_view, GROUP, ADMIN_A).unwrap(),
+            0,
+            "成员尚未收到新群主 grant，gk-seen:B 必须仍为 0"
+        );
+        assert_eq!(
+            super::apply_direct_group_state_v2(
+                &member_view,
+                &transfer,
+                &[],
+                None,
+                MEMBER,
+                &actors.member,
+                |_| {},
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            super::invitation_number(&member_view, GROUP, MEMBER).unwrap(),
+            1,
+            "接受转让状态时必须从 invite_batches 补种本机邀请批次"
+        );
+        let self_proof =
+            super::build_self_leave_proof(&member_view, GROUP, MEMBER, &actors.member)
+                .unwrap()
+                .expect("已接受 v2 状态必须生成签名退群证明");
+        assert_eq!(
+            self_proof.invitation_number, 1,
+            "退群证明必须取已接受签名状态里的当前邀请批次，而不是陈旧的 gk-seen:B"
+        );
+        assert_eq!(
+            super::verify_group_member_leave_proof(
+                &receiver,
+                GROUP,
+                MEMBER,
+                MEMBER,
+                &self_proof,
+                ADMIN_A,
+                &member_key(&actors, ADMIN_A),
+            ),
+            Ok(super::LeaveProofStatus::Valid),
+            "新群主 B 必须接受成员按签名状态批次生成的原始证明"
         );
 
         let verify_b = |proof: &crate::e2ee_v2::GroupMemberLeaveProofV2| {

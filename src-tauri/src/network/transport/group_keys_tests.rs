@@ -726,3 +726,24 @@
             "被拒绝的状态不得确认"
         );
     }
+
+    /// 2026-12-28 审查：离线成员跨过「退群→重邀→再移除」时本地 gk-invite 仍是旧批次；
+    /// 确定性提示 id 必须取已接受签名状态 removals 的权威批次，才能与在线端和历史同步
+    /// 合并成同一条，既不重复“移除”也不吞掉此前的“退群”提示。
+    #[test]
+    fn departure_notice_batch_prefers_signed_removal_batch_over_stale_local_ledger() {
+        assert_eq!(
+            departure_notice_batch(Some(&(1, 4)), Some(0)),
+            Some(1),
+            "离线端本地账本仍为 0 时，必须用签名状态 removals 的批次 1"
+        );
+        assert_eq!(
+            departure_notice_batch(None, Some(2)),
+            Some(2),
+            "旧版/无 removals 元数据时保留本地账本回退"
+        );
+        assert_eq!(departure_notice_batch(None, None), None);
+        // A missing schema is a read error, never evidence of a legacy group.
+        let broken = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(departure_notice_id_with_conn(&broken, "g", "peer").is_err());
+    }

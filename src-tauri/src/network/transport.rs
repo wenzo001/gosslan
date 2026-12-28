@@ -1768,6 +1768,34 @@ async fn handle_group_key(
     }
 }
 
+/// Hello 已证明对端是 v2 成员时，退群者把本机保存的原始退群证明重发给退群当时
+/// 仍在群里的其他成员。群主可直接处理；普通成员会按同一套验签规则记录 `departed`
+/// 并在之后见到群主时原样转告，解决「退群时只有群主离线、重连也只连到普通成员」。
+async fn send_saved_leave_proofs_to_peer(state: &Arc<AppState>, peer: &str) {
+    let proofs = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::leave_relay_proofs_for_peer(&dbc, peer)
+    };
+    match proofs {
+        Ok(list) => {
+            for (group_id, proof) in list {
+                let msg = Message::GroupMemberLeft {
+                    group_id: group_id.clone(),
+                    from: state.device_id.clone(),
+                    proof: Some(proof),
+                };
+                let _ = try_send(state, peer, &msg).await;
+            }
+        }
+        Err(e) => state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_LEAVE_RELAY_READ_FAILED peer={peer} err={e} —— 不发送无证明退群，等待修复本地状态"
+            ),
+        ),
+    }
+}
+
 // ---------------- 群文件传输：offer / chunk / done / 完成回执、失败与停滞回收 ----------------
 include!("transport/group_file.rs");
 

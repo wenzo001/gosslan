@@ -506,8 +506,27 @@ export const nowMs = () => Date.now();
 export function openDb(file, readonly = false) {
   return new DatabaseSync(file, { readOnly: readonly });
 }
+// Windows can still be releasing SQLite mappings immediately after stopAll.
+// Take and release the writer lock before any fixture SQL. Only retry SQLite's
+// file-resize error here, never a partially applied seed or an assertion.
+function openSeedDb(file) {
+  if (process.platform !== "win32" || procs.size !== 0) return openDb(file);
+  for (let attempt = 0; ; attempt++) {
+    const db = openDb(file);
+    try {
+      db.exec("BEGIN IMMEDIATE; ROLLBACK;");
+      return db;
+    } catch (e) {
+      db.close();
+      if (e.errcode !== 1546 || attempt >= 3) throw e;
+      console.warn(`SQLite IOERR_TRUNCATE before fixture, reopening (${attempt + 1}/3)`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * (attempt + 1));
+    }
+  }
+}
+
 export function seed(file, fn) {
-  const db = openDb(file);
+  const db = openSeedDb(file);
   try {
     fn(db);
     db.exec("PRAGMA wal_checkpoint(TRUNCATE);");

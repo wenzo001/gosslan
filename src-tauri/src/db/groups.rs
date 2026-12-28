@@ -519,6 +519,10 @@ pub(crate) fn group_message_members_current(
     }))
 }
 
+fn observed_grant_slot(group_id: &str, sender_id: &str) -> String {
+    format!("gk-observed:{}:{group_id}{sender_id}", group_id.len())
+}
+
 fn retired_key_slot(group: &str, key: &str) -> String {
     format!("gk-retired:{group}:{}", crate::crypto::sha256_hex(key.as_bytes()))
 }
@@ -810,7 +814,7 @@ pub fn apply_group_key_snapshot(
         {
             return Ok(reject);
         }
-        let slot = format!("gk-observed:{}:{group_id}{sender_id}", group_id.len());
+        let slot = observed_grant_slot(group_id, sender_id);
         let fingerprint = crate::crypto::sha256_hex(key.as_bytes());
         if let Some(raw) = get_setting_checked(&tx, &slot)? {
             let (epoch, digest): (u64, String) = serde_json::from_str(&raw)

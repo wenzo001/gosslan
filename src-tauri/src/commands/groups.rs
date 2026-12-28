@@ -774,12 +774,14 @@ pub async fn group_remove_member(
     // ③ 群主自己也要看到这条系统消息（别人靠 ② 各自插入）
     crate::network::transport::stop_departed_peer_files(s, &group_id, &device_id);
     let name = resolve_nickname(s, &device_id);
-    crate::network::transport::insert_group_system_message_with_id(
-        s,
-        &group_id,
-        &crate::network::transport::departure_notice_id(s, &group_id, &device_id),
-        &crate::network::transport::group_member_removed_text(s, &name),
-    );
+    if let Some(notice_id) = crate::network::transport::departure_notice_id(s, &group_id, &device_id) {
+        crate::network::transport::insert_group_system_message_with_id(
+            s,
+            &group_id,
+            &notice_id,
+            &crate::network::transport::group_member_removed_text(s, &name),
+        );
+    }
     let _ = s.app.emit("groups-updated", &group_id);
     Ok(())
 }
@@ -1106,6 +1108,16 @@ pub async fn leave_group(state: State<'_, Arc<AppState>>, group_id: String) -> R
                 None
             }
         };
+        if leave_proof.is_some() {
+            let relay_peers: Vec<String> = group
+                .members
+                .iter()
+                .filter(|member| member.as_str() != s.device_id.as_str())
+                .cloned()
+                .collect();
+            db::remember_group_leave_relay_peers(&dbc, &group_id, &relay_peers)
+                .map_err(|e| e.to_string())?;
+        }
         let files = db::list_group_files(&dbc, &group_id).map_err(|e| e.to_string())?;
         db::delete_group(&dbc, &group_id).map_err(|e| e.to_string())?;
         s.group_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&group_id);

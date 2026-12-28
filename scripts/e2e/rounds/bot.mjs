@@ -225,7 +225,9 @@ export async function run() {
         `${readBack?.status} / ${readBack?.target?.kind} / ${readBack?.clientToken ? "有" : "无"}`);
 
       // ── 4. 起 A（后台轮询 worker 随应用启动；首轮延迟 20s 是产品自己的节流，不改）──
-      launch(A);
+      // 本轮取件服务只监听回环地址，不让继承的代理把测试请求发到机器外。
+      const noProxy = [process.env.NO_PROXY || process.env.no_proxy, "127.0.0.1"].filter(Boolean).join(",");
+      launch(A, { NO_PROXY: noProxy, no_proxy: noProxy });
       await waitFor(() => tcpOpen(A.port), 60_000, `实例 A 的 TCP ${A.port} 可连`);
       await waitFor(() => bootReady(A.log, bootBaseOf.get(A.n), BOOT_LINE), 30_000,
         "实例 A 打出 boot 完成行");

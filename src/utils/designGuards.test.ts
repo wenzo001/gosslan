@@ -6950,10 +6950,22 @@ test("读库折叠总量是棘轮：不限名字的尺子只许降", () => {
   }
   assert.ok(files.length >= 150, `只扫到 ${files.length} 个 .rs ⇒ 目录形状变了，这把尺子的面在缩水`);
 
+  // 数据库调用的普通 Option 实参也可能取默认值。仅屏蔽完整的局部变量实参，
+  // 保留调用本身及所有嵌套 DB 表达式，避免内层实参抢走外层真正的折叠。
+  const dbReadSurface = (src: string) => src.replace(
+    /(,\s*[a-z_][a-z_0-9]*(?:\.as_deref\(\))?)\.unwrap_or_default\(\)(?=\s*[,)])/g,
+    "$1",
+  );
+  const countReads = (src: string) => [...dbReadSurface(src).matchAll(ANY)].length;
+  const withDefaultArg = "db::check(&dbc, id, peer_key.as_deref().unwrap_or_default(), me)";
+  assert.equal(countReads(withDefaultArg), 0);
+  assert.equal(countReads(withDefaultArg + ".unwrap_or_default()"), 1);
+  assert.equal(countReads("db::check(&dbc, db::read(&dbc, id).unwrap_or_default())"), 1);
+  assert.equal(countReads("store::read(&conn, id).unwrap_or_default()"), 1);
   let any = 0;
   let white = 0;
   for (const f of files) {
-    const src = readFileSync(f, "utf8");
+    const src = dbReadSurface(readFileSync(f, "utf8"));
     any += [...src.matchAll(ANY)].length;
     white += [...src.matchAll(WHITE)].length;
   }
@@ -9244,13 +9256,15 @@ test("M-6：@成员下拉上限收进 popoverBounds.ts，组件里不许再写 m
   const mentionIssues = (src: string) => {
     const out: string[] = [];
     if (/max-h-44/.test(src)) out.push("组件里又写死了 max-h-44（第二套限高口径）");
-    if (!/MENTION_POP_MAX_H/.test(src)) out.push("没有引用 popoverBounds.ts 的 MENTION_POP_MAX_H");
+    if (!/ref="mentionScrollRef"[^>]*:style="[^"]*maxHeight:[^"]*MENTION_POP_MAX_H/.test(src)) {
+      out.push("成员列表没有使用 popoverBounds.ts 的 MENTION_POP_MAX_H");
+    }
     return out;
   };
   assert.deepEqual(mentionIssues(composer), []);
   assert.match(bounds, /export const MENTION_POP_MAX_H = 176/);
   // 反例自证：把上限写回类名 ⇒ 同一条判据必须报。
-  const hardCoded = composer.replace("class=\"surface-float absolute bottom-full", 'class="surface-float absolute max-h-44 bottom-full');
+  const hardCoded = composer.replace(/(ref="mentionScrollRef"\s+class="surface-float) /, "$1 max-h-44 ");
   assert.notEqual(hardCoded, composer, "锚点没命中：@成员下拉的 class 变了形状");
   assert.ok(mentionIssues(hardCoded).length > 0, "写回 max-h-44 必须报");
 });

@@ -148,16 +148,16 @@ test("parseReleaseNotes 与 scripts/updater-manifest.mjs::notesForRelease 一致
     `全文版本节只有 ${sections.length} 个（压缩契约保证 ≥ ${FULL_SECTION_FLOOR}）`,
   );
   assert.equal(parseReleaseNotes("").length, 0, "反例自证：解析器读空必须为 0（下限不是空转）");
-  for (const version of ["7.19.0", "7.18.0"]) {
-    const hit = sections.find((s) => s.version === version);
-    assert.ok(hit, `缺 ${version} 节`);
-    assert.equal(hit.body, notesForRelease(CHANGELOG, version), `${version} 单节不一致`);
+  for (const { version, body } of sections) {
+    assert.equal(body, notesForRelease(CHANGELOG, version), `${version} 单节不一致`);
   }
-  // 7.26.0 发版压缩掉 7.17.0 的全文后，取仍保留全文的一段连续版本验证聚合口径。
-  const range = selectUpgradeSections(sections, "7.17.0", "7.20.0");
-  assert.ok(range.length >= 3);
+  // 分卷后始终用最近三个完整版本验证聚合，第四个版本必须被排除。
+  const from = sections[3].version;
+  const to = sections[0].version;
+  const range = selectUpgradeSections(sections, from, to);
+  assert.deepEqual(range, sections.slice(0, 3));
   const joined = range.map((s) => s.body).filter(Boolean).join("\n\n");
-  assert.equal(joined, notesForRelease(CHANGELOG, "7.20.0", "7.17.0"));
+  assert.equal(joined, notesForRelease(CHANGELOG, to, from));
   const last = sections[sections.length - 1];
   assert.ok(!last.body.includes("历史版本摘要"), "最后一节吸入了历史摘要");
 });

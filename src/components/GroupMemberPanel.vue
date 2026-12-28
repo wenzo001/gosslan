@@ -39,6 +39,7 @@ import { createInitScope, type InitScope } from "@/utils/initScope";
 import {
   groupProtectionEventAffects,
   groupProtectionKey,
+  groupManagementAllowed,
   groupProtectionView,
   invalidateGroupProtection,
   type GroupProtectionView,
@@ -275,9 +276,14 @@ function retryTodoRows() {
 const isOwner = computed(() => !!group.value && group.value.creator === myId.value);
 /** 当前用户是否为管理员（群主任命，≤3）。 */
 const isAdmin = computed(() => !!group.value && group.value.admins.includes(myId.value));
-/** 群主或管理员 ⇒ 可改名/加人/踢人/发公告（与后端 is_manager 同口径）。 */
-const canManage = computed(
-  () => isOwner.value || (isAdmin.value && protectionView.value === "legacy"),
+/** 可管理入口按后端实际治理口径；读取失败时群主也关闭，刷新中不因临时 null 卸载控件。 */
+const canManage = computed(() =>
+  groupManagementAllowed({
+    isOwner: isOwner.value,
+    isAdmin: isAdmin.value,
+    failed: protectionQuery.isError.value,
+    data: protectionQuery.data.value,
+  }),
 );
 /** 现任管理员数（任免按钮据此判断是否已达上限）。 */
 const adminCount = computed(() => group.value?.admins.length ?? 0);

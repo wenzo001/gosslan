@@ -1216,11 +1216,8 @@ pub fn preview_text(kind: &str, content: &str) -> String {
             label
         }
         "image" => {
-            let parsed = serde_json::from_str::<serde_json::Value>(content).ok();
-            if parsed
-                .as_ref()
-                .and_then(|v| v.get("sticker").and_then(|s| s.as_bool()))
-                .unwrap_or(false)
+            if serde_json::from_str::<serde_json::Value>(content)
+                .is_ok_and(|v| v.get("sticker").and_then(|s| s.as_bool()) == Some(true))
             {
                 "[表情]".to_string()
             } else {

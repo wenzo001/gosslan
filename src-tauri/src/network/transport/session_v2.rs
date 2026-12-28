@@ -47,19 +47,6 @@ pub(super) fn allow_session(state: &crate::state::AppState, peer: &str, confirme
     }
 }
 
-#[test]
-fn confirmed_tcp_session_disallows_legacy_reconnect_only_for_that_peer() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    assert!(check_session_floor(&conn, "a", false).is_err());
-    conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
-        .unwrap();
-    assert!(check_session_floor(&conn, "a", false).unwrap());
-    assert!(check_session_floor(&conn, "a", true).unwrap());
-    assert!(!check_session_floor(&conn, "a", false).unwrap());
-    assert!(check_session_floor(&conn, "b", false).unwrap());
-    assert!(check_session_floor(&conn, "a", true).unwrap());
-}
-
 fn invalid() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "invalid v2 session")
 }
@@ -225,6 +212,19 @@ pub(super) async fn read<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_tcp_session_disallows_legacy_reconnect_only_for_that_peer() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(check_session_floor(&conn, "a", false).is_err());
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
+            .unwrap();
+        assert!(check_session_floor(&conn, "a", false).unwrap());
+        assert!(check_session_floor(&conn, "a", true).unwrap());
+        assert!(!check_session_floor(&conn, "a", false).unwrap());
+        assert!(check_session_floor(&conn, "b", false).unwrap());
+        assert!(check_session_floor(&conn, "a", true).unwrap());
+    }
 
     fn hello(id: &str, identity: &crypto::Identity) -> Message {
         serde_json::from_value(serde_json::json!({

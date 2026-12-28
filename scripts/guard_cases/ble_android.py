@@ -155,13 +155,13 @@ CASES: list[Case] = [
         "这类退化**不会让任何行为测试失败**，只能靠结构护栏盯住",
         file=TAURI / "src" / "network" / "transport" / "gossip.rs",
         injections=[(
-            "    let group_consumable = group_envelope_consumable(\n",
+            "    let group_members_consumable = group_envelope_consumable(\n",
             "    if matches!(env.kind, GossipKind::Group) && !env.group_members.is_empty() {\n"
             "        if !env.group_members.iter().any(|m| m == &state.device_id) {\n"
             "            return;\n"
             "        }\n"
             "    }\n"
-            "    let group_consumable = group_envelope_consumable(\n",
+            "    let group_members_consumable = group_envelope_consumable(\n",
         )],
         cmd=cargo(
             "test",

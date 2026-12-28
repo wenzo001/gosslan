@@ -1257,17 +1257,16 @@ pub fn spawn_group_history_sweeper(state: &Arc<AppState>) -> tauri::async_runtim
     })
 }
 
-/// 记下"这一群欠一份历史"的**唯一**出口。
-///
-/// 为什么单独成函数而不是在两处各写一遍：这一枚标记同时是清扫任务的判据（`should_sync_group`
-/// 只认显式 `pending`），多一个写它的家就意味着"谁把它写成 pending"这件事要按两处对账
-/// （INV-P23 批评的正是这种形状）。
+/// 入群、手动补拉与重连共用这一个写入点。重连在复查状态的同一把锁内调用。
+fn write_history_pending(dbc: &rusqlite::Connection, group_id: &str) -> Result<(), String> {
+    db::write_group_history_state(dbc, group_id, db::GROUP_HISTORY_STATUS_PENDING, "", 0, 0)
+        .map_err(|e| e.to_string())
+}
+
 fn mark_history_pending(state: &Arc<AppState>, group_id: &str) {
     let failure = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::write_group_history_state(&dbc, group_id, db::GROUP_HISTORY_STATUS_PENDING, "", 0, 0)
-            .err()
-            .map(|e| e.to_string())
+        write_history_pending(&dbc, group_id).err()
     };
     // 留痕放在**放掉 db 锁之后**：`logger` 那句是要落盘的，而这一把锁是全应用唯一的写入口
     // —— 为一条错误日志按住它，别人（包括正在发消息的那条路）就得排在这条日志后面。
@@ -1408,14 +1407,8 @@ async fn catch_up_with_peer(state: &Arc<AppState>, peer: &str) {
                 {
                     continue;
                 }
-                if let Err(e) = db::write_group_history_state(
-                    &dbc,
-                    &group_id,
-                    db::GROUP_HISTORY_STATUS_PENDING,
-                    "",
-                    0,
-                    0,
-                ) {
+                if let Err(e) = write_history_pending(&dbc, &group_id) {
+                    drop(dbc);
                     state.logger.error(
                         "group",
                         format!("code=GROUP_HISTORY_PENDING_WRITE_FAILED group={group_id} err={e}"),
@@ -1560,6 +1553,34 @@ pub fn handle_reply(
         );
         return;
     }
+    // 群历史应答同样来自本机当前请求的成员；已接受 v2 状态后其当前身份必须仍匹配
+    // 签名成员自证，不能用换过公钥的旧 device_id 往本机灌入历史。
+    let peer_key = crate::network::transport::group_state_peer_key(state, peer_id);
+    let responder_identity_ok = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let me_ed = state.identity.ed25519_public_b64();
+        matches!(
+            db::group_v2_sender_allowed(
+                &dbc,
+                &reply.group_id,
+                peer_id,
+                peer_key.as_deref().unwrap_or_default(),
+                &state.device_id,
+                &me_ed,
+            ),
+            Ok(true)
+        )
+    };
+    if !responder_identity_ok {
+        state.logger.warn(
+            "group",
+            format!(
+                "code=GROUP_HISTORY_REPLY_IDENTITY_REJECTED group={} peer={peer_id} —— 应答者当前身份与已接受 v2 状态不符，丢弃",
+                reply.group_id
+            ),
+        );
+        return;
+    }
     let tx = {
         let mut map = state
             .pending_group_history
@@ -1616,11 +1637,25 @@ pub async fn handle_request(
     limit: u32,
 ) {
     let key = crate::network::transport::get_group_key(state, &group_id).await;
+    let peer_key = crate::network::transport::group_state_peer_key(state, peer_id);
     let is_member = {
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::get_group(&dbc, &group_id)
+        let roster_member = db::get_group(&dbc, &group_id)
             .map(|g| g.members.contains(&from))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let me_ed = state.identity.ed25519_public_b64();
+        roster_member
+            && matches!(
+                db::group_v2_sender_allowed(
+                    &dbc,
+                    &group_id,
+                    &from,
+                    peer_key.as_deref().unwrap_or_default(),
+                    &state.device_id,
+                    &me_ed,
+                ),
+                Ok(true)
+            )
     };
     if !serve_allowed(
         from == peer_id,
@@ -2010,8 +2045,17 @@ mod group_history_engine_tests {
         assert_eq!(
             body.matches("db::GROUP_HISTORY_STATUS_PENDING,").count(),
             1,
-            "本册生产码里写 pending 现数到 {} 处（登记 1 处 = `mark_history_pending` 那一个家）",
+            "本册生产码里写 pending 现数到 {} 处（登记 1 处 = `write_history_pending` 那一个家）",
             body.matches("db::GROUP_HISTORY_STATUS_PENDING,").count()
+        );
+        assert_eq!(
+            body.matches("write_history_pending(&dbc,group_id)").count(),
+            1
+        );
+        assert_eq!(
+            body.matches("write_history_pending(&dbc,&group_id)")
+                .count(),
+            1
         );
         assert_eq!(
             body.matches("mark_history_pending(state,group_id)").count(),

@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 /**
  * 统一滚动容器：原生 DOM 滚动 + ResizeObserver 自量几何。
  *
@@ -203,6 +203,32 @@ watch(
 
 // ---------------- 轨道翻页与滑块拖拽 ----------------
 
+let railClickSwallow: ((e: MouseEvent) => void) | null = null;
+/**
+ * 轨道在 CSS 里是 `pointer-events:none`（点击命中下层内容），但 pointerdown 由宿主
+ * capture 接管。只阻止 pointerdown 并不会在所有内核里自动取消同一次手势合成的 click：
+ * 会话行会收到 click、切会话，其 smooth scrollIntoView 可能把刚启动的轨道翻页抵消回 0。
+ * 这里对这次轨道手势的一次 click 做 capture 吞掉，并在同步事件序列结束后自动撤销。
+ */
+function swallowNextRailClick() {
+  if (railClickSwallow) {
+    window.removeEventListener("click", railClickSwallow, true);
+    railClickSwallow = null;
+  }
+  const swallow = (event: MouseEvent) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    window.removeEventListener("click", swallow, true);
+    if (railClickSwallow === swallow) railClickSwallow = null;
+  };
+  railClickSwallow = swallow;
+  window.addEventListener("click", swallow, true);
+  window.setTimeout(() => {
+    window.removeEventListener("click", swallow, true);
+    if (railClickSwallow === swallow) railClickSwallow = null;
+  }, 0);
+}
+
 function axisParts(axis: Axis) {
   const el = scrollElement();
   const rail = axis === "y" ? verticalRailRef.value : horizontalRailRef.value;
@@ -238,6 +264,7 @@ function onRailPointerDown(e: PointerEvent) {
     if (travel <= 0) return;
     e.preventDefault();
     e.stopPropagation();
+    swallowNextRailClick();
     const ratio = Math.min(1, Math.max(0, (pointer - start - geometry.thumbSize / 2) / travel));
     const target = ratio * geometry.overflow;
     el.scrollTo({

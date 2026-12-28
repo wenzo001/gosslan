@@ -6,7 +6,7 @@ import {
   isKnownKind,
 } from "./messageKinds.ts";
 import { mergeSummary } from "./mergeCard.ts";
-import { isStickerMeta, parseFileMeta } from "./fileMeta.ts";
+import { isStickerMeta, parseFileMeta, sanitizeDisplayName } from "./fileMeta.ts";
 import { isSupersededProjection } from "./optimistic.ts";
 import { localizeQuoteHeader } from "./quote.ts";
 import { t } from "../i18n/index.ts";
@@ -659,6 +659,13 @@ export function localizeLastMsg(text: string | null | undefined): string {
     if (!text.startsWith(label)) continue;
     const rest = text.slice(label.length);
     if (rest && !rest.startsWith(" ")) continue;
+    // 旧版写进 last_msg 的文件/图片名未经读取侧清洗（可能带 bidi 覆盖、控制符、零宽或超长）。
+    // 摘要属于会话列表的常驻可见面，换语言时一并按当前显示名校验收口；只处理带空格分隔
+    // 的 Rust 生成摘要，不误伤恰好以标签开头的普通正文。
+    if (rest && (key === PREVIEW_LABEL_KEYS.file || key === PREVIEW_LABEL_KEYS.image)) {
+      const name = sanitizeDisplayName(rest.slice(1));
+      return name ? `${t(key)} ${name}` : t(key);
+    }
     return t(key) + rest;
   }
   return localizeQuoteHeader(text);

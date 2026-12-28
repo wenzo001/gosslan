@@ -111,6 +111,7 @@ async fn handle_identity_and_friend_messages(state: &Arc<AppState>, peer_id: &st
             flush_pending_group_keys(state, &device_id).await;
             if proven {
                 sync_group_states_after_hello(state, &device_id).await;
+                send_saved_leave_proofs_to_peer(state, &device_id).await;
             }
             flush_group_outbox(state, &device_id).await;
             if proven {

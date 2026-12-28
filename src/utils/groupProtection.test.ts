@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { QueryClient } from "@tanstack/vue-query";
 import {
   GROUP_PROTECTION_QUERY,
+  groupManagementAllowed,
   groupProtectionEventAffects,
   groupProtectionKey,
   groupProtectionView,
@@ -58,6 +59,51 @@ test("读取中不抢跑：首次读取、重开重拉、失效重拉都返回 n
   assert.equal(groupProtectionView({ fetching: true, failed: false, data: "v2" }), null);
   assert.equal(groupProtectionView({ fetching: true, failed: false, data: "legacy" }), null);
   assert.equal(groupProtectionView({ fetching: false, failed: false, data: undefined }), null);
+});
+
+test("管理入口：读取失败连群主也关闭；刷新中保留已成功档位；成功 unknown 仍保留群主管理权", () => {
+  const state = (patch: Record<string, unknown>) => ({
+    isOwner: false,
+    isAdmin: false,
+    failed: false,
+    data: "legacy",
+    ...patch,
+  });
+  assert.equal(
+    groupManagementAllowed(state({ isOwner: true, failed: true, data: "v2" })),
+    false,
+    "保护/治理读取失败时后端会拒绝群主，界面不得继续显示可用管理入口",
+  );
+  for (const data of ["legacy", "v2", "unknown"]) {
+    assert.equal(
+      groupManagementAllowed(state({ isOwner: true, data })),
+      true,
+      `群主的可读成功档位 ${data} 必须保留管理入口`,
+    );
+  }
+  assert.equal(
+    groupManagementAllowed(state({ isOwner: true, data: undefined })),
+    true,
+    "首次查询未返回前群主入口不抢先隐藏",
+  );
+  assert.equal(
+    groupManagementAllowed(state({ isAdmin: true, data: "legacy" })),
+    true,
+    "legacy 管理员在刷新（data 仍为上次成功值）时必须保留管理入口",
+  );
+  assert.equal(
+    groupManagementAllowed(state({ isAdmin: true, failed: true, data: "legacy" })),
+    false,
+    "读取失败时管理员入口关闭",
+  );
+  for (const data of ["v2", "unknown", undefined]) {
+    assert.equal(
+      groupManagementAllowed(state({ isAdmin: true, data })),
+      false,
+      `管理员在 ${String(data)} 下不得获得管理入口`,
+    );
+  }
+  assert.equal(groupManagementAllowed(state({ data: null })), false);
 });
 
 test("groups-updated 事件只影响当前打开的群；空载荷时保守地失效当前群", () => {
@@ -112,8 +158,10 @@ test("成员面板接线：打开/切群按群分键查询，groups-updated 只�
   assert.match(panelSrc, /fetching: protectionQuery\.isFetching\.value/);
   assert.match(panelSrc, /failed: protectionQuery\.isError\.value/);
   assert.match(panelSrc, /data: protectionQuery\.data\.value/);
-  assert.match(panelSrc, /isOwner\.value \|\| \(isAdmin\.value && protectionView\.value === "legacy"\)/);
-  assert.doesNotMatch(panelSrc, /isOwner\.value \|\| isAdmin\.value/);
+  assert.match(panelSrc, /groupManagementAllowed\(\{/);
+  assert.match(panelSrc, /failed: protectionQuery\.isError\.value/);
+  assert.match(panelSrc, /data: protectionQuery\.data\.value/);
+  assert.doesNotMatch(panelSrc, /canManage\s*=\s*computed\([^)]*isOwner\.value\s*\|\|\s*isAdmin\.value/);
   assert.match(panelSrc, /groupProtectionView\(\{/);
   // 关面板 / 换群时清掉上一群缓存，重开不会先闪旧 v2。
   assert.match(panelSrc, /queryClient\.removeQueries\(\{ queryKey: groupProtectionKey\(prevGid\) \}\)/);

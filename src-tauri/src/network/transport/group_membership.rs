@@ -396,7 +396,7 @@ async fn handle_group_member_left(
             true
         };
         let accepted_event_id = if v2 {
-            let proof = proof.expect("v2 路径已在上面校验 proof 存在");
+            let proof = proof.ok_or("missing verified leave proof")?;
             // 原样保存原始证明（群主与非群主都留）；只有群主登记已处理 event_id。
             // 两者与移除成员/轮换群钥同事务提交，崩溃重投时不会出现「移除了但没记
             // event」或「记了 event 但没轮换」的半状态。
@@ -468,8 +468,10 @@ async fn handle_group_member_left(
     }
     stop_departed_peer_files(state, &group_id, &from);
     let name = resolve_nickname(state, &from);
-    insert_group_system_message_with_id(state, &group_id,
-        &departure_notice_id(state, &group_id, &from), &group_member_left_text(state, &name));
+    if let Some(notice_id) = departure_notice_id(state, &group_id, &from) {
+        insert_group_system_message_with_id(state, &group_id,
+            &notice_id, &group_member_left_text(state, &name));
+    }
     let _ = state.app.emit("groups-updated", &group_id);
     if let Some((remaining, key)) = outcome.rotation {
         crate::commands::resend_group_key_to(state, &group_id, &remaining, key).await;
