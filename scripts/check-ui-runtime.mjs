@@ -16802,6 +16802,16 @@ async function runAudit3(cdp, url) {
     for (const el of scope.querySelectorAll(SEL)) {
       if (el.disabled) continue;
       if (el.closest('[inert], [aria-disabled="true"]')) continue;
+      // 窄屏搜索结果上栏可独立滚动，超出滚动区的历史词中心可能落在下栏。
+      // 只滚动真实可滚动的祖先，滚到可见后仍要逐个命中，局部遮挡照常报错。
+      if (el.closest('#search-results')) {
+        for (let p = el.parentElement; p && p.id !== 'search-results'; p = p.parentElement) {
+          if (!/^(auto|scroll)$/.test(getComputedStyle(p).overflowY) || p.scrollHeight <= p.clientHeight) continue;
+          const box = p.getBoundingClientRect(), item = el.getBoundingClientRect();
+          const center = item.top + item.height / 2;
+          if (center < box.top || center >= box.bottom) p.scrollTop += center - box.top - p.clientHeight / 2;
+        }
+      }
       const r = el.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) continue;
       const cx = Math.round(r.left + r.width / 2);
@@ -16900,6 +16910,10 @@ async function runAudit3(cdp, url) {
     await go("contacts"); await sleep(500); await frame("contacts");
     await go("favorites"); await sleep(500); await frame("favorites");
     await go("settings"); await sleep(500); await frame("settings");
+    await cdp.eval(`(async () => {
+      const { addRecentSearch } = await import('/src/composables/useRecentSearches.ts');
+      addRecentSearch('命中');
+    })()`);
     await go("search"); await sleep(500); await frame("search");
     // 回到聊天 → 开群成员面板（头部「成员」按钮）
     await go("conversation", { convId: "group:g1" }); await sleep(500);
@@ -27999,6 +28013,12 @@ async function runGroupAdmin(cdp, url) {
     ];
     await window.__probe.vue.nextTick();
     await new Promise((r) => setTimeout(r, 250));
+    // 此场景验证可管理群的真实加人流程，不能沿用上一格的未知保护状态。
+    const { groupProtectionKey } = await import('/src/utils/groupProtection.ts');
+    const key = groupProtectionKey('g1');
+    await window.__qc.cancelQueries({ queryKey: key });
+    window.__qc.setQueryData(key, 'legacy');
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const flags = [...document.querySelectorAll('[data-member-row]')].map((el) => {
       const dot = el.querySelector('span[aria-hidden="true"]:not(:first-child)');
       return (dot && dot.className || '').includes('success');
@@ -29871,7 +29891,11 @@ async function runFieldContrast(cdp, url) {
     const { useAppStore } = await import('/src/stores/useAppStore.ts');
     const chat = useChatStore(window.__pinia);
     const app = useAppStore(window.__pinia);
-    // isOwner = group.creator === app.device.device_id ⇒ 两边都种成 dev-me，编辑区才会渲染。
+    // 群主还需已确认的保护状态才能编辑，未知态应保持只读。
+    const { groupProtectionKey } = await import('/src/utils/groupProtection.ts');
+    const key = groupProtectionKey('g1');
+    await window.__qc.cancelQueries({ queryKey: key });
+    window.__qc.setQueryData(key, 'legacy');
     app.device = { device_id: 'dev-me', name: 'dev-me', avatar: null };
     chat.groups = [{ id: 'g1', name: '探针群', creator: 'dev-me', members: ['dev-me', 'bob'], admins: [], avatar: null, announcement: '' }];
     window.__probe.vue && await window.__probe.vue.nextTick();
