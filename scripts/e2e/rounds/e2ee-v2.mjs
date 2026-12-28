@@ -684,6 +684,21 @@ function finalPathOf(label, baseName) {
   const names = finalNamesOf(label, baseName);
   return names.length ? path.join(recvDir(label), names[0]) : null;
 }
+function priorRemovalSummaryRows(lines, target, ackLine, duplicates) {
+  const ack = ackLine?.match(/(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) /);
+  if (!ack || !duplicates) return 0;
+  let rows = 0;
+  for (const line of lines) {
+    if (!line.includes("code=GROUP_STATE_V2_REMOVAL_SENT " + target)) continue;
+    const summary = line.match(/code=LOG_REPEAT repeat=(\d+) first=(\d\d:\d\d:\d\d) last=(\d\d:\d\d:\d\d) .*?(\d{4}-\d\d-\d\d) /);
+    if (!summary || summary[4] !== ack[1] || summary[2] > summary[3] || summary[3] > ack[2]) continue;
+    duplicates -= Number(summary[1]);
+    if (duplicates < 0) return 0;
+    rows++;
+  }
+  return rows;
+}
+
 /// 某一端**本轮全部日志**（当前档 + 轮转旧档 + `launch()` 前 stash 进 run 目录的历史档）。
 /// 只读 `NODES[label].log` 会漏掉重启前写下的行（`launch` 每次都会把旧档移进 RUN_DIR）。
 function allLogLines(inst) {
@@ -2907,6 +2922,13 @@ async function scenario23() {
     "D 全删/floor2/gk-left A/K71 retired；A sent≥1、ACK_ACCEPTED 清 pending[D]=null/confirmed=2、v2/K72/epoch2",
     JSON.stringify({ D: brief(dFirst), sentFirst, pendingA: snap(NODES.A, G7).pendingByPeer.D, trackA: ackTrackingOf(NODES.A, ctx.crypto.D.deviceId), A: brief(snap(NODES.A, G7)) }));
 
+  // 双链路在首次 ACK 之前可能都已投递。日志器会在重启之后才写 LOG_REPEAT，
+  // 只有首次连接已在接收侧证实、且最后发生时间不晚于 ACK 的汇总才归回首次连接。
+  const removalFields = { group: G7, sender: ctx.crypto.A.deviceId, version: "2" };
+  const firstDuplicates = countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_ALREADY_APPLIED", removalFields);
+  const removalTarget = `group=${G7} peer=${ctx.crypto.D.deviceId} version=2 `;
+  const ackLine = readLogLines(NODES.A.log).find((line) =>
+    line.includes("code=GROUP_STATE_ACK_ACCEPTED " + removalTarget) && line.includes("cleared_removal=true"));
   // D 重启一次：ACK 已清 pending，A 不再重投同一移除状态；D 保持删除态。
   await stopOne(NODES.D);
   launch(NODES.D);
@@ -2914,7 +2936,10 @@ async function scenario23() {
   await sleep(1800);
   const dSecond = snap(NODES.D, G7);
   const aAfterD2 = snap(NODES.A, G7);
-  const sentSecond = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G7, peer: ctx.crypto.D.deviceId, version: "2" });
+  const rawSent = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_REMOVAL_SENT", { group: G7, peer: ctx.crypto.D.deviceId, version: "2" });
+  const sentSecond = rawSent - priorRemovalSummaryRows(readLogLines(NODES.A.log), removalTarget, ackLine, firstDuplicates);
+  const repeatedOnRestart = countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_ALREADY_APPLIED", removalFields)
+    + countLogFields(NODES.D.log, "code=GROUP_STATE_ACK_SENT", { group: G7, peer: ctx.crypto.A.deviceId, version: "2" });
   const dRejected = countLogFields(NODES.D.log, "code=GROUP_STATE_V2_REMOVAL_REJECTED", { group: G7, sender: ctx.crypto.A.deviceId });
   check("23 ACK 清 pending 后 D 再上线：A 不再重投移除状态（REMOVAL_SENT 仍=1、D REMOVAL_REJECTED=0）；D 仍无群/无会话/无消息/无状态/无 gk、floor 仍=2、gk-epoch 保持首次删除后的 1（未二次轮换）；A 的 state_version=2/名册 ABC/K72/epoch2/pending[D]=null 都不变，D 不复活",
     dSecond.group === null && dSecond.conv === null && dSecond.members.length === 0 && dSecond.msgs.length === 0
@@ -2922,13 +2947,13 @@ async function scenario23() {
       && dEpochFirst === "1" && setting(NODES.D, `gk-epoch:${G7}`) === dEpochFirst
       && setting(NODES.D, `gk:${G7}`) === null
       && JSON.stringify(dSecond.state) === JSON.stringify(dFirst.state)
-      && sentSecond === 1 && dRejected === 0
+      && sentSecond === 1 && dRejected === 0 && repeatedOnRestart === 0
       && aAfterD2.state?.state?.state_version === 2 && aAfterD2.epoch === 2
       && aAfterD2.gk === ctx.keys.g7k2.toString("base64")
       && JSON.stringify(memberLabelsFromNames(aAfterD2.members)) === JSON.stringify(["A", "B", "C"])
       && aAfterD2.pendingByPeer.D === null,
     "D 仍删除态/floor2/gk-epoch 与首次删除后同为 1（无二次轮换）；A sent=1/REJECTED=0、v2/K72/epoch2/ABC/pending[D]=null",
-    JSON.stringify({ D1: brief(dFirst), D2: brief(dSecond), sentSecond, dRejected, gkEpochD: [dEpochFirst, setting(NODES.D, `gk-epoch:${G7}`)], A: brief(aAfterD2), pendingA: aAfterD2.pendingByPeer.D }));
+    JSON.stringify({ D1: brief(dFirst), D2: brief(dSecond), sentSecond, rawSent, firstDuplicates, repeatedOnRestart, dRejected, gkEpochD: [dEpochFirst, setting(NODES.D, `gk-epoch:${G7}`)], A: brief(aAfterD2), pendingA: aAfterD2.pendingByPeer.D }));
 
   // 重邀 D：旧移除 pending 必须在重邀后清理，不能把 v2 移除通知继续当有效动作。
   await stopOne(NODES.A);
@@ -8562,6 +8587,17 @@ async function scenario29() {
 
 // ── 主入口 ───────────────────────────────────────────────────────────────────
 export async function runE2eeV2MultiNode() {
+  // 汇总写入时间与事件发生时间不同。晚于 ACK、无接收证据、或真实第二条发送均不能扣除。
+  const target = "group=g peer=d version=2 ";
+  const ack = "2026-12-28 10:00:35 info";
+  const sent = "2026-12-28 10:00:34 info code=GROUP_STATE_V2_REMOVAL_SENT " + target;
+  const summary = "2026-12-28 10:00:43 info code=LOG_REPEAT repeat=1 first=10:00:34 last=10:00:35 " + sent;
+  if (priorRemovalSummaryRows([sent, summary], target, ack, 1) !== 1
+      || priorRemovalSummaryRows([sent, sent], target, ack, 1) !== 0
+      || priorRemovalSummaryRows([summary], target, ack, 0) !== 0
+      || priorRemovalSummaryRows([summary.replace("last=10:00:35", "last=10:00:36")], target, ack, 1) !== 0) {
+    throw new Error("移除通知日志计数自检失败");
+  }
   const selfcheck = selfCheckV2Fixtures();
   if (!APPDATA) { console.error("✗ 找不到 appdata 目录（非 Windows/macOS？）"); return 2; }
   if (!fs.existsSync(BIN)) {
