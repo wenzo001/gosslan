@@ -7500,7 +7500,19 @@ async function scenario27() {
     // 只丢 G27 的 v2 发给 B 的那一条；初始 v1 的 Hello 同步不受影响。
     launchEnv: { A: { GOSSLAN_E2E_DROP_FIRST_GROUP_STATE_V2: `${G27}@2@${bId}` } },
   });
-  await waitFor(() => ORDER.every((l) => v2Mirror(NODES[l], G27).active)
+  // 两端有回环路由和 LAN 发现。先在原有就绪预算内等建链稳定，避免新 Hello
+  // 抢在心跳前补齐丢帧。观察一个 Saver 心跳周期，新增连接就重新计时。
+  let linkCount = 0, quietSince = nowMs();
+  const linksSettled = () => {
+    const count = countLog(NODES.A.log, "建链 peer=" + bId + " ")
+      + countLog(NODES.B.log, "建链 peer=" + aId + " ");
+    if (count !== linkCount) {
+      linkCount = count;
+      quietSince = nowMs();
+    }
+    return count >= 2 && nowMs() - quietSince >= 15_000;
+  };
+  await waitFor(() => linksSettled() && ORDER.every((l) => v2Mirror(NODES[l], G27).active)
     && ["B", "C", "D"].every((l) => {
       const track = ackTrackingOf(NODES.A, ctx.crypto[l].deviceId);
       return track?.confirmed?.[G27] === 1 && !track?.pending?.[G27];
@@ -7542,22 +7554,20 @@ async function scenario27() {
     "D→A Hello+group_member_left 已发并收到 A Hello；A/B PID 不变；C/D 停机",
     JSON.stringify({ results: leavePeer.results, pids: [pidA0, currentInstancePid(NODES.A), pidB0, currentInstancePid(NODES.B)] }));
 
-  // 等 A 提交 v2 并触发首条状态帧被 fault 丢弃；B 必须仍停在 v1。
-  await waitFor(() => {
-    const a = snap(NODES.A, G27);
-    const b = snap(NODES.B, G27);
-    return a.state?.state?.state_version === 2
-      && JSON.stringify(memberLabelsFromNames(a.members)) === JSON.stringify(["A", "B", "C"])
-      && a.epoch === 2 && b.state?.state?.state_version === 1
-      && countLogFields(NODES.A.log, "code=GROUP_STATE_V2_FAULT_DROPPED", { group: G27, peer: bId, version: "2" }) >= 1;
-  }, 30_000, "27 A 提交 v2 且首条 G27@v2@B 状态帧被丢；B 仍 v1");
-  leavePeer.close();
-  await sleep(100);
-  const aDrop = snap(NODES.A, G27);
-  const bDrop = snap(NODES.B, G27);
-  const dropLog = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_FAULT_DROPPED", { group: G27, peer: bId, version: "2" });
-  const trackDrop = ackTrackingOf(NODES.A, bId);
+  // 在第一次实际丢帧时保存现场。心跳可能在关闭 D 的连接、二次读库之间完成补送。
+  const deadline = nowMs() + 30_000;
+  let dropLog = 0, trackDrop;
+  do {
+    dropLog = countLogFields(NODES.A.log, "code=GROUP_STATE_V2_FAULT_DROPPED", { group: G27, peer: bId, version: "2" });
+    if (dropLog) {
+      trackDrop = ackTrackingOf(NODES.A, bId);
+      if (trackDrop?.pending?.[G27]?.attempts || trackDrop?.confirmed?.[G27] === 2) break;
+    }
+    await sleep(20);
+  } while (nowMs() < deadline);
   const pendingDrop = trackDrop?.pending?.[G27] ?? null;
+  const bDrop = snap(NODES.B, G27);
+  const aDrop = snap(NODES.A, G27);
   const bAckV2Before = countLogFields(NODES.B.log, "code=GROUP_STATE_ACK_SENT", { group: G27, peer: aId, version: "2" });
   check("27 首条状态帧丢失现场（稳定链路）：A 已提交 v2（名册 ABC、K272、epoch2），B 的已接受签名状态仍 v1（未 active；新群钥/名册行可能已由先到的 GroupKey 更新，但签名状态未推进）；A 日志 FAULT_DROPPED(G27,B,v2) 恰 1；A 的持久 gsv2-ack:B：confirmed=1、pending G27=version2/attempts=1/next_retry_at 已安排；B 无 v2 ACK、A 尚无 G27 ACK_ACCEPTED(v2)；A/B PID 未变",
     aDrop.state?.state?.state_version === 2 && aDrop.epoch === 2 && aDrop.gk !== k1b64
@@ -7572,6 +7582,7 @@ async function scenario27() {
       && currentInstancePid(NODES.A) === pidA0 && currentInstancePid(NODES.B) === pidB0,
     "A v2/ABC/K272/epoch2；B 签名状态仍 v1/未 active；DROP=1；A 跟踪 confirmed=1/pending v2 attempts=1；无 v2 ACK；PID 不变",
     JSON.stringify({ A: brief(aDrop), B: brief(bDrop), dropLog, track: trackDrop, bAckV2Before, pids: [pidA0, currentInstancePid(NODES.A), pidB0, currentInstancePid(NODES.B)] }));
+  leavePeer.close();
 
   // 不重启任何一端：等 B 的下一轮心跳触发 A 复送同一 v2，B 提交并回 ACK。
   await waitFor(() => {
@@ -7603,6 +7614,7 @@ async function scenario27() {
       && trackEnd?.confirmed?.[G27] === 2 && !trackEnd?.pending?.[G27],
     "PID 不变；DROP=1/RETRY(heartbeat)≥1/ACK_ACCEPTED≥1/B ACK_SENT≥1；A/B 同一 v2 active；A confirmed=2、pending G27 清空",
     JSON.stringify({ A: brief(aEnd), B: brief(bEnd), track: trackEnd, dropEnd, retryLog, ackAcceptedEnd, bAckV2End, sameState: JSON.stringify(aEnd.state) === JSON.stringify(bEnd.state), pids: [pidA0, currentInstancePid(NODES.A), pidB0, currentInstancePid(NODES.B)], bad: allActive(G27, ["A", "B"]) }));
+
 }
 
 // ── 28 签名退群证明（2026-12-25 发布阻塞项：无证明转告不得移除 v2 成员）──────────────
