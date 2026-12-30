@@ -242,6 +242,8 @@ export const api = {
    * 重建期间到达的托盘/通知/原生菜单意图由后端暂存，前端就绪后在这里取走补执行。
    */
   takePendingUiIntents: () => invoke<PendingUiIntents>("take_pending_ui_intents"),
+  /** 主窗口事件已接好：后台通知监听把通知交还给前端队列。 */
+  mainNotificationsReady: () => invoke<void>("main_notifications_ready"),
   shakeWindow: () => invoke<void>("shake_window"),
   /**
    * 提请用户注意：Windows 闪任务栏按钮、macOS 弹跳 Dock 图标，直到窗口回到前台。

@@ -140,7 +140,7 @@ const kindLabel = computed(() => KIND_LABELS[props.kind] ?? t("msg.message"));
         </template>
         <template v-else>
           <span class="mr-1 rounded-[var(--gosslan-radius-xs)] bg-[var(--gosslan-panel)] px-1.5 py-0.5 text-caption text-[var(--gosslan-text)]">{{ kindLabel }}</span>
-          <span class="align-middle">{{ snippet }}</span>
+          <span class="align-middle"><HighlightText :text="snippet" emoji /></span>
         </template>
       </div>
 

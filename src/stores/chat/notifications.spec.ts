@@ -169,6 +169,19 @@ describe("notifications 行为（T4/B5）", () => {
     expect(harness.mod.taskDiag.value.eventsNotified).toBe(1);
   });
 
+  it("窗口隐藏/正在关闭：通知立即发出，不被 1.5s 去抖定时器吞掉", async () => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    harness.mod.maybeNotify(todoEventRec({
+      msg_id: "hidden-close-1",
+      conv_id: "bob",
+      receiver_id: "me",
+      kind: "text",
+      content: "hello",
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+  });
+
   it("群免打扰：未 @我且非紧急的任务事件被拦截（不进系统通知）", async () => {
     harness.app.groupDnd = { g1: true };
     harness.mod.maybeNotify(todoEventRec({ actionId: "act-dnd" }));

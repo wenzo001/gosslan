@@ -259,6 +259,25 @@ pub fn take_pending_ui_intents() -> crate::pending_ui::PendingUiIntents {
     crate::pending_ui::take()
 }
 
+/// 主窗口 WebView 已回收或正在重建、前端通知监听尚未就绪。放在装配层，
+/// 让命令体只做一次原子写（不触碰托盘重绘/数据库，也不越过命令层的工作线程守卫）。
+static MAIN_NOTIFICATIONS_BACKEND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn main_notifications_backend() -> bool {
+    MAIN_NOTIFICATIONS_BACKEND.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn set_main_notifications_backend(owned: bool) {
+    MAIN_NOTIFICATIONS_BACKEND.store(owned, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 主窗口前端已接好事件监听：后台通知交还给前端队列（见 `tray::install_background_notices`）。
+#[tauri::command]
+pub fn main_notifications_ready() {
+    set_main_notifications_backend(false);
+}
+
 /// 移动端：保持既有行为（隐藏主窗口）。
 #[cfg(mobile)]
 #[tauri::command]

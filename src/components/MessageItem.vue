@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HighlightText from "@/components/ui/HighlightText.vue";
 import Icon from "@/components/ui/Icon.vue";
 import { computed, onBeforeUnmount, ref, watch, type CSSProperties } from "vue";
 import { useAppStore } from "@/stores/useAppStore";
@@ -2075,11 +2076,12 @@ async function copyFileToClipboard() {
              （`quotedMsgId` 的说明 + 菜单项「定位到引用的消息」）。 -->
         <button
           v-if="quoteHeader"
+          :aria-label="quoteHeader"
           class="mt-1 block w-full cursor-pointer rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-left text-meta leading-4 transition hover:brightness-110"
           :style="{ background: QUOTE_BG }"
           @click="viewQuoted"
         >
-          <span class="quote-text" :style="QUOTE_TEXT_STYLE">{{ quoteHeader }}</span>
+          <span class="quote-text" :style="QUOTE_TEXT_STYLE"><HighlightText :text="quoteHeader" emoji /></span>
         </button>
         <!-- 群聊发送者昵称。
              视觉对齐：外层行是 `items-start` ⇒ **头像顶边 = 本行行盒顶边**。
@@ -2332,7 +2334,7 @@ async function copyFileToClipboard() {
             style="font-size: var(--gosslan-msg-size, 14px)"
             :style="bubbleStyle"
           >
-            {{ message.content }}
+            <HighlightText :text="message.content" emoji />
           </div>
             </div>
 

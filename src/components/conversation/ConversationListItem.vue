@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HighlightText from "@/components/ui/HighlightText.vue";
 import { t } from "@/i18n";
 import { localizeLastMsg } from "@/utils/messages";
 import { fmtConversationTime } from "@/utils/time";
@@ -54,6 +55,7 @@ const selfSuffix = computed(() =>
 );
 /** 看得见的那份名字与读屏那一份**共用同一个 computed**（`FriendListItem` 的同一条纪律）：
  *  分两处各拼一次的话，迟早出现"屏幕上带（我）、读屏听不到"或反过来。 */
+const unread = computed(() => props.conv.unread > 0);
 const displayName = computed(() => props.conv.name + selfSuffix.value);
 const { memberProfile } = useMemberProfile();
 
@@ -158,6 +160,7 @@ const groupMembers = computed(() => {
     :class="[active
       ? 'gosslan-row-selected'
       : 'hover:bg-[var(--gosslan-list-hover)]',
+      !active && unread ? 'bg-[color-mix(in_srgb,var(--gosslan-primary)_9%,transparent)]' : '',
       dropActive ? 'conv-row-drop' : '']"
     :aria-label="rowAriaLabel"
     @click="openConv(conv)"
@@ -209,7 +212,7 @@ const groupMembers = computed(() => {
         <span
           data-conv-name
           class="truncate text-title leading-[20px] desktop:text-row desktop:leading-[19px]"
-          :class="active ? 'font-medium text-[var(--gosslan-text)]' : 'text-[var(--gosslan-text)]'"
+          :class="unread ? 'font-semibold text-[var(--gosslan-text)]' : active ? 'font-medium text-[var(--gosslan-text)]' : 'text-[var(--gosslan-text)]'"
           :title="displayName"
         >
           <!-- 置顶标识（微信同款位置：名字左侧）。纯本地偏好，对方不可见。 -->
@@ -263,11 +266,11 @@ const groupMembers = computed(() => {
       <div class="mt-px flex items-center justify-between gap-1.5">
         <span
           class="truncate text-fine leading-[17px]"
-          :class="'text-[var(--gosslan-text-2)]'"
+          :class="unread ? 'font-medium text-[var(--gosslan-text)]' : 'text-[var(--gosslan-text-2)]'"
           :title="conv.last_msg ? localizeLastMsg(conv.last_msg) : t('msg.noMessage')"
         >
           <span v-if="mentioned" class="font-medium" :class="'text-[var(--gosslan-danger-ink)]'">{{ t("msg.mentioned") }}</span
-          >{{ conv.last_msg ? localizeLastMsg(conv.last_msg) : t("msg.noMessage") }}
+          ><HighlightText :text="conv.last_msg ? localizeLastMsg(conv.last_msg) : t('msg.noMessage')" emoji />
         </span>
       </div>
     </div>

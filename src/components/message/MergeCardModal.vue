@@ -12,6 +12,7 @@
  * ## 为什么媒体默认仍是占位
  * 不带 cid 的旧载荷 / 文件（非图片）没有回源钥匙，只能显示 `[图片] 名字` / `[文件] 名字`。
  */
+import HighlightText from "@/components/ui/HighlightText.vue";
 import { computed, onBeforeUnmount, reactive, watch } from "vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import { t } from "@/i18n";
@@ -258,7 +259,7 @@ onBeforeUnmount(() => {
               class="flex items-center justify-between gap-2 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-2"
             >
               <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="mediaName(it)">
-                {{ mergeItemLine(it) }}
+                <HighlightText :text="mergeItemLine(it)" emoji />
               </span>
               <button
                 v-if="imageSlots[i]?.phase !== 'pulling'"
@@ -284,7 +285,7 @@ onBeforeUnmount(() => {
               importance="standard"
               class="gosslan-selectable text-body text-[var(--gosslan-text)]"
             >
-              {{ it.content }}
+              <HighlightText :text="it.content" emoji />
             </ClampedText>
           </template>
           <template v-else>
@@ -293,7 +294,7 @@ onBeforeUnmount(() => {
               importance="standard"
               class="gosslan-selectable text-body text-[var(--gosslan-text)]"
             >
-              {{ mergeItemLine(it) }}
+              <HighlightText :text="mergeItemLine(it)" emoji />
             </ClampedText>
           </template>
         </div>

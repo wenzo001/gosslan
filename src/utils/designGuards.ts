@@ -2582,7 +2582,6 @@ export function findNativeSelect(src: string): GuardIssue[] {
  * `v-html` 的允许清单：下面每一处都是**构造即转义**，没有"把对端原文直接塞进 HTML"的路径。
  * （条数不手写在这里 —— 清单本身就是分母，判据拿扫描结果与它逐项比。）
  *
- * - `ChatSearchDialog`：`highlightText`（先在原文上匹配、再逐段 `escHtml`，只注入 `<mark>`）；
  * - `LogRows`：同一份 `highlightText` 生成的四段 `row.*`（2026-10-29 审计 DUP-05 后，
  *   日志行模板从两个外壳收成这一个家 ⇒ 落点跟着搬家，转义链没变：`LogViewer` 里那三行
  *   `highlightText(...)` 仍是唯一生产者）；
@@ -2592,7 +2591,6 @@ export function findNativeSelect(src: string): GuardIssue[] {
  * 这条清单是给"以后顺手写一个 v-html"的人看的，不是运行时安全边界本身。
  */
 export const V_HTML_ALLOWED = [
-  "components/search/ChatSearchDialog.vue",
   "components/LogRows.vue",
   "components/CodeBlock.vue",
   // 2026-10-29 更新说明改成 Markdown 渲染：输入来自网络清单，但先过 `marked` 再经

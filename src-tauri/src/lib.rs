@@ -1051,6 +1051,7 @@ pub fn run() {
             commands::search_nearby_peers,
             commands::focus_window,
             commands::take_pending_ui_intents,
+            commands::main_notifications_ready,
             commands::shake_window,
             commands::request_attention,
             commands::set_unread_badge,

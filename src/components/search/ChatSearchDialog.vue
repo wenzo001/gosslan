@@ -42,7 +42,6 @@ import { currentLocale, t } from "@/i18n";
 import BaseModal from "@/components/BaseModal.vue";
 import MessageAvatar from "@/components/message/MessageAvatar.vue";
 import HighlightText from "@/components/ui/HighlightText.vue";
-import { highlightText } from "@/utils/highlight";
 import { fmtTimeDivider } from "@/utils/time";
 import {
   SEARCH_DATE_PRESETS,
@@ -1041,9 +1040,7 @@ function showSender(group: ChatSearchGroup): boolean {
                 <span
                   class="mt-0.5 block truncate text-meta"
                   :class="'text-[var(--gosslan-text-2)]'"
-                  :title="cellText(g.messages[0])"
-                  v-html="highlightText(hitSnippet(cellText(g.messages[0]), resultKeyword), resultKeyword)"
-                ></span>
+                  :title="cellText(g.messages[0])"><HighlightText :text="hitSnippet(cellText(g.messages[0]), resultKeyword)" :keyword="resultKeyword" emoji /></span>
                 <span class="mt-0.5 block text-caption" :class="'text-[var(--gosslan-text-2)]'">
                   {{ t("search.groupCount", { n: g.total }) }}
                 </span>
@@ -1079,7 +1076,7 @@ function showSender(group: ChatSearchGroup): boolean {
               <MessageAvatar :id="p.convId" :name="p.name" />
               <span class="min-w-0 flex-1">
                 <span class="flex items-center gap-1.5">
-                  <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="p.name" v-html="highlightText(p.name, localKeyword)"></span>
+                  <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="p.name"><HighlightText :text="p.name" :keyword="localKeyword" /></span>
                   <!-- 类型徽标：这行是「一个人」而不是「一条消息」 -->
                   <span
                     class="shrink-0 rounded-full bg-[var(--gosslan-hover)] px-1.5 py-px text-micro text-[var(--gosslan-text-2)]"
@@ -1116,8 +1113,8 @@ function showSender(group: ChatSearchGroup): boolean {
             >
               <Icon name="star" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
               <span class="min-w-0 flex-1">
-                <span class="block truncate text-body text-[var(--gosslan-text)]" :title="f.title" v-html="highlightText(f.title, localKeyword)"></span>
-                <span v-if="f.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="f.sub"><HighlightText :text="f.sub" :keyword="localKeyword" /></span>
+                <span class="block truncate text-body text-[var(--gosslan-text)]" :title="f.title"><HighlightText :text="f.title" :keyword="localKeyword" emoji /></span>
+                <span v-if="f.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="f.sub"><HighlightText :text="f.sub" :keyword="localKeyword" emoji /></span>
               </span>
             </button>
             <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
@@ -1147,8 +1144,8 @@ function showSender(group: ChatSearchGroup): boolean {
             >
               <Icon name="list-todo" class="h-4 w-4 shrink-0 text-[var(--gosslan-text-2)]" />
               <span class="min-w-0 flex-1">
-                <span class="block truncate text-body text-[var(--gosslan-text)]" :title="td.title" v-html="highlightText(td.title, localKeyword)"></span>
-                <span v-if="td.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="td.sub"><HighlightText :text="td.sub" :keyword="localKeyword" /></span>
+                <span class="block truncate text-body text-[var(--gosslan-text)]" :title="td.title"><HighlightText :text="td.title" :keyword="localKeyword" emoji /></span>
+                <span v-if="td.sub" class="block truncate text-caption text-[var(--gosslan-text-2)]" :title="td.sub"><HighlightText :text="td.sub" :keyword="localKeyword" emoji /></span>
               </span>
             </button>
             <div class="mx-3 my-1 border-t border-[var(--gosslan-divider)]"></div>
@@ -1230,9 +1227,7 @@ function showSender(group: ChatSearchGroup): boolean {
                 <span class="ml-auto shrink-0 text-caption text-[var(--gosslan-text-2)]">{{ fmtTimeDivider(m.ts, t, currentLocale()) }}</span>
               </div>
               <div
-                class="mt-0.5 line-clamp-3 gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed text-[var(--gosslan-text)]"
-                v-html="highlightText(cellText(m), resultKeyword)"
-              ></div>
+                class="mt-0.5 line-clamp-3 gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed text-[var(--gosslan-text)]"><HighlightText :text="cellText(m)" :keyword="resultKeyword" emoji /></div>
             </div>
           </button>
           <p

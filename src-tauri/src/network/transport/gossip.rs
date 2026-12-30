@@ -134,7 +134,7 @@ fn mention_tail(ch: Option<char>) -> bool {
     })
 }
 
-fn text_mentions_token(text: &str, token: &str) -> bool {
+pub(crate) fn text_mentions_token(text: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }

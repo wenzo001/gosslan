@@ -6,6 +6,20 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.29.0] - 2026-12-31
+
+### New features
+- Personal notes can insert or paste up to 32 inline images (PNG, JPEG, WebP or GIF) at the caret, alternating text and images. A note holds at most 4 MB of encoded text and images; the detail view shows the pictures, while copy and forward send the readable text with image placeholders.
+- Messages, conversation previews, search results and note details now share emoji image rendering. Search highlighting still marks a hit that crosses text and emoji, and unknown bracketed text stays literal.
+
+### Fixes
+- New-message alerts and the unread badge keep working after closing to the tray or reclaiming the main WebView. The background path follows the notification switch, group Do Not Disturb, mentions and urgent tasks, and ordinary messages no longer use the strong-reminder sound. Notifications are no longer lost during closing or window recreation.
+- Note search no longer matches encoded image bytes or image placeholders, and backend and frontend use the same readable-text rules. Corrupt or older note payloads are never shown, copied or forwarded as raw encoded content.
+- Cancelling, reloading or restoring a draft while an image is being read no longer drops the image. Inserting an image now works after the body is replaced externally, and the old limit error is cleared after deleting an image.
+- Unfavorite and delete confirmations now use a modal dialog. Closing or cancelling keeps the record, and focus returns to the original record.
+- Mobile release notes can now scroll from the middle of the text, not only from the edge, and the version tabs scroll horizontally.
+- The network topology view no longer covers global search. Unread conversations have a light background, bolder names and a darker summary.
+
 ## [7.28.0] - 2026-12-30
 
 ### New features

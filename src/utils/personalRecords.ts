@@ -1,3 +1,4 @@
+import { noteSearchText } from "./noteImages.ts";
 /**
  * 个人记录（收藏 / 笔记 / 发给自己）的分类与编辑稿规则 —— 前端唯一一份判据。
  *
@@ -147,11 +148,13 @@ export function latestRecordDraft(
  * 列表搜索与全局搜索共用，保证「改完标题/正文立刻能搜到」且原文仍可被搜到。
  */
 export function recordSearchCorpus(
-  f: Pick<FavoriteEntry, "edit">,
+  f: Pick<FavoriteEntry, "edit" | "origin">,
   original: string,
   fileName: string,
 ): string[] {
-  return [original, fileName, f.edit?.title ?? "", f.edit?.body ?? ""].filter(Boolean);
+  const searchable = (value: string) => f.origin === "note" ? noteSearchText(value) : value;
+  const body = f.edit?.body ?? "";
+  return [searchable(original), fileName, f.edit?.title ?? "", searchable(body)].filter(Boolean);
 }
 
 function errorTextOf(error: unknown): string {

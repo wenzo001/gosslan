@@ -24,6 +24,7 @@ import {
   type RecordTab,
 } from "./personalRecords.ts";
 import type { FavoriteEdit, FavoriteEntry } from "@/types";
+import { encodeNote } from "./noteImages.ts";
 
 function entry(over: Partial<FavoriteEntry>): FavoriteEntry {
   return {
@@ -158,6 +159,22 @@ test("搜索语料同时包含原文快照、文件名、编辑稿标题与正�
   assert.ok(corpus.some((s) => s.includes("编辑稿独有词")), "编辑稿正文可被搜到");
   assert.ok(corpus.some((s) => s.includes("改过的标题")), "编辑稿标题可被搜到");
   assert.deepEqual(recordSearchCorpus(entry({ edit: undefined }), "原文", ""), ["原文"]);
+});
+
+test("笔记搜索语料只含可读正文，不含图片编码或占位符", () => {
+  const img = "data:image/png;base64,QUJD";
+  const body = encodeNote(["Before", "After"], [img]);
+  const noteRecord = entry({ origin: "note", content: body });
+  const corpus = recordSearchCorpus(noteRecord, body, "");
+  assert.ok(corpus.some((text) => text.includes("Before After")));
+  assert.ok(!corpus.join(" ").includes("QUJD"), "图片 base64 不得成为搜索词");
+  assert.ok(!corpus.join(" ").includes("gosslanNote"), "信封字段不得成为搜索词");
+  assert.ok(!corpus.join(" ").includes("图片"), "本地搜索与 SQL 一样不搜索图片占位符");
+
+  const edited = { ...noteRecord, edit: { title: "", body: encodeNote(["Edited", "tail"], [img]), revision: 2, editedAt: 10 } };
+  const editedCorpus = recordSearchCorpus(edited, body, "");
+  assert.ok(editedCorpus.some((text) => text.includes("Edited tail")));
+  assert.ok(!editedCorpus.join(" ").includes("QUJD"));
 });
 
 test("排序键：编辑稿 editedAt 优先，否则 favorited_at；同键按 id 降序（与后端 keyset 一致）", () => {

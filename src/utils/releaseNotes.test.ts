@@ -286,7 +286,8 @@ test("ReleaseNotesDialog：定高窗口 + 正文独立滚动 + 切版本回顶�
     if (!s.includes("h-[min(360px,calc(100vh-240px))]")) out.push("桌面端缺少定高根 —— 高度会随正文长度跳动");
     if (!s.includes('<OverlayScroll ref="bodyScroll" class="min-h-0 flex-1">')) out.push("正文缺少独立滚动区（溢出时滚不了）");
     if (!/pickVersion[\s\S]{0,260}scrollToTop\(\)/.test(s)) out.push("切换版本没有回到正文顶部");
-    if (!s.includes('class="flex shrink-0 flex-wrap gap-1.5"')) out.push("页签行没有 shrink-0（会被长正文挤出固定头）");
+    if (!s.includes("touch-pan-y overflow-y-auto") || !s.includes("mobileScroll.value.scrollTop = 0")) out.push("移动端正文必须能原生纵向滚动并回顶");
+    if (!s.includes('class="flex shrink-0 gap-1.5"') || !s.includes("app.isMobile ? 'overflow-x-auto' : 'flex-wrap'")) out.push("页签行没有 shrink-0（会被长正文挤出固定头）");
     if (!/app\.isMobile[\s\S]{0,120}px-\[var\(--gosslan-scroll-inset\)\]/.test(s)) out.push("移动端根节点缺水平内边距");
     if (/class="flex min-h-0 flex-col gap-3 px-\[var\(--gosslan-scroll-inset\)\]"/.test(s)) {
       out.push("桌面端重复叠了 scroll-inset 内边距（BaseModal 已提供）");
@@ -297,6 +298,7 @@ test("ReleaseNotesDialog：定高窗口 + 正文独立滚动 + 切版本回顶�
     return out;
   };
   assert.deepEqual(problems(src), []);
+  assert.ok(problems(src.replace("touch-pan-y overflow-y-auto", "")).length > 0, "移动端去掉滚动容器必须红");
 
   // 反例自证：去掉定高 / 摘掉正文滚动区 / 去掉回顶，都必须红。
   assert.ok(problems(src.replace("h-[min(360px,calc(100vh-240px))]", "")).length > 0, "去定高必须红");

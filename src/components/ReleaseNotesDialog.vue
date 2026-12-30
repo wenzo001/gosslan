@@ -67,6 +67,7 @@ watch(
   { immediate: true },
 );
 
+const mobileScroll = ref<HTMLElement | null>(null);
 const bodyScroll = ref<InstanceType<typeof OverlayScroll> | null>(null);
 
 function pickVersion(version: string) {
@@ -74,6 +75,7 @@ function pickVersion(version: string) {
   activeVersion.value = version;
   // 切换版本回到正文顶部：高度固定后滚动位置不该继承上一版的阅读进度。
   void nextTick(() => bodyScroll.value?.scrollToTop());
+  void nextTick(() => { if (mobileScroll.value) mobileScroll.value.scrollTop = 0; });
 }
 </script>
 
@@ -83,6 +85,7 @@ function pickVersion(version: string) {
     :title="title"
     width="max-w-lg"
     :fullscreen="app.isMobile"
+    :contained="app.isMobile"
     @close="emit('close')"
   >
     <!-- 定高窗口（2026-12-17 用户反馈「切版本高度会跳」）：
@@ -101,7 +104,8 @@ function pickVersion(version: string) {
       <template v-else>
         <div
           v-if="installs.length > 1"
-          class="flex shrink-0 flex-wrap gap-1.5"
+          class="flex shrink-0 gap-1.5"
+          :class="app.isMobile ? 'overflow-x-auto' : 'flex-wrap'"
           role="tablist"
           :aria-label="t('releaseNotes.history')"
         >
@@ -112,7 +116,7 @@ function pickVersion(version: string) {
             role="tab"
             :aria-selected="activeSection?.version === s.version"
             :aria-current="activeSection?.version === s.version ? 'true' : undefined"
-            class="tap-safe rounded-full border px-2.5 py-1 text-meta transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--gosslan-focus-ring)]"
+            class="tap-safe shrink-0 coarse:min-h-11 rounded-full border px-2.5 py-1 text-meta transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--gosslan-focus-ring)]"
             :class="activeSection?.version === s.version
               ? 'border-transparent bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
               : 'border-[var(--gosslan-border)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'"
@@ -132,11 +136,18 @@ function pickVersion(version: string) {
               {{ t("releaseNotes.current") }}
             </span>
           </div>
-          <OverlayScroll ref="bodyScroll" class="min-h-0 flex-1">
-            <div class="pb-1">
-              <MarkdownText :source="activeSection.body" />
-            </div>
-          </OverlayScroll>
+          <div v-if="app.isMobile" ref="mobileScroll"
+            class="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain pb-3"
+            @touchmove.stop.passive>
+            <MarkdownText :source="activeSection.body" />
+          </div>
+          <template v-else>
+            <OverlayScroll ref="bodyScroll" class="min-h-0 flex-1">
+              <div class="pb-1">
+                <MarkdownText :source="activeSection.body" />
+              </div>
+            </OverlayScroll>
+          </template>
         </div>
       </template>
     </div>

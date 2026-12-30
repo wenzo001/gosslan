@@ -1,3 +1,4 @@
+import { noteSearchText } from "./noteImages.ts";
 import { t } from "@/i18n";
 import type { FavoriteEntry, Friend, Group } from "@/types";
 import type { TodoRowsByConv } from "@/utils/todos";
@@ -186,9 +187,10 @@ export function favoriteHitsFromEntries(
     // 拿它的 basename 当索引/标题既搜不到原名，又会把 `[文件]` 以外的 uuid 泄漏给用户（2026-12-18）。
     const fileName =
       f.kind === "file" || f.kind === "image" ? (parseFileMeta(f.content)?.name ?? "") : "";
+    const plain = (value: string) => f.origin === "note" ? noteSearchText(value) : value;
     const original = previewBody(f.kind, f.content, 0);
     // 编辑稿标题/正文与原文快照同时入索引：改完标题/正文立刻能搜到，原文也仍可被搜到。
-    const body = f.edit?.title || f.edit?.body?.slice(0, 100) || original;
+    const body = f.edit?.title || plain(f.edit?.body ?? "").slice(0, 100) || plain(original);
     if (
       !options.assumeMatched &&
       !recordSearchCorpus(f, original, fileName).some((text) => contains(text, kw))

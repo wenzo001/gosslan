@@ -19,6 +19,7 @@ import { NAV_ICONS } from "@/components/ui/navIcons";
 import { ICON_COMPONENTS } from "@/components/ui/iconRegistry";
 import { storageKeys, storageRemove } from "@/utils/safeStorage";
 import { parseFileMeta } from "@/utils/fileMeta";
+import { recordSearchCorpus } from "@/utils/personalRecords";
 
 const apiMock = vi.hoisted(() => ({
   listFavorites: vi.fn(),
@@ -110,10 +111,7 @@ function matchesPageFilter(f: FavoriteEntry, origin: string, kind: string, kw: s
   if (!kw) return true;
   const fileName =
     f.kind === "file" || f.kind === "image" ? (parseFileMeta(f.content)?.name ?? "") : "";
-  return [f.content, f.edit?.title ?? "", f.edit?.body ?? "", fileName]
-    .join(" ")
-    .toLowerCase()
-    .includes(kw);
+  return recordSearchCorpus(f, f.content, fileName).join(" ").toLowerCase().includes(kw);
 }
 function serverPage(req: FavoritePageRequest = {}): FavoritePageResponse {
   const origin = req.origin ?? "all";
@@ -670,7 +668,7 @@ describe("01 取消收藏 / 显式删除", () => {
     expect(w.find('[data-record-remove="unfavorite"]').text()).toContain(t("records.unfavorite"));
     await w.find('[data-record-remove="unfavorite"]').trigger("click");
     await nextTick();
-    expect(w.find('[data-record-remove-confirm="unfavorite"]').exists()).toBe(true);
+    expect(w.find('[role=dialog] [data-record-remove-confirm="unfavorite"]').exists()).toBe(true);
     expect(w.text()).toContain(t("records.unfavoriteConfirm"));
     await w.find("[data-confirm-unfavorite]").trigger("click");
     await flushPromises();
@@ -714,7 +712,16 @@ describe("01 取消收藏 / 显式删除", () => {
     expect(w.find("[data-menu]").exists()).toBe(true);
     await w.find("[data-menu-delete]").trigger("click");
     await nextTick();
-    expect(w.find('[data-record-remove-confirm="delete"]').exists()).toBe(true);
+    expect(w.find('[role=dialog] [data-record-remove-confirm="delete"]').exists()).toBe(true);
+    await w.findComponent(BaseModalStub).vm.$emit("close");
+    await nextTick();
+    expect(apiMock.removeFavorite).not.toHaveBeenCalled();
+    expect(w.find("[data-confirm-delete]").exists()).toBe(false);
+    await w.find('[data-record-id="selfFav"]').trigger("contextmenu");
+    await nextTick();
+    expect(w.find("[data-menu]").exists()).toBe(true);
+    await w.find("[data-menu-delete]").trigger("click");
+    await nextTick();
     await w.find("[data-confirm-delete]").trigger("click");
     await flushPromises();
     await nextTick();

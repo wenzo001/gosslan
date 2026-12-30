@@ -1657,7 +1657,7 @@ async function onPaste(e: ClipboardEvent) {
           class="min-w-0 flex-1 truncate"
           :style="QUOTE_TEXT_STYLE"
           :title="`${t('common.quote')} ${quote.sender}${t('common.sep.colon')}${quote.snippet}`"
-        >{{ t("common.quote") }} {{ quote.sender }}{{ t("common.sep.colon") }}{{ quote.snippet }}</span>
+        >{{ t("common.quote") }} {{ quote.sender }}{{ t("common.sep.colon") }}<HighlightText :text="quote.snippet" emoji /></span>
         <button
           class="tap-safe flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-xs)] transition hover:bg-[var(--gosslan-hover)]"
           :title="t('chat.composer.cancelQuote')" :aria-label="t('chat.composer.cancelQuote')"

@@ -228,9 +228,17 @@ const FAVORITE_PAGE_WHERE: &str = r#"WHERE (?1 = 'all'
         OR (?2 = 'file' AND f.kind = 'file')
         OR (?2 = 'card' AND f.kind IN ('announcement','todo','poll')))
     AND (?3 = ''
-        OR instr(lower(f.content), lower(?3)) > 0
+        OR instr(lower(CASE WHEN f.origin='note' AND json_valid(f.content)
+                     THEN CASE WHEN json_extract(f.content, '$.gosslanNote') IN (1,2)
+                          THEN replace(COALESCE(json_extract(f.content, '$.text'),''), char(65532), ' ')
+                          ELSE f.content END
+                     ELSE f.content END), lower(?3)) > 0
         OR instr(lower(COALESCE(p.title,'')), lower(?3)) > 0
-        OR instr(lower(COALESCE(p.body,'')), lower(?3)) > 0
+        OR instr(lower(CASE WHEN f.origin='note' AND json_valid(p.body)
+                     THEN CASE WHEN json_extract(p.body, '$.gosslanNote') IN (1,2)
+                          THEN replace(COALESCE(json_extract(p.body, '$.text'),''), char(65532), ' ')
+                          ELSE p.body END
+                     ELSE COALESCE(p.body,'') END), lower(?3)) > 0
         OR instr(lower(COALESCE(CASE WHEN json_valid(f.content)
                                      THEN json_extract(f.content,'$.name') END,'')), lower(?3)) > 0)"#;
 
@@ -746,6 +754,26 @@ mod favorites_page_tests {
             let n: i64 = id[1..].parse().unwrap();
             n % 97 == 0
         }));
+    }
+
+    #[test]
+    fn mixed_note_search_excludes_encoded_image_bytes() {
+        let conn = mem();
+        let images = r#"["data:image/png;base64,QUJD"]"#;
+        let v1 = format!(r#"{{"gosslanNote":1,"text":"before￼after","images":{images}}}"#);
+        let v2 = format!(
+            r#"{{"gosslanNote":2,"text":"second￼part","texts":["second","part"],"images":{images}}}"#
+        );
+        for (body, phrase, word) in [(&v1, "before after", "after"), (&v2, "second part", "part")] {
+            let key = save_personal_record(&conn, "me", None, "", body, 0).unwrap();
+            // 图片分隔符按前端 `noteSearchText` 折叠成空格，不能把相邻文字粘成一个词。
+            assert_eq!(walk_all(&conn, "notes", "all", phrase, 2).0, vec![key.clone()]);
+            assert_eq!(walk_all(&conn, "notes", "all", word, 2).0, vec![key.clone()]);
+            // 占位符/编码字节都不属于正文；搜索「图片」不能只因为带图就命中。
+            assert!(walk_all(&conn, "notes", "all", "QUJD", 2).0.is_empty());
+            assert!(walk_all(&conn, "notes", "all", "图片", 2).0.is_empty());
+            assert!(walk_all(&conn, "notes", "all", "gosslanNote", 2).0.is_empty());
+        }
     }
 
     /// 分类（全部/收藏/笔记/发给自己）、类型（文本/图片/文件/卡片）与搜索字段

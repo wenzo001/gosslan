@@ -44,6 +44,8 @@ import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import ClampedText from "@/components/ui/ClampedText.vue";
+import NoteEditor from "./NoteEditor.vue";
+import { decodeNote, noteLimit, noteText } from "@/utils/noteImages";
 import HighlightText from "@/components/ui/HighlightText.vue";
 import { detailText } from "@/composables/useErrorText";
 import { useClipboard } from "@/composables/useClipboard";
@@ -163,6 +165,8 @@ const thumbs = ref<Record<string, string>>({});
 const menu = ref<{ x: number; y: number; item: FavoriteEntry } | null>(null);
 /** 待确认的移除动作：取消收藏（自聊已收藏）或显式删除记录。 */
 const pendingRemove = ref<{ item: FavoriteEntry; intent: "unfavorite" | "delete" } | null>(null);
+const menuReturnFocus = ref<HTMLElement | null>(null);
+const removeReturnFocus = ref<HTMLElement | null>(null);
 const forward = ref<FavoriteEntry | null>(null);
 const forwardBusy = ref(false);
 const forwardError = ref("");
@@ -170,6 +174,16 @@ const forwardError = ref("");
 const origin = ref<RecordTab>("all");
 const sources = RECORD_TABS;
 const originOf = recordOrigin;
+const noteDraft = ref(false);
+const readingImage = ref(false);
+const activeNote = computed(() => active.value && originOf(active.value) === "note"
+  ? decodeNote(active.value.edit?.body ?? active.value.content) : null);
+function readable(f: FavoriteEntry, text: string) {
+  return originOf(f) === "note" ? noteText(text, t("msg.image")) : text;
+}
+function hasPictures(f: FavoriteEntry) {
+  return originOf(f) === "note" && decodeNote(f.edit?.body ?? f.content).images.length > 0;
+}
 /**
  * 当前已加载的个人记录（服务端 keyset 分页 + 已附 `edit`/`available`）。
  *
@@ -231,6 +245,7 @@ function clearDraftBackup(id: string | null) {
 }
 
 function editRecord(f?: FavoriteEntry) {
+  noteDraft.value = !f || originOf(f) === "note";
   const saved = f?.edit;
   // 文本/代码用原文当正文；图片/文件/合并/卡片用可读标题、正文留空（不把 JSON 载荷灌进正文）。
   draft.value = {
@@ -244,6 +259,7 @@ function editRecord(f?: FavoriteEntry) {
 }
 function closeDraft() {
   draft.value = null;
+  readingImage.value = false;
   conflict.value = false;
   recordMissing.value = false;
   draftBackup.value = null;
@@ -254,7 +270,12 @@ function discardDraft() {
 }
 async function saveDraft() {
   if (!draft.value || saving.value) return;
+  if (readingImage.value) return;
   const { id, title, body, revision } = draft.value;
+  if (new TextEncoder().encode(body).length > noteLimit) {
+    app.toast(t("records.imageLimit"), "error");
+    return;
+  }
   saving.value = true;
   conflict.value = false;
   recordMissing.value = false;
@@ -285,7 +306,7 @@ async function saveDraft() {
 
 /** 冲突后重载最新版本：先把本机草稿备份下来，再换成服务端最新稿（revision 随之更新）。 */
 async function reloadLatest() {
-  if (!draft.value || saving.value) return;
+  if (!draft.value || saving.value || readingImage.value) return;
   const id = draft.value.id;
   const localDraft = { title: draft.value.title, body: draft.value.body };
   // 冲突来源可能是另一窗口的编辑：按 id 单条取最新稿（深链/被当前筛选排除的记录也能重载），
@@ -324,7 +345,7 @@ async function reloadLatest() {
 
 /** 把备份的本机草稿放回编辑器（revision 仍是重载后的最新版，保存会显式覆盖最新版）。 */
 function restoreDraft() {
-  if (!draft.value || !draftBackup.value) return;
+  if (!draft.value || !draftBackup.value || saving.value || readingImage.value) return;
   draft.value = { ...draft.value, title: draftBackup.value.title, body: draftBackup.value.body };
   clearDraftBackup(draft.value.id);
   conflict.value = false;
@@ -334,7 +355,7 @@ function restoreDraft() {
 
 /** 记录被另一窗口删除：把保留的草稿另存为新笔记（新 id / revision 0）。 */
 async function saveDraftAsNew() {
-  if (!draft.value || saving.value) return;
+  if (!draft.value || saving.value || readingImage.value) return;
   const previousId = draft.value.id;
   draft.value = { ...draft.value, id: null, revision: 0 };
   recordMissing.value = false;
@@ -669,7 +690,7 @@ function displayName(f: FavoriteEntry): string {
 /** 列表行的标题（PC 微信那种"一行标题 + 一行摘要"）。 */
 function rowTitle(f: FavoriteEntry): string {
   const edit = f.edit;
-  if (edit?.title || edit?.body) return edit.title || edit.body.slice(0, 60);
+  if (edit?.title || edit?.body) return edit.title || readable(f, edit.body).slice(0, 60);
   // 未知 kind（对端 Gosslan 比本机新）的载荷是 JSON：既不能原样显示，也不能落到
   // `displayName()` 的兜底 —— 那等于给一条不认识的东西编一个"文件"身份。
   if (!isKnownKind(f.kind)) return t("msg.preview.unsupported");
@@ -677,7 +698,7 @@ function rowTitle(f: FavoriteEntry): string {
   const card = cardText(f);
   if (card !== null) return card.slice(0, 40) || t("favorite.untitled");
   if (f.kind === "text" || f.kind === "code") {
-    const one = f.content.replace(/\s+/g, " ").trim();
+    const one = readable(f, f.content).replace(/\s+/g, " ").trim();
     return one.slice(0, 40) || t("favorite.untitled");
   }
   if (f.kind === "merge") return parseMergePayload(f.content)?.title || t("merge.title");
@@ -742,7 +763,7 @@ function rowSubtitle(f: FavoriteEntry): string {
   const card = cardText(f);
   if (card !== null) return card.length > 40 ? `…${card.slice(40, 100)}` : "";
   if (f.kind === "text" || f.kind === "code") {
-    const one = f.content.replace(/\s+/g, " ").trim();
+    const one = readable(f, f.content).replace(/\s+/g, " ").trim();
     return one.length > 40 ? `…${one.slice(40, 100)}` : "";
   }
   if (f.kind === "merge") return mergeSummary(f.content);
@@ -846,6 +867,7 @@ watch(
 );
 
 function openMenuAt(e: MouseEvent, f: FavoriteEntry) {
+  menuReturnFocus.value = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
   // 右键：菜单落在**鼠标处**；移动端「⋯」的 clientX/Y 往往是 0，只能按按钮位置算。
   if (e.type === "contextmenu") {
     menu.value = { x: e.clientX, y: e.clientY, item: f };
@@ -893,7 +915,7 @@ async function copyItem(f: FavoriteEntry) {
   menu.value = null;
   try {
     if (f.kind === "text" || f.kind === "code") {
-      await copyContent("favorite", f.edit?.body || f.content);
+      await copyContent("favorite", readable(f, f.edit?.body || f.content));
       app.toast(t("common.copied"), "success");
       return;
     }    if (f.kind === "merge") {
@@ -1015,7 +1037,7 @@ const forwardKind = computed<MsgKind>(() => forwardEntry.value?.kind ?? "text");
 const forwardSnippet = computed(() => {
   const f = forwardEntry.value;
   if (!f) return "";
-  if (f.kind === "text" || f.kind === "code") return (f.edit?.body || f.content).slice(0, 200);
+  if (f.kind === "text" || f.kind === "code") return readable(f, f.edit?.body || f.content).slice(0, 200);
   return isTransferKind(f.kind) ? displayName(f) : searchText(f).slice(0, 200);
 });
 
@@ -1109,7 +1131,7 @@ async function doForward(convId: string) {
       }
     } else {
       // 文本/代码/合并等：chat.send 失败按抛出处理（不进上面的 null 分支），成功才关窗。
-      await chat.send(convId, (f.kind === "text" || f.kind === "code") ? f.edit?.body || f.content : f.content, f.kind);
+      await chat.send(convId, (f.kind === "text" || f.kind === "code") ? readable(f, f.edit?.body || f.content) : f.content, f.kind);
     }
     // 成功才收弹窗（预览显示什么就发什么；失败保留原选择便于重试）。
     forward.value = null;
@@ -1145,20 +1167,37 @@ async function locate(f: FavoriteEntry) {
 }
 
 function askUnfavorite(f: FavoriteEntry) {
+  removeReturnFocus.value = menuReturnFocus.value;
   menu.value = null;
   pendingRemove.value = { item: f, intent: "unfavorite" };
 }
 
 /** 显式删除整条记录（自聊已收藏时也用它，区别于「取消收藏」）。 */
 function askDelete(f: FavoriteEntry) {
+  removeReturnFocus.value = menuReturnFocus.value;
   menu.value = null;
   pendingRemove.value = { item: f, intent: "delete" };
 }
 
 /** 主按钮：自聊已收藏 → 取消收藏；其余 → 删除记录。 */
 function askRemove(f: FavoriteEntry) {
+  menuReturnFocus.value = null;
+  removeReturnFocus.value = null;
   if (isUnfavoriteAction(f)) askUnfavorite(f);
   else askDelete(f);
+}
+
+/** 关闭移除确认后把焦点送回打开它的行/「⋯」；行被删了就落到下一条可见行。 */
+function returnRemoveFocus() {
+  const target = removeReturnFocus.value;
+  removeReturnFocus.value = null;
+  const next = target?.isConnected ? target : document.querySelector<HTMLElement>("[data-record-id]");
+  if (next) void nextTick(() => next.focus({ preventScroll: true }));
+}
+
+function closeRemove() {
+  pendingRemove.value = null;
+  void nextTick(returnRemoveFocus);
 }
 
 async function confirmRemove() {
@@ -1201,6 +1240,8 @@ async function confirmRemove() {
     void pollSelfImport();
   } catch (e) {
     app.toastError(e, intent === "unfavorite" ? t("records.unfavoriteFail") : t("favorite.deleteFail"));
+  } finally {
+    void nextTick(returnRemoveFocus);
   }
 }
 </script>
@@ -1366,7 +1407,7 @@ async function confirmRemove() {
                   :class="'text-[var(--gosslan-text)]'"
                   :title="row.title"
                 >
-                  <HighlightText :text="row.title" :keyword="query" />
+                  <HighlightText :text="row.title" :keyword="query" emoji />
                 </span>
                 <!-- Apple 列表两行式：标题 + 一行元信息（时间 · 大小/摘要），不再堆三行。 -->
                 <span
@@ -1379,7 +1420,7 @@ async function confirmRemove() {
                   <template v-if="row.subtitle">
                     <span aria-hidden="true" class="opacity-60">·</span>
                     <span class="min-w-0 truncate" :title="row.subtitle">
-                      <HighlightText :text="row.subtitle" :keyword="query" />
+                      <HighlightText :text="row.subtitle" :keyword="query" emoji />
                     </span>
                   </template>
                   <template v-if="!row.f.available">
@@ -1464,7 +1505,7 @@ async function confirmRemove() {
             >
               <BackArrow />
             </button>
-            <span class="min-w-0 truncate text-title font-semibold text-[var(--gosslan-text)]" :title="favTitle"><HighlightText :text="favTitle" :keyword="query" /></span>
+            <span class="min-w-0 truncate text-title font-semibold text-[var(--gosslan-text)]" :title="favTitle"><HighlightText :text="favTitle" :keyword="query" emoji /></span>
           </header>
 
           <OverlayScroll class="gosslan-scroll min-h-0 flex-1 py-4 pb-[max(var(--gosslan-inset-bottom),0.75rem)]">
@@ -1475,21 +1516,28 @@ async function confirmRemove() {
             </div>
 
             <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <strong v-if="active.edit?.title" class="break-all">{{ active.edit?.title }}</strong>
+              <strong v-if="active.edit?.title" class="break-all"><HighlightText :text="active.edit.title" :keyword="query" emoji /></strong>
               <SecondaryBtn data-edit-record @click="editRecord(active)">{{ t("records.edit") }}</SecondaryBtn>
             </div>
             <!-- 本人编辑稿与收藏时的原文分开读：编辑稿不回写聊天/快照；笔记的正文即编辑稿（后端同事务跟随）。 -->
             <template v-if="active.edit && originOf(active) !== 'note'">
-              <p v-if="active.edit?.body" class="gosslan-selectable mb-3 whitespace-pre-wrap break-words">{{ active.edit?.body }}</p>
+              <p v-if="active.edit?.body" class="gosslan-selectable mb-3 whitespace-pre-wrap break-words"><HighlightText :text="active.edit.body" :keyword="query" emoji /></p>
               <p class="mb-2 text-caption text-[var(--gosslan-text-2)]">{{ t("records.original") }}</p>
             </template>
+            <div v-if="activeNote" class="gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed">
+              <template v-for="(text, i) in activeNote.texts" :key="i">
+                <HighlightText :text="text" :keyword="query" emoji />
+                <img v-if="activeNote.images[i]" :src="activeNote.images[i]" :alt="t('common.image')"
+                  class="my-3 block max-w-full rounded-[var(--gosslan-radius-md)]" loading="lazy" />
+              </template>
+            </div>
             <ClampedText
-              v-if="active.kind === 'text' || active.kind === 'code'"
+              v-else-if="active.kind === 'text' || active.kind === 'code'"
               :text="String(active.content ?? '')"
               importance="primary"
               class="gosslan-selectable rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4 text-body leading-relaxed text-[var(--gosslan-text)]"
             >
-              <HighlightText :text="String(active.content ?? '')" :keyword="query" />
+              <HighlightText :text="String(active.content ?? '')" :keyword="query" emoji />
             </ClampedText>
 
             <!-- ⚠️ 这里**不能**用 `w-full` + `object-contain`：`w-full` 把 img 元素框撑成整栏宽
@@ -1520,7 +1568,7 @@ async function confirmRemove() {
             />
 
             <div v-else-if="active.kind === 'merge'" class="space-y-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4">
-              <div class="text-meta text-[var(--gosslan-text-2)]"><HighlightText :text="mergeSummary(active.content)" :keyword="query" /></div>
+              <div class="text-meta text-[var(--gosslan-text-2)]"><HighlightText :text="mergeSummary(active.content)" :keyword="query" emoji /></div>
               <div class="space-y-2">
                 <div v-for="(it, i) in activeMergeItems" :key="i" class="space-y-0.5">
                   <div class="text-caption text-[var(--gosslan-text-2)]"><HighlightText :text="it.sender" :keyword="query" /></div>
@@ -1533,8 +1581,9 @@ async function confirmRemove() {
                       v-if="it.kind === 'text' || it.kind === 'code'"
                       :text="String(it.content ?? '')"
                       :keyword="query"
+                      emoji
                     />
-                    <HighlightText v-else :text="mergeItemLine(it)" :keyword="query" />
+                    <HighlightText v-else :text="mergeItemLine(it)" :keyword="query" emoji />
                   </ClampedText>
                 </div>
               </div>
@@ -1559,7 +1608,7 @@ async function confirmRemove() {
                     importance="standard"
                     class="gosslan-selectable text-body leading-relaxed text-[var(--gosslan-text)]"
                   >
-                    <HighlightText :text="activeCardText ?? ''" :keyword="query" />
+                    <HighlightText :text="activeCardText ?? ''" :keyword="query" emoji />
                   </ClampedText>
                   <!-- 待办的描述（卡片信息补全：之前只渲染了标题） -->
                   <ClampedText
@@ -1568,7 +1617,7 @@ async function confirmRemove() {
                     importance="standard"
                     class="gosslan-selectable mt-1 text-meta leading-relaxed text-[var(--gosslan-text-2)]"
                   >
-                    <HighlightText :text="activeCardDesc" :keyword="query" />
+                    <HighlightText :text="activeCardDesc" :keyword="query" emoji />
                   </ClampedText>
                   <!-- 投票选项（只读） -->
                   <ul v-if="activePollOptions.length" class="gosslan-selectable mt-1.5 space-y-0.5">
@@ -1578,7 +1627,7 @@ async function confirmRemove() {
                       class="break-words text-meta leading-relaxed text-[var(--gosslan-text-2)]"
                     >
                       <ClampedText :text="o" importance="compact" class="gosslan-selectable">
-                        <HighlightText :text="o" :keyword="query" />
+                  <HighlightText :text="o" :keyword="query" emoji />
                       </ClampedText>
                     </li>
                   </ul>
@@ -1627,7 +1676,7 @@ async function confirmRemove() {
               @click="copyItem(active)"
             >
               <Icon name="copy" class="h-4 w-4" aria-hidden="true" />
-              <span class="whitespace-nowrap">{{ t("favorite.copy") }}</span>
+              <span class="whitespace-nowrap">{{ t(hasPictures(active) ? "records.copyText" : "favorite.copy") }}</span>
             </button>
             <button
               v-if="isForwardableKind(active.kind)"
@@ -1636,7 +1685,7 @@ async function confirmRemove() {
               @click="startForward(active)"
             >
               <Icon name="share2" class="h-4 w-4" aria-hidden="true" />
-              <span class="whitespace-nowrap">{{ t("favorite.forward") }}</span>
+              <span class="whitespace-nowrap">{{ t(hasPictures(active) ? "records.forwardText" : "favorite.forward") }}</span>
             </button>
             <button
               v-if="active.kind === 'image'"
@@ -1692,18 +1741,16 @@ async function confirmRemove() {
         </div>
       </div>
 
-      <!-- 移除二次确认（内联块，不再叠一个 Dialog）：取消收藏只清 favorited，删除记录才真正删行。 -->
-      <div
-        v-if="pendingRemove"
-        :data-record-remove-confirm="pendingRemove.intent"
-        class="m-3 rounded-[var(--gosslan-radius-md)] p-3"
-        :class="pendingRemove.intent === 'delete' ? 'bg-[var(--gosslan-danger-soft)]' : 'bg-[var(--gosslan-hover)]'"
-      >
-        <p class="text-body leading-relaxed text-[var(--gosslan-text)]">
+    </div>
+
+    <BaseModal v-if="pendingRemove" open
+      :title="t(pendingRemove.intent === 'unfavorite' ? 'records.unfavorite' : 'favorite.delete')"
+      @close="closeRemove">
+        <p :data-record-remove-confirm="pendingRemove.intent" class="text-body leading-relaxed text-[var(--gosslan-text)]">
           {{ t(pendingRemove.intent === "unfavorite" ? "records.unfavoriteConfirm" : "favorite.deleteConfirm") }}
         </p>
-        <div class="mt-3 flex justify-end gap-2">
-          <SecondaryBtn size="large" @click="pendingRemove = null">
+      <template #footer>
+        <SecondaryBtn size="large" @click="closeRemove">
             <Icon name="x" class="h-3.5 w-3.5" />{{ t("common.cancel") }}
           </SecondaryBtn>
           <PrimaryBtn
@@ -1717,16 +1764,15 @@ async function confirmRemove() {
           <DangerBtn v-else size="large" data-confirm-delete @click="confirmRemove">
             {{ t("common.delete") }}
           </DangerBtn>
-        </div>
-      </div>
-    </div>
+      </template>
+    </BaseModal>
 
     <!-- 行菜单：复制 / 转发 / 跳回原消息 / 删除（桌面右键与移动 ⋯ 共用一份实现） -->
     <BaseModal v-if="draft" open prevent-outside-close :title="t(draft.id ? 'records.edit' : 'records.new')" @close="discardDraft">
       <div class="flex flex-col gap-3">
-        <input v-model="draft.title" data-draft-title :disabled="saving" :maxlength="RECORD_TITLE_LIMIT" :aria-label="t('records.title')" :placeholder="t('records.title')" class="h-9 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2" />
+        <input v-model="draft.title" data-draft-title :disabled="saving || readingImage" :maxlength="RECORD_TITLE_LIMIT" :aria-label="t('records.title')" :placeholder="t('records.title')" class="h-9 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2" />
         <CharCounter :text="draft.title" :max="RECORD_TITLE_LIMIT" />
-        <textarea v-model="draft.body" data-draft-body :disabled="saving" rows="10" :aria-label="t('records.body')" :placeholder="t('records.body')" class="resize-y rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2" />
+        <NoteEditor v-model="draft.body" :allow-images="noteDraft" :disabled="saving" @busy="readingImage = $event" />
         <!-- 冲突/记录被删都不清草稿：给出可恢复提示与明确入口，不无提示覆盖。 -->
         <p
           v-if="conflict"
@@ -1756,19 +1802,19 @@ async function confirmRemove() {
       <template #footer>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap gap-2">
-            <PrimaryBtn v-if="conflict" data-reload-latest :disabled="saving" @click="reloadLatest">
+            <PrimaryBtn v-if="conflict" data-reload-latest :disabled="saving || readingImage" @click="reloadLatest">
               {{ t("records.reloadLatest") }}
             </PrimaryBtn>
-            <PrimaryBtn v-else-if="recordMissing" data-save-as-new :disabled="saving" @click="saveDraftAsNew">
+            <PrimaryBtn v-else-if="recordMissing" data-save-as-new :disabled="saving || readingImage" @click="saveDraftAsNew">
               {{ t("records.saveAsNew") }}
             </PrimaryBtn>
-            <SecondaryBtn v-else-if="draftBackup" data-restore-draft :disabled="saving" @click="restoreDraft">
+            <SecondaryBtn v-else-if="draftBackup" data-restore-draft :disabled="saving || readingImage" @click="restoreDraft">
               {{ t("records.restoreDraft") }}
             </SecondaryBtn>
           </div>
           <div class="flex justify-end gap-2">
             <SecondaryBtn :disabled="saving" @click="discardDraft">{{ t("common.cancel") }}</SecondaryBtn>
-            <PrimaryBtn data-save-record :disabled="saving || conflict || recordMissing || (!draft.title.trim() && !draft.body.trim())" @click="saveDraft">
+            <PrimaryBtn data-save-record :disabled="saving || readingImage || conflict || recordMissing || (!draft.title.trim() && !draft.body.trim())" @click="saveDraft">
               {{ t("common.save") }}
             </PrimaryBtn>
           </div>
@@ -1782,11 +1828,11 @@ async function confirmRemove() {
         @select="copyItem(menu.item)"
       >
         <Icon name="copy" />
-        {{ t("favorite.copy") }}
+        {{ t(hasPictures(menu.item) ? "records.copyText" : "favorite.copy") }}
       </DropdownMenuItem>
       <DropdownMenuItem data-menu-forward class="gosslan-menu-item" @select="startForward(menu.item)">
         <Icon name="share2" />
-        {{ t("favorite.forward") }}
+        {{ t(hasPictures(menu.item) ? "records.forwardText" : "favorite.forward") }}
       </DropdownMenuItem>
       <DropdownMenuItem v-if="originOf(menu.item) !== 'note'" class="gosslan-menu-item" @select="locate(menu.item)">
         <Icon name="corner-up-left" />

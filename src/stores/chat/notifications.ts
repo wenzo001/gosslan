@@ -166,6 +166,16 @@ export function createNotificationsModule(ctx: ChatContext) {
     } else {
       notifyQueue.set(rec.conv_id, { count: 1, first: rec, last: rec, directlyMentionsMe, urgent });
     }
+    // 窗口已隐藏/正在关闭时不能等 1.5s 去抖：WebView 会在关窗后约 150ms 被销毁，
+    // 定时器一死这批通知就丢了。立即冲刷；正常可见状态仍走下面的合并窗口。
+    if (document.hidden) {
+      if (notifyTimer !== null) {
+        window.clearTimeout(notifyTimer);
+        notifyTimer = null;
+      }
+      flushNotifications();
+      return;
+    }
     if (notifyTimer !== null) return;
     notifyTimer = window.setTimeout(() => {
       notifyTimer = null;

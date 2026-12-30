@@ -335,6 +335,7 @@ const listSearchVisible = computed(() =>
 
 /** 标题栏左上角「全局搜索」按钮（2026-12-18 用户）：直接弹出全局搜索弹窗，不聚焦内联搜索框。 */
 function openGlobalSearch() {
+  topologyOpen.value = false;
   if (route.name !== "search") void pushRoute(router, { name: "search" });
 }
 
@@ -345,6 +346,7 @@ function openGlobalSearch() {
  */
 let focusSearchInAction = false;
 function focusSearch() {
+  if (topologyOpen.value) return openGlobalSearch();
   if (listSearchVisible.value) {
     // 来自 action 监听时不再回发 action（否则会自己 -> ConversationList -> 自己递归）；
     // 由 ConversationList 自己的监听聚焦左栏搜索框。

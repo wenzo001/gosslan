@@ -1064,9 +1064,9 @@ test("原生 <select> 不得回到模板；真实组件注入必须报（正控�
   assert.deepEqual(bad, [], `模板里还有原生 select：\n${bad.join("\n")}`);
 });
 
-// v-html 是唯一的 HTML 注入面：只允许三处"构造即转义"的渲染器。
+// v-html 是唯一的 HTML 注入面：只允许已登记的"构造即转义"的渲染器。
 // 正控用真实组件注入，证明扫描器读的是模板；实现侧的转义锚点也必须还在。
-test("v-html 只出现在构造即转义的三处；新增位置必须登记（正控）", () => {
+test("v-html 只出现在已登记的安全组件；新增位置必须登记（正控）", () => {
   const srcDir = join(import.meta.dirname, "..");
   const files = collectVueFiles(srcDir);
   const hits: { file: string; line: number; expr: string }[] = [];
@@ -1081,9 +1081,7 @@ test("v-html 只出现在构造即转义的三处；新增位置必须登记（�
     `v-html 出现位置变了（新增必须证明输入已转义并登记）：\n${JSON.stringify(hits, null, 2)}`,
   );
   for (const h of hits) {
-    if (h.file.endsWith("ChatSearchDialog.vue")) {
-      assert.match(h.expr, /^highlightText\(/, `搜索结果必须经 highlightText：${h.expr}`);
-    } else if (h.file.endsWith("LogRows.vue")) {
+    if (h.file.endsWith("LogRows.vue")) {
       assert.match(h.expr, /^v\.row\./, `日志行必须是 highlightText 生成的 row.*：${h.expr}`);
     } else if (h.file.endsWith("MarkdownText.vue")) {
       assert.equal(h.expr, "html", "更新说明只允许渲染 renderNotesMarkdown（marked + DOMPurify）的产物");

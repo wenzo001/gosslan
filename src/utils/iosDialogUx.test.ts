@@ -208,7 +208,7 @@ test("搜索/过滤结果统一关键字高亮：命中片段可见、走同一 
   }
   // 反例自证：从收藏列表撤掉高亮必须被上面的判据抓到
   const fav = read("components/FavoritePanel.vue");
-  const stripped = fav.replace('<HighlightText :text="row.title" :keyword="query" />', "{{ row.title }}");
+  const stripped = fav.replace('<HighlightText :text="row.title" :keyword="query" emoji />', "{{ row.title }}");
   assert.notEqual(stripped, fav, "反例锚点没命中：收藏标题高亮行变了");
   assert.ok(
     !stripped.includes('<HighlightText :text="row.title" :keyword="query"'),

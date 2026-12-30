@@ -502,7 +502,7 @@ export const useChatStore = defineStore("chat", () => {
   Object.assign(apiRegistry, groupsModule);
   const mediaModule = createMediaModule(ctx);
   Object.assign(apiRegistry, mediaModule);
-  const { maybeNotify, ensureRemindChannel, handleIncomingNudge, handleIncomingRemind, routeNotificationClick, startTodoReminders, taskDiag, shakeSignal, nudgeNotice, notifMap, cancelNotificationTimers, subscribeTrayEvents, subscribeBotEvents, openFirstUnreadConversation } = notificationsModule;
+  const { maybeNotify, flushNotifications, ensureRemindChannel, handleIncomingNudge, handleIncomingRemind, routeNotificationClick, startTodoReminders, taskDiag, shakeSignal, nudgeNotice, notifMap, cancelNotificationTimers, subscribeTrayEvents, subscribeBotEvents, openFirstUnreadConversation } = notificationsModule;
   // 托盘图标被点 ⇒ 跳第一条未读（用户 2026-11-16）。订阅在 store 初始化时做一次。
   void subscribeTrayEvents();
   // 后台轮询取到机器人消息 ⇒ 系统通知（只给摘要，不放正文）。
@@ -879,6 +879,12 @@ export const useChatStore = defineStore("chat", () => {
       });
       for (const f of fns) scope.onDispose(f);
       eventBridgeOk.value = true;
+      // 事件已接好：把关窗回收/重建期间由 Rust 后台接管的通知交还前端队列。
+      if (isMainWindow()) {
+        void api.mainNotificationsReady().catch((e) => {
+          console.warn("[chat] 交还后台通知失败（后台可能继续多提醒一轮）", e);
+        });
+      }
     } catch (e) {
       // 见 init 开头的说明：不兜底的话 init 会 reject，而骨架照常撤除 ——
       // 用户看到一个"正常"的界面，却永远收不到任何事件。必须留痕 + 可感知。
@@ -1056,7 +1062,11 @@ export const useChatStore = defineStore("chat", () => {
     // 窗口重新可见：补发当前会话已读回执 + 冲刷后台期间滞留的消息批次
     // （具名函数 + 成对 removeEventListener：匿名 handler 摘不掉，重复 init 会叠加）
     const onVisibility = () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        // 关窗/最小化会销毁或隐藏 WebView；先去抖中的通知立即发出，避免定时器被一起销毁。
+        flushNotifications();
+        return;
+      }
       // 强制冲刷而不是 scheduleFlush()（2026-09-23 审计 1.7）：后者会被
       // `if (flushScheduled) return` 挡回 —— rAF 在后台被暂停/丢失时 flag 卡在
       // true，兜底就永远是死代码。flushNow 幂等且立即生效。

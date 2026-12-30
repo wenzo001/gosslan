@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use crate::network::transport::{resolve_nickname, text_mentions_token};
 use crate::protocol::current_app_version;
 use tauri::{
     menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
@@ -460,13 +461,13 @@ fn flash_plan(rounds: usize) -> Vec<bool> {
     (0..rounds.saturating_mul(2)).map(|i| i % 2 == 0).collect()
 }
 
-/// 闪烁几个来回（用户 2026-11-21 拍板「要闪」）。3 个来回 ≈ 2.1s。
+/// 闪烁几个来回（用户 2026-11-21 拍板「要闪」）。6 个来回 ≈ 5.4s。
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-const FLASH_ROUNDS: usize = 3;
+const FLASH_ROUNDS: usize = 6;
 
 /// 每次切换的间隔（ms）：比 Windows 默认的任务栏闪烁慢一点，看得清、又不至于像卡住。
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-const FLASH_STEP_MS: u64 = 350;
+const FLASH_STEP_MS: u64 = 450;
 
 /// 闪烁代号：每次启动/取消都 +1，后台线程只在代号没变时继续。
 static FLASH_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -524,7 +525,7 @@ fn restore_tray_icon<R: tauri::Runtime>(
 /// · 闪完落回"有未读"的真实状态，绝不停在熄灭那一帧；
 /// · 用户回来（显示窗口）、未读清零、或下一次闪烁 ⇒ 代号 +1，上一轮立刻收手；
 /// · ⚠️ Windows 上 `set_icon` = 新建 HICON + `Shell_NotifyIconW`，条数要克制：
-///   一轮 6 次，而通知本身已按 1.5s 去抖合批（见 `notifications.ts`）。
+///   一轮 12 次，前端通知本身已按 1.5s 去抖合批（见 `notifications.ts`）。
 #[cfg(not(target_os = "macos"))]
 pub fn flash_unread<R: tauri::Runtime + 'static>(app: &tauri::AppHandle<R>) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
@@ -598,6 +599,12 @@ static MAIN_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 主窗口已被本进程主动回收（关窗进托盘、WebView 树已销毁）⇒ 进程要驻留托盘。
 /// Tauri 在最后一个窗口关闭时会发 `ExitRequested { code: None }`；此时必须拦下退出。
 static MAIN_RECLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn background_notice_owner(app: &tauri::AppHandle) -> bool {
+    crate::commands::main_notifications_backend()
+        || (MAIN_RECLAIMED.load(std::sync::atomic::Ordering::SeqCst)
+            && app.get_webview_window(MAIN_WINDOW_LABEL).is_none())
+}
 
 /// `ExitRequested { code: None }` 是否应当拦下：托盘还在，且主窗口是**我们主动回收的**
 /// （不是启动失败、不是用户从系统会话里结束应用）。`code: Some(_)`（托盘「退出」/ 重启）
@@ -743,6 +750,293 @@ pub fn show_main_window(app: &tauri::AppHandle) -> bool {
     true
 }
 
+// 主 WebView 回收后，前端的通知队列和角标监听都不存在。仅在此期间接管。
+fn install_background_notices(app: &tauri::AppHandle) {
+    use tauri::Listener;
+    let handle = app.clone();
+    let recent = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        std::time::Instant,
+    >::new()));
+    app.listen("message-received", move |event| {
+        if !background_notice_owner(&handle) {
+            return;
+        }
+        #[derive(serde::Deserialize)]
+        struct Notice {
+            msg_id: String,
+            conv_id: String,
+            sender_id: String,
+            kind: String,
+            content: String,
+            ts: i64,
+            origin_ts: Option<i64>,
+            delivery: Option<String>,
+            mention_ids: Option<Vec<String>>,
+        }
+        let Ok(n) = serde_json::from_str::<Notice>(event.payload()) else {
+            return;
+        };
+        let app = handle.clone();
+        let recent = recent.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Arc<crate::state::AppState>>();
+            // 机器人消息有自己的摘要/免打扰通道；前端主路径也从不把它们交给 maybeNotify。
+            if n.sender_id == state.device_id || n.conv_id.starts_with("bot:") {
+                return;
+            }
+            let me = state.device_id.clone();
+            let (count, muted, todo_facts) = {
+                let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(Some(row)) = crate::db::message_receipt_identity(&db, &n.msg_id) else {
+                    return;
+                };
+                if row.conv_id != n.conv_id
+                    || row.sender_id != n.sender_id
+                    || !matches!(crate::db::get_conversation(&db, &n.conv_id), Some(c) if c.unread > 0)
+                {
+                    return;
+                }
+                let count: u32 = db
+                    .query_row(
+                        "SELECT COALESCE(SUM(unread),0) FROM conversations",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                let muted = n.conv_id.strip_prefix("group:").is_some_and(|id| {
+                    crate::db::get_setting(&db, "group_dnd")
+                        .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+                        .is_some_and(|v| v[id] == true)
+                });
+                let todo_facts = if n.kind == "todo" {
+                    Some(background_todo_facts(&n.content, &me))
+                } else {
+                    None
+                };
+                (count, muted, todo_facts)
+            };
+            if !background_notice_owner(&app) {
+                return;
+            }
+            set_unread_badge(&app, count);
+            let mentioned = (match n.mention_ids.as_ref() {
+                Some(ids) => ids.contains(&me),
+                None if n.kind == "text" => {
+                    let name = resolve_nickname(state.inner().as_ref(), &n.sender_id);
+                    !name.trim().is_empty()
+                        && text_mentions_token(&n.content, name.trim())
+                }
+                None => false,
+            }) || todo_facts.as_ref().is_some_and(|f| f.mentioned);
+            let urgent = n.kind == "announcement"
+                || todo_facts.as_ref().is_some_and(|f| f.urgent);
+            let concerns = match &todo_facts {
+                Some(facts) => facts.concerns,
+                None => true,
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if stale_todo_notice(
+                &n.kind,
+                n.delivery.as_deref(),
+                n.origin_ts,
+                n.ts,
+                now,
+            ) {
+                return;
+            }
+            if !background_alert(
+                state.notify_enabled_cached(),
+                &n.kind,
+                muted,
+                mentioned,
+                urgent,
+                concerns,
+            ) {
+                return;
+            }
+            if !background_notice_owner(&app) {
+                return;
+            }
+            {
+                let mut map = recent.lock().unwrap_or_else(|e| e.into_inner());
+                map.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(30));
+                if map.insert(n.msg_id.clone(), std::time::Instant::now()).is_some() {
+                    return;
+                }
+            }
+            flash_unread(&app);
+            let click = app.clone();
+            let (body, action) = if state.is_zh() {
+                ("收到新消息，点击查看", "查看")
+            } else {
+                ("New message. Click to view.", "View")
+            };
+            let _ = crate::notifications::show_click_if_enabled(
+                &state,
+                "Gosslan",
+                body,
+                std::collections::HashMap::from([("action_label".to_owned(), action.to_owned())]),
+                // 强提醒声音只属于 remind；普通消息不能因为 remind_sound 默认开而响。
+                false,
+                move || {
+                    crate::notifications::on_notification_clicked(
+                        &click,
+                        "chat",
+                        Some(n.conv_id),
+                        Some(n.msg_id),
+                        None,
+                    )
+                },
+            );
+        });
+    });
+}
+
+struct BackgroundTodoFacts {
+    concerns: bool,
+    mentioned: bool,
+    urgent: bool,
+}
+
+/// 与前端 `todoCardConcernsMe` / `todoMentionsMe` 同口径：
+/// 只通知创建人、被指派人、负责人、验收人；被指派人同时算「@ 我」。
+fn background_todo_facts(content: &str, me: &str) -> BackgroundTodoFacts {
+    if me.is_empty() {
+        return BackgroundTodoFacts {
+            concerns: true,
+            mentioned: false,
+            urgent: false,
+        };
+    }
+    match serde_json::from_str::<crate::protocol::TodoPayload>(content) {
+        Ok(todo) => {
+            let mentioned = todo.assignees.iter().any(|id| id == me);
+            BackgroundTodoFacts {
+                concerns: todo.creator == me
+                    || mentioned
+                    || todo.owner_id.as_deref() == Some(me)
+                    || todo.reviewer_ids.iter().any(|id| id == me),
+                mentioned,
+                urgent: todo.priority == "high",
+            }
+        }
+        // 与前端一致：读不出载荷时宁可多提醒，不静默吞掉。
+        Err(_) => BackgroundTodoFacts {
+            concerns: true,
+            mentioned: false,
+            urgent: false,
+        },
+    }
+}
+
+fn background_alert(
+    enabled: bool,
+    kind: &str,
+    muted: bool,
+    mentioned: bool,
+    urgent: bool,
+    concerns: bool,
+) -> bool {
+    enabled
+        && concerns
+        && !crate::protocol::is_non_notifying_kind(kind)
+        && (!muted || mentioned || urgent)
+}
+
+/// 与前端 `isStaleTodoEvent` 同口径：只有任务事件在 backfill 陈旧时静默，
+/// 普通消息即使来自旧版本（没有 origin_ts，映射成 backfill）也必须提醒。
+fn stale_todo_notice(
+    kind: &str,
+    delivery: Option<&str>,
+    origin_ts: Option<i64>,
+    ts: i64,
+    now: i64,
+) -> bool {
+    const TODO_NOTIFY_MAX_AGE_MS: i64 = 10 * 60 * 1000;
+    if !matches!(kind, "todo" | "todo_update" | "todo_reply") || delivery == Some("live") {
+        return false;
+    }
+    let reference = match (delivery, origin_ts) {
+        (Some("backfill"), Some(origin)) if origin > 0 => origin,
+        _ => ts,
+    };
+    now.saturating_sub(reference) > TODO_NOTIFY_MAX_AGE_MS
+}
+
+#[test]
+fn reclaimed_window_obeys_notification_preferences() {
+    assert!(background_alert(true, "text", false, false, false, true));
+    assert!(!background_alert(false, "text", false, true, true, true));
+    assert!(!background_alert(true, "text", true, false, false, true));
+    assert!(background_alert(true, "text", true, true, false, true));
+    assert!(background_alert(
+        true,
+        "announcement",
+        true,
+        false,
+        true,
+        true
+    ));
+    assert!(!background_alert(true, "text", false, false, false, false));
+    assert!(!background_alert(true, "remind", false, true, true, true));
+}
+
+#[test]
+fn background_notice_task_gates_match_frontend() {
+    let todo = |creator: &str, assignees: &[&str], priority: &str| {
+        serde_json::json!({
+            "todo_id": "t1",
+            "title": "x",
+            "creator": creator,
+            "assignees": assignees,
+            "priority": priority,
+        })
+        .to_string()
+    };
+    let mine = background_todo_facts(&todo("bob", &["me"], "normal"), "me");
+    assert!(mine.concerns && mine.mentioned && !mine.urgent);
+    let others = background_todo_facts(&todo("bob", &["carol"], "normal"), "me");
+    assert!(!others.concerns);
+    let malformed = background_todo_facts("{", "me");
+    assert!(malformed.concerns, "读不出载荷不能静默吞通知");
+    let urgent = background_todo_facts(&todo("bob", &["me"], "high"), "me");
+    assert!(urgent.urgent);
+}
+
+#[test]
+fn background_notice_staleness_matches_frontend() {
+    let now = 1_000_000_000;
+    let old = now - 20 * 60 * 1000;
+    // 普通消息：无论 live / backfill / 没有 deliver 标记，都不能被丢掉。
+    assert!(!stale_todo_notice(
+        "text",
+        Some("backfill"),
+        Some(old),
+        old,
+        now
+    ));
+    assert!(!stale_todo_notice("text", Some("backfill"), None, old, now));
+    // 任务事件：只有 backfill 且陈旧才静默。
+    assert!(stale_todo_notice(
+        "todo",
+        Some("backfill"),
+        Some(old),
+        now,
+        now
+    ));
+    assert!(!stale_todo_notice(
+        "todo",
+        Some("live"),
+        Some(old),
+        now,
+        now
+    ));
+}
+
 /// 安装托盘图标与「关闭到托盘」行为。
 ///
 /// 容错：托盘创建失败时**不拦截关闭**（保持系统默认退出行为），
@@ -755,6 +1049,7 @@ pub fn setup(app: &tauri::AppHandle) {
     let state = app.state::<Arc<crate::state::AppState>>();
     match build_tray(app, &state) {
         Ok(()) => {
+            install_background_notices(app);
             install_close_to_tray(app);
         }
         Err(e) => {
@@ -1104,6 +1399,7 @@ fn install_close_to_tray_for(app: &tauri::AppHandle, win: &tauri::WebviewWindow)
                     }
                     match w.destroy() {
                         Ok(()) => {
+                            crate::commands::set_main_notifications_backend(true);
                             #[cfg(target_os = "windows")]
                             trim_process_working_set();
                             if let Some(state) = app_task.try_state::<Arc<crate::state::AppState>>()

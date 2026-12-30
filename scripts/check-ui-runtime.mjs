@@ -20605,10 +20605,11 @@ async function runBleed(cdp, url) {
         { id: 'peer-5', kind: 'group', name: '发版线', avatar: null, last_msg: '5.18.35 过闸', last_ts: 1700000000060, unread: 0, pinned: false },
       ];
       chat.messages[conv] = Array.from({ length: 18 }, (_, i) => ({
-        id: 'm' + i, conv_id: conv, sender_id: i % 2 ? conv : 'self', kind: 'text',
-        text: '第 ' + (i + 1) + ' 条：窗口缩窄后这里不应该露出列表文字。',
+        id: i + 1, msg_id: 'm' + i, seq: i + 1, conv_id: conv, receiver_id: i % 2 ? 'self' : conv, sender_id: i % 2 ? conv : 'self', kind: 'text',
+        content: '第 ' + (i + 1) + ' 条：窗口缩窄后这里不应该露出列表文字。',
         ts: 1700000000000 + i * 1000, status: 'sent', media: null,
       }));
+      chat.friends = [{ device_id: conv, nickname: '林岸', online: true }];
       chat.activeConv = conv;
       const R = await import('/src/router/main.ts');
       await R.mainRouter.push({ name: 'conversation', params: { convId: conv } });
@@ -20712,6 +20713,9 @@ async function runBleed(cdp, url) {
       return true;
     })()`);
     await sleep(500);
+
+    const messageCount = await cdp.eval(`document.querySelectorAll('#probe-host [data-msg-bubble]').length`);
+    check("穿透 " + width + "px：聊天区实际渲染消息气泡", messageCount > 0, "messages > 0", String(messageCount));
 
     const combos = [
       { tag: "亮-solid", dark: false },
@@ -20821,6 +20825,11 @@ async function runBleed(cdp, url) {
   // 徽标是带 aria-label 的按钮、点击后 force-graph 的 canvas 真的挂出来。
   await boot(1280);
   const lanEntry = await cdp.eval(`(async () => {
+    // Opening the graph refreshes both lists. The default IPC stub returns null,
+    // which would throw in ChatWindow and interrupt the layout update.
+    const ipc = window.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke.bind(ipc);
+    ipc.invoke = (cmd, ...args) => ["get_friends", "get_peers"].includes(cmd) ? Promise.resolve([]) : invoke(cmd, ...args);
     const I = await import('/src/i18n/index.ts');
     const host = document.getElementById('probe-host');
     const pill = [...host.querySelectorAll('button')]
@@ -20845,6 +20854,27 @@ async function runBleed(cdp, url) {
     lanEntry.found === true && lanEntry.opened === true && lanEntry.hasStats === true,
     "aria=网络拓扑 + 点后 canvas 与统计行出现",
     JSON.stringify(lanEntry));
+
+  const searchPoint = await cdp.eval(`(async () => {
+    const I = await import('/src/i18n/index.ts');
+    const button = [...document.querySelectorAll('#probe-host button')].find(b => b.ariaLabel === I.t('titlebar.search'));
+    if (!button || !document.querySelector('[data-topo-stats]')) return null;
+    const r = button.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  })()`);
+  if (searchPoint) {
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await cdp.send("Input.dispatchMouseEvent", { type, ...searchPoint, button: "left", clickCount: 1 });
+    }
+  }
+  const searchFromTopology = await cdp.eval(`(async () => {
+    for (let i = 0; i < 40; ++i) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      if (!document.querySelector('[data-topo-stats]') && document.querySelector('[role="dialog"] [role="search"] input')) return true;
+    }
+    return false;
+  })()`);
+  check("我的网络：点击标题栏搜索后出现可输入的搜索框", searchFromTopology === true, "search dialog", JSON.stringify(searchPoint));
 
   fs.writeFileSync(outFile, JSON.stringify({ widths: WIDTHS, mobileMax: MOBILE_MAX, rows }, null, 2));
 }
@@ -22551,6 +22581,51 @@ async function runFavorites(cdp, url) {
     })()`);
     check("新建笔记提交一次，保存后能在个人记录中读回", noteCheck?.writes === 1 && noteCheck?.visible,
       "one saved record",JSON.stringify(noteCheck));
+    const mixed = await cdp.eval(`(async () => {
+      const { api } = await import('/src/api/index.ts');
+      const { decodeNote } = await import('/src/utils/noteImages.ts');
+      const wait = () => new Promise(resolve => setTimeout(resolve, 400));
+      let saved;
+      api.savePersonalRecord = async (id, title, body, revision) => {
+        if (id !== 'note-test' || revision !== 1) throw Error('wrong revision');
+        saved = decodeNote(body);
+        const note = window.__probeFavorites.rows[0];
+        note.content = body;
+        note.edit = { title, body, revision: 2, editedAt: Date.now() };
+        return id;
+      };
+      document.querySelector('[data-edit-record]')?.click();
+      await wait();
+      const editor = document.querySelector('[role="dialog"] textarea');
+      if (!editor) return { editor: false };
+      editor.value = 'Before[发呆]After';
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      editor.setSelectionRange(10, 10);
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 16;
+      const blob = await new Promise(resolve => canvas.toBlob(resolve));
+      const clipboardData = new DataTransfer();
+      clipboardData.items.add(new File([blob], 'note.png', { type: 'image/png' }));
+      editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+      await wait();
+      document.querySelector('[data-save-record]')?.click();
+      await wait();
+      const image = document.querySelector('#probe-host img[src^="data:image/png;base64,"][loading="lazy"]');
+      const emoji = document.querySelectorAll('#probe-host img[alt="[发呆]"]').length;
+      const visible = !document.body.innerText.includes('base64,') && !document.body.innerText.includes('[发呆]');
+      document.querySelector('[data-record-remove="delete"]')?.click();
+      await wait();
+      const dialog = document.querySelector('[role="dialog"] [data-confirm-delete]');
+      const cancel = dialog?.closest('[role="dialog"]')?.querySelector('button');
+      cancel?.click();
+      await wait();
+      return { texts: saved?.texts, images: saved?.images.length, image: image?.naturalWidth,
+        emoji, visible, dialog: !!dialog, closed: !document.querySelector('[data-confirm-delete]') && !!document.querySelector('[data-record-id="note-test"]') };
+    })()`);
+    check("笔记：光标处粘贴图片，保存后图文顺序和列表、详情表情正确",
+      mixed?.texts?.join('|') === 'Before[发呆]|After' && mixed.images === 1 && mixed.image === 16 && mixed.emoji >= 2 && mixed.visible,
+      "text/image/text, emoji×2", JSON.stringify(mixed));
+    check("删除记录：二次确认是弹窗，关闭后仍保留记录", mixed.dialog && mixed.closed, "dialog cancelled", JSON.stringify(mixed));
     const clicked = await clickText("收藏的文本");
     s = await info();
     check("点文本收藏：右栏显示全文与底部操作条，空详情提示消失",
@@ -34806,6 +34881,31 @@ async function runA1A3(cdp, url) {
     !!rnRead && rnRead.ok === true && rnRead.dialogTop >= -1 && rnRead.dialogBottom <= rnRead.vh + 1
       && (rnRead.bodyScroll > rnRead.bodyClient || /auto|scroll/.test(rnRead.overflowY || "")),
     "dialog 在 0..360 内 + overflow/可滚动", JSON.stringify(rnRead));
+
+  // Real touch input in the middle of the release text, away from the scroll rail.
+  await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await cdp.eval(`(async () => {
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    window.__priorMobile = useAppStore().isMobile;
+    useAppStore().isMobile = true;
+  })()`);
+  await sleep(350);
+  const swipeArea = await cdp.eval(`(() => {
+    const body = document.querySelector('[role="dialog"] .touch-pan-y');
+    if (!body) return null;
+    const r = body.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height * .8, dy: -r.height * .65 };
+  })()`);
+  if (swipeArea) await touchSwipe(cdp, swipeArea);
+  await sleep(350);
+  const moved = await cdp.eval(`document.querySelector('[role="dialog"] .touch-pan-y')?.scrollTop || 0`);
+  check("升级说明：手指从正文中间上滑能滚动", moved > 5, "scrollTop > 5", JSON.stringify({ swipeArea, moved }));
+  await cdp.eval(`(async () => {
+    const { useAppStore } = await import('/src/stores/useAppStore.ts');
+    useAppStore().isMobile = window.__priorMobile;
+  })()`);
+  await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  await sleep(350);
 
   const rnSwitch = await cdp.eval(`(async () => {
     const d = document.querySelector('[role="dialog"]');
