@@ -264,6 +264,7 @@ pub fn take_pending_ui_intents() -> crate::pending_ui::PendingUiIntents {
 static MAIN_NOTIFICATIONS_BACKEND: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(desktop)]
 pub(crate) fn main_notifications_backend() -> bool {
     MAIN_NOTIFICATIONS_BACKEND.load(std::sync::atomic::Ordering::SeqCst)
 }

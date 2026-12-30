@@ -6,7 +6,7 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
-## [7.29.0] - 2026-12-31
+## [7.29.1] - 2026-12-31
 
 ### New features
 - Personal notes can insert or paste up to 32 inline images (PNG, JPEG, WebP or GIF) at the caret, alternating text and images. A note holds at most 4 MB of encoded text and images; the detail view shows the pictures, while copy and forward send the readable text with image placeholders.
@@ -19,6 +19,7 @@ export const EN_CHANGELOG = `# Changelog
 - Unfavorite and delete confirmations now use a modal dialog. Closing or cancelling keeps the record, and focus returns to the original record.
 - Mobile release notes can now scroll from the middle of the text, not only from the edge, and the version tabs scroll horizontally.
 - The network topology view no longer covers global search. Unread conversations have a light background, bolder names and a darker summary.
+- Fixed an unused-helper warning in the Android build, restoring the Android zero-warning gate.
 
 ## [7.28.0] - 2026-12-30
 
