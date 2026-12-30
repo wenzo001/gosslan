@@ -1193,7 +1193,7 @@ fn file_identity_of(path: &std::path::Path) -> Option<String> {
     {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path).ok()?;
-        return Some(format!("unix:{:x}:{:x}", meta.dev(), meta.ino()));
+        Some(format!("unix:{:x}:{:x}", meta.dev(), meta.ino()))
     }
     #[cfg(not(any(windows, unix)))]
     {
