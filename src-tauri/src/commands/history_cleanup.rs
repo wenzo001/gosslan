@@ -1257,8 +1257,17 @@ fn path_is_referenced_now(conn: &rusqlite::Connection, raw: &str) -> bool {
 fn quarantine_file_for(path: &std::path::Path) -> Option<std::path::PathBuf> {
     let parent = path.parent()?;
     let dir = parent.join(".gosslan-quarantine");
-    std::fs::create_dir_all(&dir).ok()?;
-    crate::private_fs::restrict_to_owner(&dir);
+    crate::private_fs::create_private_dir(&dir).ok()?;
+    // 不跟随替换隔离目录的符号链接，避免修改外部目录权限或将文件移出受管根。
+    if !std::fs::symlink_metadata(&dir).ok()?.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 旧版曾对目录使用文件的 0600，缺少遍历权限。修复失败时保留原文件。
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
     Some(dir.join(format!("{}-{}.bin", db::now_ms(), Uuid::new_v4())))
 }
 
@@ -1808,6 +1817,26 @@ fn legacy_shared_snapshot_with_mismatched_digest_is_not_silently_replaced() {
         2,
         "摘要不符时拒绝把内容冒充为已核验快照，留给人工/后续恢复"
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn quarantine_repairs_unsearchable_directory_and_refuses_symlink() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("a.bin");
+    let dir = root.path().join(".gosslan-quarantine");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(quarantine_file_for(&file).is_some());
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    std::fs::remove_dir(&dir).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    symlink(outside.path(), &dir).unwrap();
+    assert!(quarantine_file_for(&file).is_none());
 }
 
 #[cfg(test)]
