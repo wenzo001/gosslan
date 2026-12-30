@@ -6,6 +6,12 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.29.2] - 2026-12-31
+
+### Fixes
+- Fixed the Windows production scroll smoke test matching the conversation preview instead of the chat message in long sessions. Head and tail visibility checks are now scoped to the target scroller.
+- This release also includes the 7.29.1 Android build fix and all 7.29.0 changes.
+
 ## [7.29.1] - 2026-12-31
 
 ### New features

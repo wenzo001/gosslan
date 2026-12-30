@@ -603,7 +603,7 @@ async function checkScroller(cdp, ledger, artifactDir, label, selector, options 
   const first = await cdp.eval(readExpr);
   ledger.add(`${label}: first edge reachable`, first.top <= 1, first.top);
   if (options.startText) {
-    const visible = await cdp.eval(`(() => { const e=[...document.querySelectorAll('*')].find(x=>x.children.length===0 && x.textContent.includes(${JSON.stringify(options.startText)})); if(!e)return false; const r=e.getBoundingClientRect(); const s=e.closest('.n-scrollbar-container'); if(!s)return false; const q=s.getBoundingClientRect(); return r.bottom<=q.bottom+1 && r.top>=q.top-1 && r.left>=q.left-1 && r.right<=q.right+1; })()`);
+    const visible = await cdp.eval(`(() => { const root=document.querySelector(${JSON.stringify(selector)})||document; const e=[...root.querySelectorAll('*')].find(x=>x.children.length===0 && x.textContent.includes(${JSON.stringify(options.startText)})); if(!e)return false; const r=e.getBoundingClientRect(); const s=e.closest('.n-scrollbar-container'); if(!s)return false; const q=s.getBoundingClientRect(); return r.bottom<=q.bottom+1 && r.top>=q.top-1 && r.left>=q.left-1 && r.right<=q.right+1; })()`);
     ledger.add(`${label}: seeded head is visible`, visible, options.startText);
   }
   const point = await cdp.eval(`(() => { const m=${VISIBLE_MATCHES}(${JSON.stringify(selector)}); const h=${options.lastDialog ? "m[m.length-1]" : "m[0]"}; const e=h.querySelector('.n-scrollbar-container')||h; const r=e.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+Math.min(r.height/2,160)}; })()`);
@@ -616,7 +616,7 @@ async function checkScroller(cdp, ledger, artifactDir, label, selector, options 
   const last = await cdp.eval(readExpr);
   ledger.add(`${label}: last edge reachable`, Math.abs(last.top + last.clientH - last.scrollH) <= 3, { top: last.top, clientH: last.clientH, scrollH: last.scrollH });
   if (options.endText) {
-    const visible = await cdp.eval(`(() => { const e=[...document.querySelectorAll('*')].find(x=>x.children.length===0 && x.textContent.includes(${JSON.stringify(options.endText)})); if(!e)return false; const r=e.getBoundingClientRect(); const s=e.closest('.n-scrollbar-container'); if(!s)return false; const q=s.getBoundingClientRect(); return r.bottom<=q.bottom+1 && r.top>=q.top-1 && r.left>=q.left-1 && r.right<=q.right+1; })()`);
+    const visible = await cdp.eval(`(() => { const root=document.querySelector(${JSON.stringify(selector)})||document; const e=[...root.querySelectorAll('*')].find(x=>x.children.length===0 && x.textContent.includes(${JSON.stringify(options.endText)})); if(!e)return false; const r=e.getBoundingClientRect(); const s=e.closest('.n-scrollbar-container'); if(!s)return false; const q=s.getBoundingClientRect(); return r.bottom<=q.bottom+1 && r.top>=q.top-1 && r.left>=q.left-1 && r.right<=q.right+1; })()`);
     ledger.add(`${label}: seeded tail is visible`, visible, options.endText);
   }
   ledger.add(`${label}: rail/thumb geometry stays inside container`, railInsideHost(last), last);
