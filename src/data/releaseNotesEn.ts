@@ -6,6 +6,20 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.28.0] - 2026-12-30
+
+### New features
+- Personal Records brings together favorites, notes and messages sent to yourself. You can still open your self-chat. Saved originals and copied attachments remain available if the sender recalls a message.
+- Preview how much space clearing chat history can free up, see which files will be kept and retry failed cleanup.
+- Review recipients before forwarding. Open external links in a single-column list and share the current page from the browser toolbar.
+- Group tasks distinguish private progress from submissions to the group. Long archives now render only the rows near the viewport.
+
+### Fixes
+- Relay connections can operate with LAN discovery disabled. Network settings show each friend's connection stage separately from server availability.
+- Fixed relay handshakes, reconnects after password changes or screen lock, and retries when a bridge reaches the recipient late. Switching LAN modes preserves Bluetooth links.
+- Fixed tray alerts, unread badges, file naming and input focus. Dropped files stay pending when you click outside the dialog. Escape cancels the topmost dialog.
+- History cleanup preserves transfers in progress and checks file references before reclaiming space.
+
 ## [7.27.6] - 2026-12-28
 
 ### Fixes
