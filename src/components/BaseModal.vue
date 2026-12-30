@@ -33,6 +33,7 @@ function onTitleDblclick() {
 const props = withDefaults(
   defineProps<{
     open: boolean;
+    preventOutsideClose?: boolean;
     title?: string;
     width?: string;
     /**
@@ -197,6 +198,7 @@ function onOpenChange(value: boolean) {
           ? { paddingBottom: `${app.keyboardInset + 12}px` }
           : undefined"
         @keydown.enter="onKeydownEnter"
+        @interact-outside="preventOutsideClose && $event.preventDefault()"
         @close-auto-focus="onCloseAutoFocus"
       >
         <!-- 卡片形态的内容根铺满视口，但它只是**居中容器**：空白区必须让点击穿到遮罩

@@ -28,11 +28,56 @@ const BRIDGE_NONCE_QUERY: &str = "gosslan_nonce";
 pub const MAX_CUSTOM_LINK_BYTES: usize = 16 * 1024;
 const MAX_SYSTEM_LINK_BYTES: usize = 8 * 1024;
 
+pub const LINK_MENU_SHARE: &str = "link-share-current";
 pub const LINK_MENU_BACK: &str = "link-back";
 pub const LINK_MENU_FORWARD: &str = "link-forward";
 pub const LINK_MENU_RELOAD: &str = "link-reload";
 pub const LINK_MENU_COPY_ADDRESS: &str = "link-copy-address";
 pub const LINK_MENU_OPEN_BROWSER: &str = "link-open-browser";
+
+/// Windows/Linux 外链窗的常驻工具栏菜单 id：带 `tool-` 前缀与 macOS 应用级菜单区分
+/// （事件统一由 `handle_menu_action` 去掉前缀后分派）。
+const LINK_TOOL_BACK_ID: &str = "tool-link-back";
+const LINK_TOOL_FORWARD_ID: &str = "tool-link-forward";
+const LINK_TOOL_RELOAD_ID: &str = "tool-link-reload";
+const LINK_TOOL_DOMAIN_ID: &str = "tool-link-domain";
+const LINK_TOOL_SHARE_ID: &str = "tool-link-share-current";
+
+/// 外链窗顶部工具栏的「当前域名」与「更多」文案（中英对称）。
+pub(crate) fn link_domain_label(zh: bool, host: &str) -> String {
+    let host = if host.trim().is_empty() {
+        "—"
+    } else {
+        host.trim()
+    };
+    if zh {
+        format!("当前域名：{host}")
+    } else {
+        format!("Current site: {host}")
+    }
+}
+
+pub(crate) fn link_more_label(zh: bool) -> &'static str {
+    if zh {
+        "更多"
+    } else {
+        "More"
+    }
+}
+
+/// 当前外链窗工具栏状态：域名 + 前进/后退是否可用。单例窗口，模块级保存即可。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkChromeState {
+    host: String,
+    can_back: bool,
+    can_forward: bool,
+}
+
+static LINK_CHROME: Mutex<LinkChromeState> = Mutex::new(LinkChromeState {
+    host: String::new(),
+    can_back: false,
+    can_forward: false,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppLinkPolicy {
@@ -310,6 +355,208 @@ fn is_http_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host| !host.is_empty())
 }
 
+/// 「分享当前页」被拒的原因（调用方按语言给用户可读提示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharePageError {
+    NotShareable,
+    Credentials,
+    TooLong,
+}
+
+/// 分享当前页的宿主侧产物：交给现有 06 确认流程的深链 + 预览里真正显示的地址/标题。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharePageTarget {
+    pub deeplink: String,
+    pub url: String,
+    pub title: String,
+    /// 从 query/hash 里移除的敏感参数个数；>0 时要额外提示用户核对后再发送。
+    pub removed_params: usize,
+}
+
+fn normalized_query_key(raw_key: &str) -> String {
+    let decoded = url::form_urlencoded::parse(format!("{raw_key}=x").as_bytes())
+        .next()
+        .map(|(k, _)| k.into_owned())
+        .unwrap_or_else(|| raw_key.to_string());
+    decoded
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 账号凭据 / 临时授权参数：只按**参数名**剔除，不猜参数值（值可能是任意内容）。
+fn is_sensitive_query_key(raw_key: &str) -> bool {
+    matches!(
+        normalized_query_key(raw_key).as_str(),
+        "token"
+            | "accesstoken"
+            | "idtoken"
+            | "refreshtoken"
+            | "authtoken"
+            | "authorization"
+            | "auth"
+            | "authcode"
+            | "code"
+            | "state"
+            | "nonce"
+            | "session"
+            | "sessionid"
+            | "sessionkey"
+            | "sid"
+            | "key"
+            | "apikey"
+            | "sig"
+            | "signature"
+            | "expires"
+            | "expiresin"
+            | "ticket"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "credential"
+            | "credentials"
+            | "oauth"
+            | "oauthtoken"
+            | "oauthverifier"
+            | "bearer"
+            | "jwt"
+            | "login"
+            | "assertion"
+            | "samlresponse"
+    )
+}
+
+/// 保留原始片段/顺序/编码，只删掉敏感参数；返回 None 表示删空了（整段移除）。
+fn sanitize_query_pairs(raw: &str) -> (Option<String>, usize) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = 0usize;
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        if is_sensitive_query_key(key) {
+            removed += 1;
+        } else {
+            kept.push(pair);
+        }
+    }
+    if kept.is_empty() {
+        (None, removed)
+    } else {
+        (Some(kept.join("&")), removed)
+    }
+}
+
+/// 片段里可能是 SPA 路由（`#/inbox?thread=42`），也可能整段就是 OAuth 回传参数
+/// （`#access_token=…&state=…`）。两种都保留路由/非敏感参数，只摘掉敏感参数。
+fn sanitize_fragment(raw: &str) -> (Option<String>, usize) {
+    if raw.is_empty() {
+        return (None, 0);
+    }
+    if let Some((route, query)) = raw.split_once('?') {
+        let (clean, removed) = sanitize_query_pairs(query);
+        let mut out = route.to_string();
+        if let Some(q) = clean {
+            if !out.is_empty() {
+                out.push('?');
+            }
+            out.push_str(&q);
+        }
+        if out.is_empty() {
+            return (None, removed);
+        }
+        return (Some(out), removed);
+    }
+    if !raw.starts_with('/') && raw.contains('=') {
+        return sanitize_query_pairs(raw);
+    }
+    (Some(raw.to_string()), 0)
+}
+
+fn sanitize_share_title(raw: &str, fallback: &str) -> String {
+    let normalized: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = if collapsed.is_empty() {
+        fallback.trim().to_string()
+    } else {
+        collapsed
+    };
+    let limit = share_protocol::MAX_TITLE_CHARS;
+    if base.chars().count() <= limit {
+        base
+    } else {
+        let mut out: String = base.chars().take(limit.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 宿主读取实际当前页地址与真实文档标题后，构造「分享当前页」的深链。
+///
+/// 口径（Gosslan.md 15 / HANDOFF）：
+/// - 只分享 http(s) 页面；`javascript:` / `file:` 等一律拒绝。
+/// - 地址里出现账号凭据（userinfo）⇒ 拒绝并要求用户检查地址；不静默替换成别的页面。
+/// - query/hash 里的非敏感参数**原样保留**（保序、保编码），只按参数名剔除 token / code /
+///   state / session / signature 等临时授权参数；SPA 的 `#/route?tab=2` 路由不会被误删。
+/// - 标题取宿主从 WebView 文档读到的真实标题（空时才退回域名），清理控制字符并限长。
+/// - 产物仍走既有 `gosslan://share` 入口与 06 确认面板；宿主不直接发送任何消息。
+pub fn share_page_target(page: &Url, raw_title: &str) -> Result<SharePageTarget, SharePageError> {
+    if !is_http_url(page) {
+        return Err(SharePageError::NotShareable);
+    }
+    if !page.username().is_empty() || page.password().is_some() {
+        return Err(SharePageError::Credentials);
+    }
+    let mut clean = page.clone();
+    let mut removed = 0usize;
+    if let Some(query) = page.query() {
+        let (kept, n) = sanitize_query_pairs(query);
+        removed += n;
+        if n > 0 {
+            clean.set_query(kept.as_deref());
+        }
+    }
+    if let Some(fragment) = page.fragment() {
+        let (kept, n) = sanitize_fragment(fragment);
+        removed += n;
+        if n > 0 {
+            clean.set_fragment(kept.as_deref());
+        }
+    }
+    let url = clean.to_string();
+    if url.chars().count() > share_protocol::MAX_URL_CHARS {
+        return Err(SharePageError::TooLong);
+    }
+    let fallback = page.host_str().unwrap_or("").to_string();
+    let title = sanitize_share_title(raw_title, &fallback);
+    let mut share = Url::parse("gosslan://share").map_err(|_| SharePageError::NotShareable)?;
+    let origin = page.origin().ascii_serialization();
+    {
+        let mut pairs = share.query_pairs_mut();
+        if origin.starts_with("http://") || origin.starts_with("https://") {
+            pairs.append_pair("origin", &origin);
+        }
+        pairs.append_pair("url", &url);
+        pairs.append_pair("title", &title);
+    }
+    let deeplink = share.to_string();
+    if deeplink.len() > MAX_CUSTOM_LINK_BYTES {
+        return Err(SharePageError::TooLong);
+    }
+    Ok(SharePageTarget {
+        deeplink,
+        url,
+        title,
+        removed_params: removed,
+    })
+}
+
 /// Non-web protocols may be handed to the OS only after an explicit native
 /// confirmation. Local/document/internal schemes are never handed off.
 pub fn system_handoff_url(url: &Url) -> Option<Url> {
@@ -350,6 +597,9 @@ pub fn handle_navigation(
         return false;
     }
     if is_http_url(url) {
+        // 工具栏「当前域名」立即跟上这次导航；历史可用性等新文档落地后再查（见 schedule）。
+        update_link_chrome(app, Some(url.host_str().unwrap_or("")), None, None);
+        schedule_link_chrome_refresh(app);
         return true;
     }
     if let Some(route) = custom_link_route(url, runtime) {
@@ -379,6 +629,7 @@ pub fn handle_new_window(
                 log_error(app, "LINK_REUSE_NAVIGATE_FAILED", &error.to_string());
             }
             let _ = window.set_title(&title);
+            schedule_link_chrome_refresh(app);
         }
         return NewWindowResponse::Deny;
     }
@@ -582,12 +833,13 @@ pub fn bridge_script(policy: Option<&AppLinkPolicy>, runtime: &BridgeRuntime) ->
     Some(script)
 }
 
-pub(crate) fn link_menu_labels(zh: bool) -> [(&'static str, &'static str); 5] {
+pub(crate) fn link_menu_labels(zh: bool) -> [(&'static str, &'static str); 6] {
     if zh {
         [
             (LINK_MENU_BACK, "后退"),
             (LINK_MENU_FORWARD, "前进"),
             (LINK_MENU_RELOAD, "刷新"),
+            (LINK_MENU_SHARE, "分享当前页"),
             (LINK_MENU_COPY_ADDRESS, "复制地址"),
             (LINK_MENU_OPEN_BROWSER, "在系统浏览器打开"),
         ]
@@ -596,6 +848,7 @@ pub(crate) fn link_menu_labels(zh: bool) -> [(&'static str, &'static str); 5] {
             (LINK_MENU_BACK, "Back"),
             (LINK_MENU_FORWARD, "Forward"),
             (LINK_MENU_RELOAD, "Reload"),
+            (LINK_MENU_SHARE, "Share Page"),
             (LINK_MENU_COPY_ADDRESS, "Copy Address"),
             (LINK_MENU_OPEN_BROWSER, "Open in System Browser"),
         ]
@@ -608,6 +861,7 @@ pub(crate) fn link_menu_labels(zh: bool) -> [(&'static str, &'static str); 5] {
 /// 复制地址 `⌘/Ctrl+Shift+C`、在系统浏览器打开 `⌘/Ctrl+Shift+O`。
 pub fn link_menu_accelerator(id: &str) -> Option<&'static str> {
     match id {
+        LINK_MENU_SHARE => Some("CmdOrCtrl+Shift+S"),
         LINK_MENU_BACK => Some("CmdOrCtrl+["),
         LINK_MENU_FORWARD => Some("CmdOrCtrl+]"),
         LINK_MENU_RELOAD => Some("CmdOrCtrl+R"),
@@ -659,22 +913,330 @@ pub fn set_link_menu_active(app: &AppHandle, active: bool) {
     }
 }
 
-pub fn build_menu(app: &AppHandle, zh: bool) -> tauri::Result<Menu<tauri::Wry>> {
-    let mut builder = SubmenuBuilder::new(app, if zh { "导航" } else { "Navigation" });
-    for (id, label) in link_menu_labels(zh) {
-        let item = link_menu_item(app, id, label)?;
-        builder = builder.item(&item);
+fn host_zh(app: &AppHandle) -> bool {
+    app.try_state::<Arc<crate::state::AppState>>()
+        .is_some_and(|state| state.is_zh())
+}
+
+/// 更新工具栏状态（域名 / 前进后退可用性）；有变化才重建窗口菜单。
+fn update_link_chrome(
+    app: &AppHandle,
+    host: Option<&str>,
+    back: Option<bool>,
+    forward: Option<bool>,
+) {
+    let changed = {
+        let mut state = LINK_CHROME.lock().unwrap_or_else(|e| e.into_inner());
+        let before = state.clone();
+        if let Some(host) = host {
+            state.host = host.to_string();
+        }
+        if let Some(back) = back {
+            state.can_back = back;
+        }
+        if let Some(forward) = forward {
+            state.can_forward = forward;
+        }
+        *state != before
+    };
+    if changed {
+        rebuild_link_menu(app);
     }
-    let navigation = builder.build()?;
-    Menu::with_items(app, &[&navigation])
+}
+
+fn rebuild_link_menu(app: &AppHandle) {
+    // macOS 的菜单是应用级的（menu.rs 重建），窗口级 set_menu 不支持；域名/禁用态只在
+    // Windows/Linux 的窗口菜单栏呈现。这里提前返回，避免每次导航都上报一条无意义错误。
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let app_for_menu = app.clone();
+    let zh = host_zh(app);
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = app_for_menu.get_webview_window(crate::WINDOW_LINK) else {
+            return;
+        };
+        match build_menu(&app_for_menu, zh) {
+            Ok(menu) => {
+                if let Err(error) = window.set_menu(menu) {
+                    log_error(&app_for_menu, "LINK_MENU_STATE_FAILED", &error.to_string());
+                }
+            }
+            Err(error) => {
+                log_error(&app_for_menu, "LINK_MENU_BUILD_FAILED", &error.to_string());
+            }
+        }
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinkHistoryState {
+    can_back: bool,
+    can_forward: bool,
+}
+
+/// 解析 `eval_with_callback` 交给 Rust 的回包，取得顶层 JSON 对象。
+///
+/// Tauri/wry 会把 JS 求值结果**再 JSON 编码一次**后交给回调：脚本直接 `return` 对象时，
+/// 回调原文就是 `{"back":true,...}`；若脚本先 `JSON.stringify` 再返回，回调原文则变成
+/// 一个 JSON 字符串（对象被包在字符串里，如 `"{\"back\":true}"`），旧代码在字符串上
+/// `Value::get(...)` 永远落空。这里统一接受两种形态，调用方不必关心脚本是否二次编码。
+/// 空回包、非法 JSON、非对象（包括复制地址用的布尔 `"true"`）一律返回 `None`。
+fn link_callback_object(raw: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let parsed = serde_json::from_str::<serde_json::Value>(raw.trim()).ok()?;
+    let object = match parsed {
+        serde_json::Value::Object(object) => object,
+        // 兼容「对象先 JSON.stringify 再交给回调」的二次编码形态。
+        serde_json::Value::String(encoded) => {
+            match serde_json::from_str::<serde_json::Value>(encoded.trim()).ok()? {
+                serde_json::Value::Object(object) => object,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(object)
+}
+
+/// 解析 `refresh_link_chrome` 回调中的前进/后退可用状态。
+///
+/// `None` 表示回包不是可用对象（空/非法 JSON/非对象），调用方保持现有菜单状态。
+/// 对象存在但字段缺失或类型不对时沿用保守兜底：后退不可用、前进可用
+/// （无法探测时宁可不拦住快捷键）。
+fn parse_link_history_state(raw: &str) -> Option<LinkHistoryState> {
+    let object = link_callback_object(raw)?;
+    Some(LinkHistoryState {
+        can_back: object
+            .get("back")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false),
+        can_forward: object
+            .get("forward")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(true),
+    })
+}
+
+/// 解析分享回调中的真实页面标题。空/非法/缺字段/非字符串统一回退空串，
+/// 由 `share_page_from_window` 再退回窗口标题。
+fn parse_link_title(raw: &str) -> String {
+    link_callback_object(raw)
+        .and_then(|object| {
+            object
+                .get("title")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// `refresh_link_chrome` 注入 WebView 的脚本：**直接返回对象**，让 `eval_with_callback`
+/// 做唯一一次 JSON 编码。不要再包 `JSON.stringify`，否则回调会收到二次编码的字符串。
+const LINK_CHROME_SCRIPT: &str = r#"(() => {
+  const n = window.navigation;
+  const hasNav = !!(n && typeof n.canGoBack === 'boolean' && typeof n.canGoForward === 'boolean');
+  return {
+    hasNav: hasNav,
+    back: hasNav ? !!n.canGoBack : history.length > 1,
+    forward: hasNav ? !!n.canGoForward : true,
+  };
+})()"#;
+
+/// 分享当前页时读取真实文档标题的脚本：同样直接返回对象
+/// （外层括号避免对象字面量被解析成语句块）。
+const LINK_SHARE_TITLE_SCRIPT: &str = r#"({ title: document.title || "" })"#;
+
+/// 从宿主侧读取**实际当前页地址**，并查询 WebView 的历史可用状态来启停前进/后退。
+///
+/// `window.navigation`（Navigation API）在 WebView2/Chromium 上能精确给出 canGoBack /
+/// canGoForward；WKWebView / 部分 WebKitGTK 没有该 API 时退回 `history.length > 1` 判后退，
+/// 前进保持可用（无法探测时宁可不拦住快捷键，也不能禁用 Ctrl/Cmd+]）。平台差异写进报告。
+fn refresh_link_chrome(app: &AppHandle, window: &tauri::WebviewWindow) {
+    let Ok(page) = window.url() else {
+        return;
+    };
+    let host = if is_http_url(&page) {
+        page.host_str().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+    update_link_chrome(app, Some(&host), None, None);
+    let callback_app = app.clone();
+    if let Err(error) = window.eval_with_callback(LINK_CHROME_SCRIPT, move |raw| {
+        let Some(state) = parse_link_history_state(&raw) else {
+            return;
+        };
+        update_link_chrome(
+            &callback_app,
+            None,
+            Some(state.can_back),
+            Some(state.can_forward),
+        );
+    }) {
+        log_error(app, "LINK_NAV_STATE_FAILED", &error.to_string());
+    }
+}
+
+/// 导航/前进后退/刷新后延迟刷新（页面文档替换后再读历史状态；慢加载时再补一次）。
+fn schedule_link_chrome_refresh(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for delay in [320u64, 1100u64] {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            let Some(window) = app.get_webview_window(crate::WINDOW_LINK) else {
+                return;
+            };
+            refresh_link_chrome(&app, &window);
+        }
+    });
+}
+
+/// 宿主从 WebView 文档读取真实标题后，构造并交给既有 06 分享确认流程。
+fn share_page_from_window(app: &AppHandle, window: &tauri::WebviewWindow, doc_title: String) {
+    let zh = host_zh(app);
+    let Ok(page) = window.url() else {
+        return;
+    };
+    let title = if doc_title.trim().is_empty() {
+        window.title().unwrap_or_default()
+    } else {
+        doc_title
+    };
+    match share_page_target(&page, &title) {
+        Ok(target) => {
+            // 先入既有分享队列/弹 06 确认面板；用户确认前不会发送任何消息。
+            crate::commands::route_deep_link(app, target.deeplink.clone());
+            if target.removed_params > 0 {
+                let (title, message) = if zh {
+                    (
+                        "请核对分享内容",
+                        format!(
+                            "分享地址中的 {} 个敏感参数已移除；请在确认面板核对标题与地址后再发送。",
+                            target.removed_params
+                        ),
+                    )
+                } else {
+                    (
+                        "Check the shared content",
+                        format!(
+                            "Removed {} sensitive parameter(s) from the shared address. Check the title and address in the confirmation panel before sending.",
+                            target.removed_params
+                        ),
+                    )
+                };
+                app.dialog()
+                    .message(message)
+                    .title(title)
+                    .kind(MessageDialogKind::Info)
+                    .buttons(MessageDialogButtons::Ok)
+                    .show(|_| {});
+            }
+        }
+        Err(error) => {
+            let (title, message) = match (zh, error) {
+                (true, SharePageError::NotShareable) => (
+                    "无法分享当前页",
+                    "当前页面不是可分享的网页地址，无法生成分享内容。请先检查地址栏。",
+                ),
+                (false, SharePageError::NotShareable) => (
+                    "Can't share this page",
+                    "This page isn't a shareable web address, so no share content was created. Check the address first.",
+                ),
+                (true, SharePageError::Credentials) => (
+                    "无法安全分享当前页",
+                    "当前页面地址包含账号凭据，无法确认可安全分享。请先检查地址栏；需要时请改用系统浏览器打开。",
+                ),
+                (false, SharePageError::Credentials) => (
+                    "Can't share this page safely",
+                    "The page address contains account credentials, so it can't be confirmed safe to share. Check the address first, or open the page in the system browser instead.",
+                ),
+                (true, SharePageError::TooLong) => (
+                    "无法分享当前页",
+                    "当前页面地址过长，无法在确认面板里完整核对。请改用系统浏览器打开后分享。",
+                ),
+                (false, SharePageError::TooLong) => (
+                    "Can't share this page",
+                    "The page address is too long to show completely in the confirmation panel. Open it in the system browser and share from there.",
+                ),
+            };
+            app.dialog()
+                .message(message)
+                .title(title)
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::Ok)
+                .show(|_| {});
+        }
+    }
+}
+
+pub fn build_menu(app: &AppHandle, zh: bool) -> tauri::Result<Menu<tauri::Wry>> {
+    let state = LINK_CHROME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let labels = link_menu_labels(zh);
+    let label = |id: &'static str| -> &'static str {
+        labels
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, label)| *label)
+            .unwrap_or(id)
+    };
+    // Windows/Linux：窗口菜单栏本身就是常驻工具栏 ——
+    // 后退 / 前进 / 刷新 / 当前域名 / 分享当前页 / 更多（复制地址、在系统浏览器打开）。
+    // 前进后退按历史状态启用/禁用；快捷键只注册在这组顶层项上，避免与 macOS 应用菜单重复。
+    let back = MenuItem::with_id(
+        app,
+        LINK_TOOL_BACK_ID,
+        label(LINK_MENU_BACK),
+        state.can_back,
+        link_menu_accelerator(LINK_MENU_BACK),
+    )?;
+    let forward = MenuItem::with_id(
+        app,
+        LINK_TOOL_FORWARD_ID,
+        label(LINK_MENU_FORWARD),
+        state.can_forward,
+        link_menu_accelerator(LINK_MENU_FORWARD),
+    )?;
+    let reload = MenuItem::with_id(
+        app,
+        LINK_TOOL_RELOAD_ID,
+        label(LINK_MENU_RELOAD),
+        true,
+        link_menu_accelerator(LINK_MENU_RELOAD),
+    )?;
+    let domain = MenuItem::with_id(
+        app,
+        LINK_TOOL_DOMAIN_ID,
+        link_domain_label(zh, &state.host),
+        false,
+        None::<&str>,
+    )?;
+    let share = MenuItem::with_id(
+        app,
+        LINK_TOOL_SHARE_ID,
+        label(LINK_MENU_SHARE),
+        true,
+        link_menu_accelerator(LINK_MENU_SHARE),
+    )?;
+    let copy = link_menu_item(app, LINK_MENU_COPY_ADDRESS, label(LINK_MENU_COPY_ADDRESS))?;
+    let open_browser = link_menu_item(app, LINK_MENU_OPEN_BROWSER, label(LINK_MENU_OPEN_BROWSER))?;
+    let more = SubmenuBuilder::new(app, link_more_label(zh))
+        .item(&copy)
+        .item(&open_browser)
+        .build()?;
+    Menu::with_items(app, &[&back, &forward, &reload, &domain, &share, &more])
 }
 
 /// Handle both the Windows/Linux window menu and the macOS app-wide menu. The
 /// action is ignored unless the focused window is the external link.
 pub fn handle_menu_action(app: &AppHandle, id: &str) {
+    let id = id.strip_prefix("tool-").unwrap_or(id);
     if !matches!(
         id,
         LINK_MENU_BACK
+            | LINK_MENU_SHARE
             | LINK_MENU_FORWARD
             | LINK_MENU_RELOAD
             | LINK_MENU_COPY_ADDRESS
@@ -692,6 +1254,21 @@ pub fn handle_menu_action(app: &AppHandle, id: &str) {
         .try_state::<Arc<crate::state::AppState>>()
         .is_some_and(|state| state.is_zh());
     match id {
+        LINK_MENU_SHARE => {
+            // 真实标题必须从 WebView 文档读（窗口标题在文档标题到达前还是链接名/域名）。
+            // 回调只带回标题字符串；地址仍由宿主用 `window.url()` 读取当前页（含重定向后地址）。
+            let share_app = app.clone();
+            let share_window = window.clone();
+            let script = LINK_SHARE_TITLE_SCRIPT;
+            if let Err(error) = window.eval_with_callback(script, move |raw| {
+                let title = parse_link_title(&raw);
+                share_page_from_window(&share_app, &share_window, title);
+            }) {
+                log_error(app, "LINK_SHARE_EVAL_FAILED", &error.to_string());
+                // 读不到文档标题时退回窗口标题（仍要求走同一套安全化 + 06 确认流程）。
+                share_page_from_window(app, &window, String::new());
+            }
+        }
         LINK_MENU_BACK | LINK_MENU_FORWARD => {
             let script = if id == LINK_MENU_BACK {
                 "history.back()"
@@ -701,11 +1278,13 @@ pub fn handle_menu_action(app: &AppHandle, id: &str) {
             if let Err(error) = window.eval(script) {
                 log_error(app, "LINK_HISTORY_FAILED", &error.to_string());
             }
+            schedule_link_chrome_refresh(app);
         }
         LINK_MENU_RELOAD => {
             if let Err(error) = window.reload() {
                 log_error(app, "LINK_RELOAD_FAILED", &error.to_string());
             }
+            schedule_link_chrome_refresh(app);
         }
         LINK_MENU_COPY_ADDRESS => {
             let callback_app = app.clone();
@@ -1104,5 +1683,377 @@ mod tests {
     fn app_command_guard_distinguishes_only_the_remote_window() {
         assert!(!app_command_allowed(crate::WINDOW_LINK));
         assert!(app_command_allowed(crate::WINDOW_MAIN));
+    }
+
+    fn inline_payload(raw: &str) -> share_protocol::SharePayload {
+        match share_protocol::parse_share_intent(raw).expect("share intent 必须可被既有解析器接受")
+        {
+            share_protocol::ShareIntent::Inline(payload) => payload,
+            share_protocol::ShareIntent::Reference(_) => panic!("应为内联分享"),
+        }
+    }
+
+    #[test]
+    fn share_page_target_preserves_spa_query_and_hash_while_stripping_auth() {
+        // 非敏感参数原样保留（顺序/编码/重复键都不改），不能再用“域名白名单”砍 SPA query。
+        let page = url("https://docs.example.test/app/items?page=2&sort=asc&filter=a%20b&tab=all");
+        let target = share_page_target(&page, "  Quarterly\n report  ").unwrap();
+        assert_eq!(
+            target.url,
+            "https://docs.example.test/app/items?page=2&sort=asc&filter=a%20b&tab=all"
+        );
+        assert_eq!(target.title, "Quarterly report");
+        assert_eq!(target.removed_params, 0);
+        // 生成的深链必须能被既有 share 解析器接住，且仍走 06 确认面板。
+        let payload = inline_payload(&target.deeplink);
+        assert_eq!(payload.url.as_deref(), Some(target.url.as_str()));
+        assert_eq!(payload.title.as_deref(), Some("Quarterly report"));
+        assert_eq!(
+            payload.claimed_origin.as_deref(),
+            Some("https://docs.example.test")
+        );
+        assert!(payload.to.is_none(), "分享当前页不得偷偷定向到某个会话");
+
+        // SPA 的 hash 路由 + hash query 保留；敏感参数在 query 与 hash 两处都被摘掉。
+        let page = url(
+            "https://docs.example.test/app#/inbox?thread=42&access_token=secret&view=compact&token=x",
+        );
+        let target = share_page_target(&page, "Inbox").unwrap();
+        assert_eq!(
+            target.url,
+            "https://docs.example.test/app#/inbox?thread=42&view=compact"
+        );
+        assert_eq!(target.removed_params, 2);
+
+        // OAuth 回传整段在 fragment 里：非敏感 tab 保留，access_token/state 摘掉。
+        let page = url("https://docs.example.test/callback#access_token=abc&state=xyz&tab=2");
+        let target = share_page_target(&page, "").unwrap();
+        assert_eq!(target.url, "https://docs.example.test/callback#tab=2");
+        assert_eq!(target.title, "docs.example.test", "空标题退回域名");
+        assert_eq!(target.removed_params, 2);
+
+        // 参数名大小写 / 连字符 / 下划线变体都按同一口径识别；普通参数不受影响。
+        let page = url("https://docs.example.test/?Access-Token=1&session_id=2&API_KEY=3&page=4");
+        let target = share_page_target(&page, "ok").unwrap();
+        assert_eq!(target.url, "https://docs.example.test/?page=4");
+        assert_eq!(target.removed_params, 3);
+        // 普通锚点原样保留。
+        let target =
+            share_page_target(&url("https://docs.example.test/doc#section-2"), "Doc").unwrap();
+        assert_eq!(target.url, "https://docs.example.test/doc#section-2");
+        assert_eq!(target.removed_params, 0);
+    }
+
+    #[test]
+    fn share_page_target_refuses_credentials_unshareable_and_oversized_pages() {
+        assert_eq!(
+            share_page_target(&url("https://user:pass@example.test/a"), "t").unwrap_err(),
+            SharePageError::Credentials
+        );
+        assert_eq!(
+            share_page_target(&url("https://user@example.test/a"), "t").unwrap_err(),
+            SharePageError::Credentials
+        );
+        for bad in [
+            "ftp://example.test/a",
+            "file:///C:/Users/me/secret.txt",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+        ] {
+            assert_eq!(
+                share_page_target(&url(bad), "t").unwrap_err(),
+                SharePageError::NotShareable,
+                "必须拒 {bad}"
+            );
+        }
+        let mut long = String::from("https://example.test/");
+        long.push_str(&"a".repeat(share_protocol::MAX_URL_CHARS + 10));
+        assert_eq!(
+            share_page_target(&url(&long), "t").unwrap_err(),
+            SharePageError::TooLong
+        );
+    }
+
+    #[test]
+    fn share_page_title_is_real_trimmed_and_bounded() {
+        let long = format!("{}\n{}", "标题".repeat(200), "尾");
+        let target = share_page_target(&url("https://example.test/"), &long).unwrap();
+        assert!(target.title.chars().count() <= share_protocol::MAX_TITLE_CHARS);
+        assert!(!target.title.contains('\n'));
+        assert!(target.title.ends_with('…'));
+        // 真实标题保留（不是只拿域名充数）。
+        let target = share_page_target(&url("https://example.test/"), "真正的页面标题").unwrap();
+        assert_eq!(target.title, "真正的页面标题");
+    }
+
+    #[test]
+    fn toolbar_menu_labels_and_share_wiring_do_not_expand_ipc() {
+        for (zh, en) in [
+            (
+                link_domain_label(true, "example.test"),
+                link_domain_label(false, "example.test"),
+            ),
+            (
+                link_more_label(true).to_string(),
+                link_more_label(false).to_string(),
+            ),
+        ] {
+            assert!(!zh.trim().is_empty() && !en.trim().is_empty());
+            assert_ne!(zh, en, "工具栏文案必须中英对称：{zh}");
+        }
+        assert!(link_domain_label(true, "example.test").contains("example.test"));
+        assert!(link_domain_label(false, "example.test").contains("example.test"));
+        assert_eq!(link_domain_label(true, ""), "当前域名：—");
+        assert_eq!(link_domain_label(false, ""), "Current site: —");
+
+        let module = include_str!("external_link_window.rs");
+        let prod = &module[..module.find("mod tests {").unwrap_or(module.len())];
+        for anchor in [
+            "LINK_TOOL_BACK_ID",
+            "LINK_TOOL_FORWARD_ID",
+            "LINK_TOOL_RELOAD_ID",
+            "LINK_TOOL_DOMAIN_ID",
+            "LINK_TOOL_SHARE_ID",
+            "link_more_label",
+            "link_domain_label",
+            "share_page_from_window",
+            "share_page_target",
+            "window.navigation",
+            "document.title",
+            "history.length > 1",
+            ".strip_prefix(\"tool-\")",
+        ] {
+            assert!(prod.contains(anchor), "外链工具栏/分享缺少 {anchor}");
+        }
+        // 分享只交给既有 06 确认流程（route_deep_link → share queue → SharePanel），
+        // 宿主侧不直接发消息、也不把任意网页接进命令面。
+        let share_start = prod.find("fn share_page_from_window").unwrap();
+        let share_end = prod.find("pub fn build_menu").unwrap();
+        let share_fn = &prod[share_start..share_end];
+        assert!(share_fn.contains("route_deep_link"));
+        for forbidden in ["send_group", "sendMessage", "invoke(", "__TAURI"] {
+            assert!(
+                !share_fn.contains(forbidden),
+                "分享函数不得出现 {forbidden}"
+            );
+        }
+        // 反例自证：把直接发送/调用 IPC 塞回分享函数，上面的扫描必须能抓到。
+        assert!(format!("{share_fn}\ninvoke(\"send_group_todo\")").contains("invoke("));
+    }
+
+    /// 构造 `eval_with_callback` 的两种真实回包形态：
+    /// - `direct`：JS 直接返回对象时 wry 的编码结果（一次 JSON 编码）；
+    /// - `stringified`：旧脚本 `JSON.stringify(obj)` 被 wry 再编码一次的结果（二次编码）。
+    fn callback_object_forms(fields: serde_json::Value) -> (String, String) {
+        let direct = fields.to_string();
+        let stringified = serde_json::to_string(&direct).expect("二次编码必须可构造");
+        (direct, stringified)
+    }
+
+    #[test]
+    fn refresh_link_chrome_accepts_direct_object_and_double_encoded_string() {
+        for (back, forward) in [(true, false), (false, true), (true, true), (false, false)] {
+            let payload = serde_json::json!({
+                "hasNav": true,
+                "back": back,
+                "forward": forward,
+            });
+            let (direct, double_encoded) = callback_object_forms(payload);
+            let expected = LinkHistoryState {
+                can_back: back,
+                can_forward: forward,
+            };
+            assert_eq!(
+                parse_link_history_state(&direct),
+                Some(expected),
+                "直接对象回包必须被解析：{direct}"
+            );
+            assert_eq!(
+                parse_link_history_state(&double_encoded),
+                Some(expected),
+                "二次编码字符串回包必须被解析（修复前这里返回 None）：{double_encoded}"
+            );
+        }
+        // `hasNav` 缺失不影响读取 back/forward。
+        let (direct, double_encoded) =
+            callback_object_forms(serde_json::json!({"back": true, "forward": false}));
+        let expected = LinkHistoryState {
+            can_back: true,
+            can_forward: false,
+        };
+        assert_eq!(parse_link_history_state(&direct), Some(expected));
+        assert_eq!(parse_link_history_state(&double_encoded), Some(expected));
+    }
+
+    #[test]
+    fn refresh_link_chrome_rejects_malformed_payloads_and_defaults_missing_fields() {
+        for malformed in [
+            "",
+            "not json",
+            "{\"back\":true",
+            "null",
+            "true",
+            "\"true\"",
+            "[1,2]",
+        ] {
+            assert_eq!(
+                parse_link_history_state(malformed),
+                None,
+                "非法/非对象回包不得当成历史状态：{malformed}"
+            );
+        }
+        // 二次编码的畸形内容同样不通过。
+        for malformed in ["not json", "{\"back\":true", "[1,2]"] {
+            let encoded = serde_json::to_string(malformed).unwrap();
+            assert_eq!(
+                parse_link_history_state(&encoded),
+                None,
+                "二次编码后仍非法：{encoded}"
+            );
+        }
+        // 对象缺字段：后退缺省不可用（false），前进缺省可用（true），沿用原保守兜底。
+        let (direct, double_encoded) = callback_object_forms(serde_json::json!({}));
+        let expected = LinkHistoryState {
+            can_back: false,
+            can_forward: true,
+        };
+        assert_eq!(parse_link_history_state(&direct), Some(expected));
+        assert_eq!(parse_link_history_state(&double_encoded), Some(expected));
+
+        let (direct, double_encoded) = callback_object_forms(serde_json::json!({"back": true}));
+        let expected = LinkHistoryState {
+            can_back: true,
+            can_forward: true,
+        };
+        assert_eq!(parse_link_history_state(&direct), Some(expected));
+        assert_eq!(parse_link_history_state(&double_encoded), Some(expected));
+
+        let (direct, double_encoded) = callback_object_forms(serde_json::json!({"forward": false}));
+        let expected = LinkHistoryState {
+            can_back: false,
+            can_forward: false,
+        };
+        assert_eq!(parse_link_history_state(&direct), Some(expected));
+        assert_eq!(parse_link_history_state(&double_encoded), Some(expected));
+
+        // 字段类型不对也不能“看起来像 true”：只有真正的布尔值才算探测结果。
+        let (direct, double_encoded) =
+            callback_object_forms(serde_json::json!({"back": "true", "forward": 1}));
+        let expected = LinkHistoryState {
+            can_back: false,
+            can_forward: true,
+        };
+        assert_eq!(parse_link_history_state(&direct), Some(expected));
+        assert_eq!(parse_link_history_state(&double_encoded), Some(expected));
+    }
+
+    #[test]
+    fn share_title_reads_direct_object_and_double_encoded_string() {
+        for title in [
+            "真正的页面标题",
+            "Quarterly report",
+            "A \"quoted\" title\nline 2",
+            "季度 📄 报告",
+        ] {
+            let (direct, double_encoded) =
+                callback_object_forms(serde_json::json!({ "title": title }));
+            assert_eq!(
+                parse_link_title(&direct),
+                title,
+                "直接对象回包必须读出标题：{direct}"
+            );
+            assert_eq!(
+                parse_link_title(&double_encoded),
+                title,
+                "二次编码字符串回包必须读出标题（修复前这里丢标题）：{double_encoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn share_title_falls_back_to_empty_for_invalid_or_missing_fields() {
+        for malformed in ["", "not json", "{\"title\":\"x\"", "null", "true", "[1,2]"] {
+            assert_eq!(
+                parse_link_title(malformed),
+                "",
+                "非法回包回退空串：{malformed}"
+            );
+        }
+        for malformed in ["not json", "{\"title\":\"x\"", "[1,2]"] {
+            let encoded = serde_json::to_string(malformed).unwrap();
+            assert_eq!(
+                parse_link_title(&encoded),
+                "",
+                "二次编码的非法回包回退空串：{encoded}"
+            );
+        }
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!({"title": ""}),
+            serde_json::json!({"title": 123}),
+            serde_json::json!({"title": null}),
+            serde_json::json!({"headline": "wrong field"}),
+        ] {
+            let (direct, double_encoded) = callback_object_forms(payload);
+            assert_eq!(
+                parse_link_title(&direct),
+                "",
+                "缺字段/非字符串标题回退空串：{direct}"
+            );
+            assert_eq!(
+                parse_link_title(&double_encoded),
+                "",
+                "二次编码后仍回退空串：{double_encoded}"
+            );
+        }
+        // 正常字符串标题里的 JSON 转义字符不能丢。
+        let title = "Line1\nLine2\t\"quoted\" \\ slash";
+        let (direct, double_encoded) = callback_object_forms(serde_json::json!({ "title": title }));
+        assert_eq!(parse_link_title(&direct), title);
+        assert_eq!(parse_link_title(&double_encoded), title);
+    }
+
+    #[test]
+    fn link_callback_scripts_return_objects_and_copy_address_keeps_true_contract() {
+        // 脚本直接返回对象，由 eval_with_callback 做唯一一次 JSON 编码；
+        // 一旦有人把 JSON.stringify 加回来，就会重现二次编码缺陷。
+        for script in [LINK_CHROME_SCRIPT, LINK_SHARE_TITLE_SCRIPT] {
+            assert!(
+                !script.contains("JSON.stringify"),
+                "脚本不得自行 JSON.stringify（会被 eval_with_callback 二次编码）：{script}"
+            );
+        }
+        assert!(LINK_CHROME_SCRIPT.contains("window.navigation"));
+        assert!(LINK_CHROME_SCRIPT.contains("history.length > 1"));
+        assert!(LINK_CHROME_SCRIPT.contains("return {"));
+        assert!(LINK_CHROME_SCRIPT.contains("back:"));
+        assert!(LINK_CHROME_SCRIPT.contains("forward:"));
+        assert!(LINK_SHARE_TITLE_SCRIPT.contains("document.title"));
+        assert!(LINK_SHARE_TITLE_SCRIPT.contains("title:"));
+        assert!(
+            LINK_SHARE_TITLE_SCRIPT.trim_start().starts_with("({"),
+            "标题脚本必须用括号包住对象字面量，否则会被当成语句块"
+        );
+
+        // 复制地址保持布尔返回值契约：wry 把 `true` 编码成回调原文 `"true"`，
+        // 不能被这次统一的对象解析改动带走。
+        let module = include_str!("external_link_window.rs");
+        let prod = &module[..module.find("mod tests {").unwrap_or(module.len())];
+        let copy_start = prod.find("LINK_MENU_COPY_ADDRESS => {").unwrap();
+        let copy_end = prod.find("LINK_MENU_OPEN_BROWSER => {").unwrap();
+        assert!(
+            copy_start < copy_end,
+            "复制地址分支必须位于系统浏览器分支之前"
+        );
+        let copy_branch = &prod[copy_start..copy_end];
+        assert!(copy_branch.contains("return ok;"));
+        assert!(
+            copy_branch.contains("result.trim() != \"true\""),
+            "复制地址回调原文必须按布尔 \"true\" 判定成功"
+        );
+        assert!(
+            !copy_branch.contains("parse_link_"),
+            "复制地址的 \"true\" 契约不得改走对象解析"
+        );
     }
 }

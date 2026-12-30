@@ -193,6 +193,10 @@ pub async fn recall_group_message(
         db::apply_recall(&dbc, &conv_id, &target, &s.device_id, seq)
             .map_err(|e| format!("撤回写入本机数据库失败（未生效，可重试）：{e}"))?;
     }
+    {
+        let s2 = s.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::commands::collect_retired_files(&s2)).await;
+    }
     let _ = s.app.emit("message-recalled", &target);
     Ok(())
 }

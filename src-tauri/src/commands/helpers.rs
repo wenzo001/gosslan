@@ -1,13 +1,164 @@
 // 职责边界：
 // - 辅助工具：clipboard、媒体 present、文件预览路径解析
+// - 所有"另存"写盘：排他创建、重名编号、失败清理的统一入口
 // ---------------- 辅助 ----------------
+
+/// 另存重名时最多尝试的编号：`文件名 (1)` … `文件名 (10000)`。
+const SAVE_UNIQUE_ATTEMPTS: u32 = 10_000;
+
+/// 另存目的地的基础文件名收口：只改 basename，不动用户选的目录。
+///
+/// 平台非法字符（Windows `< > : " / \ | ? *`、保留设备名、结尾点/空格）按
+/// [`crate::private_fs::rewrite_for_local_platform`] 的唯一规则改写；非 UTF-8 文件名（Unix）
+/// 原样放行。目的地是用户在原生保存对话框里选的完整路径，路径穿越不在这一层判断。
+fn sanitize_save_destination(destination: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let Some(name) = destination.file_name() else {
+        return Err("另存目的地缺少文件名".to_string());
+    };
+    let Some(name_str) = name.to_str() else {
+        return Ok(destination.to_path_buf());
+    };
+    let safe = crate::private_fs::rewrite_for_local_platform(name_str)
+        .ok_or_else(|| "另存目的地文件名不可用".to_string())?;
+    if safe == name_str {
+        Ok(destination.to_path_buf())
+    } else {
+        Ok(destination.with_file_name(safe))
+    }
+}
+
+/// 第 `index` 个候选名：原名，或把 ` (n)` 插在**最后一个扩展名之前**。
+/// `报价.v2.xlsx` → `报价.v2 (1).xlsx`；`README` → `README (1)`（与 `unique_path` 同规则）。
+fn unique_save_candidate(
+    destination: &std::path::Path,
+    index: u32,
+) -> Result<std::path::PathBuf, String> {
+    if index == 0 {
+        return Ok(destination.to_path_buf());
+    }
+    let Some(file_name) = destination.file_name() else {
+        return Err("另存目的地缺少文件名".to_string());
+    };
+    let name_path = std::path::Path::new(file_name);
+    let mut name = name_path
+        .file_stem()
+        .ok_or_else(|| "另存目的地文件名不可用".to_string())?
+        .to_os_string();
+    name.push(format!(" ({index})"));
+    if let Some(ext) = name_path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    Ok(destination.with_file_name(name))
+}
+
+/// 暂存文件清理：只有成功发布（硬链接 / 排他复制）后才离开作用域，无论成功失败都删暂存，
+/// 崩溃最多留下一个 `.gosslan-save-*.tmp`，不会在最终文件名上留下半截文件。
+struct StagedSaveCleanup {
+    path: std::path::PathBuf,
+}
+
+impl Drop for StagedSaveCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// 把已经写完整并 fsync 的暂存文件发布到首个不存在的候选名（**永不覆盖**）。
+///
+/// 首选 `hard_link`：目标存在时原子失败 ⇒ 并发保存同一目的地时各自拿到不同编号；
+/// 不支持硬链接的卷（FAT/exFAT、部分 Android FUSE）退回 `create_new` 排他创建再复制。
+fn publish_staged_unique(
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    use std::io::ErrorKind;
+    let mut link_supported = true;
+    for index in 0..=SAVE_UNIQUE_ATTEMPTS {
+        let target = unique_save_candidate(destination, index)?;
+        // 同名的是文件夹不是文件：不把它当成"重名文件"绕过，也不在它旁边造同名副本。
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+            return Err("另存目的地是一个文件夹".to_string());
+        }
+        if link_supported {
+            match std::fs::hard_link(staged, &target) {
+                Ok(()) => return Ok(target),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => link_supported = false,
+            }
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut output) => {
+                let copied = std::fs::File::open(staged)
+                    .and_then(|mut input| std::io::copy(&mut input, &mut output))
+                    .and_then(|_| output.sync_all());
+                drop(output);
+                if let Err(e) = copied {
+                    let _ = std::fs::remove_file(&target);
+                    return Err(format!("写入另存文件失败：{e}"));
+                }
+                return Ok(target);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建另存文件失败：{e}")),
+        }
+    }
+    Err("同名文件过多，无法另存".to_string())
+}
+
+/// 通用的排他另存：先写完整暂存文件（成功后 fsync），再发布到不存在的候选名。
+/// 读 `input` 失败 / 磁盘满 / 权限不足都不会在最终文件名上留下空文件或半截文件。
+fn write_new_unique<R: std::io::Read>(
+    mut input: R,
+    destination: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let destination = sanitize_save_destination(destination)?;
+    let staged_path = destination.with_file_name(format!(
+        ".gosslan-save-{}.tmp",
+        Uuid::new_v4()
+    ));
+    let mut staged = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged_path)
+        .map_err(|e| format!("创建另存暂存文件失败：{e}"))?;
+    let _cleanup = StagedSaveCleanup {
+        path: staged_path.clone(),
+    };
+    let written = std::io::copy(&mut input, &mut staged).and_then(|_| staged.sync_all());
+    drop(staged);
+    written.map_err(|e| format!("写入另存文件失败：{e}"))?;
+    publish_staged_unique(&staged_path, &destination)
+}
+
+/// 从已有文件另存（copy_file / save_media_as / 打开副本 / 发送 staging 共用）。
+///
+/// 先只读打开源文件再碰目的地：源不存在 / 不可读 / 不是普通文件时，连空文件都不会创建。
+fn copy_file_unique(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let input = std::fs::File::open(source).map_err(|e| format!("打开另存源文件失败：{e}"))?;
+    let meta = input
+        .metadata()
+        .map_err(|e| format!("读取另存源文件信息失败：{e}"))?;
+    if !meta.is_file() {
+        return Err("只能另存普通文件".to_string());
+    }
+    write_new_unique(input, destination)
+}
 
 /// 将文件从 source 复制到 destination（用于"另存为"下载功能）。
 ///
 /// `msg_id`：这条文件消息的 id。给了就必须满足「路径归这条消息」（SEC-01 的同一份判据，
 /// 见 `commands/files.rs::owned_payload_rejection`）—— 消息内容里的 `path` 由**对端**写，
 /// 不判就会变成"对端指定、本机复制任意文件"。不给只出现在用户自己挑文件的入口
-/// （文件对话框里的选择是用户本人的授权）。
+/// （收藏副本 / 托管媒体 / 外链导出产物）—— 不给时也只放行托管范围内的可信来源，
+/// 不把"没有 msg_id"变成任意本机文件都能被另存出去的旁路。
 #[tauri::command(async)]
 pub async fn copy_file(
     state: State<'_, Arc<AppState>>,
@@ -16,8 +167,8 @@ pub async fn copy_file(
     msg_id: Option<String>,
 ) -> Result<(), String> {
     let s = state.inner();
+    let requested = std::fs::canonicalize(&source).map_err(|e| e.to_string())?;
     if let Some(msg_id) = msg_id.as_deref() {
-        let requested = std::fs::canonicalize(&source).map_err(|e| e.to_string())?;
         if let Some(code) = owned_payload_rejection(s, msg_id, &requested) {
             s.logger.warn(
                 "file",
@@ -28,6 +179,15 @@ pub async fn copy_file(
                 "这个文件不属于这条消息，已拒绝保存",
             ));
         }
+    } else if !ownerless_copy_source_allowed(s, &requested) {
+        s.logger.warn(
+            "file",
+            format!("code=OPEN_PATH_UNBOUND 拒绝无归属另存为 source={source}"),
+        );
+        return Err(crate::error_codes::coded(
+            crate::error_codes::FILE_NOT_OWNED_BY_MESSAGE,
+            "这个文件不属于这条消息，已拒绝保存",
+        ));
     }
     // Android 的「另存为」对话框返回的是 content:// URI，std::fs::copy 写不了，
     // 必须经 ContentResolver（见 android_open::save_path / OpenWith.saveWith）。
@@ -45,7 +205,7 @@ pub async fn copy_file(
     let copied = {
         let s = source.clone();
         let d = destination.clone();
-        tokio::task::spawn_blocking(move || std::fs::copy(&s, &d).map_err(|e| e.to_string()))
+        tokio::task::spawn_blocking(move || copy_file_unique(s.as_ref(), d.as_ref()))
             .await
             .unwrap_or_else(|e| Err(format!("另存复制任务被线程池中断: {e}")))
     };
@@ -53,16 +213,54 @@ pub async fn copy_file(
     Ok(())
 }
 
+/// 无 `msg_id` 的另存来源白名单：只接受本应用托管范围内的文件（sent / favorites /
+/// 当前与历史接收目录）以及外链导出产物，不把"没有 msg_id"变成任意本机文件都能被
+/// 另存出去的旁路。收藏页没有消息归属（来源消息可能已撤回/删除）；Android 的
+/// `openLocalFile` 把"打开"落到保存对话框时也不带 msg_id（接收文件仍在 downloads 内）。
+fn ownerless_copy_source_allowed(s: &AppState, requested: &std::path::Path) -> bool {
+    if let Ok(exports) = std::fs::canonicalize(s.cache_dir.join("exports")) {
+        if is_export_artifact_path(&exports, requested) {
+            return true;
+        }
+    }
+    let downloads = s
+        .downloads_dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let history = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::user_dirs::parse_history(db::get_setting(
+            &dbc,
+            crate::user_dirs::RECEIVE_HISTORY_KEY,
+        ))
+    };
+    let mut roots = vec![s.sent_dir.clone(), s.favorites_dir.clone(), downloads];
+    roots.extend(history.into_iter().map(std::path::PathBuf::from));
+    roots
+        .iter()
+        .any(|dir| std::fs::canonicalize(dir).is_ok_and(|root| requested.starts_with(&root)))
+}
+
 /// 把文件本体写入系统剪贴板（Windows CF_HDROP）。
 /// 之后既可在资源管理器 / 桌面 Ctrl+V 粘贴出文件，也可粘贴回聊天框直接发送（微信式）。
 #[tauri::command(async)]
-pub async fn copy_file_to_clipboard(path: String) -> Result<(), String> {
+pub async fn copy_file_to_clipboard(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    let s = state.inner().clone();
     // 剪贴板是**系统级独占资源**：别的程序正开着它时这里会等（Windows 还带 10 次重试）⇒ 必须在阻塞池。
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
             use clipboard_win::Setter;
-            if !std::path::Path::new(&path).is_file() {
+            // 硬链接共享的托管文件（sent / favorites / downloads 及历史接收目录）不能把
+            // 共享 inode 的路径直接交给剪贴板里的外部程序：先落一份独立副本，
+            // 粘贴/外部编辑都不会改到聊天原件。
+            let visible = clipboard_view_path(&s, &path)?;
+            let visible = visible.to_string_lossy().into_owned();
+            if !std::path::Path::new(&visible).is_file() {
                 return Err(crate::error_codes::coded(
                     crate::error_codes::FILE_NOT_FOUND,
                     format!("文件不存在或不可访问：{path}"),
@@ -71,12 +269,12 @@ pub async fn copy_file_to_clipboard(path: String) -> Result<(), String> {
             let _clip = clipboard_win::Clipboard::new_attempts(10)
                 .map_err(|e| format!("无法访问系统剪贴板：{e}"))?;
             clipboard_win::formats::FileList
-                .write_clipboard(&[path.as_str()])
+                .write_clipboard(&[visible.as_str()])
                 .map_err(|e| format!("复制文件到剪贴板失败：{e}"))
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = path;
+            let _ = (&s, &path);
             Err("当前平台暂不支持复制文件到剪贴板".into())
         }
     })
@@ -352,7 +550,11 @@ fn save_data_file_blocking(base64_data: String, destination: String) -> Result<(
             return crate::android_open::save_bytes(&bytes, &destination);
         }
     }
-    std::fs::write(&destination, bytes).map_err(|e| e.to_string())?;
+    // 与文件另存同一个排他写入口：不覆盖同名、重名自动编号、失败不留半截/空文件。
+    write_new_unique(
+        std::io::Cursor::new(bytes.as_slice()),
+        std::path::Path::new(&destination),
+    )?;
     Ok(())
 }
 
@@ -408,6 +610,20 @@ pub async fn save_media_as(
             "缺少图片来源",
         ));
     };
+    // 图片另存同样是"对端可控路径"出口：给了 msg_id 就必须回绑同一条消息的台账，
+    // 与打开/保存文件/转发共用 `owned_payload_rejection` 那一份判据。
+    if let Some(id) = msg_id.as_deref() {
+        if let Some(code) = owned_payload_rejection(s, id, &source) {
+            s.logger.warn(
+                "file",
+                format!("code={code} 拒绝另存媒体 source={} msg={id}", source.display()),
+            );
+            return Err(crate::error_codes::coded(
+                crate::error_codes::FILE_NOT_OWNED_BY_MESSAGE,
+                "这个文件不属于这条消息，已拒绝保存",
+            ));
+        }
+    }
 
     #[cfg(target_os = "android")]
     {
@@ -416,10 +632,10 @@ pub async fn save_media_as(
         }
     }
     let (src, dst) = (source, destination);
-    tokio::task::spawn_blocking(move || std::fs::copy(&src, &dst).map_err(|e| e.to_string()))
+    tokio::task::spawn_blocking(move || copy_file_unique(&src, std::path::Path::new(&dst)))
         .await
-        .unwrap_or_else(|e| Err(format!("另存任务被线程池中断: {e}")))?;
-    Ok(())
+        .unwrap_or_else(|e| Err(format!("另存任务被线程池中断: {e}")))
+        .map(|_| ())
 }
 
 /// 解析 `msg_id` 指向的本地媒体文件的结果。

@@ -1,13 +1,39 @@
 import { isDialogCancelled, saveDestinationOf } from "./saveDestination.ts";
 import { MAX_PASTED_IMAGE_BYTES } from "./imageBytes.ts";
+import { sanitizeDisplayName } from "./fileMeta.ts";
 
 /** 另存图片的两种终态；取消不是错误，不抛。 */
 export type SaveImageOutcome = "saved" | "cancelled";
+
+/**
+ * 图片另存的默认文件名：优先消息/收藏里的原展示名（清洗路径与不可见字符，保留扩展名），
+ * 缺失时退回「图片-时间戳.png」。系统非法字符（Windows `< > : " / \ | ? *`）与保留设备名
+ * 在这里先替换，避免原生保存框拿到一个本机根本建不出的默认路径。
+ */
+export function defaultImageSaveName(
+  rawName: string | undefined,
+  fallbackPrefix: string,
+  now: number = Date.now(),
+): string {
+  const cleaned = sanitizeDisplayName(rawName ?? "");
+  if (!cleaned) return `${fallbackPrefix}-${now}.png`;
+  const safe = cleaned
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+    .replace(/[. ]+$/g, "")
+    .trim();
+  if (!safe || safe === "." || safe === "..") return `${fallbackPrefix}-${now}.png`;
+  const ext = /\.[^.]{1,24}$/.test(safe) ? safe.slice(safe.lastIndexOf(".")) : "";
+  const stem = ext ? safe.slice(0, -ext.length) : safe;
+  const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem);
+  return `${reserved ? `_${stem}` : stem}${ext}`;
+}
 
 /** 图片在本机的来源：聊天消息（msg_id）或 content store（cid）。 */
 export interface ImageSource {
   msgId?: string;
   cid?: string;
+  /** 展示名（原文件名）；图片另存对话框的默认名取它，而不是时间戳/UUID。 */
+  name?: string;
 }
 
 export interface SaveImageDeps {
@@ -44,7 +70,7 @@ export async function saveImageWith(
   }
   const destination = saveDestinationOf(picked);
   if (!destination) return "cancelled";
-  if (source && deps.saveMedia) {
+  if (source && (source.msgId || source.cid) && deps.saveMedia) {
     try {
       await deps.saveMedia(source, destination);
       return "saved";

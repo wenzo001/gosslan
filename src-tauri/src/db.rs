@@ -19,7 +19,7 @@ use crate::state::{
 /// 建表 / 建索引不需要 step：`init()` 在版本分支**之前**跑 `execute_batch(SCHEMA)`，
 /// 而 SCHEMA 全是 `IF NOT EXISTS` ⇒ 新老库每次启动都会被补齐。
 /// 同一条索引同时写在 SCHEMA 与 MIGRATIONS 里 = 两个家（历史上有过，v8→v9 起收敛）。
-pub const DB_VERSION: u32 = 20;
+pub const DB_VERSION: u32 = 21;
 
 /// 迁移 step：(from_version, to_version, 迁移闭包)。
 struct Migration {
@@ -860,6 +860,59 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    // v20 → v21：个人记录需要把「收藏 / 笔记 / 发给自己」分清楚。
+    //
+    // 上一轮实现只用 favorites.conv_id 猜来源，无法表达「一条自聊消息既属于发给自己，
+    // 又被用户主动收藏」。`origin` 记来源域，`favorited` 记是否进入收藏分类；取消收藏
+    // 只清后者，自聊归属仍在。老库里的自聊收藏在 v0.3 之前只可能是用户主动收藏，因此
+    // 保留 favorited=1；笔记是上一轮新增的独立条目，归入笔记且不算收藏。
+    Migration {
+        from: 20,
+        to: 21,
+        description: "favorites 增加 origin/favorited（区分收藏、笔记与自发自收）",
+        run: |conn| {
+            ensure_column(
+                conn,
+                "favorites",
+                "origin",
+                "ALTER TABLE favorites ADD COLUMN origin TEXT NOT NULL DEFAULT 'favorite'",
+            )?;
+            ensure_column(
+                conn,
+                "favorites",
+                "favorited",
+                "ALTER TABLE favorites ADD COLUMN favorited INTEGER NOT NULL DEFAULT 1",
+            )?;
+            // 迁移测试会直接喂只有部分早期表的库（不是每次启动都先跑 SCHEMA）：
+            // 表不在时这一步就是无事可做，不能因为 UPDATE 撞 no such table 拦住启动。
+            let has_favorites: bool = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='favorites'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? > 0;
+            if has_favorites {
+                conn.execute(
+                    "UPDATE favorites SET origin='note', favorited=0
+                      WHERE conv_id='' AND id=msg_id",
+                    [],
+                )?;
+                let has_settings: bool = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='settings'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )? > 0;
+                if has_settings {
+                    conn.execute(
+                        "UPDATE favorites SET origin='self'
+                          WHERE conv_id=sender_id
+                            AND conv_id=(SELECT value FROM settings WHERE key='device_id')",
+                        [],
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    },
 ];
 
 /// 建表脚本 —— 表结构的**唯一真源**（另有一张 `content` 表由
@@ -1167,6 +1220,73 @@ CREATE INDEX IF NOT EXISTS idx_pending_group_reads_peer ON pending_group_reads(p
 -- 收藏专用目录（`media_path`），副本路径已改写进 `content.path`。
 --
 -- UNIQUE(msg_id)：同一条消息重复收藏是幂等的（INSERT OR IGNORE），不会攒出两条。
+-- Only paths written by the managed-copy pipeline are eligible for reclamation.
+CREATE TABLE IF NOT EXISTS managed_copies (
+    path TEXT PRIMARY KEY,
+    digest TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    retired INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS managed_digest ON managed_copies(digest,bytes);
+-- 引用检查按消息正文里的 path 走表达式索引，避免 5 万条消息 × 200 个附件反复全表扫
+-- （P1-09）。谓词/表达式必须与查询逐字一致，SQLite 才会选中这条部分索引。
+CREATE INDEX IF NOT EXISTS idx_messages_media_path ON messages(
+    CASE WHEN json_valid(content) THEN json_extract(content,'$.path') END
+);
+CREATE INDEX IF NOT EXISTS idx_file_outbox_local_path ON file_outbox(local_path);
+CREATE INDEX IF NOT EXISTS idx_file_transfers_path ON file_transfers(path);
+CREATE TRIGGER IF NOT EXISTS retire_message_file AFTER DELETE ON messages
+WHEN OLD.kind IN ('image','file') AND json_valid(OLD.content)
+BEGIN
+    UPDATE managed_copies SET retired=1 WHERE path=json_extract(OLD.content,'$.path');
+END;
+CREATE TRIGGER IF NOT EXISTS retire_recalled_file AFTER UPDATE OF kind ON messages
+WHEN NEW.kind='recalled' AND OLD.kind IN ('image','file') AND json_valid(OLD.content)
+BEGIN
+    UPDATE managed_copies SET retired=1 WHERE path=json_extract(OLD.content,'$.path');
+END;
+
+CREATE TABLE IF NOT EXISTS history_cleanup (
+    conv_id TEXT PRIMARY KEY,
+    through_id INTEGER NOT NULL,
+    boundary INTEGER NOT NULL
+);
+-- 本次清理任务冻结的候选附件路径：回收结果只按这份清单统计，不混入其他会话的
+-- retired 行；任务未完成时保留，重启后据此继续核账与回收（P0-03）。
+CREATE TABLE IF NOT EXISTS history_cleanup_files (
+    conv_id TEXT NOT NULL,
+    through_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    PRIMARY KEY (conv_id, through_id, path)
+);
+-- 受管文件的文件身份（卷序列号+文件索引 / dev+ino）。删除前必须与登记一致，
+-- 防止同名新文件在旧路径上被误删；旧数据没有记录时按摘要/大小核验后回填。
+CREATE TABLE IF NOT EXISTS managed_reclaim (
+    path TEXT PRIMARY KEY,
+    file_identity TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+-- 可恢复隔离日志：先把文件移入隔离区，再复核引用并物理删除；中途崩溃/删除失败时
+-- 这一行保留，重启后据此补完或按新增引用还原。
+CREATE TABLE IF NOT EXISTS reclaim_quarantine (
+    path TEXT PRIMARY KEY,
+    quarantine_path TEXT NOT NULL,
+    file_identity TEXT NOT NULL DEFAULT '',
+    digest TEXT NOT NULL,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'moving',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS personal_records (
+    msg_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    edited_at INTEGER NOT NULL,
+    removed INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS favorites (
     id           TEXT PRIMARY KEY,              -- uuid：删除/预览都按它定位
     msg_id       TEXT NOT NULL,
@@ -1177,10 +1297,34 @@ CREATE TABLE IF NOT EXISTS favorites (
     ts           INTEGER NOT NULL,              -- 原消息时间
     favorited_at INTEGER NOT NULL,              -- 收藏时间（列表排序键）
     media_path   TEXT,                          -- 收藏副本绝对路径（仅 image/file）
-    media_size   INTEGER NOT NULL DEFAULT 0
+    media_size   INTEGER NOT NULL DEFAULT 0,
+    -- 来源域（v20→v21）：favorite=聊天收藏，note=独立笔记，self=发给自己。
+    -- 与 favorited 分开：自聊消息被主动收藏后 origin 仍是 self，同时进入两个分类。
+    origin       TEXT NOT NULL DEFAULT 'favorite',
+    favorited    INTEGER NOT NULL DEFAULT 1
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_favorites_msg  ON favorites(msg_id);
 CREATE INDEX        IF NOT EXISTS idx_favorites_time ON favorites(favorited_at DESC);
+CREATE INDEX        IF NOT EXISTS idx_favorites_media_path ON favorites(media_path);
+-- 收藏里的“间接附件”（合并转发条目、任务卡图片等按 cid 取字节的内容）在收藏成功时
+-- 独立复制进收藏目录，记录在此表。读取时优先内容台账；原消息/内容台账清理后仍可按
+-- cid 从这里的收藏副本读出。favorite_id 随收藏删除一并清理。
+CREATE TABLE IF NOT EXISTS favorite_content_refs (
+    favorite_id TEXT NOT NULL,
+    cid         TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    size        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (favorite_id, cid)
+);
+CREATE INDEX IF NOT EXISTS idx_favorite_content_cid ON favorite_content_refs(cid);
+CREATE INDEX IF NOT EXISTS idx_favorite_content_path ON favorite_content_refs(path);
+-- 收藏记录被显式删除时，它持有的受管副本才进入可回收流程。取消自聊收藏只是把
+-- favorited 置 0，不删除 favorites 行，因此不会触发这条触发器。
+CREATE TRIGGER IF NOT EXISTS retire_favorite_file AFTER DELETE ON favorites
+WHEN OLD.media_path IS NOT NULL
+BEGIN
+    UPDATE managed_copies SET retired=1 WHERE path=OLD.media_path;
+END;
 
 CREATE TABLE IF NOT EXISTS custom_stickers (
     id            TEXT PRIMARY KEY,
@@ -1198,6 +1342,8 @@ CREATE TABLE IF NOT EXISTS custom_stickers (
     original_path TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_custom_stickers_sort ON custom_stickers(sort_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_custom_stickers_path ON custom_stickers(path);
+CREATE INDEX IF NOT EXISTS idx_custom_stickers_original_path ON custom_stickers(original_path);
 
 -- 群任务标签（2026-11-05）：当前关联 + 历史候选池。
 --

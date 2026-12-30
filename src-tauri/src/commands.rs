@@ -149,6 +149,7 @@ include!("commands/helpers.rs");
 
 // ---- favorites.rs ----
 include!("commands/favorites.rs");
+include!("commands/history_cleanup.rs");
 
 // ---- data_cleanup.rs：五类数据清理 ----
 include!("commands/data_cleanup.rs");

@@ -5,6 +5,7 @@ import { parseTodo } from "@/utils/todos";
 import { pinyinMatch } from "@/utils/pinyinMatch";
 import { parseFileMeta } from "@/utils/fileMeta";
 import { previewBody } from "@/utils/messages";
+import { recordOrigin, recordSearchCorpus, sourceLabelKey } from "@/utils/personalRecords";
 
 /**
  * 全局搜索的**作用域提供者注册表**（方案 §2.5）。
@@ -52,6 +53,13 @@ export interface GlobalSearchContext {
   /** device_id → 可显示名（群成员只有 id）。 */
   nicknameOf: (id: string) => string;
   favorites: FavoriteEntry[];
+  /**
+   * 可选：后端**全范围**个人记录搜索（SQL 覆盖原文、编辑稿标题/正文、文件名）。
+   *
+   * 分页后 `favorites` 只代表当前已加载的页，不能当作全量搜索源；提供这一项时
+   * `runGlobalSearchAsync` 会用它返回的命中替换同步 favorites 命中（失败/未提供则退回同步）。
+   */
+  searchFavorites?: (keyword: string) => Promise<FavoriteEntry[]>;
   /** 每个群的任务行（后端全表读，与任务看板同一个取数口）。 */
   groupTodoRows: TodoRowsByConv;
 }
@@ -155,32 +163,60 @@ const peopleProvider: GlobalSearchProvider = {
  * 与 `FavoritePanel` 的列表文案同一口径 —— 否则会出现"列表里写着『图片 3.2MB』、
  * 搜索却只认 JSON 里的 path"这种自相矛盾。
  */
+/**
+ * 把一批个人记录映射成收藏分区的命中。
+ *
+ * 提取成独立函数是 P1-08 的单一真源：同步回退（已加载页）与后端全范围搜索
+ * （`assumeMatched=true`，SQL 已经按同一语料筛过）共用标题/来源/动作口径，
+ * 避免“同步列表能搜到的标题格式”和“后端搜到的标题格式”分叉。
+ */
+export function favoriteHitsFromEntries(
+  ctx: GlobalSearchContext,
+  favorites: readonly FavoriteEntry[],
+  keyword: string,
+  options: { assumeMatched?: boolean; limit?: number } = {},
+): GlobalSearchHit[] {
+  const kw = normalize(keyword);
+  if (!kw) return [];
+  const limit = options.limit ?? 20;
+  const out: GlobalSearchHit[] = [];
+  for (const f of favorites) {
+    if (out.length >= limit) break;
+    // 文件名取收藏载荷 `content.name`（用户原始文件名）；`media_path` 是 `{收藏id}.{ext}` 副本路径，
+    // 拿它的 basename 当索引/标题既搜不到原名，又会把 `[文件]` 以外的 uuid 泄漏给用户（2026-12-18）。
+    const fileName =
+      f.kind === "file" || f.kind === "image" ? (parseFileMeta(f.content)?.name ?? "") : "";
+    const original = previewBody(f.kind, f.content, 0);
+    // 编辑稿标题/正文与原文快照同时入索引：改完标题/正文立刻能搜到，原文也仍可被搜到。
+    const body = f.edit?.title || f.edit?.body?.slice(0, 100) || original;
+    if (
+      !options.assumeMatched &&
+      !recordSearchCorpus(f, original, fileName).some((text) => contains(text, kw))
+    ) {
+      continue;
+    }
+    const origin = recordOrigin(f);
+    out.push({
+      scope: "favorites",
+      key: `fav:${f.id}`,
+      // 编辑稿标题优先于文件名；笔记没有附件名，直接落到编辑稿标题/正文。
+      title: f.edit?.title || fileName || body || t("favorite.untitled"),
+      sub: [t(sourceLabelKey(f)), origin === "note" ? "" : ctx.nicknameOf(f.sender_id)]
+        .filter(Boolean)
+        .join(" · ") || undefined,
+      action: { type: "favorite", favId: f.id },
+    });
+  }
+  return out;
+}
+
 const favoritesProvider: GlobalSearchProvider = {
   key: "favorites",
   labelKey: "search.favoritesSection",
   icon: "star",
   limit: 20,
   search(ctx, keyword) {
-    const kw = normalize(keyword);
-    if (!kw) return [];
-    const out: GlobalSearchHit[] = [];
-    for (const f of ctx.favorites) {
-      if (out.length >= this.limit) break;
-      // 文件名取收藏载荷 `content.name`（用户原始文件名）；`media_path` 是 `{收藏id}.{ext}` 副本路径，
-      // 拿它的 basename 当索引/标题既搜不到原名，又会把 `[文件]` 以外的 uuid 泄漏给用户（2026-12-18）。
-      const fileName =
-        f.kind === "file" || f.kind === "image" ? (parseFileMeta(f.content)?.name ?? "") : "";
-      const body = previewBody(f.kind, f.content, 0);
-      if (!contains(`${body} ${fileName}`, kw)) continue;
-      out.push({
-        scope: this.key,
-        key: `fav:${f.id}`,
-        title: fileName || body || t("favorite.untitled"),
-        sub: ctx.nicknameOf(f.sender_id) || undefined,
-        action: { type: "favorite", favId: f.id },
-      });
-    }
-    return out;
+    return favoriteHitsFromEntries(ctx, ctx.favorites, keyword, { limit: this.limit });
   },
 };
 
@@ -239,6 +275,31 @@ export function runGlobalSearch(ctx: GlobalSearchContext, keyword: string): Glob
   const out: GlobalSearchHit[] = [];
   for (const p of GLOBAL_SEARCH_PROVIDERS) out.push(...p.search(ctx, keyword));
   return out;
+}
+
+/**
+ * 全局搜索的异步版本（P1-08）：人员/任务仍走同步 provider；个人记录改由
+ * `ctx.searchFavorites` 做**全量**搜索（后端 SQL，覆盖原文/编辑稿/文件名），
+ * 不再受“前端只加载了前几页”限制。
+ *
+ * - 未提供 `searchFavorites` 或后端搜索失败 ⇒ 原样退回同步命中（已加载页），不假装没有结果；
+ * - 成功 ⇒ 用后端命中**替换**同步 favorites 命中（避免重复，也避免旧页结果混入）。
+ */
+export async function runGlobalSearchAsync(
+  ctx: GlobalSearchContext,
+  keyword: string,
+): Promise<GlobalSearchHit[]> {
+  const kw = normalize(keyword);
+  if (!kw) return [];
+  const local = runGlobalSearch(ctx, keyword);
+  if (!ctx.searchFavorites) return local;
+  try {
+    const entries = await ctx.searchFavorites(kw);
+    const remote = favoriteHitsFromEntries(ctx, entries, keyword, { assumeMatched: true, limit: 20 });
+    return [...local.filter((h) => h.scope !== "favorites"), ...remote];
+  } catch {
+    return local;
+  }
 }
 
 /** 取某个 scope 的命中（面板按分区渲染时用）。 */

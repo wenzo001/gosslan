@@ -2,8 +2,9 @@
 
 import { Channel, invoke as rawInvoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppSettings, BotCreatedView, BotPullOutcome, BotView,CacheInfo, CleanupReport, ContentAudience, ContentCancelResult, ContentTransfer, Conversation, DeviceAuthOutcome, DeviceAuthPrompt, DeviceInfo, DiscoveryDiag, ExportSummary, ExternalLink, ExternalLinkImportPreview, ExternalLinkImportResult, FavoriteEntry, FileDoneInfo, FileFailedInfo, FileProgress, FileStalledInfo, Friend, FriendKeyRotation, Group, GroupDeliverySummary, GroupHistoryProgress, GroupReadInfo, GroupReadsBatch, GroupResendResult, InterfaceInfo, LinkState, LogEntry, MessageCancelResult, MessageFailedInfo, MessageRecord, Peer, PeerReadInfo, PendingMessageOp, PendingRequest, OutgoingFriendRequest, PreviousRunReport, PreviewGallery, PreviewImage, RelayConfig, RelayProbe, DeviceAuthRevokeOutcome, RpBindingInfo, RoutedEndpoint, RuntimeDiag, RuntimeSnapshot, SharePrompt, StickerEntry, TransferInfo, TodoFocus, TodoFocusMode, DropPathInfo, SentUsage } from "@/types";
+import type { AppSettings, BotCreatedView, BotPullOutcome, BotView,CacheInfo, CleanupReport, ContentAudience, ContentCancelResult, ContentTransfer, Conversation, DeviceAuthOutcome, DeviceAuthPrompt, DeviceInfo, DiscoveryDiag, ExportSummary, ExternalLink, ExternalLinkImportPreview, ExternalLinkImportResult, FavoriteEntry, FileDoneInfo, FileFailedInfo, FileProgress, FileStalledInfo, Friend, FriendKeyRotation, Group, GroupDeliverySummary, GroupHistoryProgress, GroupReadInfo, GroupReadsBatch, GroupResendResult, InterfaceInfo, LinkState, LogEntry, MessageCancelResult, MessageFailedInfo, MessageRecord, Peer, PeerReadInfo, PendingMessageOp, PendingRequest, OutgoingFriendRequest, PreviousRunReport, PreviewGallery, PreviewImage, RelayConfig, RelayFriendStatus, RelayProbe, DeviceAuthRevokeOutcome, RpBindingInfo, RoutedEndpoint, RuntimeDiag, RuntimeSnapshot, SharePrompt, StickerEntry, TransferInfo, TodoFocus, TodoFocusMode, DropPathInfo, SentUsage } from "@/types";
 import type { ShareArchiveEntry, ShareArchivePlan, ShareDownloadEvent } from "@/types";
+import type { HistoryCleanupPreview, HistoryCleanupResult, FileReclaimResult, SelfRecordImportStatus, FavoritePageRequest, FavoritePageResponse } from "@/types";
 import type { TodoImage } from "@/utils/todos";
 import {
   chatSearchGroupSchema,
@@ -393,6 +394,12 @@ export const api = {
   getActiveMentionConvs: () => invoke<string[]>("get_active_mention_convs"),
   setConversationPinned: (convId: string, pinned: boolean) =>
     invoke<void>("set_conversation_pinned", { convId, pinned }),
+  previewHistoryCleanup: (convId: string) =>
+    invoke<HistoryCleanupPreview>("preview_history_cleanup", { convId }),
+  clearLocalHistory: (convId: string, throughId: number, boundary: number) =>
+    invoke<HistoryCleanupResult>("clear_local_history", { convId, throughId, boundary }),
+  /** 后台回收已无引用的受管附件（失败项重试）；返回本次释放量与仍待回收数。 */
+  retryFileReclaim: () => invoke<FileReclaimResult>("retry_file_reclaim"),
   deleteConversation: (convId: string) =>
     invoke<void>("delete_conversation", { convId }),
 
@@ -831,7 +838,30 @@ export const api = {
    * `addFavorite` 只传 `msgId` / `convId`：内容一律以后端库里的消息为准。
    * 让前端把 content 传上去的话，收藏夹里就可能存进一份与消息记录不一致的副本。
    */
+  listRecordEdits: () => invoke<Record<string, { title: string; body: string; revision: number; editedAt: number }>>("list_record_edits"),
+  savePersonalRecord: (id: string | null, title: string, body: string, revision: number) =>
+    invoke<string>("save_personal_record", { id, title, body, revision }),
+  /** 取消自聊记录的收藏分类（只清 `favorited`，记录本身保留在「发给自己」）。 */
+  unfavoritePersonalRecord: (id: string) => invoke<void>("unfavorite_personal_record", { id }),
+  /** 自聊旧历史的补录进度：`pending>0` 时界面应轮询刷新，直到补录完成。 */
+  selfRecordImportStatus: () => invoke<SelfRecordImportStatus>("self_record_import_status"),
+  /** 后台补录每完成一批就会广播一次；打开的个人记录面板据此重拉列表。 */
+  onPersonalRecordsChanged: (cb: () => void) => listen("personal-records-changed", () => cb()),
   listFavorites: () => invoke<FavoriteEntry[]>("list_favorites"),
+  /**
+   * 个人记录分页 + 全范围搜索（P1-08）。排序/分类/类型/搜索都在后端 SQL 完成，
+   * 前端只拿当前页（附 `edit` 与当前页的 `available`）；翻页回传 `cursor`，不要用 offset。
+   */
+  listFavoritesPage: (p: FavoritePageRequest = {}) =>
+    invoke<FavoritePageResponse>("list_favorites_page", {
+      keyword: p.keyword ?? null,
+      origin: p.origin ?? null,
+      kind: p.kind ?? null,
+      cursor: p.cursor ?? null,
+      limit: p.limit ?? null,
+    }),
+  /** 按记录 id 单条读取（含编辑稿/可用性）；不存在返回 null。用于深链与按需校验。 */
+  getFavoriteRecord: (id: string) => invoke<FavoriteEntry | null>("get_favorite_record", { id }),
   addFavorite: (msgId: string, convId: string) =>
     invoke<FavoriteEntry>("add_favorite", { msgId, convId }),
   removeFavorite: (id: string) => invoke<void>("remove_favorite", { id }),
@@ -909,6 +939,11 @@ export const api = {
    */
   checkRelayServer: (server: string, token: string) =>
     invoke<RelayProbe>("check_relay_server", { server, token }),
+  /**
+   * 每个已绑定好友的真实公网中转阶段（只读；不含口令/服务器地址/消息内容）。
+   * `waiting_peer` 只说明本窗口没收到对端接入，不推断对方开关状态。
+   */
+  getRelayStatuses: () => invoke<RelayFriendStatus[]>("get_relay_statuses"),
   getCacheInfo: () => invoke<CacheInfo>("get_cache_info"),
   setCachePolicy: (retentionDays: number | null, maxBytes: number | null) =>
     invoke<void>("set_cache_policy", { retentionDays, maxBytes }),

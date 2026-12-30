@@ -535,7 +535,60 @@ watch(
   },
 );
 
-/** 聚焦编辑器；atEnd 时把 caret 挪到内容末尾（发送后/切会话用）。 */
+/** 上一次落在编辑器内的折叠光标/选区；点输入卡空白时用它恢复原光标位置。 */
+let savedEditorRange: Range | null = null;
+function rememberEditorRange() {
+  const el = editorRef.value;
+  const sel = window.getSelection();
+  if (!el || !sel || sel.rangeCount === 0) return;
+  const range = sel.getRangeAt(0);
+  if (!el.contains(range.startContainer) || !el.contains(range.endContainer)) return;
+  savedEditorRange = range.cloneRange();
+}
+
+/**
+ * 输入卡内空白区域是否可以「转交给编辑器」。
+ * 工具按钮/链接/输入框/任何 contenteditable/菜单项/可拖拽物都独立处理，不能被抢焦点；
+ * 表情/@ 候选面板即使贴着卡片也按浮层处理。
+ */
+function isComposerBlankSpace(target: EventTarget | null): target is Element {
+  if (!(target instanceof Element)) return false;
+  if (!composerCard.value?.contains(target)) return false;
+  return !target.closest(
+    'button,a,input,textarea,select,[contenteditable],[role="button"],[role^="menu"],[role="listbox"],[role="option"],[role="tab"],[draggable="true"],img[data-emoji],.emoji-token,.mention-token,[data-emoji-panel],[data-reka-popper-content-wrapper]',
+  );
+}
+
+/**
+ * 空白区按下时先阻止浏览器默认的「清选区 / 把焦点丢给 body」：
+ * 让编辑器仍保留上一次光标/选区，click 再决定要不要把焦点交回编辑器。
+ */
+function onComposerBlankMouseDown(event: MouseEvent) {
+  if (event.defaultPrevented || event.button !== 0) return;
+  if (!isComposerBlankSpace(event.target)) return;
+  // 拖选/右键/组合输入不参与；非折叠选区保持原样，绝不因点空白被清掉。
+  if (event.detail > 1) return;
+  event.preventDefault();
+}
+
+/** 点输入卡空白：把焦点交回编辑器并恢复原光标（不强制移到末尾）；已聚焦时不动原生落点。 */
+function focusFromCard(event: MouseEvent) {
+  if (event.defaultPrevented || event.button !== 0) return;
+  if (!isComposerBlankSpace(event.target)) return;
+  const editor = editorRef.value;
+  if (!editor) return;
+  // 用户正在拖选文字（选区未折叠）或本次是多击选词：保持选区，不抢焦点。
+  if (window.getSelection()?.isCollapsed === false) return;
+  if (document.activeElement === editor) return;
+  editor.focus({ preventScroll: true });
+  const saved = savedEditorRange;
+  if (saved && editor.contains(saved.startContainer) && editor.contains(saved.endContainer)) {
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(saved);
+  }
+}
+
 function focusEditor(atEnd = true) {
   const el = editorRef.value;
   if (!el) return;
@@ -1262,6 +1315,7 @@ function onInput(e: Event) {
 function onSelectionChange() {
   const el = editorRef.value;
   if (!el || document.activeElement !== el) return;
+  rememberEditorRange();
   updateMentionState();
 }
 
@@ -1295,6 +1349,9 @@ function onDocClickForMention(e: MouseEvent) {
   mention.value = null;
 }
 const composerCard = ref<HTMLElement | null>(null);
+// The editable is already keyboard-focusable. Extend only its pointer hit area.
+useEventListener(composerCard, "mousedown", onComposerBlankMouseDown);
+useEventListener(composerCard, "click", focusFromCard);
 // @ 候选列表的「点别处收起」与选区变化：挂载即终身、无条件摘挂 ⇒ 交给库（卸载自动摘）。
 useEventListener(document, "click", onDocClickForMention);
 useEventListener(document, "selectionchange", onSelectionChange);

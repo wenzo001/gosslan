@@ -217,6 +217,9 @@ GFILE: "群文件轮",
   // 群创建/踢人/退群的 IPC 命令本体不在进程外可驱动面内（夹具用停机 SQLite 表达落库结果）；
   // 判的是真进程上的签名状态投递、轮换、离线移除通知补投与消息恰一次/不可解密。
   EETWO: "E2EE v2 多节点轮",
+  // `--round=relay`（P0 公网中转）：A 仅中转 / B 中转+LAN / C 仅 LAN 的三真实进程回归；
+  // 覆盖 V2 握手、跨跳转发、关闭中转反例、桥接退出恢复与服务器重启。
+  RELAY: "公网中转轮",
 };
 function harnessAsserts() {
   const src = fs.readFileSync(path.join(ROOT, HARNESS), "utf8");

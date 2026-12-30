@@ -468,6 +468,9 @@ async fn connect_to_peer(
     if already {
         return DialOutcome::AlreadyConnected;
     }
+    if let Some(ctx) = relay.as_ref() {
+        state.note_relay_attempt(&ctx.dial.peer_id);
+    }
 
     // connect 与停机信号赛跑：`stop()` 只等后台任务 2s，若 connect 正在等超时，
     // 不中断就会拖慢退出 / `app.restart()`（后者还会与端口释放抢时间）。
@@ -493,7 +496,7 @@ async fn connect_to_peer(
 
     // 经中继时：先与服务器完成准入、再与对端完成协商密封，然后才走下面那段一模一样的
     // 握手。**协商失败直接断链，不降级为明文**（AI_RULES §19：不得静默绕过加密）。
-    if let Some(ctx) = relay {
+    if let Some(ctx) = relay.as_ref() {
         if let Err((kind, e)) =
             relay_negotiate(&mut w, &mut r, ctx.device_id, ctx.signing, ctx.dial).await
         {
@@ -501,20 +504,28 @@ async fn connect_to_peer(
             // 混成一句"建链未成功"就会让人去查错的那一头（INTEGRATION.md §1.1）。
             state.push_diag_event(
                 "relay_negotiate",
-                &format!("[{}] {}; server={}", kind.as_str(), e, ctx.dial.server),
+                &format!(
+                    "[{}] peer={} {}; server={}",
+                    kind.as_str(),
+                    ctx.dial.peer_id,
+                    e,
+                    ctx.dial.server
+                ),
             );
             state.logger.warn(
                 "relay",
                 format!(
-                    "协商失败[{}] peer={} server={}：{}",
+                    "code=RELAY_NEGOTIATE_FAILED 协商失败[{}] peer={} server={} stage=negotiate_{}：{}",
                     kind.as_str(),
                     ctx.dial.peer_id,
                     ctx.dial.server,
+                    kind.as_str(),
                     e
                 ),
             );
-            return DialOutcome::Failed(e);
+            return DialOutcome::Failed(format!("stage=negotiate_{} {e}", kind.as_str()));
         }
+        state.note_relay_stage(&ctx.dial.peer_id, "paired", "");
     }
 
     // ---- 握手：**两条路径都必须验签**（§8 / ADR-0011）----
@@ -538,89 +549,223 @@ async fn connect_to_peer(
         }
         None => 0,
     };
-    let mut hello = build_signed_hello(state, conv_clock);
-    let Ok(secret) = session_v2::offer(&mut hello, &state.identity, known_id.unwrap_or_default(), None)
-        else { return DialOutcome::Failed("v2 offer failed".into()) };
-    if let Err(e) = write_frame(&mut w, &hello).await {
-        // 握手帧的失败一律算"这次拨号没成"：此刻链路还没建立，没有"保留链路"可言。
-        return DialOutcome::Failed(format!("握手发送失败: {}", e.reason()));
-    }
-    // 读对端回发的 Hello（对端收到我们的 Hello 后会回发，见 `handle_incoming`）。
-    let first = tokio::select! {
-        biased;
-        _ = shutdown.changed() => return DialOutcome::Stopped,
-        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut r)) => match res {
-            Ok(Ok(m)) => m,
-            Ok(Err(e)) => return DialOutcome::Failed(format!("握手读取失败: {e}")),
-            Err(_) => {
+    // 普通直连：拨出 socket 的一方固定是 V2 发起方。公网中转：两端都拨的是**服务器**，
+    // 必须由已验证身份稳定派生互补角色（否则两端都当发起方 ⇒ invalid v2 handshake）。
+    let (peer_id, x25519_pubkey, ed25519_pubkey, send_session, recv_session, learned_hello) =
+        if let Some(ctx) = relay.as_ref() {
+            let expected = ctx.dial.peer_id.as_str();
+            let Some(role) = session_v2::relay_session_role(&state.device_id, expected) else {
                 return DialOutcome::Failed(format!(
-                    "握手超时（{}s 内未收到对端 Hello —— 对端可能不是 Gosslan 节点）",
-                    HANDSHAKE_TIMEOUT.as_secs()
-                ))
+                    "握手失败: 中转对端身份与本机相同 peer={expected}"
+                ));
+            };
+            let hello = build_signed_hello(state, conv_clock);
+            state.note_relay_stage(expected, "securing", "");
+            let authorize = |first: &Message| -> Result<(), String> {
+                let Message::Hello {
+                    device_id,
+                    tcp_port,
+                    nonce,
+                    sig,
+                    x25519_pubkey,
+                    ed25519_pubkey,
+                    ..
+                } = first
+                else {
+                    return Err("握手失败: 对端首帧不是 Hello".to_string());
+                };
+                if device_id != expected {
+                    let reason = format!(
+                        "握手身份不符：预期 {expected}，对端自称 {device_id}（端点 {endpoint}）"
+                    );
+                    state.push_diag_event("hello_mismatch", &reason);
+                    state.logger.warn("transport", reason.clone());
+                    return Err(reason);
+                }
+                if let Err(reason) = verify_hello(
+                    state,
+                    device_id,
+                    *tcp_port,
+                    nonce,
+                    x25519_pubkey,
+                    ed25519_pubkey,
+                    sig,
+                ) {
+                    state.push_diag_event("hello_rejected", &format!("{reason}; from={endpoint}"));
+                    state.logger.warn(
+                        "transport",
+                        format!("握手验签失败：{reason}（端点 {endpoint}）"),
+                    );
+                    return Err(format!("握手失败: {reason}"));
+                }
+                Ok(())
+            };
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return DialOutcome::Stopped,
+                res = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    session_v2::relay_handshake(
+                        &mut r,
+                        &mut w,
+                        role,
+                        &state.device_id,
+                        expected,
+                        &state.identity,
+                        hello,
+                        authorize,
+                    ),
+                ) => res,
+            };
+            let est = match result {
+                Err(_) => {
+                    return DialOutcome::Failed(format!(
+                        "握手超时（{}s 内未完成中转会话握手 peer={expected}）",
+                        HANDSHAKE_TIMEOUT.as_secs()
+                    ))
+                }
+                Ok(Err(e)) => {
+                    let stage = e.stage();
+                    let reason = match e {
+                        session_v2::HandshakeError::Write(why) => {
+                            format!("握手发送失败: {why} (stage={stage} peer={expected})")
+                        }
+                        session_v2::HandshakeError::Read(why) => {
+                            format!("握手读取失败: {why} (stage={stage} peer={expected})")
+                        }
+                        session_v2::HandshakeError::Rejected(why) => {
+                            format!("{why} (stage={stage} peer={expected})")
+                        }
+                        session_v2::HandshakeError::InvalidV2 => format!(
+                            "invalid v2 handshake (stage={stage} peer={expected})"
+                        ),
+                        session_v2::HandshakeError::Confirm(why) => format!(
+                            "v2 confirmation failed: {why} (stage={stage} peer={expected})"
+                        ),
+                    };
+                    return DialOutcome::Failed(reason);
+                }
+                Ok(Ok(est)) => est,
+            };
+            (
+                est.peer_id,
+                est.x25519_pubkey,
+                est.ed25519_pubkey,
+                est.send,
+                est.recv,
+                Some(est.peer_hello),
+            )
+        } else {
+            let mut hello = build_signed_hello(state, conv_clock);
+            let Ok(secret) =
+                session_v2::offer(&mut hello, &state.identity, known_id.unwrap_or_default(), None)
+            else {
+                return DialOutcome::Failed("v2 offer failed".into());
+            };
+            if let Err(e) = write_frame(&mut w, &hello).await {
+                // 握手帧的失败一律算"这次拨号没成"：此刻链路还没建立，没有"保留链路"可言。
+                return DialOutcome::Failed(format!("握手发送失败: {}", e.reason()));
             }
-        },
-    };
-    let Message::Hello {
-        device_id,
-        tcp_port,
-        nonce,
-        sig,
-        x25519_pubkey,
-        ed25519_pubkey,
-        ..
-    } = &first
-    else {
-        return DialOutcome::Failed("握手失败: 对端首帧不是 Hello".to_string());
-    };
-    // 身份一致性：拨号目标是我们**以为**的 id 时，对端必须就是它。
-    // 不匹配就断开并留日志 —— 既堵住冒充，也让「配置写错」不再表现为静默黑洞。
-    if let Some(expected) = known_id {
-        if device_id != expected {
-            let reason =
-                format!("握手身份不符：预期 {expected}，对端自称 {device_id}（端点 {endpoint}）");
-            state.push_diag_event("hello_mismatch", &reason);
-            state.logger.warn("transport", reason.clone());
-            return DialOutcome::Failed(reason);
-        }
-    }
-    if let Err(reason) = verify_hello(
-        state,
-        device_id,
-        *tcp_port,
-        nonce,
-        x25519_pubkey,
-        ed25519_pubkey,
-        sig,
-    ) {
-        state.push_diag_event("hello_rejected", &format!("{reason}; from={endpoint}"));
-        state.logger.warn(
-            "transport",
-            format!("握手验签失败：{reason}（端点 {endpoint}）"),
+            // 读对端回发的 Hello（对端收到我们的 Hello 后会回发，见 `handle_incoming`）。
+            let first = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return DialOutcome::Stopped,
+                res = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut r)) => match res {
+                    Ok(Ok(m)) => m,
+                    Ok(Err(e)) => return DialOutcome::Failed(format!("握手读取失败: {e}")),
+                    Err(_) => {
+                        return DialOutcome::Failed(format!(
+                            "握手超时（{}s 内未收到对端 Hello —— 对端可能不是 Gosslan 节点）",
+                            HANDSHAKE_TIMEOUT.as_secs()
+                        ))
+                    }
+                },
+            };
+            let Message::Hello {
+                device_id,
+                tcp_port,
+                nonce,
+                sig,
+                x25519_pubkey,
+                ed25519_pubkey,
+                ..
+            } = &first
+            else {
+                return DialOutcome::Failed("握手失败: 对端首帧不是 Hello".to_string());
+            };
+            // 身份一致性：拨号目标是我们**以为**的 id 时，对端必须就是它。
+            // 不匹配就断开并留日志 —— 既堵住冒充，也让「配置写错」不再表现为静默黑洞。
+            if let Some(expected) = known_id {
+                if device_id != expected {
+                    let reason = format!(
+                        "握手身份不符：预期 {expected}，对端自称 {device_id}（端点 {endpoint}）"
+                    );
+                    state.push_diag_event("hello_mismatch", &reason);
+                    state.logger.warn("transport", reason.clone());
+                    return DialOutcome::Failed(reason);
+                }
+            }
+            if let Err(reason) = verify_hello(
+                state,
+                device_id,
+                *tcp_port,
+                nonce,
+                x25519_pubkey,
+                ed25519_pubkey,
+                sig,
+            ) {
+                state.push_diag_event("hello_rejected", &format!("{reason}; from={endpoint}"));
+                state.logger.warn(
+                    "transport",
+                    format!("握手验签失败：{reason}（端点 {endpoint}）"),
+                );
+                return DialOutcome::Failed(format!("握手失败: {reason}"));
+            }
+            // 验签通过 ⇒ 这对钥匙已被证明由该 device_id 的持有者使用 —— 与入站首帧同一个升级点。
+            // 此前只有入站那条打标：出站与 BLE 两条**同样验过签**的路径不打标，那道"是否验签过"
+            // 的闸（旧名 `peer_keys_trusted`，2026-10-21 P0-01 起改名 `FriendKeySnapshot::capture`）
+            // 就永远为假 ⇒ 只靠拨号或蓝牙连上的好友，`friends.ed25519` 再也补不上（`upsert_peer`
+            // 与 accept 两侧都要求 verified）⇒ 安全码算不出、公网中继永不准入。收紧绑定来源
+            // 必须同时把这三条补齐，否则就是把安全改动做成可用性回退。
+            let (send_session, recv_session) =
+                match session_v2::verify(&first, &state.device_id, Some(&hello)) {
+                    Ok(Some(public)) => {
+                        let Ok(Ok(pair)) = tokio::time::timeout(
+                            HANDSHAKE_TIMEOUT,
+                            session_v2::confirm(
+                                &mut r,
+                                &mut w,
+                                secret,
+                                public,
+                                &hello,
+                                &first,
+                                false,
+                            ),
+                        )
+                        .await
+                        else {
+                            return DialOutcome::Failed("v2 confirmation failed".into());
+                        };
+                        pair
+                    }
+                    Ok(None) => (None, None),
+                    Err(_) => return DialOutcome::Failed("invalid v2 handshake".into()),
+                };
+            (
+                device_id.clone(),
+                x25519_pubkey.clone(),
+                ed25519_pubkey.clone(),
+                send_session,
+                recv_session,
+                Some(first),
+            )
+        };
+    if !session_v2::allow_session(state, &peer_id, send_session.is_some()) {
+        return DialOutcome::Failed(
+            "TCP session protection unavailable (stage=session_floor)".into(),
         );
-        return DialOutcome::Failed(format!("握手失败: {reason}"));
     }
-    // 验签通过 ⇒ 这对钥匙已被证明由该 device_id 的持有者使用 —— 与入站首帧同一个升级点。
-    // 此前只有入站那条打标：出站与 BLE 两条**同样验过签**的路径不打标，那道"是否验签过"
-    // 的闸（旧名 `peer_keys_trusted`，2026-10-21 P0-01 起改名 `FriendKeySnapshot::capture`）
-    // 就永远为假 ⇒ 只靠拨号或蓝牙连上的好友，`friends.ed25519` 再也补不上（`upsert_peer`
-    // 与 accept 两侧都要求 verified）⇒ 安全码算不出、公网中继永不准入。收紧绑定来源
-    // 必须同时把这三条补齐，否则就是把安全改动做成可用性回退。
-    let (send_session, recv_session) = match session_v2::verify(&first, &state.device_id, Some(&hello)) {
-        Ok(Some(public)) => {
-            let Ok(Ok(pair)) = tokio::time::timeout(HANDSHAKE_TIMEOUT,
-                session_v2::confirm(&mut r, &mut w, secret, public, &hello, &first, false)).await
-                else { return DialOutcome::Failed("v2 confirmation failed".into()) };
-            pair
-        }
-        Ok(None) => (None, None),
-        Err(_) => return DialOutcome::Failed("invalid v2 handshake".into()),
-    };
-    if !session_v2::allow_session(state, device_id, send_session.is_some()) {
-        return DialOutcome::Failed("TCP session protection unavailable".into());
-    }
-    mark_peer_keys_verified(state, device_id, x25519_pubkey, ed25519_pubkey);
-    let peer_id: String = device_id.clone();
-    let learned_hello: Option<Message> = Some(first);
+    mark_peer_keys_verified(state, &peer_id, &x25519_pubkey, &ed25519_pubkey);
 
     let ((high_tx, high_rx), (normal_tx, normal_rx), (low_tx, low_rx)) =
         link_channels(crate::protocol::FILE_CHUNK);

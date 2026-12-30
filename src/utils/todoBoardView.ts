@@ -8,8 +8,13 @@
  *    `progress`（本机个人标记的「还没做 / 做完了」分类，不改变共享状态与计数）。
  *  - 行内主动作按阶段/权限给出，复用 `todoActionPermissions`（与详情、后端同一套判据）；
  *    旧版任务保留直接完成但文案明确「完成任务」；终态/无权/归档返回 null（隐藏而不是点了失败）。
+ *  - 本机个人标记拆成三个**互不替代**的判据（2026-12-29 P1-10）：
+ *    `canCreatePersonalMark`（能否新建）、`personalMarkAction`（行上显示新建/撤销/不显示）、
+ *    `inActivePersonalProgress`（是否计入活动任务的「还没做 / 做完了」筛选与计数）。
+ *    已有标记的撤销不再要求仍与我相关或任务仍未终态：否则任务被他人完成/转交后，
+ *    标记留在「做完了」里却看不到撤销入口，变成清不掉的孤儿。
  */
-import { isTodoBoardMine } from "./todoPredicates.ts";
+import { isTodoBoardMine, isTodoRelatedToMe } from "./todoPredicates.ts";
 import { todoStage, type TodoActionPermissions, type TodoStage } from "./todoStage.ts";
 import { isTodoTerminalStatus, type TodoItem } from "./todos.ts";
 
@@ -41,6 +46,52 @@ export function legacyFilterMapping(f: LegacyTodoFilter): LegacyFilterMapping {
 /** 本机个人标记分类（仅当前用户/设备可见，与共享任务状态无关）。 */
 export type PersonalProgress = "all" | "undone" | "done";
 
+/**
+ * 能否**新建**私人标记：只对与我相关（含可接手成员）、且尚未进入终态（完成/做不了）的任务开放。
+ * 已有标记的撤销不看这个判据（见 `personalMarkAction`）。
+ */
+export function canCreatePersonalMark(
+  x: TodoItem,
+  myId: string,
+  opts: { memberCanTake?: boolean } = {},
+): boolean {
+  if (!myId) return false;
+  if (!isTodoRelatedToMe(x, myId, { memberCanTake: opts.memberCanTake })) return false;
+  const stage = todoStage(x);
+  return stage !== "done" && stage !== "closed";
+}
+
+/** 行上私人标记控件的动作：已有标记 → 撤销；无标记且可新建 → 新建；其余不显示。 */
+export type PersonalMarkAction = "mark" | "unmark" | "none";
+
+/**
+ * 私人标记控件的唯一判据。
+ * - `unmark`：本机已有该任务的标记 —— 与角色、阶段、是否仍与我相关**无关**，总能看到并撤销。
+ * - `mark`：尚无标记，且 `canCreatePersonalMark` 允许新建。
+ * - `none`：不显示（避免出现点了必失败/必被拒的按钮）。
+ */
+export function personalMarkAction(
+  x: TodoItem,
+  opts: { marked: boolean; myId: string; memberCanTake?: boolean },
+): PersonalMarkAction {
+  if (opts.marked) return "unmark";
+  return canCreatePersonalMark(x, opts.myId, { memberCanTake: opts.memberCanTake }) ? "mark" : "none";
+}
+
+/**
+ * 是否计入**活动任务**的私人筛选/计数。调用方只传活动集（未归档/未删除）；归档任务不参与。
+ * - `done`（做完了）：本机有标记就计入，不再要求仍可新建/仍与我相关（撤销入口与之一致）。
+ * - `undone`（还没做）：尚未标记且仍可新建（与我相关、未终态）。
+ */
+export function inActivePersonalProgress(
+  x: TodoItem,
+  progress: Exclude<PersonalProgress, "all">,
+  opts: { marked: boolean; myId: string; memberCanTake?: boolean },
+): boolean {
+  if (progress === "done") return opts.marked;
+  return !opts.marked && canCreatePersonalMark(x, opts.myId, { memberCanTake: opts.memberCanTake });
+}
+
 export interface ActiveBoardFilter {
   view: "mine" | "all";
   createdOnly: boolean;
@@ -48,8 +99,6 @@ export interface ActiveBoardFilter {
   progress: PersonalProgress;
   /** 当前用户本机标记为「做完了」的 todoId 集合（无标记传空集）。 */
   pendingIds?: ReadonlySet<string>;
-  /** 个人标记档的收窄范围：「还没做」只列可打标任务；「做完了」只留仍与我相关、还能撤销的标记。 */
-  personalScope?: (x: TodoItem) => boolean;
   myId: string;
   /** 当前用户是否为本群成员（待接手任务的「待我处理」资格）。 */
   memberCanTake: boolean;
@@ -62,8 +111,11 @@ export function filterActiveBoardTodos(items: TodoItem[], q: ActiveBoardFilter):
     if (q.stage !== "any" && todoStage(x) !== q.stage) return false;
     if (q.progress !== "all") {
       const marked = q.pendingIds?.has(x.todoId) ?? false;
-      if (q.progress === "done" ? !marked : marked) return false;
-      if (q.personalScope && !q.personalScope(x)) return false;
+      if (!inActivePersonalProgress(x, q.progress, {
+        marked,
+        myId: q.myId,
+        memberCanTake: q.memberCanTake,
+      })) return false;
     }
     return true;
   });

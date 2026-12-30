@@ -61,7 +61,13 @@ import { detailText } from "@/composables/useErrorText";
 import type { ChatSearchGroup, ChatSearchMessage } from "@/types";
 import { previewBody } from "@/utils/messages";
 import { POPOVER_EDGE } from "@/utils/popoverBounds";
-import { runGlobalSearch, hitsOfScope, type GlobalSearchContext, type GlobalSearchHit } from "@/utils/globalSearch";
+import {
+  runGlobalSearch,
+  runGlobalSearchAsync,
+  hitsOfScope,
+  type GlobalSearchContext,
+  type GlobalSearchHit,
+} from "@/utils/globalSearch";
 
 const props = defineProps<{ open: boolean; initialKeyword?: string; routeDriven?: boolean }>();
 const emit = defineEmits<{
@@ -221,13 +227,57 @@ const searchContext = computed<GlobalSearchContext>(() => ({
   nicknameOf: chat.nicknameOf,
   favorites: chat.favorites,
   groupTodoRows: chat.groupTodoRows,
+  // P1-08：个人记录分页后 `chat.favorites` 只是当前已加载的页；全局搜索必须走后端
+  // 全范围 SQL（覆盖原文、编辑稿标题/正文、文件名），不能只搜到加载过的那几条。
+  searchFavorites: (keyword) =>
+    api
+      .listFavoritesPage({ keyword, origin: "all", kind: "all", limit: 20 })
+      .then((page) => page.items),
 }));
 
-/** 本次关键词下全部本地命中（按 provider 顺序拼接，供各分区取自己那份）。
+/** 同步命中（人员/任务 + 已加载页的收藏）：后端全范围结果回来前作为即时回退。
  *  跟消息检索共用同一个防抖关键词：连打时本地分区不再每个字符重算，两边刷新节奏一致。 */
-const globalHits = computed<GlobalSearchHit[]>(() => {
+const syncGlobalHits = computed<GlobalSearchHit[]>(() => {
   if (!props.open || !debouncedKeyword.value.trim()) return [];
   return runGlobalSearch(searchContext.value, debouncedKeyword.value);
+});
+
+/**
+ * 后端全范围搜索的命中（P1-08）。
+ *
+ * `keyword` 标签防串词：关键词一变先清空，旧请求的回包（seq 不匹配）不落地；
+ * 到达后由 `globalHits` 整体替换同步结果 —— 人员/任务仍来自同步 provider，
+ * 个人记录来自 SQL 全量搜索，既不会重复，也不会因为只加载了前几页而漏项。
+ */
+const asyncGlobalHits = ref<{ keyword: string; hits: GlobalSearchHit[] } | null>(null);
+let globalSearchSeq = 0;
+watch(
+  [() => props.open, debouncedKeyword],
+  async ([open, kw]) => {
+    const seq = ++globalSearchSeq;
+    const keyword = (kw ?? "").trim();
+    asyncGlobalHits.value = null;
+    if (!open || !keyword) return;
+    // 非 Tauri / 测试替身没有分页接口时保持同步回退（不能把“搜不了”显示成“没有命中”）。
+    if (typeof api.listFavoritesPage !== "function") return;
+    try {
+      const hits = await runGlobalSearchAsync(searchContext.value, keyword);
+      if (seq !== globalSearchSeq) return;
+      asyncGlobalHits.value = { keyword, hits };
+    } catch {
+      // runGlobalSearchAsync 已兜底为同步命中；这里只防御意外异常，保留回退路径。
+    }
+  },
+  { immediate: true },
+);
+
+/** 本次关键词下全部本地命中（按 provider 顺序拼接，供各分区取自己那份）。 */
+const globalHits = computed<GlobalSearchHit[]>(() => {
+  const kw = debouncedKeyword.value.trim();
+  if (!props.open || !kw) return [];
+  const remote = asyncGlobalHits.value;
+  if (remote && remote.keyword === kw) return remote.hits;
+  return syncGlobalHits.value;
 });
 
 /**

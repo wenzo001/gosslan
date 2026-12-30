@@ -68,6 +68,8 @@ impl BackupScope {
             Self::Settings => &["rp_device_bindings"],
             Self::Favorites => &[
                 "favorites",
+                "personal_records",
+                "favorite_content_refs",
                 "custom_stickers",
                 "content_transfers",
                 "download_events",
@@ -536,6 +538,7 @@ pub fn collect_media(
         &[
             "messages",
             "favorites",
+            "favorite_content_refs",
             "file_transfers",
             "file_outbox",
             "content_transfers",
@@ -595,6 +598,7 @@ pub fn collect_media(
         ("file_outbox", "local_path"),
         ("content_transfers", "path"),
         ("download_events", "path"),
+        ("favorite_content_refs", "path"),
     ] {
         if !tables.contains(&table) {
             continue;
@@ -1037,7 +1041,29 @@ pub fn merge_into_local(
             continue;
         }
         let shape = table_shape(&tx, table)?;
-        let columns = shape.columns;
+        // 旧版备份可能没有本轮新增的列（例如 favorites.origin/favorited）。只复制新旧
+        // 两边共有的列，新增列由本机 schema 默认值补齐；绝不能拿目标列名去旧备份里 SELECT。
+        let source_columns: Vec<String> = {
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT name FROM pragma_table_info('{table}', 'source')"
+                ))
+                .map_err(|e| format!("读取备份表 {table} 结构失败：{e}"))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let columns: Vec<String> = shape
+            .columns
+            .into_iter()
+            .filter(|c| source_columns.iter().any(|s| s == c))
+            .collect();
+        if columns.is_empty() {
+            // 没有公共列（例如旧备份里根本没有这张新表）时跳过，而不是拼出恒假或报错。
+            continue;
+        }
         let select = columns
             .iter()
             .map(|c| format!("\"{c}\""))
@@ -1385,5 +1411,59 @@ mod tests {
             BackupScope::Chats,
             "clear_boundary:group:g"
         ));
+    }
+
+    /// 旧版备份的 favorites 没有 origin/favorited，也没有 personal_records 表；
+    /// 恢复必须按新旧公共列合并，由本机 schema 默认值补齐新增列，不能拿目标列去旧备份 SELECT。
+    #[test]
+    fn restoring_old_favorites_backup_fills_new_columns_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("old-backup.db");
+        let local = dir.path().join("local.db");
+        {
+            let c = Connection::open(&backup).unwrap();
+            c.execute_batch(db::SCHEMA).unwrap();
+            store::ensure_schema(&c).unwrap();
+            c.execute_batch(
+                "DROP TRIGGER IF EXISTS retire_favorite_file;
+                 DROP TABLE favorites;
+                 CREATE TABLE favorites (
+                   id TEXT PRIMARY KEY, msg_id TEXT NOT NULL, conv_id TEXT NOT NULL,
+                   sender_id TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL,
+                   ts INTEGER NOT NULL, favorited_at INTEGER NOT NULL,
+                   media_path TEXT, media_size INTEGER NOT NULL DEFAULT 0
+                 );
+                 DROP TABLE personal_records;
+                 INSERT INTO favorites(id,msg_id,conv_id,sender_id,kind,content,ts,favorited_at,media_path,media_size)
+                 VALUES('old-fav','m1','c1','peer','text','old snapshot',10,20,NULL,0);",
+            )
+            .unwrap();
+        }
+        let manifest = scope_manifest(&backup, BackupScope::Favorites).unwrap();
+        assert!(manifest.tables.contains_key("favorites"));
+        assert!(!manifest.tables.contains_key("personal_records"));
+        {
+            let l = Connection::open(&local).unwrap();
+            l.execute_batch(db::SCHEMA).unwrap();
+            store::ensure_schema(&l).unwrap();
+        }
+        merge_into_local(&backup, &local, &manifest).unwrap();
+        let l = Connection::open(&local).unwrap();
+        let (content, origin, favorited): (String, String, bool) = l
+            .query_row(
+                "SELECT content, origin, favorited FROM favorites WHERE id='old-fav'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+            )
+            .unwrap();
+        assert_eq!(content, "old snapshot");
+        assert_eq!(origin, "favorite", "旧收藏默认归入收藏来源");
+        assert!(favorited);
+        assert_eq!(
+            l.query_row("SELECT COUNT(*) FROM personal_records", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 }

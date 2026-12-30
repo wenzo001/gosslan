@@ -185,3 +185,45 @@ test("LinksList 接线：JSON 导入先预览、确认后才写库；刷新只�
   assert.match(refreshBlock, /importExternalLinksFromUrl/);
   assert.doesNotMatch(refreshBlock, /importExternalLinksFile/);
 });
+
+test("LinksList 行：离线站点徽标 + 标题 + 域名 + 来源都渲染，不拉远程 favicon（CSP/隐私）", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(join(here, "../components/LinksList.vue"), "utf8");
+  // 每行：站点首字母徽标、用户标题、域名、来源标识。
+  assert.match(src, /data-probe="links-row-site-icon"/, "站点图标位必须存在");
+  assert.match(src, /siteGlyph\(l\)/, "站点徽标应由域名首字母生成（离线可用）");
+  assert.match(src, /data-probe="links-row-domain"/, "每行必须显示域名");
+  assert.match(src, /siteHost\(l\)/, "域名应来自当前链接地址");
+  assert.match(src, /data-probe="links-row-source"/, "来源标识不能因加域名而丢");
+  assert.match(src, /\{\{\s*l\.name\s*\}\}/, "标题仍需渲染");
+  // 反例自证：远程 favicon 会把访问站点列表泄露出去，且生产 CSP 不允许；源码里不许出现。
+  assert.doesNotMatch(src, /favicon|google\.com\/s2|icons\.duckduckgo/i, "不得请求远程 favicon");
+  assert.doesNotMatch(src, /<img\b/i, "行内不引入站外图片");
+});
+
+test("外部链接单栏布局：LinksList 只在主区渲染，链接视图隐藏会话列表；离开链接后恢复聊天布局", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(join(here, "../layouts/ResponsiveLayout.vue"), "utf8");
+  const asideHiddenRe = /v-if="app\.isMobile \|\| \(!favoritesOpen && !isLinksView\)"/;
+  const mainLinksRe = /<LinksList v-else-if="!app\.isMobile && isLinksView"/;
+  const oldHintRe = /layout\.linksHint/;
+  // 桌面端：会话列表在 links 视图收起（不再有左列表 + 右空白详情栏的两栏结构）。
+  assert.match(src, asideHiddenRe, "links 视图必须收起会话列表列");
+  assert.match(src, /v-if="!app\.isMobile && !favoritesOpen && !isLinksView"[\s\S]{0,400}role="separator"/, "links 视图的列表拖拽条也应收起");
+  // LinksList 在 main 内整页渲染，并在桌面/移动端各只有一处入口。
+  assert.match(src, mainLinksRe, "桌面 links 视图在主区单栏渲染");
+  assert.equal((src.match(/<LinksList\b/g) ?? []).length, 2, "LinksList 只应有桌面主区 + 移动覆盖层两处");
+  assert.doesNotMatch(src, oldHintRe, "不再保留旧的中央空白详情栏提示");
+  assert.doesNotMatch(src, /LinksList v-if="!app\.isMobile && isLinksView"/, "LinksList 不得再塞回左侧列表列");
+  // 离开 links 视图时：navState 回到 chats；会话列表列与 ChatWindow 的显隐条件都随 isLinksView 复位。
+  assert.match(src, /v-show="navState === 'chats' && !!chat\.activeConv"/, "聊天区仍由 navState 驱动的保活显隐，离开 links 即恢复");
+  // 反例自证一：把主区 LinksList 换回旧的「中央空白详情栏」⇒ 主区判据与旧提示判据都必须失配。
+  const oldMain = src.replace(/<LinksList v-else-if="!app\.isMobile && isLinksView"[\s\S]*?\/>\s*/, '<div data-empty-state>links</div><div>{{ t("layout.linksHint") }}</div>');
+  assert.notEqual(oldMain, src, "反例构造一失败：没找到主区 LinksList");
+  assert.doesNotMatch(oldMain, mainLinksRe, "旧空白详情栏形状必须被主区单栏判据拦住");
+  assert.match(oldMain, oldHintRe, "反例里确实重新出现了旧空白详情栏提示");
+  // 反例自证二：aside 不再排除 isLinksView ⇒ 左列表会与链接页并存（旧两栏形状）。
+  const oldAside = src.replace('v-if="app.isMobile || (!favoritesOpen && !isLinksView)"', 'v-if="app.isMobile || !favoritesOpen"');
+  assert.notEqual(oldAside, src, "反例构造二失败：没找到会话列表列的显隐条件");
+  assert.doesNotMatch(oldAside, asideHiddenRe, "链接视图下仍显示会话列表列必须被拦住");
+});

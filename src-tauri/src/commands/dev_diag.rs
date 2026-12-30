@@ -338,6 +338,16 @@ pub async fn get_discovery_diag(
                 };
                 result.tcp_listen = format!("{}:{}", h.bound_ip, h.tcp_port);
                 result.udp_port = crate::protocol::UDP_PORT;
+            } else if s
+                .relay_only
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                // LAN 关闭、仅中继控制面在跑：没有 LAN 监听口，别把 tcp_listen 写成假地址。
+                result.mode = "relay-only".into();
+                result.bound_ip = String::new();
+                result.tcp_listen = String::new();
             } else {
                 result.mode = "offline".into();
             }

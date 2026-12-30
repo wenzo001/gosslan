@@ -21,7 +21,7 @@
  * `ForwardModal` 必须写在页面根节点的**同级**：页面由 `v-if` 挂载，转发弹窗写进页面容器里
  * 会随页面一起卸载。
  */
-import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import OverlayScroll from "@/components/ui/OverlayScroll.vue";
 import SearchField from "@/components/ui/SearchField.vue";
 import { refDebounced } from "@vueuse/core";
@@ -38,6 +38,9 @@ import ContextMenu from "@/components/ContextMenu.vue";
 import ForwardModal from "@/components/message/ForwardModal.vue";
 import BackArrow from "@/components/ui/BackArrow.vue";
 import DangerBtn from "@/components/ui/DangerBtn.vue";
+import BaseModal from "@/components/BaseModal.vue";
+import CharCounter from "@/components/ui/CharCounter.vue";
+import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import ClampedText from "@/components/ui/ClampedText.vue";
@@ -46,7 +49,7 @@ import { detailText } from "@/composables/useErrorText";
 import { useClipboard } from "@/composables/useClipboard";
 import { fmtConversationTime } from "@/utils/time";
 import { INPUT_DEFER_MS } from "@/utils/defer";
-import { MAX_LIST_FILTER_KEYWORD_CHARS } from "@/utils/validation";
+import { RECORD_TITLE_LIMIT, MAX_LIST_FILTER_KEYWORD_CHARS } from "@/utils/validation";
 import { formatBytes } from "@/utils/format";
 import { FILE_KIND_ICON_NAMES, extBadgeLabel, fileKindOf, fileKindStyle } from "@/utils/fileKind";
 import { openLocalFile, saveLocalFile } from "@/utils/localFile";
@@ -61,8 +64,25 @@ import {
   TODO_STATUS_LABEL_KEY, TODO_STATUS_PILL, isTodoStatus, type TodoImage, type TodoStatus, } from "@/utils/todos";
 import TodoImageThumb from "@/components/TodoImageThumb.vue";
 import Icon from "@/components/ui/Icon.vue";
-import type { FavoriteEntry, FileMeta, MsgKind } from "@/types";
+import type { FavoriteEntry, FileMeta, MsgKind, SelfRecordImportStatus } from "@/types";
+import {
+  RECORD_TABS,
+  compareRecordOrder,
+  initialRecordDraft,
+  isRecordEditConflict,
+  isRecordNotFound,
+  isUnfavoriteAction,
+  latestRecordDraft,
+  matchesRecordTab,
+  recordOrigin,
+  recordSearchCorpus,
+  sourceLabelKey,
+  type RecordDraft,
+  type RecordTab,
+} from "@/utils/personalRecords";
 import { api } from "@/api";
+import { storageGet, storageRemove, storageSet } from "@/utils/safeStorage";
+import { createInitScope } from "@/utils/initScope";
 
 const emit = defineEmits<{ (e: "close"): void }>();
 
@@ -97,6 +117,8 @@ function onFavBack() {
  *  在 setup 里就同步求值，移动端 `app.isMobile` 为真时会立刻读 `active`；声明在后就是
  *  TDZ 崩溃（实测：移动端打开收藏页直接 `Cannot access 'active' before initialization`）。 */
 const active = ref<FavoriteEntry | null>(null);
+/** `active` 是否来自“当前已加载的列表行”（用于转发确认时区分“列表里被删了”与“深链按需取回”）。 */
+const activeFromList = ref(true);
 
 // 主窗口有路由：详情/列表的返回由 router 承载（/favorites/:favId → /favorites → 来源 tab）。
 // 探针或没有 router 的挂载才保留手工栈；两条 active 互斥，层级天然正确。
@@ -139,56 +161,274 @@ const filterKind = ref<FilterKey>("all");
 /** 图片缩略图：收藏 id → objectURL（按需加载；删除时释放）。 */
 const thumbs = ref<Record<string, string>>({});
 const menu = ref<{ x: number; y: number; item: FavoriteEntry } | null>(null);
-const pendingDelete = ref<FavoriteEntry | null>(null);
+/** 待确认的移除动作：取消收藏（自聊已收藏）或显式删除记录。 */
+const pendingRemove = ref<{ item: FavoriteEntry; intent: "unfavorite" | "delete" } | null>(null);
 const forward = ref<FavoriteEntry | null>(null);
+const forwardBusy = ref(false);
+const forwardError = ref("");
 
-const items = computed(() => chat.favorites);
+const origin = ref<RecordTab>("all");
+const sources = RECORD_TABS;
+const originOf = recordOrigin;
+/**
+ * 当前已加载的个人记录（服务端 keyset 分页 + 已附 `edit`/`available`）。
+ *
+ * 排序键与后端同一口径（编辑稿 `editedAt` 优先，否则 `favorited_at`；同值按 `id DESC` 破平局，
+ * 见 `compareRecordOrder`），所以本地排序不会把跨页顺序打乱。
+ */
+const items = computed(() => [...chat.favorites].sort(compareRecordOrder));
+
+/** 个人记录列表滚动容器：滚到底自动取下一页（同时提供显式「加载更多」按钮兜底/无障碍）。 */
+const listScroll = ref<InstanceType<typeof OverlayScroll> | null>(null);
+/** 当前筛选/搜索（也是请求后端分页的查询；轮询/事件刷新必须带上它）。 */
+function currentQuery() {
+  // 用输入框当前值而不是防抖后的 `query`：编辑保存后的重置会立刻把 keyword 清空再 load()，
+  // 若读 `query` 会拿到 120ms 前的旧关键词，先按旧词拉一页再被迟到的防抖覆盖。
+  return { origin: origin.value, kind: filterKind.value, keyword: keyword.value.trim() };
+}
+/** 是否有任何筛选/搜索在用：决定空结果是「还没有个人记录」还是「没有匹配的收藏」。 */
+const hasActiveFilter = computed(
+  () => origin.value !== "all" || filterKind.value !== "all" || !!keyword.value.trim(),
+);
+/** 当前条件下的总条数（后端 total；无分页元数据的替身回退到已加载条数）。 */
+const totalCount = computed(() => chat.favoriteTotal ?? items.value.length);
+
+const draft = ref<RecordDraft | null>(null);
+const saving = ref(false);
+/** 乐观锁冲突：另一窗口已写入新版本。草稿保留在编辑器里，可重载最新版（原草稿进备份）。 */
+const conflict = ref(false);
+/** 记录已被另一窗口显式删除：草稿保留，可另存为新笔记。 */
+const recordMissing = ref(false);
+/** 重新载入最新版前暂存的本机草稿（内存 + safeStorage 持久化，可一键恢复）。 */
+const draftBackup = ref<{ title: string; body: string } | null>(null);
+let initialDraft = "";
+
+function draftBackupKey(id: string): string {
+  return `gosslan.record-draft.${id}`;
+}
+function readDraftBackup(id: string | null): { title: string; body: string } | null {
+  if (!id) return null;
+  const raw = storageGet(draftBackupKey(id));
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { title?: unknown; body?: unknown };
+    if (typeof parsed.title !== "string" || typeof parsed.body !== "string") return null;
+    return { title: parsed.title, body: parsed.body };
+  } catch {
+    return null;
+  }
+}
+function storeDraftBackup(id: string | null, value: { title: string; body: string }) {
+  draftBackup.value = value;
+  if (!id) return;
+  // 走 safeStorage 唯一出口：存储不可用/配额满时只少一份跨窗口备份，内存里那份仍可恢复。
+  storageSet(draftBackupKey(id), JSON.stringify(value));
+}
+function clearDraftBackup(id: string | null) {
+  draftBackup.value = null;
+  if (!id) return;
+  storageRemove(draftBackupKey(id));
+}
+
+function editRecord(f?: FavoriteEntry) {
+  const saved = f?.edit;
+  // 文本/代码用原文当正文；图片/文件/合并/卡片用可读标题、正文留空（不把 JSON 载荷灌进正文）。
+  draft.value = {
+    id: f?.id ?? null,
+    ...initialRecordDraft(f, saved, f ? rowTitle(f) : ""),
+  };
+  initialDraft = JSON.stringify(draft.value);
+  conflict.value = false;
+  recordMissing.value = false;
+  draftBackup.value = readDraftBackup(f?.id ?? null);
+}
+function closeDraft() {
+  draft.value = null;
+  conflict.value = false;
+  recordMissing.value = false;
+  draftBackup.value = null;
+}
+function discardDraft() {
+  if (saving.value) return;
+  if (JSON.stringify(draft.value) === initialDraft || window.confirm(t("records.discard"))) closeDraft();
+}
+async function saveDraft() {
+  if (!draft.value || saving.value) return;
+  const { id, title, body, revision } = draft.value;
+  saving.value = true;
+  conflict.value = false;
+  recordMissing.value = false;
+  try {
+    const key = await api.savePersonalRecord(id, title, body, revision);
+    clearDraftBackup(id);
+    closeDraft();
+    // 编辑/新建后回到「全部 + 无搜索」的首页：刚编辑的记录按 editedAt 排最前，必须能看到。
+    await resetAndLoad();
+    const record = items.value.find(f => f.id === key);
+    if (record) {
+      selectItem(record);
+    } else {
+      // 刚编辑的记录可能不在第一页（深链打开、或排序键未如预期前移）：按 id 单条取回并选中，
+      // 不能默默停在旧详情/列表上。
+      const fetched = await chat.fetchFavoriteRecord(key).catch(() => null);
+      if (fetched) selectItem(fetched);
+    }
+  } catch (error) {
+    // 任何失败都保留草稿：冲突/记录被删给可恢复入口，其余交给 toast + 重试。
+    if (isRecordEditConflict(error)) conflict.value = true;
+    else if (isRecordNotFound(error)) recordMissing.value = true;
+    else app.toastError(error, t("records.saveError"));
+  } finally {
+    saving.value = false;
+  }
+}
+
+/** 冲突后重载最新版本：先把本机草稿备份下来，再换成服务端最新稿（revision 随之更新）。 */
+async function reloadLatest() {
+  if (!draft.value || saving.value) return;
+  const id = draft.value.id;
+  const localDraft = { title: draft.value.title, body: draft.value.body };
+  // 冲突来源可能是另一窗口的编辑：按 id 单条取最新稿（深链/被当前筛选排除的记录也能重载），
+  // 不再依赖“它恰好还在已加载的页里”。这里**直接读后端**，不能走 store 的本地缓存：
+  // 冲突正是因为本地页里的编辑稿已经旧了。
+  let f: FavoriteEntry | null;
+  try {
+    f = id ? await api.getFavoriteRecord(id) : null;
+  } catch (error) {
+    app.toastError(error, t("records.reloadFailed"));
+    return;
+  }
+  if (!id) return;
+  if (!f) {
+    // 记录已被显式删除：保留草稿，转为「另存为新笔记」的恢复入口。
+    recordMissing.value = true;
+    conflict.value = false;
+    return;
+  }
+  const latest = f.edit;
+  if (!latest) {
+    app.toast(t("records.reloadFailed"), "error");
+    return;
+  }
+  storeDraftBackup(id, localDraft);
+  draft.value = { id, ...latestRecordDraft(f, latest, rowTitle(f)) };
+  initialDraft = JSON.stringify(draft.value);
+  conflict.value = false;
+  recordMissing.value = false;
+  if (active.value?.id === id) {
+    active.value = f;
+    activeFromList.value = false;
+  }
+  app.toast(t("records.draftKept"), "info");
+}
+
+/** 把备份的本机草稿放回编辑器（revision 仍是重载后的最新版，保存会显式覆盖最新版）。 */
+function restoreDraft() {
+  if (!draft.value || !draftBackup.value) return;
+  draft.value = { ...draft.value, title: draftBackup.value.title, body: draftBackup.value.body };
+  clearDraftBackup(draft.value.id);
+  conflict.value = false;
+  recordMissing.value = false;
+  app.toast(t("records.draftRestored"), "info");
+}
+
+/** 记录被另一窗口删除：把保留的草稿另存为新笔记（新 id / revision 0）。 */
+async function saveDraftAsNew() {
+  if (!draft.value || saving.value) return;
+  const previousId = draft.value.id;
+  draft.value = { ...draft.value, id: null, revision: 0 };
+  recordMissing.value = false;
+  conflict.value = false;
+  draftBackup.value = null;
+  // 原记录已不存在：旧备份没有恢复目标，落成新笔记后由正常保存流程清掉。
+  if (previousId) {
+    storageRemove(draftBackupKey(previousId));
+  }
+  await saveDraft();
+}
 
 /** 收藏详情是页面级路由：/favorites/:favId。桌面与移动共用，返回由路由承载。 */
 const routeFavId = computed(() =>
   route?.name === "favorite" ? String(route.params.favId ?? "") : "",
 );
-watch(
-  [routeFavId, items],
-  () => {
-    if (!route) return;
-    if (route.name === "favorites") {
-      active.value = null;
+
+/** 正在按 id 解析深链目标（同一 id 不重复发 IPC）。 */
+let resolvingRouteId = "";
+
+/**
+ * 深链目标不在已加载页里（第 N 页 / 被当前筛选排除）：按 id 单条取回。
+ * 明确不存在才回列表并提示；读取失败保留地址（不把“读不到”误判成“不存在”）。
+ */
+async function resolveRouteRecord(id: string) {
+  if (!router || resolvingRouteId === id) return;
+  resolvingRouteId = id;
+  try {
+    const rec = await chat.fetchFavoriteRecord(id);
+    if (routeFavId.value !== id) return;
+    if (rec) {
+      active.value = rec;
+      activeFromList.value = false;
       return;
     }
-    if (route.name !== "favorite") return;
-    active.value = items.value.find((f) => f.id === routeFavId.value) ?? null;
+    app.toast(t("favorite.notFound"), "info");
+    void replaceRoute(router, { name: "favorites" });
+  } catch {
+    // 读取失败：保留地址，下次列表变化/重试时再解析。
+  } finally {
+    if (resolvingRouteId === id) resolvingRouteId = "";
+  }
+}
+
+watch(
+  routeFavId,
+  (id) => {
+    if (route?.name === "favorites") active.value = null;
+    // 切到另一条深链目标：先清掉旧详情，等列表/单条取回到位（避免短暂显示上一条）。
+    else if (id && active.value?.id !== id) active.value = null;
   },
   { immediate: true },
 );
 
 /**
- * 无效 / 已删除的 favId：读取完成后确认列表里没有它，就回收藏列表并说明原因。
- * 不这么做的话 URL 停在 `/favorites/<不存在>`、界面却退回列表 = 地址与选中的真相分叉。
+ * 路由 ↔ 详情同步：
+ *  · 目标在当前已加载页里 ⇒ 直接用列表行（含最新编辑稿/available）；
+ *  · 不在页里（深链/翻页外/被筛选排除）⇒ 等首轮读取完成后按 id 单条取回，不判死刑；
+ *  · 只有单条取回明确为 null 才回收藏列表并提示（保持地址与选中真相一致）。
  * 读取失败时不跳（保留重试入口），避免把「读不到」误判成「不存在」。
  */
 watch(
-  [loadedOnce, failed, items, routeFavId],
+  [routeFavId, items, loadedOnce, failed],
   () => {
-    if (!router || !route || route.name !== "favorite" || !loadedOnce.value || failed.value) return;
-    if (!routeFavId.value || items.value.some((f) => f.id === routeFavId.value)) return;
-    app.toast(t("favorite.notFound"), "info");
-    void replaceRoute(router, { name: "favorites" });
+    if (!router || !route || route.name !== "favorite") return;
+    const id = routeFavId.value;
+    if (!id) return;
+    const found = items.value.find((f) => f.id === id);
+    if (found) {
+      active.value = found;
+      activeFromList.value = true;
+      return;
+    }
+    if (!loadedOnce.value || failed.value) return;
+    void resolveRouteRecord(id);
   },
   { immediate: true },
 );
 
 /** 页头标题（有收藏数时显示条数，否则显示「收藏」）。 */
 const headerTitle = computed(() =>
-  items.value.length ? t("favorite.count", { n: items.value.length }) : t("favorite.title"),
+  totalCount.value ? t("favorite.count", { n: totalCount.value }) : t("favorite.title"),
 );
 
 async function load() {
-  loading.value = true;
+  // 只有首轮读取用整页 Spinner；筛选/搜索/编辑/删除后的刷新保留页面（尤其是搜索框，
+  // 否则防抖一触发整页卸载输入框、焦点与后续键入全丢）。请求回来前保留旧页，随后整体替换。
+  const initialLoad = !loadedOnce.value;
+  if (initialLoad) loading.value = true;
   failed.value = false;
   try {
-    await chat.refreshFavorites();
+    await chat.refreshFavorites(currentQuery());
     loadError.value = "";
+    void nextTick(() => listScroll.value?.scrollToTop?.());
   } catch (e) {
     failed.value = true;
     loadError.value = detailText(e);
@@ -198,16 +438,158 @@ async function load() {
   }
 }
 
+/**
+ * 筛选/搜索/编辑/删除后重置到「当前查询的首页」：分页游标作废，列表从第一条重新加载。
+ * 筛选变化由 watcher 触发；编辑保存后的整体重置走 `resetAndLoad`（避免 watcher 重复打）。
+ */
+let suppressAutoReload = false;
+watch([origin, filterKind, query], () => {
+  if (suppressAutoReload) return;
+  void load();
+});
+
+/** 保存编辑后重置到「全部 + 无搜索」首页，只发一次加载。 */
+async function resetAndLoad() {
+  suppressAutoReload = true;
+  origin.value = "all";
+  keyword.value = "";
+  filterKind.value = "all";
+  await nextTick();
+  suppressAutoReload = false;
+  await load();
+}
+
+/** 滚到底自动取下一页（页面较短时用户点底部「加载更多」按钮）。 */
+async function loadMore() {
+  if (chat.favoritesLoadingMore || !chat.favoriteHasMore) return;
+  await chat.loadMoreFavorites();
+}
+function onListScroll() {
+  const scroller = listScroll.value;
+  if (!scroller || typeof scroller.isAtBottom !== "function") return;
+  if (scroller.isAtBottom(160)) void loadMore();
+}
+
+/**
+ * 自聊旧历史补录进度（后端后台分批跑）：
+ * 打开面板时订阅 `personal-records-changed`，并在事件之外再兜一层轮询：
+ * `running=true` 或还有非失败项（`pending > failed`）时继续；`pending` 包含历史失败项，
+ * 所以 `!running && pending > 0 && pending === failed` 是「只剩失败项」—— 停止自动轮询、
+ * 提示可重试（重试 = 调 listFavorites 重新排程失败项），绝不无限轮询。
+ */
+const importStatus = ref<SelfRecordImportStatus | null>(null);
+const selfImportRetrying = ref(false);
+const importActive = computed(() => {
+  const s = importStatus.value;
+  return !!s && s.pending > 0 && (s.running || s.pending > s.failed);
+});
+const importBlocked = computed(() => {
+  const s = importStatus.value;
+  return !!s && !s.running && s.pending > 0 && s.pending === s.failed;
+});
+const importPending = computed(() => selfImportRetrying.value || importActive.value);
+let selfImportTimer: ReturnType<typeof setTimeout> | null = null;
+let selfImportInFlight = false;
+/** 重试后短暂强制轮询（覆盖分页读取排程失败项到 running 翻 true 之间的竞态）。 */
+let selfImportRetryBoost = 0;
+let disposed = false;
+/** 订阅/轮询的卸载全部交给 initScope：迟到拿到的 unlisten 会被就地执行。 */
+const importScope = createInitScope();
+importScope.onDispose(() => {
+  disposed = true;
+  if (selfImportTimer !== null) {
+    clearTimeout(selfImportTimer);
+    selfImportTimer = null;
+  }
+});
+
+function scheduleSelfImportPoll(delay = 1200) {
+  if (disposed || selfImportTimer !== null) return;
+  selfImportTimer = setTimeout(() => {
+    selfImportTimer = null;
+    void pollSelfImport();
+  }, delay);
+}
+
+async function pollSelfImport(force = false) {
+  if (disposed || selfImportInFlight) return;
+  if (typeof api.selfRecordImportStatus !== "function") return;
+  selfImportInFlight = true;
+  try {
+    const status = await api.selfRecordImportStatus();
+    if (disposed) return;
+    importStatus.value = status;
+    const boosted = force || selfImportRetryBoost > 0;
+    if (selfImportRetryBoost > 0) selfImportRetryBoost -= 1;
+    // 失败项重试的短窗口之外，只有「在跑」或「还有能推进的项」才继续。
+    if (status.pending > 0 && (status.running || status.pending > status.failed || boosted)) {
+      try {
+        await chat.refreshFavorites(currentQuery());
+      } catch {
+        // 读失败不打断面板；下一轮轮询/事件再试。
+      }
+      if (!disposed) scheduleSelfImportPoll();
+    }
+  } catch {
+    // 状态读取失败（非 Tauri 环境/命令失败）不影响面板主流程。
+  } finally {
+    selfImportInFlight = false;
+  }
+}
+
+/** 失败项重试：分页读取（list_favorites_page）会重新排程失败名单；随后短暂强制轮询直到进度变化。 */
+async function retrySelfImport() {
+  if (selfImportRetrying.value || disposed) return;
+  selfImportRetrying.value = true;
+  selfImportRetryBoost = 3;
+  try {
+    await chat.refreshFavorites(currentQuery());
+  } catch {
+    // 本次读取失败也照常拉状态轮询：后端可能已在重试。
+  } finally {
+    selfImportRetrying.value = false;
+  }
+  void pollSelfImport(true);
+}
+
+async function onRecordsChanged() {
+  if (disposed) return;
+  try {
+    await chat.refreshFavorites(currentQuery());
+  } catch {
+    // ignore; 轮询会继续兜底
+  }
+  void pollSelfImport();
+}
+
 // 每次进入页面都重拉：页面不在时用户可能在别处收藏过（消息菜单），缓存旧快照会少条目。
 // 组件由 v-if 挂载，挂载即代表"刚打开"，各 ref 初始都是 null（干净状态），直接拉一次即可。
-onMounted(() => void load());
+onMounted(() => {
+  void load();
+  void pollSelfImport();
+  const subscribe = api.onPersonalRecordsChanged;
+  if (typeof subscribe === "function") {
+    try {
+      void Promise.resolve(subscribe.call(api, () => void onRecordsChanged()))
+        .then((off) => {
+          importScope.onDispose(() => off());
+        })
+        .catch(() => {});
+    } catch {
+      // 非 Tauri 环境/测试替身没有事件通道：靠轮询兜底。
+    }
+  }
+});
 
-// 面板关闭（组件卸载）时放掉本面板用过的预览 objectURL。
-// 为什么必须在**这里**：`dropFavoritePreview` 原先只在"删单条收藏"时调用，而关面板
+// 面板关闭（组件卸载）：停掉补录轮询与事件订阅，并放掉本面板用过的预览 objectURL。
+// 为什么必须在这里：`dropFavoritePreview` 原先只在"删单条收藏"时调用，而关面板
 // 只是卸载组件、缓存仍挂在模块上 ⇒ 看过一屏收藏图再关掉，那几十 MB 一直留着
 // （收藏的图往往是原图大小，这是这份独立缓存最大的泄漏面）。
 // 判据：面板由 `v-else-if` 挂载 ⇒ 关闭必然走卸载，onUnmounted 是唯一不漏的挂钩点。
-onUnmounted(() => clearFavoritePreviews());
+onUnmounted(() => {
+  importScope.dispose();
+  clearFavoritePreviews();
+});
 
 /** 单条收藏里参与搜索的文本。 */
 function searchText(f: FavoriteEntry): string {
@@ -239,8 +621,10 @@ function cardText(f: FavoriteEntry): string | null {
 /**
  * 搜索 + 筛选后的列表。
  *
- * 搜索是"在大列表里找一条"的主路径（PC 微信的搜索框在顶上），所以匹配范围要覆盖用户
- * 实际记得的信息：文本/代码看正文，图片/文件看文件名，合并转发看标题与每条摘要。
+ * P1-08 起排序/分类/类型/搜索都先由后端 SQL 在**全量**记录上完成（keyset 分页），这里只对
+ * 已加载的当前页做同一口径的防御性复筛：语料 = 原文 `content` + 编辑稿标题/正文 + 文件展示名，
+ * 与后端 `list_favorites_page` 的 SQL 一致 —— 不能只认前端“人话摘要”，否则会把后端
+ * 依据 content 命中的卡片/合并转发记录误过滤掉（静默漏项）。
  */
 const filtered = computed(() => {
   const kw = query.value.trim().toLowerCase();
@@ -253,9 +637,13 @@ const filtered = computed(() => {
     return f.kind === filterKind.value;
   };
   return items.value.filter((f) => {
+    if (!matchesRecordTab(f, origin.value)) return false;
     if (!byKind(f)) return false;
     if (!kw) return true;
-    return searchText(f).toLowerCase().includes(kw);
+    // 原文快照、文件名、编辑稿标题与正文都参与匹配（编辑稿不回写原文，但两边都能搜到）。
+    const fileName =
+      f.kind === "file" || f.kind === "image" ? (parseFileMeta(f.content)?.name ?? "") : "";
+    return recordSearchCorpus(f, f.content, fileName).join(" ").toLowerCase().includes(kw);
   });
 });
 
@@ -280,6 +668,8 @@ function displayName(f: FavoriteEntry): string {
 
 /** 列表行的标题（PC 微信那种"一行标题 + 一行摘要"）。 */
 function rowTitle(f: FavoriteEntry): string {
+  const edit = f.edit;
+  if (edit?.title || edit?.body) return edit.title || edit.body.slice(0, 60);
   // 未知 kind（对端 Gosslan 比本机新）的载荷是 JSON：既不能原样显示，也不能落到
   // `displayName()` 的兜底 —— 那等于给一条不认识的东西编一个"文件"身份。
   if (!isKnownKind(f.kind)) return t("msg.preview.unsupported");
@@ -470,7 +860,8 @@ function openMenuAt(e: MouseEvent, f: FavoriteEntry) {
 /** 选中一条：写入 /favorites/:favId（桌面右栏与移动详情都由路由恢复）。 */
 function selectItem(f: FavoriteEntry) {
   active.value = f;
-  if (router && route && String(route.name ?? "").startsWith("favorites")) {
+  activeFromList.value = true;
+  if (router && route && (route.name === "favorites" || route.name === "favorite")) {
     const target = { name: "favorite", params: { favId: f.id } } as const;
     // 列表→详情用 push（返回能回到列表）；详情内换一条用 replace，切几次都不会
     // 在历史里留下「上一条、上上一条」，返回仍是干净的列表。
@@ -502,7 +893,7 @@ async function copyItem(f: FavoriteEntry) {
   menu.value = null;
   try {
     if (f.kind === "text" || f.kind === "code") {
-      await copyContent("favorite", f.content);
+      await copyContent("favorite", f.edit?.body || f.content);
       app.toast(t("common.copied"), "success");
       return;
     }    if (f.kind === "merge") {
@@ -614,47 +1005,119 @@ async function saveItem(f: FavoriteEntry) {
   }
 }
 
-const forwardKind = computed<MsgKind>(() => forward.value?.kind ?? "text");
-const forwardSnippet = computed(() => {
+/** 以 store 里的当前记录为准：编辑稿/收藏状态可能在本面板之外更新过。 */
+const forwardEntry = computed<FavoriteEntry | null>(() => {
   const f = forward.value;
-  return f ? rowTitle(f) : "";
+  if (!f) return null;
+  return chat.favorites.find((x) => x.id === f.id) ?? f;
+});
+const forwardKind = computed<MsgKind>(() => forwardEntry.value?.kind ?? "text");
+const forwardSnippet = computed(() => {
+  const f = forwardEntry.value;
+  if (!f) return "";
+  if (f.kind === "text" || f.kind === "code") return (f.edit?.body || f.content).slice(0, 200);
+  return isTransferKind(f.kind) ? displayName(f) : searchText(f).slice(0, 200);
 });
 
 function startForward(f: FavoriteEntry) {
   menu.value = null;
+  forwardError.value = "";
   forward.value = f;
   // 收藏页已是普通页面（不是 Dialog），转发弹窗直接压在它上面即可，
   // 不再需要先关页面（旧版是为了避开「BaseModal 与 ForwardModal 两个 Dialog 不能共存」）。
 }
 
-async function doForward(convId: string) {
-  const f = forward.value;
+function closeForward() {
+  if (forwardBusy.value) return;
   forward.value = null;
-  if (!f) return;
+  forwardError.value = "";
+}
+
+async function doForward(convId: string) {
+  // 06：提交中锁死，双击/重复 pick 只发一次；失败保留弹窗与已选目标（成功才关闭）。
+  if (forwardBusy.value) return;
+  const shown = forward.value;
+  if (!shown) return;
+  // 确认时重新校验来源：记录可能已被另一窗口显式删除，或附件副本已不可用。
+  // 已加载列表里的行优先；深链取回详情（不在当前页）用 active；列表里已找不到时按 id
+  // 重新取一条（分页后“不在已加载页”不等于“不存在”，但要能分辨“已被删除”）。
+  let f: FavoriteEntry | null = chat.favorites.find((x) => x.id === shown.id) ?? null;
+  if (!f && active.value?.id === shown.id && !activeFromList.value) f = active.value;
+  if (!f) {
+    try {
+      f = await chat.fetchFavoriteRecord(shown.id);
+    } catch {
+      f = null;
+    }
+  }
+  if (!f) {
+    // 失败保留确认窗与错误档：记录虽已被另一窗口删除，让用户看到原因后再自行关闭。
+    forwardError.value = t("favorite.notFound");
+    app.toast(t("favorite.notFound"), "info");
+    return;
+  }
+  if (!chat.conversations.some((c) => c.id === convId)) {
+    forwardError.value = t("msg.forwardTargetGone");
+    app.toast(t("msg.forwardTargetGone"), "info");
+    return;
+  }
+  const meta = isTransferKind(f.kind) ? parseFileMeta(f.content) : null;
+  const sticker = !!meta && isStickerMeta(meta);
+  if (isTransferKind(f.kind) && (!f.available || (!sticker && !f.media_path))) {
+    forwardError.value = t("favorite.mediaGone");
+    app.toast(t("favorite.mediaGone"), "error");
+    return;
+  }
+  forwardBusy.value = true;
+  forwardError.value = "";
   try {
     // 媒体（文件 + 图片）都按收藏夹里的独立副本重发；判据只在 `isTransferKind` 一处。
     // ⚠️ 这里**不传 msgId**：收藏的 media_path 是收藏夹自己的副本，不是原消息那条路径，
     // 后端「路径必须归这条消息」的闸会把它当成越权拒掉（那条闸只适用于"转发原消息"）。
     if (isTransferKind(f.kind)) {
-      if (isStickerMeta(parseFileMeta(f.content))) {
-        await api.forwardFavoriteSticker(convId, f.id);
-        return;
+      if (sticker) {
+        // 贴纸成功时后端返回 transfer id；失败会 reject（此处 catch）或被替身返回空值，
+        // 空值同样不能当成功关窗（P1-05）。
+        const sent = await api.forwardFavoriteSticker(convId, f.id);
+        if (!sent) {
+          forwardError.value = t("chat.toast.forwardFail");
+          return;
+        }
+      } else {
+        if (!f.media_path) {
+          forwardError.value = t("favorite.mediaGone");
+          app.toast(t("favorite.mediaGone"), "error");
+          return;
+        }
+        // 收藏副本路径是 `{favoriteId}.{ext}`；显示名必须取 content.name 里的原名。
+        // ⚠️ 不能用 `metaOf(f)?.name`：它在缺 name 时会补成本地化的「文件 / File」，
+        // 那会被当成线上文件名发给对方。只认真实原名；没有就让后端回落到副本 basename。
+        const displayName = parseFileMeta(f.content)?.name;
+        // ⚠️ 文件/图片转发：sendFileTo / sendGroupFileTo 失败时自己 toast 并返回 null（不抛），
+        // 所以必须检查真实返回值 —— 否则没发出去也会走到关窗（P1-05 根因）。
+        let sent: string | null;
+        if (convId.startsWith("group:")) {
+          sent = await chat.sendGroupFileTo(convId.slice(6), f.media_path, undefined, displayName);
+        } else {
+          sent = await chat.sendFileTo(convId, f.media_path, undefined, undefined, displayName);
+        }
+        if (!sent) {
+          // 具体失败原因已由 media 封装 toast；这里只补弹窗内的错误档并保留内容/已选目标。
+          forwardError.value = t("chat.toast.forwardFail");
+          return;
+        }
       }
-      if (!f.media_path) {
-        app.toast(t("favorite.mediaGone"), "error");
-        return;
-      }
-      // 收藏副本路径是 `{favoriteId}.{ext}`；显示名必须取 content.name 里的原名。
-      // ⚠️ 不能用 `metaOf(f)?.name`：它在缺 name 时会补成本地化的「文件 / File」，
-      // 那会被当成线上文件名发给对方。只认真实原名；没有就让后端回落到副本 basename。
-      const displayName = parseFileMeta(f.content)?.name;
-      if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), f.media_path, undefined, displayName);
-      else await chat.sendFileTo(convId, f.media_path, undefined, undefined, displayName);
     } else {
-      await chat.send(convId, f.content, f.kind);
+      // 文本/代码/合并等：chat.send 失败按抛出处理（不进上面的 null 分支），成功才关窗。
+      await chat.send(convId, (f.kind === "text" || f.kind === "code") ? f.edit?.body || f.content : f.content, f.kind);
     }
+    // 成功才收弹窗（预览显示什么就发什么；失败保留原选择便于重试）。
+    forward.value = null;
   } catch (e) {
+    forwardError.value = detailText(e);
     app.toastError(e, t("chat.toast.forwardFail"));
+  } finally {
+    forwardBusy.value = false;
   }
 }
 
@@ -681,29 +1144,63 @@ async function locate(f: FavoriteEntry) {
   if (r !== "found") app.toast(t("favorite.msgGone"), "info");
 }
 
-function askDelete(f: FavoriteEntry) {
+function askUnfavorite(f: FavoriteEntry) {
   menu.value = null;
-  pendingDelete.value = f;
+  pendingRemove.value = { item: f, intent: "unfavorite" };
 }
 
-async function confirmDelete() {
-  const f = pendingDelete.value;
-  pendingDelete.value = null;
-  if (!f) return;
+/** 显式删除整条记录（自聊已收藏时也用它，区别于「取消收藏」）。 */
+function askDelete(f: FavoriteEntry) {
+  menu.value = null;
+  pendingRemove.value = { item: f, intent: "delete" };
+}
+
+/** 主按钮：自聊已收藏 → 取消收藏；其余 → 删除记录。 */
+function askRemove(f: FavoriteEntry) {
+  if (isUnfavoriteAction(f)) askUnfavorite(f);
+  else askDelete(f);
+}
+
+async function confirmRemove() {
+  const pending = pendingRemove.value;
+  pendingRemove.value = null;
+  if (!pending) return;
+  const { item: f, intent } = pending;
   try {
-    await chat.removeFavorite(f.id);
-    // 顺手释放预览缓存：objectURL 不 revoke 会一直占着那份字节的内存。
-    dropFavoritePreview(f.id);
-    const rest = { ...thumbs.value };
-    delete rest[f.id];
-    thumbs.value = rest;
-    if (active.value?.id === f.id) {
-      active.value = null;
-      if (router && route?.name === "favorite") void replaceRoute(router, { name: "favorites" });
+    if (intent === "unfavorite") {
+      // 只清 favorited：记录仍留在「发给自己」与「全部」，不销毁自聊归属。
+      await chat.unfavoritePersonalRecord(f.id);
+      app.toast(t("records.unfavorited"), "success");
+    } else {
+      await chat.removeFavorite(f.id);
+      // 顺手释放预览缓存：objectURL 不 revoke 会一直占着那份字节的内存。
+      dropFavoritePreview(f.id);
+      const rest = { ...thumbs.value };
+      delete rest[f.id];
+      thumbs.value = rest;
+      clearDraftBackup(f.id);
+      if (active.value?.id === f.id) {
+        active.value = null;
+        if (router && route?.name === "favorite") void replaceRoute(router, { name: "favorites" });
+      }
+      app.toast(t("favorite.deleted"), "success");
     }
-    app.toast(t("favorite.deleted"), "success");
+    // 取消/删除后重置到当前筛选的首页（游标作废）：列表与后端一致；
+    // 显式删除后的补录/重扫不得让记录复活。
+    try {
+      await chat.refreshFavorites(currentQuery());
+    } catch {
+      // 刷新失败不影响本次操作的成功提示；下次打开会重读。
+    }
+    if (intent === "unfavorite" && active.value?.id === f.id) {
+      // 自聊记录取消收藏后仍在：详情同步成最新状态；若被当前筛选排除，保留当前阅读位置。
+      active.value =
+        chat.favorites.find((x) => x.id === f.id) ?? { ...f, favorited: false };
+      activeFromList.value = !!chat.favorites.find((x) => x.id === f.id);
+    }
+    void pollSelfImport();
   } catch (e) {
-    app.toastError(e, t("favorite.deleteFail"));
+    app.toastError(e, intent === "unfavorite" ? t("records.unfavoriteFail") : t("favorite.deleteFail"));
   }
 }
 </script>
@@ -732,11 +1229,28 @@ async function confirmDelete() {
       @retry="load()"
     />
 
-    <StateBlock
-      v-else-if="items.length === 0"
-      kind="empty"
-      :title="t('favorite.empty')"
-    />
+    <div v-else-if="items.length === 0 && !hasActiveFilter" class="m-auto flex flex-col items-center gap-3">
+      <StateBlock kind="empty" :title="t('favorite.empty')" />
+      <p v-if="importPending" data-record-importing class="text-caption text-[var(--gosslan-text-2)]">
+        {{ t("records.importing", { n: importStatus?.pending ?? 0 }) }}
+      </p>
+      <div
+        v-else-if="importBlocked"
+        data-record-import-blocked
+        class="flex flex-wrap items-center gap-2 text-caption text-[var(--gosslan-text-2)]"
+      >
+        <span>{{ t("records.importBlocked") }}</span>
+        <button
+          type="button"
+          data-record-import-retry
+          class="tap-safe rounded-[var(--gosslan-radius-sm)] px-1.5 py-0.5 text-[var(--gosslan-accent-ink)] hover:bg-[var(--gosslan-hover)]"
+          @click="retrySelfImport"
+        >
+          {{ t("common.retry") }}
+        </button>
+      </div>
+      <PrimaryBtn data-create-note @click="editRecord()">{{ t("records.new") }}</PrimaryBtn>
+    </div>
 
     <div v-else class="flex min-h-0 flex-1 flex-col">
       <!-- 两栏：左列表（搜索+筛选+列表）+ 右详情；窄屏退化成两级（列表 ↔ 详情）。
@@ -774,6 +1288,30 @@ async function confirmDelete() {
               <span class="text-title font-semibold text-[var(--gosslan-text)]">{{ t("nav.favorites") }}</span>
             </div>
             <!-- 统一搜索框：输入框本体仍与列表内容同一条左缘（探针按 input 左缘对账）。 -->
+            <PrimaryBtn data-create-note @click="editRecord()">{{ t("records.new") }}</PrimaryBtn>
+            <div class="flex flex-wrap gap-1">
+              <button v-for="tab in sources" :data-record-origin="tab.key" :key="tab.key" class="tap-safe rounded-full px-2 py-1 text-caption"
+                :class="origin === tab.key ? 'bg-[var(--gosslan-primary-light)] text-[var(--gosslan-accent-ink)]' : 'text-[var(--gosslan-text-2)]'"
+                :aria-pressed="origin === tab.key" @click="origin = tab.key">{{ t(tab.label) }}</button>
+            </div>
+            <p v-if="importPending" data-record-importing class="text-caption text-[var(--gosslan-text-2)]">
+              {{ t("records.importing", { n: importStatus?.pending ?? 0 }) }}
+            </p>
+            <div
+              v-else-if="importBlocked"
+              data-record-import-blocked
+              class="flex flex-wrap items-center gap-2 text-caption text-[var(--gosslan-text-2)]"
+            >
+              <span>{{ t("records.importBlocked") }}</span>
+              <button
+                type="button"
+                data-record-import-retry
+                class="tap-safe rounded-[var(--gosslan-radius-sm)] px-1.5 py-0.5 text-[var(--gosslan-accent-ink)] hover:bg-[var(--gosslan-hover)]"
+                @click="retrySelfImport"
+              >
+                {{ t("common.retry") }}
+              </button>
+            </div>
             <SearchField
               v-model="keyword"
               class="w-full"
@@ -785,6 +1323,7 @@ async function confirmDelete() {
             <div class="flex shrink-0 items-center gap-0.5 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-bg)] p-0.5">
               <button
                 v-for="f in FILTERS"
+                :data-record-format="f.key"
                 :key="f.key"
                 type="button"
                 class="tap-safe min-h-7 flex-1 whitespace-nowrap rounded-[var(--gosslan-radius-sm)] px-2 py-1 text-center text-caption transition"
@@ -798,7 +1337,7 @@ async function confirmDelete() {
               </button>
             </div>
           </div>
-          <OverlayScroll class="gosslan-list-scroll min-h-0 min-w-0 flex-1">
+          <OverlayScroll ref="listScroll" class="gosslan-list-scroll min-h-0 min-w-0 flex-1" @scroll="onListScroll">
           <!-- 每行：行本身是 <button>（可聚焦、可回车），移动端的「⋯」放在**兄弟层**用绝对定位
                —— 不能嵌在行按钮里（<button> 套 <button> 是非法 HTML，浏览器会把它拆出去，
                表现是"⋯ 点了没反应"或整行都被点）。 -->
@@ -807,6 +1346,7 @@ async function confirmDelete() {
           <TransitionGroup name="list-row">
           <div v-for="row in rows" :key="row.f.id" class="relative min-w-0 overflow-hidden">
             <button
+              :data-record-id="row.f.id"
               class="flex w-full min-w-0 items-start gap-2.5 overflow-hidden px-3 py-2.5 text-left transition"
               :class="active?.id === row.f.id
                 ? 'gosslan-row-selected'
@@ -833,7 +1373,9 @@ async function confirmDelete() {
                   class="mt-0.5 flex min-w-0 items-center gap-1.5 truncate text-caption text-[var(--gosslan-text-2)]"
                   :title="row.subtitle ? row.subtitle : undefined"
                 >
-                  <span class="shrink-0 tabular-nums">{{ fmtConversationTime(row.f.favorited_at, t) }}</span>
+                  <span class="shrink-0">{{ t(sourceLabelKey(row.f)) }}</span>
+                  <span aria-hidden="true" class="opacity-60">·</span>
+                  <span class="shrink-0 tabular-nums">{{ fmtConversationTime(row.f.edit?.editedAt ?? row.f.favorited_at, t) }}</span>
                   <template v-if="row.subtitle">
                     <span aria-hidden="true" class="opacity-60">·</span>
                     <span class="min-w-0 truncate" :title="row.subtitle">
@@ -861,6 +1403,32 @@ async function confirmDelete() {
             </button>
           </div>
           </TransitionGroup>
+          <!-- 分页：滚到底自动加载下一页；这里给显式「加载更多」按钮兜底（短列表/键盘/读屏）
+               与失败重试（失败时游标不前进，再点即重试同一页）。 -->
+          <div
+            v-if="chat.favoriteHasMore || chat.favoritesLoadingMore || (chat.favoritesError && filtered.length > 0)"
+            data-record-load-more-wrap
+            class="flex flex-col items-center gap-1 px-3 py-3"
+          >
+            <p
+              v-if="chat.favoritesError && filtered.length > 0"
+              data-record-load-error
+              role="alert"
+              class="text-caption text-[var(--gosslan-danger-ink)]"
+            >
+              {{ t("favorite.loadMoreFail") }}
+            </p>
+            <button
+              v-if="chat.favoriteHasMore"
+              type="button"
+              data-record-load-more
+              :disabled="chat.favoritesLoadingMore"
+              class="tap-safe rounded-[var(--gosslan-radius-md)] px-3 py-1.5 text-caption text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)] disabled:opacity-60"
+              @click="loadMore"
+            >
+              {{ chat.favoritesLoadingMore ? t("favorite.loadingMore") : t("favorite.loadMore") }}
+            </button>
+          </div>
           <StateBlock v-if="filtered.length === 0" kind="empty" :title="t('favorite.noMatch')" />
         </OverlayScroll>
         </div>
@@ -906,6 +1474,15 @@ async function confirmDelete() {
               <span class="shrink-0">{{ t("favorite.from", { time: fmtConversationTime(active.favorited_at, t) }) }}</span>
             </div>
 
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <strong v-if="active.edit?.title" class="break-all">{{ active.edit?.title }}</strong>
+              <SecondaryBtn data-edit-record @click="editRecord(active)">{{ t("records.edit") }}</SecondaryBtn>
+            </div>
+            <!-- 本人编辑稿与收藏时的原文分开读：编辑稿不回写聊天/快照；笔记的正文即编辑稿（后端同事务跟随）。 -->
+            <template v-if="active.edit && originOf(active) !== 'note'">
+              <p v-if="active.edit?.body" class="gosslan-selectable mb-3 whitespace-pre-wrap break-words">{{ active.edit?.body }}</p>
+              <p class="mb-2 text-caption text-[var(--gosslan-text-2)]">{{ t("records.original") }}</p>
+            </template>
             <ClampedText
               v-if="active.kind === 'text' || active.kind === 'code'"
               :text="String(active.content ?? '')"
@@ -1054,6 +1631,7 @@ async function confirmDelete() {
             </button>
             <button
               v-if="isForwardableKind(active.kind)"
+              data-record-forward
               class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
               @click="startForward(active)"
             >
@@ -1086,39 +1664,57 @@ async function confirmDelete() {
             </button>
             <button
               class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-text-2)] transition hover:bg-[var(--gosslan-hover)]"
+              v-if="originOf(active) !== 'note'"
               @click="locate(active)"
             >
               <Icon name="corner-up-left" class="h-4 w-4" aria-hidden="true" />
               <span class="whitespace-nowrap">{{ t("favorite.locate") }}</span>
             </button>
             <button
-              class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption text-[var(--gosslan-danger-ink)] transition hover:bg-[var(--gosslan-danger-soft)]"
-              @click="askDelete(active)"
+              class="tap-safe flex min-h-11 min-w-14 flex-1 flex-col items-center justify-center gap-0.5 rounded-[var(--gosslan-radius-md)] px-2 py-1.5 text-caption transition"
+              :class="isUnfavoriteAction(active)
+                ? 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)]'
+                : 'text-[var(--gosslan-danger-ink)] hover:bg-[var(--gosslan-danger-soft)]'"
+              :data-record-remove="isUnfavoriteAction(active) ? 'unfavorite' : 'delete'"
+              @click="askRemove(active)"
             >
-              <Icon name="trash2" class="h-4 w-4" aria-hidden="true" />
-              <span class="whitespace-nowrap">{{ t("favorite.delete") }}</span>
+              <Icon :name="isUnfavoriteAction(active) ? 'bookmark-minus' : 'trash2'" class="h-4 w-4" aria-hidden="true" />
+              <span class="whitespace-nowrap">{{ t(isUnfavoriteAction(active) ? "records.unfavorite" : "favorite.delete") }}</span>
             </button>
           </div>
         </div>
         </Transition>
         <div v-if="!active" class="hidden flex-1 flex-col items-center justify-center gap-3 text-[var(--gosslan-text-2)] desktop:sm:flex">
           <span class="flex h-14 w-14 items-center justify-center rounded-[var(--gosslan-radius-xl)] bg-[var(--gosslan-panel)] shadow-[inset_0_0_0_1px_var(--gosslan-border)]">
-            <Icon name="bookmark" class="h-6 w-6 opacity-60" aria-hidden="true" />
+            <Icon name="notebook-pen" class="h-6 w-6 opacity-60" aria-hidden="true" />
           </span>
           <span class="text-meta">{{ t("favorite.pickOne") }}</span>
         </div>
       </div>
 
-      <!-- 删除二次确认（内联块，不再叠一个 Dialog） -->
-      <div v-if="pendingDelete" class="m-3 rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] p-3">
+      <!-- 移除二次确认（内联块，不再叠一个 Dialog）：取消收藏只清 favorited，删除记录才真正删行。 -->
+      <div
+        v-if="pendingRemove"
+        :data-record-remove-confirm="pendingRemove.intent"
+        class="m-3 rounded-[var(--gosslan-radius-md)] p-3"
+        :class="pendingRemove.intent === 'delete' ? 'bg-[var(--gosslan-danger-soft)]' : 'bg-[var(--gosslan-hover)]'"
+      >
         <p class="text-body leading-relaxed text-[var(--gosslan-text)]">
-          {{ t("favorite.deleteConfirm") }}
+          {{ t(pendingRemove.intent === "unfavorite" ? "records.unfavoriteConfirm" : "favorite.deleteConfirm") }}
         </p>
         <div class="mt-3 flex justify-end gap-2">
-          <SecondaryBtn size="large" @click="pendingDelete = null">
+          <SecondaryBtn size="large" @click="pendingRemove = null">
             <Icon name="x" class="h-3.5 w-3.5" />{{ t("common.cancel") }}
           </SecondaryBtn>
-          <DangerBtn size="large" @click="confirmDelete">
+          <PrimaryBtn
+            v-if="pendingRemove.intent === 'unfavorite'"
+            size="large"
+            data-confirm-unfavorite
+            @click="confirmRemove"
+          >
+            {{ t("records.unfavorite") }}
+          </PrimaryBtn>
+          <DangerBtn v-else size="large" data-confirm-delete @click="confirmRemove">
             {{ t("common.delete") }}
           </DangerBtn>
         </div>
@@ -1126,6 +1722,59 @@ async function confirmDelete() {
     </div>
 
     <!-- 行菜单：复制 / 转发 / 跳回原消息 / 删除（桌面右键与移动 ⋯ 共用一份实现） -->
+    <BaseModal v-if="draft" open prevent-outside-close :title="t(draft.id ? 'records.edit' : 'records.new')" @close="discardDraft">
+      <div class="flex flex-col gap-3">
+        <input v-model="draft.title" data-draft-title :disabled="saving" :maxlength="RECORD_TITLE_LIMIT" :aria-label="t('records.title')" :placeholder="t('records.title')" class="h-9 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2" />
+        <CharCounter :text="draft.title" :max="RECORD_TITLE_LIMIT" />
+        <textarea v-model="draft.body" data-draft-body :disabled="saving" rows="10" :aria-label="t('records.body')" :placeholder="t('records.body')" class="resize-y rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2" />
+        <!-- 冲突/记录被删都不清草稿：给出可恢复提示与明确入口，不无提示覆盖。 -->
+        <p
+          v-if="conflict"
+          role="alert"
+          data-record-conflict
+          class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] p-3 text-meta leading-relaxed text-[var(--gosslan-text)]"
+        >
+          {{ t("records.conflict") }}
+        </p>
+        <p
+          v-else-if="recordMissing"
+          role="alert"
+          data-record-missing
+          class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-danger-soft)] p-3 text-meta leading-relaxed text-[var(--gosslan-text)]"
+        >
+          {{ t("records.notFoundHint") }}
+        </p>
+        <p
+          v-else-if="draftBackup"
+          role="status"
+          data-record-draft-backup
+          class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] p-3 text-meta leading-relaxed text-[var(--gosslan-text)]"
+        >
+          {{ t("records.draftKept") }}
+        </p>
+      </div>
+      <template #footer>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap gap-2">
+            <PrimaryBtn v-if="conflict" data-reload-latest :disabled="saving" @click="reloadLatest">
+              {{ t("records.reloadLatest") }}
+            </PrimaryBtn>
+            <PrimaryBtn v-else-if="recordMissing" data-save-as-new :disabled="saving" @click="saveDraftAsNew">
+              {{ t("records.saveAsNew") }}
+            </PrimaryBtn>
+            <SecondaryBtn v-else-if="draftBackup" data-restore-draft :disabled="saving" @click="restoreDraft">
+              {{ t("records.restoreDraft") }}
+            </SecondaryBtn>
+          </div>
+          <div class="flex justify-end gap-2">
+            <SecondaryBtn :disabled="saving" @click="discardDraft">{{ t("common.cancel") }}</SecondaryBtn>
+            <PrimaryBtn data-save-record :disabled="saving || conflict || recordMissing || (!draft.title.trim() && !draft.body.trim())" @click="saveDraft">
+              {{ t("common.save") }}
+            </PrimaryBtn>
+          </div>
+        </div>
+      </template>
+    </BaseModal>
     <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" @close="menu = null">
       <DropdownMenuItem
         v-if="!copiesAsFile(menu.item.kind) || isWindows"
@@ -1135,17 +1784,27 @@ async function confirmDelete() {
         <Icon name="copy" />
         {{ t("favorite.copy") }}
       </DropdownMenuItem>
-      <DropdownMenuItem class="gosslan-menu-item" @select="startForward(menu.item)">
+      <DropdownMenuItem data-menu-forward class="gosslan-menu-item" @select="startForward(menu.item)">
         <Icon name="share2" />
         {{ t("favorite.forward") }}
       </DropdownMenuItem>
-      <DropdownMenuItem class="gosslan-menu-item" @select="locate(menu.item)">
+      <DropdownMenuItem v-if="originOf(menu.item) !== 'note'" class="gosslan-menu-item" @select="locate(menu.item)">
         <Icon name="corner-up-left" />
         {{ t("favorite.locate") }}
       </DropdownMenuItem>
       <DropdownMenuSeparator class="gosslan-menu-sep" />
       <DropdownMenuItem
+        v-if="isUnfavoriteAction(menu.item)"
+        class="gosslan-menu-item"
+        data-menu-unfavorite
+        @select="askUnfavorite(menu.item)"
+      >
+        <Icon name="bookmark-minus" />
+        {{ t("records.unfavorite") }}
+      </DropdownMenuItem>
+      <DropdownMenuItem
         class="gosslan-menu-item gosslan-menu-item--danger"
+        data-menu-delete
         @select="askDelete(menu.item)"
       >
         <Icon name="trash2" />
@@ -1159,7 +1818,9 @@ async function confirmDelete() {
     :open="!!forward"
     :kind="forwardKind"
     :snippet="forwardSnippet"
-    @close="forward = null"
+    :busy="forwardBusy"
+    :error="forwardError"
+    @close="closeForward"
     @pick="doForward"
   />
 </template>

@@ -441,6 +441,14 @@ if (!fs.existsSync(BIN)) {
   }
 }
 
+// 公网中转多进程回归：A(仅中转) -- Relay -- B(LAN+中转) -- C(仅 LAN)，自带三实例生命周期与库备份/恢复。
+// 断言数归属见 `scripts/check-doc-numbers.mjs` 的 MODE_LABEL.RELAY。
+if (ROUND === "relay") {
+  const { runRelayRound } = await import("./e2e/rounds/relay.mjs");
+  process.exitCode = await runRelayRound();
+  process.exit(process.exitCode ?? 0);
+}
+
 // E2EE v2 **四节点**验收轮：A/B/C/D 各自独立库/身份/队列，自带四实例生命周期、备份/还原与报告。
 // 默认轮那套 A/B 预置与 L-A/L-B 步骤不适用于四节点 ⇒ 在注册它们之前分流并退出。
 // 边界与场景说明见 scripts/e2e/rounds/e2ee-v2.mjs 文件头（群创建/踢人/退群的 IPC 命令本体不在

@@ -511,7 +511,7 @@ export const useChatStore = defineStore("chat", () => {
   const { convIdOfMessage, flushNow, enqueueMessage, send, resend, sendReminder, shakeConversation, confirmReminder, recallMessage, setMessageRender, getRenderLang, sendReaction, sendDmReaction, deleteMessages, onMessageRecalled, onMessageRenderChanged, PENDING_ACKS_MAX, getPending, pendingAcks } = messagingModule;
   const { clearActiveConversation, refreshConversations, refreshGroups, resetAfterDataCleared, clearAllData, sendReadReceipt, chatViewerLooking, groupReaderIds, unreadJump, locateRequest, clearLocateRequest, locateInLoaded, locateMessageInConv, openConversation, loadMessages, refreshGroupDeliveries, clearHistoryError, loadMoreMessages, onGroupRead, onGroupHistoryProgress, syncGroupHistoryNow, cancelGroupHistory, deleteConversation, setConversationPinned, historyLoadErrors } = conversationsModule;
   const { openTodoByConv, personalTodos, personalTodoItems, myTaskBadge, todoFolds, groupTodoRowsErrors, ensureGroupTodoRows, refreshOpenTodos, todosLoadedOnce, loadGroupTodos, watchGroupTodos, createTodo, updateTodo, sendTodoReply, deleteTodoReply, pinMessage } = todosModule;
-  const { refreshPeers, searchNearbyPeers, refreshFriends, refreshPending, refreshOutgoingRequests, refreshKeyRotations, syncFriendKeys, sendFriendRequest, cancelFriendRequest, removeOutgoingRequest, respondRequest, removeFriend, favorites, refreshFavorites, addFavorite, removeFavorite, addFavorites } = contactsModule;
+  const { refreshPeers, searchNearbyPeers, refreshFriends, refreshPending, refreshOutgoingRequests, refreshKeyRotations, syncFriendKeys, sendFriendRequest, cancelFriendRequest, removeOutgoingRequest, respondRequest, removeFriend, favorites, favoriteTotal, favoriteManualCount, favoriteHasMore, favoritesLoading, favoritesLoadingMore, favoritesLoaded, favoritesError, refreshFavorites, loadMoreFavorites, fetchFavoriteRecord, addFavorite, removeFavorite, unfavoritePersonalRecord, addFavorites } = contactsModule;
   const { activeAnnouncements, publishAnnouncement, refreshAnnouncements, deleteAnnouncement, createGroup, renameGroup, addGroupMember, removeGroupMember, appointAdmin, removeAdmin, transferGroupCreator, leaveGroup, handleSelfRemovedFromGroup } = groupsModule;
   const { sendFileTo, sendGroupFileTo, sendStickerTo, forwardStickerTo, sendImage, stalledTransfers, isTransferStalled, transferStallReason, setTransferStalled, onFileStalled, updateTransferProgress, onFileDone, onGroupFileLog, onFileFailed, groupFileDiag } = mediaModule;
 
@@ -1174,10 +1174,20 @@ export const useChatStore = defineStore("chat", () => {
     isTransferStalled,
     transferStallReason,
     favorites,
+    favoriteTotal,
+    favoriteManualCount,
+    favoriteHasMore,
+    favoritesLoading,
+    favoritesLoadingMore,
+    favoritesLoaded,
+    favoritesError,
     refreshFavorites,
+    loadMoreFavorites,
+    fetchFavoriteRecord,
     addFavorite,
     addFavorites,
     removeFavorite,
+    unfavoritePersonalRecord,
     deleteMessages,
     openConversation,
     clearActiveConversation,

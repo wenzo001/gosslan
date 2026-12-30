@@ -274,8 +274,8 @@ test("我的在线状态 = 任一通道在跑（两个都关才是离线，用�
   const commands = readCommandsSrc();
   assert.match(
     commands,
-    /let present = list\.iter\(\)\.any\(\|c\| c\.running\)/,
-    "present 必须由『任一通道在跑』算出（用 running 而不是 enabled —— 开关开了但起不来不该算在线）",
+    /let present = any_channel_running \|\| relay_connected/,
+    "present 必须由『任一通道在跑，或中继链路已连通』算出（用 running 而不是 enabled —— 开关开了但起不来不该算在线；LAN 关闭时仅中继运行也要算在线）",
   );
   const state = readFileSync(join(RUST_SRC, "state.rs"), "utf8");
   assert.match(state, /pub present: bool/, "运行状态快照必须带 present");

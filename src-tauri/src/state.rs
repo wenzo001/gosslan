@@ -143,6 +143,24 @@ pub struct RelayRuntimeStatus {
     pub connected: bool,
 }
 
+/// 单个好友的公网中转诊断状态（**只给真实观测到的阶段**，不预测对端）。
+///
+/// `stage` 取值是稳定机器串（界面按它取 i18n 文案）：
+/// `connecting` / `paired` / `securing` / `connected` / `reconnecting` /
+/// `waiting_peer` / `server_rejected` / `unreachable` / `identity_failed` /
+/// `session_failed` / `failed` / `idle` / `disabled` / `unconfigured` /
+/// `direct_path`。`detail` 只放不含口令/密钥的错误说明。
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayPeerState {
+    pub peer_id: String,
+    pub stage: String,
+    pub detail: String,
+    pub attempts: u32,
+    pub updated_at: i64,
+    pub last_success_at: Option<i64>,
+}
+
 /// 蓝牙运行时事实（`ChannelStatus` 表达不了的部分）。
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -480,10 +498,25 @@ pub struct Favorite {
     /// 收藏副本的绝对路径（仅 image/file，其余为 None）
     pub media_path: Option<String>,
     pub media_size: i64,
+    /// 来源域：favorite（聊天收藏）/ note（独立笔记）/ self（发给自己）。
+    /// 与 `favorited` 分离，自聊消息被主动收藏后仍保留 self 归属。
+    #[serde(default = "default_favorite_origin")]
+    pub origin: String,
+    /// 是否进入「收藏」分类。取消自聊收藏只清这一位，不删记录。
+    #[serde(default = "default_favorited")]
+    pub favorited: bool,
     /// 副本是否还在磁盘上。**由命令层填充**（db 层不碰文件系统）：列表里给前端渲染
     /// 「已清理」占位用，避免用户点开才发现打不开。
     #[serde(default)]
     pub available: bool,
+}
+
+fn default_favorite_origin() -> String {
+    "favorite".to_string()
+}
+
+fn default_favorited() -> bool {
+    true
 }
 
 /// 会话摘要（会话列表）
@@ -1031,6 +1064,12 @@ pub struct NetworkHandle {
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// LAN 关闭、仅中继运行时的任务句柄（不占 `network` 槽，LAN 状态仍如实为"未运行"）。
+pub struct RelayOnlyHandle {
+    pub shutdown: tokio::sync::watch::Sender<bool>,
+    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
 /// 全局应用状态。
 ///
 /// 加锁约定：所有 `std::sync::Mutex` 一律用
@@ -1402,6 +1441,10 @@ pub struct AppState {
     /// 为什么缓存在内存：转发热路径上 gossip 可能每秒几十条，为了一个策略字段去锁
     /// SQLite 是纯浪费。启动时从 settings 读入，`save_settings` 时更新。
     pub relay_policy: Mutex<crate::mesh::relay_policy::RelayConfig>,
+    /// 公网中转的逐好友阶段观测（内存态，只用于诊断面板/设置页展示）。
+    /// 与 `relay_policy` 一样不落盘：这是"这一轮试到哪了"的运行时事实，重启即重置；
+    /// **不存口令、不存协商密钥、不存消息内容**。规模受绑定好友数约束（只登记好友）。
+    pub relay_peer_states: Mutex<HashMap<String, RelayPeerState>>,
     /// 替别人转发过的群信封（有界、进程内）—— 晚到成员下一次建链时从这里补递（#77）。
     /// 为什么放内存不建表：转发热路径每秒可能几十条，为一份**注定会过期**的缓存去锁
     /// SQLite 是纯浪费；代价是中间人重启后这段历史的补递窗口就没了（边界写进
@@ -1500,6 +1543,9 @@ pub struct AppState {
     pub relay_forward_rate: Mutex<(i64, u32)>,
     /// 网络运行时（None 表示未启动）
     pub network: Mutex<Option<NetworkHandle>>,
+    /// 仅中继运行时的控制面任务（见 `network::start_relay_only`）；`network` 仍为 None
+    /// 时它负责中继/心跳/Presence/Routed，`LanTransport::running` 不被它点亮。
+    pub relay_only: Mutex<Option<RelayOnlyHandle>>,
     /// 待发已读回执：peer_id -> last_read_ts。链路不可用时暂存，
     /// 由建链 / Hello / 心跳（与 outbox 补发同一批触发点）冲刷，只保留最大值。
     pub pending_reads: Mutex<HashMap<String, i64>>,
@@ -2947,6 +2993,7 @@ impl AppState {
             mesh_router: Mutex::new(MeshRouter::new(100_000, 10_000, 6, 4, 256)),
             relay: Mutex::new(RelayManager::new()),
             relay_policy: Mutex::new(relay_policy),
+            relay_peer_states: Mutex::new(HashMap::new()),
             gossip_relay: Mutex::new(crate::mesh::gossip_replay::GossipRelayCache::default()),
             #[cfg(feature = "bluetooth")]
             ble: Mutex::new(None),
@@ -2980,6 +3027,7 @@ impl AppState {
             pending_requests: Mutex::new(HashMap::new()),
             relay_forward_rate: Mutex::new((0, 0)),
             network: Mutex::new(None),
+            relay_only: Mutex::new(None),
             pending_reads: Mutex::new(pending_reads_map),
             pending_group_keys: Mutex::new(HashMap::new()),
             content_pull_cids: Mutex::new(HashMap::new()),
@@ -3079,6 +3127,64 @@ impl AppState {
     /// 更新中继授权内存缓存（`save_settings` 写入设置后调用）。
     pub fn set_relay_policy_config(&self, cfg: crate::mesh::relay_policy::RelayConfig) {
         *self.relay_policy.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+
+    /// 开始一次真正的中转拨号：仅递增 attempts 并标成 `connecting`，**不清除**上一次
+    /// 成功时间；失败原因由真正观测到失败的阶段覆盖（见 [`Self::note_relay_stage`]）。
+    pub fn note_relay_attempt(&self, peer_id: &str) {
+        let now = db::now_ms();
+        let mut states = self
+            .relay_peer_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = states
+            .entry(peer_id.to_string())
+            .or_insert_with(|| RelayPeerState {
+                peer_id: peer_id.to_string(),
+                ..RelayPeerState::default()
+            });
+        entry.attempts = entry.attempts.saturating_add(1);
+        entry.stage = "connecting".to_string();
+        entry.detail.clear();
+        entry.updated_at = now;
+    }
+
+    /// 记录中转链路的阶段事实（`paired` / `securing` / 失败阶段等）。
+    /// `detail` 必须是不含口令/密钥/消息正文的诊断说明。
+    pub fn note_relay_stage(&self, peer_id: &str, stage: &str, detail: &str) {
+        let now = db::now_ms();
+        let mut states = self
+            .relay_peer_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = states
+            .entry(peer_id.to_string())
+            .or_insert_with(|| RelayPeerState {
+                peer_id: peer_id.to_string(),
+                ..RelayPeerState::default()
+            });
+        entry.stage = stage.to_string();
+        entry.detail = detail.to_string();
+        entry.updated_at = now;
+    }
+
+    /// 真正完成 V2 会话确认并登记链路后：标 `connected` 并记下最近成功时刻。
+    pub fn note_relay_connected(&self, peer_id: &str) {
+        let now = db::now_ms();
+        let mut states = self
+            .relay_peer_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = states
+            .entry(peer_id.to_string())
+            .or_insert_with(|| RelayPeerState {
+                peer_id: peer_id.to_string(),
+                ..RelayPeerState::default()
+            });
+        entry.stage = "connected".to_string();
+        entry.detail.clear();
+        entry.updated_at = now;
+        entry.last_success_at = Some(now);
     }
 
     /// 当前界面语言是否为中文。偏好存 settings.language（三态 system / zh-CN /

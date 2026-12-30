@@ -1026,22 +1026,9 @@ pub fn get_message_record_checked(
     .optional()
 }
 
-/// 收藏取源：按 msg_id 返回 `(sender_id, kind, content, ts)`。
-///
-/// 收藏的**内容一律以库里的消息为准**（前端只传 msg_id）：如果让前端把 content 传上来，
-/// 收藏夹里就可能存进一份与消息记录不一致的副本，而"收藏"最不该做的事就是记录失真。
-pub fn get_favorite_source(
-    conn: &Connection,
-    msg_id: &str,
-) -> Option<(String, String, String, i64)> {
-    conn.query_row(
-        "SELECT sender_id, kind, content, ts FROM messages WHERE msg_id = ?1",
-        params![msg_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )
-    .optional()
-    .ok()
-    .flatten()
+/// Use the normalized message kind and bind the conversation to the stored row.
+pub fn get_favorite_source(conn: &Connection, msg_id: &str) -> Result<Option<MessageRecord>> {
+    Ok(get_message_record_checked(conn, msg_id)?.filter(|m| m.kind != crate::protocol::KIND_RECALLED))
 }
 
 /// 更新单条消息状态。**硬终态不可逆**：`read`（已读回执）、`delivered`（Ack）、

@@ -1163,7 +1163,7 @@ const mobileOverlayTop = computed(() =>
          观感像"网页换页"（用户 2026-09-20「会话列表点进聊天没转场、好友点资料也没有」）。
          离屏面板用 `inert` 摘掉焦点与交互（键盘 Tab 不进不可见面板）。 -->
     <aside
-      v-if="app.isMobile || !favoritesOpen"
+      v-if="app.isMobile || (!favoritesOpen && !isLinksView)"
       class="h-full shrink-0 overflow-hidden bg-[var(--gosslan-list)]"
       :class="app.isMobile
         ? 'absolute inset-y-0 left-0 z-10 w-full ' +
@@ -1181,10 +1181,7 @@ const mobileOverlayTop = computed(() =>
       :inert="app.isMobile && mobileView === 'chat'"
       :style="app.isMobile ? undefined : { width: `${listW}px` }"
     >
-      <!-- 「链接」视图（仅桌面 rail 能切到）：整列换成链接列表；其余视图仍是会话列表。 -->
-      <LinksList v-if="!app.isMobile && isLinksView" :opening="linksOpening" @open="openLink" />
       <ConversationList
-        v-else
         :view="listView"
         :active-friend-id="profileTarget?.device_id ?? null"
         :requests-active="showRequests"
@@ -1206,7 +1203,7 @@ const mobileOverlayTop = computed(() =>
          平时透明，悬停/拖拽时高亮。收藏打开时这一列已收起，这条跟着消失
          （收藏页另有下面那条，见下）。 -->
     <div
-      v-if="!app.isMobile && !favoritesOpen"
+      v-if="!app.isMobile && !favoritesOpen && !isLinksView"
       role="separator"
       aria-orientation="vertical"
       tabindex="0"
@@ -1376,16 +1373,7 @@ const mobileOverlayTop = computed(() =>
              两条互不相干的条件链各自命中，用户会看到「我的」下面还挂着一个空会话页（用户 2026-09-20）。 -->
         <FavoritePanel v-else-if="favoritesOpen && !app.isMobile" @close="closeFavorites" />
         <FavoritePanel v-else-if="app.isMobile && navState === 'favorites'" />
-        <!-- 链接页空态：左栏 header 已经写着「外部链接」，中央不再重复栏目名（C6）。
-             通用导航图标不当插画（A3），只留一句可执行的下一步。 -->
-        <div
-          v-else-if="!app.isMobile && isLinksView"
-          class="flex h-full select-none flex-col items-center justify-center text-[var(--gosslan-text-2)]"
-        >
-          <div class="max-w-[280px] text-center text-meta leading-relaxed opacity-70">
-            {{ t("layout.linksHint") }}
-          </div>
-        </div>
+        <LinksList v-else-if="!app.isMobile && isLinksView" :opening="linksOpening" @open="openLink" />
         <!-- 新的朋友页：右侧展示好友申请列表（微信式） -->
         <div v-else-if="navState === 'contacts' && showRequests" class="flex h-full flex-col">
           <div class="flex shrink-0 items-center border-b border-[var(--gosslan-divider)] bg-[var(--gosslan-chat)] px-4" :style="{ height: 'var(--gosslan-header-h)' }">

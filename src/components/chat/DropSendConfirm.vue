@@ -17,6 +17,7 @@ defineEmits<{ (e: "cancel"): void; (e: "confirm"): void }>();
 
 <template>
   <ConfirmDialog
+    prevent-outside-close
     :open="open"
     :title="t('chat.dropConfirmTitle')"
     :confirm-label="t('chat.dropConfirmSend')"

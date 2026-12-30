@@ -1385,6 +1385,12 @@ fn finalize_send_accepted(
     );
     // 发送成功 ⇒ 这份活文件快照已无用，立即清掉（不留盘）。
     clear_send_snapshot(state, transfer_id);
+    // P0-02：清空历史可能删掉了这条文件消息、但保留了在途传输；现在传输已终态，
+    // 重新按引用检查并回收（若消息/收藏仍引用则什么也不删）。
+    let reclaim_state = state.clone();
+    drop(tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::collect_retired_files(&reclaim_state);
+    }));
 }
 
 /// 等 `FileCompleteAck`：按**接收端确认是否还在推进**判定，而不是固定墙钟或本地写出。

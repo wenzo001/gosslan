@@ -29,11 +29,15 @@ const props = defineProps<{
    * 「逐条转发 / 合并转发」两个按钮（用户 2026-09-21：「不要先转发再选合并转发还是逐条转发」）。
    */
   count?: number;
-  /**
-   * 调用方已经定好的转发方式。给了它 ⇒ 点会话**直接转发**（与单条消息同一条路径，少一步）；
-   * 不给 ⇒ 沿用"先选会话、再在底部选方式"的老流程（保留给其它/将来的批量入口）。
-   */
+  /** 预先指定转发方式，仍须确认接收人。 */
   mode?: "per-message" | "merged";
+  /**
+   * 提交中：锁定确认按钮与关闭（取消/Esc/遮罩），保证一次确认只触发一次 pick。
+   * 失败后由父组件复位为 false（弹窗保持打开、已选目标仍保留），用户可重试或改选。
+   */
+  busy?: boolean;
+  /** 提交失败原因（父级传入，弹窗内 aria-live 展示；成功时父级关闭弹窗）。 */
+  error?: string;
 }>();
 const emit = defineEmits<{
   (e: "close"): void;
@@ -47,20 +51,43 @@ const needsModeChoice = computed(() => multi.value && !props.mode);
 /** 多选时选中的目标会话（未选中时底部两个按钮不可点）。 */
 const picked = ref<string | null>(null);
 // 每次打开都清空选择：上一轮的选中态留到下一轮会让"点了转发直接发出去"。
+// 关闭/重开时才清 picked；emit 之后不清，失败保留弹窗时已选目标仍在。
+const locked = ref(false);
 watch(
   () => props.open,
-  (v) => {
-    if (v) picked.value = null;
+  () => {
+    picked.value = null;
+    locked.value = false;
+    keyword.value = "";
   },
 );
+// 父级把 busy 复位为 false（失败）或给出错误后，允许同一目标再次确认（重试）。
+watch(
+  () => props.busy,
+  (busy) => { if (!busy) locked.value = false; },
+);
+watch(
+  () => props.error,
+  (error) => { if (error) locked.value = false; },
+);
 
-function onPickConversation(id: string) {
-  // 方式已定（或本来就是单条）⇒ 点会话直接转发，少一步"再选方式"
-  if (needsModeChoice.value) picked.value = id;
-  else emit("pick", id, props.mode ?? "per-message");
+function confirmForward(mode: "per-message" | "merged") {
+  // 同步 latch + busy 双重闸：双击/连点只 emit 一次（父级异步 busy 还没回来也拦得住）。
+  if (props.busy || locked.value) return;
+  const target = selected.value;
+  if (!target) return;
+  locked.value = true;
+  emit("pick", target.id, mode);
+}
+
+/** 提交中不吃关闭（Esc/遮罩/✕/取消都由这里统一拦下），避免请求还在飞把弹窗关了。 */
+function requestClose() {
+  if (props.busy) return;
+  emit("close");
 }
 
 const chat = useChatStore();
+const selected = computed(() => chat.conversations.find(c => c.id === picked.value));
 const keyword = ref("");
 /** 延迟镜像：过滤会话列表用（连发粘贴时避免每个字符重渲染整列，见 utils/defer.ts 说明）。 */
 const query = refDebounced(keyword, INPUT_DEFER_MS);
@@ -104,7 +131,7 @@ const kindLabel = computed(() => KIND_LABELS[props.kind] ?? t("msg.message"));
 </script>
 
 <template>
-  <BaseModal :open="open" :title="t('msg.forwardTo')" @close="emit('close')">
+  <BaseModal :open="open" :title="t('msg.forwardTo')" @close="requestClose">
     <div class="space-y-3">
       <!-- 引用预览：多选时换成"已选 N 条"（逐条内容不适合塞进一行预览） -->
       <div class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-2 text-meta text-[var(--gosslan-text-2)]">
@@ -139,7 +166,9 @@ const kindLabel = computed(() => KIND_LABELS[props.kind] ?? t("msg.message"));
             // 多选时点会话只是**选中目标**（模式在底部两个按钮上选），不再立即转发
             multi ? 'cursor-pointer' : '',
           ]"
-          @click="onPickConversation(c.id)"
+          :aria-pressed="picked === c.id"
+          :disabled="busy"
+          @click="!busy && (picked = c.id)"
         >
           <span
             v-if="c.kind === 'group'"
@@ -153,15 +182,24 @@ const kindLabel = computed(() => KIND_LABELS[props.kind] ?? t("msg.message"));
         <StateBlock v-if="filtered.length === 0" kind="empty" compact :title="t('msg.noMatch')" />
       </OverlayScroll>
 
-      <!-- 批量转发且**调用方没给方式**时的兜底：先选会话，再选转发方式（微信同款）。
-           正常入口（多选操作条）已经在条上把方式选好了 ⇒ 这里不出现，点会话直接转发。
-           单条消息同理不出现 —— 点会话就直接转发，少一步。 -->
-      <div v-if="needsModeChoice" class="flex justify-end gap-2">
-        <SecondaryBtn size="large" :disabled="!picked" @click="picked && emit('pick', picked, 'per-message')">
+      <p v-if="selected" class="break-words text-meta" aria-live="polite">
+        {{ t("msg.forwardTo") }} · {{ selected.kind === "group" ? t("common.group") : "" }} {{ selected.name }}
+      </p>
+      <p v-if="busy" class="text-meta text-[var(--gosslan-text-2)]" role="status" aria-live="polite">
+        {{ t("msg.forwardPending") }}
+      </p>
+      <p v-if="error" class="break-words text-meta text-[var(--gosslan-danger-ink)]" role="alert">
+        {{ error }}
+      </p>
+      <div class="flex justify-end gap-2">
+        <SecondaryBtn v-if="needsModeChoice" size="large" :disabled="!selected || busy" @click="confirmForward('per-message')">
           {{ t("multi.forwardPerMessage") }}
         </SecondaryBtn>
-        <PrimaryBtn size="large" :disabled="!picked" @click="picked && emit('pick', picked, 'merged')">
+        <PrimaryBtn v-if="needsModeChoice" size="large" :disabled="!selected || busy" @click="confirmForward('merged')">
           {{ t("multi.forwardMerged") }}
+        </PrimaryBtn>
+        <PrimaryBtn v-else size="large" :disabled="!selected || busy" @click="confirmForward(mode ?? 'per-message')">
+          {{ busy ? t("msg.forwardPending") : t("msg.confirmForward") }}
         </PrimaryBtn>
       </div>
     </div>

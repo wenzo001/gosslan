@@ -735,6 +735,18 @@ async fn handle_file_messages(state: &Arc<AppState>, peer_id: &str, msg: Message
                     {
                         return;
                     }
+                    // 收到的成品文件也进入受管副本索引：同内容可复用已有硬链接，删除消息后
+                    // 由零引用回收路径释放；分享归档的临时容器不登记（早退在上面）。
+                    crate::commands::index_managed_copy(state, &path, size).await;
+                    // 清空历史期间消息行可能已被删；新索引若已无任何引用就标 retired，
+                    // 让紧随其后的回收器把它作为“无主接收成品”处理（有引用则不动）。
+                    crate::commands::retire_managed_copy_if_unreferenced(state, &path);
+                    // P0-02：在途接收已落盘并转为终态；如果清空历史曾删掉它的消息行，
+                    // 现在重新做引用检查/回收（有消息、收藏或在途引用则保留）。
+                    let reclaim_state = state.clone();
+                    drop(tauri::async_runtime::spawn_blocking(move || {
+                        crate::commands::collect_retired_files(&reclaim_state);
+                    }));
                     // 这一单是不是**我自己发起的补拉**的回程（cid 在 FileOffer 那一臂已认下）。
                     // 是的话只跳过"私聊卡片 + 预览 + 未读"三件事：
                     //   · `file-done` 事件照发 —— 它是前端把任务卡上那张缩略图填上的信号；

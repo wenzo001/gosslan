@@ -93,7 +93,7 @@ import {
   settle,
   type SettleState,
 } from "@/utils/optimistic";
-import { t } from "@/i18n";
+import { currentLocale, t } from "@/i18n";
 import {
   localToday,
   TODO_STAGE_LABEL_KEY,
@@ -107,8 +107,16 @@ import type { TodoActionPermissions } from "@/utils/todoStage";
 import { MAX_TODO_NOTE_CHARS } from "@/utils/todos";
 import { storageGet, storageRemove, storageSet } from "@/utils/safeStorage";
 import { archivedBadge, groupActiveTodos } from "@/utils/todoBoard";
-import { isTodoBoardMine, isTodoRelatedToMe } from "@/utils/todoPredicates";
-import { filterActiveBoardTodos, rowQuickAction, type BoardMainView, type PersonalProgress } from "@/utils/todoBoardView";
+import { isTodoBoardMine } from "@/utils/todoPredicates";
+import {
+  filterActiveBoardTodos,
+  inActivePersonalProgress,
+  personalMarkAction,
+  rowQuickAction,
+  type BoardMainView,
+  type PersonalMarkAction,
+  type PersonalProgress,
+} from "@/utils/todoBoardView";
 import {
   isPendingShipStorageKey,
   loadPendingShip,
@@ -315,6 +323,12 @@ watch(
 );
 const activeTodos = computed(() => todos.value.filter((x) => !isEffectivelyArchived(x, nowMs.value)));
 const archivedTodos = computed(() => todos.value.filter((x) => isEffectivelyArchived(x, nowMs.value)));
+/** todoId -> 在完整归档列表中的序号。只随归档列表变化，**不随可视窗口移动**（虚拟列表行复用时要靠它）。 */
+const archiveIndexById = computed(() => {
+  const map = new Map<string, number>();
+  archivedTodos.value.forEach((x, idx) => map.set(x.todoId, idx));
+  return map;
+});
 // 这里只数**完成**：「做不了」是另一种终态，看板里有自己的分组，不计入「已完成 n/总数」。
 const doneCount = computed(() => todos.value.filter((x) => x.status === "done").length);
 
@@ -371,6 +385,338 @@ const stageFilter = ref<TodoStage | "any">("any");
 /** 次级筛选：本机个人标记分类（仅我可见：还没做 / 做完了）。 */
 const personalProgress = ref<PersonalProgress>("all");
 
+// ---------------- 归档列表虚拟化（Gosslan.md 14） ----------------
+//
+// 问题：归档 100/200 条时 `v-for` 仍然把每一行都挂进 DOM，只靠 `content-visibility`
+// 跳过绘制，第一次打开与连续滚动的布局/挂载成本还在。这里改成**只渲染可视行 + 上下缓冲行**，
+// 行高按实测值缓存（首次未知时用估算值），列表总高由上下占位补齐。
+//
+// 口径（与测试/探针共用）：
+// - 筛选/计数/键盘导航都基于完整 `archivedTodos`；虚拟化只决定「挂哪些行」。
+// - 行以 todoId 作 key；同一条任务滚出再滚回复用同一个组件实例与实测行高。
+// - 定位（focusTodo / 键盘上下键 / 闪一下）先滚动到目标行再聚焦；目标行未挂载也能到达。
+// - 滚动/离开归档视图时先收起行菜单；不会把旧菜单绑到另一条任务。
+// - 归档视图的滚动位置跨筛选/详情保留；重新进入归档时恢复（超出新列表时夹到末尾）。
+
+/** 未测量行的估算高度（px）；现行归档行（标题单行 + 元信息单行 + py-2.5）约 70～76。 */
+const ARCHIVE_ROW_ESTIMATE = 76;
+/**
+ * 上下各预渲染的缓冲行数：滚动时不至于一眼看到空白，又不把 100/200 行全挂上。
+ * 2026-12-29：6 → 3。首屏要挂的行从 ~28 降到 ~19（每行含图标/成员名，冷热打开都在首帧里）；
+ * 缓冲 3 行 ≈ 228px 仍远大于一帧滚动的距离，滚动中窗口在绘制前就由 scroll 事件更新。
+ */
+const ARCHIVE_OVERSCAN_ROWS = 3;
+/** 首帧还没量到滚动容器高度时的兜底视口（只影响首屏挂载行数，不影响最终布局）。 */
+const ARCHIVE_VIEWPORT_FALLBACK = 600;
+const archiveScrollRef = ref<InstanceType<typeof OverlayScroll> | null>(null);
+/** 测试里 OverlayScroll 可能被桩替换（没有 expose 的 scrollElement）；取不到就当本环境没有滚动几何。 */
+function archiveScroller(): HTMLElement | null {
+  const inst = archiveScrollRef.value as unknown as { scrollElement?: () => HTMLElement | null } | null;
+  return typeof inst?.scrollElement === "function" ? inst.scrollElement() : null;
+}
+const archiveViewportTop = ref(0);
+const archiveViewportHeight = ref(0);
+const archiveHeightsVersion = ref(0);
+/** todoId -> 实测行高（含边框；非响应式，靠 `archiveHeightsVersion` 触发重算）。 */
+const archiveRowHeights = new Map<string, number>();
+/** 进入归档视图时恢复的滚动位置（仅作锚点，不持久化到磁盘）。 */
+let savedArchiveScrollTop = 0;
+/** 定向跳转到归档任务时，等视图切换/渲染完成后要定位并聚焦的那一条。 */
+const pendingArchiveRevealId = ref<string | null>(null);
+
+/** 归档列表的行布局：前缀和 + 每行高度。 */
+const archiveMetrics = computed(() => {
+  archiveHeightsVersion.value;
+  const items = archivedTodos.value;
+  const offsets: number[] = [0];
+  const heights: number[] = [];
+  for (const x of items) {
+    const h = archiveRowHeights.get(x.todoId) ?? ARCHIVE_ROW_ESTIMATE;
+    heights.push(h);
+    offsets.push(offsets[offsets.length - 1] + h);
+  }
+  return { offsets, heights, total: offsets[offsets.length - 1] ?? 0 };
+});
+
+/**
+ * 当前应挂载的归档行区间。
+ *
+ * 视口不在归档视图时返回空区间 —— 否则活动视图滚动也会让本 computed 失效并带来无谓重渲染。
+ * `top` 夹到 `total - viewport`：任务被恢复/删除后列表变短，浏览器尚未把 scrollTop 夹回时
+ * 不能算出「start=end=length」而只剩一片空白。
+ */
+const archiveRange = computed(() => {
+  const empty = { start: 0, end: 0, padTop: 0, padBottom: 0 };
+  if (filter.value !== "archived") return empty;
+  const items = archivedTodos.value;
+  if (!items.length) return empty;
+  const metrics = archiveMetrics.value;
+  const viewport = archiveViewportHeight.value > 0 ? archiveViewportHeight.value : ARCHIVE_VIEWPORT_FALLBACK;
+  const maxTop = Math.max(0, metrics.total - viewport);
+  const top = Math.min(Math.max(0, archiveViewportTop.value), maxTop);
+  const overscan = ARCHIVE_OVERSCAN_ROWS * ARCHIVE_ROW_ESTIMATE;
+  const from = Math.max(0, top - overscan);
+  const to = top + viewport + overscan;
+  let start = 0;
+  while (start < items.length && metrics.offsets[start + 1] <= from) start += 1;
+  let end = start;
+  while (end < items.length && metrics.offsets[end] < to) end += 1;
+  if (end === start) end = Math.min(items.length, start + 1);
+  return {
+    start,
+    end,
+    padTop: metrics.offsets[start] ?? 0,
+    padBottom: Math.max(0, metrics.total - (metrics.offsets[end] ?? metrics.total)),
+  };
+});
+
+/**
+ * 把区间拆成**原始值** computed：渲染只订阅这四个数，而不是每滚一像素就变的 archiveRange 对象。
+ *
+ * 为什么必须拆：`archiveRange` 每次 `archiveViewportTop` 变化都会返回一个新对象 ⇒ 模板里
+ * 只要读了 `archiveRange.start` 之类的字段，整块看板（包括已挂载的 28 行）每滚动一帧就重渲染一次。
+ * 实测 200 条归档时单帧 30～60ms，偶发超 100ms。拆成 primitive 后，Vue 的 computed 在值不变时
+ * 不会通知下游（`start`/`end` 只在跨过行边界时才变），滚动中间帧只更新滚动条滑块。
+ */
+const archiveStart = computed(() => archiveRange.value.start);
+const archiveEnd = computed(() => archiveRange.value.end);
+const archivePadTop = computed(() => archiveRange.value.padTop);
+const archivePadBottom = computed(() => archiveRange.value.padBottom);
+
+/** 当前真正挂载的归档行（完整列表的一个连续切片）。 */
+const archiveVisibleRows = computed(() =>
+  filter.value === "archived"
+    ? archivedTodos.value.slice(archiveStart.value, archiveEnd.value)
+    : [],
+);
+
+/**
+ * 把滚动容器当前几何同步进虚拟化状态。
+ *
+ * 可视高度**始终**同步（滚动容器在活动视图也挂着、高度相同）：否则冷打开归档时首帧只能用
+ * fallback 视口算窗口，等 `watch(filter)` 下一拍量到真实高度再渲染一次 —— 多一整轮挂载/布局。
+ * 滚动位置只在归档视图同步，避免把活动列表的 scrollTop 错当成归档锚点。
+ */
+function syncArchiveViewport() {
+  const scroller = archiveScroller();
+  if (!scroller) return;
+  const height = Math.max(0, scroller.clientHeight);
+  if (Math.abs(height - archiveViewportHeight.value) > 0.25) archiveViewportHeight.value = height;
+  if (filter.value !== "archived") return;
+  const top = Math.max(0, scroller.scrollTop);
+  if (Math.abs(top - archiveViewportTop.value) > 0.25) archiveViewportTop.value = top;
+  savedArchiveScrollTop = top;
+}
+
+/** 滚动容器 content 坐标里「第 0 条归档行」的起点（含提示条/内边距）；用于定位与锚点校正。 */
+function archiveListStart(scroller: HTMLElement): number {
+  const first = boardRoot.value?.querySelector<HTMLElement>("[data-archive-row]");
+  const id = first?.dataset.archiveRow;
+  if (!first || !id) return 0;
+  const idx = archivedTodos.value.findIndex((x) => x.todoId === id);
+  if (idx < 0) return 0;
+  const offset = archiveMetrics.value.offsets[idx] ?? 0;
+  return first.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - offset;
+}
+
+/**
+ * 定位到某条归档行（必要时先滚过去，等它挂载）。返回时目标行已在视口内。
+ *
+ * 用 `behavior: "auto"`：键盘方向键的焦点跟随要求确定性；闪烁的动画自己负责观感。
+ */
+async function revealArchiveRow(id: string, center = true): Promise<boolean> {
+  const scroller = archiveScroller();
+  if (!scroller) return false;
+  const items = archivedTodos.value;
+  const idx = items.findIndex((x) => x.todoId === id);
+  if (idx < 0) return false;
+  const metrics = archiveMetrics.value;
+  const height = metrics.heights[idx] ?? ARCHIVE_ROW_ESTIMATE;
+  const viewport = scroller.clientHeight || ARCHIVE_VIEWPORT_FALLBACK;
+  const listStart = archiveListStart(scroller);
+  const rowTop = listStart + (metrics.offsets[idx] ?? 0);
+  const rowBottom = rowTop + height;
+  const viewTop = scroller.scrollTop;
+  const viewBottom = viewTop + viewport;
+  if (rowTop >= viewTop && rowBottom <= viewBottom) return true;
+  const top = center ? rowTop - Math.max(0, (viewport - height) / 2) : rowTop;
+  scroller.scrollTo({ top: Math.max(0, top), behavior: "auto" });
+  archiveViewportTop.value = Math.max(0, scroller.scrollTop);
+  archiveViewportHeight.value = scroller.clientHeight || viewport;
+  savedArchiveScrollTop = archiveViewportTop.value;
+  await nextTick();
+  return true;
+}
+
+/** 归档视图重新出现时恢复上次的滚动锚点；超出新列表高度时夹到末尾。 */
+function restoreArchiveScroll() {
+  const scroller = archiveScroller();
+  if (!scroller) return;
+  const viewport = scroller.clientHeight || ARCHIVE_VIEWPORT_FALLBACK;
+  const maxTop = Math.max(0, archiveMetrics.value.total - viewport);
+  const target = Math.min(Math.max(0, savedArchiveScrollTop), maxTop);
+  if (Math.abs(scroller.scrollTop - target) > 0.5) scroller.scrollTo({ top: target, behavior: "auto" });
+  archiveViewportTop.value = Math.max(0, scroller.scrollTop);
+  archiveViewportHeight.value = scroller.clientHeight || viewport;
+  savedArchiveScrollTop = archiveViewportTop.value;
+}
+
+/** 行高实测缓存：真实高度与缓存/估算不同才触发重算，避免 ResizeObserver 自激。 */
+function measureArchiveRow(el: Element) {
+  if (filter.value !== "archived") return;
+  const node = el as HTMLElement;
+  const id = node.dataset.archiveRow;
+  if (!id) return;
+  const height = node.getBoundingClientRect().height;
+  if (!(height > 0)) return;
+  const prev = archiveRowHeights.get(id);
+  if (prev !== undefined && Math.abs(prev - height) < 0.5) return;
+  const oldHeight = prev ?? ARCHIVE_ROW_ESTIMATE;
+  // 实测高度与估算一致（或与缓存一致）：只记缓存，不用触发 offsets/total 重算。
+  if (Math.abs(oldHeight - height) < 0.5) {
+    if (prev === undefined) archiveRowHeights.set(id, height);
+    return;
+  }
+  let scrollAdjust = 0;
+  const scroller = archiveScroller();
+  if (scroller && archiveViewportTop.value > 0) {
+    const idx = archivedTodos.value.findIndex((x) => x.todoId === id);
+    if (idx >= 0) {
+      const metrics = archiveMetrics.value;
+      const rowBottom = archiveListStart(scroller) + (metrics.offsets[idx] ?? 0) + oldHeight;
+      // 只有完全在视口上方的行变高/变矮才需要补偿 scrollTop；
+      // 视口内/下方的行按实际高度继续排布即可，锚点仍在原处。
+      if (rowBottom <= scroller.scrollTop) scrollAdjust = height - oldHeight;
+    }
+  }
+  archiveRowHeights.set(id, height);
+  archiveHeightsVersion.value += 1;
+  if (scrollAdjust && scroller) {
+    scroller.scrollTop += scrollAdjust;
+    archiveViewportTop.value = Math.max(0, scroller.scrollTop);
+    savedArchiveScrollTop = archiveViewportTop.value;
+  }
+}
+
+const archiveObservedRows = new Map<string, Element>();
+let archiveRowObserver: ResizeObserver | null = null;
+let archiveViewportObserver: ResizeObserver | null = null;
+let observedArchiveScroller: HTMLElement | null = null;
+let archiveMeasureRaf = 0;
+
+/**
+ * 把「观察新挂载行 + 实测行高」推迟到下一帧：冷打开先让首屏按估算行高直接画出来，
+ * 测量与必要的二次排版不挡在点击反馈/首屏可操作之前（测量完会按实际高度修正并保住锚点）。
+ */
+function scheduleArchiveRowSync() {
+  if (typeof requestAnimationFrame !== "function") {
+    if (filter.value === "archived") attachArchiveViewportObserver();
+    syncArchiveRowObserver();
+    return;
+  }
+  if (archiveMeasureRaf) return;
+  archiveMeasureRaf = requestAnimationFrame(() => {
+    archiveMeasureRaf = 0;
+    if (filter.value === "archived") attachArchiveViewportObserver();
+    syncArchiveRowObserver();
+  });
+}
+
+/** 只观察当前挂载的归档行；行卸载即 unobserve，避免把离屏/已删除节点留在观察表里。 */
+function syncArchiveRowObserver() {
+  const root = boardRoot.value;
+  const mounted = new Map<string, Element>();
+  if (root && filter.value === "archived") {
+    for (const el of root.querySelectorAll<HTMLElement>("[data-archive-row]")) {
+      const id = el.dataset.archiveRow;
+      if (id) mounted.set(id, el);
+    }
+  }
+  for (const [id, el] of archiveObservedRows) {
+    if (mounted.get(id) === el) continue;
+    archiveRowObserver?.unobserve(el);
+    archiveObservedRows.delete(id);
+  }
+  for (const [id, el] of mounted) {
+    if (archiveObservedRows.get(id) !== el) {
+      archiveRowObserver?.observe(el);
+      archiveObservedRows.set(id, el);
+      // 只量**新挂载**的行：已观察行的尺寸变化由 ResizeObserver 负责。
+      // 以前这里每跨一个行边界就把 28 行全部 getBoundingClientRect 一遍（强制同步布局）。
+      measureArchiveRow(el);
+    }
+  }
+}
+
+/** 监听滚动容器尺寸（窗口缩放/两栏拖拽/字体缩放都会改变可视高度）。 */
+function attachArchiveViewportObserver() {
+  if (typeof ResizeObserver === "undefined") return;
+  const el = archiveScroller();
+  if (el === observedArchiveScroller) return;
+  archiveViewportObserver?.disconnect();
+  archiveViewportObserver = null;
+  observedArchiveScroller = el;
+  if (!el) return;
+  archiveViewportObserver = new ResizeObserver(() => syncArchiveViewport());
+  archiveViewportObserver.observe(el);
+  syncArchiveViewport();
+}
+
+/** 归档视图滚动：更新虚拟窗口，并保留锚点（行菜单由 window capture 监听统一收起）。 */
+function onBoardScroll() {
+  if (filter.value !== "archived") return;
+  syncArchiveViewport();
+}
+
+// 切换主视图：离开归档前记住滚动位置；进入归档后恢复并处理待定位任务。
+watch(filter, async (next, prev) => {
+  if (prev === "archived") {
+    const scroller = archiveScroller();
+    if (scroller) savedArchiveScrollTop = Math.max(0, scroller.scrollTop);
+  }
+  closeRowMenu();
+  await nextTick();
+  if (next === "archived") {
+    attachArchiveViewportObserver();
+    restoreArchiveScroll();
+    const pendingId = pendingArchiveRevealId.value;
+    if (pendingId) {
+      pendingArchiveRevealId.value = null;
+      await revealArchiveRow(pendingId, true);
+    }
+    await nextTick();
+    scheduleArchiveRowSync();
+  } else {
+    syncArchiveRowObserver();
+  }
+});
+
+// 可渲染区间/数据变化后同步观察表（新挂载行测量、卸载行摘除）。
+watch(
+  [archiveStart, archiveEnd, () => archivedTodos.value],
+  () => {
+    void nextTick(scheduleArchiveRowSync);
+  },
+);
+
+// 菜单所属行滚出已挂载区间（例如滚动缓冲/数据变化/缩窄窗口）⇒ 立即收起，不绑到别的任务。
+watch(archiveVisibleRows, (rows) => {
+  if (filter.value !== "archived" || !rowMenuId.value) return;
+  if (!rows.some((x) => x.todoId === rowMenuId.value)) closeRowMenu();
+});
+
+onMounted(() => {
+  if (typeof ResizeObserver !== "undefined") {
+    archiveRowObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) measureArchiveRow(entry.target);
+    });
+  }
+  void nextTick(() => {
+    attachArchiveViewportObserver();
+    if (filter.value === "archived") scheduleArchiveRowSync();
+  });
+});
+
 // ---------------- 本机个人标记（仅当前用户/设备可见；不改变共享任务状态/通知/事件） ----------------
 const pendingShipMap = ref<PendingShipMap>(loadPendingShip());
 const pendingShipSet = computed(() => pendingShipIdsFor(pendingShipMap.value, myId.value, props.groupId ?? ""));
@@ -378,17 +724,21 @@ function pendingShipOf(x: TodoItem): boolean {
   return pendingShipSet.value.has(x.todoId);
 }
 /**
- * 仅与当前用户相关且仍在进行中的任务可新打个人标记（创建人/负责人/协作者/验收人；
- * 待接手按群成员资格）。已打标的终态任务保留入口以便撤销，不让标记变成清不掉的孤儿。
+ * 行上个人标记控件的动作（新建 / 撤销 / 不显示）：判据在 `todoBoardView.personalMarkAction`。
+ * 撤销只看本机是否已有标记 —— 任务被他人完成（暂未归档）、转交或我失去角色后仍能看到并撤销；
+ * 新建仍要求与我相关且任务未终态。
  */
-function canMarkPendingShip(x: TodoItem): boolean {
-  if (!myId.value || !props.groupId) return false;
-  if (!isTodoRelatedToMe(x, myId.value, { memberCanTake: currentGroupMember.value })) return false;
-  const stage = todoStage(x);
-  return (stage !== "done" && stage !== "closed") || pendingShipOf(x);
+function pendingShipActionOf(x: TodoItem): PersonalMarkAction {
+  if (!myId.value || !props.groupId) return "none";
+  return personalMarkAction(x, {
+    marked: pendingShipOf(x),
+    myId: myId.value,
+    memberCanTake: currentGroupMember.value,
+  });
 }
 function togglePendingShipOf(x: TodoItem) {
-  if (!canMarkPendingShip(x) || !props.groupId) return;
+  // 已有标记 → 撤销（不要求仍与我相关/未终态）；没有标记 → 仅在可新建时标记。
+  if (!props.groupId || pendingShipActionOf(x) === "none") return;
   const result = togglePendingShipMark(myId.value, props.groupId, x.todoId, Date.now());
   // 不论成败都从持久化层重读：同设备其他窗口可能刚改过（同一任务并发也收敛到同一结果）。
   pendingShipMap.value = loadPendingShip();
@@ -396,7 +746,8 @@ function togglePendingShipOf(x: TodoItem) {
     app.toast(t("todo.myProgress.saveFail"), "error");
     return;
   }
-  app.toast(t(result.marked ? "todo.myProgress.marked" : "todo.myProgress.cleared"), "success");
+  // 反馈必须说清「只在本机」：标记不是正式提交/交接，别人看不到。
+  app.toast(t(result.marked ? "todo.myProgress.markActionTitle" : "todo.myProgress.cleared"), "success");
 }
 // 同设备多窗口：沿用 localStorage 的同源 storage 事件刷新（不新建通用同步框架）。
 useEventListener(window, "storage", (e: StorageEvent) => {
@@ -570,6 +921,14 @@ useEventListener(window, "resize", onScrollOrResize);
 onUnmounted(() => {
   closeRowMenu();
   botScope.dispose();
+  if (archiveMeasureRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(archiveMeasureRaf);
+  archiveMeasureRaf = 0;
+  archiveRowObserver?.disconnect();
+  archiveViewportObserver?.disconnect();
+  archiveRowObserver = null;
+  archiveViewportObserver = null;
+  observedArchiveScroller = null;
+  archiveObservedRows.clear();
 });
 
 function isAssignedToMe(x: TodoItem): boolean {
@@ -589,7 +948,6 @@ const filteredActive = computed(() =>
     stage: stageFilter.value,
     progress: personalProgress.value,
     pendingIds: pendingShipSet.value,
-    personalScope: (x) => canMarkPendingShip(x),
     myId: myId.value,
     memberCanTake: currentGroupMember.value,
   }),
@@ -607,18 +965,24 @@ function archivedLabel(x: TodoItem): string {
 }
 
 /** 各视图/筛选的条数（主视图标签、次级筛选、归档入口上的计数）。 */
-const counts = computed(() => ({
-  all: activeTodos.value.length,
-  mine: activeTodos.value.filter(isAssignedToMe).length,
-  created: activeTodos.value.filter(isCreatedByMe).length,
-  archived: archivedTodos.value.length,
-  personalDone: activeTodos.value.filter(
-    (x) => canMarkPendingShip(x) && pendingShipSet.value.has(x.todoId),
-  ).length,
-  personalUndone: activeTodos.value.filter(
-    (x) => canMarkPendingShip(x) && !pendingShipSet.value.has(x.todoId),
-  ).length,
-}));
+const counts = computed(() => {
+  const personal = (x: TodoItem, progress: "done" | "undone") =>
+    inActivePersonalProgress(x, progress, {
+      marked: pendingShipSet.value.has(x.todoId),
+      myId: myId.value,
+      memberCanTake: currentGroupMember.value,
+    });
+  return {
+    all: activeTodos.value.length,
+    mine: activeTodos.value.filter(isAssignedToMe).length,
+    created: activeTodos.value.filter(isCreatedByMe).length,
+    archived: archivedTodos.value.length,
+    // 个人筛选/计数与筛选列表同一判据（todoBoardView.inActivePersonalProgress）：
+    // 「做完了」= 活动集里已有本机标记的（不要求仍可新建）；「还没做」= 仍可新建且未标记的。
+    personalDone: activeTodos.value.filter((x) => personal(x, "done")).length,
+    personalUndone: activeTodos.value.filter((x) => personal(x, "undone")).length,
+  };
+});
 
 /**
  * 行首那串**固定编号**（`R12` / `B2345`）—— 口径整份在 `utils/todos.ts` 的 `todoCode`，这里只取用。
@@ -833,6 +1197,37 @@ function runRowAction(x: TodoItem) {
 }
 /** 「我是不是本群成员」—— 删除已归档那一条窄档的判据（后端 `MemberLane.is_member` 的镜像）。 */
 const myMembership = computed(() => !!myId.value && groupMembers.value.includes(myId.value));
+
+/**
+ * 归档行 `v-memo` 的「环境版本」：行内除了 `x` 之外还会读这些状态 ——
+ * 成员显示名（好友昵称 / 在线自报 / 最后一次见到的名字 / 本机资料）、当前语言（`t`）、
+ * 当前用户与群成员资格（还原 / 删除按钮）、机器人名、灰度开关。
+ * 它们真正变化时已挂载行才重画；滚动移动窗口、或后台轮询换了数组但显示内容没变时**不**重画。
+ *
+ * 名称按**实际解析出的名字**拼接（而不是数组/Map 身份）：`chat.peers` 之类轮询会换数组，
+ * 但名字没变时 computed 结果不变 ⇒ 不触发整屏重画（这是除了"每滚动一帧重画"之外的第二处抖动源）。
+ */
+const archiveRowEnv = computed(() => {
+  const ids = new Set<string>();
+  if (myId.value) ids.add(myId.value);
+  for (const x of archivedTodos.value) {
+    if (x.creator) ids.add(x.creator);
+    for (const a of x.assignees) ids.add(a);
+  }
+  // 用 memberProfile(id).name 而不是直接 chat.nicknameOf：前者就是行内真正渲染名字的入口
+  // （内部仍走 nicknameOf 的唯一判据，并订阅同一批响应式来源）；测试也会替换这个入口。
+  const names = Array.from(ids, (id) => `${id}=${memberProfile(id).name}`).sort().join("|");
+  return [
+    currentLocale(),
+    names,
+    myId.value,
+    groupCreator.value,
+    groupAdmins.value.join(","),
+    myMembership.value ? "1" : "0",
+    app.taskRedesignEnabled ? "1" : "0",
+    groupBots.value.map((b) => `${b.botId}:${b.name}`).join(","),
+  ].join("~");
+});
 /**
  * 能否删除这条任务：结构改动仍要创建者/群主；**已归档**的按用户 2026-10-27 的裁定
  * 对全体群成员开放（与后端 `delete_archived_change` 同一条窄档）。
@@ -1256,7 +1651,9 @@ function focusTodo(id: string, mode: "detail" | "highlight" = "detail") {
     return;
   }
   pendingFocus = null;
-  filter.value = isEffectivelyArchived(x) ? "archived" : "all";
+  const archivedTarget = isEffectivelyArchived(x);
+  const enteringArchive = archivedTarget && filter.value !== "archived";
+  filter.value = archivedTarget ? "archived" : "all";
   // 定向跳转必须先清掉次级筛选，否则目标任务可能被「我创建/阶段/仅我可见分类」隐藏。
   createdOnly.value = false;
   stageFilter.value = "any";
@@ -1267,7 +1664,31 @@ function focusTodo(id: string, mode: "detail" | "highlight" = "detail") {
     void flashTodoRow(id);
     return;
   }
+  // 两栏/归档视图下，详情里的任务可能落在当前虚拟窗口之外：等视图切换完成后先定位
+  // 到目标行（必要时先滚动让它挂载），再让详情与选中态落定。
+  if (archivedTarget) {
+    if (enteringArchive) {
+      // 由 filter watcher 在归档行挂出后消费（那时 `archiveScroller` 才存在）。
+      pendingArchiveRevealId.value = id;
+    } else {
+      // 已经在归档视图里跳到另一条未挂载行：没有 filter 切换可等，直接滚过去再挂载。
+      // 否则右侧详情已打开，左侧虚拟窗口里却没有对应高亮行（通知/搜索直达的缺口）。
+      void (async () => {
+        await nextTick();
+        await nextTick();
+        await revealArchiveRow(id, true);
+        await nextTick();
+        const rows = boardRoot.value?.querySelectorAll<HTMLElement>("[data-todo-row]");
+        Array.from(rows ?? []).find((r) => r.dataset.todoRow === id)?.focus();
+      })();
+    }
+  }
   openDetail(x);
+  // 已经在归档视图里再跳到另一条归档任务（任务卡/通知/关联任务）：视图没切换，
+  // filter watcher 不会跑 —— 这里补一次「先滚动挂载，再让详情保持选中」。
+  if (archivedTarget && !enteringArchive) {
+    void nextTick().then(() => revealArchiveRow(id, true));
+  }
 }
 defineExpose({ focusTodo });
 watch(
@@ -1462,6 +1883,8 @@ async function onListKeydown(e: KeyboardEvent) {
   const target = rows[next];
   if (target.todoId === detailId.value) return;
   openDetail(target);
+  // 归档列表只挂可视行：目标行还在窗口外时先滚到它、等它挂载，再把焦点送进去。
+  if (filter.value === "archived") await revealArchiveRow(target.todoId, true);
   await nextTick();
   // 同 `flashTodoRow`：按 dataset 找行，不把 id 拼进选择器。
   const all = boardRoot.value?.querySelectorAll<HTMLElement>("[data-todo-row]");
@@ -1477,11 +1900,22 @@ async function onListKeydown(e: KeyboardEvent) {
  * 任务可能在别台设备被删了，静默比弹错好。
  */
 async function flashTodoRow(id: string) {
+  // 归档行可能尚未挂载：先按完整列表算位置、滚过去，等它进入虚拟窗口。
+  // 刚从别的视图切到归档时，先等两拍：让归档虚拟列表按新视图挂载、并让 filter watcher
+  // 的锚点恢复先跑完，再定位目标（否则会在旧内容高度上 scrollTo，被浏览器夹回 0）。
+  if (filter.value === "archived") {
+    await nextTick();
+    await nextTick();
+    await revealArchiveRow(id, true);
+  }
   await nextTick(); // 先让 filter 切换后的行挂上
   const rows = boardRoot.value?.querySelectorAll<HTMLElement>("[data-todo-row]");
   const row = rows ? Array.from(rows).find((r) => r.dataset.todoRow === id) : undefined;
   if (!row) return;
-  row.scrollIntoView({ block: "center", behavior: reducedMotion.value ? "auto" : "smooth" });
+  // 归档行已经由 revealArchiveRow 定位；再 scrollIntoView 可能让虚拟窗口二次抖动。
+  if (filter.value !== "archived") {
+    row.scrollIntoView({ block: "center", behavior: reducedMotion.value ? "auto" : "smooth" });
+  }
   if (flashTimer) clearTimeout(flashTimer);
   flashRowId.value = null;
   await nextTick(); // 先摘掉再加回，连点同一条才会重新播动画
@@ -2710,32 +3144,39 @@ onBeforeUnmount(() => {
       <div
         data-filter-progress-group
         role="group"
-        :aria-label="t('todo.myProgress.label')"
-        class="inline-flex shrink-0 items-center gap-1"
+        :aria-label="`${t('todo.myProgress.label')} · ${t('todo.myProgress.localOnly')}`"
+        class="flex w-full flex-col gap-1.5 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-hover)] p-2"
       >
+        <!-- 锁、组标题与说明同组：标题单独一行（窄栏也先读标题，再读两个动作）。 -->
         <span
-          class="inline-flex shrink-0 items-center gap-1 px-0.5 text-caption text-[var(--gosslan-text-2)]"
+          data-progress-group-title
+          class="inline-flex items-center gap-1 px-0.5 text-caption font-medium text-[var(--gosslan-text)]"
           :title="t('todo.myProgress.localOnlyTitle')"
         >
           <Icon name="lock" class="h-3 w-3 shrink-0" aria-hidden="true" />
-          {{ t("todo.myProgress.localOnly") }}
+          {{ t("todo.myProgress.groupTitle") }}
         </span>
-        <button
-          v-for="p in (['undone', 'done'] as const)"
-          :key="p"
-          type="button"
-          :data-filter-progress="p"
-          class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-caption transition"
-          :class="personalProgress === p
-            ? 'border-transparent bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
-            : 'border-[var(--gosslan-border)] bg-[var(--gosslan-card)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
-          :aria-pressed="personalProgress === p"
-          :title="t(p === 'undone' ? 'todo.myProgress.undoneTitle' : 'todo.myProgress.doneTitle')"
-          @click="personalProgress = personalProgress === p ? 'all' : p"
-        >
-          {{ t(p === "undone" ? "todo.myProgress.undone" : "todo.myProgress.done") }}
-          <span class="tabular-nums">{{ p === "undone" ? counts.personalUndone : counts.personalDone }}</span>
-        </button>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-for="p in (['undone', 'done'] as const)"
+            :key="p"
+            type="button"
+            :data-filter-progress="p"
+            class="tap-safe tap-safe-own coarse:h-11 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-caption transition"
+            :class="personalProgress === p
+              ? 'border-transparent bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
+              : 'border-[var(--gosslan-border)] bg-[var(--gosslan-card)] text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
+            :aria-pressed="personalProgress === p"
+            :title="t(p === 'undone' ? 'todo.myProgress.undoneTitle' : 'todo.myProgress.doneTitle')"
+            @click="personalProgress = personalProgress === p ? 'all' : p"
+          >
+            {{ t(p === "undone" ? "todo.myProgress.undone" : "todo.myProgress.done") }}
+            <span class="tabular-nums">{{ p === "undone" ? counts.personalUndone : counts.personalDone }}</span>
+          </button>
+        </div>
+        <span data-progress-group-explain class="px-0.5 text-caption leading-relaxed text-[var(--gosslan-text-2)]">
+          {{ t("todo.myProgress.explain") }}
+        </span>
       </div>
       <div class="ml-auto flex shrink-0 items-center gap-1.5 text-caption text-[var(--gosslan-text-2)]">
         <span>{{ t("todo.stageFilter.label") }}</span>
@@ -2754,7 +3195,13 @@ onBeforeUnmount(() => {
          层级由间距 + 独立面板卡承担，不再靠紧贴的 hairline。
          2026-12-17：群任务帮助改为 BaseModal 弹窗后不再占用列表内容区（此前内联卡片在短窗
          会把列表挤到几乎 0 高），列表保持 `min-h-0 flex-1` 弹性占满全部剩余空间。 -->
-    <OverlayScroll class="gosslan-scroll pt-3 pb-4" :class="standalone || fill ? 'min-h-0 flex-1' : ''" @keydown="onListKeydown">
+    <OverlayScroll
+      ref="archiveScrollRef"
+      class="gosslan-scroll pt-3 pb-4"
+      :class="standalone || fill ? 'min-h-0 flex-1' : ''"
+      @scroll="onBoardScroll"
+      @keydown="onListKeydown"
+    >
       <!-- 首屏还在路上：**必须**是"正在加载"而不是空态。窗口现在先挂载、数据后台取
            （用户 2026-09-24 报"弹窗弹出很慢"），没有这一档的话首帧会理直气壮地显示
            「暂无任务」—— 那是假空态，比慢更糟。两种形态都判：应用内弹窗同样要先读
@@ -2796,13 +3243,47 @@ onBeforeUnmount(() => {
         <p class="border-b border-[var(--gosslan-divider)] px-3 py-2 text-caption leading-relaxed text-[var(--gosslan-text-2)]">
           {{ t("todo.archivedHint") }}
         </p>
-        <motion.div
-          v-for="x in archivedTodos"
+        <!-- 虚拟列表：只挂可视行 + 上下缓冲行（见脚本顶部 ARCHIVE_* 注释）。
+             上下占位把未挂载行的总高度补齐，滚动条长度与条目位置仍按完整归档列表计算；
+             行以 todoId 作 key，滚出再滚回复用同一实例与实测行高。 -->
+        <div
+          v-if="archiveVisibleRows.length"
+          data-archive-list
+          :data-archive-total="archivedTodos.length"
+          :data-archive-mounted="archiveVisibleRows.length"
+          :data-archive-start="archiveStart"
+          :data-archive-end="archiveEnd"
+          :style="{ paddingTop: `${archivePadTop}px`, paddingBottom: `${archivePadBottom}px` }"
+        >
+        <div
+          tabindex="0"
+          role="button"
+          @keydown.enter.self.prevent="($event.currentTarget as HTMLElement).click()"
+          @keydown.space.self.prevent="($event.currentTarget as HTMLElement).click()"
+          v-for="x in archiveVisibleRows"
           :key="x.todoId"
+          v-memo="[
+            x,
+            archiveRowEnv,
+            archiveIndexById.get(x.todoId),
+            archiveIndexById.get(x.todoId) === archivedTodos.length - 1,
+            isRowSelected(x.todoId),
+            flashRowId === x.todoId,
+            leavingRowId === x.todoId,
+          ]"
           :data-todo-row="x.todoId"
-          :class="[{ 'todo-row-flash': flashRowId === x.todoId, 'todo-row-leaving': leavingRowId === x.todoId }, rowBgClass(x.todoId)]"
+          :data-archive-row="x.todoId"
+          :data-archive-index="archiveIndexById.get(x.todoId)"
+          :class="[
+            {
+              'todo-row-flash': flashRowId === x.todoId,
+              'todo-row-leaving': leavingRowId === x.todoId,
+              'border-b-0': archiveIndexById.get(x.todoId) === archivedTodos.length - 1,
+            },
+            rowBgClass(x.todoId),
+          ]"
           :aria-current="isRowSelected(x.todoId) ? 'true' : undefined"
-          class="relative flex cursor-pointer items-center gap-2.5 border-b border-[var(--gosslan-divider)] px-3 py-2.5 transition last:border-b-0"
+          class="relative flex cursor-pointer items-center gap-2.5 border-b border-[var(--gosslan-divider)] px-3 py-2.5 transition"
           @click="onTodoRowClick($event, x)"
         >
           <!-- 状态色条（用户 2026-09-24 #37）：与活动列表同一套语言，色值走 `TODO_STATUS_BAR` 唯一映射 -->
@@ -2884,7 +3365,8 @@ onBeforeUnmount(() => {
           >
             <Icon name="trash2" class="h-4 w-4" />
           </button>
-        </motion.div>
+        </div>
+        </div>
       </template>
 
       <!-- 活动任务：按状态分组（空组不占位） -->
@@ -3082,7 +3564,7 @@ onBeforeUnmount(() => {
                 <button
                   v-if="canChangeStatus(x)"
                   type="button"
-                  class="tap-safe tap-safe-tall inline-flex h-5 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full px-2 text-caption font-medium leading-none transition hover:opacity-90"
+                  class="tap-safe tap-safe-own coarse:h-11 inline-flex h-5 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full px-2 text-caption font-medium leading-none transition hover:opacity-90"
                   :class="TODO_STATUS_PILL[x.status]"
                   :title="t('todo.statusLabel')"
                   :aria-label="t('todo.statusLabel')"
@@ -3108,10 +3590,10 @@ onBeforeUnmount(() => {
                  不改共享状态/通知/待处理计数；锁图标 + 「仅我可见」文案 + 提示明确它是本地私记，
                  颜色走主题强调色而不是成功绿（避免误解为任务已完成/已交接）。 -->
             <button
-              v-if="canMarkPendingShip(x)"
+              v-if="pendingShipActionOf(x) !== 'none'"
               type="button"
               data-todo-pending-ship
-              class="tap-safe tap-safe-x inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-caption transition"
+              class="tap-safe tap-safe-own coarse:h-11 inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-caption transition"
               :class="pendingShipOf(x)
                 ? 'bg-[var(--gosslan-primary-light)] font-medium text-[var(--gosslan-accent-ink)]'
                 : 'text-[var(--gosslan-text-2)] hover:bg-[var(--gosslan-hover)] hover:text-[var(--gosslan-text)]'"
@@ -3119,11 +3601,13 @@ onBeforeUnmount(() => {
               :aria-label="pendingShipOf(x)
                 ? t('todo.myProgress.onAria', { title: x.title })
                 : t('todo.myProgress.offAria', { title: x.title })"
-              :title="pendingShipOf(x) ? t('todo.myProgress.onTitle') : t('todo.myProgress.offTitle')"
+              :title="pendingShipOf(x)
+                ? `${t('todo.myProgress.marked')} · ${t('todo.myProgress.onTitle')}`
+                : `${t('todo.myProgress.off')} · ${t('todo.myProgress.offTitle')}`"
               @click.stop="togglePendingShipOf(x)"
             >
               <Icon name="lock" class="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span>{{ pendingShipOf(x) ? t("todo.myProgress.on") : t("todo.myProgress.off") }}</span>
+              <span>{{ pendingShipOf(x) ? t("todo.myProgress.on") : t("todo.myProgress.markAction") }}</span>
             </button>
             <!-- 行内阶段主动作（取代单一「完成勾号」）：按阶段/权限显示 接手 / 提交验收 / 通过 / 处理决定 / 完成；
                  旧版任务显示「完成任务」。无权/终态/归档不渲染（不出现点了必失败的按钮）。 -->
@@ -3131,7 +3615,7 @@ onBeforeUnmount(() => {
               v-if="rowActionOf(x)"
               type="button"
               data-todo-row-action
-              class="tap-safe tap-safe-x inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium transition"
+              class="tap-safe tap-safe-own coarse:h-11 inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium transition"
               :class="rowActionOf(x)!.tone === 'primary'
                 ? 'bg-[var(--gosslan-primary)] text-[var(--gosslan-on-primary)] hover:opacity-90'
                 : 'bg-[var(--gosslan-success-solid)] text-[var(--gosslan-on-primary)] hover:opacity-90'"

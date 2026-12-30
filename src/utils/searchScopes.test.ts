@@ -430,7 +430,22 @@ test("收藏搜索：文件/图片按载荷里的原始文件名入索引与展�
     /parseFileMeta\(f\.content\)\?\.name/,
     "收藏的文件/图片命中必须从 content.name 取用户原名作为索引与标题",
   );
-  assert.match(registrySrc, /title: fileName \|\| body/, "命中标题必须直接显示原文件名，而不是「[文件]」标签");
+  assert.match(
+    registrySrc,
+    /title: f\.edit\?\.title \|\| fileName \|\| body/,
+    "命中标题优先编辑稿标题，其次直接显示文件原名，最后才是摘要正文",
+  );
+  // 反例自证：把文件名从标题链里摘掉（只剩编辑稿/正文）必须被这条判据抓住。
+  const withoutFileName = registrySrc.replace(
+    /title: f\.edit\?\.title \|\| fileName \|\| body/,
+    "title: f.edit?.title || body",
+  );
+  assert.notEqual(withoutFileName, registrySrc, "反例锚点没命中：收藏命中标题链形状变了");
+  assert.doesNotMatch(
+    withoutFileName,
+    /title: f\.edit\?\.title \|\| fileName \|\| body/,
+    "反例自证：摘掉原文件名后判据仍绿 ⇒ 空转",
+  );
   assert.doesNotMatch(
     registrySrc,
     /f\.media_path\?*\s*\.split|f\.media_path \? .*split/,

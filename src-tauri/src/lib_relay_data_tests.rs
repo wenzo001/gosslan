@@ -472,7 +472,8 @@
         // `std::fs::copy(` 是 2026-10-15 补的第八个：收藏 / 另存为拷的都是**没有体积上限**的整份文件。
         // 反过来，`std::fs::read(` 不进来 —— 它和"读一份 8 KB 配置"字面同形，按字面数会把尺子稀释成
         // 噪声；预览那三格的真有界性由同一体内的 `max_bytes.min(15 MiB)` 保证，那是**契约**不是尺子。
-        const PRIMITIVES: [&str; 11] = [
+        const PRIMITIVES: [&str; 12] = [
+            "copy_file_unique(",
             "sha256_file_hex(",
             "sync_all()",
             "add_chunk(",
@@ -508,6 +509,7 @@
             "commands/group_announcements.rs",
             "commands/group_todo_media.rs",
             "commands/helpers.rs",
+            "commands/history_cleanup.rs",
             "commands/mobile_picker.rs",
             // 自定义表情发送前把库原件复制到 sent，整份复制在 spawn_blocking 中。
             "commands/stickers.rs",
@@ -653,13 +655,16 @@
         // 发前那份整文件校验 —— 它本就在 `spawn_blocking` 里、且等它 ⇒ 属于「① 合规的一格」，
         // 与 homes 清单一起改上来（不是把没包的放行，offenders 仍为空才是那一半的证据）。
         // 2026-11-28（7.5.0）：19 → 20 是自定义表情发送复制；20 → 21 是取消备份恢复的整树删除，均在池里。
+        // 2026-12-29（Gosslan v0.3 个人记录）：25 → 27。新增的两处都在 favorites.rs 的
+        // `copy_indirect_attachments`：收藏合并转发/任务卡图片时，在同一个 spawn_blocking
+        // 里整份复制 + SHA-256 校验（已确认留在池内，不是把慢活放回 async worker）。
         // 2026-12-09：上一版断言写 23（注释叙述停在 21，历史两次 +1 没补进注释）；本次新增的是
         // `stage_outgoing_file`（发送前把原件复制进 sent）那一格 `std::fs::copy`，
         // 同样在 `spawn_blocking` 里、且等它 ⇒ 属于「① 合规的一格」，与 homes 清单一起改上来。
         assert_eq!(
             total,
-            24,
-            "整份慢活现数到 {total} 处、登记 24 处。对不上时先分清哪一种：\\n             ① 新增的是**合规**的一格（也在池里跑）⇒ 把这一格数与 `homes` 清单一起改上来，\\n             ② 新增的是**没包的** ⇒ 先搬进 spawn_blocking（同链已有 24 处写法可抄），\\n             ③ 改了 helper 的名字 ⇒ PRIMITIVES 清单要同步，否则这条法就悄悄少了一格。"
+            27,
+            "整份慢活现数到 {total} 处、登记 27 处。对不上时先分清哪一种：\\n             ① 新增的是**合规**的一格（也在池里跑）⇒ 把这一格数与 `homes` 清单一起改上来，\\n             ② 新增的是**没包的** ⇒ 先搬进 spawn_blocking（同链已有 26 处写法可抄），\\n             ③ 改了 helper 的名字 ⇒ PRIMITIVES 清单要同步，否则这条法就悄悄少了一格。"
         );
         assert!(
             offenders.is_empty(),

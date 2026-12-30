@@ -12,6 +12,13 @@ const apiMock = vi.hoisted(() => ({
   botList: vi.fn(async () => []),
 }));
 
+const nativeWindow = vi.hoisted(() => ({
+  label: "main",
+  isVisible: vi.fn(async () => true),
+  isFocused: vi.fn(async () => true),
+  isMinimized: vi.fn(async () => false),
+}));
+
 vi.mock("@/api", () => ({
   api: apiMock,
   emitAction: vi.fn(),
@@ -19,7 +26,7 @@ vi.mock("@/api", () => ({
   NAVIGATE_TO_CONTACTS: "contacts",
 }));
 vi.mock("@tauri-apps/api/window", () => ({
-  getCurrentWindow: () => ({ label: "main" }),
+  getCurrentWindow: () => nativeWindow,
 }));
 vi.mock("@tauri-apps/plugin-notification", () => ({
   createChannel: vi.fn(async () => undefined),
@@ -137,6 +144,9 @@ describe("notifications 行为（T4/B5）", () => {
     vi.setSystemTime(new Date(2026, 11, 15, 10, 0, 0));
     Object.defineProperty(document, "hidden", { configurable: true, value: false });
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    nativeWindow.isVisible.mockResolvedValue(true);
+    nativeWindow.isFocused.mockResolvedValue(true);
+    nativeWindow.isMinimized.mockResolvedValue(false);
     apiMock.notifyDesktop.mockClear();
     apiMock.notifyDesktop.mockResolvedValue(true);
     apiMock.requestAttention.mockClear();
@@ -203,6 +213,36 @@ describe("notifications 行为（T4/B5）", () => {
     await vi.advanceTimersByTimeAsync(1500);
     expect(harness.app.toast).not.toHaveBeenCalled();
     expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(2);
+  });
+
+  it("DOM 焦点残留：关闭到托盘后收消息，恢复再关闭，两轮均有系统通知与托盘提醒", async () => {
+    harness.activeConv.value = "bob";
+    const incoming = (msg_id: string) =>
+      harness.mod.maybeNotify(todoEventRec({ msg_id, conv_id: "bob", receiver_id: "me", kind: "text", content: "hello" }));
+    for (const round of [1, 2]) {
+      nativeWindow.isVisible.mockResolvedValue(false);
+      incoming(`hidden-${round}`);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(round);
+      expect(apiMock.notifyDesktop).toHaveBeenLastCalledWith(
+        expect.any(String), expect.any(String), "bob", { msgId: `hidden-${round}` },
+      );
+      expect(apiMock.requestAttention).toHaveBeenCalledTimes(round);
+      nativeWindow.isVisible.mockResolvedValue(true);
+      incoming(`visible-${round}`);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(round);
+      expect(apiMock.requestAttention).toHaveBeenCalledTimes(round);
+    }
+  });
+
+  it("会话仍选中但用户切到别的页面时，群消息不能被当作正在阅读", async () => {
+    harness.activeConv.value = "group:g1";
+    harness.app.chatPageActive = false;
+    harness.mod.maybeNotify(todoEventRec({ kind: "text", content: "hello" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+    expect(apiMock.requestAttention).toHaveBeenCalledTimes(1);
   });
 
   it("通知总开关关闭：非查看会话的任务事件不进系统通知也不 toast", async () => {
@@ -277,6 +317,82 @@ describe("notifications 行为（T4/B5）", () => {
     expect(harness.mod.taskDiag.value.remindersSkippedViewing).toBe(1);
     expect(apiMock.notifyDesktop).not.toHaveBeenCalled();
     expect(storageGet("gosslan.todoReminders.v1")).toBe("{}");
+    stop();
+  });
+
+  it("权限被拒：不提交系统通知，但桌面托盘/任务栏提醒仍触发一次", async () => {
+    harness.app.ensureNotifyPermission = vi.fn(async () => false);
+    harness.activeConv.value = "group:g2";
+    harness.mod.maybeNotify(todoEventRec({ msg_id: "denied-desktop", conv_id: "bob", receiver_id: "me", kind: "text", content: "hello" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(apiMock.notifyDesktop).not.toHaveBeenCalled();
+    expect(apiMock.requestAttention).toHaveBeenCalledTimes(1);
+    expect(harness.app.toast).not.toHaveBeenCalled();
+  });
+
+  it("权限被拒但正在阅读当前会话：系统通知与托盘/任务栏提醒都不发", async () => {
+    harness.app.ensureNotifyPermission = vi.fn(async () => false);
+    harness.activeConv.value = "bob";
+    harness.mod.maybeNotify(todoEventRec({ msg_id: "denied-viewing", conv_id: "bob", receiver_id: "me", kind: "text", content: "hello" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(apiMock.notifyDesktop).not.toHaveBeenCalled();
+    expect(apiMock.requestAttention).not.toHaveBeenCalled();
+    expect(harness.app.toast).not.toHaveBeenCalled();
+  });
+
+  it("系统通知提交失败（返回 false 或抛错）不阻塞托盘/任务栏提醒", async () => {
+    harness.activeConv.value = "group:g2";
+    apiMock.notifyDesktop.mockResolvedValueOnce(false as never);
+    harness.mod.maybeNotify(todoEventRec({ msg_id: "notify-false", conv_id: "bob", receiver_id: "me", kind: "text", content: "hello" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+    expect(apiMock.requestAttention).toHaveBeenCalledTimes(1);
+
+    apiMock.notifyDesktop.mockRejectedValueOnce(new Error("notify down") as never);
+    harness.mod.maybeNotify(todoEventRec({ msg_id: "notify-throw", conv_id: "bob", receiver_id: "me", kind: "text", content: "world" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(2);
+    expect(apiMock.requestAttention).toHaveBeenCalledTimes(2);
+  });
+
+  it("托盘提醒失败不阻塞已经提交的系统通知", async () => {
+    harness.activeConv.value = "group:g2";
+    apiMock.requestAttention.mockRejectedValueOnce(new Error("tray down") as never);
+    harness.mod.maybeNotify(todoEventRec({ msg_id: "tray-throw", conv_id: "bob", receiver_id: "me", kind: "text", content: "hello" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+    expect(apiMock.requestAttention).toHaveBeenCalledTimes(1);
+  });
+
+  it("任务事件在原生窗口隐藏（DOM 残留焦点）时不误走 toast，仍发通知与托盘提醒", async () => {
+    harness.activeConv.value = "group:g1";
+    nativeWindow.isVisible.mockResolvedValue(false);
+    harness.mod.maybeNotify(todoEventRec({ actionId: "act-hidden-native" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(harness.app.toast).not.toHaveBeenCalled();
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
+    expect(apiMock.requestAttention).toHaveBeenCalledTimes(1);
+  });
+
+  it("截止提醒在原生窗口隐藏（DOM 残留焦点）时不误判为正在阅读", async () => {
+    harness.activeConv.value = "group:g1";
+    nativeWindow.isVisible.mockResolvedValue(false);
+    const item = {
+      ...makeTodo({
+        title: "明天到期",
+        assignees: ["me"],
+        creator: "alice",
+        ownerId: "me",
+        dueAt: "2026-12-16",
+      }),
+      convId: "group:g1",
+      groupId: "g1",
+    };
+    const stop = harness.mod.startTodoReminders(() => [item], () => "G1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(harness.mod.taskDiag.value.remindersSkippedViewing).toBe(0);
+    expect(harness.mod.taskDiag.value.remindersSent).toBe(1);
+    expect(apiMock.notifyDesktop).toHaveBeenCalledTimes(1);
     stop();
   });
 });

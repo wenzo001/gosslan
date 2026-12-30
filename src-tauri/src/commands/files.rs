@@ -109,7 +109,8 @@ pub async fn save_outgoing_image(
     let size = bytes.len() as u64;
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(&path, &bytes).map_err(|e| {
+        // 与其它另存/托管副本共用排他原子写入口：写完并 fsync 后才发布，失败不留半截图。
+        let written = write_new_unique(std::io::Cursor::new(bytes.as_slice()), &path).map_err(|e| {
             crate::error_codes::coded(
                 crate::error_codes::IMAGE_SAVE_FAILED,
                 format!("图片保存失败：{e}"),
@@ -117,8 +118,8 @@ pub async fn save_outgoing_image(
         })?;
         // 落进**托管目录**的图片含聊天图片本体：只许属主读（审计 P1 #8）。
         // 用户显式选的导出目的地不在此列（他可能就是要放到共享目录）。
-        crate::private_fs::restrict_to_owner(&path);
-        Ok::<std::path::PathBuf, String>(path)
+        crate::private_fs::restrict_to_owner(&written);
+        Ok::<std::path::PathBuf, String>(written)
     })
     .await
     .map_err(|e| format!("图片保存任务失败：{e}"))?
@@ -151,17 +152,89 @@ fn friendly_image_name(ext: &str) -> String {
     format!("image-{stamp}.{ext}")
 }
 
+/// 内部托管副本名（`file-<uuid>[.ext]` / `image-<uuid>[.ext]`）不是用户文件名：
+/// 不能拿它当展示名/发送名，也不能从它倒推原名。
+fn is_internal_copy_name(name: &str) -> bool {
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let Some(rest) = stem
+        .strip_prefix("file-")
+        .or_else(|| stem.strip_prefix("image-"))
+    else {
+        return false;
+    };
+    Uuid::parse_str(rest).is_ok()
+}
+
+/// 任何 UUID 命名的落盘文件（含收藏副本 `<uuid>[.ext]`）都不是原始文件名。
+fn is_opaque_storage_name(name: &str) -> bool {
+    if is_internal_copy_name(name) {
+        return true;
+    }
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    Uuid::parse_str(stem).is_ok()
+}
+
+/// 展示名候选：先过 `normalize_display_name` 的读取侧收口，再排除内部 `file-<uuid>` 名。
+fn valid_display_candidate(raw: &str) -> Option<String> {
+    file::normalize_display_name(raw).filter(|name| !is_internal_copy_name(name))
+}
+
+fn message_name_from_content(content: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    value.get("name")?.as_str().and_then(valid_display_candidate)
+}
+
 /// 消息载荷里的显示文件名（原消息的 `content.name`）；转发/重发时据此保住原名。
 fn message_file_name(s: &AppState, msg_id: &str) -> Option<String> {
     let content = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         db::get_message_preview_source(&dbc, msg_id).map(|(_, content)| content)
     }?;
-    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
-    value
-        .get("name")?
-        .as_str()
-        .and_then(file::normalize_display_name)
+    message_name_from_content(&content)
+}
+
+/// 没有 `msg_id` 时（收藏页 / 剪贴板只拿到路径）从可信历史元数据反查展示名：
+/// 传输台账 → 收藏记录 → 消息载荷。按**路径精确匹配**，不从文件名猜。
+fn display_name_for_managed_path(s: &AppState, path: &str) -> Option<String> {
+    let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+    let from_transfer = dbc
+        .query_row(
+            "SELECT name FROM file_transfers WHERE path=?1 ORDER BY created_at DESC LIMIT 1",
+            [path],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|name| valid_display_candidate(&name));
+    if from_transfer.is_some() {
+        return from_transfer;
+    }
+    let from_favorite = dbc
+        .query_row(
+            "SELECT content FROM favorites WHERE media_path=?1 LIMIT 1",
+            [path],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|content| message_name_from_content(&content));
+    if from_favorite.is_some() {
+        return from_favorite;
+    }
+    // 自聊文件没有 file_transfers 行；旧消息也可能只有载荷。按落盘路径回查最近一条消息。
+    dbc.query_row(
+        "SELECT content FROM messages WHERE kind IN ('file','image') \
+         AND (CASE WHEN json_valid(content) THEN json_extract(content,'$.path') END)=?1 \
+         ORDER BY id DESC LIMIT 1",
+        [path],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|content| message_name_from_content(&content))
 }
 
 /// 发送显示名解析的纯函数部分（不碰 DB，便于直接做行为测试）。
@@ -177,10 +250,13 @@ fn resolve_display_name_from(
     actual_path: &std::path::Path,
 ) -> String {
     let raw = explicit
-        .and_then(file::normalize_display_name)
-        .or_else(|| forwarded.and_then(file::normalize_display_name))
+        .and_then(valid_display_candidate)
+        .or_else(|| forwarded.and_then(valid_display_candidate))
         .unwrap_or_else(|| {
+            // 最后才回落到源路径 basename；但托管副本的 UUID 文件名不是原名
+            // （转发旧消息缺 content.name 时会走到这里）⇒ 给中性名 + 已知后缀。
             file::normalize_display_name(&file::derive_file_name(source_path))
+                .filter(|name| !is_opaque_storage_name(name))
                 .unwrap_or_else(|| "unnamed".to_string())
         });
     file::normalize_offer_name(&raw, actual_path).unwrap_or(raw)
@@ -296,6 +372,10 @@ pub(crate) async fn stage_outgoing_file(
         .map(|(file, dir)| file.starts_with(dir))
         .unwrap_or(false);
     if sticker || under_sent {
+        // 已在 sent 的媒体 / 表情库原件也要登记进受管索引（`index_managed_copy` 自己会
+        // 拒绝非受管根路径，用户原目录与 stickers 原件不会被登记或改动）；否则这类
+        // 消息撤回/删除后无法按受管副本回收。staging 复制成功后也登记同一份索引。
+        index_managed_copy(s, &src, meta.len()).await;
         return Ok(StagedOutgoingFile {
             path: src,
             size: meta.len(),
@@ -306,23 +386,26 @@ pub(crate) async fn stage_outgoing_file(
     let dest = s.sent_dir.join(staged_copy_name(&src));
     let src_for_copy = src.clone();
     let dest_for_copy = dest.clone();
-    let size = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+    let (dest, size) = tokio::task::spawn_blocking(move || -> Result<(std::path::PathBuf, u64), String> {
         std::fs::create_dir_all(
             dest_for_copy
                 .parent()
                 .ok_or_else(|| "已发文件目录不可用".to_string())?,
         )
         .map_err(|e| format!("创建已发文件目录失败：{e}"))?;
-        std::fs::copy(&src_for_copy, &dest_for_copy)
+        // 与另存共用排他写入口：staging 副本只在完整写入后才出现，失败不留空/半截副本。
+        let written = copy_file_unique(&src_for_copy, &dest_for_copy)
             .map_err(|e| format!("复制到已发文件目录失败：{e}"))?;
-        crate::private_fs::restrict_to_owner(&dest_for_copy);
-        std::fs::metadata(&dest_for_copy)
+        crate::private_fs::restrict_to_owner(&written);
+        let size = std::fs::metadata(&written)
             .map(|m| m.len())
-            .map_err(|e| format!("读取已发文件副本信息失败：{e}"))
+            .map_err(|e| format!("读取已发文件副本信息失败：{e}"))?;
+        Ok((written, size))
     })
     .await
     .map_err(|e| format!("复制已发文件的任务被线程池中断：{e}"))??;
 
+    index_managed_copy(s, &dest, size).await;
     s.logger.info(
         "file",
         format!("code=FILE_SEND_STAGED from={} size={size}", src.display()),
@@ -431,6 +514,161 @@ fn ledger_path_owns(
     }
 }
 
+// ---------------- 外部打开 / 剪贴板的独立副本（不让外部程序碰到共享 inode） ----------------
+
+/// 打开副本的保留期：外部编辑器可能跨天使用，过短会删掉用户还没保存的副本。
+const OPEN_COPY_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// `cache/open-copies` 的总量上限；超过后按 mtime 从旧到新删（本次刚打开的那份永不删）。
+const OPEN_COPY_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 打开副本的文件名：优先可信展示名；没有就回落源 basename；UUID 内部名一律换成
+/// 带真实后缀的中性名（`unnamed.xlsx`），不让外部编辑器看到内部编号。
+fn choose_open_copy_name(display: Option<&str>, requested: &std::path::Path) -> String {
+    if let Some(name) = display.and_then(valid_display_candidate) {
+        return name;
+    }
+    let fallback = requested
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(file::normalize_display_name)
+        .filter(|name| !is_opaque_storage_name(name));
+    match fallback {
+        Some(name) => name,
+        None => file::normalize_offer_name("unnamed", requested)
+            .unwrap_or_else(|| "unnamed".to_string()),
+    }
+}
+
+/// 清理 `cache/open-copies` 里的旧副本：过期文件删掉，超总量时按 mtime 从旧到新删；
+/// 本次刚打开的 `keep` 永不删。删除失败的（Windows 上外部编辑器还开着）跳过，不阻断打开。
+/// 只读一层、只清普通文件：不跟随符号链接、不碰子目录。
+fn prune_open_copies(dir: &std::path::Path, keep: &std::path::Path) {
+    prune_open_copies_with(dir, keep, OPEN_COPY_MAX_AGE, OPEN_COPY_MAX_BYTES);
+}
+
+fn prune_open_copies_with(
+    dir: &std::path::Path,
+    keep: &std::path::Path,
+    max_age: std::time::Duration,
+    max_bytes: u64,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut kept: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let expired = now
+            .duration_since(modified)
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if path != keep && expired && std::fs::remove_file(&path).is_ok() {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        kept.push((modified, meta.len(), path));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    kept.sort_by_key(|(modified, _, _)| *modified);
+    for (_, len, path) in kept {
+        if total <= max_bytes {
+            break;
+        }
+        if path == keep {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+/// 把 `source` 落成 `view_dir` 下的一份独立副本（独占创建、编号、清理过期）。
+fn write_view_copy(
+    source: &std::path::Path,
+    view_dir: &std::path::Path,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(view_dir).map_err(|e| format!("创建打开副本目录失败：{e}"))?;
+    let copy = copy_file_unique(source, &view_dir.join(name))?;
+    crate::private_fs::restrict_to_owner(&copy);
+    prune_open_copies(view_dir, &copy);
+    Ok(copy)
+}
+
+/// 共享字节只存在于 `sent` / `favorites` / `downloads`（`index_managed_copy` 会给已发、
+/// 收藏与接收落盘都登记，硬链接可能跨这三者）。对这些文件先复制一份到 `cache/open-copies`
+/// 再交给外部程序：编辑器保存改的是独立 inode，不会改到聊天原件、收藏副本、接收文件
+/// 或与它们硬链接的另一份文件。
+fn open_private_copy(
+    s: &AppState,
+    owner: Option<&str>,
+    source_path: &str,
+    requested: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let downloads = s
+        .downloads_dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // 用户改过接收目录后，旧接收目录里的文件也可能与 sent/favorites 共享 inode
+    // （`files_present` 同样把历史接收目录算作托管范围）⇒ 打开旧文件也要走独立副本。
+    let history = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::user_dirs::parse_history(db::get_setting(
+            &dbc,
+            crate::user_dirs::RECEIVE_HISTORY_KEY,
+        ))
+    };
+    let mut roots = vec![
+        s.sent_dir.clone(),
+        s.favorites_dir.clone(),
+        downloads,
+    ];
+    roots.extend(history.into_iter().map(std::path::PathBuf::from));
+    let private = roots
+        .iter()
+        .any(|dir| std::fs::canonicalize(dir).is_ok_and(|root| requested.starts_with(root)));
+    if !private {
+        return Ok(None);
+    }
+    let view_dir = s.cache_dir.join("open-copies");
+    let metadata_name = owner
+        .and_then(|id| message_file_name(s, id))
+        .or_else(|| display_name_for_managed_path(s, source_path));
+    let name = choose_open_copy_name(metadata_name.as_deref(), requested);
+    Ok(Some(write_view_copy(requested, &view_dir, &name)?))
+}
+
+/// 剪贴板版本：托管文件换成独立副本（显示名优先），其余文件保持原路径不变。
+#[cfg(target_os = "windows")]
+pub(crate) fn clipboard_view_path(s: &AppState, path: &str) -> Result<std::path::PathBuf, String> {
+    let requested = std::fs::canonicalize(path).map_err(|e| {
+        crate::error_codes::coded(crate::error_codes::FILE_NOT_FOUND, e.to_string())
+    })?;
+    if !requested.is_file() {
+        return Err(crate::error_codes::coded(
+            crate::error_codes::FILE_NOT_FOUND,
+            format!("文件不存在或不可访问：{path}"),
+        ));
+    }
+    match open_private_copy(s, None, path, &requested)? {
+        Some(copy) => Ok(copy),
+        None => Ok(std::path::PathBuf::from(path)),
+    }
+}
+
 /// 用系统默认应用打开本地文件。
 /// macOS 走 NSWorkspace（沙盒下 /usr/bin/open 被拦）；Android 走 FileProvider + ACTION_VIEW
 /// （私有目录的文件不能以 file:// 交给别的应用，见 android_open.rs）；Windows/Linux 走 opener。
@@ -517,7 +755,11 @@ fn open_file_native_blocking(
     // **ShellExecute 不支持 `\\?\` 前缀**（macOS 走 NSWorkspace、Android 走 FileProvider，才与它无关）。
     // 边界判定照旧用 canonical（能解掉 `..` 与符号链接），打开用原路径 —— 顺序不能反，
     // 反了就是"安全了，但你最常按的那个按钮在 Windows 上死了"。
-    crate::open_path::open_path_native(std::path::Path::new(path))
+    // 共享硬链接（sent / favorites）永远不把原路径交给外部编辑器：先复制到 cache/open-copies，
+    // 外部程序改的是独立 inode。其它路径照旧用原始字符串（Windows 的 `\\?\` 前缀见上）。
+    let target = open_private_copy(s, owner, path, &requested)?
+        .unwrap_or_else(|| std::path::PathBuf::from(path));
+    crate::open_path::open_path_native(&target)
 }
 
 /// 「这条消息能否认领这个路径」的**唯一判据**（打开 / 另存为 / 转发三处共用）。
@@ -2115,7 +2357,13 @@ async fn send_file(
     let kind = if subtype == "image" { "image" } else { "file" };
     if is_self {
         // 自聊：托管副本 + 消息行就结束 —— 没有传输、没有补发、没有广播。
-        return persist_self_file(s, staged, &name, size, kind, subtype, local_id.as_deref(), sticker);
+        let id = persist_self_file(s, staged, &name, size, kind, subtype, local_id.as_deref(), sticker)?;
+        // Durable self messages are also the retry queue if archiving fails.
+        // 自动收录到个人记录（不进「收藏」分类）；手工收藏仍走 add_favorite。
+        if archive_self_favorite(s, &id).await.is_err() {
+            s.logger.warn("favorite", "code=SELF_RECORD_IMPORT_PENDING".to_string());
+        }
+        return Ok(id);
     }
     let rec = build_file_message(
         s,

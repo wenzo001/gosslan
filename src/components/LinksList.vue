@@ -351,6 +351,40 @@ function sourceText(l: ExternalLink): string {
   }
   return v.address ? t("links.source.urlWith", { url: v.address }) : t("links.source.url");
 }
+
+/**
+ * 站点徽标与域名（Gosslan.md 15：每行显示站点图标、标题和域名）。
+ *
+ * ⚠️ 不向站点请求远程图标：生产 CSP `img-src 'self' blob: data:` 本来就不允许跨站图片，
+ * 而且请求站点图标会把「本机打开了哪些链接」泄露给每个站点。用站点首字母做离线徽标，
+ * 域名另起一列显示；标题仍是用户自己起的名称（`l.name`）。
+ */
+function siteHost(l: ExternalLink): string {
+  try {
+    return new URL(l.url).hostname;
+  } catch {
+    return "";
+  }
+}
+
+function siteGlyph(l: ExternalLink): string {
+  const host = siteHost(l);
+  return Array.from(host).find((ch) => /[\p{L}\p{N}]/u.test(ch))?.toUpperCase() ?? "?";
+}
+
+/** 站点徽标底色只做稳定区分，不承载状态语义。 */
+function siteTone(l: ExternalLink): string {
+  const host = siteHost(l);
+  let sum = 0;
+  for (const ch of host) sum = (sum + ch.codePointAt(0)!) % 5;
+  return [
+    "bg-[var(--gosslan-primary-light)] text-[var(--gosslan-accent-ink)]",
+    "bg-[var(--gosslan-hover)] text-[var(--gosslan-text)]",
+    "bg-[var(--gosslan-card)] text-[var(--gosslan-text-2)]",
+    "bg-[var(--gosslan-bg)] text-[var(--gosslan-text)]",
+    "bg-[var(--gosslan-panel)] text-[var(--gosslan-text-2)]",
+  ][sum]!;
+}
 </script>
 
 <template>
@@ -690,19 +724,30 @@ function sourceText(l: ExternalLink): string {
           :title="l.url"
           @click="emit('open', l)"
         >
-          <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-panel)] text-[var(--gosslan-text-2)]">
-            <Icon name="external-link" class="h-4 w-4" aria-hidden="true" />
+          <span
+            data-probe="links-row-site-icon"
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--gosslan-radius-md)] text-meta font-semibold"
+            :class="siteTone(l)"
+            aria-hidden="true"
+          >
+            {{ siteGlyph(l) }}
           </span>
           <span class="min-w-0 flex-1">
             <span class="block truncate text-body font-medium text-[var(--gosslan-text)]" :title="l.name">
               {{ l.name }}
             </span>
-            <span
-              data-probe="links-row-source"
-              class="mt-0.5 block truncate text-caption text-[var(--gosslan-text-2)]"
-              :title="sourceText(l)"
-            >
-              {{ sourceText(l) }}
+            <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-caption text-[var(--gosslan-text-2)]">
+              <span
+                data-probe="links-row-domain"
+                class="min-w-0 max-w-[58%] truncate"
+                :title="siteHost(l)"
+              >{{ siteHost(l) }}</span>
+              <span aria-hidden="true" class="shrink-0 opacity-60">·</span>
+              <span
+                data-probe="links-row-source"
+                class="min-w-0 flex-1 truncate"
+                :title="sourceText(l)"
+              >{{ sourceText(l) }}</span>
             </span>
           </span>
         </button>

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { saveImageWith, type SaveImageDeps } from "./saveImageCore.ts";
+import { defaultImageSaveName, saveImageWith, type SaveImageDeps } from "./saveImageCore.ts";
 
 function deps(overrides: Partial<SaveImageDeps> = {}): SaveImageDeps & { calls: string[] } {
   const calls: string[] = [];
@@ -79,6 +79,20 @@ test("Android 取消：reject cancel ⇒ cancelled，不抛", async () => {
   });
   assert.equal(await saveImageWith("blob:x", d), "cancelled");
   assert.ok(!d.calls.some((c) => c.startsWith("bytes:")));
+});
+
+test("图片另存默认名保留原展示名（含扩展名），非法字符与 Windows 保留名先处理", () => {
+  assert.equal(defaultImageSaveName("报价.v2.png", "Image", 1), "报价.v2.png");
+  assert.equal(defaultImageSaveName("C:\\Users\\me\\照片 1.jpg", "Image", 1), "照片 1.jpg", "路径段不能进默认名");
+  assert.equal(defaultImageSaveName("a:b*c?.png", "Image", 1), "a_b_c_.png", "Windows 非法字符替换，扩展名保留");
+  assert.equal(defaultImageSaveName("CON.png", "Image", 1), "_CON.png", "保留设备名不能直接作为文件基名");
+  assert.equal(defaultImageSaveName("   ", "Image", 123), "Image-123.png", "没有原名才用带时间戳的兜底");
+});
+
+test("只有展示名、没有 msgId/cid 时不会误走后端路径拷贝，仍走字节另存", async () => {
+  const d = deps();
+  assert.equal(await saveImageWith("blob:x", d, { name: "照片.png" }), "saved");
+  assert.deepEqual(d.calls, ["name", "pick:image-1.png", "bytes:blob:x", "save:YmFzZTY0:/tmp/a.png"]);
 });
 
 test("Android SAF 对象形状 {file} 也能落盘", async () => {

@@ -42,6 +42,7 @@ import { createMsgConvIndex } from "@/utils/msgConvIndex";
 import { shouldRunThrottled } from "@/utils/defer";
 import { mergeIncomingTodoRows, todoMentionsMe } from "@/utils/todos";
 import { t } from "@/i18n";
+import type { SendProbe } from "@/utils/forwardGuard";
 import type { MessageRecord } from "@/types";
 import type { ChatContext } from "./runtime";
 
@@ -366,6 +367,11 @@ export function createMessagingModule(ctx: ChatContext) {
     retryOfMsgId?: string,
     /** 代码消息的显式语言（围栏标签/发送前选择）；null/缺省 = 自动识别。 */
     lang?: string | null,
+    /**
+     * 转发对账探针（P1-06，可选）：发送失败时调用方要据此查本地发送记录，
+     * 避免 invoke 抛错但后端已入账时重复发送；普通发送不传，行为不变。
+     */
+    probe?: SendProbe,
   ): Promise<MessageRecord> {
     const myId = app.device?.device_id ?? "";
 
@@ -393,6 +399,7 @@ export function createMessagingModule(ctx: ChatContext) {
           void refreshTransfers();
           return rec;
         } catch (e) {
+          if (probe) probe.error = e;
           // 只有真实结果还没到（仍 sending）才落失败态；已先到的成功不许被迟到失败盖掉。
           failOptimistic(convId, retryOfMsgId);
           void refreshTransfers();
@@ -404,6 +411,8 @@ export function createMessagingModule(ctx: ChatContext) {
     // 乐观消息先占一个很大的逻辑序号，保证它出现在会话底部；后端返回真实记录后会替换为权威 seq。
     // `local_id` 是**持久本地身份**：传给后端落库，真实记录返回同一个值 ⇒ 列表 key 不换。
     const localId = crypto.randomUUID();
+    // 转发对账用：真实记录落库时带同一个 local_id，invoke 回包丢失后可按它查本地记录。
+    if (probe) probe.localId = localId;
     const optimistic: MessageRecord = {
       id: -1,
       msg_id: `tmp-${localId}`,
@@ -450,6 +459,7 @@ export function createMessagingModule(ctx: ChatContext) {
       void refreshTransfers();
       return rec;
     } catch (e) {
+      if (probe) probe.error = e;
       // 发送失败：把投影落成失败态（保留内容，用户可重发）；若它已经把会话摘要顶上去，
       // 一并收回（失败的行不许继续冒充"最新消息"）。真实结果已先到时 `failOptimistic`
       // 返回 false，此时摘要属于真实消息，不能回滚。

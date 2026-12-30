@@ -63,6 +63,15 @@ import { foldReminders, type ReminderState } from "@/utils/reminders";
 import { foldPinned, isPinned } from "@/utils/pins";
 import { foldTodos, parseTodo, todoLiveMap, todoTombstoneIds } from "@/utils/todos";
 import { groupSide, isRenderedInTimeline, isTransferKind } from "@/utils/messageKinds";
+import {
+  forwardSourceConflict,
+  reconcileForwardSend,
+  runMergedForward,
+  runPerMessageForward,
+  type ReconcileVerdict,
+  type SendAttempt,
+  type SendProbe,
+} from "@/utils/forwardGuard";
 import { recallTargetOf } from "@/utils/recall";
 import { shouldShowTimeDivider } from "@/utils/previewMetrics";
 import { activePopupKey } from "@/utils/popupRegistry";
@@ -1729,34 +1738,66 @@ watch(
   { immediate: true },
 );
 
+/**
+ * 单条转发。
+ *
+ * 确认之后才走到这里（ForwardModal 只选目标，不发送）。失败时**保留选择与弹窗**：
+ * 错误写进 `forwardError` 由弹窗展示，父级不关弹窗，用户可原目标重试或改选/取消。
+ */
 async function doForward(convId: string) {
   const f = forward.value;
-  forward.value = null;
-  if (!f) return;
+  if (!f || forwarding.value) return;
+  // 确认时按当前会话消息重新校验源：原消息撤回/被删/内容变化后旧请求立即失效。
+  if (f.msgId && !messages.value.some(m => m.msg_id === f.msgId && m.kind === f.kind && m.content === f.content)) {
+    forwardError.value = t("favorite.msgGone");
+    app.toast(forwardError.value, "info");
+    return;
+  }
+  forwarding.value = true;
+  forwardError.value = "";
   try {
     // 媒体（文件 + 图片）按本地路径重发一遍；判据只在 `isTransferKind` 一处。
     if (isTransferKind(f.kind)) {
       if (isStickerMeta(parseFileMeta(f.content)) && f.msgId) {
-        await chat.forwardStickerTo(convId, String(f.msgId));
+        const sent = await chat.forwardStickerTo(convId, String(f.msgId));
+        if (sent === null) {
+          forwardError.value = t("chat.toast.forwardFail");
+          return;
+        }
+        forward.value = null;
         return;
       }
       // 文件转发＝按本地路径把文件重发一遍（内容 JSON 只是元信息，直接转发会指向本机路径）。
       // 显示名取原消息 content.name：路径很可能是托管副本 `file-<uuid>`，不能拿它当文件名。
       if (!f.filePath) {
-        app.toast(t("chat.toast.fileNotForward"), "info");
+        forwardError.value = t("chat.toast.fileNotForward");
+        app.toast(forwardError.value, "info");
         return;
       }
       const displayName = parseFileMeta(f.content)?.name;
       if (convId.startsWith("group:")) {
-        await chat.sendGroupFileTo(convId.slice(6), f.filePath, f.msgId, displayName);
+        const sent = await chat.sendGroupFileTo(convId.slice(6), f.filePath, f.msgId, displayName);
+        if (sent === null) {
+          forwardError.value = t("chat.toast.forwardFail");
+          return;
+        }
       } else {
-        await chat.sendFileTo(convId, f.filePath, f.msgId, undefined, displayName);
+        const sent = await chat.sendFileTo(convId, f.filePath, f.msgId, undefined, displayName);
+        if (sent === null) {
+          forwardError.value = t("chat.toast.forwardFail");
+          return;
+        }
       }
     } else {
       await chat.send(convId, f.content, f.kind);
     }
+    // 成功才关闭弹窗（父级持有 `forward`；失败保留弹窗与已选目标）。
+    forward.value = null;
   } catch (e) {
+    forwardError.value = t("chat.toast.forwardFail");
     app.toastError(e, t("chat.toast.forwardFail"));
+  } finally {
+    forwarding.value = false;
   }
 }
 
@@ -1768,6 +1809,14 @@ async function doForward(convId: string) {
  * 表现是"多选转发只发了第一条"（`forward` 恰好也非空时）。这里只判一次。
  */
 function onForwardPick(convId: string, mode: "per-message" | "merged") {
+  if (forwarding.value) return;
+  forwardError.value = "";
+  // 确认时重新校验目标：群解散/退群/切账号后旧会话从列表消失，不能再按旧 id 发出去。
+  if (!chat.conversations.some((c) => c.id === convId)) {
+    forwardError.value = t("msg.forwardTargetGone");
+    app.toast(forwardError.value, "error");
+    return;
+  }
   if (forwardSelection.value) return doBatchForward(convId, mode);
   return doForward(convId);
 }
@@ -1800,6 +1849,10 @@ async function doFavorite(msgId: string) {
 const multiSelect = ref(false);
 const selectedIds = ref<Set<string>>(new Set());
 const selectedCount = computed(() => selectedIds.value.size);
+/** 转发提交中：锁定确认按钮/弹窗关闭，双击或连点只发一次。 */
+const forwarding = ref(false);
+/** 最近一次确认的失败原因（保留在弹窗里，成功关闭时清空）。 */
+const forwardError = ref("");
 /** 多选转发：已选内容先存下来，选完会话再决定逐条还是合并。 */
 const forwardSelection = ref<MessageRecord[] | null>(null);
 /**
@@ -1830,6 +1883,7 @@ function exitMultiSelect() {
   selectedIds.value = new Set();
   forwardSelection.value = null;
   forwardMode.value = null;
+  forwardError.value = "";
   confirmBatchDelete.value = false;
   app.setMultiSelectActive(false);
 }
@@ -1847,6 +1901,8 @@ function exitMultiSelect() {
 function onGlobalKey(e: KeyboardEvent) {
   if (e.key !== "Escape" || e.defaultPrevented || !multiSelect.value) return;
   if (activePopupKey() !== null || forward.value || confirmBatchDelete.value || pendingDeleteOne.value !== null) return;
+  // 这一发 Esc 归多选态：调用 preventDefault，桌面窗口的 Esc 协调器据此不再关窗口。
+  e.preventDefault();
   exitMultiSelect();
 }
 
@@ -1890,26 +1946,58 @@ function filePathOf(rec: MessageRecord): string {
  * "图片多选的预览有问题"）。重走传输链路则由后端重建元信息：
  * `classify_file_subtype(name)` 判回 `kind="image"`，path 换成**接收方自己的**落盘路径。
  */
-async function forwardOne(convId: string, m: MessageRecord) {
+async function forwardOne(convId: string, m: MessageRecord): Promise<SendAttempt> {
+  // 每条都带一份对账探针：失败时据此判断“明确失败 / 已入账 / 未知”（P1-06）。
+  const probe: SendProbe = { convId, transport: "unknown" };
   if (isTransferKind(m.kind)) {
     if (isStickerMeta(parseFileMeta(m.content))) {
-      await chat.forwardStickerTo(convId, m.msg_id);
-      return;
+      probe.transport = "sticker";
+      const sent = await chat.forwardStickerTo(convId, m.msg_id, probe);
+      return sent !== null ? { ok: true, probe } : { ok: false, probe, error: probe.error };
     }
     const path = filePathOf(m);
     if (!path) {
       app.toast(t(m.kind === "image" ? "chat.toast.imageNotForward" : "chat.toast.fileNotForward"), "info");
-      return;
+      // 本地就判定没有可发路径：写库前拒绝，属于明确失败（可重试）。
+      probe.transport = convId.startsWith("group:") ? "group-file" : "file";
+      probe.definite = true;
+      return { ok: false, probe };
     }
     // 显示名取原消息 content.name（路径是 sent/downloads 托管副本，basename 可能是 uuid）。
     const displayName = parseFileMeta(m.content)?.name;
     // `msg_id` 随行：后端用它要求「这条路径归这条消息」（与单条转发、右键菜单同一个闸）。
     // 此前只在这条批量路径上漏传 ⇒ 同一份越权判据在两条入口上宽严不一（2026-10-29 审计 DUP-02）。
-    if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), path, m.msg_id, displayName);
-    else await chat.sendFileTo(convId, path, m.msg_id, undefined, displayName);
-    return;
+    if (convId.startsWith("group:")) {
+      probe.transport = "group-file";
+      const sent = await chat.sendGroupFileTo(convId.slice(6), path, m.msg_id, displayName, probe);
+      return sent !== null ? { ok: true, probe } : { ok: false, probe, error: probe.error };
+    }
+    probe.transport = "file";
+    const sent = await chat.sendFileTo(convId, path, m.msg_id, undefined, displayName, probe);
+    return sent !== null ? { ok: true, probe } : { ok: false, probe, error: probe.error };
   }
-  await chat.send(convId, m.content, m.kind);
+  probe.transport = "text";
+  try {
+    await chat.send(convId, m.content, m.kind, undefined, undefined, undefined, probe);
+    return { ok: true, probe };
+  } catch (e) {
+    return { ok: false, probe, error: e };
+  }
+}
+
+/**
+ * 失败发送的本地对账（P1-06）：按 `local_id` 查目标会话的本地发送记录。
+ * 查到 = 后端其实已经入账（invoke 只是回包丢了）⇒ 不能再发；查不到 = 明确失败；
+ * 查询本身失败 = 未知 ⇒ 保守不重试（见 `forwardGuard.ts`）。
+ *
+ * ⚠️ 必须用 `getLatestMessages`（取最新一页）而不是 `getMessages`：后者按 seq 升序从最旧开始，
+ * 长会话里新发出的那条根本不在第一页，会把“已入账”误判成“没发出去”再重发一次。
+ */
+async function reconcileForward(probe: SendProbe): Promise<ReconcileVerdict> {
+  return reconcileForwardSend(probe, async (targetConv, localId) => {
+    const rows = await api.getLatestMessages(targetConv, 500);
+    return rows.find((r) => r.local_id === localId) ?? null;
+  });
 }
 
 /**
@@ -1921,6 +2009,7 @@ async function forwardOne(convId: string, m: MessageRecord) {
  */
 function startBatchForward(mode: "per-message" | "merged") {
   if (!selectedCount.value) return;
+  forwardError.value = "";
   forwardMode.value = mode;
   forwardSelection.value = selectedMessages.value;
 }
@@ -1931,25 +2020,106 @@ function startBatchForward(mode: "per-message" | "merged") {
  */
 async function doBatchForward(convId: string, mode: "per-message" | "merged") {
   const items = forwardSelection.value ?? [];
-  forwardSelection.value = null;
-  forwardMode.value = null;
-  if (!items.length) return;
-  if (mode === "merged" && items.length > MAX_MERGE_ITEMS) {
-    app.toast(t("multi.tooMany", { n: MAX_MERGE_ITEMS }), "error");
+  if (!items.length || forwarding.value) return;
+  // 确认时先整批校验一次（沿用既有语义）：任一来源已撤回/删除/变化 ⇒ 整批不发，保留选择让用户重新确认。
+  // 之后循环里每条发送前还会再校验一次，覆盖“第一条等待期间第二条被撤回”的竞态。
+  if (items.some((m) => forwardSourceConflict(m, messages.value))) {
+    forwardError.value = t("favorite.msgGone");
+    app.toast(forwardError.value, "info");
     return;
   }
+  if (mode === "merged" && items.length > MAX_MERGE_ITEMS) {
+    forwardError.value = t("multi.tooMany", { n: MAX_MERGE_ITEMS });
+    app.toast(forwardError.value, "error");
+    return;
+  }
+  forwarding.value = true;
+  forwardError.value = "";
   try {
     if (mode === "merged") {
       const title = isGroup.value
         ? t("merge.titleGroup")
         : t("merge.titleSingle", { name: chat.activeConversation?.name ?? "" });
-      await chat.send(convId, buildMergePayload(items, title, senderOf), "merge");
-    } else {
-      for (const m of items) await forwardOne(convId, m);
+      // 合并卡片只发一次：发送前由 runMergedForward 逐条重验来源，载荷在校验通过后才构建。
+      const result = await runMergedForward({
+        convId,
+        items,
+        getCurrentMessages: () => messages.value,
+        send: async () => {
+          const probe: SendProbe = { convId, transport: "text" };
+          try {
+            const payload = buildMergePayload(items, title, senderOf);
+            await chat.send(convId, payload, "merge", undefined, undefined, undefined, probe);
+            return { ok: true, probe };
+          } catch (e) {
+            probe.error = e;
+            return { ok: false, probe, error: e };
+          }
+        },
+        reconcile: reconcileForward,
+      });
+      if (result.status === "sent") {
+        exitMultiSelect();
+        return;
+      }
+      if (result.status === "skipped") {
+        forwardError.value = t("favorite.msgGone");
+        app.toast(forwardError.value, "info");
+        return;
+      }
+      if (result.status === "failed") {
+        // 明确失败：保留选择与弹窗，允许原目标重试（只重发这一张卡片）。
+        forwardError.value = t("chat.toast.forwardFail");
+        if (result.error) app.toastError(result.error, forwardError.value);
+        else app.toast(forwardError.value, "error");
+        return;
+      }
+      // 未知结果：已只发送过一次，绝不再把“可重试”的弹窗留在界面上；收起选择并说明状态未知。
+      exitMultiSelect();
+      app.toast(t("msg.stateUnknown"), "error");
+      return;
     }
+
+    // 逐条转发：每条实际发送前重新校验来源；中途失败不回滚已成功的条目，也绝不整批重发。
+    // 成功项移出选择；明确失败项保留（弹窗保持打开，重试只发这些）；未知项保守不重试。
+    const { sent, failed, skipped, unknown, firstError } = await runPerMessageForward({
+      convId,
+      items,
+      getCurrentMessages: () => messages.value,
+      sendOne: (m) => forwardOne(convId, m),
+      reconcile: reconcileForward,
+    });
+    const leftovers = [
+      skipped.length ? t("favorite.msgGone") : "",
+      unknown.length ? t("msg.stateUnknown") : "",
+    ].filter(Boolean);
+
+    if (failed.length > 0) {
+      forwardSelection.value = failed;
+      forwardMode.value = mode;
+      selectedIds.value = new Set(failed.map((m) => m.msg_id));
+      const partial = t("msg.forwardPartial", { ok: sent.length, fail: failed.length });
+      // 未知/已跳过的条目不在重试选择里；把原因一并写进弹窗的错误档，避免用户误以为只剩失败项。
+      forwardError.value = leftovers.length
+        ? `${partial}${t("common.sep.semicolon")}${leftovers.join(t("common.sep.comma"))}`
+        : partial;
+      if (firstError) app.toastError(firstError, partial);
+      else app.toast(partial, "error");
+      return;
+    }
+
+    // 没有明确失败项：全部成功/已入账/已跳过/未知，都不该再留重试入口。
     exitMultiSelect();
+    if (unknown.length > 0) {
+      app.toast(t("msg.stateUnknown"), "error");
+    } else if (skipped.length > 0) {
+      app.toast(t("favorite.msgGone"), "info");
+    }
   } catch (e) {
+    forwardError.value = t("chat.toast.forwardFail");
     app.toastError(e, t("chat.toast.forwardFail"));
+  } finally {
+    forwarding.value = false;
   }
 }
 
@@ -2007,8 +2177,8 @@ async function confirmDeleteSingle() {
 
 /** 统一发送文件：自动路由（直连优先，弱网/无直连自动中继），无需用户选择。 *  群聊会话走群文件链路（send_group_file：Offer → Chunk → Done → CompleteAck）。 */
 async function sendOneFile(convId: string, picked: string) {
-  if (isGroup.value) {
-    const gid = activeGroupId.value;
+  if (convId.startsWith("group:")) {
+    const gid = convId.slice(6);
     if (!gid) return;
     await chat.sendGroupFileTo(gid, picked);
   } else {
@@ -2071,6 +2241,8 @@ const drop = useDropSend();
 const dropPending = drop.pending;
 const dropBody = drop.body;
 const dropItems = drop.items;
+/** 这一批拖入正在读元数据/归一化 HEIC（此时 pending 还没落值）⇒ 后续拖入不覆盖。 */
+let dropStaging = false;
 
 /**
  * 拖拽位置是否落在**整个聊天面板**上（含标题栏）。
@@ -2134,16 +2306,22 @@ async function normalizeHeicPaths(paths: string[]): Promise<string[]> {
 }
 
 function stageDroppedFiles(paths: string[]) {
+  // 确认框还开着（或上一批正在读元数据）时，第二次拖入不得静默替换待发送清单与目标。
+  if (dropStaging || dropPending.value) return;
   const convId = chat.activeConv;
   if (!convId) return;
-  void normalizeHeicPaths(paths).then((normalized) => {
+  // 目标与文案在拖入那一刻冻结：HEIC 转换/读元数据期间切会话不能改投另一个聊天。
+  const body = isGroup.value
+    ? t("chat.dropConfirmGroup", { name: conv.value?.name ?? "", n: memberCount.value })
+    : t("chat.dropConfirmPeer", { name: conv.value?.name ?? "" });
+  dropStaging = true;
+  void normalizeHeicPaths(paths).then(async (normalized) => {
     if (normalized.length === 0) return;
-    void drop.stage(normalized, {
-      convId,
-      body: isGroup.value
-        ? t("chat.dropConfirmGroup", { name: conv.value?.name ?? "", n: memberCount.value })
-        : t("chat.dropConfirmPeer", { name: conv.value?.name ?? "" }),
-    });
+    await drop.stage(normalized, { convId, body });
+  }).catch(() => {
+    /* 读元数据失败由 stage 自己处理/提示；这里只保证不留下卡住的 staging 标志 */
+  }).finally(() => {
+    dropStaging = false;
   });
 }
 
@@ -2154,6 +2332,20 @@ function sendPastedFiles(paths: string[]) {
   void normalizeHeicPaths(paths).then((normalized) => {
     if (normalized.length > 0) void drop.sendFiles(convId, normalized);
   });
+}
+
+/**
+ * 拖拽确认发送前再校验一次冻结的接收目标：目标会话已失效（退群/解好友/切账号）时
+ * 不发送、不改投当前聊天，保留待发送清单并提示重新选择/取消。
+ */
+function confirmDrop() {
+  const batch = drop.pending.value;
+  if (!batch) return;
+  if (!chat.conversations.some((c) => c.id === batch.target.convId)) {
+    app.toast(t("msg.forwardTargetGone"), "error");
+    return;
+  }
+  drop.confirm();
 }
 
 /**
@@ -2587,7 +2779,7 @@ function retryHistory() {
             @quote="quote = $event"
             @react="toggleReaction(item.msg_id, $event)"
             @pin="togglePin(item.msg_id)"
-            @forward="forward = $event"
+            @forward="forward = $event; forwardError = ''"
             @favorite="doFavorite(item.msg_id)"
             @multi-select="enterMultiSelect(item.msg_id)"
             @delete="askDeleteSingle(item.msg_id)"
@@ -2880,7 +3072,9 @@ function retryHistory() {
       :snippet="forward?.snippet ?? ''"
       :count="forwardSelection?.length ?? 0"
       :mode="forwardMode ?? undefined"
-      @close="forward = null; forwardSelection = null; forwardMode = null"
+      :busy="forwarding"
+      :error="forwardError"
+      @close="forward = null; forwardSelection = null; forwardMode = null; forwardError = ''"
       @pick="onForwardPick"
     />
 
@@ -2934,7 +3128,7 @@ function retryHistory() {
       :body="dropBody"
       :items="dropItems"
       @cancel="drop.cancel"
-      @confirm="drop.confirm"
+      @confirm="confirmDrop"
     />
 
     <!-- 图片相册预览（会话内全部图片，左右箭头 / 键盘 ←→ 切换） -->

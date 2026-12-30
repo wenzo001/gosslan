@@ -69,7 +69,7 @@ fn platform_notes() -> Vec<String> {
 
 pub fn message_tables() -> Vec<&'static str> {
     vec![
-        "messages", "mention_receipts", "message_render", "conversations", "outbox", "group_outbox",
+        "history_cleanup", "messages", "mention_receipts", "message_render", "conversations", "outbox", "group_outbox",
         "file_outbox", "file_transfers", "pending_reads", "pending_group_reads", "group_reads",
         "group_recalled_messages", "pending_group_recalls", "todo_task_tags", "todo_tag_pool",
         "group_files", "group_file_recipients", "group_file_acks", "content_transfers", "download_events",
@@ -129,6 +129,7 @@ pub async fn execute_cleanup(
             let s = state.inner().clone();
             crate::commands::clean_cache_now(state).await?;
             tokio::task::spawn_blocking(move || {
+                crate::commands::collect_retired_files(&s);
                 crate::network::file::share_archive::cleanup_temp_archives(&s)
             })
             .await
@@ -159,7 +160,7 @@ async fn clear_chats(s: &Arc<AppState>, window_label: &str) -> Result<(), String
     let transfer_ids: Vec<String> = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = dbc.prepare(
-            "SELECT transfer_id FROM file_transfers UNION SELECT transfer_id FROM group_files",
+            "SELECT id FROM file_transfers UNION SELECT transfer_id FROM group_files",
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
@@ -181,6 +182,14 @@ async fn clear_chats(s: &Arc<AppState>, window_label: &str) -> Result<(), String
         }
     }
     for table in message_tables() { clear_table_batched(s, table).await?; }
+    {
+        // 消息清空后触发器已把对应受管副本标为 retired；在清理目录前真正回收。
+        // `message_tables` 也清掉了 content_transfers，因此接收内容不会留下悬空引用。
+        let s = s.clone();
+        tokio::task::spawn_blocking(move || crate::commands::collect_retired_files(&s))
+            .await
+            .map_err(|e| format!("历史文件回收任务被中断: {e}"))?;
+    }
     s.file_receivers.clear();
     s.group_file_receivers.clear();
     s.pending_file_accept.lock().unwrap_or_else(|e| e.into_inner()).clear();

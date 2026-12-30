@@ -55,6 +55,19 @@ const MAX_RELAY_CIRCUITS: usize = 8;
 /// 时间不同 ⇒ 两边可能长期各拨各的一半（相位锁死）。用 pair 派生的绝对相位后，**同一对
 /// 好友在两端落在同一个 wall-clock 窗口**，不依赖本地顺序或历史。
 const RELAY_PHASE_SLOTS: u64 = 4;
+/// 每对好友在每个相位周期里的尝试段长度：两个完整槽再宽出一个轮询周期（22s）。
+///
+/// 为什么不是只占 1 个槽（10s）：`relay_due_phase` 依赖**两端各自的 wall clock**。
+/// 两端时钟只要差 ≥10s，各自算出的 10s 槽就首尾相接甚至错开，两端各自只拨自己
+/// 那一个槽 ⇒ 永远没有同时在线的时刻（现场 `held` 的另一种形态）。
+///
+/// 为什么不是正好 2 个槽（20s）：周期 40s 上两段 20s 的弧可以恰好互补，只在端点
+/// 相接而没有正宽度交集；两端 socket 的建连/超时时刻一旦错开就仍是永久 held。
+/// 22s 让任意两段（无论时钟差多少）至少有 `2×22-40 = 4s` 交集；配合 2s 轮询与
+/// 10s 登记窗口，交集内双方都必定各自发出过至少一次尝试。代价是有界：每个候选
+/// 每 40s 最多 3 次尝试，仍受 `MAX_RELAY_CIRCUITS` 与 10s 协商窗口约束。
+const RELAY_ACTIVE_WINDOW_MS: i64 =
+    RELAY_PHASE_WINDOW_MS * 2 + (RELAY_RENDEZVOUS_SECS as i64) * 1000;
 /// 一个相位窗口的毫秒数（= 协商登记窗口）。到达下一个窗口时上一窗口的拨号已到 10s 超时。
 const RELAY_PHASE_WINDOW_MS: i64 = (RELAY_NEGOTIATE_TIMEOUT_SECS as i64) * 1000;
 /// 一个完整轮转的毫秒数（测试用它表达“确定性上界”；不要在测试里另算一份）。
@@ -164,6 +177,29 @@ fn relay_due_phase(now_ms: i64) -> u64 {
     }
 }
 
+/// 某一对好友在当前 wall-clock 是否处于自己的尝试段（长度 [`RELAY_ACTIVE_WINDOW_MS`]）。
+///
+/// 判据只依赖 pair 对称相位和两边各自的本地时间，所以两端不需要交换时钟，也不依赖
+/// 任务启动时刻；22s 的段长保证任意时钟偏差下都有正宽度重叠（见 [`RELAY_ACTIVE_WINDOW_MS`]）。
+fn relay_phase_due(pair_phase: u64, now_ms: i64) -> bool {
+    let current = relay_due_phase(now_ms);
+    let in_slot = if now_ms <= 0 {
+        0
+    } else {
+        now_ms.rem_euclid(RELAY_PHASE_WINDOW_MS)
+    };
+    let since_start_slots = (current + RELAY_PHASE_SLOTS - pair_phase) % RELAY_PHASE_SLOTS;
+    since_start_slots as i64 * RELAY_PHASE_WINDOW_MS + in_slot < RELAY_ACTIVE_WINDOW_MS
+}
+
+fn relay_profile(profile: crate::runtime_profile::Profile) -> crate::runtime_profile::Profile {
+    use crate::runtime_profile::Profile;
+    match profile {
+        Profile::Dormant => Profile::Saver,
+        other => other,
+    }
+}
+
 /// 每个候选跨 tick 保留的尝试账本。只由会合任务持有，不落盘、不参与身份/密码学。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RelayAttempt {
@@ -184,9 +220,10 @@ impl RelaySchedule {
     ///
     /// 规则（全部确定性）：
     /// 1. 清洗：只保留仍在 bound friends 表里的 peer 的账本（好友删除/解绑后不残留）。
-    /// 2. 相位：`pair_hash(my_id, peer_id) % RELAY_PHASE_SLOTS == relay_due_phase(now_ms)`
-    ///    的 peer 才在本次 tick 到期。pair_hash 对两端对称 ⇒ 同一对好友在两端同一
-    ///    wall-clock 窗口到期，与好友表顺序、本机是发起方还是接收方无关。
+    /// 2. 相位：`pair_hash(my_id, peer_id) % RELAY_PHASE_SLOTS` 之后
+    ///    [`RELAY_ACTIVE_WINDOW_MS`] 内的 peer 才在本次 tick 到期。pair_hash 对两端
+    ///    对称；22s 尝试段吸收两端时钟偏差（只占一槽时偏差 ≥10s 会永远错开；
+    ///    正好两槽时互补两段没有正宽度交集），与好友表顺序、本机方向无关。
     /// 3. 到期组内按 `(attempts, last_attempt_ms, pair_hash, peer_id)` 升序：从没试过的
     ///    优先，其次最久没试的；**失败/超时的 peer 因为 attempts 增加会自动让位**。
     ///    cap 仍由 `pick_relay_targets` 统一裁决：held（已建电路+在途）先占配额，只补空位；
@@ -208,10 +245,9 @@ impl RelaySchedule {
         let bound: HashSet<&str> = identities.iter().map(|(id, _)| id.as_str()).collect();
         self.attempts.retain(|id, _| bound.contains(id.as_str()));
 
-        let due_phase = relay_due_phase(now_ms);
         let mut due: Vec<(String, String)> = identities
             .iter()
-            .filter(|(id, _)| relay_pair_phase(my_id, id) == due_phase)
+            .filter(|(id, _)| relay_phase_due(relay_pair_phase(my_id, id), now_ms))
             .cloned()
             .collect();
         due.sort_by(|(a_id, _), (b_id, _)| {
@@ -313,8 +349,7 @@ async fn relay_link_snapshot(state: &AppState) -> (HashSet<String>, HashSet<Stri
 /// 为什么不能等它自己空闲退出：`writer_loop` 会一直持有这条字节流 —— 用户点了"关闭公网
 /// 中转"之后仍有一条活链路在往外发流量，那是"关不掉"，比连不上更不可接受。
 ///
-/// 判据是"端点等于旧服务器地址"。极端情况下用户把同一个 `ip:port` 同时配成跨网段端点与
-/// 中继服务器，那种撞车这里**宁可错撤**：被撤的链路会在下一轮 LAN/Routed 里自然重建。
+/// 只撤旧服务器上的中转链路，不影响同一地址的其他路径。
 async fn drop_relay_circuits(state: &Arc<AppState>, server: SocketAddr) -> usize {
     let victims: Vec<_> = {
         let links = state.links.lock().await;
@@ -322,7 +357,10 @@ async fn drop_relay_circuits(state: &Arc<AppState>, server: SocketAddr) -> usize
             .iter()
             .flat_map(|(peer, list)| {
                 list.iter()
-                    .filter(|l| l.endpoint == MeshEndpoint::Tcp(server))
+                    .filter(|l| {
+                        crate::state::link_is_relay_circuit(l)
+                            && l.endpoint == MeshEndpoint::Tcp(server)
+                    })
                     .map(move |l| (peer.clone(), l.cancel.clone()))
             })
             .collect()
@@ -354,12 +392,65 @@ impl Drop for InflightGuard {
     }
 }
 
+/// 从拨号失败原因里取一个稳定的**阶段类别**，用于按「对端 + 阶段」合并重复日志。
+///
+/// 为什么不用错误全文当键：同一好友离线时会反复失败，全文里带 server/端口/耗时，
+/// 每次都是新键 ⇒ 限频等于没做。类别只表达失败阶段（连接 / 握手 / 协议协商 /
+/// 身份 / 并发），既能让「离线好友的 held」合并成一条计数日志，又不会把同一好友
+/// 后来的 `invalid v2 handshake` 压进旧的 held 里。
+fn relay_failure_class(error: &str) -> &str {
+    if let Some(rest) = error.split("stage=").nth(1) {
+        if let Some(stage) = rest.split_whitespace().next() {
+            return stage.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        }
+    }
+    if error.contains("连接失败") || error.contains("连接超时") {
+        "connect"
+    } else {
+        "other"
+    }
+}
+
+/// 失败类别全集（`clear_dial_fail` 只认精确键，恢复时逐个清掉已知类别）。
+const RELAY_FAILURE_CLASSES: &[&str] = &[
+    "connect",
+    "identity",
+    "hello_write",
+    "hello_read",
+    "session_v2_verify",
+    "session_v2_confirm",
+    "session_floor",
+    "negotiate_held",
+    "negotiate_rejected",
+    "negotiate_unreachable",
+    "negotiate_peer_identity",
+    "other",
+];
+
+fn relay_failure_key(peer: &str, class: &str) -> String {
+    format!("relay:{peer}:{class}")
+}
+
+/// 把日志阶段类别映射成界面使用的稳定阶段串。只表达**本机真实观测**：
+/// `waiting_peer` 只说明本窗口没收到对端接入；`unreachable` 是 TCP 连不上服务器；
+/// 不在没有证据时断言「对端没开中转」。
+fn relay_stage_for_failure_class(class: &str) -> &'static str {
+    match class {
+        "negotiate_held" => "waiting_peer",
+        "negotiate_rejected" => "server_rejected",
+        "negotiate_unreachable" | "connect" => "unreachable",
+        "negotiate_peer_identity" | "identity" => "identity_failed",
+        "session_v2_verify" | "session_v2_confirm" | "hello_write" | "hello_read"
+        | "session_floor" => "session_failed",
+        _ => "failed",
+    }
+}
+
 /// 会合循环。仿 `routed_task`：每轮重读配置 ⇒ 运行时改配置免重启即生效。
 pub async fn relay_rendezvous_task(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_secs(RELAY_RENDEZVOUS_SECS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // 上一轮生效的服务器地址：只有它变化（含变回"未配置"）才需要撤旧电路。
-    let mut prev_server: Option<SocketAddr> = None;
+    let mut previous: Option<crate::commands::RelayRuntime> = None;
     // 拨号集合**跨轮持有**，而且轮次**不等**它。
     //
     // 旧写法是在轮尾 `while dials.join_next().await` 排空 —— 看上去干净，实际把每一轮的周期
@@ -379,8 +470,8 @@ pub async fn relay_rendezvous_task(state: Arc<AppState>, mut shutdown: watch::Re
     // 失败/超时后仍在 DB 前 8 里，永远重拨同一批、后面的人一次也轮不到。
     let mut schedule = RelaySchedule::default();
 
-    // 打洞会合属于"主动类"：插电 2s / 电池 6s / 锁屏 120s。
-    // 锁屏时放慢不会丢链路（已建的电路不受影响），恢复时 `Cadence` 立刻补一轮。
+    // 盲中转没有被动接入途径。锁屏后仍须参与会合，否则 120s 恰为 40s 周期的
+    // 三倍，可能永久错过同一批好友。仅本任务把休眠档限制在省电档（6s）。
     let mut cadence = crate::runtime_profile::Cadence::new(
         Duration::from_secs(RELAY_RENDEZVOUS_SECS),
         crate::runtime_profile::CadenceKind::Proactive,
@@ -404,34 +495,42 @@ pub async fn relay_rendezvous_task(state: Arc<AppState>, mut shutdown: watch::Re
             }
         }
 
-        // 档位节拍：先回收在途名额（上面那段），**再**判这一轮要不要干 ——
-        // 顺序反了会让 `dials` 在锁屏期间堆积。
-        if !cadence.due() {
-            continue;
-        }
-
+        // 锁屏只降低主动拨号频率，撤销旧配置不能等下一个低频拨号窗口。
         let cfg = {
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
             crate::commands::load_relay_runtime_observed(&dbc, &state.logger)
         };
-        let Some(cfg) = cfg else {
-            if let Some(old) = prev_server.take() {
-                let n = drop_relay_circuits(&state, old).await;
-                state.logger.info(
-                    "relay",
-                    format!("code=RELAY_CIRCUIT_DROPPED reason=disabled server={old} circuits={n}"),
-                );
-            }
-            continue;
-        };
-        if let Some(old) = prev_server.filter(|old| *old != cfg.addr) {
-            let n = drop_relay_circuits(&state, old).await;
+        if let Some(old) = previous.as_ref().filter(|old| {
+            cfg.as_ref()
+                .map_or(true, |new| new.addr != old.addr || new.token != old.token)
+        }) {
+            // 先等所有旧拨号退出，再枚举已登记的电路。反过来会漏掉正在完成握手的连接。
+            dials.shutdown().await;
+            let n = drop_relay_circuits(&state, old.addr).await;
+            let reason = match &cfg {
+                None => "disabled",
+                Some(new) if new.addr != old.addr => "server_changed",
+                Some(_) => "token_changed",
+            };
             state.logger.info(
                 "relay",
-                format!("code=RELAY_CIRCUIT_DROPPED reason=server_changed {old} → {}，先撤销 {n} 条旧电路", cfg.addr),
+                format!(
+                    "code=RELAY_CIRCUIT_DROPPED reason={reason} server={} circuits={n}",
+                    old.addr
+                ),
             );
         }
-        prev_server = Some(cfg.addr);
+        previous = cfg;
+        let Some(cfg) = previous.as_ref() else {
+            continue;
+        };
+        if !cadence.due_at(
+            std::time::Instant::now(),
+            relay_profile(crate::runtime_profile::profile()),
+            crate::runtime_profile::generation(),
+        ) {
+            continue;
+        }
 
         let identities = {
             let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -490,11 +589,13 @@ pub async fn relay_rendezvous_task(state: Arc<AppState>, mut shutdown: watch::Re
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(peer_for_guard.clone());
+            // 在 spawn 前构造，确保首次 poll 前被取消也能归还名额。
+            let guard = InflightGuard {
+                set: inflight_set,
+                peer: peer_for_guard,
+            };
             dials.spawn(async move {
-                let _inflight_guard = InflightGuard {
-                    set: inflight_set,
-                    peer: peer_for_guard,
-                };
+                let _inflight_guard = guard;
                 let peer = dial.peer_id.clone();
                 let outcome = connect_to_peer(
                     &state,
@@ -510,10 +611,30 @@ pub async fn relay_rendezvous_task(state: Arc<AppState>, mut shutdown: watch::Re
                 )
                 .await;
                 match outcome {
-                    DialOutcome::Connected => state.logger.info(
-                        "relay",
-                        format!("电路已建立 peer={} server={}", peer, dial.server),
-                    ),
+                    DialOutcome::Connected => {
+                        state.note_relay_connected(&peer);
+                        let recovered = RELAY_FAILURE_CLASSES
+                            .iter()
+                            .any(|class| {
+                                crate::logging::clear_dial_fail(&relay_failure_key(&peer, class))
+                            });
+                        if recovered {
+                            state.logger.info(
+                                "relay",
+                                format!(
+                                    "code=RELAY_DIAL_RECOVERED peer={} server={} path=relay（此前失败记录已清除）",
+                                    peer, dial.server
+                                ),
+                            );
+                        }
+                        state.logger.info(
+                            "relay",
+                            format!(
+                                "电路已建立 peer={} server={} path=relay",
+                                peer, dial.server
+                            ),
+                        );
+                    }
                     // 每轮（`RELAY_RENDEZVOUS_SECS`）的常态：已有链路 / 在途 / 并发满 / 停机，静默。
                     DialOutcome::AlreadyConnected
                     | DialOutcome::AlreadyDialing
@@ -522,13 +643,22 @@ pub async fn relay_rendezvous_task(state: Arc<AppState>, mut shutdown: watch::Re
                     DialOutcome::Failed(e) => {
                         // 对端还没上线时这就是常态，所以 warn 不是 error；但必须留痕 ——
                         // "永远连不上"要靠这一行定位（同 routed 那次的教训）。
-                        state.logger.warn(
-                            "relay",
-                            format!(
-                                "code=RELAY_DIAL_FAILED 建链未成功 peer={} server={}：{}",
-                                peer, dial.server, e
-                            ),
-                        );
+                        // 按「对端 + 阶段」60s 合并：离线好友多时不会把唯一的 V2/身份
+                        // 异常刷出日志窗口；不同阶段各自保留首条，不会被 held 吃掉。
+                        let class = relay_failure_class(&e);
+                        state.note_relay_stage(&peer, relay_stage_for_failure_class(class), &e);
+                        let key = relay_failure_key(&peer, class);
+                        if let Some(suppressed) =
+                            crate::logging::log_throttled_counted_dial(&key, 60_000, 256)
+                        {
+                            state.logger.warn(
+                                "relay",
+                                format!(
+                                    "code=RELAY_DIAL_FAILED 建链未成功 peer={} server={} path=relay stage={} suppressed_since_last={}：{}",
+                                    peer, dial.server, class, suppressed, e
+                                ),
+                            );
+                        }
                     }
                 }
                 // 名额由 `_inflight_guard` 在任务退出时归还（含 panic/abort）。
@@ -653,7 +783,7 @@ pub async fn relay_negotiate(
                 RelayProbeKind::Held,
                 format!(
                     "已连上中转服务器（口令已被接受），但对方 {RELAY_NEGOTIATE_TIMEOUT_SECS}s 内没接入 —— \
-                     通常是对方没开中转开关，或两端这一轮没对上"
+                     只说明本等待窗口内没有收到对方接入；对方可能离线、没开中转，或两端配置/时钟/窗口不一致，哑管道无法区分"
                 ),
             ));
         }
@@ -741,6 +871,36 @@ mod relay_wiring_tests {
     use crate::transport::tcp::{read_bytes, write_bytes, TcpReceiver, TcpSender};
     use ed25519_dalek::SigningKey;
     use tokio::io::{copy_bidirectional, duplex, split, AsyncReadExt, DuplexStream};
+
+    #[test]
+    fn locked_relay_reaches_each_phase_even_when_proactive_ticks_alias_the_cycle() {
+        use crate::runtime_profile::{Cadence, CadenceKind, Profile};
+        let start = std::time::Instant::now();
+        for offset in 0..40 {
+            let reached = |profile| {
+                let mut cadence = Cadence::new(
+                    Duration::from_secs(RELAY_RENDEZVOUS_SECS),
+                    CadenceKind::Proactive,
+                );
+                let mut phases = HashSet::new();
+                for sec in (0..80).step_by(RELAY_RENDEZVOUS_SECS as usize) {
+                    if cadence.due_at(start + Duration::from_secs(sec), profile, 0) {
+                        for phase in 0..RELAY_PHASE_SLOTS {
+                            if relay_phase_due(phase, (sec as i64 + offset) * 1000) {
+                                phases.insert(phase);
+                            }
+                        }
+                    }
+                }
+                phases.len()
+            };
+            assert!(reached(Profile::Dormant) < RELAY_PHASE_SLOTS as usize);
+            assert_eq!(
+                reached(relay_profile(Profile::Dormant)),
+                RELAY_PHASE_SLOTS as usize
+            );
+        }
+    }
 
     /// **会合占空比的两条不等式**（INTEGRATION.md 要求 3 那一格；为什么必须钉成用例见
     /// `RELAY_RENDEZVOUS_SECS` / `RELAY_NEGOTIATE_TIMEOUT_SECS` 的注释）。
@@ -1053,6 +1213,228 @@ mod relay_wiring_tests {
 
     fn ticks_per_cycle() -> usize {
         (RELAY_PHASE_CYCLE_MS / (RELAY_RENDEZVOUS_SECS as i64 * 1000)) as usize
+    }
+
+    #[derive(Clone, Copy)]
+    struct PairAttempt {
+        start: i64,
+        until: i64,
+        day: u64,
+    }
+
+    #[test]
+    fn relay_failure_classes_merge_same_stage_and_keep_distinct_stages_apart() {
+        assert_eq!(
+            relay_failure_class("stage=negotiate_held 已连上中转服务器 server=1.2.3.4:59993"),
+            "negotiate_held"
+        );
+        assert_eq!(
+            relay_failure_class("invalid v2 handshake (stage=session_v2_verify peer=gosslan-bbb)"),
+            "session_v2_verify"
+        );
+        assert_eq!(
+            relay_failure_class("v2 confirmation failed: eof (stage=session_v2_confirm peer=p)"),
+            "session_v2_confirm"
+        );
+        assert_eq!(relay_failure_class("连接失败: refused"), "connect");
+        assert_eq!(relay_failure_class("连接超时（5s 内未建立）"), "connect");
+        assert_eq!(relay_failure_class("握手超时（5s）"), "other");
+        // 同一对端同一阶段即使 server/细节变化也必须是同一个键；不同阶段必须不同键。
+        assert_eq!(
+            relay_failure_key("gosslan-bbb", "negotiate_held"),
+            relay_failure_key("gosslan-bbb", "negotiate_held")
+        );
+        assert_ne!(
+            relay_failure_key("gosslan-bbb", "negotiate_held"),
+            relay_failure_key("gosslan-bbb", "session_v2_verify"),
+            "held 与 V2 握手失败必须分开限频，否则真正的握手异常会被离线超时压掉"
+        );
+        assert_eq!(
+            relay_stage_for_failure_class("negotiate_held"),
+            "waiting_peer",
+            "held 只能显示为等待窗口未获响应，不能显示成对方没开中转"
+        );
+        assert_eq!(
+            relay_stage_for_failure_class("session_v2_verify"),
+            "session_failed"
+        );
+        assert_eq!(relay_stage_for_failure_class("identity"), "identity_failed");
+        assert_eq!(
+            relay_stage_for_failure_class("negotiate_rejected"),
+            "server_rejected"
+        );
+        assert_eq!(relay_stage_for_failure_class("connect"), "unreachable");
+    }
+
+    /// 两端的纯逻辑配对仿真：各自维护 `RelaySchedule` 与单条在途尝试；尝试保持
+    /// `RELAY_NEGOTIATE_TIMEOUT_SECS`（服务器登记窗口），两端通道哈希的 UTC 日期
+    /// 相同且两条尝试时间有交集时才算配对成功。`skew_b_ms` 是 B 相对 A 的时钟偏差，
+    /// `start_a_ms` / `start_b_ms` 是两端任务起跑时刻（相对真实时间），`pause` 模拟
+    /// 双端同时休眠的区间（休眠中的在途 socket/定时器全部失效）。
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_relay_pairing(
+        id_a: &str,
+        id_b: &str,
+        base_real_ms: i64,
+        skew_b_ms: i64,
+        start_a_ms: i64,
+        start_b_ms: i64,
+        horizon_ms: i64,
+        pause: Option<(i64, i64)>,
+    ) -> Option<i64> {
+        let mut sched_a = RelaySchedule::default();
+        let mut sched_b = RelaySchedule::default();
+        let ids_a = vec![(id_b.to_string(), "pk-b".to_string())];
+        let ids_b = vec![(id_a.to_string(), "pk-a".to_string())];
+        let empty = HashSet::new();
+        let mut a: Option<PairAttempt> = None;
+        let mut b: Option<PairAttempt> = None;
+        let step = RELAY_RENDEZVOUS_SECS as i64 * 1000;
+        let hold = RELAY_NEGOTIATE_TIMEOUT_SECS as i64 * 1000;
+        let mut real = 0;
+        while real <= horizon_ms {
+            if pause.is_some_and(|(from, to)| real >= from && real < to) {
+                a = None;
+                b = None;
+                real += step;
+                continue;
+            }
+            if a.is_some_and(|x| x.until <= real) {
+                a = None;
+            }
+            if b.is_some_and(|x| x.until <= real) {
+                b = None;
+            }
+            if real >= start_a_ms && a.is_none() {
+                let local_now = base_real_ms + real;
+                if !sched_a
+                    .pick_targets(&ids_a, id_a, &empty, &empty, MAX_RELAY_CIRCUITS, local_now)
+                    .is_empty()
+                {
+                    a = Some(PairAttempt {
+                        start: real,
+                        until: real + hold,
+                        day: relay_epoch_day(local_now),
+                    });
+                }
+            }
+            if real >= start_b_ms && b.is_none() {
+                let local_now = base_real_ms + real + skew_b_ms;
+                if !sched_b
+                    .pick_targets(&ids_b, id_b, &empty, &empty, MAX_RELAY_CIRCUITS, local_now)
+                    .is_empty()
+                {
+                    b = Some(PairAttempt {
+                        start: real,
+                        until: real + hold,
+                        day: relay_epoch_day(local_now),
+                    });
+                }
+            }
+            if let (Some(x), Some(y)) = (a, b) {
+                if x.start <= y.until && y.start <= x.until && x.day == y.day {
+                    return Some(real);
+                }
+            }
+            real += step;
+        }
+        None
+    }
+
+    /// 两端时钟任意偏移（含任务起跑时刻不在 2s tick 边界）时，连续两槽的尝试段都
+    /// 必有交集；这是「偏差 ≥10s 就永远 held」那类故障的纯数学反例防线。
+    #[test]
+    fn relay_active_window_overlaps_for_every_clock_offset() {
+        let base = 1_700_000_000_000;
+        for phase in 0..RELAY_PHASE_SLOTS {
+            for offset in (0..RELAY_PHASE_CYCLE_MS).step_by(1_000) {
+                let overlap = (0..RELAY_PHASE_CYCLE_MS).step_by(1_000).any(|t| {
+                    relay_phase_due(phase, base + t) && relay_phase_due(phase, base + t + offset)
+                });
+                assert!(
+                    overlap,
+                    "phase={phase} offset={offset}ms 时两端尝试段没有交集（会永久配不上）"
+                );
+            }
+        }
+    }
+
+    /// 0 / 1 / 2 / 5 / 9 / 10 / 15 / 30 / 60s 时钟偏差，加上两端不同的起跑时刻：
+    /// 都必须在有限时间内完成配对，不能长期 held。
+    #[test]
+    fn relay_pairing_survives_clock_offsets_up_to_sixty_seconds() {
+        let ids = ("gosslan-aaa", "gosslan-bbb");
+        // 取 UTC 正午，确保本用例不跨日（跨日另有专门用例）。
+        let base = (1_700_000_000_000 / 86_400_000) * 86_400_000 + 12 * 3_600_000;
+        for skew in [
+            0_i64, 1_000, 2_000, 5_000, 9_000, 10_000, 15_000, 30_000, 60_000,
+        ] {
+            for (start_a, start_b) in [(0, 0), (700, 0), (0, 1_300), (900, 1_900)] {
+                let paired = simulate_relay_pairing(
+                    ids.0, ids.1, base, skew, start_a, start_b, 180_000, None,
+                );
+                assert!(
+                    paired.is_some(),
+                    "偏差 {skew}ms、起跑 ({start_a},{start_b})ms 时两端始终没配上"
+                );
+                let at = paired.unwrap();
+                assert!(
+                    at <= 90_000,
+                    "偏差 {skew}ms 时配对耗时 {at}ms 超过 2 个周期以上（疑似节奏错开）"
+                );
+            }
+        }
+    }
+
+    /// 跨 UTC 日期：两端在零点两侧各算一天时不能配对；双方都进入同一天后必须自动
+    /// 恢复（不做主动双通道，避免同一对好友被配出两条电路）。
+    #[test]
+    fn relay_pairing_recovers_after_utc_date_boundary() {
+        let ids = ("gosslan-aaa", "gosslan-bbb");
+        let day = 86_400_000_i64;
+        let midnight = (1_700_000_000_000 / day + 1) * day;
+        let base = midnight - 10_000;
+        // A 走到零点后 10s 进入新的一天；B 的时钟快 60s，一开始就在新的一天。
+        let paired = simulate_relay_pairing(ids.0, ids.1, base, 60_000, 0, 0, 180_000, None)
+            .expect("双方进入同一天后必须恢复配对");
+        assert!(
+            paired >= 10_000,
+            "A 尚未跨日（{paired}ms）时不应被配到不同日期的通道"
+        );
+        // 反方向：A 快 60s、B 慢 30s；B 在真实时间 30s 后才跨日。
+        let base2 = midnight - 10_000;
+        let paired2 = simulate_relay_pairing(ids.0, ids.1, base2, -30_000, 0, 0, 180_000, None)
+            .expect("双方进入同一天后必须恢复配对");
+        assert!(
+            paired2 >= 40_000,
+            "B 尚未跨日（{paired2}ms）时不应被配到不同日期的通道"
+        );
+    }
+
+    /// 系统休眠 90s（期间 socket/定时器失效）后恢复：双方都重新进入尝试段并完成
+    /// 配对，而不是因为 attempts 账本或旧相位永久卡住。
+    #[test]
+    fn relay_pairing_recovers_after_system_sleep() {
+        let ids = ("gosslan-aaa", "gosslan-bbb");
+        let day_start: i64 = (1_700_000_000_000 / 86_400_000) * 86_400_000;
+        let phase = relay_pair_phase(ids.0, ids.1);
+        let window = RELAY_PHASE_WINDOW_MS;
+        let noon = day_start + 12 * 3_600_000;
+        // 把起点对齐到「该对好友的尝试段刚刚结束」的位置：前 6s 不会配对，
+        // 之后双端休眠 90s，再靠恢复后的尝试段配对。
+        let slot_start = noon - noon.rem_euclid(window) + phase as i64 * window;
+        let base = slot_start + RELAY_ACTIVE_WINDOW_MS;
+        let paired =
+            simulate_relay_pairing(ids.0, ids.1, base, 0, 0, 0, 210_000, Some((6_000, 96_000)))
+                .expect("休眠恢复后必须重新配对");
+        assert!(
+            paired >= 96_000,
+            "休眠期间（{paired}ms）不可能配对成功，说明仿真或产品逻辑有误"
+        );
+        assert!(
+            paired <= 96_000 + 45_000,
+            "唤醒后 {paired}ms 才配对，超过一个周期 + 余量"
+        );
     }
 
     /// 16 个候选、cap=8：失败不会卡在头部；完整相位周期内每个候选都至少被拨一次，

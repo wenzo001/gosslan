@@ -23,14 +23,25 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::state::{AppState, NetworkHandle};
+use crate::state::{AppState, NetworkHandle, RelayOnlyHandle};
 
 /// 启动网络（UDP 发现 + TCP 服务）。
 /// `bind_ip` 为选定的网卡 IPv4 地址，或 "0.0.0.0" 表示自动（监听所有网卡）。
 pub async fn start(state: Arc<AppState>, bind_ip: String) -> Result<(), String> {
+    // 完整 LAN 运行时自带中继任务；若此前是"仅中继"模式，先收掉它，避免两套
+    // heartbeat/relay 任务同时跑、同一好友被拨出两条电路。
+    stop_relay_only(&state).await;
     // 先停掉旧实例
     stop(&state).await;
 
+    // 多实例回归只用回环 TCP 和显式端点。首启还没有数据库设置，也不能向办公网广播。
+    let isolated = crate::state::instance_id() != 0
+        && std::env::var("GOSSLAN_E2E_LOOPBACK").as_deref() == Ok("1");
+    let bind_ip = if isolated {
+        std::net::Ipv4Addr::LOCALHOST.to_string()
+    } else {
+        bind_ip
+    };
     let ip: std::net::Ipv4Addr = bind_ip
         .parse()
         .map_err(|_| format!("无效的网卡地址: {bind_ip}"))?;
@@ -48,6 +59,7 @@ pub async fn start(state: Arc<AppState>, bind_ip: String) -> Result<(), String> 
     // 结果是本机既没有监听也没有 announce，对端连发现都做不到，且日志里看不出
     // 曾经发生过什么。先 transport 可以保证：bind 失败时 discovery 从未启动，
     // 失败状态是干净的。
+    let discovery_state = state.clone();
     let tasks = start_in_order(
         &shutdown_tx,
         Box::pin(transport::spawn(
@@ -56,13 +68,12 @@ pub async fn start(state: Arc<AppState>, bind_ip: String) -> Result<(), String> 
             tcp_port,
             shutdown_rx.clone(),
         )),
-        Box::pin(discovery::spawn(
-            state.clone(),
-            ip,
-            tcp_port,
-            shutdown_rx,
-            probe_rx,
-        )),
+        Box::pin(async move {
+            if isolated {
+                return Ok(Vec::new());
+            }
+            discovery::spawn(discovery_state, ip, tcp_port, shutdown_rx, probe_rx).await
+        }),
     )
     .await?;
 
@@ -86,6 +97,7 @@ pub async fn start(state: Arc<AppState>, bind_ip: String) -> Result<(), String> 
 
     // README 承诺的「自动缓存清理」接线（2026-09-19 审计：此前只有设置页手动按钮）。
     // 不进 tasks：它是 to_infinity 的周期任务，随进程退出自然结束。
+    crate::commands::resume_history_cleanup(&state);
     crate::commands::spawn_cache_auto_clean(&state);
     // ⚠️ Outbox 清扫器**不在这里**：它已在 `AppState` 启动时进程级常驻（见 lib.rs）。
     // 绑在网络生命周期上会让"局域网没起来 / 用户关了局域网"变成无终态出口，
@@ -97,6 +109,96 @@ pub async fn start(state: Arc<AppState>, bind_ip: String) -> Result<(), String> 
     crate::android_background::ensure_running(&state.logger);
 
     Ok(())
+}
+
+/// LAN 关闭时启动"仅中继 + 控制面"运行时：不绑定 TCP 监听、不做 UDP 发现，因此
+/// 同机/同网段节点无法通过 LAN 直连；中继、Routed、心跳与 Presence 照常运行。
+pub async fn start_relay_only(state: Arc<AppState>) -> Result<(), String> {
+    stop_relay_only(&state).await;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tcp_port = state.tcp_port;
+    let tasks = transport::start_relay_only(state.clone(), tcp_port, shutdown_rx).await?;
+    *state.relay_only.lock().unwrap_or_else(|e| e.into_inner()) = Some(RelayOnlyHandle {
+        shutdown: shutdown_tx,
+        tasks,
+    });
+    state.logger.info(
+        "relay",
+        "LAN 未开启：中继与跨网控制面独立运行（不监听 LAN、不做 UDP 发现）".to_string(),
+    );
+    Ok(())
+}
+
+/// 停止仅中继运行时。只在这个运行时确实存在时清理 links/peers，避免误清完整
+/// LAN 运行时的连接。
+pub async fn stop_relay_only(state: &AppState) {
+    let handle = state
+        .relay_only
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(handle) = handle else {
+        return;
+    };
+    let _ = handle.shutdown.send(true);
+    await_tasks(handle.tasks, Some(&state.logger)).await;
+    clear_tcp_links(state).await;
+}
+
+// 蓝牙由独立运行时管理。切换 LAN / 仅中转时不能摘掉仍在工作的 BLE 发送队列。
+fn retain_bluetooth_links(links: &mut std::collections::HashMap<String, Vec<crate::state::Link>>) {
+    links.retain(|_, paths| {
+        paths.retain(|link| link.path_kind == crate::mesh::PathKind::Bluetooth);
+        !paths.is_empty()
+    });
+}
+
+async fn clear_tcp_links(state: &AppState) {
+    let mut links = state.links.lock().await;
+    retain_bluetooth_links(&mut links);
+    state
+        .peers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|id, _| links.contains_key(id));
+    drop(links);
+    state.emit_peers();
+}
+
+/// 按当前设置对齐"仅中继"运行时：LAN 关闭且中继开启 ⇒ 起它；LAN 关闭且中继关闭
+/// ⇒ 停它；LAN 开启时由完整 LAN 运行时负责（本函数不干预）。
+///
+/// 调用点：启动恢复、`save_relay_config`、用户关闭 LAN（`stop_network` 与
+/// `set_channel_enabled("lan", false)`）。LAN 打开路径走 `network::start`，它自带
+/// relay 任务并会先 `stop_relay_only`。
+pub async fn sync_relay_runtime(state: &Arc<AppState>) {
+    let (lan_enabled, relay_enabled) = {
+        let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            crate::db::get_lan_enabled(&dbc),
+            crate::db::get_config_bool(&dbc, "relay_enabled", false),
+        )
+    };
+    if lan_enabled {
+        return;
+    }
+    let running = state
+        .relay_only
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if relay_enabled {
+        if !running {
+            if let Err(e) = start_relay_only(state.clone()).await {
+                state.logger.error(
+                    "relay",
+                    format!("仅中继运行时启动失败（LAN 关闭时中继不可用）：{e}"),
+                );
+            }
+        }
+    } else if running {
+        stop_relay_only(state).await;
+    }
 }
 
 /// 停止网络：发送关闭信号，**等待后台任务真正退出**，再清理连接与在线表。
@@ -126,13 +228,7 @@ pub async fn stop(state: &AppState) {
         await_tasks(handle.tasks, Some(&state.logger)).await;
     }
     *state.probe.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    state.links.lock().await.clear();
-    state
-        .peers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    state.emit_peers();
+    clear_tcp_links(state).await;
 }
 
 /// 子系统的启动 future（`transport::spawn` / `discovery::spawn`）。
@@ -536,6 +632,43 @@ mod lan_autostart_tests {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+
+    #[test]
+    fn stopping_tcp_keeps_bluetooth_for_mixed_and_ble_only_peers() {
+        use crate::mesh::{BleEndpoint, Endpoint, PathKind};
+        let link = |path_kind| {
+            let (tx, _) = tokio::sync::mpsc::channel(1);
+            crate::state::Link {
+                path_kind,
+                endpoint: if path_kind == PathKind::Bluetooth {
+                    Endpoint::Ble(BleEndpoint::new("test"))
+                } else {
+                    Endpoint::Tcp("127.0.0.1:59993".parse().unwrap())
+                },
+                high: tx.clone(),
+                normal: tx.clone(),
+                low: tx,
+                cancel: watch::channel(false).0,
+            }
+        };
+        let mut links = std::collections::HashMap::from([
+            (
+                "mixed".to_owned(),
+                vec![link(PathKind::Relay), link(PathKind::Bluetooth)],
+            ),
+            ("ble".to_owned(), vec![link(PathKind::Bluetooth)]),
+            (
+                "tcp".to_owned(),
+                vec![link(PathKind::Lan), link(PathKind::Routed)],
+            ),
+        ]);
+        retain_bluetooth_links(&mut links);
+        assert_eq!(links.len(), 2);
+        for peer in ["mixed", "ble"] {
+            assert_eq!(links[peer].len(), 1);
+            assert_eq!(links[peer][0].path_kind, PathKind::Bluetooth);
+        }
+    }
 
     /// 后台网络任务失败必须留下痕迹；干净退出的那条**不许**留。
     ///

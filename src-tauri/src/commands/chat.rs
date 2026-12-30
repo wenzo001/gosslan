@@ -461,6 +461,11 @@ pub async fn recall_message(
     })
     .await
     .map_err(|e| format!("撤回物化被线程池中断: {e}"))??;
+    {
+        // 撤回后的原件不再被消息引用：后台回收其独占受管副本（收藏/共享引用由检查保护）。
+        let s2 = s.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::commands::collect_retired_files(&s2)).await;
+    }
     let _ = s.app.emit("message-recalled", &target);
     Ok(())
 }
@@ -1513,11 +1518,19 @@ fn insert_self_message(
     };
     // ⚠️ `insert_message`（只落库）—— **不是** `insert_message_and_outbox`：
     // 自聊消息没有收件人，进 outbox 就永远排不掉（见上面的第 2 条）。
-    persist_self_message(&dbc, &rec, lang.as_deref())
+    let tx = dbc.unchecked_transaction().map_err(|e| e.to_string())?;
+    persist_self_message(&tx, &rec, lang.as_deref())
         .map_err(|e| format!("消息写入失败：{e}"))?;
+    db::insert_favorite(&tx, &Favorite {
+        id: Uuid::new_v4().to_string(), msg_id: rec.msg_id.clone(), conv_id: me.clone(),
+        sender_id: me.clone(), kind: rec.kind.clone(), content: rec.content.clone(), ts,
+        favorited_at: ts, media_path: None, media_size: 0, available: true,
+        origin: "self".to_string(), favorited: false,
+    }).map_err(|e| e.to_string())?;
     // unread_inc = 0：自己发的消息不该让自己"有未读"（与 `send_message` 同口径）
-    db::touch_conversation(&dbc, &me, "single", &name, avatar.as_deref(), &preview, 0)
+    db::touch_conversation(&tx, &me, "single", &name, avatar.as_deref(), &preview, 0)
         .map_err(|e| format!("会话写入失败：{e}"))?;
+    tx.commit().map_err(|e| e.to_string())?;
     drop(dbc);
     // 显式语言同样通知界面：冷却重载后从 `message_render` 补齐，但**这一次**不能等下次打开。
     if let Some(l) = lang.as_deref() {
@@ -1971,8 +1984,13 @@ pub async fn delete_conversation(
             let boundary = db::get_clock(&dbc, &conv_id);
             db::set_clear_boundary(&dbc, gid, boundary).map_err(|e| e.to_string())?;
         }
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::delete_conversation(&dbc, &conv_id).map_err(|e| e.to_string())
+        {
+            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            db::delete_conversation(&dbc, &conv_id).map_err(|e| e.to_string())?;
+        }
+        // 旧入口同样要回收消息独占的受管副本；收藏/群资产由引用检查保护。
+        collect_retired_files(&s);
+        Ok(())
     })
     .await
     .map_err(|e| format!("会话删除被线程池中断: {e}"))?

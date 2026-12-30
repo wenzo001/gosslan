@@ -248,7 +248,34 @@ pub async fn spawn(
     state: Arc<AppState>,
     ip: Ipv4Addr,
     tcp_port: u16,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+    run_transport(state, ip, tcp_port, shutdown, true).await
+}
+
+/// LAN 通道关闭时只启动“控制面 + 中继”的任务（不绑定 TCP、不跑 UDP 发现）。
+///
+/// 为什么需要它：公网中转是**独立于 LAN 的链路**。用户可能明确关掉 LAN（不想被同网段
+/// 发现）却仍希望经中转与好友通信；旧实现把中继任务塞在 `transport::spawn` 里，而
+/// `spawn` 只在 LAN 开启时被调用 ⇒ 关 LAN 等于连中转一起关掉，配置了也永远不拨。
+///
+/// 仍然启动 heartbeat / presence / routed：中继链路要存活就离不开前两者的周期流量
+/// （中继服务器有 180s 空闲超时，对端也靠 5s 心跳判活）；routed 与中继同为“用户配置
+/// 的跨网链路”，没有理由随 LAN 一起停。唯一不启动的是 TCP listener 与 UDP discovery。
+pub async fn start_relay_only(
+    state: Arc<AppState>,
+    tcp_port: u16,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+    run_transport(state, Ipv4Addr::UNSPECIFIED, tcp_port, shutdown, false).await
+}
+
+async fn run_transport(
+    state: Arc<AppState>,
+    ip: Ipv4Addr,
+    tcp_port: u16,
     mut shutdown: watch::Receiver<bool>,
+    listen: bool,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
     let bind = format!("{ip}:{tcp_port}");
     // 绑定策略（Windows 关键）：
@@ -263,17 +290,21 @@ pub async fn spawn(
     //   都设），对 TIME_WAIT 重绑没有任何帮助（MSDN 明确写了 exclusive socket
     //   关闭后仍要等原有连接变为 inactive），且会改变占用时的错误码，属加固项而非
     //   本次 P0 范围，保持 1.0 现状不动。
-    let listener = match bind_with_retry(&bind).await {
-        Ok(l) => l,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            return Err(crate::error_codes::coded(
-                crate::error_codes::PORT_IN_USE,
-                format!(
-                    "TCP 绑定 {bind} 失败：端口被占用。通常是有另一个 Gosslan 实例还在后台运行，请先通过托盘图标选择「退出」后再启动"
-                ),
-            ));
+    let listener = if listen {
+        match bind_with_retry(&bind).await {
+            Ok(l) => Some(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::PORT_IN_USE,
+                    format!(
+                        "TCP 绑定 {bind} 失败：端口被占用。通常是有另一个 Gosslan 实例还在后台运行，请先通过托盘图标选择「退出」后再启动"
+                    ),
+                ));
+            }
+            Err(e) => return Err(format!("TCP 绑定 {bind} 失败: {e}")),
         }
-        Err(e) => return Err(format!("TCP 绑定 {bind} 失败: {e}")),
+    } else {
+        None
     };
     // 两个后台任务都要用 state / shutdown，且 `async move` 会把它们移进闭包，
     // 因此必须在 accept_task 之前把所有副本准备好。
@@ -286,6 +317,11 @@ pub async fn spawn(
     let state_for_relay = state.clone();
     let shutdown_for_relay = shutdown.clone();
     let accept_task = tokio::spawn(async move {
+        // 中转独立运行模式：没有监听口，这个任务只等停机（保持返回任务表形状一致）。
+        let Some(listener) = listener else {
+            let _ = shutdown.changed().await;
+            return;
+        };
         loop {
             tokio::select! {
                 biased;

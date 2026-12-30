@@ -293,6 +293,10 @@ function onKeydown(e: KeyboardEvent) {
   if (e.key !== "Escape") return;
   // 有弹层（如清除数据二次确认）时先让弹层处理，避免一层 Esc 连窗口一起关掉。
   if (document.querySelector("[role='dialog']")) return;
+  // 这一发 Esc 归设置窗口自己：标记已消费，boot.ts 的 Esc 协调器不再发第二次关闭。
+  // 设置窗口是「关即销毁」的子窗：closeSettingsWindow 与标题栏的 window_close 最终都调
+  // 本窗口的 close()（只关自己，不影响主窗）。
+  e.preventDefault();
   void api.closeSettingsWindow().catch(() => {});
 }
 useEventListener(window, "keydown", onKeydown);

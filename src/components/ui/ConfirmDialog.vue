@@ -16,8 +16,11 @@ import Spinner from "@/components/ui/Spinner.vue";
 const props = withDefaults(
   defineProps<{
     open: boolean;
+    preventOutsideClose?: boolean;
     title: string;
     confirmLabel: string;
+    /** 取消键文案（默认 common.cancel）；清理完成/失败终态可改成「关闭」。 */
+    cancelLabel?: string;
     body?: string;
     items?: string[];
     note?: string;
@@ -26,7 +29,7 @@ const props = withDefaults(
     busyLabel?: string;
     confirmDisabled?: boolean;
   }>(),
-  { body: "", items: () => [], note: "", danger: true, busy: false, busyLabel: "", confirmDisabled: false },
+  { body: "", items: () => [], note: "", danger: true, busy: false, busyLabel: "", confirmDisabled: false, cancelLabel: "" },
 );
 
 const emit = defineEmits<{ (e: "cancel"): void; (e: "confirm"): void }>();
@@ -47,7 +50,8 @@ function onEnterConfirm() {
   <BaseModal
     :open="open"
     :title="title"
-    :confirm-on-enter="!danger"
+    :prevent-outside-close="preventOutsideClose"
+    :confirm-on-enter="!danger && !preventOutsideClose"
     @close="onCancel"
     @confirm="onEnterConfirm"
   >
@@ -62,9 +66,11 @@ function onEnterConfirm() {
     </div>
     <!-- 操作按钮统一走 BaseModal footer（固定底部、与标题/内容同一 16px 基线） -->
     <template #footer>
+      <!-- 调用方可整段接管页脚（如清理确认的「重试回收 / 关闭」多态操作）；不传时走统一两键。 -->
+      <slot name="footer">
       <div class="flex justify-end gap-2">
         <SecondaryBtn size="large" :disabled="busy" @click="onCancel">
-          {{ t("common.cancel") }}
+          {{ cancelLabel || t("common.cancel") }}
         </SecondaryBtn>
         <DangerBtn v-if="danger" size="large" :disabled="busy || confirmDisabled" @click="emit('confirm')">
           <span class="inline-flex items-center gap-1.5">
@@ -79,6 +85,7 @@ function onEnterConfirm() {
           </span>
         </PrimaryBtn>
       </div>
+      </slot>
     </template>
   </BaseModal>
 </template>

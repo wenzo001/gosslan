@@ -174,7 +174,7 @@ CASES: list[Case] = [
         "两个通道都关了才是离线。用 online（只管局域网）会把这种用户标成离线",
         file=TAURI / "src" / "commands.rs",
         injections=[(
-            "    let present = list.iter().any(|c| c.running);",
+            "    let present = any_channel_running || relay_connected;",
             "    let present = online;",
         )],
         cmd=node_test("src/api/events.test.ts"),

@@ -9,8 +9,24 @@ import { mergePeerList } from "@/utils/peerMerge";
 import { markFriendsOnlineFrom } from "@/utils/friendOnline";
 import { detailText } from "@/composables/useErrorText";
 import { t } from "@/i18n";
-import type { FavoriteEntry, FriendKeyRotation } from "@/types";
+import type { FavoriteEntry, FavoritePageCursor, FavoritePageResponse, FriendKeyRotation } from "@/types";
 import type { ChatContext } from "./runtime";
+import {
+  compareRecordOrder,
+  countManualFavorites,
+  matchesRecordTab,
+  recordOrigin,
+  recordSearchCorpus,
+  recordSortTs,
+} from "@/utils/personalRecords";
+import { parseFileMeta } from "@/utils/fileMeta";
+
+/** 个人记录分页查询（与 `FavoritePanel` 的「全部/收藏/笔记/发给自己」+ 类型筛选 + 搜索一致）。 */
+export interface FavoritesQuery {
+  origin?: "all" | "favorites" | "notes" | "self";
+  kind?: "all" | "text" | "image" | "file" | "card";
+  keyword?: string;
+}
 
 export function createContactsModule(ctx: ChatContext) {
   const {
@@ -198,20 +214,185 @@ export function createContactsModule(ctx: ChatContext) {
     }
   }
 
-  // ---------------- 收藏 ----------------
-  // 为什么放 store 而不是收藏面板的本地 ref：收藏**跨会话、全局可见**（面板只是一个视图），
+  // ---------------- 个人记录 / 收藏 ----------------
+  // 为什么放 store 而不是收藏面板的本地 ref：个人记录**跨会话、全局可见**（面板只是一个视图），
   // 且"收藏 / 取消收藏"从消息菜单与面板两处发起 —— 状态藏在面板里，另一处就看不到变化。
+  //
+  // P1-08：`favorites` 只保存**当前查询已加载的页**（服务端按「编辑稿 editedAt 优先，否则
+  // favorited_at」的 keyset 分页，附编辑稿与当前页的 available）。不再一次全量拉取
+  // `listFavorites + listRecordEdits`，前端也不再对全量做排序/筛选/搜索 —— 这些都在 SQL 里。
+  // 全局搜索走 `list_favorites_page(keyword)` 全范围搜索，不依赖这里恰好加载了全部记录。
   const favorites = ref<FavoriteEntry[]>([]);
+  /** 当前查询命中的总条数（用于「个人记录（N）」与“还有多少”）。 */
+  const favoriteTotal = ref(0);
+  /** 聊天收藏总数（不含自聊自动收录与笔记）；人工收藏额度只算这一项。 */
+  const favoriteManualCount = ref(0);
+  const favoriteHasMore = ref(false);
+  const favoritesLoading = ref(false);
+  const favoritesLoadingMore = ref(false);
+  const favoritesLoaded = ref(false);
+  const favoritesError = ref<string | null>(null);
+  /** 每页条数（后端上限 200）。 */
+  const FAVORITE_PAGE_SIZE = 50;
   /** 收藏是本机唯一没有天然上界的可变长集合；给一个宽松上限防止无限增长。 */
   const MAX_FAVORITES = 1000;
+  /** 首页刷新代次：在途的旧首页 / 旧“加载更多”回包据此作废。 */
+  let favoritesEpoch = 0;
+  let favoritesCursor: FavoritePageCursor | null = null;
+  /** 最近一次首页请求的查询；`loadMoreFavorites` 必须沿用同一查询，否则会串页。 */
+  let favoritesQuery: Required<FavoritesQuery> = { origin: "all", kind: "all", keyword: "" };
 
-  async function refreshFavorites() {
-    // 「收藏 / 取消收藏」从消息菜单与面板两处发起 ⇒ 不加闸的话，先发起的后回来会把
-    // 刚收藏的那条从面板里抹掉（用户看到"点了星号又没了"）。
+  function normalizeFavoritesQuery(query?: FavoritesQuery): Required<FavoritesQuery> {
+    return {
+      origin: query?.origin ?? "all",
+      kind: query?.kind ?? "all",
+      keyword: (query?.keyword ?? "").trim(),
+    };
+  }
+
+  function legacyKindMatches(kind: string, filter: string): boolean {
+    if (filter === "all") return true;
+    if (filter === "text") return kind === "text" || kind === "code" || kind === "merge";
+    if (filter === "card") return kind === "announcement" || kind === "todo" || kind === "poll";
+    return kind === filter;
+  }
+
+  /**
+   * 兼容回退：只实现了旧接口（`list_favorites` + `list_record_edits`）的后端/测试替身。
+   * 排序、分类、类型、搜索与分页仍按同一口径在本地计算（只在接口缺失时走这里，
+   * 真实后端永远走 `list_favorites_page` 的 SQL 全范围分页）。
+   */
+  async function loadLegacyFavoritesPage(
+    query: Required<FavoritesQuery>,
+    cursor: FavoritePageCursor | null,
+  ): Promise<FavoritePageResponse> {
+    const [list, edits] = await Promise.all([api.listFavorites(), api.listRecordEdits()]);
+    const kw = query.keyword.trim().toLowerCase();
+    const filtered = list
+      .map((f) => (edits[f.id] ? { ...f, edit: edits[f.id] } : f))
+      .filter((f) => matchesRecordTab(f, query.origin))
+      .filter((f) => legacyKindMatches(f.kind, query.kind))
+      .filter((f) => {
+        if (!kw) return true;
+        const fileName =
+          f.kind === "file" || f.kind === "image" ? (parseFileMeta(f.content)?.name ?? "") : "";
+        return recordSearchCorpus(f, f.content, fileName).join(" ").toLowerCase().includes(kw);
+      })
+      .sort(compareRecordOrder);
+    let start = 0;
+    if (cursor) {
+      const at = filtered.findIndex((f) => f.id === cursor.id);
+      start = at >= 0 ? at + 1 : filtered.length;
+    }
+    const items = filtered.slice(start, start + FAVORITE_PAGE_SIZE);
+    const hasMore = start + FAVORITE_PAGE_SIZE < filtered.length;
+    const last = items[items.length - 1];
+    return {
+      items,
+      nextCursor: hasMore && last ? { sortTs: recordSortTs(last), id: last.id } : null,
+      hasMore,
+      total: filtered.length,
+      manualCount: countManualFavorites(list),
+    };
+  }
+
+  /** 人工收藏额度只算聊天收藏：自聊自动收录与笔记都不占额度。 */
+  function manualCount(): number {
+    return favoritesLoaded.value
+      ? favoriteManualCount.value
+      : countManualFavorites(favorites.value);
+  }
+
+  /**
+   * 拉取个人记录第一页并**替换**当前列表（筛选/搜索/编辑/删除后重置到第一页）。
+   *
+   * `query` 省略 = 回到默认（全部、无搜索）。面板的轮询/事件刷新必须显式传当前筛选，
+   * 否则会把用户正在看的筛选结果悄悄冲掉。
+   */
+  async function refreshFavorites(query?: FavoritesQuery) {
+    favoritesQuery = normalizeFavoritesQuery(query);
+    const epoch = ++favoritesEpoch;
+    // 「收藏 / 取消收藏」从消息菜单与面板两处发起 ⇒ 旧回包不能把新状态盖回去。
     const tok = refreshGuard.begin("favorites");
-    const list = await api.listFavorites();
-    if (!refreshGuard.isCurrent("favorites", tok)) return;
-    favorites.value = list;
+    favoritesError.value = null;
+    favoritesLoading.value = true;
+    try {
+      const page =
+        typeof api.listFavoritesPage === "function"
+          ? await api.listFavoritesPage({
+              origin: favoritesQuery.origin,
+              kind: favoritesQuery.kind,
+              keyword: favoritesQuery.keyword,
+              cursor: null,
+              limit: FAVORITE_PAGE_SIZE,
+            })
+          : await loadLegacyFavoritesPage(favoritesQuery, null);
+      if (epoch !== favoritesEpoch || !refreshGuard.isCurrent("favorites", tok)) return;
+      favorites.value = page.items;
+      favoriteTotal.value = page.total;
+      favoriteManualCount.value = page.manualCount;
+      favoriteHasMore.value = page.hasMore;
+      favoritesCursor = page.nextCursor;
+      favoritesLoaded.value = true;
+    } catch (e) {
+      if (epoch === favoritesEpoch) favoritesError.value = detailText(e);
+      throw e;
+    } finally {
+      if (epoch === favoritesEpoch) favoritesLoading.value = false;
+    }
+  }
+
+  /**
+   * 沿 keyset 游标追加下一页（面板滚到底 / 点「加载更多」）。失败只记在 `favoritesError`，
+   * 已加载的行保留，可再次调用重试同一条游标（游标不前进）。
+   */
+  async function loadMoreFavorites() {
+    if (favoritesLoading.value || favoritesLoadingMore.value) return;
+    if (!favoriteHasMore.value || !favoritesCursor) return;
+    const epoch = favoritesEpoch;
+    const cursor = favoritesCursor;
+    favoritesLoadingMore.value = true;
+    favoritesError.value = null;
+    try {
+      const page =
+        typeof api.listFavoritesPage === "function"
+          ? await api.listFavoritesPage({
+              origin: favoritesQuery.origin,
+              kind: favoritesQuery.kind,
+              keyword: favoritesQuery.keyword,
+              cursor,
+              limit: FAVORITE_PAGE_SIZE,
+            })
+          : await loadLegacyFavoritesPage(favoritesQuery, cursor);
+      if (epoch !== favoritesEpoch) return; // 期间首页已重置（筛选/搜索/编辑/删除）⇒ 丢弃旧页
+      // 防御性去重：后端 keyset 已保证不重不漏；但两页之间若有人编辑导致排序键移动，
+      // 至少不让同一条记录在列表里出现两次。
+      const seen = new Set(favorites.value.map((f) => f.id));
+      favorites.value = [
+        ...favorites.value,
+        ...page.items.filter((f) => !seen.has(f.id)),
+      ];
+      favoriteTotal.value = page.total;
+      favoriteManualCount.value = page.manualCount;
+      favoriteHasMore.value = page.hasMore;
+      favoritesCursor = page.nextCursor;
+      favoritesLoaded.value = true;
+    } catch (e) {
+      if (epoch === favoritesEpoch) favoritesError.value = detailText(e);
+    } finally {
+      if (epoch === favoritesEpoch) favoritesLoadingMore.value = false;
+    }
+  }
+
+  /**
+   * 按 id 取一条记录（含编辑稿/可用性）：先看当前已加载页，找不到再单条向后台取。
+   * 深链 `/favorites/:favId` 的目标可能在第 N 页，不能因为“没加载到”就判不存在。
+   * 明确不存在返回 null；读取失败原样抛出（调用方区分“没有”与“读不到”）。
+   */
+  async function fetchFavoriteRecord(id: string): Promise<FavoriteEntry | null> {
+    const local = favorites.value.find((f) => f.id === id);
+    if (local) return local;
+    return api.getFavoriteRecord(id);
   }
 
   /**
@@ -222,20 +403,64 @@ export function createContactsModule(ctx: ChatContext) {
    * （length 为 0），拿长度比会把重复收藏误报成新增。
    */
   async function addFavorite(msgId: string, convId: string): Promise<boolean> {
-    if (favorites.value.length >= MAX_FAVORITES) {
+    // 自聊消息（含已自动收录、尚未收藏的那条）只开 favorited 位，不新增人工收藏额度。
+    const selfMessage =
+      convId === ctx.state.myDeviceId.value ||
+      favorites.value.some((f) => f.msg_id === msgId && recordOrigin(f) === "self");
+    if (!selfMessage && manualCount() >= MAX_FAVORITES) {
       app.toast(t("favorite.limitReached", { max: MAX_FAVORITES }), "error");
       return false;
     }
     const rec = await api.addFavorite(msgId, convId);
-    if (favorites.value.some((f) => f.id === rec.id)) return false;
-    favorites.value = [rec, ...favorites.value];
+    const existing = favorites.value.find((f) => f.id === rec.id);
+    if (existing) {
+      // 自聊记录被主动收藏：同一个 id 从 favorited=false 变 true，对用户是「这次收藏成功」，
+      // 不是「已在收藏中」；保留本地编辑稿（add_favorite 不回传 edit）。
+      const wasFavorited = existing.favorited === true;
+      favorites.value = favorites.value.map((f) =>
+        f.id === rec.id ? { ...f, ...rec, edit: f.edit } : f,
+      );
+      return !wasFavorited && rec.favorited === true;
+    }
+    // 只有当前列表是「全部 + 无搜索」时才直接前插（新收藏按 editedAt/favorited_at 应排最前）；
+    // 若面板正处于某个筛选/搜索结果里，交给它下一次刷新——不能把不匹配筛选的记录混进列表。
+    if (
+      favoritesQuery.origin === "all" &&
+      favoritesQuery.kind === "all" &&
+      !favoritesQuery.keyword
+    ) {
+      favorites.value = [rec, ...favorites.value];
+      favoriteTotal.value += 1;
+      if (recordOrigin(rec) === "favorite") favoriteManualCount.value += 1;
+    }
     return true;
   }
 
   /** 取消收藏。幂等：已经不在了也不报错（可能另一个窗口刚删过）。 */
   async function removeFavorite(id: string) {
+    const target = favorites.value.find((f) => f.id === id);
     await api.removeFavorite(id);
     favorites.value = favorites.value.filter((f) => f.id !== id);
+    if (target) {
+      favoriteTotal.value = Math.max(0, favoriteTotal.value - 1);
+      if (recordOrigin(target) === "favorite" && favoriteManualCount.value > 0) {
+        favoriteManualCount.value -= 1;
+      }
+    }
+  }
+
+  /**
+   * 取消收藏：只对「发给自己」记录清 favorited，记录仍留在「发给自己」与「全部」。
+   * 对其它来源（理论上不会走到）等同显式删除，本地状态与后端 `keep_self` 语义保持一致。
+   */
+  async function unfavoritePersonalRecord(id: string) {
+    const target = favorites.value.find((f) => f.id === id);
+    await api.unfavoritePersonalRecord(id);
+    if (target && recordOrigin(target) === "self") {
+      favorites.value = favorites.value.map((f) => (f.id === id ? { ...f, favorited: false } : f));
+    } else {
+      favorites.value = favorites.value.filter((f) => f.id !== id);
+    }
   }
 
   /**
@@ -252,8 +477,10 @@ export function createContactsModule(ctx: ChatContext) {
     let added = 0;
     let already = 0;
     let failed = 0;
-    const room = MAX_FAVORITES - favorites.value.length;
-    if (room <= 0) {
+    // 自聊批量收藏只开 favorited 位，不受人工额度限制。
+    const selfConv = convId === ctx.state.myDeviceId.value;
+    const room = selfConv ? msgIds.length : MAX_FAVORITES - manualCount();
+    if (!selfConv && room <= 0) {
       app.toast(t("favorite.limitReached", { max: MAX_FAVORITES }), "error");
       return { added, already, failed };
     }
@@ -287,9 +514,19 @@ export function createContactsModule(ctx: ChatContext) {
     respondRequest,
     removeFriend,
     favorites,
+    favoriteTotal,
+    favoriteManualCount,
+    favoriteHasMore,
+    favoritesLoading,
+    favoritesLoadingMore,
+    favoritesLoaded,
+    favoritesError,
     refreshFavorites,
+    loadMoreFavorites,
+    fetchFavoriteRecord,
     addFavorite,
     removeFavorite,
+    unfavoritePersonalRecord,
     addFavorites,
   };
 }

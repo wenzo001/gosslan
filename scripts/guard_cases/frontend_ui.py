@@ -768,7 +768,10 @@ CASES: list[Case] = [
         "     第一版写成存在性断言时本用例当场被判成空转）。\n"
         "     注入 = 把收藏时间列的 `, t` 摘掉 ⇒ 现读数 12 处里只剩 11 处，必须被那条接线判据抓住。",
         file=ROOT / "src" / "components" / "FavoritePanel.vue",
-        injections=[('fmtConversationTime(row.f.favorited_at, t)', 'fmtConversationTime(row.f.favorited_at)')],
+        injections=[(
+            'fmtConversationTime(row.f.edit?.editedAt ?? row.f.favorited_at, t)',
+            'fmtConversationTime(row.f.edit?.editedAt ?? row.f.favorited_at)',
+        )],
         cmd=node_test("src/utils/time.test.ts"),
         cwd=ROOT,
         expect_fail_hint="时间格式化没走 vue-i18n 文案",
@@ -1130,8 +1133,8 @@ CASES: list[Case] = [
         "     （文件发送照常，越权闸却只装在一半入口上，看代码看不出问题）。",
         file=ROOT / "src" / "components" / "ChatWindow.vue",
         injections=[(
-            """    if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), path, m.msg_id, displayName);""",
-            """    if (convId.startsWith("group:")) await chat.sendGroupFileTo(convId.slice(6), path, displayName);""",
+            """      const sent = await chat.sendGroupFileTo(convId.slice(6), path, m.msg_id, displayName, probe);""",
+            """      const sent = await chat.sendGroupFileTo(convId.slice(6), path, undefined, displayName, probe);""",
         )],
         cmd=["node", "--test", "--experimental-strip-types", "--disable-warning=ExperimentalWarning",
              "src/utils/messageKinds.test.ts"],

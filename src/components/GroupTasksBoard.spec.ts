@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { computed, h, reactive, ref, type Component } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import GroupTasksBoard from "./GroupTasksBoard.vue";
 import { t } from "@/i18n";
 import { storageGet, storageRemove, storageSet } from "@/utils/safeStorage";
@@ -594,13 +597,18 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     const mark = w.find("[data-todo-pending-ship]");
     expect(mark.exists()).toBe(true);
     expect(mark.attributes("aria-pressed")).toBe("false");
-    expect(mark.text()).toContain(t("todo.myProgress.off"));
-    expect(mark.attributes("title")).toBe(t("todo.myProgress.offTitle"));
-    expect(w.find("[data-filter-progress-group]").text()).toContain(t("todo.myProgress.localOnly"));
+    // 行上动作写「标记为已做完」，而不是含糊的状态词；提示里再带一次「还没做」与隐私说明。
+    expect(mark.text()).toContain(t("todo.myProgress.markAction"));
+    expect(mark.attributes("title")).toBe(`${t("todo.myProgress.off")} · ${t("todo.myProgress.offTitle")}`);
+    const progressGroup = w.find("[data-filter-progress-group]");
+    expect(progressGroup.text()).toContain(t("todo.myProgress.groupTitle"));
+    expect(progressGroup.find("[data-progress-group-explain]").text()).toBe(t("todo.myProgress.explain"));
+    expect(progressGroup.find("[data-progress-group-title]").text()).toContain(t("todo.myProgress.groupTitle"));
     await mark.trigger("click");
     await flushPromises();
     expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("true");
     expect(w.find("[data-todo-pending-ship]").text()).toContain(t("todo.myProgress.on"));
+    expect(appState.toast).toHaveBeenLastCalledWith(t("todo.myProgress.markActionTitle"), "success");
     // 选中态用主题强调色，不用成功绿/警告黄（避免看起来像共享任务已完成）
     expect(w.find("[data-todo-pending-ship]").classes().join(" ")).toContain("primary-light");
     expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).not.toBeNull();
@@ -621,7 +629,8 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     await w.find("[data-todo-pending-ship]").trigger("click");
     await flushPromises();
     expect(w.find("[data-todo-pending-ship]").attributes("aria-pressed")).toBe("false");
-    expect(w.find("[data-todo-pending-ship]").text()).toContain(t("todo.myProgress.off"));
+    expect(w.find("[data-todo-pending-ship]").text()).toContain(t("todo.myProgress.markAction"));
+    expect(appState.toast).toHaveBeenLastCalledWith(t("todo.myProgress.cleared"), "success");
     expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).toBe("0");
     expect(Object.prototype.hasOwnProperty.call(loadPendingShip(), JSON.stringify(["me", "g1", "t1"]))).toBe(false);
     expect(chatState.updateTodo).not.toHaveBeenCalled();
@@ -642,7 +651,7 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     w.unmount();
   });
 
-  it("个人标记对每个相关角色开放：发起人 / 负责人 / 协作人 / 验收人 / 可接手成员；无关与终态不显示", async () => {
+  it("新建个人标记对每个相关角色开放：发起人 / 负责人 / 协作人 / 验收人 / 可接手成员；无关与终态不显示（已有标记的撤销另测）", async () => {
     chatState.groupTodoRows = {
       "group:g1": [
         todoMessage({ todo_id: "t-creator", creator: "me", owner_id: "bob", assignees: ["bob"] }),
@@ -689,5 +698,314 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     await flushPromises();
     expect(readPendingShipMark("me", "g1", "t1")).toBe(true);
     w2.unmount();
+  });
+
+  it("私人标记布局与入口隔离：锁/标题/说明同一容器、我创建独立成项；点标记只写本机，不触发提交/交接/归档", async () => {
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage({ todo_id: "t1", owner_id: "me", assignees: ["me"], creator: "alice" }),
+        todoMessage({ todo_id: "t2", owner_id: "bob", assignees: ["bob"], creator: "me" }),
+      ],
+    };
+    const w = mountBoard();
+    await flushPromises();
+
+    const group = w.find("[data-filter-progress-group]");
+    const created = w.find("[data-filter-created]");
+    expect(created.exists()).toBe(true);
+    // 「我创建」在个人标记分组之外（且仍留在筛选行里），两者不是同一个视觉/语义块。
+    expect(group.element.contains(created.element)).toBe(false);
+    expect(w.find("[data-board-filters]").element.contains(created.element)).toBe(true);
+    // 锁图标旁边的组标题、说明、两枚计数胶囊都在同一容器里。
+    expect(group.find("[data-progress-group-title]").text()).toContain(t("todo.myProgress.groupTitle"));
+    expect(group.find("[data-progress-group-explain]").text()).toBe(t("todo.myProgress.explain"));
+    expect(group.findAll("[data-filter-progress]").map((b) => b.attributes("data-filter-progress"))).toEqual([
+      "undone",
+      "done",
+    ]);
+
+    // 点「标记为已做完」：只写本机存储 + 反馈文案，不调用任何共享任务命令。
+    const mark = w.find('[data-todo-row="t1"] [data-todo-pending-ship]');
+    expect(mark.text()).toContain(t("todo.myProgress.markAction"));
+    await mark.trigger("click");
+    await flushPromises();
+    expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).not.toBeNull();
+    expect(appState.toast).toHaveBeenLastCalledWith(t("todo.myProgress.markActionTitle"), "success");
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+    expect(chatState.createTodo).not.toHaveBeenCalled();
+    // 行上的正式动作（阶段按钮）与私人标记是两枚独立控件：标记不替代正式提交/交接/归档。
+    const action = w.find('[data-todo-row="t1"] [data-todo-row-action]');
+    expect(action.exists()).toBe(true);
+    expect(action.element).not.toBe(mark.element);
+    expect(w.find('[data-todo-row="t1"] [data-todo-more]').exists()).toBe(false);
+
+    // 筛选只改视图：计数与任务真实状态不变（不动 updateTodo）。
+    const doneText = w.find('[data-filter-progress="done"]').text();
+    const allText = w.find('[data-filter="all"]').text();
+    await w.find('[data-filter-progress="done"]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
+    expect(w.find('[data-todo-row="t2"]').exists()).toBe(false);
+    expect(w.find('[data-filter-progress="done"]').text()).toBe(doneText);
+    expect(w.find('[data-filter="all"]').text()).toBe(allText);
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+    await w.find('[data-filter-progress="done"]').trigger("click");
+    await flushPromises();
+
+    // 反向自证：正式阶段动作仍走共享 updateTodo（私人标记没有绕过或吞掉正式入口）。
+    await action.trigger("click");
+    await flushPromises();
+    expect(chatState.updateTodo).toHaveBeenCalledTimes(1);
+    w.unmount();
+  });
+
+  it("私人标记源码接线：只读写本机待提测存储，不引用共享更新/归档/交接/通知命令", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(join(here, "GroupTasksBoard.vue"), "utf8");
+    const start = src.indexOf("function togglePendingShipOf(");
+    const end = src.indexOf("// 同设备多窗口", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const body = src.slice(start, end);
+    expect(body).toContain("togglePendingShipMark(");
+    for (const forbidden of ["chat.", "api.", "updateTodo", "createTodo", "archiveTodo", "notify", "sendTodo"]) {
+      expect(body, `私人标记函数里不应出现 ${forbidden}`).not.toContain(forbidden);
+    }
+    // 反例自证：把正式命令塞回同一函数，上面这组判据必须能抓到。
+    expect(`${body}\nchat.updateTodo(...)`).toContain("chat.");
+  });
+
+  it("他人完成/归档/删除后：活动集与个人计数按真实状态重算，恢复后本机标记仍在；不把私人标记变成正式完成", async () => {
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage({ todo_id: "t1", owner_id: "me", assignees: ["me"], creator: "alice", status: "doing" }),
+        todoMessage({ todo_id: "t2", owner_id: "me", assignees: ["me"], creator: "alice", status: "doing" }),
+        todoMessage({ todo_id: "t3", owner_id: "me", assignees: ["me"], creator: "alice", status: "doing" }),
+        todoMessage({ todo_id: "t4", owner_id: "me", assignees: ["me"], creator: "alice", status: "done", archived: true }),
+      ],
+    };
+    const w = mountBoard();
+    await flushPromises();
+    expect(w.find('[data-filter="mine"]').attributes("aria-selected")).toBe("true");
+    for (const id of ["t1", "t2"]) {
+      await w.find(`[data-todo-row="${id}"] [data-todo-pending-ship]`).trigger("click");
+      await flushPromises();
+    }
+    expect(w.find('[data-filter="all"]').text()).toContain("3");
+    expect(w.find('[data-filter="archived"]').text()).toContain("1");
+    expect(w.find('[data-filter-progress="done"]').text()).toContain("2");
+    expect(w.find('[data-filter-progress="undone"]').text()).toContain("1");
+
+    // 他人把 t1 正式完成并归档、把 t2 永久删除、t3 保持进行中；t4 原样。
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage({ todo_id: "t1", owner_id: "me", assignees: ["me"], creator: "alice", status: "done", archived: true }),
+        todoMessage({ todo_id: "t3", owner_id: "me", assignees: ["me"], creator: "alice", status: "doing" }),
+        todoMessage({ todo_id: "t4", owner_id: "me", assignees: ["me"], creator: "alice", status: "done", archived: true }),
+      ],
+    };
+    await flushPromises();
+    expect(w.find('[data-filter="all"]').text()).toContain("1"); // 只剩活动中的 t3
+    expect(w.find('[data-filter="archived"]').text()).toContain("2"); // t1 + t4
+    expect(w.find('[data-filter-progress="done"]').text()).toContain("0"); // 归档的 t1 不再计入活动集
+    expect(w.find('[data-filter-progress="undone"]').text()).toContain("1"); // t3
+    expect(w.find('[data-todo-row="t2"]').exists()).toBe(false);
+    // 删除后清理该任务的本机标记；仍存在的 t1 标记保留（恢复后继续有效）。
+    expect(storageGet(pendingShipEntryKey("me", "g1", "t2"))).toBeNull();
+    expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).not.toBeNull();
+    expect(w.find('[data-filter-progress="done"]').text()).not.toContain("2");
+
+    // 恢复 t1（退回待办、取消归档）：活动集与个人计数按有效状态重算，本机标记仍在。
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage({ todo_id: "t1", owner_id: "me", assignees: ["me"], creator: "alice", status: "doing" }),
+        todoMessage({ todo_id: "t3", owner_id: "me", assignees: ["me"], creator: "alice", status: "doing" }),
+        todoMessage({ todo_id: "t4", owner_id: "me", assignees: ["me"], creator: "alice", status: "done", archived: true }),
+      ],
+    };
+    await flushPromises();
+    expect(w.find('[data-filter="all"]').text()).toContain("2"); // t1 + t3
+    expect(w.find('[data-filter="archived"]').text()).toContain("1");
+    expect(w.find('[data-filter-progress="done"]').text()).toContain("1"); // t1 仍有本机标记
+    expect(w.find('[data-filter-progress="undone"]').text()).toContain("1"); // t3
+    expect(w.find('[data-todo-row="t1"] [data-todo-pending-ship]').attributes("aria-pressed")).toBe("true");
+
+    // 先给 t3 打上私人标记（此时它还在进行中）——「做完了」计数立刻 +1，但共享状态不动。
+    await w.find('[data-todo-row="t3"] [data-todo-pending-ship]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-filter-progress="done"]').text()).toContain("2");
+    expect(w.find('[data-filter-progress="undone"]').text()).toContain("0");
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+
+    // 他人把 t3 正式完成（暂不归档）：它按真实共享阶段显示，**已有私人标记仍可见、可撤销**；
+    // 只是不再允许新建标记（终态），也不计入「还没做」。
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage({ todo_id: "t1", owner_id: "me", assignees: ["me"], creator: "alice", status: "doing" }),
+        todoMessage({ todo_id: "t3", owner_id: "me", assignees: ["me"], creator: "alice", status: "done" }),
+        todoMessage({ todo_id: "t4", owner_id: "me", assignees: ["me"], creator: "alice", status: "done", archived: true }),
+      ],
+    };
+    await flushPromises();
+    expect(w.find('[data-filter="all"]').text()).toContain("2"); // t1 + t3（完成未归档仍是活动集）
+    expect(w.find('[data-filter-progress="undone"]').text()).toContain("0");
+    expect(w.find('[data-filter-progress="done"]').text()).toContain("2"); // t1 + t3 的私人标记
+    const doneMark = w.find('[data-todo-row="t3"] [data-todo-pending-ship]');
+    expect(doneMark.exists()).toBe(true);
+    expect(doneMark.attributes("aria-pressed")).toBe("true");
+    expect(doneMark.text()).toContain(t("todo.myProgress.on"));
+    // 按真实共享阶段显示（已完成），而不是让私人标记冒充完成。
+    expect(w.find('[data-todo-row="t3"]').text()).toContain(t("todo.stage.done"));
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+
+    // 撤销这条「已被他人正式完成」的私人标记：只改本机存储，不发共享更新。
+    await doneMark.trigger("click");
+    await flushPromises();
+    expect(storageGet(pendingShipEntryKey("me", "g1", "t3"))).toBe("0");
+    expect(appState.toast).toHaveBeenLastCalledWith(t("todo.myProgress.cleared"), "success");
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+    expect(w.find('[data-filter-progress="done"]').text()).toContain("1");
+    // t3 已无标记且是终态：不显示「标记为已做完」（不能再新建），共享阶段仍是「已完成」。
+    expect(w.find('[data-todo-row="t3"] [data-todo-pending-ship]').exists()).toBe(false);
+    expect(w.find('[data-todo-row="t3"]').text()).toContain(t("todo.stage.done"));
+
+    // 角色变化：t1 转交给 bob（不再与我相关）但仍是活动任务。
+    // 已有私人标记必须仍能看到并撤销 —— 否则它会留在「做完了」筛选里却无入口清掉。
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage({ todo_id: "t1", owner_id: "bob", assignees: ["bob"], creator: "alice", status: "doing" }),
+        todoMessage({ todo_id: "t3", owner_id: "me", assignees: ["me"], creator: "alice", status: "done" }),
+        todoMessage({ todo_id: "t4", owner_id: "me", assignees: ["me"], creator: "alice", status: "done", archived: true }),
+      ],
+    };
+    await w.find('[data-filter="all"]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-filter="all"]').text()).toContain("2"); // t1 + t3（t4 归档）
+    expect(w.find('[data-filter-progress="done"]').text()).toContain("1"); // 只剩 t1 的私人标记
+    const unrelatedMark = w.find('[data-todo-row="t1"] [data-todo-pending-ship]');
+    expect(unrelatedMark.exists()).toBe(true);
+    expect(unrelatedMark.attributes("aria-pressed")).toBe("true");
+    expect(unrelatedMark.text()).toContain(t("todo.myProgress.on"));
+    await w.find('[data-filter-progress="done"]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true); // 「做完了」仍按本机标记收进来
+    await w.find('[data-todo-row="t1"] [data-todo-pending-ship]').trigger("click");
+    await flushPromises();
+    expect(storageGet(pendingShipEntryKey("me", "g1", "t1"))).toBe("0");
+    expect(appState.toast).toHaveBeenLastCalledWith(t("todo.myProgress.cleared"), "success");
+    expect(w.find('[data-filter-progress="done"]').text()).toContain("0");
+    // 退出「做完了」筛选：t1 仍在活动列表里，但无关且已无标记 → 不显示「标记为已做完」。
+    await w.find('[data-filter-progress="done"]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
+    expect(w.find('[data-todo-row="t1"] [data-todo-pending-ship]').exists()).toBe(false);
+    expect(chatState.updateTodo).not.toHaveBeenCalled();
+    expect(chatState.createTodo).not.toHaveBeenCalled();
+    w.unmount();
+  });
+
+  it("归档虚拟列表：200 条只挂可视+缓冲行，筛选计数仍按完整列表；滚到底/回顶无漏项重复，离开再回恢复锚点", async () => {
+    const rows = Array.from({ length: 200 }, (_, i) => ({
+      ...todoMessage({
+        todo_id: `a${i}`,
+        number: i + 1,
+        title: `归档长标题 ${i} ` + "很长的标题".repeat(20),
+        status: "done",
+        archived: true,
+        done_at: 1000 + i,
+      }),
+      seq: i + 1,
+      msg_id: `m-${i}`,
+    }));
+    chatState.groupTodoRows = { "group:g1": rows };
+    const { OverlayScroll: _overlayStub, ...realStubs } = stubs;
+    const w = mount(GroupTasksBoard, {
+      props: { groupId: "g1", open: true },
+      global: { stubs: realStubs },
+    });
+    await flushPromises();
+    await w.find('[data-filter="all"]').trigger("click");
+    await flushPromises();
+    expect(w.find('[data-filter="archived"]').text()).toContain("200");
+
+    await w.find('[data-filter="archived"]').trigger("click");
+    await flushPromises();
+    const list = w.find("[data-archive-list]");
+    expect(list.exists()).toBe(true);
+    expect(list.attributes("data-archive-total")).toBe("200");
+    const initialMounted = w.findAll("[data-todo-row]");
+    // 首屏只挂可视区 + 缓冲行（远少于 200），且顺序从最新一条开始、没有重复。
+    expect(initialMounted.length).toBeGreaterThan(0);
+    expect(initialMounted.length).toBeLessThan(40);
+    const initialIds = initialMounted.map((r) => r.attributes("data-todo-row"));
+    expect(new Set(initialIds).size).toBe(initialIds.length);
+    expect(initialIds[0]).toBe("a199");
+    // 计数/空态仍按完整 200 条；两个筛选胶囊存在且不被虚拟窗口裁掉。
+    expect(w.find('[data-filter="archived"]').attributes("aria-selected")).toBe("true");
+
+    // 真实 OverlayScroll 容器：给 happy-dom 补上滚动几何，模拟滚到底。
+    const scroller = w.find(".n-scrollbar-container").element as HTMLElement;
+    let top = 0;
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 600 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 200 * 76 });
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => top,
+      set: (v: number) => {
+        top = Math.max(0, Math.min(Number(v) || 0, 200 * 76 - 600));
+      },
+    });
+    scroller.scrollTo = ((opts: ScrollToOptions | number, y?: number) => {
+      const next = typeof opts === "number" ? opts : (opts.top ?? y ?? 0);
+      scroller.scrollTop = next;
+      top = scroller.scrollTop;
+    }) as typeof scroller.scrollTo;
+    top = 200 * 76;
+    scroller.dispatchEvent(new Event("scroll"));
+    await flushPromises();
+    const bottomIds = w.findAll("[data-todo-row]").map((r) => r.attributes("data-todo-row"));
+    expect(bottomIds.length).toBeGreaterThan(0);
+    expect(bottomIds.length).toBeLessThan(40);
+    expect(new Set(bottomIds).size).toBe(bottomIds.length);
+    expect(bottomIds[bottomIds.length - 1]).toBe("a0"); // 最旧的最后一条仍可到达
+    expect(list.attributes("data-archive-mounted")).toBe(String(bottomIds.length));
+    // 完整归档序号（data-archive-index）不随虚拟窗口移动而错位。
+    expect(w.find('[data-todo-row="a0"]').attributes("data-archive-index")).toBe("199");
+
+    // 回到顶部：第一行重新出现，旧行不残留重复。
+    top = 0;
+    scroller.dispatchEvent(new Event("scroll"));
+    await flushPromises();
+    const topIds = w.findAll("[data-todo-row]").map((r) => r.attributes("data-todo-row"));
+    expect(topIds[0]).toBe("a199");
+    expect(new Set(topIds).size).toBe(topIds.length);
+    expect(w.find('[data-todo-row="a199"]').attributes("data-archive-index")).toBe("0");
+
+    // 行复用（v-memo）不能吃掉数据更新：同一条 todoId 的标题更新后，已挂载行必须重画。
+    chatState.groupTodoRows = {
+      "group:g1": rows.map((r, i) =>
+        i === 199
+          ? { ...r, content: JSON.stringify({ ...JSON.parse(r.content as string), title: "改过的归档标题" }) }
+          : r,
+      ),
+    };
+    await flushPromises();
+    expect(w.find('[data-todo-row="a199"]').text()).toContain("改过的归档标题");
+
+    // 离开归档再回来：保留归档筛选与滚动锚点（先滚到中段再切走/切回）。
+    top = 4000;
+    scroller.dispatchEvent(new Event("scroll"));
+    await flushPromises();
+    const midStart = Number(list.attributes("data-archive-start"));
+    expect(midStart).toBeGreaterThan(0);
+    await w.find('[data-filter="all"]').trigger("click");
+    await flushPromises();
+    await w.find('[data-filter="archived"]').trigger("click");
+    await flushPromises();
+    const back = w.find("[data-archive-list]");
+    expect(back.exists()).toBe(true);
+    expect(Number(back.attributes("data-archive-start"))).toBeGreaterThan(0);
+    expect(w.findAll("[data-todo-row]").length).toBeLessThan(40);
+    w.unmount();
   });
 });

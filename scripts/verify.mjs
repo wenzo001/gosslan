@@ -211,15 +211,9 @@ if (badChains.length > 0) {
   process.exit(1);
 }
 
-// ⚠️ 快速层不跑护栏 ⇒ 连"找 python"都不做：否则没装 python 的机器上，一个与护栏无关的
-// 快速检查会因为找不到解释器直接红（分层时很容易顺手漏掉这一条）。
-//
-// ⚠️ 但「护栏注入锚点静态核对」那一步（frontend 组，quick 层也跑）**需要**解释器
-// ⇒ 解释器要**处处现找**，不能硬写 `python3`（Windows 上那是 Microsoft Store 的占位符）。
-// 所以这里分成两个：`pythonCmd`（处处可用，找不到就由那一步显式跳过）、
-// `python`（只有全量层跑护栏扫描时才必须存在，找不到就是硬失败）。
+// --group frontend 也会直接选中护栏扫描，即使没有 --full-gate。
+// 所有 Python 步骤共用探测结果，避免落到 Windows Store 的 python3 占位程序。
 const pythonCmd = findPython();
-const python = noGuards || !fullGate ? null : pythonCmd;
 
 /** Windows 测试壳的清单环境（`RUSTFLAGS` + `mt.exe` 路径）见共享模块，理由也写在那里。 */
 
@@ -605,7 +599,7 @@ if (!noGuards && !skipGuardSweep) {
     cwd: ROOT,
     // ⚠️ 同上：中文提示含 ⇒，Windows 的 GBK 控制台会把「通过」打印成崩溃。
     env: { PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
-    cmd: python ?? "python3",
+    cmd: pythonCmd ?? "python3",
     args: ["scripts/verify-guards.py", ...(full ? [] : ["--only", "frontend"])],
     // ⚠️ 必须显式给预算：默认 60 min 会把全量扫描**从中间砍断**（cargo 通道每条一次整库
     // 重编译，单条实测 25~30s × 143 条 ⇒ 60 分钟以上），报出来的形状是"这一步超时/未能执行"，
@@ -1336,6 +1330,22 @@ if (groupFlag === "release") {
       cmd: NODE_EXE,
       args: ["scripts/e2e-multi-instance.mjs", "--round=task"],
     },
+    {
+      group: "release",
+      name: "公网中转三节点 E2E：A(仅中转) ↔ Relay ↔ B(LAN+中转) ↔ C(仅 LAN)，含跨跳/反例/重连",
+      why:
+        `P0 公网中转。A/B 都主动连同一模拟 GSRL1 服务器、由身份字典序分出互补 V2 角色；B/C 走真实 LAN；`
+        + `A/C 无直连（A 的 LAN 关闭、C 未配置中转）。判据：A/B 双方日志各出现真实 path=relay、B/C 出现 path=lan、`
+        + `A/C 无建链记录、模拟服务器记到合法配对、A↔B 双向文本 + Ack、A→B→C / C→B→A 跨跳文本 + 跨跳 ChatAck、`
+        + `A→B 文件 SHA-256/终态；反例覆盖**关闭中转后 A/B 不通**、重新开启自动恢复、B 退出后 A/C 不通、`
+        + `B 恢复自动恢复、中转服务器重启后重新配对并继续收发。`
+        + `⚠️ 发送侧素材一部分来自停机 SQLite 预置（跨跳信封按协议线格式由 Node 签名/加密），`
+        + `入队补发/配对/V2 握手/mesh 转发/落库/回执全部由生产进程完成；群业务/30 好友压力/正式发布包不在本轮。`
+        + `${RELEASE_ONLY_WHY}`,
+      cwd: ROOT,
+      cmd: NODE_EXE,
+      args: ["scripts/e2e-multi-instance.mjs", "--round=relay"],
+    },
   );
 } else if (!groupFlag) {
   console.log(`· 发版前专项层（三实例链式 E2E）本轮没跑：${RELEASE_ONLY_WHY}`);
@@ -1489,7 +1499,7 @@ if (listOnly) {
 
 // ⚠️ 只在护栏**真的要跑**时才要求 python：快速层不跑护栏，没装 python 也必须能过。
 // 但也不能静默：全量层里找不到解释器就是硬失败（本项目最忌讳"没守却当作守到了"）。
-if (!noGuards && fullGate && !python) {
+if (!pythonCmd && active.some((step) => step.args?.includes("scripts/verify-guards.py") && !step.args.includes("--list"))) {
   console.error("✗ 找不到 python（试过 python3 / python），无法跑护栏非空转验证。");
   console.error("  verify-guards.py 是本项目的既有护栏工具，Windows 上一直在用 ——");
   console.error("  请装 python3，或明确用 `npm run verify:full -- --no-guards` 跳过（会在输出里留痕）。");

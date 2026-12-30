@@ -222,7 +222,95 @@ export interface MessageRecord {
  * **独立于消息存储**：`content` 是收藏当时的快照，图片/文件的 `content.path` 已指向
  * 收藏副本（不是原消息所在的下载目录）—— 所以删会话、清缓存之后这条收藏仍然打得开。
  */
+/** 个人记录来源：聊天收藏 / 发给自己 / 独立笔记。 */
+export type FavoriteOrigin = "favorite" | "self" | "note";
+
+/** 一条个人记录的编辑稿（`personal_records` 表；`revision` 是跨窗口乐观锁）。 */
+export interface FavoriteEdit {
+  title: string;
+  body: string;
+  revision: number;
+  editedAt: number;
+}
+
+/**
+ * 个人记录分页游标（keyset，`(sortTs, id)`）。
+ *
+ * 排序键 `sortTs` = 有编辑稿时 `editedAt`，否则 `favoritedAt`；同值用 `id` 降序破平局。
+ * 前端只原样回传给 `list_favorites_page`，不要自行拼装 offset。
+ */
+export interface FavoritePageCursor {
+  sortTs: number;
+  id: string;
+}
+
+/** 个人记录分类（与前端 `RecordTab` 同值）。 */
+export type FavoritePageOrigin = "all" | "favorites" | "notes" | "self";
+/** 个人记录类型筛选（与 `FavoritePanel` 的 `FilterKey` 同值）。 */
+export type FavoritePageKind = "all" | "text" | "image" | "file" | "card";
+
+/** `list_favorites_page` 的入参。省略项均按「全部 / 无搜索 / 首页」处理。 */
+export interface FavoritePageRequest {
+  keyword?: string;
+  origin?: FavoritePageOrigin;
+  kind?: FavoritePageKind;
+  cursor?: FavoritePageCursor | null;
+  limit?: number;
+}
+
+/** `list_favorites_page` 的回包：当前页 + 下一页游标 + 总数/人工收藏额度。 */
+export interface FavoritePageResponse {
+  /** 当前页记录（服务端已排序、已带 `edit`、已按当前页 stat `available`）。 */
+  items: FavoriteEntry[];
+  /** 下一页游标；`hasMore=false` 时为 `null`。 */
+  nextCursor: FavoritePageCursor | null;
+  hasMore: boolean;
+  /** 当前分类/类型/搜索条件下的总条数。 */
+  total: number;
+  /** 聊天收藏总数（不含自聊自动收录与笔记），用于人工收藏额度。 */
+  manualCount: number;
+}
+
+/** 单会话本机历史清理的确认范围与预计释放（`preview_history_cleanup`）。 */
+export interface HistoryCleanupPreview {
+  throughId: number;
+  boundary: number;
+  count: number;
+  attachments: number;
+  reclaimableBytes: number;
+  retainedAttachments: number;
+  retainedReasons: string[];
+}
+
+/** 清理实际结果（`clear_local_history`）：删除消息数、实际释放字节、仍待回收的附件数。 */
+export interface HistoryCleanupResult {
+  removed: number;
+  freedBytes: number;
+  pendingAttachments: number;
+}
+
+/** 重试附件回收的结果（`retry_file_reclaim`）。 */
+export interface FileReclaimResult {
+  freedBytes: number;
+  pendingAttachments: number;
+}
+
+/** 自聊历史补录进度（`self_record_import_status`）。 */
+export interface SelfRecordImportStatus {
+  running: boolean;
+  pending: number;
+  failed: number;
+}
+
 export interface FavoriteEntry {
+  /**
+   * 独立归属：聊天收藏 / 发给自己 / 笔记。
+   * 自聊消息被主动收藏后仍是 `self`，只把 `favorited` 打开 —— 「全部」里只出现一次。
+   */
+  origin: FavoriteOrigin;
+  /** 是否进入「收藏」分类。取消自聊收藏只清这一位，不删记录。 */
+  favorited: boolean;
+  edit?: FavoriteEdit;
   id: string;
   msg_id: string;
   conv_id: string;
@@ -999,6 +1087,38 @@ export interface RelayProbe {
   tried: string;
   /** 技术细节。**不含口令**。 */
   detail: string;
+}
+
+/**
+ * 单个好友的公网中转诊断阶段（后端 `get_relay_statuses`）。
+ *
+ * `stage` 是稳定机器串；`waitingPeer` 只表示最近一次等待窗口没收到对端接入，
+ * 不推断对方是否开启中转。`directPath` = LAN/Routed 已连通，中转按设计不拨。
+ */
+export interface RelayFriendStatus {
+  peerId: string;
+  stage:
+    | "connecting"
+    | "paired"
+    | "securing"
+    | "connected"
+    | "reconnecting"
+    | "waiting_peer"
+    | "server_rejected"
+    | "unreachable"
+    | "identity_failed"
+    | "session_failed"
+    | "failed"
+    | "idle"
+    | "disabled"
+    | "unconfigured"
+    | "direct_path"
+    | string;
+  detail: string;
+  attempts: number;
+  lastSuccessAt: number | null;
+  actualPath: string | null;
+  relayConnected: boolean;
 }
 
 /** 缓存目录占用与策略 */

@@ -6,15 +6,17 @@ import type { IconName } from "@/components/ui/iconRegistry";
  * 这里不再自绘 path，也不另起一套图标名 —— 名字必须是 `iconRegistry` 里已有的
  * kebab 键，`NavIcon.vue` 与所有普通图标走同一个 `Icon.vue` 出口。
  *
- * 画板对应：会话 = 气泡、通讯录 = 双人、收藏 = 书签（不是星标）、链接 = 链环。
+ * 画板对应（Gosslan.md 03）：会话 = 气泡、通讯录 = 双人、
+ * 个人记录 = 带笔迹的记事本（notebook-pen）、外部链接 = 带地址栏的浏览器窗口（app-window）。
+ * 两者与旧的 bookmark / link2 明确区分，不靠颜色也能认出两个入口。
  */
 export type NavIconName = "chats" | "contacts" | "favorites" | "links";
 
 export const NAV_ICONS: Record<NavIconName, IconName> = {
   chats: "message-circle",
   contacts: "users-round",
-  favorites: "bookmark",
-  links: "link2",
+  favorites: "notebook-pen",
+  links: "app-window",
 };
 
 /**

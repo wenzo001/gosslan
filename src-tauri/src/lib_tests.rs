@@ -58,6 +58,7 @@ mod tests {
             include_str!("commands/helpers.rs"),
             "\n",
             include_str!("commands/favorites.rs"),
+            include_str!("commands/history_cleanup.rs"),
             "\n",
             include_str!("commands/stickers.rs"),
             "\n",

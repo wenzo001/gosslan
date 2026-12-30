@@ -71,7 +71,7 @@ test("读屏文案中英同步", () => {
     assert.match(src, /"chat\.messagesRegion":\s*"[^"]+"/, "缺少 chat.messagesRegion 文案");
   }
   // 反例：只留一边，扫描必须能发现（真实门禁由 i18n 对称性检查兜底）。
-  const broken = en.replace(/"chat\.messagesRegion":\s*"[^"]+",\n/, "");
+  const broken = en.replace(/"chat\.messagesRegion":\s*"[^"]+",\r?\n/, "");
   assert.notEqual(broken, en);
   assert.ok(!/"chat\.messagesRegion"/.test(broken));
 });

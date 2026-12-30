@@ -470,7 +470,408 @@ mod files_gate_tests {
         assert!(head.contains(".await"), "必须等 blocking 任务（返回值语义不变）");
     }
 
-    /// P0 #2 回归：三条「对端可控路径」出口必须**共用同一份**判据。
+    #[test]
+    fn save_as_preserves_original_name_across_staging_and_existing_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let original = "报价.v2.xlsx";
+        let managed = root.path().join(staged_copy_name(Path::new(original)));
+        std::fs::write(&managed, b"new bytes").unwrap();
+        let display = resolve_display_name_from(None, Some(original), managed.to_str().unwrap(), &managed);
+        assert_eq!(display, original);
+        let destination = root.path().join(display);
+        std::fs::write(&destination, b"first").unwrap();
+        let first_copy = root.path().join("报价.v2 (1).xlsx");
+        std::fs::write(&first_copy, b"second").unwrap();
+        super::copy_file_unique(&managed, &destination).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+        assert_eq!(std::fs::read(&first_copy).unwrap(), b"second");
+        assert_eq!(std::fs::read(root.path().join("报价.v2 (2).xlsx")).unwrap(), b"new bytes");
+        assert_eq!(std::fs::read(&managed).unwrap(), b"new bytes");
+    }
+
+    #[test]
+    fn save_as_concurrent_extensionless_files_keep_both_payloads_and_no_failed_placeholder() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("README");
+        let missing = root.path().join("absent");
+        assert!(super::copy_file_unique(&missing, &destination).is_err());
+        assert!(!destination.exists());
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for name in ["input-a", "input-b"] {
+                let source = root.path().join(name);
+                std::fs::write(&source, name).unwrap();
+                let (start, dest) = (&barrier, &destination);
+                scope.spawn(move || {
+                    start.wait();
+                    super::copy_file_unique(&source, dest).unwrap();
+                });
+            }
+        });
+        let mut payloads = [
+            std::fs::read_to_string(&destination).unwrap(),
+            std::fs::read_to_string(root.path().join("README (1)")).unwrap(),
+        ];
+        payloads.sort();
+        assert_eq!(payloads, ["input-a", "input-b"]);
+    }
+
+    /// 中文 / 多点 / 无后缀 / 已有 (1)：编号插在最后一个扩展名之前，旧文件字节一律不动。
+    /// 反例自证：如果实现退回 `std::fs::copy`（覆盖同名），第一条字节比较就会红。
+    #[test]
+    fn copy_file_unique_numbers_before_extension_and_never_overwrites() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.bin");
+        std::fs::write(&source, b"payload").unwrap();
+
+        let multi = root.path().join("报价.v2.xlsx");
+        std::fs::write(&multi, b"first").unwrap();
+        std::fs::write(root.path().join("报价.v2 (1).xlsx"), b"second").unwrap();
+        let written = super::copy_file_unique(&source, &multi).unwrap();
+        assert_eq!(written, root.path().join("报价.v2 (2).xlsx"));
+        assert_eq!(std::fs::read(&multi).unwrap(), b"first");
+        assert_eq!(std::fs::read(root.path().join("报价.v2 (1).xlsx")).unwrap(), b"second");
+        assert_eq!(std::fs::read(root.path().join("报价.v2 (2).xlsx")).unwrap(), b"payload");
+
+        let readme = root.path().join("README");
+        std::fs::write(&readme, b"old-readme").unwrap();
+        std::fs::write(root.path().join("README (1)"), b"old-readme-1").unwrap();
+        let written = super::copy_file_unique(&source, &readme).unwrap();
+        assert_eq!(written, root.path().join("README (2)"), "无后缀文件编号跟在整名后");
+        assert_eq!(std::fs::read(&readme).unwrap(), b"old-readme");
+
+        let fresh = root.path().join("报告 终稿.PDF");
+        let written = super::copy_file_unique(&source, &fresh).unwrap();
+        assert_eq!(written, fresh, "无重名时必须保留用户/展示的原始名字");
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"payload");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 失败清理：缺源 / 目录源 / 缺父目录 / 目的地是文件夹 ⇒ 都不产生空文件、半截文件或暂存垃圾；
+    /// 目录目的地也不许在隔壁造一个同名副本。
+    #[test]
+    fn copy_file_unique_failure_leaves_no_empty_or_partial_file_and_no_temp() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.bin");
+        std::fs::write(&source, b"payload").unwrap();
+
+        let missing = root.path().join("nope.bin");
+        assert!(super::copy_file_unique(&missing, &root.path().join("out.bin")).is_err());
+        assert!(!root.path().join("out.bin").exists(), "源不存在时许诺的空文件都不该出现");
+
+        assert!(super::copy_file_unique(root.path(), &root.path().join("dir-src.bin")).is_err());
+        assert!(!root.path().join("dir-src.bin").exists(), "目录不能被另存成文件");
+
+        let nowhere = root.path().join("no-such-dir").join("out.bin");
+        assert!(super::copy_file_unique(&source, &nowhere).is_err());
+        assert!(!root.path().join("no-such-dir").exists(), "不能为另存悄悄创建用户没选的目录");
+
+        let folder = root.path().join("a-folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(
+            super::copy_file_unique(&source, &folder).is_err(),
+            "目的地是文件夹必须报错，而不是把文件夹当重名文件继续编号"
+        );
+        assert!(!root.path().join("a-folder (1)").exists(), "不许在文件夹旁边造同名副本");
+
+        let names: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with(".gosslan-save-")),
+            "失败后不许留下暂存文件：{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 图片另存（字节通道）也必须排他编号、保留旧文件、取消/空目的地不产生文件。
+    #[test]
+    fn image_save_data_uses_exclusive_numbering_and_never_overwrites() {
+        use base64::Engine as _;
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("图片.png");
+        std::fs::write(&destination, b"old").unwrap();
+        std::fs::write(root.path().join("图片 (1).png"), b"old-1").unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"new-image-bytes");
+        super::save_data_file_blocking(b64, destination.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+        assert_eq!(std::fs::read(root.path().join("图片 (1).png")).unwrap(), b"old-1");
+        assert_eq!(
+            std::fs::read(root.path().join("图片 (2).png")).unwrap(),
+            b"new-image-bytes"
+        );
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"abc");
+        assert!(
+            super::save_data_file_blocking(b64.clone(), String::new()).is_err(),
+            "空目的地（对话框取消/异常）必须报错且不落盘"
+        );
+        assert!(
+            super::save_data_file_blocking(
+                b64,
+                root.path().join("missing").join("x.png").to_string_lossy().into_owned()
+            )
+            .is_err()
+        );
+        assert!(!root.path().join("missing").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Windows 非法字符 / 保留设备名按平台规则改写，扩展名保留；Linux/macOS 不误改用户名字。
+    #[test]
+    fn save_destination_rewrites_platform_illegal_chars_and_keeps_extension() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.bin");
+        std::fs::write(&source, b"x").unwrap();
+        let written = super::copy_file_unique(&source, &root.path().join("报告:终稿?.xlsx")).unwrap();
+        let expected = if cfg!(windows) {
+            "报告_终稿_.xlsx"
+        } else {
+            "报告:终稿?.xlsx"
+        };
+        assert_eq!(written.file_name().unwrap().to_str().unwrap(), expected);
+        let reserved = super::copy_file_unique(&source, &root.path().join("CON.xlsx")).unwrap();
+        let expected = if cfg!(windows) { "_CON.xlsx" } else { "CON.xlsx" };
+        assert_eq!(reserved.file_name().unwrap().to_str().unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn set_mtime(path: &Path, when: std::time::SystemTime) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(when).unwrap();
+    }
+
+    /// 打开副本：展示名命名、重名编号、与源文件是独立 inode（改副本不改源/不改兄弟副本）、
+    /// 过期与超总量清理、本次 keep 永不删、UUID 内部名换成中性名。
+    #[test]
+    fn open_copies_are_independent_named_and_pruned() {
+        let root = tempfile::tempdir().unwrap();
+        let uuid = uuid::Uuid::new_v4();
+        let source = root.path().join(format!("file-{uuid}.xlsx"));
+        std::fs::write(&source, b"original bytes").unwrap();
+        let view = root.path().join("open-copies");
+
+        let first = super::write_view_copy(&source, &view, "报价.v2.xlsx").unwrap();
+        assert_eq!(first.file_name().unwrap().to_str().unwrap(), "报价.v2.xlsx");
+        let second = super::write_view_copy(&source, &view, "报价.v2.xlsx").unwrap();
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            "报价.v2 (1).xlsx",
+            "同一文件开两次不能互相顶掉"
+        );
+        // 外部编辑器改打开副本：源文件与另一份副本的字节都不受影响。
+        std::fs::write(&first, b"edited by external editor").unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"original bytes");
+        assert_eq!(std::fs::read(&second).unwrap(), b"original bytes");
+
+        assert_eq!(
+            super::choose_open_copy_name(Some("报价.v2.xlsx"), &source),
+            "报价.v2.xlsx",
+            "可信展示名优先"
+        );
+        assert_eq!(
+            super::choose_open_copy_name(None, &source),
+            "unnamed.xlsx",
+            "没有元数据时 UUID 内部名不能给外部编辑器看，给中性名+扩展名"
+        );
+        assert_eq!(
+            super::choose_open_copy_name(Some(&format!("file-{uuid}.xlsx")), &source),
+            "unnamed.xlsx",
+            "元数据本身是内部 UUID 名时同样降级为中性名"
+        );
+        let received = root.path().join("季度周报.PDF");
+        assert_eq!(
+            super::choose_open_copy_name(None, &received),
+            "季度周报.PDF",
+            "非内部名的源 basename 原样保留"
+        );
+
+        // 清理：过期删除；未过期/keep/子目录保留。
+        let old = view.join("old.bin");
+        let recent = view.join("recent.bin");
+        let keep = view.join("keep.bin");
+        let subdir = view.join("not-a-file");
+        std::fs::write(&old, vec![1u8; 100]).unwrap();
+        std::fs::write(&recent, vec![2u8; 50]).unwrap();
+        std::fs::write(&keep, vec![3u8; 50]).unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+        let now = std::time::SystemTime::now();
+        set_mtime(&old, now - std::time::Duration::from_secs(10 * 24 * 60 * 60));
+        set_mtime(&recent, now - std::time::Duration::from_secs(60));
+        set_mtime(&keep, now);
+        super::prune_open_copies_with(
+            &view,
+            &keep,
+            std::time::Duration::from_secs(7 * 24 * 60 * 60),
+            200,
+        );
+        assert!(!old.exists(), "超过 7 天的打开副本必须回收");
+        assert!(
+            recent.exists() && keep.exists() && subdir.exists(),
+            "未过期副本、本次 keep、子目录都不许删"
+        );
+
+        // 超总量：从旧到新删，keep 即使本身超过预算也绝不删。
+        let a = view.join("a.bin");
+        let b = view.join("b.bin");
+        std::fs::write(&a, vec![4u8; 100]).unwrap();
+        std::fs::write(&b, vec![5u8; 100]).unwrap();
+        set_mtime(&a, now - std::time::Duration::from_secs(120));
+        set_mtime(&b, now - std::time::Duration::from_secs(60));
+        super::prune_open_copies_with(
+            &view,
+            &keep,
+            std::time::Duration::from_secs(7 * 24 * 60 * 60),
+            100,
+        );
+        assert!(!a.exists() && !b.exists(), "超总量时必须先从旧副本回收");
+        assert!(keep.exists(), "本次刚打开的 keep 永不删");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 展示名收口：转发旧消息缺 `content.name` 或历史元数据本身是内部 UUID 名时，
+    /// 不能把 `file-<uuid>.xlsx` / 收藏副本 `<uuid>.pdf` 拿上屏；给带后缀的中性名。
+    #[test]
+    fn display_names_never_fall_back_to_internal_storage_uuids() {
+        let uuid = uuid::Uuid::new_v4();
+        let sent = format!("/app/sent/file-{uuid}.xlsx");
+        let favorite = format!("/app/favorites/{uuid}.pdf");
+        assert_eq!(
+            resolve_display_name_from(None, None, &sent, Path::new("x.xlsx")),
+            "unnamed.xlsx"
+        );
+        assert_eq!(
+            resolve_display_name_from(None, None, &favorite, Path::new("x.pdf")),
+            "unnamed.pdf",
+            "收藏副本的裸 UUID 名不是展示名"
+        );
+        assert_eq!(
+            resolve_display_name_from(
+                None,
+                Some(&format!("file-{uuid}.xlsx")),
+                &sent,
+                Path::new("x.xlsx")
+            ),
+            "unnamed.xlsx",
+            "历史元数据若就是内部副本名，同样不能上屏"
+        );
+        assert_eq!(
+            resolve_display_name_from(None, Some("报价.v2.xlsx"), &sent, Path::new("x.xlsx")),
+            "报价.v2.xlsx"
+        );
+        assert_eq!(
+            resolve_display_name_from(Some("季度周报.pdf"), None, &favorite, Path::new("x.pdf")),
+            "季度周报.pdf"
+        );
+        assert_eq!(
+            resolve_display_name_from(None, None, "/tmp/季度周报", Path::new("x.pdf")),
+            "季度周报.pdf",
+            "缺名时按实际文件补已知后缀"
+        );
+        assert_eq!(
+            resolve_display_name_from(None, None, "/tmp/截图 2026.PNG", Path::new("x.png")),
+            "截图 2026.PNG"
+        );
+        // 同一份内容以两个名字转发时，各自保留各自的展示名（与物理路径无关）。
+        assert_eq!(
+            resolve_display_name_from(Some("第一版.docx"), None, "/app/sent/file-shared.docx", Path::new("x.docx")),
+            "第一版.docx"
+        );
+        assert_eq!(
+            resolve_display_name_from(Some("第二版.docx"), None, "/app/sent/file-shared.docx", Path::new("x.docx")),
+            "第二版.docx"
+        );
+        assert!(super::is_internal_copy_name(&format!("file-{uuid}.png")));
+        assert!(super::is_opaque_storage_name(&format!("{uuid}.bin")));
+        assert!(!super::is_opaque_storage_name("报价.v2.xlsx"));
+    }
+
+    /// 接线判据 + 反例自证：三条另存出口 + staging 都走同一个排他写入口（不许回到覆盖写/直拷），
+    /// 打开/剪贴板都先做独立副本，图片另存也过同一份归属判据。
+    #[test]
+    fn every_save_as_and_open_path_uses_the_one_exclusive_writer() {
+        let helpers = include_str!("helpers.rs");
+        let copy = body_of(helpers, "pub async fn copy_file(");
+        assert!(
+            copy.contains("copy_file_unique(") && copy.contains("ownerless_copy_source_allowed("),
+            "copy_file 必须走排他另存，且无 msg_id 时也要有来源白名单"
+        );
+        let media = body_of(helpers, "pub async fn save_media_as(");
+        assert!(
+            media.contains("copy_file_unique("),
+            "图片另存（后端直拷）必须走 copy_file_unique"
+        );
+        assert!(
+            media.contains("owned_payload_rejection("),
+            "图片另存给了 msg_id 也必须回绑消息台账，不能绕开归属校验"
+        );
+        let data = body_of(helpers, "fn save_data_file_blocking(");
+        assert!(
+            data.contains("write_new_unique("),
+            "base64 图片另存必须走同一个排他写入口"
+        );
+        assert!(
+            !data.contains("std::fs::write("),
+            "图片另存退回 std::fs::write 就是覆盖同名/留半截文件"
+        );
+        assert!(
+            !helpers.contains("std::fs::copy(&src, &dst)"),
+            "旧的裸 std::fs::copy 另存写法不许回流"
+        );
+        let clipboard = body_of(helpers, "pub async fn copy_file_to_clipboard(");
+        assert!(
+            clipboard.contains("clipboard_view_path("),
+            "剪贴板必须先把共享托管文件换成独立副本再交给外部程序"
+        );
+
+        let files = include_str!("files.rs");
+        let stage = body_of(files, "async fn stage_outgoing_file(");
+        assert!(
+            stage.contains("copy_file_unique(") && !stage.contains("std::fs::copy("),
+            "发送前 staging 副本也要排他完整写入（失败不留半截/空文件）"
+        );
+        let open = body_of(files, "fn open_file_native_blocking(");
+        assert!(
+            open.contains("open_private_copy("),
+            "打开外部编辑器前必须对 sent/favorites 共享文件做独立副本"
+        );
+        let copy_at = open.find("open_private_copy(").unwrap();
+        let open_at = open.find("open_path_native(").unwrap();
+        assert!(
+            copy_at < open_at,
+            "独立副本必须排在 open_path_native 之前（顺序反了还是把共享 inode 交给外部）"
+        );
+        let helper = body_of(files, "fn open_private_copy(");
+        assert!(
+            helper.contains("s.sent_dir.clone()")
+                && helper.contains("s.favorites_dir.clone()")
+                && helper.contains("downloads_dir")
+                && helper.contains("RECEIVE_HISTORY_KEY")
+                && helper.contains("cache_dir.join(\"open-copies\")")
+                && helper.contains("write_view_copy("),
+            "共享范围必须覆盖 sent/favorites/当前与历史接收目录（接收落盘也会被硬链接）→ cache/open-copies"
+        );
+        let view = body_of(files, "fn write_view_copy(");
+        assert!(
+            view.contains("copy_file_unique(") && view.contains("prune_open_copies("),
+            "打开副本要排他创建并做清理"
+        );
+
+        // 反例自证：把另存 helper 换回裸写/裸拷，上面用来判它的形状必须不成立。
+        let legacy_data = data.replacen("write_new_unique(", "std::fs::write(", 1);
+        assert!(
+            legacy_data.contains("std::fs::write(") && !legacy_data.contains("write_new_unique("),
+            "正控失效：换掉调用后旧判据仍匹配"
+        );
+        let legacy_open = open.replacen("open_private_copy(", "open_private_copy_DISABLED(", 1);
+        assert!(
+            !legacy_open.contains("open_private_copy("),
+            "正控失效：换掉独立副本调用后判据仍匹配"
+        );
+    }
+
+    /// P0 #2 回归：「对端可控路径」出口必须**共用同一份**判据。
     ///
     /// 2026-10-27 复核暴露的形状正是"判据存在、但只在一条链上"：`open_file_native` 有
     /// 台账回绑，`copy_file`（另存为）与 `send_file_auto` / `send_group_file`（转发）
@@ -488,8 +889,8 @@ mod files_gate_tests {
             include_str!("helpers.rs")
                 .matches("owned_payload_rejection(")
                 .count(),
-            1,
-            "helpers.rs：另存为（copy_file）"
+            2,
+            "helpers.rs：另存文件（copy_file）+ 另存图片（save_media_as）"
         );
         assert_eq!(
             include_str!("group_announcements.rs")
@@ -882,6 +1283,14 @@ mod files_gate_tests {
         assert!(
             send.contains("persist_self_file(s, staged,"),
             "自聊文件必须走本地落库出口，不许再拒绝"
+        );
+        assert!(
+            send.contains("archive_self_favorite(s, &id).await"),
+            "自聊文件落库后必须自动登记个人记录（不进「收藏」分类）"
+        );
+        assert!(
+            !send.contains("add_favorite("),
+            "自聊自动登记不得走手工收藏入口 add_favorite"
         );
         let body = body_of(files, "fn persist_self_file(");
         assert!(

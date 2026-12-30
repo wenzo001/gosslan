@@ -19,10 +19,48 @@
 /// · 未读计数：只做"不超过剩余条数"的收敛（本地没有单聊已读水位，精确重算无从谈起，
 ///   但至少不会出现"删光了还挂着 5 条未读"）。
 ///
-/// 媒体文件**不删**（磁盘清理由存储策略负责）；收藏**不受影响**（那是独立副本，
-/// 见 `favorites` 表的设计说明）；已读水位（`pending_reads` / `group_reads`）也不动 ——
-/// 它们是"读到哪个时间点"，不指向具体消息。
+/// 媒体副本不在这个事务里删：消息删除触发器只把受管副本标为 `retired`，命令层随后
+/// `collect_retired_files` 按收藏/共享/在途引用复查后再回收（收藏是独立副本，不受影响）。
+/// 已读水位（`pending_reads` / `group_reads`）不动 —— 它们是"读到哪个时间点"，不指向具体消息。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteMode {
+    /// 用户显式删除消息：取消尚未完成的文件传输（这是用户明确要停掉这一单）。
+    User,
+    /// 清空聊天记录：历史可以删，**正在传输的文件不能被取消**；在途单保留队列/台账与
+    /// 受管资源，等传输真正终态后再由回收器复核。群文件资产不随清空聊天消失。
+    HistoryCleanup,
+}
+
+fn file_transfer_still_active(conn: &Connection, transfer_id: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM file_outbox WHERE transfer_id=?1)
+             OR EXISTS(
+                  SELECT 1 FROM file_transfers
+                   WHERE id=?1 AND status NOT IN ('done','cancelled','failed')
+                )",
+        params![transfer_id],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(true)
+}
+
 pub fn delete_messages(conn: &Connection, msg_ids: &[String]) -> Result<usize> {
+    delete_messages_with_mode(conn, msg_ids, DeleteMode::User)
+}
+
+/// 清空历史专用：在途文件保留 outbox/file_transfers，群文件资产整条保留。
+pub fn delete_messages_preserving_inflight(
+    conn: &Connection,
+    msg_ids: &[String],
+) -> Result<usize> {
+    delete_messages_with_mode(conn, msg_ids, DeleteMode::HistoryCleanup)
+}
+
+pub fn delete_messages_with_mode(
+    conn: &Connection,
+    msg_ids: &[String],
+    mode: DeleteMode,
+) -> Result<usize> {
     if msg_ids.is_empty() {
         return Ok(0);
     }
@@ -67,6 +105,12 @@ pub fn delete_messages(conn: &Connection, msg_ids: &[String]) -> Result<usize> {
     // 既有的"整单取消"（成员行 + 聚合行同事务）。
     for msg_id in msg_ids {
         if let Some(tid) = msg_id.strip_prefix("file-") {
+            if mode == DeleteMode::HistoryCleanup && file_transfer_still_active(&tx, tid) {
+                // P0-02：清空历史不是“取消文件传输”。保留 outbox 与 transfer 台账，
+                // 让发送/接收继续跑完；删消息触发器只会把受管副本标 retired，后续回收
+                // 会因 file_outbox/活动 transfer 引用而保留它，直到传输终态。
+                continue;
+            }
             tx.execute(
                 "DELETE FROM file_outbox WHERE transfer_id = ?1",
                 params![tid],
@@ -77,11 +121,17 @@ pub fn delete_messages(conn: &Connection, msg_ids: &[String]) -> Result<usize> {
                 params![tid],
             )?;
         } else if let Some(tid) = msg_id.strip_prefix("gfile-") {
+            if mode == DeleteMode::HistoryCleanup {
+                // 群文件是群资产，不在「清空聊天记录」的删除范围内（见 Gosslan 05）；
+                // 尤其不能取消正在进行的群文件传输。
+                continue;
+            }
             cancel_group_file_recipients(&tx, tid)?;
             mark_group_file_cancelled(&tx, tid)?;
         }
     }
 
+    tx.execute(&format!("DELETE FROM message_render WHERE msg_id IN ({ph})"), params_from_iter(msg_ids.iter()))?;
     for conv_id in &convs {
         refresh_conversation_summary(&tx, conv_id)?;
     }

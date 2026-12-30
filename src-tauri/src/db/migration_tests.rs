@@ -872,9 +872,12 @@ fn hot_tables_carry_exactly_the_intended_indexes() {
     //       （判据：`hot_queries_use_their_indexes`）。
     for (table, want) in [
         ("group_recalled_messages", 1),
-        ("file_transfers", 2),
-        ("content_transfers", 2),
-        ("file_outbox", 2),
+        // P1-09：清理引用检查新增 path 索引。file_transfers 是只增历史表，多这一条
+        // 会随历史行数增长；换来回收/预览不再逐附件扫 5 万条消息，写放大约为
+        // "每次传输完成/进度更新多维护一棵 path B 树"，由回收安全性收益抵消。
+        ("file_transfers", 3),
+        ("content_transfers", 3),
+        ("file_outbox", 3),
         ("outbox", 2),
         // `messages` 的五条：conv_seq / conv_kind / conv（历史）+ local_id 唯一索引
         // （DB v13→v14：列表 key 的持久本地身份；重复 key 会让两行互相覆盖测量/DOM）
@@ -882,7 +885,9 @@ fn hot_tables_carry_exactly_the_intended_indexes() {
         // 第五条的写放大回答：**部分索引**只收 sending 那一小撮（正常态个位数到几十行），
         // 终态行根本不进这棵 B 树 ⇒ 与"同时在途条数"成正比、不随历史增长；
         // 换来 `runtime_counts` 从"持锁全表扫 10 万行"变成索引范围扫。
-        ("messages", 5),
+        // 第六个 `idx_messages_media_path` 是清理引用检查的表达式索引：按附件逐一
+        // 扫 5 万条消息（1.2s/项）→ 命中索引；写放大与消息到达率同级（人手级）。
+        ("messages", 6),
         // `group_outbox` 的四个：`peer_id` / `group_id` / `created_at` 三条老索引 +
         // `idx_group_outbox_pending(created_at) WHERE status='pending'`（2026-10-25 台账索引）。
         // 后者是**部分索引**：墓碑（delivered/cancelled/failed）根本不进这棵 B 树 ⇒
@@ -1221,8 +1226,8 @@ fn every_early_migration_column_check_goes_through_ensure_column() {
     let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
     assert_eq!(
         prod.matches("ensure_column(").count(),
-        10,
-        "一处定义 + 九处调用（v1→v2 / v2→v3 / v3→v4 / v4→v5 / v15→v16 / v17→v18 三列 / v18→v19）"
+        12,
+        "一处定义 + 十一处调用（v1→v2 / v2→v3 / v3→v4 / v4→v5 / v15→v16 / v17→v18 三列 / v18→v19 / v20→v21 两列）"
     );
     for bad in [
         "skip {col}",

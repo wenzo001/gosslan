@@ -8,6 +8,7 @@ import {
   MAX_BOT_NAME_CHARS,
   MAX_GROUP_NAME_CHARS,
   MAX_LIST_FILTER_KEYWORD_CHARS,
+  RECORD_TITLE_LIMIT,
   MAX_NICKNAME_CHARS,
   MAX_SEARCH_KEYWORD_CHARS,
 } from "./validation.ts";
@@ -62,6 +63,7 @@ test("前端长度常量与 Rust 侧主人数值相等（八条，现读两边�
       "src/protocol.rs",
       "TODO_CUSTOM_CATEGORY_MAX_LEN",
     ],
+    ["RECORD_TITLE_LIMIT", RECORD_TITLE_LIMIT, "src/commands/favorites.rs", "RECORD_TITLE_LIMIT"],
     ["MAX_LINK_NAME_CHARS", MAX_LINK_NAME_CHARS, "src/commands/external_links.rs", "MAX_LINK_NAME_CHARS"],
   ];
   for (const [tsName, tsValue, rsFile, rsName] of pairs) {
@@ -117,6 +119,7 @@ test("生产模板里不许再有手抄的 maxlength 数字（分母现扫，白
     // 由 `utils/todos::normalizeTodoTags` 与命令层校验共同兑现。
     "TODO_TAG_MAX_LEN",
     "MAX_LINK_NAME_CHARS",
+    "RECORD_TITLE_LIMIT",
   ]);
   const unknown = [...new Set(bound)].filter((n) => !allowed.has(n));
   assert.deepEqual(unknown, [], `绑到了不在对账表里的名字：${unknown.join(", ")}`);

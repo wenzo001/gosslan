@@ -315,6 +315,116 @@ pub async fn probe_relay_server(
     }
 }
 
+/// 一个好友的公网中转诊断行（只读、可公开：**不含口令、服务器地址或协商密钥**）。
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayFriendStatus {
+    pub peer_id: String,
+    /// `connecting` / `paired` / `securing` / `connected` / `reconnecting` /
+    /// `waiting_peer` / `server_rejected` / `unreachable` / `identity_failed` /
+    /// `session_failed` / `failed` / `idle` / `disabled` / `unconfigured` /
+    /// `direct_path`。
+    pub stage: String,
+    /// 人可读补充（来自本机观测的错误说明；绝不含口令/消息正文）。
+    pub detail: String,
+    pub attempts: u32,
+    pub last_success_at: Option<i64>,
+    /// 本机到该好友当前实际会用的路径（`lan` / `routed` / `relay` / `bluetooth`）。
+    /// `None` = 当前没有直连链路（可能有其他设备间接可达，但后端不据此臆测）。
+    pub actual_path: Option<String>,
+    /// 当前是否真的有到该好友的公网中转链路（按 `PathKind::Relay` 判）。
+    pub relay_connected: bool,
+}
+
+/// 读取所有已绑定 Ed25519 好友的公网中转状态。
+///
+/// 只返回**本机观测到的事实**：`waiting_peer` 仅表示最近一次尝试的等待窗口没
+/// 收到对端接入，不推断对端是否开启中转；`direct_path` 表示 LAN/Routed 已连通
+/// （中转在这类好友上按设计不拨）。不含口令、私钥、会话密钥、消息正文或服务器地址。
+#[tauri::command(async)]
+pub async fn get_relay_statuses(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<RelayFriendStatus>, String> {
+    let s = state.inner().clone();
+    let (enabled, runtime_present, identities) = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = db::get_config_bool(&dbc, RELAY_ENABLED_KEY, false);
+        let identities = db::list_bound_friend_identities(&dbc)
+            .map_err(|e| format!("读取已绑定好友失败：{e}"))?;
+        let runtime = if enabled {
+            load_relay_runtime_observed(&dbc, &s.logger)
+        } else {
+            None
+        };
+        (enabled, runtime.is_some(), identities)
+    };
+    let links: std::collections::HashMap<String, Vec<crate::mesh::PathKind>> = {
+        let guard = s.links.lock().await;
+        guard
+            .iter()
+            .map(|(id, list)| {
+                (
+                    id.clone(),
+                    list.iter().map(|l| l.path_kind).collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    };
+    let stored = s
+        .relay_peer_states
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let now = db::now_ms();
+    let mut out = Vec::with_capacity(identities.len());
+    for (peer_id, _) in identities {
+        let kinds = links.get(&peer_id).cloned().unwrap_or_default();
+        let actual = crate::state::best_link_kind(&kinds);
+        let relay_connected = kinds.contains(&crate::mesh::PathKind::Relay);
+        let saved = stored.get(&peer_id).cloned().unwrap_or_default();
+        let mut stage = if !enabled {
+            "disabled".to_string()
+        } else if !runtime_present {
+            "unconfigured".to_string()
+        } else if relay_connected {
+            "connected".to_string()
+        } else if matches!(
+            actual,
+            Some(crate::mesh::PathKind::Lan) | Some(crate::mesh::PathKind::Routed)
+        ) {
+            "direct_path".to_string()
+        } else if saved.stage.is_empty() {
+            "idle".to_string()
+        } else if saved.stage == "connected" {
+            "reconnecting".to_string()
+        } else if matches!(saved.stage.as_str(), "connecting" | "paired" | "securing")
+            && now.saturating_sub(saved.updated_at) > 60_000
+        {
+            // 上次尝试的中间态已过期（进程休眠/任务被取消/刚恢复）⇒ 不把旧中间态
+            // 当成仍在进行，退回 idle，下一轮会重新观测。
+            "idle".to_string()
+        } else {
+            saved.stage.clone()
+        };
+        if !enabled {
+            stage = "disabled".to_string();
+        } else if !runtime_present && !relay_connected {
+            stage = "unconfigured".to_string();
+        }
+        out.push(RelayFriendStatus {
+            peer_id,
+            stage,
+            detail: if relay_connected { String::new() } else { saved.detail },
+            attempts: saved.attempts,
+            last_success_at: saved.last_success_at,
+            actual_path: actual.map(|k| k.as_str().to_string()),
+            relay_connected,
+        });
+    }
+    out.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+    Ok(out)
+}
+
 /// 保存前先真拨一次，告诉用户是哪一类失败（要求 2 的三档）。
 ///
 /// 它**不改任何配置**：判"这地址能不能用"是瞬时事，写库由 `save_relay_config` 负责。
@@ -453,6 +563,9 @@ pub async fn save_relay_config(
     // 重读一次库，运行时改配置免重启即生效；而事件会让另一个窗口去做一次全量重拉，
     // 换来的只是"界面上那一行早出现 10 秒"。
     let _ = window;
+    // 保存即生效：LAN 关闭时，开启中继要立刻拉起"仅中继"运行时；关闭则收掉它。
+    let sync_state = state.inner().clone();
+    crate::network::sync_relay_runtime(&sync_state).await;
     Ok(view)
 }
 

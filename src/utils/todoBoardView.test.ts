@@ -1,7 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { makeTodo, makeTodoEvent } from "./testFixtures/todo.ts";
-import { filterActiveBoardTodos, legacyFilterMapping, rowQuickAction } from "./todoBoardView.ts";
+import {
+  canCreatePersonalMark,
+  filterActiveBoardTodos,
+  inActivePersonalProgress,
+  legacyFilterMapping,
+  personalMarkAction,
+  rowQuickAction,
+} from "./todoBoardView.ts";
 import { todoActionPermissions } from "./todoStage.ts";
 
 const item = (over: Parameters<typeof makeTodo>[0] = {}) =>
@@ -58,7 +65,9 @@ test("次级筛选：我创建的 / 阶段 / 个人进度（可叠加，不改�
     filterActiveBoardTodos(list, { ...base, createdOnly: false, stage: "legacy_overdue", progress: "all" }).map((x) => x.todoId),
     ["c"],
   );
-  // 做完了：只保留本机打了个人标记的任务（与共享任务状态无关）
+  // 做完了：只保留本机打了个人标记的任务（与共享任务状态无关）。
+  // b 是「他人完成、与我无关」的任务，c 是旧版「逾期」任务：只要本机有标记就都计入，
+  // 不再被「还能不能新建标记 / 是否仍与我相关」收窄（否则撤销入口会消失在筛选之外）。
   assert.deepEqual(
     filterActiveBoardTodos(list, {
       ...base,
@@ -69,7 +78,8 @@ test("次级筛选：我创建的 / 阶段 / 个人进度（可叠加，不改�
     }).map((x) => x.todoId),
     ["b", "c"],
   );
-  // 还没做：只保留「可打个人标记」且未标记的任务（范围外/已标记都排除）
+  // 还没做：只保留「可新建个人标记」且未标记的任务（范围外/已标记都排除）。
+  // a：与我相关且进行中 → 计入；b：他人完成且与我无关 → 排除；c：已标记 → 排除。
   assert.deepEqual(
     filterActiveBoardTodos(list, {
       ...base,
@@ -77,28 +87,111 @@ test("次级筛选：我创建的 / 阶段 / 个人进度（可叠加，不改�
       stage: "any",
       progress: "undone",
       pendingIds: new Set(["c"]),
-      personalScope: (x) => x.todoId !== "b",
     }).map((x) => x.todoId),
     ["a"],
   );
-  // 做完了也必须收窄到仍与我相关的标记：否则任务转交/移除我的角色后，
-  // 它仍留在「做完了」里，但行上的撤销入口已经隐藏，用户清不掉。
+  // 做完了**不**按角色收窄：任务转交/移除我的角色、或被他人正式完成后，
+  // 本机标记仍留在「做完了」里，且行上仍能看到撤销入口（与行内动作同一判据）。
   assert.deepEqual(
     filterActiveBoardTodos(list, {
       ...base,
       createdOnly: false,
       stage: "any",
       progress: "done",
-      pendingIds: new Set(["b", "c"]),
-      personalScope: (x) => x.todoId !== "b",
+      pendingIds: new Set(["a", "b"]),
     }).map((x) => x.todoId),
-    ["c"],
+    ["a", "b"],
   );
   // 空 myId 时 createdOnly 不给任何人命中（身份未就绪不误判）
   assert.equal(
     filterActiveBoardTodos(list, { view: "all", createdOnly: true, stage: "any", progress: "all", myId: "", memberCanTake: false }).length,
     0,
   );
+});
+
+test("私人标记三个判据互相独立：新建看相关+未终态，撤销只看已有标记，活动筛选只看标记", () => {
+  // 1) 新建：与我相关（创建人/负责人/协作者/验收人/可接手成员）且未到终态。
+  const mineDoing = item({ todoId: "mine", ownerId: "me", status: "doing" });
+  const mineDone = item({ todoId: "mine-done", ownerId: "me", status: "done" });
+  const mineClosed = item({ todoId: "mine-closed", ownerId: "me", status: "impossible" });
+  const unrelatedDoing = item({ todoId: "other", creator: "alice", ownerId: "bob", assignees: ["bob"], status: "doing" });
+  const unclaimed = item({ todoId: "unclaimed", creator: "alice", ownerId: null, assignees: [], status: "todo" });
+  assert.equal(canCreatePersonalMark(mineDoing, "me", { memberCanTake: false }), true);
+  assert.equal(canCreatePersonalMark(mineDone, "me", { memberCanTake: false }), false);
+  assert.equal(canCreatePersonalMark(mineClosed, "me", { memberCanTake: false }), false);
+  assert.equal(canCreatePersonalMark(unrelatedDoing, "me", { memberCanTake: true }), false);
+  // 待接手：群成员（memberCanTake）可新建；非成员不可。
+  assert.equal(canCreatePersonalMark(unclaimed, "me", { memberCanTake: true }), true);
+  assert.equal(canCreatePersonalMark(unclaimed, "me", { memberCanTake: false }), false);
+  // 身份未就绪不误判。
+  assert.equal(canCreatePersonalMark(mineDoing, "", { memberCanTake: true }), false);
+
+  // 2) 行内动作：已有标记 → 撤销，哪怕任务已终态、已不再与我相关、或我已不是群成员。
+  for (const x of [mineDoing, mineDone, mineClosed, unrelatedDoing, unclaimed]) {
+    assert.equal(
+      personalMarkAction(x, { marked: true, myId: "me", memberCanTake: false }),
+      "unmark",
+      `${x.todoId} 已有私人标记时必须仍可撤销`,
+    );
+  }
+  // 没有标记时才回到「能否新建」；不能新建就不显示（不留点了必失败的按钮）。
+  assert.equal(personalMarkAction(mineDoing, { marked: false, myId: "me", memberCanTake: false }), "mark");
+  assert.equal(personalMarkAction(mineDone, { marked: false, myId: "me", memberCanTake: false }), "none");
+  assert.equal(personalMarkAction(unrelatedDoing, { marked: false, myId: "me", memberCanTake: true }), "none");
+  assert.equal(personalMarkAction(unclaimed, { marked: false, myId: "me", memberCanTake: true }), "mark");
+
+  // 3) 活动筛选/计数：做完了=有标记（不再看相关/阶段）；还没做=未标记且可新建。
+  const mk = (marked: boolean) => ({ marked, myId: "me", memberCanTake: true });
+  assert.equal(inActivePersonalProgress(mineDone, "done", mk(true)), true);
+  assert.equal(inActivePersonalProgress(mineDone, "undone", mk(true)), false);
+  assert.equal(inActivePersonalProgress(unrelatedDoing, "done", mk(true)), true);
+  assert.equal(inActivePersonalProgress(unrelatedDoing, "undone", mk(true)), false);
+  assert.equal(inActivePersonalProgress(unrelatedDoing, "done", mk(false)), false);
+  assert.equal(inActivePersonalProgress(unrelatedDoing, "undone", mk(false)), false);
+  assert.equal(inActivePersonalProgress(mineDoing, "done", mk(false)), false);
+  assert.equal(inActivePersonalProgress(mineDoing, "undone", mk(false)), true);
+  assert.equal(inActivePersonalProgress(unclaimed, "undone", mk(false)), true);
+});
+
+test("回归：先私人标记、再由他人正式完成（暂不归档）后，标记仍可撤销且计入「做完了」", () => {
+  const marked = item({ todoId: "t", creator: "alice", ownerId: "me", assignees: ["me"], status: "doing" });
+  const markedIds = new Set(["t"]);
+  assert.equal(personalMarkAction(marked, { marked: true, myId: "me", memberCanTake: true }), "unmark");
+  // 他人把它正式完成（尚未归档）：todoStage=done；仍是活动集成员。
+  const doneByOther = item({ todoId: "t", creator: "alice", ownerId: "me", assignees: ["me"], status: "done" });
+  assert.equal(canCreatePersonalMark(doneByOther, "me", { memberCanTake: true }), false, "终态后不再允许新建");
+  assert.equal(personalMarkAction(doneByOther, { marked: true, myId: "me", memberCanTake: true }), "unmark");
+  assert.equal(inActivePersonalProgress(doneByOther, "done", { marked: true, myId: "me", memberCanTake: true }), true);
+  assert.equal(inActivePersonalProgress(doneByOther, "undone", { marked: true, myId: "me", memberCanTake: true }), false);
+  const active = [doneByOther];
+  assert.deepEqual(
+    filterActiveBoardTodos(active, {
+      view: "all",
+      createdOnly: false,
+      stage: "any",
+      progress: "done",
+      pendingIds: markedIds,
+      myId: "me",
+      memberCanTake: true,
+    }).map((x) => x.todoId),
+    ["t"],
+  );
+  assert.equal(
+    filterActiveBoardTodos(active, {
+      view: "all",
+      createdOnly: false,
+      stage: "any",
+      progress: "undone",
+      pendingIds: markedIds,
+      myId: "me",
+      memberCanTake: true,
+    }).length,
+    0,
+  );
+  // 即使完成后角色被移走（不再与我相关），已有标记依旧可撤销、仍计入「做完了」。
+  const doneUnrelated = item({ todoId: "t", creator: "alice", ownerId: "bob", assignees: ["bob"], reviewerIds: [], status: "done" });
+  assert.equal(personalMarkAction(doneUnrelated, { marked: true, myId: "me", memberCanTake: false }), "unmark");
+  assert.equal(inActivePersonalProgress(doneUnrelated, "done", { marked: true, myId: "me", memberCanTake: false }), true);
 });
 
 test("行内动作：按阶段/权限给出唯一主动作（v2 复用 todoActionPermissions）", () => {

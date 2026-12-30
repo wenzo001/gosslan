@@ -377,3 +377,240 @@
             other => panic!("未知 GossipKind 必须降级为 Unknown，实际 {other:?}"),
         }
     }
+
+    // ───────────── 公网中转完整 V2 会话回归（P0） ─────────────
+    //
+    // 真实 TCP 模拟中转：只做三件服务器会做的事——收下两条 `GSRL1` 首行、按同一
+    // 通道配对、之后逐字节双向搬运。客户端侧复用生产实现：`relay_negotiate` 的
+    // GSRW1 记录层密封 + `session_v2::relay_handshake` 的 Hello/V2 握手/确认 +
+    // `session_v2::{write,read}` 的加密帧读写。覆盖：连接→准入→配对→协商→Hello→
+    // 身份验签→V2 确认→加密业务帧→Ack 回执，且证明双方按身份稳定分出互补角色。
+
+    fn relay_test_hello(id: &str, identity: &crate::crypto::Identity) -> Message {
+        use crate::protocol::hello_signing_bytes;
+        let x = identity.x25519_public_b64();
+        let ed = identity.ed25519_public_b64();
+        let nonce = STANDARD.encode(crate::crypto::random_key());
+        let sig = identity.sign_b64(&hello_signing_bytes(id, 59992, &nonce, &x, &ed));
+        Message::Hello {
+            device_id: id.to_string(),
+            nickname: id.to_string(),
+            avatar: None,
+            device_type: "desktop".to_string(),
+            content_features: 0,
+            protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+            app_version: None,
+            tcp_port: 59992,
+            x25519_pubkey: x,
+            ed25519_pubkey: ed,
+            conv_clock: 0,
+            nonce,
+            sig,
+            v2_attestation: None,
+            session_v2: None,
+        }
+    }
+
+    async fn relay_test_client(
+        id: &str,
+        identity: crate::crypto::Identity,
+        peer_id: &str,
+        peer_pk: &str,
+        server: SocketAddr,
+        token: &str,
+        channel_hex: &str,
+    ) -> (
+        session_v2::RelaySessionRole,
+        TcpSender,
+        TcpReceiver,
+        session_v2::EstablishedSession,
+    ) {
+        let stream = TcpStream::connect(server).await.expect("连接模拟中转");
+        let (raw_r, raw_w) = stream.into_split();
+        let mut r = TcpReceiver::new(raw_r);
+        let mut w = TcpSender::new(raw_w);
+        let dial = RelayDial {
+            server,
+            token: token.to_string(),
+            channel_hex: channel_hex.to_string(),
+            peer_id: peer_id.to_string(),
+            peer_ed25519: peer_pk.to_string(),
+        };
+        let signer = identity.signer();
+        relay_negotiate(&mut w, &mut r, id, &signer, &dial)
+            .await
+            .expect("中转准入 + GSRW1 身份协商");
+        let role = session_v2::relay_session_role(id, peer_id).expect("不同身份必须有角色");
+        let hello = relay_test_hello(id, &identity);
+        let expected_pk = peer_pk.to_string();
+        let expected_id = peer_id.to_string();
+        let est = session_v2::relay_handshake(
+            &mut r,
+            &mut w,
+            role,
+            id,
+            peer_id,
+            &identity,
+            hello,
+            |first| {
+                let Message::Hello {
+                    device_id,
+                    tcp_port,
+                    nonce,
+                    sig,
+                    x25519_pubkey,
+                    ed25519_pubkey,
+                    ..
+                } = first
+                else {
+                    return Err("对端首帧不是 Hello".into());
+                };
+                if device_id != &expected_id {
+                    return Err("对端 device_id 与预期不符".into());
+                }
+                super::hello_auth_decision(
+                    Some(&expected_pk),
+                    device_id,
+                    *tcp_port,
+                    nonce,
+                    x25519_pubkey,
+                    ed25519_pubkey,
+                    sig,
+                )
+            },
+        )
+        .await
+        .expect("V2 会话握手必须完成");
+        (role, w, r, est)
+    }
+
+    #[tokio::test]
+    async fn relay_clients_complete_v2_handshake_and_exchange_acknowledged_frames() {
+        use tokio::io::{copy_bidirectional, AsyncReadExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let token = "shared-test-token";
+        let server_task = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut lines = [Vec::new(), Vec::new()];
+            for (i, stream) in [&mut first, &mut second].into_iter().enumerate() {
+                loop {
+                    let byte = stream.read_u8().await.unwrap();
+                    lines[i].push(byte);
+                    if byte == b'\n' {
+                        break;
+                    }
+                }
+            }
+            let line_a = String::from_utf8(lines[0].clone()).unwrap();
+            let line_b = String::from_utf8(lines[1].clone()).unwrap();
+            assert!(
+                line_a.starts_with("GSRL1 shared-test-token "),
+                "客户端 A 准入首行不对: {line_a:?}"
+            );
+            assert!(
+                line_b.starts_with("GSRL1 shared-test-token "),
+                "客户端 B 准入首行不对: {line_b:?}"
+            );
+            assert_eq!(
+                line_a.split_whitespace().nth(2),
+                line_b.split_whitespace().nth(2),
+                "两端必须登记到同一通道哈希才会被服务器配对"
+            );
+            let _ = copy_bidirectional(&mut first, &mut second).await;
+        });
+
+        let a = crate::crypto::Identity::generate();
+        let b = crate::crypto::Identity::generate();
+        let (id_a, id_b) = ("gosslan-aaa", "gosslan-bbb");
+        let (pk_a, pk_b) = (a.ed25519_public_b64(), b.ed25519_public_b64());
+        let day = relay_epoch_day(db::now_ms());
+        let channel = relay_seal::channel_hex(&relay_seal::channel_hash(
+            &pk_a, &pk_b, id_a, id_b, day,
+        ));
+        let ha = {
+            let (id_a, id_b, pk_b, channel) = (
+                id_a.to_string(),
+                id_b.to_string(),
+                pk_b.clone(),
+                channel.clone(),
+            );
+            tokio::spawn(async move {
+                relay_test_client(&id_a, a, &id_b, &pk_b, server, token, &channel).await
+            })
+        };
+        let hb = {
+            let (id_a, id_b, pk_a, channel) = (
+                id_a.to_string(),
+                id_b.to_string(),
+                pk_a.clone(),
+                channel.clone(),
+            );
+            tokio::spawn(async move {
+                relay_test_client(&id_b, b, &id_a, &pk_a, server, token, &channel).await
+            })
+        };
+        let (role_a, mut w_a, mut r_a, est_a) = ha.await.unwrap();
+        let (role_b, mut w_b, mut r_b, est_b) = hb.await.unwrap();
+
+        assert_ne!(role_a, role_b, "两端必须一面拨号、一面应答");
+        assert!(est_a.send.is_some() && est_a.recv.is_some(), "A 的 V2 双向密钥必须就绪");
+        assert!(est_b.send.is_some() && est_b.recv.is_some(), "B 的 V2 双向密钥必须就绪");
+        assert_eq!(est_a.peer_id, id_b);
+        assert_eq!(est_b.peer_id, id_a);
+        let hello_id = |m: &Message| match m {
+            Message::Hello { device_id, .. } => device_id.clone(),
+            other => panic!("不是 Hello: {other:?}"),
+        };
+        assert_eq!(hello_id(&est_a.peer_hello), id_b);
+        assert_eq!(hello_id(&est_b.peer_hello), id_a);
+
+        let mut send_a = est_a.send;
+        let mut recv_a = est_a.recv;
+        let mut send_b = est_b.send;
+        let mut recv_b = est_b.recv;
+
+        // A → B：加密的业务帧（经中转记录层 + V2 会话两层密封）。
+        let chat = Message::ChatMessage {
+            msg_id: "relay-msg-1".into(),
+            from: id_a.into(),
+            to: id_b.into(),
+            kind: "text".into(),
+            content: "跨网段消息".into(),
+            ts: 1_000,
+            seq: 1,
+            lang: None,
+            delivery_origin: None,
+        };
+        let (written, received) = tokio::join!(
+            session_v2::write(&mut w_a, &chat, &mut send_a),
+            session_v2::read(&mut r_b, &mut recv_b)
+        );
+        written.expect("A 必须能写出加密业务帧");
+        match received.expect("B 必须能读出加密业务帧") {
+            Message::ChatMessage { msg_id, from, to, content, .. } => {
+                assert_eq!(msg_id, "relay-msg-1");
+                assert_eq!(from, id_a);
+                assert_eq!(to, id_b);
+                assert_eq!(content, "跨网段消息");
+            }
+            other => panic!("B 收到的不是 ChatMessage: {other:?}"),
+        }
+
+        // B → A：送达确认，同样走已确认的 V2 会话。
+        let ack = Message::Ack {
+            msg_id: "relay-msg-1".into(),
+        };
+        let (written, received) = tokio::join!(
+            session_v2::write(&mut w_b, &ack, &mut send_b),
+            session_v2::read(&mut r_a, &mut recv_a)
+        );
+        written.expect("B 必须能写出 Ack");
+        match received.expect("A 必须能读出 Ack") {
+            Message::Ack { msg_id } => assert_eq!(msg_id, "relay-msg-1"),
+            other => panic!("A 收到的不是 Ack: {other:?}"),
+        }
+        server_task.abort();
+    }

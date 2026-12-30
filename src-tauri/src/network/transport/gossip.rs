@@ -1317,10 +1317,19 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
         // 逐条 await 最坏 4 × 500ms = 2s —— 期间这条连接的后续帧（含心跳）都要排队，
         // shutdown/取消也要等。顺序在这里无关紧要（接收侧按 msg_id 去重，而且这些
         // 只是同一条消息发给**不同**邻居）。用一个任务串行发完：并发度不变、任务数可控。
+        // 桥接先连上发送方、后连上接收方时，第一份定向消息可能无处可发。
+        // 仅当所有下一跳均未入队，才允许同一份签名信封再走一次完整校验与转发策略。
+        // 已有任一下一跳接收、广播、本机消费以及被策略拒绝的帧仍按原规则去重。
+        let retry_id = (!addressed_to_me && !sender_is_me && env.kind == GossipKind::Chat)
+            .then(|| env.message_id.clone());
         let st = state.clone();
         tokio::spawn(async move {
+            let mut queued = false;
             for t in targets {
-                let _ = try_send(&st, &t, &fwd_msg).await;
+                queued |= try_send(&st, &t, &fwd_msg).await.is_ok();
+            }
+            if let Some(id) = retry_id.filter(|_| !queued) {
+                allow_message_retry(&st, &id, "relay_no_egress");
             }
         });
     }
@@ -2173,6 +2182,11 @@ async fn handle_gossip(state: &Arc<AppState>, peer_id: &str, env: GossipEnvelope
                             // 这条 recall 帧本来就全群广播过，每台都发 FileCancel 会变成
                             // N 份取消通知（回声），而真正的发送方自己也会走到这一格。
                             cancel_local_recall_transfer(state, &p.target).await;
+                            // 撤回后的原件不再被消息引用：后台回收独占受管副本。
+                            let s2 = state.clone();
+                            drop(tauri::async_runtime::spawn_blocking(move || {
+                                crate::commands::collect_retired_files(&s2);
+                            }));
                         }
                     }
                 }

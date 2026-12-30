@@ -332,10 +332,20 @@ test("桌面通知必须走后端 notify_desktop（不再依赖被插件替换�
     !/new Notification\(/.test(store),
     "不得再用 WebView 原生 Notification（插件已把 window.Notification 换成另一套实现）",
   );
-  assert.match(
-    store,
-    /if \(!document\.hidden && document\.hasFocus\(\) && activeConv\.value === rec\.conv_id\) return;/,
-    "maybeNotify 必须同时判 !document.hidden（隐藏/最小化时 hasFocus 仍可能为 true）",
+  const notifications = read("stores/chat/notifications.ts");
+  const start = notifications.indexOf("function flushNotifications(");
+  const end = notifications.indexOf("api.notifyDesktop(", start);
+  assert.ok(start >= 0 && end > start, "找不到系统通知发送路径");
+  const flush = notifications.slice(start, end);
+  const checksActualWindow = (body: string) =>
+    /let reading = [^;]*!document\.hidden && document\.hasFocus\(\)/.test(body) &&
+    /reading = await win\.isVisible\(\) && await win\.isFocused\(\)/.test(body) &&
+    /if \(reading && app\.chatPageActive && activeConv\.value === last\.conv_id\) continue;/.test(body);
+  assert.ok(checksActualWindow(flush), "合并后，仅原生窗口可见且聚焦、正在查看该会话时才抑制系统通知");
+  assert.equal(
+    checksActualWindow(flush.replace("await win.isVisible()", "true")),
+    false,
+    "反例：WebView 隐藏到托盘后 DOM 焦点可能残留，丢掉原生可见性校验必须失败",
   );
   assert.match(read("api/index.ts"), /notifyDesktop:/, "api 层要暴露 notify_desktop");
   assert.match(

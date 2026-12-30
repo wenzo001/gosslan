@@ -2953,6 +2953,65 @@ window.__probe = (() => {
   H.apiCalls = async (name) => (window.__probeCalls && window.__probeCalls[name]) || 0;
 
   /**
+   * 个人记录分页后端替身（P1-08）：与 Rust list_favorites_page 同语义的过滤、排序、
+   * keyset 游标与 total/manualCount；window.__probeFavorites.rows 是可变的内存库，
+   * 探针里的取消收藏/新建笔记用例直接改它，面板的真实 store 会重新分页拉取。
+   */
+  H.favoritesStore = async (initial) => {
+    const m = await import('/src/api/index.ts');
+    const state = { rows: Array.isArray(initial) ? initial : [] };
+    window.__probeFavorites = state;
+    const sortKey = (f) => (f.edit && typeof f.edit.editedAt === 'number' ? f.edit.editedAt : f.favorited_at);
+    const orig = (f) => (f.origin === 'self' || f.origin === 'note' ? f.origin : 'favorite');
+    const matches = (f, p) => {
+      const origin = p.origin || 'all';
+      const kind = p.kind || 'all';
+      const kw = String(p.keyword || '').trim().toLowerCase();
+      const originOk = origin === 'all'
+        || (origin === 'favorites' && (orig(f) === 'favorite' || f.favorited === true))
+        || (origin === 'notes' && orig(f) === 'note')
+        || (origin === 'self' && orig(f) === 'self');
+      const kindOk = kind === 'all'
+        || (kind === 'text' && ['text', 'code', 'merge'].includes(f.kind))
+        || (kind === 'card' && ['announcement', 'todo', 'poll'].includes(f.kind))
+        || (kind === 'image' && f.kind === 'image')
+        || (kind === 'file' && f.kind === 'file');
+      if (!originOk || !kindOk) return false;
+      if (!kw) return true;
+      const corpus = [f.content || '', (f.edit && f.edit.title) || '', (f.edit && f.edit.body) || '']
+        .join(' ').toLowerCase();
+      return corpus.includes(kw);
+    };
+    H.favoritesPage = (p = {}) => {
+      const all = state.rows.filter((f) => matches(f, p))
+        .sort((a, b) => sortKey(b) - sortKey(a) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+      const limit = p.limit || 50;
+      let start = 0;
+      if (p.cursor) {
+        const at = all.findIndex((f) => f.id === p.cursor.id);
+        start = at >= 0 ? at + 1 : all.length;
+      }
+      const items = all.slice(start, start + limit).map((f) => ({ ...f }));
+      const hasMore = start + limit < all.length;
+      const last = items[items.length - 1];
+      return {
+        items,
+        nextCursor: hasMore && last ? { sortTs: sortKey(last), id: last.id } : null,
+        hasMore,
+        total: all.length,
+        manualCount: state.rows.filter((f) => orig(f) === 'favorite').length,
+      };
+    };
+    m.api.listFavoritesPage = async (p) => H.favoritesPage(p || {});
+    m.api.getFavoriteRecord = async (id) => state.rows.find((f) => f.id === id) || null;
+    m.api.listFavorites = async () => state.rows.map((f) => ({ ...f }));
+    m.api.listRecordEdits = async () => Object.fromEntries(
+      state.rows.filter((f) => f.edit).map((f) => [f.id, f.edit]),
+    );
+    return true;
+  };
+
+  /**
    * 外部链接的读写命令 + 一份内存表（--only=links 的**写路径**）。
    * 增/改/删都返回**整份数组**（与 Rust 那侧同形）⇒ 才量得到"写成功把返回值写回读缓存"
    * 与"没有再拉一次 list"；线上导入返回合并结果。每条命令各计一次调用数。
@@ -4463,6 +4522,93 @@ async function runConvBadge(cdp, url) {
   check("单聊行不许出现「与我相关的任务数」（那一族只属于群聊，口径由组件把住）",
     !e.label.includes(e.wantTodo) && e.label === PRIVATE.name, "名字 = 验收人",
     JSON.stringify(e.label));
+
+  // —— ⑥ 高 DPI（2x）红标几何：完整、在头像裁剪层外、层叠高于群标；0 隐藏 / 99+ 完整 ——
+  // 红标重叠在组合头像右上角，最容易被 `overflow-hidden` 的圆头像裁掉，或被群标 z-10 盖住。
+  // 只量计算样式/class 抓不住「祖先裁剪」；这里在 2x 设备像素下量真实 rect + 裁剪祖先 + z-index。
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 420, height: 700, deviceScaleFactor: 2, mobile: false,
+  });
+  const GROUP99 = { ...GROUP, unread: 100 };
+  await mount(GROUP99);
+  await probe(GROUP99, false, 0);
+  const dprGeo = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const chat = useChatStore();
+    chat.groups = [{ id: 'probe-badge', name: '验收群', creator: 'm1', members: ['m1', 'm2', 'm3'], admins: [] }];
+    await window.__probe.vue.nextTick();
+    await window.__probe.vue.nextTick();
+    const row = document.querySelector('[data-conv-row]');
+    const anchor = row ? row.querySelector('[data-avatar-anchor]') : null;
+    const group = anchor ? anchor.querySelector('[data-group-avatar]') : null;
+    const groupKids = group ? Array.from(group.children) : [];
+    const clip = groupKids.find((el) => el.tagName === 'DIV' && String(el.className || '').includes('overflow-hidden')) || null;
+    const chip = groupKids.find((el) => el.tagName === 'SPAN' && el.getAttribute('aria-hidden') === 'true') || null;
+    const badge = anchor ? anchor.querySelector('.unread-badge') : null;
+    if (!row || !anchor || !group || !clip || !chip || !badge) {
+      return { ok: false, why: 'missing', row: !!row, anchor: !!anchor, group: !!group, clip: !!clip,
+        chip: !!chip, badge: !!badge };
+    }
+    const rect = (el) => { const r = el.getBoundingClientRect(); return {
+      left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height,
+      z: Number(getComputedStyle(el).zIndex) || 0,
+    }; };
+    const intersects = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    const rowR = rect(row), anchorR = rect(anchor), clipR = rect(clip), chipR = rect(chip), badgeR = rect(badge);
+    // 从红标往上走到行容器（含）：任何 overflow hidden/clip 的祖先都会裁掉它。
+    const clippers = [];
+    for (let p = badge.parentElement; p; p = p.parentElement) {
+      const cs = getComputedStyle(p);
+      const ov = [cs.overflow, cs.overflowX, cs.overflowY].join(' ');
+      if (/hidden|clip/.test(ov)) clippers.push({ cls: String(p.className || '').slice(0, 70), ov });
+      if (p === row) break;
+    }
+    const insideRow = badgeR.left >= rowR.left - 0.5 && badgeR.right <= rowR.right + 0.5
+      && badgeR.top >= rowR.top - 0.5 && badgeR.bottom <= rowR.bottom + 0.5;
+    return {
+      ok: true,
+      dpr: window.devicePixelRatio,
+      text: (badge.textContent || '').trim(),
+      badge: badgeR, clip: clipR, chip: chipR, row: rowR, anchor: anchorR,
+      clippedByAvatar: !!clip.contains(badge),
+      clippers,
+      insideRow,
+      intersectsClip: intersects(badgeR, clipR),
+      intersectsChip: intersects(badgeR, chipR),
+      badgeZ: badgeR.z, chipZ: chipR.z,
+      badgeFont: getComputedStyle(badge).fontSize,
+      badgeBg: getComputedStyle(badge).backgroundColor,
+    };
+  })()`);
+  console.log("  · 高 DPI 红标读数（2x）", JSON.stringify(dprGeo));
+  check("高 DPI 2x 红标：99+ 完整显示、不在任何 overflow 裁剪祖先里、不落在头像裁剪层内、完整落在行内",
+    dprGeo?.ok === true && dprGeo.dpr === 2 && dprGeo.text === "99+"
+      && dprGeo.clippedByAvatar === false && dprGeo.clippers.length === 0
+      && dprGeo.insideRow === true
+      && dprGeo.badge.width > 0 && dprGeo.badge.height > 0,
+    "2x · 99+ · 无裁剪祖先 · 行内完整",
+    JSON.stringify({ ok: dprGeo?.ok, why: dprGeo?.why, dpr: dprGeo?.dpr, text: dprGeo?.text,
+      clippedByAvatar: dprGeo?.clippedByAvatar, clippers: dprGeo?.clippers, insideRow: dprGeo?.insideRow,
+      badge: dprGeo?.badge, row: dprGeo?.row, clip: dprGeo?.clip }));
+  check("高 DPI 2x 红标：与头像裁剪层相交但层叠高于群标（z 20 > 群标 z 10），不挡会话名",
+    dprGeo?.ok === true && dprGeo.intersectsClip === true
+      && dprGeo.badgeZ > dprGeo.chipZ && dprGeo.chipZ >= 10
+      && dprGeo.badge.right < dprGeo.row.right,
+    "与头像相交 · badgeZ > chipZ · 在名字左侧",
+    JSON.stringify({ intersectsClip: dprGeo?.intersectsClip, badgeZ: dprGeo?.badgeZ,
+      chipZ: dprGeo?.chipZ, badge: dprGeo?.badge, chip: dprGeo?.chip }));
+  await mount(GROUP0);
+  const zeroBadge = await cdp.eval(`(() => {
+    const row = document.querySelector('[data-conv-row]');
+    const anchor = row ? row.querySelector('[data-avatar-anchor]') : null;
+    return { hasAnchor: !!anchor, badge: !!(anchor && anchor.querySelector('.unread-badge')) };
+  })()`);
+  check("高 DPI 2x：未读 0 时红标不渲染（0 隐藏）",
+    zeroBadge.hasAnchor === true && zeroBadge.badge === false,
+    "anchor 在 / 红标 0 个", JSON.stringify(zeroBadge));
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 1200, height: 800, deviceScaleFactor: 1, mobile: false,
+  });
 }
 
 /**
@@ -8370,7 +8516,7 @@ async function runTodoArchive(cdp, url) {
   check("看板夹具就绪（非创建者 + 群成员 + 一条非终态 / 两条终态任务）",
     !!setup && setup.ok === true, "ok", JSON.stringify(setup));
   const mounted = await cdp.eval(`window.__probe.install('/src/components/GroupTasksBoard.vue', '', ${
-    JSON.stringify(JSON.stringify({ reusePinia: true, groupId: 'group-arch', open: true, fill: true }))})`);
+    JSON.stringify(JSON.stringify({ reusePinia: true, groupId: 'group-arch', open: true, fill: true, hostHeight: '760px', focusProp: true }))})`);
   check("群任务看板挂得起来（归档入口这条判据的入口）",
     !!mounted && mounted.ok === true, "install ok", JSON.stringify(mounted));
   await sleep(600);
@@ -8441,6 +8587,344 @@ async function runTodoArchive(cdp, url) {
       && !Object.prototype.hasOwnProperty.call(archived.calls[0].patch, "status"),
     "1 次 update_group_todo：todoId=todo-done-1 / patch 只带 archived=true（不动状态位）",
     JSON.stringify(archived));
+  /**
+   * 归档性能实测（Gosslan.md 14 / D2）——**开发探针**，不是生产态/WebView2 证据。
+   *
+   * 旧读数只量「点击→末行布局」：那会把 200 行全部布局完的耗时当成首屏，越慢反而越像
+   * 真做了事。这里分开量三件事：
+   *   ① 点击反馈：点「已归档」到下一帧（Vue flush + 首次绘制机会）；
+   *   ② 首屏可操作：点击到首屏归档行已挂载、有真实行高且完成一帧；100/200 各 20 次，
+   *      第 1 次为冷打开（该批行高未缓存），其余 19 次为热打开，报 p95；
+   *   ③ 连续滚动 10 秒：rAF 驱动来回滚动，统计 >100ms 的帧间隔与 PerformanceObserver
+   *      长任务；同时核对挂载行只占可视+缓冲（远少于 200）。
+   * 另做一次全量扫掠：滚过全部 200 行，核对无漏项/重复/错位。
+   *
+   * 生产态（release exe + dist + WebView2 CDP）必须在隔离测试数据目录里另测；
+   * 这一段的读数只证明 dev/Chromium 路径。
+   */
+  const perf = await cdp.eval(`(async () => {
+    const { useChatStore } = await import('/src/stores/useChatStore.ts');
+    const chat = useChatStore();
+    const nextTick = () => window.__probe.vue.nextTick();
+    const frame = () => new Promise((resolve) => requestAnimationFrame((ts) => resolve(ts)));
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const sample = chat.groupTodoRows['group:group-arch']?.find((m) => m.kind === 'todo');
+    if (!sample) return { error: 'no-sample' };
+    const base = JSON.parse(sample.content);
+    const longTitle = '归档任务长标题 '.repeat(8);
+    const makeRows = (n) => Array.from({ length: n }, (_, i) => ({
+      ...sample,
+      seq: i + 1,
+      msg_id: 'perf-' + n + '-' + i,
+      ts: 1700000000000 + i,
+      content: JSON.stringify({
+        ...base,
+        todo_id: 'perf-' + n + '-' + i,
+        number: i + 1,
+        title: longTitle + i,
+        description: '长描述'.repeat(160),
+        images: [{ sha256: ('a' + i).repeat(32).slice(0, 64), name: '附件-' + i + '.png' }],
+        assignees: i % 5 === 0
+          ? ['dev-me', 'other', 'm3', 'm4', 'm5', 'm6', 'm7', 'm8']
+          : ['dev-me', 'other'],
+        creator: 'other',
+        status: 'done',
+        archived: true,
+        done_at: Date.now() - 1000,
+      }),
+    }));
+    const p95 = (values) => {
+      if (!values.length) return null;
+      const sorted = [...values].sort((a, b) => a - b);
+      return Math.round(sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)]);
+    };
+    const archiveRows = () => [...document.querySelectorAll('[data-archive-row]')];
+    const resetToAll = async () => {
+      const all = document.querySelector('[data-filter="all"]');
+      if (all) all.click();
+      for (let i = 0; i < 6; i++) {
+        await frame();
+        if (archiveRows().length === 0) break;
+      }
+    };
+    const out = { devProbe: true, cases: [] };
+    for (const n of [100, 200]) {
+      chat.groupTodoRows = { ...chat.groupTodoRows, 'group:group-arch': makeRows(n) };
+      await nextTick();
+      await resetToAll();
+      const trials = [];
+      // 1 次冷打开（该批行高未缓存）+ 20 次热打开；p95 取 20 个热样本的第二大，避免单次
+      // 队头/GC 抖动被当成普遍回归，同时仍能拦住「虚拟化没生效导致整屏变慢」。
+      for (let trial = 0; trial < 21; trial++) {
+        const btn = document.querySelector('[data-filter="archived"]');
+        if (!btn) return { ...out, error: 'no-archived-tab' };
+        const scroller = document.querySelector('.n-scrollbar-container');
+        if (scroller) {
+          scroller.scrollTop = 0;
+          scroller.dispatchEvent(new Event('scroll'));
+        }
+        await frame();
+        const t0 = performance.now();
+        btn.click();
+        await frame();
+        const feedbackMs = performance.now() - t0;
+        let firstScreenMs = null;
+        let mountedAtFirst = 0;
+        let firstRowHeight = 0;
+        for (let wait = 0; wait < 120; wait++) {
+          const rows = archiveRows();
+          const h = rows.length ? rows[0].getBoundingClientRect().height : 0;
+          if (rows.length > 0 && h > 0) {
+            await frame();
+            firstScreenMs = performance.now() - t0;
+            mountedAtFirst = archiveRows().length;
+            firstRowHeight = h;
+            break;
+          }
+          await frame();
+        }
+        const total = Number(document.querySelector('[data-archive-list]')?.dataset.archiveTotal || 0);
+        trials.push({ feedbackMs, firstScreenMs, mountedAtFirst, firstRowHeight, total });
+        await resetToAll();
+      }
+      const cold = trials[0];
+      const hot = trials.slice(1);
+      const coldOk = !!cold && cold.total === n && cold.mountedAtFirst > 0 && cold.mountedAtFirst < 60
+        && cold.firstRowHeight > 0 && cold.firstScreenMs !== null;
+      const hotOk = hot.length === 20 && hot.every((x) => x.total === n && x.mountedAtFirst > 0
+        && x.mountedAtFirst < 60 && x.firstRowHeight > 0 && x.firstScreenMs !== null);
+      const caseOut = {
+        n,
+        cold: {
+          feedbackMs: Math.round(cold ? cold.feedbackMs : -1),
+          firstScreenMs: cold && cold.firstScreenMs !== null ? Math.round(cold.firstScreenMs) : null,
+          mounted: cold ? cold.mountedAtFirst : 0,
+        },
+        hot: {
+          feedbackP95Ms: p95(hot.map((x) => x.feedbackMs)),
+          firstScreenP95Ms: p95(hot.map((x) => x.firstScreenMs ?? 9999)),
+          mountedMax: Math.max(...hot.map((x) => x.mountedAtFirst)),
+          mountedMin: Math.min(...hot.map((x) => x.mountedAtFirst)),
+        },
+        coldOk,
+        hotOk,
+      };
+      out.cases.push(caseOut);
+
+      // 连续滚动 10 秒（rAF 驱动，来回滚），统计 >100ms 帧间隔与长任务。
+      await document.querySelector('[data-filter="archived"]').click();
+      await frame();
+      await frame();
+      const list = document.querySelector('[data-archive-list]');
+      const scroller = list ? list.closest('.n-scrollbar-container') : null;
+      if (!scroller) return { ...out, error: 'no-archive-scroller' };
+      const longTasks = [];
+      let observer = null;
+      try {
+        observer = new PerformanceObserver((entries) => {
+          for (const e of entries.getEntries()) longTasks.push(e.duration);
+        });
+        observer.observe({ entryTypes: ['longtask'] });
+      } catch (_) {}
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event('scroll'));
+      await frame();
+      const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      let direction = 1;
+      let top = 0;
+      let last = performance.now();
+      const start = last;
+      const gaps = [];
+      let frames = 0;
+      while (performance.now() - start < 10_000) {
+        await frame();
+        const now = performance.now();
+        gaps.push(now - last);
+        last = now;
+        frames += 1;
+        top += direction * 36;
+        if (top >= maxTop) { top = maxTop; direction = -1; }
+        else if (top <= 0) { top = 0; direction = 1; }
+        scroller.scrollTop = top;
+        // 赋值本身会排一次异步 scroll；再手工派发一次保证 rAF 驱动下也立刻更新虚拟窗口。
+        scroller.dispatchEvent(new Event('scroll'));
+      }
+      if (observer) observer.disconnect();
+      await sleep(80);
+      const scroll = {
+        seconds: 10,
+        frames,
+        maxFrameGapMs: Math.round(Math.max(...gaps)),
+        gapsOver100: gaps.filter((g) => g > 100).length,
+        longTasksOver100: longTasks.filter((d) => d > 100).length,
+        maxLongTaskMs: longTasks.length ? Math.round(Math.max(...longTasks)) : 0,
+        mountedAtEnd: archiveRows().length,
+        total: Number(document.querySelector('[data-archive-list]')?.dataset.archiveTotal || 0),
+      };
+      caseOut.scroll = scroll;
+
+      // 完整扫掠：顶部→底部按 300px 步进，收齐 DOM 顺序里的 todoId，核对无漏/重/错位。
+      const expected = Array.from({ length: n }, (_, i) => 'perf-' + n + '-' + (n - 1 - i));
+      const seen = new Set();
+      let lastIdx = -1;
+      let orderOk = true;
+      let duplicateInBatch = false;
+      let sweepSteps = 0;
+      for (let t = 0; t <= maxTop + 300; t += 300) {
+        scroller.scrollTop = Math.min(t, maxTop);
+        scroller.dispatchEvent(new Event('scroll'));
+        await frame();
+        await frame();
+        const batch = archiveRows().map((el) => el.dataset.archiveRow);
+        sweepSteps += 1;
+        if (new Set(batch).size !== batch.length) duplicateInBatch = true;
+        for (const id of batch) {
+          // 相邻两屏的可视+缓冲窗口会重叠：跨批重复同一行是正常的；只对**首次出现**的
+          // 行核对完整归档顺序，既能抓错位，又不会被缓冲重叠误报。
+          if (seen.has(id)) continue;
+          const idx = expected.indexOf(id);
+          if (idx < 0 || idx < lastIdx) orderOk = false;
+          lastIdx = Math.max(lastIdx, idx);
+          seen.add(id);
+        }
+      }
+      caseOut.sweep = {
+        steps: sweepSteps,
+        seen: seen.size,
+        expected: n,
+        orderOk,
+        duplicateInBatch,
+        complete: seen.size === n,
+      };
+      await resetToAll();
+    }
+    return out;
+  })()`);
+  const caseOf = (n) => perf?.cases?.find((c) => c.n === n) || null;
+  const perf100 = caseOf(100);
+  const perf200 = caseOf(200);
+  check("归档 100/200 条：首屏只挂可视+缓冲行（<60 行），冷 1 次 + 热 20 次打开都能拿到首屏，末行布局不再冒充首屏",
+    !!perf && !perf.error
+      && perf100?.coldOk === true && perf100?.hotOk === true
+      && perf200?.coldOk === true && perf200?.hotOk === true,
+    "100/200 冷 1 + 热 20 次首屏可操作",
+    JSON.stringify({ error: perf?.error, cases: perf?.cases?.filter((c) => c.cold || c.hot) }));
+  // 目标线（开发探针口径）：点击反馈 ≤100ms、首屏可操作 p95 ≤500ms、滚动无 >100ms 停顿。
+  // 这些阈值不在 dev 探针里代替生产验收；它们只拦住"虚拟化没生效/又退回全量挂载"的回退。
+  const perfTargetsOk = [perf100, perf200].every((c) =>
+    c && c.cold && c.hot
+    && c.cold.feedbackMs <= 100 && c.hot.feedbackP95Ms <= 100
+    && c.cold.firstScreenMs !== null && c.cold.firstScreenMs <= 500
+    && c.hot.firstScreenP95Ms !== null && c.hot.firstScreenP95Ms <= 500);
+  check("归档 100/200 条开发探针目标：点击反馈 ≤100ms、首屏可操作 p95 ≤500ms",
+    perfTargetsOk,
+    "100/200 冷/热均达标",
+    JSON.stringify([perf100, perf200].map((c) => c && { n: c.n, cold: c.cold, hot: c.hot })));
+  const scrollOk = [perf100, perf200].every((c) => c && c.scroll && c.scroll.gapsOver100 === 0
+    && c.scroll.longTasksOver100 === 0 && c.scroll.total === c.n && c.scroll.mountedAtEnd < 60);
+  check("归档 100/200 条连续滚动 10 秒：无 >100ms 帧停顿/长任务，挂载行仍受控",
+    scrollOk,
+    "100/200 10s 连续滚动",
+    JSON.stringify([perf100, perf200].map((c) => c && { n: c.n, scroll: c.scroll })));
+  const sweepOk = [perf100, perf200].every((c) => c && c.sweep && c.sweep.complete
+    && c.sweep.seen === c.n && c.sweep.orderOk && !c.sweep.duplicateInBatch);
+  check("归档 100/200 条：滚过全表无漏项/重复/错位（按完整归档顺序）",
+    sweepOk,
+    "100/200 全量扫掠",
+    JSON.stringify([perf100, perf200].map((c) => c && { n: c.n, sweep: c.sweep })));
+  console.log("  · 归档性能读数（DEV PROBE，非生产/WebView2）", JSON.stringify(perf));
+
+  // —— 定向定位 & 两栏键盘：目标行未挂载时先滚动挂载，再让焦点落进目标行 ——
+  // 用的是同一份 200 条归档数据（perf 循环结束后 filter=all，行还在）。
+  const reveal = await cdp.eval(`(async () => {
+    const frame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    window.__probe.state.focus = { id: 'perf-200-0', mode: 'highlight', seq: 1 };
+    await window.__probe.vue.nextTick();
+    for (let i = 0; i < 40; i++) { await frame(); if (document.querySelector('[data-todo-row="perf-200-0"]')) break; }
+    const row = document.querySelector('[data-todo-row="perf-200-0"]');
+    const scroller = row ? row.closest('.n-scrollbar-container') : null;
+    const rr = row ? row.getBoundingClientRect() : null;
+    const sr = scroller ? scroller.getBoundingClientRect() : null;
+    return {
+      mounted: !!row,
+      start: Number(document.querySelector('[data-archive-list]')?.dataset.archiveStart || -1),
+      flash: !!row && row.classList.contains('todo-row-flash'),
+      inView: !!(rr && sr && rr.top >= sr.top - 1 && rr.bottom <= sr.bottom + 1),
+    };
+  })()`);
+  check("定位到未挂载的归档行（最后一条 perf-200-0）：先滚动挂载再高亮，落在视口内",
+    reveal?.mounted === true && reveal.start > 0 && reveal.flash === true && reveal.inView === true,
+    "已挂载 / start>0 / todo-row-flash / 在视口内",
+    JSON.stringify(reveal));
+
+  const mountedTwoPane = await cdp.eval(`window.__probe.install('/src/components/GroupTasksBoard.vue', '', ${
+    JSON.stringify(JSON.stringify({ reusePinia: true, groupId: 'group-arch', open: true, fill: true, hostHeight: '760px', twoPane: true, focusProp: true }))})`);
+  await sleep(500);
+  const kb = await cdp.eval(`(async () => {
+    const frame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    document.querySelector('[data-filter="archived"]').click();
+    await frame(); await frame(); await frame();
+    window.__probe.state.focus = { id: 'perf-200-0', mode: 'highlight', seq: 2 };
+    await window.__probe.vue.nextTick();
+    for (let i = 0; i < 40; i++) { await frame(); if (document.querySelector('[data-todo-row="perf-200-0"]')) break; }
+    const scroller = document.querySelector('.n-scrollbar-container');
+    const before = {
+      targetMounted: !!document.querySelector('[data-todo-row="perf-200-198"]'),
+      selected: document.querySelector('[data-todo-row][aria-current="true"]')?.dataset.todoRow || null,
+      twoPane: !!document.querySelector('[data-pane-divider]'),
+    };
+    scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    await window.__probe.vue.nextTick();
+    for (let i = 0; i < 30; i++) { await frame(); if (document.querySelector('[data-todo-row="perf-200-198"]')) break; }
+    const target = document.querySelector('[data-todo-row="perf-200-198"]');
+    const ae = document.activeElement;
+    const kbState = {
+      before,
+      targetMounted: !!target,
+      selected: target ? target.getAttribute('aria-current') : null,
+      focusedInTarget: !!(target && ae && target.contains(ae)),
+      focusedIsButton: !!(ae && ae.tagName === 'BUTTON'),
+    };
+    // 通知/搜索/任务卡的「直达详情」：已经从归档视图跳到另一条未挂载归档行时也要先滚动挂载，
+    // 否则右侧详情打开了、左列却没有对应高亮行（虚拟化后新出现的一格）。
+    window.__probe.state.focus = { id: 'perf-200-0', mode: 'detail', seq: 3 };
+    await window.__probe.vue.nextTick();
+    for (let i = 0; i < 30; i++) { await frame(); if (document.querySelector('[data-todo-row="perf-200-0"]')) break; }
+    const detailRow = document.querySelector('[data-todo-row="perf-200-0"]');
+    kbState.detailMounted = !!detailRow;
+    kbState.detailSelected = detailRow ? detailRow.getAttribute('aria-current') : null;
+    kbState.detailDebug = (() => {
+      if (!detailRow) return null;
+      const sc = document.querySelector('.n-scrollbar-container');
+      const sr = sc ? sc.getBoundingClientRect() : null;
+      const rr = detailRow.getBoundingClientRect();
+      const list = document.querySelector('[data-archive-list]');
+      return {
+        rowTop: Math.round(rr.top), rowBottom: Math.round(rr.bottom),
+        scrollerTop: sr ? Math.round(sr.top) : null, scrollerBottom: sr ? Math.round(sr.bottom) : null,
+        scrollTop: sc ? Math.round(sc.scrollTop) : null,
+        start: list ? list.dataset.archiveStart : null, end: list ? list.dataset.archiveEnd : null,
+        index: detailRow.dataset.archiveIndex,
+      };
+    })();
+    kbState.detailInView = (() => {
+      if (!detailRow) return false;
+      const sr = document.querySelector('.n-scrollbar-container')?.getBoundingClientRect();
+      const rr = detailRow.getBoundingClientRect();
+      return !!(sr && rr.top >= sr.top - 1 && rr.bottom <= sr.bottom + 1);
+    })();
+    return kbState;
+  })()`);
+  check("两栏键盘 ↓：从已选首行走到未挂载的下一条（perf-200-198），先滚动挂载再聚焦且右栏跟随",
+    !!mountedTwoPane && mountedTwoPane.ok === true && kb?.before?.twoPane === true
+      && kb.before.targetMounted === false && kb.targetMounted === true
+      && kb.selected === "true" && kb.focusedInTarget === true && kb.focusedIsButton === true,
+    "目标原未挂载 → 挂载 + aria-current=true + 焦点在目标行按钮",
+    JSON.stringify(kb));
+  check("直达详情（通知/搜索/任务卡同一 focusTodo 路径）：已在归档视图时跳到另一条未挂载行，仍先滚动挂载并高亮",
+    kb?.detailMounted === true && kb.detailSelected === "true" && kb.detailInView === true,
+    "perf-200-0 挂载 + aria-current=true + 在视口内",
+    JSON.stringify({ detailMounted: kb?.detailMounted, detailSelected: kb?.detailSelected, detailInView: kb?.detailInView, detailDebug: kb?.detailDebug }));
 }
 
 /**
@@ -11018,17 +11502,23 @@ async function rosterChecks(cdp, url) {
     back.ok === true && Math.abs(back.deltaLeft) <= 1 && Math.abs(back.deltaRight) <= 1,
     "|差| <= 1", "左差 " + back.deltaLeft + "px / 右差 " + back.deltaRight + "px");
 
-  await cdp.eval("window.__probe.forceLegacyRoster(true)");
-  const legacy = await cdp.eval("window.__probe.reactionRoster()");
+  // 浮层会在下一帧自动校正位置。变异与两项读数必须在同一个 JS 任务内完成。
+  const { legacy, mutVp } = await cdp.eval(`(() => {
+    const probe = window.__probe;
+    probe.forceLegacyRoster(true);
+    try {
+      return { legacy: probe.reactionRoster(), mutVp: probe.floatLayer('[data-reaction-roster]') };
+    } finally {
+      probe.forceLegacyRoster(false);
+    }
+  })()`);
   check("对照：把名单 fixed left 推到视口右缘外 ⇒ 右溢必须重新出现（证明判据不空转）",
     legacy.ok === true && legacy.overRight > 0,
     "overRight > 0", "右溢 " + legacy.overRight + "px");
-  const mutVp = await cdp.eval("window.__probe.floatLayer('[data-reaction-roster]')");
   check("对照：同一支推坐标出视口的变异下，inViewport 也必须翻假（证明那条视口判据会咬）",
     mutVp.ok === true && mutVp.inViewport === false,
     "inViewport === false",
     "rect=" + JSON.stringify(mutVp.rect) + " 视口=" + mutVp.vw + "x" + mutVp.vh);
-  await cdp.eval("window.__probe.forceLegacyRoster(false)");
   const fixed = await cdp.eval("window.__probe.reactionRoster()");
   check("对照可逆：换回新锚点后右溢归零",
     fixed.ok === true && fixed.overRight <= 0, "overRight <= 0", "右溢 " + fixed.overRight + "px");
@@ -18304,7 +18794,8 @@ async function runFriendAddFlow(cdp, url) {
 }
 
 /**
- * 收藏面板（--only=favorites）：只替 api.listFavorites 一条 IPC，store/面板逻辑全真实。
+ * 收藏面板（--only=favorites）：只替 `list_favorites_page`（分页/搜索）等读命令，
+ * store/面板逻辑全真实；伪造后端与 SQL 用同一套排序/过滤/keyset 语义。
  * 判据是可观察结局：行数、搜索/筛选后的剩余行、详情正文与操作条、移动端两级下钻与返回。
  */
 /**
@@ -21768,10 +22259,10 @@ async function runListMetrics(cdp, url) {
     // ── ③ 收藏面板 ───────────────────────────────────────────────────────
     const now = Date.now();
     const favs = [
-      { id: "f1", msg_id: "m1", conv_id: "c0", sender_id: "peer-1", kind: "text", content: "收藏的文本：核对列表排版。", ts: now - 90_000, favorited_at: now - 60_000, media_path: null, media_size: 0, available: true },
-      { id: "f2", msg_id: "m2", conv_id: "c0", sender_id: "peer-1", kind: "file", content: JSON.stringify({ name: "季度报告.pdf", path: "/tmp/a.pdf", size: 2048, subtype: "file" }), ts: now - 120_000, favorited_at: now - 120_000, media_path: "/tmp/a.pdf", media_size: 2048, available: true },
+      { id: "f1", msg_id: "m1", conv_id: "c0", sender_id: "peer-1", kind: "text", content: "收藏的文本：核对列表排版。", ts: now - 90_000, favorited_at: now - 60_000, media_path: null, media_size: 0, available: true, origin: "favorite", favorited: true },
+      { id: "f2", msg_id: "m2", conv_id: "c0", sender_id: "peer-1", kind: "file", content: JSON.stringify({ name: "季度报告.pdf", path: "/tmp/a.pdf", size: 2048, subtype: "file" }), ts: now - 120_000, favorited_at: now - 120_000, media_path: "/tmp/a.pdf", media_size: 2048, available: true, origin: "favorite", favorited: true },
     ];
-    const mountedFav = await bootPanel("/src/components/FavoritePanel.vue", `window.__probe.stubApi('listFavorites', ${JSON.stringify(favs)})`, 420, 700, "收藏的文本");
+    const mountedFav = await bootPanel("/src/components/FavoritePanel.vue", `window.__probe.favoritesStore(${JSON.stringify(favs)})`, 420, 700, "收藏的文本");
     out.favorites = await page(MEASURE_PANEL);
     fs.writeFileSync(outFile, JSON.stringify(out, null, 2));
     const F = out.favorites;
@@ -21808,15 +22299,17 @@ async function runFavorites(cdp, url) {
   const favs = [
     { id: "f1", msg_id: "m1", conv_id: "conv-1", sender_id: "peer-1", kind: "text",
       content: "收藏的文本：这是一条用来核对收藏列表与详情排版的消息。", ts: now - 90_000, favorited_at: now - 60_000,
-      media_path: null, media_size: 0, available: true },
+      media_path: null, media_size: 0, available: true, origin: "favorite", favorited: true },
     { id: "f2", msg_id: "m2", conv_id: "conv-1", sender_id: "peer-1", kind: "file",
       // 刻意超长（仍保留可搜索的“季度报告.pdf”前缀）：移动端必须省略而不是把「⋯」挤出屏幕。
       content: JSON.stringify({ name: "季度报告.pdf" + "超长文件名".repeat(20), path: "/tmp/季度报告.pdf", size: 20480, subtype: "file" }),
       ts: now - 120_000, favorited_at: now - 120_000,
-      media_path: "/tmp/季度报告.pdf", media_size: 20480, available: true },
+      media_path: "/tmp/季度报告.pdf", media_size: 20480, available: true, origin: "favorite", favorited: true },
+    // 自聊记录被显式收藏：origin 仍是 self、favorited=true ⇒「全部」只出现一次，
+    // 同时能在「收藏」与「发给自己」找到（01 的核心分类语义）。
     { id: "f3", msg_id: "m3", conv_id: "conv-1", sender_id: "self", kind: "code",
       content: "const answer = 42;", ts: now - 180_000, favorited_at: now - 180_000,
-      media_path: null, media_size: 0, available: true },
+      media_path: null, media_size: 0, available: true, origin: "self", favorited: true },
   ];
   const mount = async (width, height) => {
     await cdp.send("Page.navigate", { url });
@@ -21839,7 +22332,7 @@ async function runFavorites(cdp, url) {
     }
     await sleep(500);
     await cdp.eval(PAGE_FIXTURE);
-    await cdp.eval(`window.__probe.stubApi('listFavorites', ${JSON.stringify(favs)})`);
+    await cdp.eval(`window.__probe.favoritesStore(${JSON.stringify(favs)})`);
     const mounted = await cdp.eval("window.__probe.install('/src/components/FavoritePanel.vue', '', '')");
     await cdp.eval(`(() => {
       const h = document.getElementById('probe-host');
@@ -21856,30 +22349,30 @@ async function runFavorites(cdp, url) {
   };
   const info = () => cdp.eval(`(() => {
     const txt = document.body.innerText;
-    const rowTexts = [...document.querySelectorAll('button')]
-      .map((b) => (b.innerText || '').trim())
-      .filter((x) => x.includes('收藏的文本') || x.includes('季度报告.pdf') || x.includes('const answer'));
+    const rowEls = [...document.querySelectorAll('[data-record-id]')];
+    const rowTexts = rowEls.map((b) => (b.innerText || '').trim());
     const actions = [...document.querySelectorAll('button')]
       .map((b) => (b.innerText || '').trim())
-      .filter((x) => ['复制', '转发', '跳回原消息', '删除收藏', '查看图片', '另存为', '打开'].includes(x));
+      .filter((x) => ['复制', '转发', '跳回原消息', '取消收藏', '删除记录', '查看图片', '另存为', '打开'].includes(x));
     const detail = [...document.querySelectorAll('div')].find((d) => {
       const st = getComputedStyle(d);
       return st.position === 'fixed' && (d.innerText || '').includes('收藏的文本');
     });
     return {
       marks: [...document.querySelectorAll('#probe-host mark')].map((m) => (m.textContent || '').trim()),
-      txt, rows: rowTexts.length, rowTexts, actions,
+      txt, rows: rowEls.length, rowTexts, ids: rowEls.map((b) => b.dataset.recordId), actions,
       vw: innerWidth,
       hostW: (() => { const h = document.getElementById('probe-host'); return h ? Math.round(h.getBoundingClientRect().width) : 0; })(),
       headerText: (document.querySelector('header') || {}).innerText || '',
-      search: !!document.querySelector('input[placeholder*="搜索收藏"]'),
+      search: !!document.querySelector('input[placeholder*="搜索记录和原文"]'),
       // 绑到常量上的 maxlength 必须真的产出属性与 DOM 值 —— 绑错名字时 Vue 只会安静地不写属性，
       // 界面看不出区别，但上限已经消失（用户能把整段日志粘进搜索框）。
       searchMaxlen: (() => {
-        const i = document.querySelector('input[placeholder*="搜索收藏"]');
+        const i = document.querySelector('input[placeholder*="搜索记录和原文"]');
         return i ? { attr: i.getAttribute('maxlength'), dom: i.maxLength } : null;
       })(),
-      chips: [...document.querySelectorAll('button[aria-pressed]')].map((b) => b.innerText.trim()),
+      origins: [...document.querySelectorAll('button[data-record-origin]')].map((b) => b.dataset.recordOrigin),
+      chips: [...document.querySelectorAll('button[data-record-format]')].map((b) => b.innerText.trim()),
       chipsPressed: [...document.querySelectorAll('button[aria-pressed="true"]')].map((b) => b.innerText.trim()),
       picked: txt.includes('从左侧选一条收藏查看详情'),
       noMatch: txt.includes('没有匹配的收藏'),
@@ -21910,9 +22403,75 @@ async function runFavorites(cdp, url) {
     let s = await info();
     check("收藏面板：真实 store 拉取并渲染三条，搜索 / 五个筛选 / 空详情提示齐全",
       mounted && mounted.ok === true && s.rows === 3
-        && s.search && s.chips.length === 5 && s.picked,
+        && s.ids.join(",") === "f1,f2,f3"
+        && s.search && s.chips.length === 5 && s.origins.join(",") === "all,favorites,notes,self" && s.picked,
       "3 行 / 5 chips / 空详情提示",
       JSON.stringify({ rows: s.rows, chips: s.chips, search: s.search, picked: s.picked }));
+
+    // 01 分类：按 origin/favorited 过滤；已收藏的自聊记录在「全部」只出现一次。
+    await clickText("收藏", "button[data-record-origin]");
+    s = await info();
+    check("个人记录分类·收藏：聊天收藏 + 显式收藏的自聊记录（f1/f2/f3）",
+      s.ids.join(",") === "f1,f2,f3" && s.rowTexts.length === 3,
+      "f1,f2,f3", JSON.stringify({ ids: s.ids, rows: s.rows }));
+    await clickText("发给自己", "button[data-record-origin]");
+    s = await info();
+    check("个人记录分类·发给自己：自聊记录（含已收藏）",
+      s.ids.join(",") === "f3",
+      "仅 f3", JSON.stringify(s.ids));
+    await clickText("笔记", "button[data-record-origin]");
+    s = await info();
+    check("个人记录分类·笔记：没有笔记时给出空结果提示",
+      s.rows === 0 && s.noMatch,
+      "0 行 + 没有匹配的收藏", JSON.stringify({ rows: s.rows, noMatch: s.noMatch }));
+    await clickText("全部", "button[data-record-origin]");
+    s = await info();
+    check("个人记录分类·全部：已收藏的自聊记录只出现一次（3 条不重复）",
+      s.ids.join(",") === "f1,f2,f3" && new Set(s.ids).size === s.ids.length,
+      "f1,f2,f3 且无重复", JSON.stringify(s.ids));
+
+    // 01 取消收藏：自聊已收藏的主按钮是取消收藏（只清 favorited，不删记录）。
+    await clickText("发给自己", "button[data-record-origin]");
+    await clickText("const answer");
+    s = await info();
+    check("自聊已收藏的详情主按钮是「取消收藏」而不是「删除记录」",
+      s.actions.includes("取消收藏") && !s.actions.includes("删除记录"),
+      "取消收藏在 / 删除记录不在", JSON.stringify(s.actions));
+    const unfavStub = await cdp.eval(`(async () => {
+      const m = await import('/src/api/index.ts');
+      m.api.unfavoritePersonalRecord = async (id) => {
+        const list = window.__probeFavorites.rows;
+        window.__probeFavorites.rows = list.map(f => f.id === id ? { ...f, favorited: false } : f);
+      };
+      const btn = document.querySelector('[data-record-remove="unfavorite"]');
+      if (!btn) return { clicked: false };
+      btn.click();
+      await new Promise(r => setTimeout(r, 250));
+      const confirm = document.querySelector('[data-confirm-unfavorite]');
+      if (!confirm) return { clicked: true, confirm: false };
+      confirm.click();
+      await new Promise(r => setTimeout(r, 500));
+      return { clicked: true, confirm: true };
+    })()`);
+    await sleep(250);
+    check("取消收藏确认可点，走 unfavorite_personal_record（不是 remove_favorite）",
+      unfavStub?.clicked === true && unfavStub?.confirm === true,
+      "clicked + confirm", JSON.stringify(unfavStub));
+    await clickText("收藏", "button[data-record-origin]");
+    s = await info();
+    check("取消收藏后：收藏分类只剩聊天收藏 f1/f2",
+      s.ids.join(",") === "f1,f2",
+      "f1,f2", JSON.stringify(s.ids));
+    await clickText("发给自己", "button[data-record-origin]");
+    s = await info();
+    check("取消收藏后：记录仍保留在「发给自己」",
+      s.ids.join(",") === "f3",
+      "f3 仍在", JSON.stringify(s.ids));
+    await clickText("全部", "button[data-record-origin]");
+    s = await info();
+    check("取消收藏后：全部仍 3 条且 f3 只出现一次（记录没有丢）",
+      s.ids.join(",") === "f1,f2,f3",
+      "f1,f2,f3", JSON.stringify(s.ids));
 
     check("收藏搜索框的 maxlength 由常量绑定产出真数（绑错名字时 Vue 只安静地不写属性）",
       s.searchMaxlen && s.searchMaxlen.attr === "50" && s.searchMaxlen.dom === 50,
@@ -21920,7 +22479,7 @@ async function runFavorites(cdp, url) {
       JSON.stringify(s.searchMaxlen));
 
     const searchPt = await cdp.eval(`(() => {
-      const i = document.querySelector('input[placeholder*="搜索收藏"]');
+      const i = document.querySelector('input[placeholder*="搜索记录和原文"]');
       if (!i) return null;
       const r = i.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
@@ -21944,7 +22503,7 @@ async function runFavorites(cdp, url) {
       JSON.stringify({ rows: s.rows, noMatch: s.noMatch, pressed: s.chipsPressed }));
 
     await cdp.eval(`(() => {
-      const i = document.querySelector('input[placeholder*="搜索收藏"]');
+      const i = document.querySelector('input[placeholder*="搜索记录和原文"]');
       if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
       return true;
     })()`);
@@ -21957,17 +22516,46 @@ async function runFavorites(cdp, url) {
       });
     }
     await sleep(200);
-    await clickText("全部");
+    await clickText("全部", "button[data-record-format]");
     s = await info();
     check("清空搜索 + 回到『全部』：三条恢复（筛选是真状态，不是一次性渲染）",
       s.rows === 3 && s.chipsPressed.includes("全部") && !s.noMatch,
       "3 行 + 全部激活", JSON.stringify({ rows: s.rows, pressed: s.chipsPressed }));
 
+    const noteCheck = await cdp.eval(`(async () => {
+      const {api} = await import('/src/api/index.ts');
+      const {t} = await import('/src/i18n/index.ts');
+      const original = window.__probeFavorites.rows;
+      let writes = 0;
+      api.savePersonalRecord = async (id, title, body, revision) => {
+        if (id !== null || revision !== 0 || body !== 'New record content') throw Error('invalid note');
+        writes++;
+        window.__probeFavorites.rows = [
+          {...original[0], id:'note-test', msg_id:'note-test', conv_id:'', kind:'text', content:body, origin:'note', favorited:false, edit:{title,body,revision:1,editedAt:Date.now()}},
+          ...original,
+        ];
+        return 'note-test';
+      };
+      document.querySelector('[data-create-note]').click();
+      const wait = () => new Promise(resolve => setTimeout(resolve,350));
+      await wait();
+      const editor = document.querySelector('[role="dialog"] textarea');
+      if (!editor) return {writes, editor:false};
+      editor.value='New record content';
+      editor.dispatchEvent(new Event('input', {bubbles:true}));
+      await wait();
+      [...document.querySelectorAll('[role="dialog"] button')].find(b => b.innerText.trim()===t('common.save'))?.click();
+      await wait();
+      const visible=document.body.innerText.includes('New record content');
+      return {writes,visible};
+    })()`);
+    check("新建笔记提交一次，保存后能在个人记录中读回", noteCheck?.writes === 1 && noteCheck?.visible,
+      "one saved record",JSON.stringify(noteCheck));
     const clicked = await clickText("收藏的文本");
     s = await info();
     check("点文本收藏：右栏显示全文与底部操作条，空详情提示消失",
       clicked && s.txt.includes("这是一条用来核对收藏列表与详情排版的消息")
-        && ["复制", "转发", "跳回原消息", "删除收藏"].every((x) => s.actions.includes(x)) && !s.picked,
+        && ["复制", "转发", "跳回原消息", "删除记录"].every((x) => s.actions.includes(x)) && !s.picked,
       "全文 + 复制/转发/跳回/删除 + 空提示消失",
       JSON.stringify({ actions: s.actions, picked: s.picked }));
     if (SHOT_PATH) {
@@ -28167,10 +28755,10 @@ async function runFavThumb(cdp, url) {
     id: "fav-shot", msg_id: "m-shot", conv_id: "conv-1", sender_id: "peer-1", kind: "image",
     content: JSON.stringify({ name: "image-172e3789.png", path: "/tmp/image-172e3789.png", size: 887271, subtype: "image" }),
     ts: now - 60_000, favorited_at: now - 60_000,
-    media_path: "/tmp/image-172e3789.png", media_size: 887271, available: true,
+    media_path: "/tmp/image-172e3789.png", media_size: 887271, available: true, origin: "favorite", favorited: true,
   };
   const bytes = await cdp.eval("window.__probe.favShotPng()");
-  await cdp.eval("window.__probe.stubApi('listFavorites', " + JSON.stringify([fav]) + ")");
+  await cdp.eval("window.__probe.favoritesStore(" + JSON.stringify([fav]) + ")");
   await cdp.eval("window.__probe.stubApi('readFavoritePreview', " + JSON.stringify(bytes) + ")");
 
   const mounted = await cdp.eval("window.__probe.install('/src/components/FavoritePanel.vue', '', '')");
@@ -29828,7 +30416,7 @@ async function runNavIcon(cdp, url) {
     "lucide-message-circle-icon / path 与通讯录不同",
     JSON.stringify(chats));
 
-  // ⚠️ 收藏画板定的是**书签**（不是星标，navIcons.ts 注释自述）；而且 NavIcon 没有
+  // ⚠️ 03：个人记录入口使用带笔迹的记事本（notebook-pen）；而且 NavIcon 没有
   // sizeClass 这个 prop —— 尺寸档走 variant（rail 23px / tab 21px，NAV_ICON_SIZE_CLASS）。
   // 旧判据传的 sizeClass 被静默丢弃 ⇒ 两次读到的都是 rail 23px，「class 不同」必然假红。
   await mount({ name: "favorites", active: true, variant: "rail" });
@@ -29836,19 +30424,39 @@ async function runNavIcon(cdp, url) {
   await mount({ name: "favorites", active: true, variant: "tab" });
   const mob = await read();
   check("同一语义在 PC 栏与移动端是同一只图标，只换尺寸档（rail 23 / tab 21）",
-    pc.present === true && mob.present === true && /lucide-bookmark-icon/.test(pc.cls)
+    pc.present === true && mob.present === true && /lucide-notebook-pen-icon/.test(pc.cls)
       && pc.dHead === mob.dHead && pc.cls !== mob.cls
       && /h-\[23px\]/.test(pc.cls) && /h-\[21px\]/.test(mob.cls),
-    "lucide-bookmark-icon / path 相同 / 尺寸档 23 vs 21",
+    "lucide-notebook-pen-icon / path 相同 / 尺寸档 23 vs 21",
     JSON.stringify({ pcClass: pc.cls, mobClass: mob.cls }));
 
   await mount({ name: "links", active: true });
   const links = await read();
-  // ⚠️ 链接画板定的是**链环**（link2），不是 compass —— compass 是更早一版的造型，
+  // ⚠️ 03：外部链接使用带地址栏的浏览器窗口（app-window），与个人记录入口区分；
   // 换造型时判据没跟着走（navIcons.ts：名字必须是 iconRegistry 里已有的 kebab 键）。
-  check("链接语义映射到 lucide link2（画板：链环）",
-    links.present === true && /lucide-link2-icon/.test(links.cls),
-    "lucide-link2-icon", JSON.stringify(links));
+  check("外部链接使用 app-window 图标",
+    links.present === true && /lucide-app-window-icon/.test(links.cls),
+    "lucide-app-window-icon", JSON.stringify(links));
+  // 反例自证：拿同一判据形状去验旧图标（bookmark / link2）必须不通过；
+  // 先确认替换锚点真的命中，否则「旧图标被拒」只是空转。
+  const legacyFav = pc.cls.replace("lucide-notebook-pen-icon", "lucide-bookmark-icon");
+  const legacyLinks = links.cls.replace("lucide-app-window-icon", "lucide-link2-icon");
+  const acceptsNav = (favCls, linkCls) =>
+    /lucide-notebook-pen-icon/.test(favCls) && /lucide-app-window-icon/.test(linkCls);
+  check("反例自证：旧书签 bookmark / 旧链环 link2 不满足新的导航判据",
+    legacyFav !== pc.cls && legacyLinks !== links.cls
+      && acceptsNav(pc.cls, links.cls)
+      && !acceptsNav(legacyFav, links.cls)
+      && !acceptsNav(pc.cls, legacyLinks),
+    "旧图标被拒（替换锚点真实命中）",
+    JSON.stringify({ legacyFav, legacyLinks }));
+  const newIconsRegistered = await cdp.eval(`(async () => {
+    const R = await import('/src/components/ui/iconRegistry.ts');
+    return ['notebook-pen', 'app-window'].map((k) => !!R.ICON_COMPONENTS[k]);
+  })()`);
+  check("iconRegistry 已登记 notebook-pen 与 app-window",
+    newIconsRegistered?.[0] === true && newIconsRegistered?.[1] === true,
+    "两枚图标都在 iconRegistry", JSON.stringify(newIconsRegistered));
 
   // 唯一造型表还在、且恰好四枚：运行时不直接拿 path（lucide 是唯一来源），只对账键与导出形态。
   const table = await cdp.eval(`(async () => {
@@ -33974,6 +34582,15 @@ async function runTapSafe(cdp, url) {
     const rows = [];
     for (const info of infos) {
       if (!info.visible) continue;
+      // 只露出一半的控件（列表末行、窄屏底部）先像用户一样滚到完整可见再量 5 点：
+      // 不滚的话，下半截在视口外必然 elementFromPoint 落空，红的是量具不是热区。
+      // 只做 nearest 滚动：本就完整可见的控件（头部/顶部 tab）位置不变。
+      await cdp.eval(`(() => {
+        const el = document.querySelectorAll(${JSON.stringify(selector)})[${info.i}];
+        if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+        return true;
+      })()`);
+      await sleep(30);
       const tag = scope + "#" + info.i;
       await cdp.eval("window.__tap.mark(" + JSON.stringify(selector) + "," + info.i + "," + JSON.stringify(tag) + ")");
       const m = await cdp.eval("window.__tap.measure(" + JSON.stringify(selector) + "," + info.i + ")");

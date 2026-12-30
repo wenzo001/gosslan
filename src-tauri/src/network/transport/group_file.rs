@@ -1386,6 +1386,8 @@ async fn handle_group_file_done(
             return;
         }
     };
+    // 群文件成品同样纳入受管索引：同内容硬链接去重；群任务/群文件仍按 cid 引用时保留。
+    crate::commands::index_managed_copy(state, &final_path, gf.size).await;
     // 全部成功：正式文件已落盘 → completed / progress 1.0 → 气泡转 delivered → 清理
     {
         // 三张表**同一个事务**（2026-10-15 全链路审计 ⑥）。这一格此前有三处各自吞错：`let _ =` /
@@ -1557,6 +1559,11 @@ async fn handle_group_file_done(
     }
     // 完成确认：无论 ACK 发送成败，file_key 已清理不再保留（ACK 丢失由后续阶段处理）
     send_group_file_complete_ack(state, &transfer_id, &group_id, &sender_id, true).await;
+    // P0-02：接收已终态；清空历史期间被删消息的文件此刻按引用复核/回收。
+    let reclaim_state = state.clone();
+    drop(tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::collect_retired_files(&reclaim_state);
+    }));
 }
 
 /// 向原始群文件发送者回送接收完成确认（receiver → sender）。
@@ -1762,6 +1769,13 @@ pub(crate) fn apply_group_file_ack(
         let _ = state
             .app
             .emit("message-acked", &format!("gfile-{transfer_id}"));
+    }
+    if bubble.is_some() {
+        // P0-02：群文件终态后重新检查引用并回收（清空历史保留的在途资源在此收尾）。
+        let reclaim_state = state.clone();
+        drop(tauri::async_runtime::spawn_blocking(move || {
+            crate::commands::collect_retired_files(&reclaim_state);
+        }));
     }
     Ok(outcome)
 }

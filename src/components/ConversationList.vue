@@ -46,6 +46,7 @@ import { api, APP_ACTION, onAction } from "@/api";
 import { groupByInitial } from "@/utils/nameGroup";
 import { pinyinMatch } from "@/utils/pinyinMatch";
 import { isSelfConversation, selfFriendOf } from "@/utils/selfChat";
+import { formatBytes } from "@/utils/format";
 import { MAX_SEARCH_KEYWORD_CHARS } from "@/utils/validation";
 import { formatQueueCount } from "@/utils/queueCount";
 import { createInitScope } from "@/utils/initScope";
@@ -55,7 +56,7 @@ import { dropPointToCss } from "@/utils/dropPoint";
 import { POPOVER_EDGE } from "@/utils/popoverBounds";
 import { useDropSend, type DropTarget } from "@/composables/useDropSend";
 import DropSendConfirm from "@/components/chat/DropSendConfirm.vue";
-import type { BotView, Conversation, Friend } from "@/types";
+import type { BotView, Conversation, Friend, HistoryCleanupPreview, HistoryCleanupResult } from "@/types";
 // 主界面版本号：唯一数据源就是 package.json（与设置「关于」同一个 import），不许第二处手写。
 import { version } from "../../package.json";
 
@@ -119,6 +120,8 @@ const dropPending = drop.pending;
 const dropBody = drop.body;
 const dropItems = drop.items;
 const dropScope = createInitScope();
+/** 一次拖放读元数据期间（pending 尚未落值）不接收第二次拖入，避免静默替换清单。 */
+let dropStaging = false;
 
 /** 这一行能不能接文件：好友单聊 / 群聊（与聊天面板同一口径；自聊不收附件）。 */
 function canDropOnConv(convId: string): boolean {
@@ -155,6 +158,17 @@ function dropTargetFor(convId: string): DropTarget {
   return { convId, body: t("chat.dropConfirmPeer", { name }) };
 }
 
+/** 确认发送前复核冻结目标仍有效：失效则保留清单、不发送也不改投当前会话。 */
+function confirmDrop() {
+  const batch = drop.pending.value;
+  if (!batch) return;
+  if (!chat.conversations.some((c) => c.id === batch.target.convId)) {
+    app.toast(t("msg.forwardTargetGone"), "error");
+    return;
+  }
+  drop.confirm();
+}
+
 onMounted(() => {
   if (app.isMobile) return; // 拖拽是桌面端行为
   void getCurrentWebview()
@@ -168,7 +182,12 @@ onMounted(() => {
         const id = dropRowId.value;
         dropRowId.value = null;
         if (!id || p.paths.length === 0) return;
-        void drop.stage(p.paths, dropTargetFor(id));
+        // 确认框还开着（或上一批还在读元数据）时，第二次拖入不得替换待发送清单与目标。
+        if (dropStaging || dropPending.value) return;
+        dropStaging = true;
+        void drop.stage(p.paths, dropTargetFor(id)).finally(() => {
+          dropStaging = false;
+        });
         return;
       }
       dropRowId.value = null; // leave
@@ -868,9 +887,180 @@ async function confirmDeleteFriend() {
 
 // ---------------- 删除聊天记录（仅本地，二次确认） ----------------
 const pendingDelete = ref<Conversation | null>(null);
+const historyPreview = ref<HistoryCleanupPreview | null>(null);
+const cleanupResult = ref<HistoryCleanupResult | null>(null);
+const cleanupError = ref("");
+/**
+ * 清理确认框的状态机：
+ * previewing（核对范围）→ ready（确认）→ clearing（提交中，禁重复）→
+ * done（仍有待回收附件，可重试回收）/ 自动关闭；preview-error / clear-error 保留弹窗可重试。
+ * 范围一旦预览成功就冻结在 historyPreview（throughId/boundary），失败重试复用同一范围。
+ */
+type CleanupPhase = "idle" | "previewing" | "ready" | "clearing" | "done" | "preview-error" | "clear-error" | "reclaiming";
+const cleanupPhase = ref<CleanupPhase>("idle");
+let cleanupSeq = 0;
+
+async function loadHistoryPreview() {
+  const conv = pendingDelete.value;
+  const seq = ++cleanupSeq;
+  historyPreview.value = null;
+  cleanupResult.value = null;
+  cleanupError.value = "";
+  if (!conv) {
+    cleanupPhase.value = "idle";
+    return;
+  }
+  cleanupPhase.value = "previewing";
+  try {
+    const preview = await api.previewHistoryCleanup(conv.id);
+    if (seq !== cleanupSeq || pendingDelete.value !== conv) return;
+    historyPreview.value = preview;
+    cleanupPhase.value = "ready";
+  } catch (error) {
+    if (seq !== cleanupSeq || pendingDelete.value !== conv) return;
+    cleanupPhase.value = "preview-error";
+    cleanupError.value = t("conv.historyPreviewFail");
+    app.toastError(error, cleanupError.value);
+  }
+}
+
+watch(pendingDelete, (conv) => {
+  if (conv) void loadHistoryPreview();
+  else {
+    cleanupSeq += 1;
+    cleanupPhase.value = "idle";
+    cleanupError.value = "";
+    historyPreview.value = null;
+    cleanupResult.value = null;
+  }
+});
 const pendingDeleteIsSelf = computed(() =>
   isSelfConversation(pendingDelete.value, app.device?.device_id),
 );
+const cleanupBusy = computed(() => cleanupPhase.value === "clearing" || cleanupPhase.value === "reclaiming");
+const cleanupConfirmLabel = computed(() => {
+  if (cleanupPhase.value === "preview-error" || cleanupPhase.value === "clear-error") return t("common.retry");
+  if (cleanupPhase.value === "done") return t("conv.historyRetryReclaim");
+  return t("conv.clearLocal");
+});
+const cleanupCancelLabel = computed(() =>
+  cleanupPhase.value === "done" || cleanupPhase.value === "clear-error" ? t("common.close") : t("common.cancel"),
+);
+const cleanupConfirmDisabled = computed(() => {
+  if (cleanupPhase.value === "previewing" || cleanupPhase.value === "clearing" || cleanupPhase.value === "reclaiming") return true;
+  if (cleanupPhase.value === "ready") return !historyPreview.value || historyPreview.value.count === 0;
+  if (cleanupPhase.value === "done") return !cleanupResult.value || cleanupResult.value.pendingAttachments === 0;
+  return false;
+});
+/** 保留原因只认后端稳定码；未知新码原样显示便于诊断，不静默吞掉。 */
+function retainedReasonLabel(code: string): string {
+  switch (code) {
+    case "unmanaged": return t("conv.historyRetain.unmanaged");
+    case "missing": return t("conv.historyRetain.missing");
+    case "favorite": return t("conv.historyRetain.favorite");
+    case "other_chat": return t("conv.historyRetain.other_chat");
+    case "in_flight": return t("conv.historyRetain.in_flight");
+    case "shared": return t("conv.historyRetain.shared");
+    default: return code;
+  }
+}
+const retainedReasonLabels = computed(() =>
+  (historyPreview.value?.retainedReasons ?? []).map(retainedReasonLabel),
+);
+
+/** 清理完成/失败后刷新会话列表与当前会话消息缓存（旧消息不得留在界面/搜索预览里）。 */
+async function refreshAfterHistoryCleanup(convId: string | undefined) {
+  const jobs: Promise<unknown>[] = [chat.refreshConversations()];
+  if (convId) jobs.push(chat.loadMessages(convId));
+  await Promise.allSettled(jobs);
+}
+
+function historyDoneToast(result: HistoryCleanupResult): string {
+  const parts = [t("conv.historyDone", { count: result.removed })];
+  if (result.freedBytes > 0) parts.push(t("conv.historyFreed", { bytes: formatBytes(result.freedBytes) }));
+  if (result.pendingAttachments > 0) parts.push(t("conv.historyPendingReclaim", { count: result.pendingAttachments }));
+  return parts.join(t("common.sep.comma"));
+}
+
+/**
+ * 真正的清理提交：只使用预览时冻结的 (throughId, boundary) 范围。
+ * 提交中禁止重复触发（按钮/关闭/Esc 由 ConfirmDialog busy 锁住，这里再兜底）。
+ * 失败保留同一范围供重试（后端按 through_id 幂等续跑，已删批次不会重删）。
+ */
+async function runHistoryCleanup() {
+  const conv = pendingDelete.value;
+  const range = historyPreview.value;
+  if (!conv || !range || cleanupBusy.value) return;
+  cleanupPhase.value = "clearing";
+  cleanupError.value = "";
+  try {
+    const result = await api.clearLocalHistory(conv.id, range.throughId, range.boundary);
+    if (pendingDelete.value !== conv) return;
+    cleanupResult.value = { ...result };
+    await refreshAfterHistoryCleanup(conv.id);
+    if (cleanupResult.value.pendingAttachments > 0) {
+      cleanupPhase.value = "done";
+      app.toast(historyDoneToast(cleanupResult.value), "info");
+    } else {
+      app.toast(historyDoneToast(cleanupResult.value), "success");
+      pendingDelete.value = null;
+    }
+  } catch (e) {
+    if (pendingDelete.value !== conv) return;
+    // 另一窗口/后台已把同一范围清掉或推进了边界：旧冻结范围已失效，必须重新预览让用户
+    // 面对新范围再次确认（不能拿过期范围反复重试，也不能按当前时间偷偷扩大范围）。
+    const detail = e instanceof Error ? e.message : String(e);
+    if (detail.includes("STALE_HISTORY_PREVIEW")) {
+      app.toastError(e, t("conv.historyPreviewFail"));
+      void loadHistoryPreview();
+      return;
+    }
+    cleanupPhase.value = "clear-error";
+    cleanupError.value = t("conv.historyClearFail");
+    app.toastError(e, cleanupError.value);
+    // 中途失败可能已经删掉部分批次：仍刷新一次，界面显示真实剩余，重试复用同一冻结范围。
+    void refreshAfterHistoryCleanup(conv.id);
+  }
+}
+
+/** 待回收附件重试：调用 retry_file_reclaim；累计本次实际释放量，pending 归零才关闭。 */
+async function retryHistoryReclaim() {
+  const conv = pendingDelete.value;
+  if (!conv || !cleanupResult.value || cleanupBusy.value || cleanupPhase.value !== "done") return;
+  cleanupPhase.value = "reclaiming";
+  cleanupError.value = "";
+  try {
+    const r = await api.retryFileReclaim();
+    if (pendingDelete.value !== conv || !cleanupResult.value) return;
+    cleanupResult.value = {
+      ...cleanupResult.value,
+      freedBytes: cleanupResult.value.freedBytes + r.freedBytes,
+      pendingAttachments: r.pendingAttachments,
+    };
+    await refreshAfterHistoryCleanup(conv.id);
+    if (cleanupResult.value.pendingAttachments > 0) {
+      cleanupPhase.value = "done";
+      app.toast(t("conv.historyPendingReclaim", { count: cleanupResult.value.pendingAttachments }), "info");
+    } else {
+      app.toast(historyDoneToast(cleanupResult.value), "success");
+      pendingDelete.value = null;
+    }
+  } catch (e) {
+    if (pendingDelete.value !== conv) return;
+    cleanupPhase.value = "done";
+    cleanupError.value = t("conv.historyReclaimFail");
+    app.toastError(e, cleanupError.value);
+  }
+}
+
+/** 确认按钮的多态入口：重试预览 / 重试清理 / 提交清理 / 重试回收。 */
+async function onCleanupConfirm() {
+  if (cleanupBusy.value) return;
+  if (cleanupPhase.value === "preview-error") return loadHistoryPreview();
+  if (cleanupPhase.value === "clear-error") return runHistoryCleanup();
+  if (cleanupPhase.value === "done") return retryHistoryReclaim();
+  if (cleanupPhase.value === "ready") return runHistoryCleanup();
+}
 
 /**
  * 会话行右键 / 长按 → 弹统一菜单（用户 2026-09-12 晚 #3：
@@ -927,18 +1117,6 @@ async function onToggleDndConv() {
     if (saved) app.toast(t(next ? "conv.dndOnToast" : "conv.dndOffToast"), "success");
   } catch (e) {
     app.toastError(e, t("conv.dndFail"));
-  }
-}
-
-async function confirmDeleteConv() {
-  const c = pendingDelete.value;
-  pendingDelete.value = null;
-  if (!c) return;
-  try {
-    await chat.deleteConversation(c.id);
-    app.toast(t("conv.toast.historyDeleted", { name: c.name }), "success");
-  } catch (e) {
-    app.toastError(e, t("common.deleteFail"));
   }
 }
 
@@ -1608,19 +1786,59 @@ useEventListener(document, "click", closeFriendMenu);
       </ul>
     </ConfirmDialog>
 
-    <!-- 二次确认：删除聊天记录（仅本地清理，不影响对方） -->
+    <!-- 二次确认：清空聊天记录（仅本地清理，不影响对方）；范围在预览时冻结 -->
     <ConfirmDialog
       :open="pendingDelete !== null"
       :title="t('conv.delete')"
-      :confirm-label="t('common.delete')"
+      :confirm-label="cleanupConfirmLabel"
+      :cancel-label="cleanupCancelLabel"
+      :danger="cleanupPhase !== 'done'"
+      :confirm-disabled="cleanupConfirmDisabled"
+      :busy="cleanupBusy"
       @cancel="pendingDelete = null"
-      @confirm="confirmDeleteConv"
+      @confirm="onCleanupConfirm"
     >
       <p class="text-body text-[var(--gosslan-text)]">
         <template v-if="pendingDeleteIsSelf">{{ t("conv.deleteSelf.body") }}</template>
         <template v-else>{{ t("conv.delete.bodyPrefix") }}<span class="font-medium text-[var(--gosslan-danger-ink)]">{{ pendingDelete?.name }}</span>{{ t("conv.delete.bodySuffix") }}</template>
       </p>
-      <ul class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
+      <p v-if="cleanupPhase === 'previewing'" class="text-meta text-[var(--gosslan-text-2)]" role="status">
+        {{ t("conv.historyPending") }}
+      </p>
+      <template v-else-if="historyPreview">
+        <p class="text-meta text-[var(--gosslan-text-2)]">
+          {{ t("conv.historyRange", { count: historyPreview.count, files: historyPreview.attachments }) }}
+        </p>
+        <p class="text-meta text-[var(--gosslan-text-2)]" data-history-reclaim>
+          {{ t("conv.historyReclaim", { bytes: formatBytes(historyPreview.reclaimableBytes) }) }}
+        </p>
+        <template v-if="historyPreview.retainedAttachments > 0 || retainedReasonLabels.length">
+          <p class="text-meta text-[var(--gosslan-text-2)]" data-history-retained>
+            {{ t("conv.historyRetained", { count: historyPreview.retainedAttachments }) }}
+          </p>
+          <ul v-if="retainedReasonLabels.length" class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
+            <li v-for="(reason, i) in retainedReasonLabels" :key="`${i}-${reason}`">· {{ reason }}</li>
+          </ul>
+        </template>
+      </template>
+      <p v-if="cleanupBusy" class="text-meta text-[var(--gosslan-text-2)]" role="status">
+        {{ t("conv.historyBusy") }}
+      </p>
+      <p v-if="cleanupError" class="break-words text-meta text-[var(--gosslan-danger-ink)]" role="alert">
+        {{ cleanupError }}
+      </p>
+      <div
+        v-if="cleanupResult"
+        class="rounded-[var(--gosslan-radius-md)] bg-[var(--gosslan-hover)] px-3 py-2 text-meta text-[var(--gosslan-text)]"
+        data-history-result
+      >
+        <p>{{ t("conv.historyDone", { count: cleanupResult.removed }) }}</p>
+        <p>{{ t("conv.historyFreed", { bytes: formatBytes(cleanupResult.freedBytes) }) }}</p>
+        <p v-if="cleanupResult.pendingAttachments > 0" class="text-[var(--gosslan-warning-text-ink)]">
+          {{ t("conv.historyPendingReclaim", { count: cleanupResult.pendingAttachments }) }}
+        </p>
+      </div>
+      <ul v-if="!cleanupResult && cleanupPhase !== 'clear-error'" class="space-y-1 text-meta text-[var(--gosslan-text-2)]">
         <template v-if="!pendingDeleteIsSelf">
           <li>· {{ t("conv.delete.item1") }}</li>
           <li>· {{ t("conv.delete.item2") }}</li>
@@ -1636,7 +1854,7 @@ useEventListener(document, "click", closeFriendMenu);
       :body="dropBody"
       :items="dropItems"
       @cancel="drop.cancel"
-      @confirm="drop.confirm"
+      @confirm="confirmDrop"
     />
   </div>
 </template>

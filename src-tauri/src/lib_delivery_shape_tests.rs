@@ -2934,22 +2934,24 @@ fn group_command_rejections_are_traced_not_silent() {
 
 /// 收藏 / 预览 / 清数据的**失败与拒绝**必须留痕（闭环矩阵「可诊断可追溯」）。
 ///
-/// 守两层：① 调用点数（分母）＝10；② 每个 `reason` 字面量都必须出现在某个
+/// 守两层：① 调用点数（分母）＝13；② 每个 `reason` 字面量都必须出现在某个
 /// `reject_favorite(` 调用里（同一句内，跨行也算）—— 只数"码出现过"会被别处的同名串骗过。
 /// 纯输入校验（批量超上限、导出路径为空）刻意不在这个族里。
 #[test]
 fn favorite_failure_paths_are_traced_not_silent() {
     let src = include_str!("commands/favorites.rs");
     let calls = src.matches("reject_favorite(").count() - 1; // 扣掉 fn 定义
-    assert_eq!(calls, 10, "留痕调用点数变了（{calls}）⇒ 本判据的分母要跟着改");
+    assert_eq!(calls, 13, "留痕调用点数变了（{calls}）⇒ 本判据的分母要跟着改");
     let reasons = [
         ("add", "source_gone", 1),
         ("add", "copy_failed", 1),
+        ("add", "attachment_incomplete", 1),
+        ("add", "attachment_copy_failed", 1),
         ("preview", "file_gone", 1),
         ("preview", "too_large", 1),
         ("content_preview", "content_missing", 1),
         ("content_preview", "store_read_failed", 1),
-        ("content_preview", "path_escape", 1),
+        ("content_preview", "path_escape", 2),
         ("content_preview", "file_gone", 1),
         ("content_preview", "too_large", 1),
         ("clear_data", "partial_fs_error", 1),
@@ -3117,7 +3119,7 @@ fn clear_chat_data_covers_every_table_or_says_why_not() {
     cleared.dedup();
 
     // 局部清（`LIKE` 删前缀）与显式豁免（带理由）。豁免是**产品口径**，不是"忘了"。
-    let partial = ["settings", "conversation_clocks"];
+    let partial = ["settings", "conversation_clocks", "managed_copies"];
     let exempt = [
         ("friends", "通讯录不是聊天数据：清聊天记录不该把好友删掉"),
         (
@@ -3144,6 +3146,22 @@ fn clear_chat_data_covers_every_table_or_says_why_not() {
             "share_event_tombstones",
             "迟到回执需要最小删除墓碑，旧版清除聊天数据不删除",
         ),
+        (
+            "personal_records",
+            "个人记录是用户主动保存的独立内容（标题/编辑稿/删除墓碑），普通清除聊天数据保留收藏时也必须保留它；显式删除走记录入口",
+        ),
+        (
+            "favorite_content_refs",
+            "收藏间接附件（合并转发/任务卡图片）的独立副本索引，与 favorites 同生命周期；普通清除聊天数据不得删",
+        ),
+        (
+            "managed_reclaim",
+            "受管文件身份账本：隔离回收前的身份复核需要它，不能被清除数据抹掉导致无法安全回收",
+        ),
+        (
+            "reclaim_quarantine",
+            "可恢复隔离日志：隔离中的字节与引用还原依赖它，普通清除数据必须保留待回收器处理",
+        ),
     ];
     for (t, why) in exempt {
         assert!(!why.trim().is_empty(), "豁免表 {t} 没写理由");
@@ -3169,6 +3187,42 @@ fn clear_chat_data_covers_every_table_or_says_why_not() {
         .filter(|t| !tables.iter().any(|x| x == t))
         .collect();
     assert!(ghosts.is_empty(), "清表清单里有 schema 中不存在的表（改名/删表后没同步）：{ghosts:?}");
+
+    // `managed_copies` 不是整表清：收藏副本必须留着。清库末尾只把「找不到收藏归属」的
+    // 残留标记为 retired，再交给 collect_retired_files 按零引用回收。锚点必须真的在源码里，
+    // 否则 partial 只是声明、这些副本就会永远不回收。
+    for (table, sql) in [
+        (
+            "conversation_clocks",
+            "DELETE FROM conversation_clocks WHERE conv_id LIKE 'group:%'",
+        ),
+        (
+            "managed_copies",
+            "UPDATE managed_copies SET retired=1",
+        ),
+    ] {
+        assert!(
+            fav.contains(sql),
+            "`{table}` 登记成按行处理，但源码里找不到对应 SQL ⇒ 它会成为清不掉的残留"
+        );
+    }
+    // 反例自证：把 managed_copies 从 partial 拿掉，覆盖检测必须报它未完成。
+    let without_managed: Vec<&str> = partial
+        .iter()
+        .copied()
+        .filter(|t| *t != "managed_copies")
+        .collect();
+    let uncovered_without: Vec<&str> = tables
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !cleared.iter().any(|c| c == t))
+        .filter(|t| !without_managed.contains(t))
+        .filter(|t| !exempt.iter().any(|(e, _)| e == t))
+        .collect();
+    assert!(
+        uncovered_without.contains(&"managed_copies"),
+        "反例自证失败：去掉 managed_copies 的局部处理声明后，门禁仍没发现缺口"
+    );
 }
 
 /// F-GRP-001：群管理的三条授权闸必须在**写之前**，且三条越权话术都得在。

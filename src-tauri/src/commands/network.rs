@@ -37,6 +37,8 @@ pub async fn stop_network(
         let dbc = state.db.lock().unwrap_or_else(|e| e.into_inner());
         db::set_lan_enabled(&dbc, false).map_err(|e| e.to_string())?;
     }
+    // 用户关 LAN 不等于关中继：若中继仍开启，切到"仅中继"运行时（不监听 LAN）。
+    network::sync_relay_runtime(&arc).await;
     let snap = build_runtime_snapshot(&arc).await;
     arc.notify_runtime_changed(snap.clone(), Some(window.label()));
     Ok(snap)

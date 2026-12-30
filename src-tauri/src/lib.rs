@@ -515,6 +515,13 @@ fn finish_boot(app: &tauri::AppHandle, state: std::sync::Arc<state::AppState>) {
     // 不要在这里再直接 `spawn_*`，否则同一个 worker 会跑两份。
     worker_supervisor::start(&state, worker_supervisor::RESIDENT_WORKERS);
     app.manage(state.clone());
+    // 旧版本把收藏副本与接收目录硬链接共享过：在界面读取收藏之前先把这些副本换成
+    // 独立 inode。失败只留日志，不阻断启动；已独立的路径幂等跳过。
+    let favorite_repair = state.clone();
+    drop(tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::repair_shared_favorite_copies(&favorite_repair);
+        crate::commands::resume_file_reclaim(&favorite_repair);
+    }));
     // #34：跨重启的更新意图（可用版本 + 是否发起过下载）在这里灌回全局更新状态。
     // 必须在 `manage(state)` 之后：恢复要读 settings 表，也要拿得到 UpdaterSession。
     // 只灌状态、不发网络请求 ⇒ 离线启动时「重新下载」那一行依然在；
@@ -698,6 +705,14 @@ fn finish_boot(app: &tauri::AppHandle, state: std::sync::Arc<state::AppState>) {
                     }
                 }
             }
+        });
+    }
+    // LAN 关闭但中继开启 ⇒ 启动"仅中继 + 控制面"运行时（不监听 LAN、不做 UDP 发现）。
+    // 这段独立于 LAN 自动启动循环：关 LAN 不再等于把公网中转一起关掉。
+    {
+        let st = state.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::network::sync_relay_runtime(&st).await;
         });
     }
     // db 持锁观测：**这里不再自己读一份**（10-22 审计 R-06）。
@@ -1039,9 +1054,18 @@ pub fn run() {
             commands::shake_window,
             commands::request_attention,
             commands::set_unread_badge,
+            commands::preview_history_cleanup,
+            commands::clear_local_history,
+            commands::list_record_edits,
+            commands::save_personal_record,
+            commands::self_record_import_status,
             commands::list_favorites,
+            commands::list_favorites_page,
+            commands::get_favorite_record,
             commands::add_favorite,
             commands::remove_favorite,
+            commands::unfavorite_personal_record,
+            commands::retry_file_reclaim,
             commands::read_favorite_preview,
             commands::delete_messages,
             commands::notify_desktop,
@@ -1206,6 +1230,7 @@ pub fn run() {
             commands::topology_layout_save,
             commands::topology_layout_reset,
             commands::check_relay_server,
+            commands::get_relay_statuses,
             commands::get_logs,
             commands::clear_logs,
             commands::get_log_locations,

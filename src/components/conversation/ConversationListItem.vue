@@ -169,7 +169,9 @@ const groupMembers = computed(() => {
     @touchend.passive="press.clear"
     @touchcancel.passive="press.clear"
   >
-    <div class="relative shrink-0">
+    <!-- 头像裁剪只发生在 GroupAvatar 内层；未读徽标是这层的兄弟（不参与裁剪）。
+         `isolate` 把 z-20 关在头像这一格里，既盖得住群标/头像，又不会越级盖过菜单与弹窗。 -->
+    <div class="relative isolate shrink-0" data-avatar-anchor>
       <!-- 群聊：交叠的「簇」（人少就把脸放大铺满，不留空角）；单聊：单头像 -->
       <GroupAvatar
         v-if="conv.kind === 'group' && groupMembers.length"
@@ -198,7 +200,7 @@ const groupMembers = computed(() => {
         :class="online ? 'bg-[var(--gosslan-success)]' : 'bg-[var(--gosslan-status-offline)]'"
       ></span>
       <!-- 未读小红点：正常显示 -->
-      <UnreadBadge v-if="conv.unread > 0" :count="conv.unread" class="absolute -right-1 -top-1" />
+      <UnreadBadge v-if="conv.unread > 0" :count="conv.unread" class="pointer-events-none absolute -right-1 -top-1 z-20" />
     </div>
     <div class="min-w-0 flex-1 overflow-hidden">
       <div class="flex items-center justify-between gap-2">

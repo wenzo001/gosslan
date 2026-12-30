@@ -165,9 +165,11 @@ async function copyImage() {
 async function saveImage() {
   if (!src.value) return;
   const item = current.value;
-  const source = item?.msgId ? { msgId: item.msgId }
-    : item?.cid ? { cid: item.cid }
-      : undefined;
+  const source = {
+    ...(item?.msgId ? { msgId: item.msgId } : {}),
+    ...(item?.cid ? { cid: item.cid } : {}),
+    ...(item?.name ? { name: item.name } : {}),
+  };
   try {
     if ((await saveImageAs(src.value, source)) === "saved") app.toast(t("msg.imageSaved"), "success");
   } catch (e) {

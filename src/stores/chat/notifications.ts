@@ -70,6 +70,43 @@ export function createNotificationsModule(ctx: ChatContext) {
   const { app, activeConv, totalUnread, groups, myDeviceId, nicknameOf, groupTodoRows, conversations } = ctx.state;
   const { send, openConversation, locateInLoaded } = ctx.api;
 
+  /**
+   * 「用户此刻真的在这个会话里阅读」的唯一判定（通知 / 提醒 / 任务提示共用）。
+   *
+   * 必须同时满足：聊天页在屏上 + DOM 可见且聚焦 + 当前会话匹配；桌面端还要再问一次
+   * **原生窗口**是否可见、聚焦、未最小化 —— 关闭到托盘后 WebView 可能残留 DOM 焦点，
+   * 只信 `document.hasFocus()` 会把后台消息误判成"正在看"而漏掉通知/托盘提醒。
+   * 原生状态查不到时按「不在阅读」处理（宁可多提醒一次，也不能漏提醒）。
+   */
+  async function isViewingConversation(convId: string): Promise<boolean> {
+    if (!app.chatPageActive) return false;
+    if (document.hidden || !document.hasFocus() || activeConv.value !== convId) return false;
+    if (app.isMobile) return true;
+    try {
+      const win = getCurrentWindow();
+      const visible = await win.isVisible();
+      const focused = await win.isFocused();
+      const minimized = typeof win.isMinimized === "function" ? await win.isMinimized() : false;
+      return visible && focused && !minimized;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 静默事件（任务事件/终态/回复）的提示去向：真在看 → 应用内 toast；否则入通知队列。
+   * 与 `maybeNotify` 的普通消息不同，这类消息不进时间线，正在看时也必须给一条 toast，
+   * 否则用户什么都看不到。原生可见性判定与 `flushNotifications` 同一份口径。
+   */
+  async function toastOrQueue(rec: MessageRecord, text: string) {
+    if (await isViewingConversation(rec.conv_id)) {
+      app.toast(text, "info");
+      return;
+    }
+    if (!app.notifyEnabled) return;
+    queueNotification(rec);
+  }
+
   let notifSeq = 1;
   // ⚠️ 只加不删（审计阶段 4 · 4.2 顺带发现）：删除点只有"通知被点击"和"动作按钮命中"两处，
   // 用户直接把通知划掉时条目永久留着，而 `notifSeq` 单调递增 ⇒ 每条通知必进一份。
@@ -145,16 +182,31 @@ export function createNotificationsModule(ctx: ChatContext) {
       noticePassesGroupDnd(entry.last.conv_id, app.groupDnd, entry.directlyMentionsMe, entry.urgent),
     );
     if (sendable.length === 0) return;
-    void app.ensureNotifyPermission().then((granted) => {
-      if (!granted) return;
-      // 只要这一批里真的弹出了通知，就顺手提请注意（Windows 闪任务栏 / macOS 弹跳 Dock）。
-      // 放在这里而不是 maybeNotify：闪烁必须与**实际发出的通知**同进同出 —— 通知被去抖
-      // 合并、被"正在看该会话"跳过时，用户不该被闪。循环后统一触发一次，
-      // 同一批多个会话也只闪一次（逐条调用是同一次视觉事件的重复请求）。
+    void app.ensureNotifyPermission().then(async (granted) => {
+      // Hidden WebViews may retain DOM focus. Check the native window once per batch.
+      let reading = app.chatPageActive && !document.hidden && document.hasFocus();
+      if (reading && !app.isMobile) {
+        try {
+          const win = getCurrentWindow();
+          reading = await win.isVisible() && await win.isFocused();
+          if (reading && typeof win.isMinimized === "function" && await win.isMinimized()) reading = false;
+        } catch {
+          // 原生状态不可得 ⇒ 不能确认"真的在看"，按未阅读处理（宁可多提醒，不能漏提醒）。
+          reading = false;
+        }
+      }
+      // 托盘/任务栏提醒（Windows 闪任务栏 / macOS 弹跳 Dock）与系统通知是两条独立通道：
+      // 通知权限被拒或提交失败时，只要这批里还有「用户没在阅读」的会话，仍应触发提醒
+      // （单路失败不阻塞另一路）；正在阅读该会话时两路都不触发。去抖合并只发一次；
+      // 同一批多个会话在循环后统一触发一次（逐条调用是同一次视觉事件的重复请求）。
       let anyReminded = false;
       for (const { count, last } of sendable) {
         // 窗口期间用户已切到该会话且**可见**前台 → 该会话跳过通知
-        if (!document.hidden && document.hasFocus() && activeConv.value === last.conv_id) continue;
+        if (reading && app.chatPageActive && activeConv.value === last.conv_id) continue;
+        // 权限被拒/通知被系统拦截：只跳过实际通知提交，托盘/任务栏提醒仍按同一批触发
+        // （两路提醒各自失败不得互相阻塞；正在阅读时上面已 continue，两路都不触发）。
+        anyReminded = true;
+        if (!granted) continue;
         // 群消息标题 = 「群名 · 发送者昵称」（审计 2026-11-03 第 2 项；唯一口径在 utils/notifyTitle）。
         const title = notifyTitle(
           last.conv_id,
@@ -170,7 +222,6 @@ export function createNotificationsModule(ctx: ChatContext) {
           last.kind === "todo" || last.kind === "todo_update" ? parseTodo(last) : null;
         const taskReply = last.kind === "todo_reply" ? parseTodoReply(last) : null;
         const todoId = taskItem?.todoId ?? taskReply?.todoId;
-        anyReminded = true;
         if (app.isMobile) {
           // 移动端：plugin 通知（Android 有 actionPerformed 点击事件桥）。
           // 注意 `sendNotification` 是 fire-and-forget（返回 void，不是 Promise）⇒ 这里
@@ -206,12 +257,16 @@ export function createNotificationsModule(ctx: ChatContext) {
           // toast 错误 spawn 掉丢了 —— Windows 上“收不到通知”完全没有线索。
           // 现在由后端发送：失败会返回并记日志，设置页还能“发送测试通知”自检。
           // `convId` 是**点击定位**的依据：点击发生在后端，前端补不了这个信息。
-          void api.notifyDesktop(title, body, convId, {
-            msgId: last.msg_id ?? String(last.id),
-            ...(todoId ? { todoId } : {}),
-          }).catch(() => {
-            /* 通知失败不影响聊天本身；后端已记日志 */
-          });
+          try {
+            void api.notifyDesktop(title, body, convId, {
+              msgId: last.msg_id ?? String(last.id),
+              ...(todoId ? { todoId } : {}),
+            }).catch(() => {
+              /* 通知失败不影响聊天本身；后端已记日志 */
+            });
+          } catch {
+            /* 通知调用同步抛错也不能挡住本批其他会话与下面的托盘/任务栏提醒 */
+          }
         }
       }
       if (anyReminded && !app.isMobile) {
@@ -311,9 +366,13 @@ export function createNotificationsModule(ctx: ChatContext) {
 
   function requestAttentionOnce(urgent: boolean) {
     if (app.isMobile) return; // 移动端没有任务栏/Dock 可闪（命令本身也是空实现）
-    void api.requestAttention(urgent).catch(() => {
-      /* 个别 Linux 桌面环境不支持闪烁，忽略即可（通知本身已经发出） */
-    });
+    try {
+      void api.requestAttention(urgent).catch(() => {
+        /* 个别 Linux 桌面环境不支持闪烁，忽略即可（通知本身已经发出） */
+      });
+    } catch {
+      /* 托盘/任务栏提醒失败不得反向影响已经发出的系统通知 */
+    }
   }
 
   // ---------------- 未读外显（托盘红点 / 任务栏角标 / Dock 数字） ----------------
@@ -451,13 +510,7 @@ export function createNotificationsModule(ctx: ChatContext) {
         notifiedTodoEvent.add(dedupeKey);
         trimOldest(notifiedTodoEvent, NOTIFIED_TODO_EVENT_MAX);
         const text = todoEventText(item, t);
-        if (!document.hidden && document.hasFocus() && activeConv.value === rec.conv_id) {
-          bumpTaskDiag("eventsNotified");
-          app.toast(text, "info");
-          return;
-        }
-        if (!app.notifyEnabled) return;
-        queueNotification(rec);
+        void toastOrQueue(rec, text);
         bumpTaskDiag("eventsNotified");
         return;
       }
@@ -483,13 +536,8 @@ export function createNotificationsModule(ctx: ChatContext) {
         : (terminal.title
           ? t("todo.completedNotice", { title: terminal.title })
           : t("todo.completedNoticeNoTitle"));
-      // 正看着该会话：系统通知会被抑制，改用应用内 toast —— 否则创建人"什么都看不到"。
-      if (!document.hidden && document.hasFocus() && activeConv.value === rec.conv_id) {
-        app.toast(terminalText, "info");
-        return;
-      }
-      if (!app.notifyEnabled) return;
-      queueNotification(rec);
+      // 正看着该会话（且原生窗口确实可见聚焦）：系统通知会被抑制，改用应用内 toast。
+      void toastOrQueue(rec, terminalText);
       return;
     }
 
@@ -499,12 +547,7 @@ export function createNotificationsModule(ctx: ChatContext) {
     if (rec.kind === "todo_reply" && !isTodoReplyDeleteEvent(rec) && !notifiedTodoReply.has(rec.msg_id)) {
       notifiedTodoReply.add(rec.msg_id);
       trimOldest(notifiedTodoReply, NOTIFIED_TODO_REPLY_MAX);
-      if (!document.hidden && document.hasFocus() && activeConv.value === rec.conv_id) {
-        app.toast(previewText(rec), "info");
-        return;
-      }
-      if (!app.notifyEnabled) return;
-      queueNotification(rec);
+      void toastOrQueue(rec, previewText(rec));
       return;
     }
 
@@ -518,7 +561,7 @@ export function createNotificationsModule(ctx: ChatContext) {
     // 应用在前台且正查看该会话 → 不通知（不进队列）。
     // 必须同时判 !document.hidden：窗口被隐藏/最小化到托盘时，WebView 的
     // document.hasFocus() 仍可能是 true，只看它会漏掉真正该提醒的消息。
-    if (!document.hidden && document.hasFocus() && activeConv.value === rec.conv_id) return;
+    if (app.isMobile && app.chatPageActive && !document.hidden && document.hasFocus() && activeConv.value === rec.conv_id) return;
     queueNotification(rec);
   }
 
@@ -652,7 +695,7 @@ export function createNotificationsModule(ctx: ChatContext) {
     showNudgeNotice(rec.conv_id, rec.sender_id);
   }
 
-  function handleIncomingRemind(rec: MessageRecord) {
+  async function handleIncomingRemind(rec: MessageRecord) {
     if (!isMainWindow()) return;
     const myId = app.device?.device_id;
     if (!myId || rec.sender_id === myId) return;
@@ -680,9 +723,13 @@ export function createNotificationsModule(ctx: ChatContext) {
     );
 
     // 收到点名的强提醒（含「抖动」按钮）：把窗口拉到前台 + 切到该会话，再抖动窗口。
-    const viewing =
+    let viewing =
       !document.hidden && document.hasFocus() && activeConv.value === rec.conv_id;
     if (app.notifyEnabled) raiseAndShakeOnRemind(rec.conv_id);
+    // 桌面端必须再确认原生窗口可见且聚焦：托盘/隐藏后 DOM 焦点可能残留，误判会吞掉通知。
+    if (app.notifyEnabled && viewing && !app.isMobile) {
+      viewing = await isViewingConversation(rec.conv_id);
+    }
     // 总开关关着：不响不振不弹（声音/振动是通知的子集，用户预期一致）。
     // `payload.shake`：工具栏「抖动」发起的帧**只抖不弹**系统通知
     //（用户 2026-10-15「抖动就可以了，不要接强提醒的弹窗通知」）—— 抖动本身已在上一行完成。
@@ -903,14 +950,18 @@ export function createNotificationsModule(ctx: ChatContext) {
             }
             // 正看着该会话：不弹系统通知（用户已经在群里），也不记已提醒。
             // 必须同时满足「聊天页真的在屏上」——人切到通讯录/我的页时 activeConv 仍是该群，
-            // 只看 activeConv 会把提醒静默吞掉一整天。
-            if (
+            // 只看 activeConv 会把提醒静默吞掉一整天。桌面端再确认原生窗口可见且聚焦
+            // （关闭到托盘后 WebView 可能残留 DOM 焦点；误判会吞掉当天提醒）。
+            let viewingReminder =
               !document.hidden &&
               document.hasFocus() &&
               app.chatVisible &&
               app.chatPageActive &&
-              activeConv.value === first.convId
-            ) {
+              activeConv.value === first.convId;
+            if (viewingReminder && !app.isMobile) {
+              viewingReminder = await isViewingConversation(first.convId);
+            }
+            if (viewingReminder) {
               bumpTaskDiag("remindersSkippedViewing");
               continue;
             }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import Icon from "@/components/ui/Icon.vue";
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { api } from "@/api";
 import { useAppStore } from "@/stores/useAppStore";
 import { useChatStore } from "@/stores/useChatStore";
@@ -17,7 +17,7 @@ import { isAndroid } from "@/utils/platform";
 import { bleUnavailableReason } from "@/utils/bleAvailability";
 import { t } from "@/i18n";
 import { detailText } from "@/composables/useErrorText";
-import type {RelayConfig, RelayPolicy, RelayProbe, RoutedEndpoint} from "@/types";
+import type {RelayConfig, RelayFriendStatus, RelayPolicy, RelayProbe, RoutedEndpoint} from "@/types";
 
 const props = defineProps<{ active: boolean; reloadToken?: number }>();
 
@@ -97,8 +97,10 @@ async function loadChannels() {
 
 watch(
   () => [props.active, props.reloadToken],
-  async () => {
+  async (_, __, onCleanup) => {
     if (!props.active) return;
+    let stale = false;
+    onCleanup(() => { stale = true; });
     // 手机端：打开网络设置时才按需拉起蓝牙通道（同上）
     void app.ensureBluetoothOn({ manual: true });
     selectedIp.value = app.boundIp ?? app.preferredIp ?? "0.0.0.0";
@@ -112,8 +114,11 @@ watch(
         app.toastError(e, t("network.refreshFail"));
       }
     }
+    if (stale) return;
     await loadChannels();
+    if (stale) return;
     await loadEndpoints();
+    if (stale) return;
     // 不 await：这一项失败只影响这一块控件的初始值，不该拖住整个网络设置页的打开。
     void loadRelayConfig();
   },
@@ -319,6 +324,55 @@ const relayBusy = ref(false);
  */
 const relayLoadError = ref<string | null>(null);
 
+// ---- 逐好友的真实中转阶段（只读诊断；不把"服务器测通"当成"好友已连上"）----
+const relayFriendStatuses = ref<RelayFriendStatus[]>([]);
+const relayStatusError = ref<string | null>(null);
+const statusRetry = ref(0);
+watch(
+  () => [props.active, relayLoaded.value, statusRetry.value],
+  (_, __, onCleanup) => {
+    relayStatusError.value = null;
+    relayFriendStatuses.value = [];
+    if (!props.active || !relayLoaded.value?.enabled) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    onCleanup(() => {
+      stopped = true;
+      clearTimeout(timer);
+    });
+    async function poll() {
+      try {
+        const statuses = await api.getRelayStatuses();
+        if (stopped) return;
+        relayFriendStatuses.value = statuses;
+        relayStatusError.value = null;
+      } catch (e) {
+        if (stopped) return;
+        relayStatusError.value = detailText(e, { log: true });
+      }
+      timer = setTimeout(poll, 3_000);
+    }
+    void poll();
+  },
+);
+
+function relayFriendName(peerId: string): string {
+  return chat.friends?.find((f) => f.device_id === peerId)?.nickname || peerId;
+}
+
+function relayStageText(s: RelayFriendStatus): string {
+  return t(`settings.network.relayServer.peerStage.${s.stage}`);
+}
+
+function relayLastSuccess(s: RelayFriendStatus): string {
+  if (!s.lastSuccessAt) return "";
+  try {
+    return new Date(s.lastSuccessAt).toLocaleString();
+  } catch {
+    return String(s.lastSuccessAt);
+  }
+}
+
 async function loadRelayConfig() {
   try {
     const cfg = await api.getRelayConfig();
@@ -342,6 +396,8 @@ const relayDirty = computed(
 const ime = useImeEnterGuard();
 
 async function saveRelayConfig() {
+  if (relayBusy.value || relayProbing.value || !relayDirty.value) return;
+  const requested = relayCfg.server;
   relayBusy.value = true;
   try {
     // 后端返回**规范化后**的值（裸 IP 会被补成 `ip:59993`），直接回显：
@@ -360,7 +416,7 @@ async function saveRelayConfig() {
   }
   // 存好之后**立刻真拨一次**（开了关才测：没开就没有一条电路，测了也是误导）。
   // 刻意放在 save 的 try 之外：探测失败绝不能让用户以为"没保存成功"。
-  if (relayCfg.enabled) void runRelayProbe(true);
+  if (relayCfg.enabled) void runRelayProbe(requested);
 }
 
 /** 最近一次真拨的结论；`null` = 还没测过（不预设任何"应该能连"的暗示）。 */
@@ -380,27 +436,32 @@ const relayProbeLine = computed(() => {
   return `${head}${t("common.sep.parens", { value: detail })}`;
 });
 
-/**
- * 真拨一次。`autofillPort` = 探到别的端口能用时**回填并再存一次**。
- *
- * 这一步才是"少配置"的落点：用户只填 IP 时后端会依次试候选端口，试通的那个
- * 必须写回 `relay_server`，否则每次启动都从默认端口重新猜一遍。
- * 回填走同一个 `save_relay_config`（规范化与校验只有一份实现），不新开命令。
- */
-async function runRelayProbe(autofillPort = false) {
-  if (!relayCfg.server.trim() || !relayCfg.token.trim()) return;
+// 只在明确保存后允许回填探测到的端口。手工测试不写设置，编辑或离开使旧探测失效。
+let probeVersion = 0;
+watch(relayCfg, () => {
+  probeVersion++;
+  relayProbe.value = null;
+}, { flush: "sync" });
+onBeforeUnmount(() => { probeVersion++; });
+
+async function runRelayProbe(savedInput?: string) {
+  if (relayProbing.value || relayBusy.value || !relayCfg.server.trim() || !relayCfg.token.trim()) return;
+  const version = probeVersion;
   relayProbing.value = true;
   try {
-    const r = await api.checkRelayServer(relayCfg.server, relayCfg.token);
-    relayProbe.value = r;
-    if (autofillPort && r.kind !== "unreachable" && r.server && r.server !== relayCfg.server) {
-      relayCfg.server = r.server;
-      const saved = await api.saveRelayConfig(relayCfg.enabled, relayCfg.server, relayCfg.token);
+    // 保存会把裸 IP 规范化为带端口地址。探测仍用保存前的输入，以便尝试候选端口。
+    const r = await api.checkRelayServer(savedInput ?? relayCfg.server, relayCfg.token);
+    if (version !== probeVersion || !props.active) return;
+    if (savedInput && r.kind === "held" && r.server && r.server !== relayCfg.server) {
+      const saved = await api.saveRelayConfig(relayCfg.enabled, r.server, relayCfg.token);
+      if (version !== probeVersion) return;
       Object.assign(relayCfg, saved);
       relayLoaded.value = { ...saved };
       app.toast(`${t("settings.network.relayServer.toast.probePortFixed")} ${r.server}`, "success");
     }
+    relayProbe.value = r;
   } catch (e) {
+    if (version !== probeVersion) return;
     relayProbe.value = null;
     app.toastError(e, t("settings.network.relayServer.probe.failed"));
   } finally {
@@ -613,6 +674,7 @@ async function confirmRemoveEndpointNow() {
     <SettingsRow :label="t('settings.network.relayServer.enable')">
       <SettingsToggle
         :model-value="relayCfg.enabled"
+        :disabled="relayBusy"
         :label="t('settings.network.relayServer.enable')"
         @update:model-value="(v: boolean) => (relayCfg.enabled = v)"
       />
@@ -634,6 +696,7 @@ async function confirmRemoveEndpointNow() {
     <SettingsRow :label="t('settings.network.relayServer.server')">
       <input
         v-model="relayCfg.server"
+        :disabled="relayBusy"
         type="text"
         inputmode="url"
         autocomplete="off"
@@ -661,6 +724,7 @@ async function confirmRemoveEndpointNow() {
         -->
         <input
           v-model="relayCfg.token"
+          :disabled="relayBusy"
           :type="tokenVisible ? 'text' : 'password'"
           autocomplete="off"
           spellcheck="false"
@@ -696,16 +760,16 @@ async function confirmRemoveEndpointNow() {
         <SecondaryBtn
           shrink
           :class="relayCfg.enabled ? '' : 'invisible'"
-          :disabled="!relayCfg.enabled || relayProbing || !relayCfg.server.trim() || !relayCfg.token.trim()"
+          :disabled="!relayCfg.enabled || relayBusy || relayProbing || !relayCfg.server.trim() || !relayCfg.token.trim()"
           :aria-hidden="relayCfg.enabled ? undefined : 'true'"
           :tabindex="relayCfg.enabled ? undefined : -1"
-          @click="runRelayProbe(true)"
+          @click="runRelayProbe()"
         >
           {{ t("settings.network.relayServer.check") }}
         </SecondaryBtn>
         <PrimaryBtn
           shrink
-          :disabled="relayBusy || !relayDirty"
+          :disabled="relayBusy || relayProbing || !relayDirty"
           @click="saveRelayConfig"
         >
           {{ t("settings.network.relayServer.save") }}
@@ -713,6 +777,60 @@ async function confirmRemoveEndpointNow() {
       </div>
     </SettingsRow>
   </SettingsGroup>
+
+    <!-- 逐好友中转阶段（只展示本机真实观测；不把"服务器可连"当"好友已连通"） -->
+    <SettingsGroup
+      v-if="relayLoaded?.enabled"
+      :title="t('settings.network.relayServer.peerStatus.title')"
+      :footer="t('settings.network.relayServer.peerStatus.hint')"
+    >
+      <div
+        v-if="relayStatusError"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] px-3 py-2"
+        role="alert"
+      >
+        <span class="text-meta text-[var(--gosslan-danger-ink)]">
+          {{ t("settings.network.relayServer.peerStatus.loadFailed") }}
+        </span>
+        <SecondaryBtn size="xs" shrink @click="statusRetry++">
+          {{ t("common.retry") }}
+        </SecondaryBtn>
+      </div>
+      <StateBlock
+        v-if="!relayFriendStatuses.length && !relayStatusError"
+        inline
+        kind="empty"
+        :title="t('settings.network.relayServer.peerStatus.empty')"
+        class="settings-card-row"
+      />
+      <div
+        v-for="s in relayFriendStatuses"
+        :key="s.peerId"
+        class="settings-card-row flex flex-col gap-0.5 py-1.5"
+      >
+        <div class="flex min-w-0 items-center justify-between gap-2">
+          <span class="min-w-0 flex-1 truncate text-body text-[var(--gosslan-text)]" :title="s.peerId">
+            {{ relayFriendName(s.peerId) }}
+          </span>
+          <span
+            class="shrink-0 text-meta"
+            :class="s.relayConnected ? 'text-[var(--gosslan-success-ink)]' : 'text-[var(--gosslan-text-2)]'"
+          >
+            {{ relayStageText(s) }}
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-x-2 text-meta text-[var(--gosslan-text-2)]">
+          <span v-if="s.attempts > 0">{{ t("settings.network.relayServer.peerStatus.attempts", { n: s.attempts }) }}</span>
+          <span v-if="s.lastSuccessAt">{{ t("settings.network.relayServer.peerStatus.lastSuccess", { time: relayLastSuccess(s) }) }}</span>
+          <span v-if="s.actualPath && s.actualPath !== 'relay'">
+            {{ t("settings.network.relayServer.peerStatus.actualPath", { path: t(`peer.link.${s.actualPath}`) }) }}
+          </span>
+        </div>
+        <span v-if="s.detail" class="truncate text-meta text-[var(--gosslan-text-2)]" :title="s.detail">
+          {{ s.detail }}
+        </span>
+      </div>
+    </SettingsGroup>
 
     <!-- 中继授权（P2 / M4）——「我愿不愿意替别人转发消息」是本机策略，不读远端自报 -->
     <SettingsGroup :title="t('settings.relay.title')" :footer="t('settings.relay.footer')">

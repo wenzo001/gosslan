@@ -47,6 +47,185 @@ pub(super) fn allow_session(state: &crate::state::AppState, peer: &str, confirme
     }
 }
 
+/// 公网中转链路里的 V2 会话角色。
+///
+/// 普通 TCP 的发起/应答由「谁拨了 socket」决定；公网中转两端都在拨**服务器**，
+/// 所以必须由双方已验证的设备身份派生出同一个、互补的角色，否则两端都会发
+/// `prior=None` 的 dial offer，再各自拿 `Some(对方 Hello)` 去验签 ⇒ 必然
+/// `invalid v2 handshake`（7.27.x 的真实故障）。字典序大的一方当拨号方，
+/// 与普通 TCP/LAN 的确定性拨号方一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelaySessionRole {
+    Dialer,
+    Acceptor,
+}
+
+pub(super) fn relay_session_role(my_id: &str, peer_id: &str) -> Option<RelaySessionRole> {
+    if my_id == peer_id {
+        return None;
+    }
+    Some(if my_id > peer_id {
+        RelaySessionRole::Dialer
+    } else {
+        RelaySessionRole::Acceptor
+    })
+}
+
+/// 中转会话握手失败的阶段分型：外层 `RELAY_DIAL_FAILED` 日志据此给出可定位的错误码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HandshakeError {
+    Write(String),
+    Read(String),
+    Rejected(String),
+    InvalidV2,
+    Confirm(String),
+}
+
+impl HandshakeError {
+    pub(super) fn stage(&self) -> &'static str {
+        match self {
+            Self::Write(_) => "hello_write",
+            Self::Read(_) => "hello_read",
+            Self::Rejected(_) => "identity",
+            Self::InvalidV2 => "session_v2_verify",
+            Self::Confirm(_) => "session_v2_confirm",
+        }
+    }
+}
+
+pub(super) struct EstablishedSession {
+    pub peer_hello: Message,
+    pub peer_id: String,
+    pub x25519_pubkey: String,
+    pub ed25519_pubkey: String,
+    pub send: Option<Direction>,
+    pub recv: Option<Direction>,
+}
+
+fn hello_identity(hello: &Message) -> Option<(&str, &str, &str)> {
+    match hello {
+        Message::Hello {
+            device_id,
+            x25519_pubkey,
+            ed25519_pubkey,
+            ..
+        } => Some((device_id, x25519_pubkey, ed25519_pubkey)),
+        _ => None,
+    }
+}
+
+/// 公网中转的 Hello + V2 会话握手：与普通 TCP 共用同一套 `offer`/`verify`/`confirm`，
+/// 唯一差别是角色来自已验签身份的稳定排序（见 [`relay_session_role`]）。
+///
+/// - 拨号方：发带 offer 的 Hello → 收对端应答 → 验签/验 V2 → `confirm(inbound=false)`；
+/// - 应答方：收对端 Hello → 验签 → 以 `prior=Some(first)` 发带 offer 的应答 → `confirm(inbound=true)`。
+///
+/// `authorize` 由调用方提供：中转外层已用好友表绑定的 Ed25519 验过协商线，这里再把
+/// Hello 的 device_id / 绑定公钥 / 签名核一遍（与入站同一安全等级）。确认完成前绝不
+/// 返回成功，调用方不得在此之前登记链路。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn relay_handshake<R, W, A>(
+    r: &mut R,
+    w: &mut W,
+    role: RelaySessionRole,
+    me: &str,
+    peer: &str,
+    identity: &crypto::Identity,
+    mut hello: Message,
+    authorize: A,
+) -> Result<EstablishedSession, HandshakeError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    A: FnOnce(&Message) -> Result<(), String>,
+{
+    match role {
+        RelaySessionRole::Dialer => {
+            let secret =
+                offer(&mut hello, identity, peer, None).map_err(|_| HandshakeError::InvalidV2)?;
+            write_frame(w, &hello)
+                .await
+                .map_err(|e| HandshakeError::Write(e.reason()))?;
+            let first = read_frame(r)
+                .await
+                .map_err(|e| HandshakeError::Read(e.to_string()))?;
+            let Some((peer_id, x25519_pubkey, ed25519_pubkey)) = hello_identity(&first) else {
+                return Err(HandshakeError::Rejected(
+                    "握手失败: 对端首帧不是 Hello".to_string(),
+                ));
+            };
+            let (peer_id, x25519_pubkey, ed25519_pubkey) = (
+                peer_id.to_string(),
+                x25519_pubkey.to_string(),
+                ed25519_pubkey.to_string(),
+            );
+            authorize(&first).map_err(HandshakeError::Rejected)?;
+            let public = verify(&first, me, Some(&hello)).map_err(|_| HandshakeError::InvalidV2)?;
+            let (send, recv) = match public {
+                Some(public) => {
+                    let pair = confirm(r, w, secret, public, &hello, &first, false)
+                        .await
+                        .map_err(|e| HandshakeError::Confirm(e.to_string()))?;
+                    (pair.0, pair.1)
+                }
+                None => (None, None),
+            };
+            Ok(EstablishedSession {
+                peer_hello: first,
+                peer_id,
+                x25519_pubkey,
+                ed25519_pubkey,
+                send,
+                recv,
+            })
+        }
+        RelaySessionRole::Acceptor => {
+            let first = read_frame(r)
+                .await
+                .map_err(|e| HandshakeError::Read(e.to_string()))?;
+            let Some((peer_id, x25519_pubkey, ed25519_pubkey)) = hello_identity(&first) else {
+                return Err(HandshakeError::Rejected(
+                    "握手失败: 对端首帧不是 Hello".to_string(),
+                ));
+            };
+            let (peer_id, x25519_pubkey, ed25519_pubkey) = (
+                peer_id.to_string(),
+                x25519_pubkey.to_string(),
+                ed25519_pubkey.to_string(),
+            );
+            authorize(&first).map_err(HandshakeError::Rejected)?;
+            let public = verify(&first, me, None).map_err(|_| HandshakeError::InvalidV2)?;
+            let secret = match public {
+                Some(_) => Some(
+                    offer(&mut hello, identity, peer, Some(&first))
+                        .map_err(|_| HandshakeError::InvalidV2)?,
+                ),
+                None => None,
+            };
+            write_frame(w, &hello)
+                .await
+                .map_err(|e| HandshakeError::Write(e.reason()))?;
+            let (send, recv) = match (secret, public) {
+                (Some(secret), Some(public)) => {
+                    let pair = confirm(r, w, secret, public, &first, &hello, true)
+                        .await
+                        .map_err(|e| HandshakeError::Confirm(e.to_string()))?;
+                    (pair.0, pair.1)
+                }
+                _ => (None, None),
+            };
+            Ok(EstablishedSession {
+                peer_hello: first,
+                peer_id,
+                x25519_pubkey,
+                ed25519_pubkey,
+                send,
+                recv,
+            })
+        }
+    }
+}
+
 fn invalid() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "invalid v2 session")
 }
@@ -232,6 +411,45 @@ mod tests {
             "x25519_pubkey":identity.x25519_public_b64(), "ed25519_pubkey":identity.ed25519_public_b64(),
             "nonce":STANDARD.encode(crypto::random_key())
         })).unwrap()
+    }
+
+    /// 7.27.x 现场 `code=RELAY_DIAL_FAILED invalid v2 handshake` 的最小复现：
+    /// 中转两端都走原先的主动拨号握手（各自 `offer(prior=None)`、再各自拿对方的
+    /// Hello 当 `prior` 验签）⇒ 双方 transcript 不同，验签必然失败。
+    #[test]
+    fn both_relay_peers_as_dialers_fail_v2_verification() {
+        let a = crypto::Identity::generate();
+        let b = crypto::Identity::generate();
+        let mut hello_a = hello("gosslan-aaa", &a);
+        let mut hello_b = hello("gosslan-bbb", &b);
+        let _sa = offer(&mut hello_a, &a, "gosslan-bbb", None).unwrap();
+        let _sb = offer(&mut hello_b, &b, "gosslan-aaa", None).unwrap();
+        // 主动方把对端回发的 Hello 当 prior；但对方也按 prior=None 签了自己的 offer。
+        assert!(
+            verify(&hello_b, "gosslan-aaa", Some(&hello_a)).is_err(),
+            "两端都当发起方必须验签失败（这正是 invalid v2 handshake 的来源）"
+        );
+        assert!(verify(&hello_a, "gosslan-bbb", Some(&hello_b)).is_err());
+    }
+
+    #[test]
+    fn relay_session_roles_are_complementary_and_stable() {
+        for (a, b) in [
+            ("gosslan-aaa", "gosslan-bbb"),
+            ("gosslan-abcdef1234567", "gosslan-00000000001"),
+            ("z", "a"),
+        ] {
+            let ra = relay_session_role(a, b).unwrap();
+            let rb = relay_session_role(b, a).unwrap();
+            assert_ne!(ra, rb, "两端必须得到互补角色：{a} vs {b}");
+            assert_eq!(ra, relay_session_role(a, b).unwrap(), "角色必须稳定");
+            assert_eq!(rb, relay_session_role(b, a).unwrap(), "角色必须稳定");
+        }
+        assert_eq!(
+            relay_session_role("same", "same"),
+            None,
+            "身份相同必须拒绝，不能两端算出同一角色"
+        );
     }
 
     #[tokio::test]

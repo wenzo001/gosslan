@@ -95,6 +95,9 @@ fn reject_favorite(s: &Arc<AppState>, action: &str, reason: &str, msg: &str) -> 
 #[tauri::command(async)]
 pub async fn list_favorites(state: State<'_, Arc<AppState>>) -> Result<Vec<Favorite>, String> {
     let s = state.inner().clone();
+    // 历史补录放到后台分批跑：大库打开收藏页时不能把整段检索 + 复制 + stat 串行压在首屏。
+    // 新产生的自聊消息在写入点同步登记；这里只补旧数据，失败项留待下次重试。
+    schedule_self_record_import(&s);
     // 一次全表读 + **每行一次 stat**：收藏多起来时这段是纯磁盘活，留在 worker 上会饿死别的命令。
     tokio::task::spawn_blocking(move || -> Result<Vec<Favorite>, String> {
         let mut rows = {
@@ -113,6 +116,137 @@ pub async fn list_favorites(state: State<'_, Arc<AppState>>) -> Result<Vec<Favor
     .map_err(|e| format!("收藏列表读取被线程池中断: {e}"))?
 }
 
+// ---------------- 个人记录分页 / 全范围搜索（P1-08） ----------------
+//
+// 旧 `list_favorites` 保持原契约（全量 + 每行 stat），供未迁移调用点与旧测试使用；
+// 个人记录面板与全局搜索改走 `list_favorites_page`：
+//   · 排序键、分类、类型、搜索全部在 SQL 里完成（见 db::list_favorites_page），
+//     前端只拿当前页，不再全量拉取/排序/筛选；
+//   · 只对**当前页**的行做 media_path 的 stat（`available`），1000/10000 条时首屏磁盘 IO 恒定；
+//   · 附件字节仍按需走 `read_favorite_preview`，列表不读字节；
+//   · 返回 `nextCursor` / `hasMore` / `total` / `manualCount`，供游标翻页与人工收藏额度。
+
+const FAVORITE_PAGE_DEFAULT_LIMIT: i64 = 50;
+const FAVORITE_PAGE_MAX_LIMIT: i64 = 200;
+
+/// 随分页结果返回的编辑稿（camelCase 与前端 `FavoriteEdit` 一致）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavoritePageEdit {
+    pub title: String,
+    pub body: String,
+    pub revision: i64,
+    pub edited_at: i64,
+}
+
+/// 一条个人记录：`Favorite` 的字段平铺 + 可选 `edit`（与前端 `FavoriteEntry` 同形）。
+#[derive(Serialize)]
+pub struct FavoritePageItem {
+    #[serde(flatten)]
+    pub favorite: Favorite,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit: Option<FavoritePageEdit>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavoritePageResponse {
+    pub items: Vec<FavoritePageItem>,
+    /// 下一页的 keyset 游标（`hasMore=false` 时为 null）。
+    pub next_cursor: Option<db::FavoritePageCursor>,
+    pub has_more: bool,
+    /// 当前分类/类型/搜索条件下的总条数。
+    pub total: i64,
+    /// 聊天收藏总数（不含自聊自动收录与笔记），用于人工收藏额度。
+    pub manual_count: i64,
+}
+
+/// 把 DB 行转成响应项：**只在这里**对单行做 stat（仅当前页）。
+fn favorite_page_item(row: db::FavoritePageRow) -> FavoritePageItem {
+    let mut favorite = row.favorite;
+    favorite.available = favorite_available(&favorite);
+    FavoritePageItem {
+        favorite,
+        edit: row.edit.map(|e| FavoritePageEdit {
+            title: e.title,
+            body: e.body,
+            revision: e.revision,
+            edited_at: e.edited_at,
+        }),
+    }
+}
+
+/// 个人记录分页 + 全范围搜索。
+///
+/// `keyword` 命中 `favorites.content`、`personal_records.title/body`、文件展示名；
+/// `origin` = all/favorites/notes/self，`kind` = all/text/image/file/card，与前端分类一致。
+/// 翻页只传上一页返回的 `cursor`（`{ sortTs, id }`），不要用 offset。
+#[tauri::command(async)]
+pub async fn list_favorites_page(
+    state: State<'_, Arc<AppState>>,
+    keyword: Option<String>,
+    origin: Option<String>,
+    kind: Option<String>,
+    cursor: Option<db::FavoritePageCursor>,
+    limit: Option<i64>,
+) -> Result<FavoritePageResponse, String> {
+    let s = state.inner().clone();
+    // 与旧 list_favorites 同一入口：打开个人记录时顺带排程旧自聊记录补录（原子单飞，重复调用无副作用）。
+    schedule_self_record_import(&s);
+    let filter = db::FavoritePageFilter {
+        origin: origin.unwrap_or_else(|| "all".to_string()),
+        kind: kind.unwrap_or_else(|| "all".to_string()),
+        keyword: keyword.unwrap_or_default(),
+        cursor,
+        limit: limit
+            .unwrap_or(FAVORITE_PAGE_DEFAULT_LIMIT)
+            .clamp(1, FAVORITE_PAGE_MAX_LIMIT),
+    };
+    tokio::task::spawn_blocking(move || -> Result<FavoritePageResponse, String> {
+        let page = {
+            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            db::list_favorites_page(&dbc, &filter).map_err(|e| e.to_string())?
+        };
+        let next_cursor = if page.has_more {
+            page.rows.last().map(|row| db::FavoritePageCursor {
+                sort_ts: row.sort_ts,
+                id: row.favorite.id.clone(),
+            })
+        } else {
+            None
+        };
+        let items = page.rows.into_iter().map(favorite_page_item).collect();
+        Ok(FavoritePageResponse {
+            items,
+            next_cursor,
+            has_more: page.has_more,
+            total: page.total,
+            manual_count: page.manual_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("收藏分页读取被线程池中断: {e}"))?
+}
+
+/// 按记录 id 单条读取（含编辑稿与可用性）。深链目标不在已加载页里时按需取回；
+/// 明确不存在返回 null（调用方才能区分“没有这条”与“读取失败”）。
+#[tauri::command(async)]
+pub async fn get_favorite_record(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Option<FavoritePageItem>, String> {
+    let s = state.inner().clone();
+    tokio::task::spawn_blocking(move || -> Result<Option<FavoritePageItem>, String> {
+        let row = {
+            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            db::get_favorite_with_edit(&dbc, &id).map_err(|e| e.to_string())?
+        };
+        Ok(row.map(favorite_page_item))
+    })
+    .await
+    .map_err(|e| format!("收藏记录读取被线程池中断: {e}"))?
+}
+
 /// 收藏一条消息（幂等：同一条消息重复收藏不会产生第二条）。
 ///
 /// 图片/文件会把源文件**复制**到收藏目录，并把副本路径改写进 `content.path`
@@ -124,27 +258,218 @@ pub async fn add_favorite(
     msg_id: String,
     conv_id: String,
 ) -> Result<Favorite, String> {
-    let s = state.inner();
-    let (sender_id, kind, content, ts) = {
-        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::get_favorite_source(&dbc, &msg_id)
-    }
-    .ok_or_else(|| "要收藏的消息不在本机".to_string())?;
+    add_favorite_impl(state.inner(), msg_id, conv_id, false).await
+}
 
+/// 自聊文件落库后自动登记到个人记录（不进「收藏」分类）。
+pub(crate) async fn archive_self_favorite(
+    s: &Arc<AppState>,
+    msg_id: &str,
+) -> Result<Favorite, String> {
+    add_favorite_impl(s, msg_id.to_string(), s.device_id.clone(), true).await
+}
+
+fn favorite_available(f: &Favorite) -> bool {
+    f.media_path
+        .as_deref()
+        .map_or(true, |p| std::path::Path::new(p).is_file())
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn collect_content_cids(value: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map {
+                if matches!(key.as_str(), "sha256" | "cid") {
+                    if let Some(s) = v.as_str() {
+                        if is_sha256_hex(s) {
+                            out.insert(s.to_ascii_lowercase());
+                        }
+                    }
+                }
+                collect_content_cids(v, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_content_cids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 收藏正文里可能以 cid 间接引用的字节：合并转发的媒体条目、任务卡/投票/公告里的图片。
+/// 这些字节不在气泡的 `content.path` 上，必须单独复制，否则原消息清理后会只剩元数据。
+fn indirect_cids(kind: &str, content: &str) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    match kind {
+        "merge" => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(content) {
+                if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
+                    for item in items {
+                        let item_kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                        let item_content = item.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                        if matches!(item_kind, "image" | "file" | "merge" | "todo" | "poll" | "announcement") {
+                            if let Ok(inner) = serde_json::from_str::<serde_json::Value>(item_content) {
+                                collect_content_cids(&inner, &mut out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "todo" | "poll" | "announcement" => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(content) {
+                collect_content_cids(&v, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out.into_iter().collect()
+}
+
+fn resolve_content_cid_source(conn: &rusqlite::Connection, cid: &str) -> Option<std::path::PathBuf> {
+    if let Some(p) = crate::content::store::find_local_path(conn, cid) {
+        let p = std::path::PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(Some((_, _, p))) = crate::content::store::find_source(conn, cid) {
+        let p = std::path::PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn cleanup_copied_paths(s: &AppState, paths: &[String]) {
+    for p in paths {
+        forget_managed_path(s, p);
+    }
+}
+
+/// 在事务外复制间接附件；任一项缺失/损坏就失败并清掉本次已经复制的内容。
+async fn copy_indirect_attachments(
+    s: &Arc<AppState>,
+    favorite_id: &str,
+    kind: &str,
+    content: &str,
+) -> Result<(Vec<(String, String, i64)>, Vec<String>), String> {
+    let mut refs = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    for cid in indirect_cids(kind, content) {
+        let src = {
+            let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            resolve_content_cid_source(&conn, &cid)
+        };
+        let Some(src) = src else {
+            cleanup_copied_paths(s, &paths);
+            return Err(crate::error_codes::coded(
+                crate::error_codes::FAVORITE_COPY_FAILED,
+                reject_favorite(
+                    s,
+                    "add",
+                    "attachment_incomplete",
+                    "收藏所需附件尚未完整保存，已取消收藏以免留下不完整记录；请待附件下载完成后重试",
+                ),
+            ));
+        };
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                e.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(8)
+                    .collect::<String>()
+                    .to_ascii_lowercase()
+            })
+            .filter(|e| !e.is_empty());
+        let name = match ext {
+            Some(ext) => format!("{favorite_id}-att-{}.{ext}", Uuid::new_v4()),
+            None => format!("{favorite_id}-att-{}", Uuid::new_v4()),
+        };
+        let dst = s.favorites_dir.join(name);
+        let sp = src.clone();
+        let dp = dst.clone();
+        let expected = cid.clone();
+        let copied = tokio::task::spawn_blocking(move || -> Result<i64, String> {
+            std::fs::copy(&sp, &dp).map_err(|e| format!("复制收藏附件失败：{e}"))?;
+            let actual = crate::network::file::sha256_file_hex(&dp)
+                .map_err(|e| format!("校验收藏附件失败：{e}"))?;
+            if !actual.eq_ignore_ascii_case(&expected) {
+                let _ = std::fs::remove_file(&dp);
+                return Err("收藏附件内容校验不一致".to_string());
+            }
+            let size = std::fs::metadata(&dp).map(|m| m.len() as i64).unwrap_or(0);
+            Ok(size)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("收藏附件复制任务被线程池中断: {e}")));
+        let size = match copied {
+            Ok(size) => size,
+            Err(e) => {
+                cleanup_copied_paths(s, &paths);
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::FAVORITE_COPY_FAILED,
+                    reject_favorite(s, "add", "attachment_copy_failed", &e),
+                ));
+            }
+        };
+        index_managed_copy(s, &dst, size as u64).await;
+        let dst_str = dst.to_string_lossy().to_string();
+        paths.push(dst_str.clone());
+        refs.push((cid, dst_str, size));
+    }
+    Ok((refs, paths))
+}
+
+async fn add_favorite_impl(
+    s: &Arc<AppState>,
+    msg_id: String,
+    conv_id: String,
+    auto_self: bool,
+) -> Result<Favorite, String> {
     // 幂等：已收藏过就直接返回原条目 —— 不重复复制文件（那会给磁盘留下无人引用的垃圾）。
+    // 自聊消息被用户主动收藏时，自动收录的那条仍然只有一条；只把 favorited 打开。
     {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = db::get_favorite_by_msg(&dbc, &msg_id).map_err(|e| e.to_string())? {
+            let mut existing = existing;
+            if !auto_self && existing.origin == "self" && !existing.favorited {
+                let now = db::now_ms();
+                dbc.execute(
+                    "UPDATE favorites SET favorited=1, favorited_at=?2 WHERE id=?1 AND origin='self'",
+                    rusqlite::params![existing.id, now],
+                )
+                .map_err(|e| e.to_string())?;
+                existing.favorited = true;
+                existing.favorited_at = now;
+            }
             return Ok(Favorite {
-                available: true,
+                available: favorite_available(&existing),
                 ..existing
             });
         }
     }
 
+    let source = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        db::get_favorite_source(&dbc, &msg_id).map_err(|e| e.to_string())?
+    }.filter(|m| m.conv_id == conv_id)
+        .ok_or_else(|| "要收藏的消息不在本机".to_string())?;
+    let (sender_id, kind, content, ts) = (source.sender_id, source.kind, source.content, source.ts);
+    let is_self = sender_id == s.device_id && conv_id == s.device_id;
     let id = Uuid::new_v4().to_string();
     let mut final_content = content.clone();
     let mut media_path: Option<String> = None;
+    let mut extra_paths: Vec<String> = Vec::new();
     let mut media_size: i64 = 0;
 
     if kind == "image" || kind == "file" {
@@ -183,46 +508,69 @@ pub async fn add_favorite(
         media_size = match copied {
             Ok(n) => n,
             Err(e) => {
+                let _ = std::fs::remove_file(&dst);
                 return Err(crate::error_codes::coded(
                     crate::error_codes::FAVORITE_COPY_FAILED,
                     reject_favorite(s, "add", "copy_failed", &e),
                 ));
             }
         };
+        index_managed_copy(s, &dst, media_size as u64).await;
         let dst_str = dst.to_string_lossy().to_string();
         final_content = db::favorite_content_with_path(&content, &dst_str);
         media_path = Some(dst_str);
     }
 
+    let (record_refs, indirect_paths) =
+        match copy_indirect_attachments(s, &id, &kind, &content).await {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(p) = media_path.as_deref() {
+                    forget_managed_path(s, p);
+                }
+                return Err(e);
+            }
+        };
+    extra_paths.extend(indirect_paths);
+
     let row = Favorite {
         id: id.clone(),
         msg_id: msg_id.clone(),
-        conv_id,
-        sender_id,
+        conv_id: conv_id.clone(),
+        sender_id: sender_id.clone(),
         kind,
         content: final_content,
         ts,
-        favorited_at: db::now_ms(),
+        favorited_at: if auto_self && is_self { ts } else { db::now_ms() },
         media_path: media_path.clone(),
         media_size,
+        origin: if is_self { "self".to_string() } else { "favorite".to_string() },
+        favorited: !auto_self,
         available: true,
     };
     let inserted = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::insert_favorite(&dbc, &row).map_err(|e| e.to_string())?
+        db::get_favorite_source(&dbc, &msg_id).and_then(|current| {
+            if !current.is_some_and(|m| m.conv_id == row.conv_id && m.kind == row.kind && m.content == content) {
+                return Ok(false);
+            }
+            db::insert_favorite_bundle(&dbc, &row, &record_refs)
+        })
     };
-    if !inserted {
+    if !matches!(inserted, Ok(true)) {
         // 竞态：两次收藏请求交错，另一条先落库。把这次多复制出来的副本删掉再返回已有条目，
         // 否则那份拷贝永远不会有人引用（收藏删的是另一条的 media_path）。
         if let Some(p) = media_path {
-            let _ = std::fs::remove_file(p);
+            forget_managed_path(s, &p);
         }
+        cleanup_copied_paths(s, &extra_paths);
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        inserted.map_err(|e| e.to_string())?;
         let existing = db::get_favorite_by_msg(&dbc, &msg_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "收藏写入失败".to_string())?;
         return Ok(Favorite {
-            available: true,
+            available: favorite_available(&existing),
             ..existing
         });
     }
@@ -240,37 +588,386 @@ pub async fn add_favorite(
 #[tauri::command(async)]
 pub async fn remove_favorite(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     let s = state.inner().clone();
-    // 删一行 + 删文件 + 两次 canonicalize（都是磁盘活）⇒ 进阻塞池（审计 R-18）。
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let removed = {
-            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-            db::delete_favorite(&dbc, &id).map_err(|e| e.to_string())?
-        };
-        let Some(fav) = removed else {
-            return Ok(()); // 已经不在收藏里了：幂等返回，不报错
-        };
-        if let Some(path) = fav.media_path {
-            let p = std::path::Path::new(&path);
-            // 只删收藏目录内的文件：同一套边界判断，防止脏行把删除操作引到库外
-            let under_favorites = std::fs::canonicalize(&s.favorites_dir)
-                .ok()
-                .zip(std::fs::canonicalize(p).ok())
-                .map(|(dir, f)| f.starts_with(dir))
-                .unwrap_or(false);
-            if under_favorites {
-                if let Err(e) = std::fs::remove_file(p) {
-                    s.logger
-                        .warn("favorite", format!("删除收藏副本失败 {path}: {e}"));
-                }
-            } else {
-                s.logger
-                    .warn("favorite", format!("跳过越权路径的副本删除：{path}"));
-            }
-        }
+        delete_record_impl(&s, &id, false)?;
         Ok(())
     })
     .await
     .map_err(|e| format!("收藏删除被线程池中断: {e}"))?
+}
+
+/// 取消收藏：自聊记录只退出「收藏」分类，仍保留在「发给自己」；其它记录等同于显式删除。
+#[tauri::command(async)]
+pub async fn unfavorite_personal_record(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    let s = state.inner().clone();
+    tokio::task::spawn_blocking(move || delete_record_impl(&s, &id, true))
+        .await
+        .map_err(|e| format!("取消收藏被线程池中断: {e}"))?
+}
+
+/// `keep_self=true` 只对自聊来源生效：清 `favorited`，不删快照与附件。
+fn delete_record_impl(s: &Arc<AppState>, id: &str, keep_self: bool) -> Result<(), String> {
+    let (fav, kept_as_self) = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let fav = db::get_favorite(&dbc, id).map_err(|e| e.to_string())?;
+        let Some(fav) = fav else {
+            return Ok(());
+        };
+        if keep_self && fav.origin == "self" {
+            dbc.execute(
+                "UPDATE favorites SET favorited=0 WHERE id=?1 AND origin='self'",
+                [id],
+            )
+            .map_err(|e| e.to_string())?;
+            (None, true)
+        } else {
+            let removed = db::delete_favorite(&dbc, id).map_err(|e| e.to_string())?;
+            (removed, false)
+        }
+    };
+    if kept_as_self {
+        return Ok(());
+    }
+    let Some(fav) = fav else { return Ok(()) };
+    let Some(path) = fav.media_path.as_deref() else {
+        return Ok(());
+    };
+    // 受管副本由引用索引统一回收；先走 collect，再判断它是不是没有登记过的旧副本。
+    let managed = {
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        dbc.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_copies WHERE path=?1)",
+            [path],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(true)
+    };
+    collect_retired_files(s);
+    if managed {
+        return Ok(());
+    }
+    let p = std::path::Path::new(path);
+    let under_favorites = std::fs::canonicalize(&s.favorites_dir)
+        .ok()
+        .zip(std::fs::canonicalize(p).ok())
+        .map(|(dir, f)| f.starts_with(dir))
+        .unwrap_or(false);
+    if under_favorites {
+        if let Err(e) = std::fs::remove_file(p) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                s.logger
+                    .warn("favorite", format!("删除收藏副本失败 {path}: {e}"));
+            }
+        }
+    } else {
+        s.logger
+            .warn("favorite", format!("跳过越权路径的副本删除：{path}"));
+    }
+    Ok(())
+}
+
+// ---------------- 自聊历史补录（后台分批、游标、失败重试） ----------------
+
+static SELF_IMPORT_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+const SELF_IMPORT_CURSOR_KEY: &str = "personal.self_import_cursor";
+const SELF_IMPORT_FAILED_KEY: &str = "personal.self_import_failed";
+const SELF_IMPORT_BATCH: i64 = 20;
+
+fn self_import_failed(conn: &rusqlite::Connection) -> Vec<String> {
+    let raw = match db::get_setting_checked(conn, SELF_IMPORT_FAILED_KEY) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    raw.and_then(|value| serde_json::from_str::<Vec<String>>(&value).ok())
+        .unwrap_or_default()
+}
+
+fn set_self_import_failed(conn: &rusqlite::Connection, failed: &[String]) -> rusqlite::Result<()> {
+    if failed.is_empty() {
+        conn.execute(
+            "DELETE FROM settings WHERE key=?1",
+            [SELF_IMPORT_FAILED_KEY],
+        )?;
+        Ok(())
+    } else {
+        let raw = serde_json::to_string(failed).unwrap_or_else(|_| "[]".to_string());
+        db::set_setting(conn, SELF_IMPORT_FAILED_KEY, &raw)
+    }
+}
+
+fn self_import_cursor(conn: &rusqlite::Connection) -> i64 {
+    match db::get_setting_checked(conn, SELF_IMPORT_CURSOR_KEY) {
+        Ok(Some(value)) => value.parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// 待补录的自聊消息：只认本机自发自收的四种可收藏内容。
+fn self_import_pending_ids(
+    conn: &rusqlite::Connection,
+    device_id: &str,
+    after_id: i64,
+    through_id: i64,
+    limit: i64,
+) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.msg_id FROM messages m
+          WHERE m.conv_id=?1 AND m.sender_id=?1 AND m.receiver_id=?1
+            AND m.kind IN ('text','code','image','file')
+            AND m.id>?2 AND m.id<=?3
+            AND NOT EXISTS (SELECT 1 FROM favorites f WHERE f.msg_id=m.msg_id)
+            AND NOT EXISTS (SELECT 1 FROM personal_records p WHERE p.msg_id=m.msg_id AND p.removed=1)
+          ORDER BY m.id LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(
+        rusqlite::params![device_id, after_id, through_id, limit],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    rows.collect()
+}
+
+async fn retry_failed_self_records(s: &Arc<AppState>, failed: &mut Vec<String>) {
+    let to_try = std::mem::take(failed);
+    for id in to_try {
+        match archive_self_favorite(s, &id).await {
+            Ok(_) => {}
+            Err(e) => {
+                s.logger.warn(
+                    "favorite",
+                    format!("code=SELF_RECORD_IMPORT_PENDING msg_id={id} err={e}"),
+                );
+                failed.push(id);
+            }
+        }
+    }
+}
+
+async fn self_record_import_loop(s: &Arc<AppState>) -> Result<(), String> {
+    let (mut failed, mut cursor) = {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        (self_import_failed(&conn), self_import_cursor(&conn))
+    };
+    retry_failed_self_records(s, &mut failed).await;
+    loop {
+        let batch = {
+            let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            self_import_pending_ids(&conn, &s.device_id, cursor, i64::MAX, SELF_IMPORT_BATCH)
+                .map_err(|e| e.to_string())?
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for (row_id, msg_id) in &batch {
+            if let Err(e) = archive_self_favorite(s, msg_id).await {
+                s.logger.warn(
+                    "favorite",
+                    format!("code=SELF_RECORD_IMPORT_PENDING msg_id={msg_id} err={e}"),
+                );
+                if !failed.iter().any(|x| x == msg_id) {
+                    failed.push(msg_id.clone());
+                }
+            }
+            cursor = *row_id;
+        }
+        {
+            let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = db::set_setting(&conn, SELF_IMPORT_CURSOR_KEY, &cursor.to_string()) {
+                crate::logging::log_write_failure(&s.logger, "self_import_cursor", e);
+            }
+            if let Err(e) = set_self_import_failed(&conn, &failed) {
+                crate::logging::log_write_failure(&s.logger, "self_import_failed", e);
+            }
+        }
+        tokio::task::yield_now().await;
+        let _ = s.app.emit("personal-records-changed", &serde_json::json!({}));
+    }
+    backfill_legacy_favorite_attachments(s).await;
+    Ok(())
+}
+
+/// 旧版本收藏的合并转发/任务卡图片只引用了内容台账，没有独立副本。打开个人记录时
+/// 后台为它们补复制并补登记；补不齐（原附件已丢失）时保留现状并留痕，不抢删内容台账。
+async fn backfill_legacy_favorite_attachments(s: &Arc<AppState>) {
+    let rows: Vec<(String, String, String)> = {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT f.id, f.kind, f.content FROM favorites f
+              WHERE f.kind IN ('merge','todo','poll','announcement')
+                AND NOT EXISTS (SELECT 1 FROM favorite_content_refs r WHERE r.favorite_id=f.id)
+                AND (instr(f.content, 'sha256') > 0 OR instr(f.content, '\"cid\"') > 0)
+              ORDER BY f.favorited_at DESC",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        }) else {
+            return;
+        };
+        rows.flatten().collect()
+    };
+    for (id, kind, content) in rows {
+        if indirect_cids(&kind, &content).is_empty() {
+            continue;
+        }
+        match copy_indirect_attachments(s, &id, &kind, &content).await {
+            Ok((refs, paths)) => {
+                if refs.is_empty() {
+                    continue;
+                }
+                let stored = {
+                    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+                    db::replace_favorite_content_refs(&conn, &id, &refs)
+                };
+                if !matches!(stored, Ok(true)) {
+                    cleanup_copied_paths(s, &paths);
+                }
+            }
+            Err(e) => {
+                s.logger.warn(
+                    "favorite",
+                    format!("code=FAVORITE_ATTACHMENT_BACKFILL_PENDING id={id} err={e}"),
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn schedule_self_record_import(s: &Arc<AppState>) {
+    if SELF_IMPORT_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let s = s.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = self_record_import_loop(&s).await {
+            s.logger.warn(
+                "favorite",
+                format!("code=SELF_RECORD_IMPORT_FAILED err={e}"),
+            );
+        }
+        SELF_IMPORT_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+/// 清空自聊前把所有范围内尚未落成个人记录的消息补录完。任何一条失败都拒绝继续删除，
+/// 保证“清空自聊后只剩空壳”不会发生；已人工删除（墓碑）的除外。
+pub(crate) async fn archive_self_records_before_clear(
+    s: &Arc<AppState>,
+    through_id: i64,
+) -> Result<(), String> {
+    loop {
+        let batch = {
+            let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+            self_import_pending_ids(&conn, &s.device_id, 0, through_id, SELF_IMPORT_BATCH)
+                .map_err(|e| e.to_string())?
+        };
+        if batch.is_empty() {
+            return verify_self_attachments_backed_up(s, through_id);
+        }
+        for (_, msg_id) in batch {
+            archive_self_favorite(s, &msg_id).await.map_err(|e| {
+                format!("SELF_RECORD_IMPORT_PENDING: 消息 {msg_id} 尚未完成个人记录保存：{e}")
+            })?;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// 清空自聊前的最后一道闸：范围内的图片/文件消息必须有一条可读的收藏副本。
+/// 记录被本人显式删除（墓碑）的除外；收藏副本缺失/损坏时拒绝清空，保留还能恢复的原件。
+fn verify_self_attachments_backed_up(
+    s: &Arc<AppState>,
+    through_id: i64,
+) -> Result<(), String> {
+    let rows: Vec<(String, Option<String>)> = {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.msg_id, f.media_path FROM messages m
+                   LEFT JOIN favorites f ON f.msg_id=m.msg_id
+                  WHERE m.conv_id=?1 AND m.sender_id=?1 AND m.receiver_id=?1
+                    AND m.kind IN ('image','file') AND m.id<=?2
+                    AND NOT EXISTS (
+                          SELECT 1 FROM personal_records p
+                           WHERE p.msg_id=m.msg_id AND p.removed=1
+                    )",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![s.device_id, through_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?
+    };
+    #[allow(clippy::manual_ok_err)] // 用 match 而非 `.ok();`：静默丢弃棘轮禁止语句形式 `.ok();`
+    let root = match std::fs::canonicalize(&s.favorites_dir) {
+        Ok(dir) => Some(dir),
+        Err(_) => None,
+    };
+    let missing: Vec<String> = rows
+        .into_iter()
+        .filter_map(|(msg_id, media)| {
+            let ok = media
+                .as_deref()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .is_some_and(|real| {
+                    root.as_ref().is_some_and(|dir| real.starts_with(dir))
+                        && std::fs::metadata(&real).is_ok_and(|m| m.is_file())
+                });
+            (!ok).then_some(msg_id)
+        })
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "SELF_RECORD_ATTACHMENT_MISSING: 以下自聊附件缺少可读的个人记录副本，已拒绝清空：{}",
+            missing.join(", ")
+        ))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfImportStatus {
+    pub running: bool,
+    pub pending: i64,
+    pub failed: i64,
+}
+
+#[tauri::command(async)]
+pub async fn self_record_import_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<SelfImportStatus, String> {
+    let s = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages m
+                  WHERE m.conv_id=?1 AND m.sender_id=?1 AND m.receiver_id=?1
+                    AND m.kind IN ('text','code','image','file')
+                    AND NOT EXISTS (SELECT 1 FROM favorites f WHERE f.msg_id=m.msg_id)
+                    AND NOT EXISTS (SELECT 1 FROM personal_records p WHERE p.msg_id=m.msg_id AND p.removed=1)",
+                [&s.device_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let failed = self_import_failed(&conn).len() as i64;
+        Ok(SelfImportStatus {
+            running: SELF_IMPORT_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
+            pending,
+            failed,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 读取收藏副本的预览字节（图片）。契约与 [`read_file_preview`] 一致：
@@ -349,6 +1046,7 @@ pub async fn delete_messages(
             let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
             db::delete_messages(&dbc, &msg_ids).map_err(|e| e.to_string())?
         };
+        collect_retired_files(&s);
         s.logger
             .info("chat", format!("本地删除消息 {removed} 条（不影响对方）"));
         Ok(removed)
@@ -379,13 +1077,28 @@ pub async fn read_content_preview(
     // —— 旧形状持 db 锁等 IO，还构成 db → downloads_dir 的锁序耦合（审计 2.1d）。
     enum Located {
         Local(std::path::PathBuf),
+        Favorite(std::path::PathBuf),
         Sourced(std::path::PathBuf, String),
     }
     let located = {
         let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-        match crate::content::store::find_local_path(&dbc, &cid) {
-            Some(p) => Located::Local(std::path::PathBuf::from(p)),
-            None => match crate::content::store::find_source(&dbc, &cid) {
+        let local = crate::content::store::find_local_path(&dbc, &cid)
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file());
+        let favorite = if local.is_none() {
+            db::favorite_content_paths(&dbc, &cid)
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .find(|p| p.is_file())
+        } else {
+            None
+        };
+        if let Some(p) = local {
+            Located::Local(p)
+        } else if let Some(p) = favorite {
+            Located::Favorite(p)
+        } else {
+            match crate::content::store::find_source(&dbc, &cid) {
                 Ok(Some((peer, _group, p))) => Located::Sourced(std::path::PathBuf::from(p), peer),
                 Ok(None) => {
                     return Err(crate::error_codes::coded(
@@ -399,11 +1112,26 @@ pub async fn read_content_preview(
                         reject_favorite(&s, "content_preview", "store_read_failed", &e.to_string()),
                     ))
                 }
-            },
+            }
         }
     };
     let file = match located {
         Located::Local(p) => p,
+        Located::Favorite(path) => {
+            let f = std::fs::canonicalize(&path).map_err(|_| {
+                crate::error_codes::coded(crate::error_codes::FILE_NOT_FOUND, "文件不存在")
+            })?;
+            let under_favorites = std::fs::canonicalize(&s.favorites_dir)
+                .map(|dir| f.starts_with(dir))
+                .unwrap_or(false);
+            if !under_favorites {
+                return Err(crate::error_codes::coded(
+                    crate::error_codes::FAVORITE_PATH_ESCAPE,
+                    reject_favorite(&s, "content_preview", "path_escape", "路径越权"),
+                ));
+            }
+            f
+        }
         Located::Sourced(path, owner) => {
             let f = std::fs::canonicalize(&path).map_err(|_| {
                 crate::error_codes::coded(crate::error_codes::FILE_NOT_FOUND, "文件不存在")
@@ -601,6 +1329,8 @@ pub async fn clear_all_data(
     //    换来的是界面全程可用。
     let mut cleared: u64 = 0;
     for table in [
+        "history_cleanup",
+        "history_cleanup_files",
         "messages",
         "mention_receipts",
         "message_render",
@@ -641,6 +1371,21 @@ pub async fn clear_all_data(
         "download_events",
     ] {
         cleared += clear_table_batched(s, table).await?;
+    }
+    {
+        // 普通「清除聊天数据」保留收藏/个人记录，因此受管副本也只回收已无主的部分：
+        // 消息删除触发器把消息路径标为 retired；这里把找不到收藏归属的残留一并标明。
+        // 之后 collect 只删 retired 且零引用的受管文件，收藏副本保持可读。
+        let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+        dbc.execute(
+            "UPDATE managed_copies SET retired=1
+              WHERE path NOT IN (
+                  SELECT media_path FROM favorites WHERE media_path IS NOT NULL
+                  UNION SELECT path FROM favorite_content_refs
+              )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
     }
     {
         // 这两条量级很小（键值 + 群时钟），一次删完即可
@@ -751,7 +1496,9 @@ pub async fn clear_all_data(
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     };
+    let state_for_fs = s.clone();
     let fs_errors: Vec<String> = tokio::task::spawn_blocking(move || {
+        let _ = collect_retired_files_report(&state_for_fs);
         let mut v = clear_dir_contents(&cache_dir, "cache_dir")?;
         v.extend(clear_dir_contents(&downloads_dir, "downloads_dir")?);
         // 收藏目录**不再**在这里清（用户 2026-10-31 决策，审计 A3）：上面已经不动 `favorites`
@@ -785,3 +1532,41 @@ include!("chat_search.rs");
 
 // ---------------- 测试 ----------------
 include!("favorites_tests.rs");
+
+#[tauri::command(async)]
+pub async fn list_record_edits(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+    let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stmt = conn.prepare("SELECT f.id,p.title,p.body,p.revision,p.edited_at FROM favorites f
+        JOIN personal_records p ON f.msg_id=p.msg_id
+        WHERE p.removed=0 AND (p.title<>'' OR p.body<>'' OR p.revision>1)")
+        .map_err(|e| e.to_string())?;
+    let mut edits = serde_json::Map::new();
+    let mut rows = stmt.query([]).map_err(|e|e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: String = row.get(0).map_err(|e|e.to_string())?;
+        edits.insert(id,serde_json::json!({
+            "title":row.get::<_,String>(1).map_err(|e|e.to_string())?,
+            "body":row.get::<_,String>(2).map_err(|e|e.to_string())?,
+            "revision":row.get::<_,i64>(3).map_err(|e|e.to_string())?,
+            "editedAt":row.get::<_,i64>(4).map_err(|e|e.to_string())?
+        }));
+    }
+    Ok(serde_json::Value::Object(edits))
+    }).await.map_err(|e|e.to_string())?
+}
+
+const RECORD_TITLE_LIMIT: usize = 200;
+
+#[tauri::command(async)]
+pub async fn save_personal_record(state: State<'_, Arc<AppState>>, id: Option<String>, title: String, body: String, revision: i64) -> Result<String,String> {
+    if title.chars().count()>RECORD_TITLE_LIMIT || body.len()>4_000_000 || (title.trim().is_empty() && body.trim().is_empty()) {
+        return Err("INVALID_RECORD".into());
+    }
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+    let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    db::save_personal_record(&conn, &state.device_id, id.as_deref(), title.trim(), &body, revision)
+    }).await.map_err(|e|e.to_string())?
+}

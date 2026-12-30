@@ -929,7 +929,9 @@ async function saveImage() {
   const url = imageDataUrl.value;
   if (!url) return;
   try {
-    const source = props.message.msg_id ? { msgId: props.message.msg_id } : undefined;
+    const source = props.message.msg_id
+      ? { msgId: props.message.msg_id, name: fileMeta.value?.name }
+      : undefined;
     if ((await saveImageAs(url, source)) === "saved") app.toast(t("msg.imageSaved"), "success");
   } catch (e) {
     app.toastError(e, t("msg.saveImageFail"));
@@ -1439,7 +1441,7 @@ function doForward() {
     // 文件转发按本地路径重走传输链路（内容里的 JSON 只是元信息）。
     // `msgId` 随行：后端用它要求「这条路径归这条消息」，堵住对端写 path 的越权（SEC-01）。
     filePath: transfer ? (fileMeta.value?.path ?? "") : undefined,
-    msgId: transfer ? msg.msg_id : undefined,
+    msgId: msg.msg_id,
   };
   // 同上：转发会打开转发弹窗（跳转到界面内去操作），底部面板必须先收掉
   closeActionSheet();

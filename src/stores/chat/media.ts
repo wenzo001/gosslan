@@ -12,6 +12,7 @@ import { invalidateFilePreview } from "@/utils/filePreview";
 import { fileFailReasonText } from "@/utils/fileFailReason";
 import { findFirstMessageById, replaceMessageAt, transferFailureMsgIds } from "@/utils/messages";
 import { progressAdvanced, stallFlagAlive } from "@/utils/transferProgressWatch";
+import type { SendProbe } from "@/utils/forwardGuard";
 import type { ChatContext } from "./runtime";
 
 export function createMediaModule(ctx: ChatContext) {
@@ -36,12 +37,16 @@ export function createMediaModule(ctx: ChatContext) {
     msgId?: string,
     kindHint?: "file" | "image",
     displayName?: string,
+    probe?: SendProbe,
   ) {
     if (convId.startsWith("group:")) return null;
     const name = displayName?.trim() || path.split(/[\\/]/).pop() || t("common.file");
     // 乐观投影：点下即出现在底部。真实记录（后端返回前同步 emit 的 `message-received`）
     // 带同一个 `local_id`，到达后原地替换；元数据（size/subtype/sha256）以真实记录为准。
     const localId = crypto.randomUUID();
+    // 转发对账（P1-06）：localId 必须交给调用方——invoke 回包丢失时只能靠它查本地记录，
+    // 查到了就说明后端已入账，绝不能当失败再发一次。
+    if (probe) probe.localId = localId;
     const kind =
       kindHint ?? (/\.(png|jpe?g|gif|webp|bmp|heic|avif)$/i.test(name) ? "image" : "file");
     const optimistic: MessageRecord = {
@@ -64,12 +69,15 @@ export function createMediaModule(ctx: ChatContext) {
       void refreshTransfers();
       return id;
     } catch (e) {
+      if (probe) probe.error = e;
       // 拒绝发生在写库之前：库里没有这一行，投影必须**整条收回**（留下就是幽灵消息）。
       // 若真实记录已经先到（替换掉了 `tmp-*`），`dropOptimistic` 找不到它，不会误删。
       dropOptimistic(convId, optimistic.msg_id);
       restoreSummaryIfOurs(convId, optimistic.ts, summaryBefore);
       void refreshTransfers();
-      app.toastError(e, t("send.fileFail"));
+      // 带 probe = 批量转发：失败原因交给调用方先对账再决定是“已入账/可重试/未知”，
+      // 避免 invoke 回包丢了但本地已入账时先弹一条假的“发送失败”（P1-06）。
+      if (!probe) app.toastError(e, t("send.fileFail"));
       return null;
     }
   }
@@ -78,13 +86,20 @@ export function createMediaModule(ctx: ChatContext) {
    *  本封装只负责触发后端传输；气泡/进度展示已由 `message/MessageFileBubble.vue`
    *  （按成员聚合的 delivery 状态 + 进度条 + 重新获取）与 `GroupFilesPanel.vue`
    *  （面板侧取消/重取，文案走 utils/cancelFeedback 同一份映射）承担。 */
-  async function sendGroupFileTo(groupId: string, path: string, msgId?: string, displayName?: string) {
+  async function sendGroupFileTo(
+    groupId: string,
+    path: string,
+    msgId?: string,
+    displayName?: string,
+    probe?: SendProbe,
+  ) {
     try {
       const id = await api.sendGroupFile(groupId, path, msgId, displayName?.trim() || undefined);
       void refreshTransfers();
       return id;
     } catch (e) {
-      app.toastError(e, t("send.groupFileFail"));
+      if (probe) probe.error = e;
+      if (!probe) app.toastError(e, t("send.groupFileFail"));
       return null;
     }
   }
@@ -261,13 +276,14 @@ export function createMediaModule(ctx: ChatContext) {
     }
   }
 
-  async function forwardStickerTo(convId: string, msgId: string) {
+  async function forwardStickerTo(convId: string, msgId: string, probe?: SendProbe) {
     try {
       const id = await api.forwardCustomSticker(convId, msgId);
       void refreshTransfers();
       return id;
     } catch (e) {
-      app.toastError(e, t("sticker.forwardFail"));
+      if (probe) probe.error = e;
+      if (!probe) app.toastError(e, t("sticker.forwardFail"));
       return null;
     }
   }

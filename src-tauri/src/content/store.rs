@@ -40,6 +40,8 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
          -- 「按状态横切所有 peer」的查询，前缀不同、删不掉。
          CREATE INDEX IF NOT EXISTS idx_content_transfers_peer
             ON content_transfers(peer_id, status, updated_at);
+         CREATE INDEX IF NOT EXISTS idx_content_transfers_path
+            ON content_transfers(path);
          CREATE TABLE IF NOT EXISTS download_events (
             cid         TEXT NOT NULL,
             path        TEXT NOT NULL,

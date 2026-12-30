@@ -1,3 +1,4 @@
+import { isMobilePlatform } from "@/utils/platform";
 /**
  * 各窗口（主 / 设置 / 日志 / 群任务）**共用**的首屏运行时。
  *
@@ -239,12 +240,95 @@ export function revealMainWindow() {
  * 随后的 focus 事件会把状态纠正回来，所以这里不和启动时序赌。
  */
 export function installWindowFocusState() {
+  if (!isMobilePlatform) {
+    // 桌面窗口：Esc 逐层消费，只有当前窗口没有任何浮层/可收起内容时才关闭窗口。
+    // 关闭必须与标题栏同路（window_close → CloseRequested：主窗按托盘设置隐藏、子窗只关自己）。
+    installEscapeCoordinator(() => api.windowClose());
+  }
   const sync = () => {
     document.documentElement.classList.toggle("app-window-inactive", !document.hasFocus());
   };
   window.addEventListener("focus", sync);
   window.addEventListener("blur", sync);
   sync();
+}
+
+/**
+ * 当前是否已在最上层打开了「Esc 应该先收掉」的浮层。
+ *
+ * 覆盖 Reka 的所有浮层（Dialog / AlertDialog / Menu / Listbox / Popover）与原生全屏。
+ * BaseModal、ActionSheet、EmojiPicker、ImageLightbox 都带 `role="dialog"`；
+ * 右键菜单/下拉带 `role="menu"`；Select 带 `role="listbox"`；Popover 还有 wrapper 兜底。
+ */
+export function hasOpenEscapeLayer(): boolean {
+  if (typeof document === "undefined") return false;
+  if (document.fullscreenElement) return true;
+  return document.querySelector(
+    '[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[data-reka-popper-content-wrapper]',
+  ) !== null;
+}
+
+/**
+ * 一次 Esc 只消费一层（桌面各窗口共用）。
+ *
+ * 为什么不能像旧实现那样在 `setTimeout(0)` 里再看 DOM：Reka 的 DismissableLayer 在
+ * **document 冒泡**阶段同步关闭菜单/弹窗，等到 window 的下一轮宏任务时浮层节点已经
+ * 从 DOM 移除 ⇒ 旧判据以为「没有浮层」，同一次 Esc 又把窗口关了（一次按键连关两层）。
+ *
+ * 现在的顺序：
+ *  1. **capture 阶段**（事件还没到 document/目标）：先快照此刻有没有浮层。有浮层 ⇒ 这一发
+ *     Esc 归它，即使它随后同步卸载也不再关窗口；同时 `repeat` 在这里直接吞掉，长按不跨层。
+ *  2. **bubble 阶段**（组件/路由的 window 监听都跑完）：排一个 microtask，等同步监听全部
+ *     结束再看 `defaultPrevented`。自定义 Esc 消费点（多选退出、搜索清词、路由返回、
+ *     设置窗关闭）都会 `preventDefault()`；没有消费才调用窗口关闭。
+ *  3. 输入法组合（`isComposing` / keyCode 229）与原生全屏不属于窗口层，放行给它们自己。
+ *
+ * 返回卸载函数（供测试与 HMR 使用；正式运行每个窗口只装一次）。
+ */
+export function installEscapeCoordinator(closeWindow: () => void | Promise<void>): () => void {
+  if (typeof window === "undefined") return () => {};
+  const layerAtKeydown = new WeakMap<KeyboardEvent, boolean>();
+  let disposed = false;
+
+  const onCapture = (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    // 输入法候选阶段的 Esc 只归输入法：不让 Reka 浮层或窗口消费掉它。
+    if (event.isComposing || event.keyCode === 229) {
+      event.stopPropagation();
+      return;
+    }
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    layerAtKeydown.set(event, hasOpenEscapeLayer());
+    // 长按 Esc 的自动重复不跨层：只吞掉 repeat，让第一发正常消费一层。
+    if (event.repeat && !document.fullscreenElement) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
+  const onKeydown = (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if (event.repeat) return;
+    const hadLayer = layerAtKeydown.get(event) ?? hasOpenEscapeLayer();
+    layerAtKeydown.delete(event);
+    // 浮层已经/正在消费这次 Esc：窗口不参与。
+    if (hadLayer) return;
+    // 自定义层级/路由可能还没跑到 window 监听（注册晚于本函数）⇒ 等同步派发结束再判。
+    queueMicrotask(() => {
+      if (disposed || event.defaultPrevented) return;
+      void Promise.resolve(closeWindow()).catch((e) => reportFrontendError("close", String(e)));
+    });
+  };
+
+  window.addEventListener("keydown", onCapture, true);
+  window.addEventListener("keydown", onKeydown);
+  return () => {
+    disposed = true;
+    window.removeEventListener("keydown", onCapture, true);
+    window.removeEventListener("keydown", onKeydown);
+  };
 }
 
 /** 主窗口：外壳挂载即可交互，骨架在 routeReady 撤除，不再等全量历史。 */

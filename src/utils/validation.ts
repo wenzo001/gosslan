@@ -30,6 +30,7 @@ export const MAX_ANNOUNCEMENT_CHARS = 500;
 /** 搜索关键词（Rust `commands.rs::MAX_SEARCH_LEN`；超了后端 `chars().take()` 静默截）。 */
 export const MAX_SEARCH_KEYWORD_CHARS = 100;
 /** 列表内本地过滤的关键词（转发弹窗 / 收藏面板；后端无对应规则，纯输入护栏）。 */
+export const RECORD_TITLE_LIMIT = 200;
 export const MAX_LIST_FILTER_KEYWORD_CHARS = 50;
 
 // 长度口径（Unicode 码点，与 Rust `chars().count()` 同尺）的唯一实现住在 `text.ts`，

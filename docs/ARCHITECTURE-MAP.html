@@ -707,7 +707,16 @@ const CMDS = [
   ["execute_cleanup", "data_cleanup", "kind str", "()|err"],
   ["delete_messages", "favorites", "msg_ids str[]", "int|err"],
   ["export_chat_text", "favorites", "destination str; utc_offset_minutes int", "ExportSummary|err"],
+  ["preview_history_cleanup", "favorites", "convId", "HistoryPreview|err"],
+  ["clear_local_history", "favorites", "convId, throughId, boundary", "count|err"],
+  ["list_record_edits", "favorites", "", "RecordEdits|err"],
+  ["save_personal_record", "favorites", "id?, title, body, revision", "id|err"],
+  ["self_record_import_status", "favorites", "", "SelfImportStatus|err"],
+  ["unfavorite_personal_record", "favorites", "id", "void|err"],
+  ["retry_file_reclaim", "favorites", "", "FileReclaimResult|err"],
   ["list_favorites", "favorites", "", "Favorite[]|err"],
+  ["list_favorites_page", "favorites", "keyword?, origin?, kind?, cursor?, limit?", "FavoritePage|err"],
+  ["get_favorite_record", "favorites", "id", "FavoritePageItem|null|err"],
   ["read_content_preview", "favorites", "cid str; max_bytes int", "Response|err"],
   ["read_favorite_preview", "favorites", "id str; max_bytes int", "Response|err"],
   ["remove_favorite", "favorites", "id str", "()|err"],
@@ -828,6 +837,7 @@ const CMDS = [
   ["stop_network", "network", "", "RuntimeSnapshot|err"],
   ["check_relay_server", "relay", "server str; token str", "RelayProbeReport|err"],
   ["get_relay_config", "relay", "", "RelayConfigView"],
+  ["get_relay_statuses", "relay", "", "RelayFriendStatus[]|err"],
   ["save_relay_config", "relay", "enabled bool; server str; token str", "RelayConfigView|err"],
   ["bot_create", "device-auth", "name str; target_kind str; target_group_id str?; target_group_name str?; server_url str; client_token str", "BotCreatedView|err"],
   ["bot_list", "device-auth", "", "BotView[]|err"],
@@ -932,6 +942,8 @@ const SEM = {
 
   /* ── commands/favorites.rs ── */
   list_favorites: { d: "按 <code>favorited_at</code> 倒序；<code>available</code> 是<b>读时算</b>的（副本可能已被配额清理）。" },
+  list_favorites_page: { d: "个人记录 keyset 分页 + 全范围搜索（P1-08）：排序键 <code>(COALESCE(edited_at, favorited_at) DESC, id DESC)</code>；SQL 覆盖 <code>content</code> / 编辑稿标题正文 / 文件名；<b>只对当前页</b> stat <code>available</code>；返回 <code>items/nextCursor/hasMore/total/manualCount</code>。" },
+  get_favorite_record: { d: "按 id 单条取个人记录（含编辑稿/available）；深链目标不在已加载页时使用，明确不存在返回 null。" },
   add_favorite: { d: "收藏一条消息。<b>正文与媒体一律从后端自己的库里读，绝不采信客户端传来的内容</b>；媒体<b>物理复制</b>进 favorites 目录。同 msg_id 重复收藏幂等（INSERT OR IGNORE）。", w: "favorites + 磁盘副本" },
   remove_favorite: { d: "删一条收藏。<b>不被任何级联删除调用</b>（设计如此）。" },
   read_content_preview: { d: "按 <code>cid</code>（=sha256）取内容前 N 字节 → ArrayBuffer。<b>超限直接 reject，不静默截断</b>。" },
@@ -1057,6 +1069,7 @@ const SEM = {
 
   /* ── commands/relay.rs ── */
   get_relay_config: { d: "读中继配置（含口令，界面自己负责遮罩与显式 reveal）。" },
+  get_relay_statuses: { d: "逐好友公网中转诊断阶段（<code>connecting|paired|securing|connected|reconnecting|waiting_peer|server_rejected|unreachable|identity_failed|session_failed|failed|idle|disabled|unconfigured|direct_path</code>）+ 实际路径；<b>不含口令/私钥/消息正文</b>。<code>waiting_peer</code> 只表示等待窗口未获响应，不推断对方开关。" },
   save_relay_config: { d: "保存开关 / 服务器 / 口令。<b>校验：token 不得含空白</b>（前缀是空格分隔）、首行总长 ≤256B。<b>日志只记 <code>token_len</code></b>。", w: "settings(relay_*)" },
   check_relay_server: { d: "「保存前先测一下」：与真实拨号<b>用同一个前缀构造函数</b> ⇒ 探测与真发字节完全一致。报告分档：<code>unreachable|rejected|held|peer_identity</code>，<b>绝不含口令</b>。" },
 

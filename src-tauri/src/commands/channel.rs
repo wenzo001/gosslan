@@ -57,9 +57,10 @@ pub async fn build_runtime_snapshot(s: &Arc<AppState>) -> RuntimeSnapshot {
         (net.is_some(), net.as_ref().map(|n| n.bound_ip.clone()))
     };
     let peer_count = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
-    // 我的在线状态 = **任一通道在跑**（用户规则：两个都关才是离线）。
-    // 注意用 `running` 而不是 `enabled`：开关打开但起不来（如权限被拒）不该算在线。
-    let present = list.iter().any(|c| c.running);
+    // 我的在线状态 = **任一通道在跑**（用户规则：两个都关才是离线）；中继链路已连通
+    // 也算"在线/可被联系"——LAN 关闭时只跑"仅中继"运行时（`state.network` 为空），
+    // 若仍只看 LAN/BT 的 running，会把明明经中转可用的设备显示成离线。
+    let any_channel_running = list.iter().any(|c| c.running);
     // 跨网可达性（**不是发现通道**，配置在设置页）：只取"有没有 / 通没通"，绝不取口令与服务器地址。
     // 「添加好友」页据此如实告知"局域网/蓝牙之外还开着什么"（用户 2026-09-22）。
     let (routed_endpoints, relay_enabled) = {
@@ -93,6 +94,7 @@ pub async fn build_runtime_snapshot(s: &Arc<AppState>) -> RuntimeSnapshot {
             .values()
             .any(|ls| ls.iter().any(crate::state::link_is_relay_circuit))
     };
+    let present = any_channel_running || relay_connected;
     RuntimeSnapshot {
         present,
         channels: list,
@@ -307,9 +309,15 @@ pub async fn set_channel_enabled(
                 // 为什么不在 `network::stop` 里做，见 `network/mod.rs` 那段 ⚠️）
                 crate::android_background::stop(&s.logger);
             }
-            let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = db::set_lan_enabled(&dbc, enabled) {
-                crate::logging::log_write_failure(&s.logger, "set_lan_enabled", e);
+            {
+                let dbc = s.db.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = db::set_lan_enabled(&dbc, enabled) {
+                    crate::logging::log_write_failure(&s.logger, "set_lan_enabled", e);
+                }
+            }
+            if !enabled {
+                // 关 LAN 但中继仍开启 ⇒ 切到"仅中继"运行时（不监听 LAN）。
+                network::sync_relay_runtime(s).await;
             }
         }
         "bluetooth" => {

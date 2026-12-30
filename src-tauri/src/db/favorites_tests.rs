@@ -198,6 +198,8 @@ mod tests {
             media_path: None,
             media_size: 0,
             available: false,
+            origin: "favorite".into(),
+            favorited: true,
         }
     }
 
@@ -2734,6 +2736,88 @@ mod tests {
         assert_eq!(terminal, 1, "缺墓碑列 ⇒ 在途进度会把状态写回 sending");
     }
 
+    /// P0-02：清空聊天记录 ≠ 取消文件传输。在途单的 outbox/transfer 必须保留，
+    /// 删除消息行只让受管副本进入 retired，等传输终态后回收器再按引用处理。
+    #[test]
+    fn history_cleanup_keeps_inflight_single_file_and_offline_queue() {
+        let conn = mem();
+        ensure_conversation(&conn, "f1", "single", "张三", None).unwrap();
+        insert_message(&conn, &rec_as("file-t1", "f1", "file", "{\"name\":\"a.bin\"}")).unwrap();
+        insert_message(&conn, &rec_as("text-1", "f1", "text", "普通消息")).unwrap();
+        conn.execute(
+            "INSERT INTO file_outbox(transfer_id, peer_id, group_id, local_path, name, size, status, attempts, next_attempt_at, created_at)
+             VALUES('t1','f1',NULL,'/managed/sent/a.bin','a.bin',10,'pending',0,0,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_transfers(id, peer_id, name, size, direction, status, path, progress, cancel_terminal, created_at)
+             VALUES('t1','f1','a.bin',10,'send','pending','/managed/sent/a.bin',0.0,0,0)",
+            [],
+        )
+        .unwrap();
+        insert_outbox(&conn, "text-1", "f1", "payload").unwrap();
+
+        let n = crate::db::delete_messages_preserving_inflight(
+            &conn,
+            &["file-t1".to_string(), "text-1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        let outbox: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_outbox WHERE transfer_id='t1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(outbox, 1, "在线/离线文件队列必须保留，不能取消正在进行的传输");
+        let (status, terminal): (String, i64) = conn
+            .query_row(
+                "SELECT status, cancel_terminal FROM file_transfers WHERE id='t1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(terminal, 0);
+        let text_outbox: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outbox WHERE msg_id='text-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(text_outbox, 0, "普通消息的未发队列仍按清空历史语义移除");
+    }
+
+    /// 传输已终态后，清空历史可以正常收掉过期的队列行；群文件资产整条保留。
+    #[test]
+    fn history_cleanup_preserves_group_file_assets_and_inflight_recipients() {
+        let conn = mem();
+        ensure_conversation(&conn, "group:g1", "group", "项目群", None).unwrap();
+        insert_message(&conn, &rec_as("gfile-t2", "group:g1", "file", "{\"name\":\"b.bin\"}")).unwrap();
+        conn.execute(
+            "INSERT INTO group_files(transfer_id, group_id, sender_id, name, size, sha256, status, created_at)
+             VALUES('t2','g1','a','b.bin',10,'x','sending',0)",
+            [],
+        )
+        .unwrap();
+        for r in ["b", "c"] {
+            conn.execute(
+                "INSERT INTO group_file_recipients(transfer_id, recipient_id, status, progress, updated_at)
+                 VALUES('t2',?1,'pending',0.0,0)",
+                params![r],
+            )
+            .unwrap();
+        }
+        crate::db::delete_messages_preserving_inflight(&conn, &["gfile-t2".to_string()]).unwrap();
+        let gs: String = conn
+            .query_row("SELECT status FROM group_files WHERE transfer_id='t2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gs, "sending", "群文件资产不随清空聊天消失，且不能被标记为取消");
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM group_file_recipients WHERE transfer_id='t2' AND status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 2, "在途群文件收件人必须继续被补发，不能因清空历史被取消");
+    }
+
     /// 同一口径的群文件分支：成员行与聚合行都要 cancelled，否则离线成员重连仍会被补发。
     #[test]
     fn deleting_a_group_file_message_cancels_every_recipient_row() {
@@ -2811,7 +2895,12 @@ mod tests {
         let mut m = rec_as("m9", "f1", "text", "值得留一句");
         m.ts = 10;
         insert_message(&conn, &m).unwrap();
-        insert_favorite(&conn, &fav("fav1", "m9", 20)).unwrap();
+        let mut snapshot = fav("fav1", "m9", 20);
+        snapshot.content = m.content.clone();
+        snapshot.conv_id = m.conv_id.clone();
+        snapshot.sender_id = m.sender_id.clone();
+        snapshot.ts = m.ts;
+        assert!(insert_favorite(&conn, &snapshot).unwrap());
 
         apply_recall(&conn, "f1", "m9", "a", 11).unwrap();
         assert!(is_recalled(&conn, "m9"), "前提：原消息确实被撤回");
@@ -2819,5 +2908,189 @@ mod tests {
         let list = list_favorites(&conn).unwrap();
         assert_eq!(list.len(), 1, "撤回原消息不该把收藏一起删掉（那是独立副本）");
         assert_eq!(list[0].msg_id, "m9");
+        assert_eq!(list[0].content, m.content);
+        assert!(search_history(&conn, "值得留一句", None, None, None, 10)
+            .unwrap()
+            .is_empty());
+        delete_conversation(&conn, "f1").unwrap();
+        assert_eq!(
+            get_favorite(&conn, "fav1").unwrap().unwrap().content,
+            m.content
+        );
+    }
+
+    #[test]
+    fn recalled_placeholder_is_not_a_new_favorite_source() {
+        let conn = mem();
+        ensure_conversation(&conn, "f1", "single", "A", None).unwrap();
+        insert_message(&conn, &rec("m", "f1")).unwrap();
+        assert_eq!(get_favorite_source(&conn, "m").unwrap().unwrap().content, "hi");
+        apply_recall(&conn, "f1", "m", "a", 2).unwrap();
+        assert!(get_message_record(&conn, "m").unwrap().content.is_empty());
+        assert!(
+            get_favorite_source(&conn, "m").unwrap().is_none(),
+            "撤回占位仍要留在聊天，但不能被当成新的收藏原文"
+        );
+    }
+
+    #[test]
+    fn favorite_attachment_survives_group_recall_cleanup_and_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("history.sqlite");
+        let source = tmp.path().join("source.bin");
+        let copy = tmp.path().join("favorite.bin");
+        let bytes = b"\x00original\xff";
+        std::fs::write(&source, bytes).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        ensure_conversation(&conn, "group:g1", "group", "G", None).unwrap();
+        let content = serde_json::json!({
+            "path": source, "name": "报价.v2.bin", "size": bytes.len()
+        })
+        .to_string();
+        let msg = rec_as("f", "group:g1", "file", &content);
+        insert_message(&conn, &msg).unwrap();
+        let source_record = get_favorite_source(&conn, "f").unwrap().unwrap();
+        let (sender_id, kind, original, ts) = (source_record.sender_id, source_record.kind, source_record.content, source_record.ts);
+        let path = copy.to_str().unwrap();
+        let snapshot = Favorite {
+            conv_id: msg.conv_id.clone(),
+            sender_id,
+            kind,
+            ts,
+            content: favorite_content_with_path(&original, path),
+            media_path: Some(path.into()),
+            media_size: std::fs::copy(&source, &copy).unwrap() as i64,
+            ..fav("saved", "f", 20)
+        };
+        assert!(insert_favorite(&conn, &snapshot).unwrap());
+        apply_recall(&conn, "group:g1", "f", "a", 2).unwrap();
+        assert!(get_message_record(&conn, "f").unwrap().content.is_empty());
+        delete_conversation(&conn, "group:g1").unwrap();
+        std::fs::remove_file(&source).unwrap();
+        drop(conn);
+
+        let reopened = Connection::open(db_path).unwrap();
+        assert!(get_message_record(&reopened, "f").is_none());
+        let saved = get_favorite_by_msg(&reopened, "f").unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&saved.content).unwrap();
+        assert_eq!(payload["name"], "报价.v2.bin");
+        assert_eq!(payload["path"], path);
+        assert_eq!(saved.media_path.as_deref(), Some(path));
+        assert_eq!(saved.media_size, bytes.len() as i64);
+        assert_eq!(std::fs::read(path).unwrap().as_slice(), bytes);
+    }
+
+    /// 原文/附件删除时只把受管路径标为待回收；回收与否由命令层按引用与硬链接数决定。
+    /// 收藏被显式删除时才 retire 它自己的副本；取消自聊收藏只改 favorited，不触发删除。
+    #[test]
+    fn deleting_favorite_retires_only_its_own_managed_copy() {
+        let conn = mem();
+        let fav_path = "D:/managed/favorites/f1.bin";
+        conn.execute(
+            "INSERT INTO managed_copies(path,digest,bytes) VALUES(?1,'d',1),('D:/managed/sent/f2.bin','d',1)",
+            [fav_path],
+        )
+        .unwrap();
+        let mut f = fav("f1", "m1", 20);
+        f.media_path = Some(fav_path.into());
+        assert!(insert_favorite(&conn, &f).unwrap());
+        conn.execute("UPDATE managed_copies SET retired=0", []).unwrap();
+        delete_favorite(&conn, "f1").unwrap();
+        let retired: bool = conn
+            .query_row(
+                "SELECT retired FROM managed_copies WHERE path=?1",
+                [fav_path],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .unwrap();
+        assert!(retired, "显式删除收藏必须让它的副本进入待回收");
+
+        // 取消自聊收藏只清 favorited：favorites 行还在，副本不能被标记待回收。
+        let mut self_fav = fav("self-fav", "self-m", 21);
+        self_fav.origin = "self".into();
+        self_fav.favorited = false;
+        self_fav.media_path = Some(fav_path.into());
+        assert!(insert_favorite(&conn, &self_fav).unwrap());
+        conn.execute("UPDATE managed_copies SET retired=0 WHERE path=?1", [fav_path])
+            .unwrap();
+        conn.execute("UPDATE favorites SET favorited=0 WHERE id='self-fav'", [])
+            .unwrap();
+        let still: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM favorites WHERE id='self-fav')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(still);
+        let retired: bool = conn
+            .query_row(
+                "SELECT retired FROM managed_copies WHERE path=?1",
+                [fav_path],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .unwrap();
+        assert!(!retired, "取消收藏标签不能回收自聊记录仍持有的原件");
+    }
+
+    #[test]
+    fn deleting_and_recalling_messages_retire_managed_paths() {
+        let conn = mem();
+        ensure_conversation(&conn, "c1", "single", "A", None).unwrap();
+        conn.execute(
+            "INSERT INTO managed_copies(path,digest,bytes) VALUES('p1','d',1),('p2','d',1)",
+            [],
+        )
+        .unwrap();
+        for (id, path) in [("m1", "p1"), ("m2", "p2")] {
+            let content = serde_json::json!({"path": path, "name": "n.bin", "size": 1}).to_string();
+            let mut m = rec_as(id, "c1", "file", &content);
+            m.ts = 1;
+            insert_message(&conn, &m).unwrap();
+        }
+        apply_recall(&conn, "c1", "m1", "peer", 2).unwrap();
+        delete_messages(&conn, &["m2".to_string()]).unwrap();
+        for path in ["p1", "p2"] {
+            let retired: bool = conn
+                .query_row(
+                    "SELECT retired FROM managed_copies WHERE path=?1",
+                    [path],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                )
+                .unwrap();
+            assert!(retired, "撤回/删除后 {path} 必须进入待回收");
+        }
+    }
+
+    #[test]
+    fn favorite_bundle_keeps_indirect_attachments_and_retires_them_on_delete() {
+        let conn = mem();
+        let ref_path = "D:/managed/favorites/att.bin";
+        conn.execute(
+            "INSERT INTO managed_copies(path,digest,bytes) VALUES(?1,'aaaa',4)",
+            [ref_path],
+        )
+        .unwrap();
+        let mut f = fav("merged", "merge-msg", 30);
+        f.kind = "merge".into();
+        f.content = r#"{"title":"chat","items":[{"kind":"image","content":"{\"name\":\"a.png\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"}]}"#.into();
+        assert!(insert_favorite_bundle(&conn, &f, &[(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ref_path.into(),
+            4,
+        )])
+        .unwrap());
+        assert_eq!(favorite_content_paths(&conn, &"a".repeat(64)), vec![ref_path.to_string()]);
+        delete_favorite(&conn, "merged").unwrap();
+        assert!(favorite_content_paths(&conn, &"a".repeat(64)).is_empty());
+        let retired: bool = conn
+            .query_row(
+                "SELECT retired FROM managed_copies WHERE path=?1",
+                [ref_path],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .unwrap();
+        assert!(retired, "删除收藏时其间接附件副本也必须进入待回收");
     }
 }

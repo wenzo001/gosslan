@@ -1,7 +1,7 @@
 {
   "name": "gosslan",
   "private": true,
-  "version": "7.27.6",
+  "version": "7.28.0",
   "type": "module",
   "description": "Gosslan — 无服务器 P2P 局域网即时通讯（Tauri v2 + Vue 3 + TypeScript）",
   "scripts": {
@@ -109,6 +109,7 @@
     "test:e2e:bot": "node scripts/e2e-multi-instance.mjs --round=bot",
     "test:e2e:bot-selfproof": "node scripts/e2e-multi-instance.mjs --round=bot-lie",
     "test:e2e:e2ee-v2": "node scripts/e2e-multi-instance.mjs --round=e2ee-v2",
+    "test:e2e:relay": "node scripts/e2e-multi-instance.mjs --round=relay",
     "test:e2e:e2ee-v2-selfproof": "node scripts/e2e-multi-instance.mjs --round=e2ee-v2 --lie",
     "test:e2e:lanoff-selfproof": "node scripts/e2e-multi-instance.mjs --round=lanoff-lie",
     "test:e2e:task-selfproof": "node scripts/e2e-multi-instance.mjs --round=task-lie",
