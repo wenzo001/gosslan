@@ -55,6 +55,7 @@ import {
   findIconSizeDrift,
   findHandWrittenSolidDangerButtons,
   findHandWrittenCancelButtons,
+  findDangerFooterLayoutIssues,
   findHandWrittenOutlineButtons,
   sharedButtonChromeIssues,
   findPrimaryFillWithoutOnPrimary,
@@ -1992,6 +1993,28 @@ test("整屏图片覆盖层只许长在统一渲染点（私有 viewer 是第二
   );
 });
 
+test("笔记图片预览复用全局预览：不得自建 NoteImage / BaseModal 查看层", () => {
+  const srcDir = join(import.meta.dirname, "..");
+  for (const rel of ["components/FavoritePanel.vue", "components/NoteEditor.vue"]) {
+    const src = readFileSync(join(srcDir, rel), "utf8");
+    assert.ok(!/\bNoteImage\b/.test(src), `${rel} 不得再引用自建图片查看组件 NoteImage`);
+    assert.ok(/preview\.openGallery\(/.test(src), `${rel} 的笔记图片必须走 useImagePreviewStore.openGallery()`);
+    assert.ok(!/\bdata-note-expanded\b/.test(src), `${rel} 不得保留自建放大层`);
+  }
+  assert.equal(
+    existsSync(join(srcDir, "components", "NoteImage.vue")),
+    false,
+    "NoteImage.vue 是重复的预览组件，不能重新加回；缩放/翻页/保存/手势都由全局 ImageLightbox 负责",
+  );
+  const custom: string[] = [];
+  for (const f of collectVueFiles(join(srcDir, "components"))) {
+    if (/data-note-expanded/.test(readFileSync(f, "utf8"))) {
+      custom.push(f.slice(srcDir.length + 1).replaceAll("\\", "/"));
+    }
+  }
+  assert.deepEqual(custom, [], `这些组件还在自建笔记图片放大层：${custom.join(", ")}`);
+});
+
 /**
  * 每一个 `<TodoImageThumb>` 调用点都必须**同时**带 `clickable` 与 `@open=`（§12「要做就做完整」）。
  *
@@ -3696,6 +3719,32 @@ test("取消键：真实树只剩 SecondaryBtn（分母现算）", () => {
   }
   assert.deepEqual(bad, [], `以下位置仍在手写取消按钮：\n${bad.join("\n")}`);
   console.log(`· 取消键分母：扫 ${files.length} 份 .vue（排除 components/ui/），手写取消按钮 0 处`);
+});
+
+test("危险确认页脚：取消在左、删除在右，按钮组右对齐且间距统一（Apple HIG）", () => {
+  const bare = `<template><template #footer><SecondaryBtn>{{ t("common.cancel") }}</SecondaryBtn><DangerBtn>{{ t("common.delete") }}</DangerBtn></template></template>`;
+  assert.equal(findDangerFooterLayoutIssues(bare).length, 1, "没有按钮组的裸页脚必须报");
+
+  const reversed = `<template><template #footer><div class="flex justify-end gap-2"><DangerBtn>{{ t("common.delete") }}</DangerBtn><SecondaryBtn>{{ t("common.cancel") }}</SecondaryBtn></div></template></template>`;
+  assert.equal(findDangerFooterLayoutIssues(reversed).length, 1, "删除在取消之前必须报");
+
+  const fixed = `<template><template #footer><div class="flex justify-end gap-2"><SecondaryBtn>{{ t("common.cancel") }}</SecondaryBtn><DangerBtn>{{ t("common.delete") }}</DangerBtn></div></template></template>`;
+  assert.deepEqual(findDangerFooterLayoutIssues(fixed), [], "Apple 顺序 + 右侧按钮组应放行");
+
+  const srcDir = join(import.meta.dirname, "..");
+  const files = collectVueFiles(srcDir);
+  const dangerousFooters: string[] = [];
+  const bad: string[] = [];
+  for (const f of files) {
+    const src = readFileSync(f, "utf8");
+    if (src.includes("<DangerBtn") && /<template\s+#footer>/.test(src)) dangerousFooters.push(f);
+    for (const issue of findDangerFooterLayoutIssues(src)) {
+      bad.push(`${f.slice(srcDir.length + 1).replaceAll("\\", "/")}:${issue.line}  ${issue.message}`);
+    }
+  }
+  assert.ok(dangerousFooters.length >= 4, `只扫到 ${dangerousFooters.length} 份含危险按钮的页脚 ⇒ 分母不够`);
+  assert.deepEqual(bad, [], `以下危险确认页脚不符合 Apple 按钮位置/间距：\n${bad.join("\n")}`);
+  console.log(`· 危险确认页脚分母：${dangerousFooters.length} 份含 DangerBtn 的 .vue，布局 0 处违规`);
 });
 
 test("共享按钮：flex 居中 + 四档尺寸齐全", () => {
@@ -7959,8 +8008,9 @@ test("AM-09：v-press-ripple 只挂在主按钮与发送键", () => {
 // （w-full + object-contain），rounded 的裁剪面离内容角几百像素 ⇒ 源图字节里
 // 自带的近黑垫底原样露出来。判据钉的就是这个形状：裁剪面必须贴住内容角、且不许写死深色垫底。
 //
-// 三处同形（用户 2026-11-05 裁决「同形缺陷一起修，守卫扩到三处」）：
-// 收藏详情预览 / 合并记录弹窗的图片项 / 消息流图片气泡。
+// 四处同形（用户 2026-11-05 裁决「同形缺陷一起修，守卫扩到三处」；
+// 2026-12-31 笔记图片预览改走全局灯箱后，阅读/编辑缩略同形，扩到四处）：
+// 收藏详情图 / 笔记缩略图 / 合并记录弹窗的图片项 / 消息流图片气泡。
 
 // 每处给两对锚点：①「怎么改回违规的 w-full」②「圆角类是哪一个」。
 // 锚点必须逐处写死，不能共用一个 —— 三处的 class 排布本来就不同（气泡没有 `mx-auto`，
@@ -7969,47 +8019,59 @@ const CONTAIN_IMG_SITES = [
   {
     name: "FavoritePanel.vue",
     file: join(import.meta.dirname, "..", "components", "FavoritePanel.vue"),
+    contain: 2,
     radius: "rounded-[var(--gosslan-radius-lg)] ",
     toFull: ["mx-auto block ", "block w-full "],
   },
   {
+    name: "NoteEditor.vue",
+    file: join(import.meta.dirname, "..", "components", "NoteEditor.vue"),
+    contain: 1,
+    radius: ["rounded-[var(--gosslan-radius-md)] object-contain", "object-contain"],
+    toFull: ["block max-h-36 max-w-full ", "block max-h-36 w-full "],
+  },
+  {
     name: "MergeCardModal.vue",
     file: join(import.meta.dirname, "..", "components", "message", "MergeCardModal.vue"),
+    contain: 1,
     radius: "rounded-[var(--gosslan-radius-lg)] ",
     toFull: ["mx-auto block ", "block w-full "],
   },
   {
     name: "MessageImageBubble.vue",
     file: join(import.meta.dirname, "..", "components", "message", "MessageImageBubble.vue"),
+    contain: 1,
     radius: "rounded-[var(--gosslan-bubble-radius)] ",
     toFull: ["block max-w-full ", "block w-full max-w-full "],
   },
 ] as const;
 
-test("IP-01 现树：三处内容图都贴住内容角、无字面深色垫底", () => {
+test("IP-01 现树：四处内容图都贴住内容角、无字面深色垫底", () => {
   const problems: string[] = [];
   for (const site of CONTAIN_IMG_SITES) {
-    const issues = checkContainImageClip(readFileSync(site.file, "utf8"), site.name);
+    const issues = checkContainImageClip(readFileSync(site.file, "utf8"), site.name, site.contain);
     for (const i of issues) problems.push(`${i.line} ${site.name} ${i.message}`);
   }
   assert.deepEqual(problems, [], problems.join("\n"));
 });
 
-test("IP-01 反例自证：三处各塞回 `w-full`、各删圆角，六条必须逐条红", () => {
+test("IP-01 反例自证：四处各塞回 `w-full`、各删圆角，八条必须逐条红", () => {
   for (const site of CONTAIN_IMG_SITES) {
     const src = readFileSync(site.file, "utf8");
 
     const withFull = src.replace(site.toFull[0], site.toFull[1]);
     assert.notEqual(withFull, src, `${site.name}：锚点没命中（\`${site.toFull[0]}\` 变了），反例是空转的`);
-    const fullIssues = checkContainImageClip(withFull, site.name);
+    const fullIssues = checkContainImageClip(withFull, site.name, site.contain);
     assert.ok(
       fullIssues.some((i) => i.message.includes("`w-full`")),
       `${site.name}：期望因 w-full 报红，实际：${JSON.stringify(fullIssues)}`,
     );
 
-    const noRadius = src.replace(site.radius, "");
-    assert.notEqual(noRadius, src, `${site.name}：锚点没命中（${site.radius} 变了），反例是空转的`);
-    const radiusIssues = checkContainImageClip(noRadius, site.name);
+    const radiusFrom = Array.isArray(site.radius) ? site.radius[0] : site.radius;
+    const radiusTo = Array.isArray(site.radius) ? site.radius[1] : "";
+    const noRadius = src.replace(radiusFrom, radiusTo);
+    assert.notEqual(noRadius, src, `${site.name}：锚点没命中（${radiusFrom} 变了），反例是空转的`);
+    const radiusIssues = checkContainImageClip(noRadius, site.name, site.contain);
     assert.ok(
       radiusIssues.some((i) => i.message.includes("缺 `rounded-")),
       `${site.name}：期望因缺圆角报红，实际：${JSON.stringify(radiusIssues)}`,
@@ -8022,7 +8084,7 @@ test("IP-01 反例自证：把垫底写成 `bg-black` / `rgba(0,0,0,.4)` 必须�
   for (const pad of ["bg-black", "bg-[rgba(0,0,0,0.4)]"]) {
     const mutated = src.replace("mx-auto block max-h-72 max-w-full cursor-zoom-in", `mx-auto block max-h-72 max-w-full cursor-zoom-in ${pad}`);
     assert.notEqual(mutated, src, `锚点没命中：预览 img 的 class 变了形状（${pad}）`);
-    const issues = checkContainImageClip(mutated, "FavoritePanel.vue");
+    const issues = checkContainImageClip(mutated, "FavoritePanel.vue", 2);
     assert.ok(
       issues.some((i) => i.message.includes("字面深色")),
       `期望因 ${pad} 报红，实际：${JSON.stringify(issues)}`,

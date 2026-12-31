@@ -22584,7 +22584,13 @@ async function runFavorites(cdp, url) {
     const mixed = await cdp.eval(`(async () => {
       const { api } = await import('/src/api/index.ts');
       const { decodeNote } = await import('/src/utils/noteImages.ts');
+      const { t } = await import('/src/i18n/index.ts');
       const wait = () => new Promise(resolve => setTimeout(resolve, 400));
+      const previewCalls = [];
+      api.openImagePreview = async (items, at) => {
+        previewCalls.push({ items: items.map((it) => ({ name: it.name, dataSrc: it.dataSrc || '' })), at });
+      };
+      api.closeImagePreview = async () => {};
       let saved;
       api.savePersonalRecord = async (id, title, body, revision) => {
         if (id !== 'note-test' || revision !== 1) throw Error('wrong revision');
@@ -22633,39 +22639,60 @@ async function runFavorites(cdp, url) {
       input?.addEventListener('click', e => { e.preventDefault(); picked = true; }, { once: true });
       picker?.click();
       const enlarge = async () => {
+        const before = previewCalls.length;
         document.querySelector('[data-note-preview]')?.click();
         await wait();
-        const full = document.querySelector('[role=dialog] [data-note-expanded]');
-        if (!full) return false;
-        full.closest('[role=dialog]').querySelector('button')?.click();
-        await wait();
-        return true;
+        const call = previewCalls[previewCalls.length - 1];
+        return previewCalls.length === before + 1
+          && call?.items?.length === 1
+          && call?.at === 0
+          && call.items[0]?.dataSrc?.startsWith('data:image/png;base64,')
+          && call.items[0]?.name === t('records.imageAlt', { i: 1, n: 1 });
       };
       const editPreview = await enlarge();
+      const editorStaysOpen = !!document.querySelector('[role="dialog"] textarea');
       document.querySelector('[data-save-record]')?.click();
       await wait();
       const image = document.querySelector('#probe-host img[src^="data:image/png;base64,"][loading="lazy"]');
       const readPreview = await enlarge();
+      const noCustomPreview = !document.querySelector('[data-note-expanded]');
       const emoji = document.querySelectorAll('#probe-host img[alt="[发呆]"]').length;
       const visible = !document.body.innerText.includes('base64,') && !document.body.innerText.includes('[发呆]');
       document.querySelector('[data-record-remove="delete"]')?.click();
       await wait();
       const dialog = document.querySelector('[role="dialog"] [data-confirm-delete]');
-      const cancel = dialog?.closest('[role="dialog"]')?.querySelector('button');
-      cancel?.click();
+      const removeActions = dialog?.closest('[data-record-remove-actions]');
+      const removeButtons = removeActions ? [...removeActions.querySelectorAll('button')] : [];
+      const removeCancel = removeButtons.find((b) => b !== dialog);
+      const removePanel = dialog?.closest('[role="dialog"]')?.querySelector('.surface-modal');
+      const removePanelRect = removePanel?.getBoundingClientRect();
+      const removeGap = removeCancel && dialog
+        ? Math.round(dialog.getBoundingClientRect().left - removeCancel.getBoundingClientRect().right)
+        : null;
+      const removeTrailing = removePanelRect && dialog
+        ? Math.round(removePanelRect.right - dialog.getBoundingClientRect().right)
+        : null;
+      const removeOrder = removeButtons.length === 2 && removeButtons[0] === removeCancel && removeButtons[1] === dialog;
+      removeCancel?.click();
       await wait();
-      return { focusMatches, gap, width, picked, pasted, editPreview, readPreview, texts: saved?.texts, images: saved?.images.length, image: image?.naturalWidth,
-        emoji, visible, dialog: !!dialog, closed: !document.querySelector('[data-confirm-delete]') && !!document.querySelector('[data-record-id="note-test"]') };
+      return { focusMatches, gap, width, picked, pasted, editPreview, readPreview, editorStaysOpen, noCustomPreview, previewCalls: previewCalls.length, texts: saved?.texts, images: saved?.images.length, image: image?.naturalWidth,
+        emoji, visible, dialog: !!dialog, removeGap, removeTrailing, removeOrder,
+        closed: !document.querySelector('[data-confirm-delete]') && !!document.querySelector('[data-record-id="note-test"]') };
     })()`);
-    check("笔记：标题粘贴追加、点击选图、删除后保留另一张、编辑和阅读均可放大",
-      mixed?.pasted === 2 && mixed.picked && mixed.editPreview && mixed.readPreview && mixed.images === 1,
-      "paste twice, pick, remove, preview twice", JSON.stringify(mixed));
+    check("笔记：编辑和阅读的图片均走全局预览，不再自建查看层",
+      mixed?.pasted === 2 && mixed.picked && mixed.editPreview && mixed.readPreview
+        && mixed.editorStaysOpen && mixed.noCustomPreview && mixed.images === 1,
+      "paste twice, pick, remove, openGallery twice, no custom preview", JSON.stringify(mixed));
     check("笔记：桌面加宽，图文间距和焦点色符合全局样式",
       mixed?.width > 460 && mixed.gap >= 12 && mixed.focusMatches, "width > 460, gap ≥ 12, theme focus", JSON.stringify(mixed));
     check("笔记：光标处粘贴图片，保存后图文顺序和列表、详情表情正确",
       mixed?.texts?.join('|') === 'Before[发呆]|After' && mixed.images === 1 && mixed.image === 16 && mixed.emoji >= 2 && mixed.visible,
       "text/image/text, emoji×2", JSON.stringify(mixed));
     check("删除记录：二次确认是弹窗，关闭后仍保留记录", mixed.dialog && mixed.closed, "dialog cancelled", JSON.stringify(mixed));
+    check("删除记录：页脚取消在左、删除在右，右对齐且间距统一（Apple HIG）",
+      mixed?.removeOrder && mixed?.removeGap >= 6 && mixed?.removeGap <= 12 && mixed?.removeTrailing <= 24,
+      "cancel → delete, gap≈8px, trailing≈16px",
+      JSON.stringify({ gap: mixed?.removeGap, trailing: mixed?.removeTrailing, order: mixed?.removeOrder }));
     const clicked = await clickText("收藏的文本");
     s = await info();
     check("点文本收藏：右栏显示全文与底部操作条，空详情提示消失",

@@ -6,6 +6,15 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.30.1] - 2026-12-31
+
+### Fixes
+- Note image previews in favorites and personal records now use the shared global image viewer (a singleton desktop preview window or the unified mobile overlay). The duplicate custom NoteImage component is removed; both editing and reading open the global viewer instead of a private modal.
+- Destructive confirmation dialogs now follow Apple HIG button placement: Cancel leads, the destructive action trails, and the button group is right-aligned with consistent spacing.
+
+### Build
+- Release uploads reconcile against the release asset table after a partial failure and retry only missing files. The Linux release job downloads installers and updater signatures separately to avoid duplicate AppImage names, and the updater manifest waits for all Linux installers and signatures before publishing.
+
 ## [7.30.0] - 2026-12-31
 
 ### New features

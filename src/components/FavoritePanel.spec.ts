@@ -385,6 +385,7 @@ beforeEach(() => {
   chatState.send.mockClear();
   chatState.sendFileTo.mockClear();
   chatState.sendGroupFileTo.mockClear();
+  previewState.openGallery.mockClear();
   appState.toast.mockReset();
   appState.toastError.mockReset();
   for (const fn of Object.values(apiMock)) fn.mockReset();
@@ -752,6 +753,40 @@ describe("01 取消收藏 / 显式删除", () => {
 });
 
 describe("02 新建 / 编辑 / 冲突", () => {
+  it("笔记图片点击只调用全局预览入口，不再自建放大弹窗", async () => {
+    const src = "data:image/png;base64,QUJD";
+    server.list = [entry({
+      id: "note-img",
+      msg_id: "note-img",
+      conv_id: "",
+      sender_id: "me",
+      kind: "text",
+      content: encodeNote(["前", "后"], [src]),
+      origin: "note",
+      favorited: false,
+    })];
+    const w = await mountPanel();
+    await selectRow(w, "note-img");
+    await w.find("[data-note-preview]").trigger("click");
+    expect(previewState.openGallery).toHaveBeenCalledTimes(1);
+    expect(previewState.openGallery).toHaveBeenCalledWith(
+      [{ name: t("records.imageAlt", { i: 1, n: 1 }), dataSrc: src }],
+      0,
+      "fav:note-img",
+    );
+    expect(w.find("[data-note-expanded]").exists()).toBe(false);
+
+    await openEditor(w);
+    previewState.openGallery.mockClear();
+    await w.find('[role="dialog"] [data-note-preview]').trigger("click");
+    expect(previewState.openGallery).toHaveBeenCalledWith(
+      [{ name: t("records.imageAlt", { i: 1, n: 1 }), dataSrc: src }],
+      0,
+      "fav:note-img",
+    );
+    expect(w.findAll('[role="dialog"]').length).toBe(1);
+  });
+
   it("非文本记录编辑出图片后，复制/转发不显示文字通道标签", async () => {
     const src = "data:image/png;base64,QUJD";
     server.list = [entry({

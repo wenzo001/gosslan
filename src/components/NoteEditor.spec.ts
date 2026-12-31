@@ -1,13 +1,35 @@
 import { mount, flushPromises } from "@vue/test-utils";
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { nextTick } from "vue";
 import NoteEditor from "./NoteEditor.vue";
 import HighlightText from "./ui/HighlightText.vue";
 import { decodeNote, encodeNote, noteSearchText, noteText } from "@/utils/noteImages";
+import { t } from "@/i18n";
 
 const src = "data:image/png;base64,QUJD";
+const previewState = { openGallery: vi.fn() };
+vi.mock("@/stores/useImagePreview", () => ({ useImagePreviewStore: () => previewState }));
+
+beforeEach(() => {
+  previewState.openGallery.mockClear();
+});
 
 describe("personal notes", () => {
+  it("图片缩略图走全局预览入口，不自己弹放大层", async () => {
+    const value = encodeNote(["a", "b", ""], [src, src]);
+    const w = mount(NoteEditor, { props: { modelValue: value, disabled: false, allowImages: true, previewSource: "fav:x" } });
+    await w.findAll("[data-note-preview]")[1].trigger("click");
+    expect(previewState.openGallery).toHaveBeenCalledWith(
+      [
+        { name: t("records.imageAlt", { i: 1, n: 2 }), dataSrc: src },
+        { name: t("records.imageAlt", { i: 2, n: 2 }), dataSrc: src },
+      ],
+      1,
+      "fav:x",
+    );
+    expect(w.find('[role="dialog"]').exists()).toBe(false);
+  });
+
   it("preserves text and image order without exposing encoded bytes", () => {
     const body = encodeNote(["first", "second", ""], [src, src]);
     expect(decodeNote(body)).toEqual({ texts: ["first", "second", ""], images: [src, src] });

@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "@/components/ui/Icon.vue";
-import NoteImage from "./NoteImage.vue";
+import { useImagePreviewStore } from "@/stores/useImagePreview";
 import { t } from "@/i18n";
 import { decodeNote, encodeNote, imageTypes, noteLimit } from "@/utils/noteImages";
 
 
-const props = defineProps<{ modelValue: string; disabled: boolean; allowImages: boolean }>();
+const props = defineProps<{ modelValue: string; disabled: boolean; allowImages: boolean; previewSource?: string | null }>();
 const emit = defineEmits<{ "update:modelValue": [string]; busy: [boolean] }>();
 const parts = computed(() => decodeNote(props.modelValue));
+const preview = useImagePreviewStore();
 const editor = ref<HTMLElement>();
 const picker = ref<HTMLInputElement>();
 const error = ref("");
@@ -109,6 +110,18 @@ function paste(e: ClipboardEvent) {
   void insert(files);
 }
 defineExpose({ paste });
+function openImage(i: number) {
+  const images = parts.value.images;
+  if (!images[i]) return;
+  preview.openGallery(
+    images.map((dataSrc, index) => ({
+      name: t("records.imageAlt", { i: index + 1, n: images.length }),
+      dataSrc,
+    })),
+    i,
+    props.previewSource ?? null,
+  );
+}
 function choose(e: Event) {
   const field = e.target as HTMLInputElement;
   void insert(Array.from(field.files ?? []));
@@ -140,7 +153,20 @@ function choose(e: Event) {
         @input="input(i, $event)" @blur="remember(i, $event)"
         @focus="remember(i, $event)" @select="remember(i, $event)" @click="remember(i, $event)" />
       <figure v-if="parts.images[i]" class="flex max-w-full items-start gap-2">
-        <NoteImage compact :src="parts.images[i]" :index="i" :count="parts.images.length" />
+        <button
+          type="button"
+          data-note-preview
+          :aria-label="t('records.previewImage', { i: i + 1, n: parts.images.length })"
+          class="block min-w-0 max-w-full cursor-zoom-in rounded-[var(--gosslan-radius-md)] transition hover:opacity-90 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--gosslan-focus-ring)] coarse:min-h-11 coarse:min-w-11"
+          @click="openImage(i)"
+        >
+          <img
+            :src="parts.images[i]"
+            :alt="t('records.imageAlt', { i: i + 1, n: parts.images.length })"
+            class="block max-h-36 max-w-full rounded-[var(--gosslan-radius-md)] object-contain"
+            loading="lazy"
+          />
+        </button>
         <button type="button" data-remove-image class="tap-safe tap-safe-own flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--gosslan-danger-soft)] text-[var(--gosslan-danger-ink)] hover:brightness-95 coarse:h-11 coarse:w-11"
           :title="t('common.delete')"
           :disabled="disabled || busy"

@@ -98,6 +98,13 @@ case "$1 $2" in
             if [ -f "$FAKE_GH_STATE/upload_tried" ]; then printf '%s\n' "$FAKE_ASSET_TABLE_LATE"; else printf ''; fi ;;
           *) exit 1 ;;
         esac ;;
+      partial_upload)
+        # 第一次上传在传完 Gosslan_0.dmg 之后 404；重试必须只补 Gosslan_1.dmg。
+        case "$*" in
+          *"releases?per_page"*)
+            if [ -f "$FAKE_GH_STATE/partial_uploaded" ]; then printf '%s\n' "$FAKE_ASSET_TABLE_PARTIAL"; else printf ''; fi ;;
+          *) exit 1 ;;
+        esac ;;
       race)
         # 被抢先：tags API 对草稿永远 404；列表 API 只有"另一条已经建好"之后才查得到。
         case "$*" in
@@ -123,6 +130,17 @@ case "$1 $2" in
   "release upload" )
     case "$FAKE_SCENARIO" in
       retry_upload) n=$(bump up); [ "$n" -le 2 ] && { echo "server said no" >&2; exit 1; }; exit 0 ;;
+      partial_upload)
+        n=$(bump up)
+        if [ "$n" -eq 1 ]; then
+          : > "$FAKE_GH_STATE/partial_uploaded"
+          echo "HTTP 404: Not Found (Gosslan_1.dmg)" >&2
+          exit 1
+        fi
+        case "$*" in
+          *"Gosslan_0.dmg"*) echo "asset under the same name already exists: [Gosslan_0.dmg]" >&2; exit 1 ;;
+        esac
+        exit 0 ;;
       upload_dies) echo "always 502" >&2; exit 1 ;;
       upload_404_but_present) : > "$FAKE_GH_STATE/upload_tried"; echo "HTTP 404: Not Found" >&2; exit 1 ;;
       *) exit 0 ;;
@@ -269,6 +287,17 @@ test("上传抖两下：三次之内成功 ⇒ 绿，且确实重试了三次", 
   assert.equal(r.code, 0, r.out);
   assert.equal(r.calls.filter((c) => c.startsWith("release upload")).length, 3);
   assert.match(r.out, /第 2 次上传失败/);
+});
+
+test("部分上传后失败：重试只补缺失文件，不重传已挂上的资产", () => {
+  const r = run("partial_upload", {
+    env: { FAKE_ASSET_TABLE_PARTIAL: "Gosslan_0.dmg 111 1" },
+  });
+  assert.equal(r.code, 0, r.out);
+  const uploads = r.calls.filter((c) => c.startsWith("release upload"));
+  assert.equal(uploads.length, 2, `应只再试一轮，实际：\n${r.calls.join("\n")}`);
+  assert.ok(uploads[1].includes("Gosslan_1.dmg"), "缺失的那个文件必须被重试");
+  assert.ok(!uploads[1].includes("Gosslan_0.dmg"), "已挂上的文件不能再塞进下一轮（会一直同名冲突）");
 });
 
 test("并发腿已传好（同名同大小）：一个 upload 都不许发（--clobber 的删/传竞态正是线上四连红的根因）", () => {
@@ -456,4 +485,3 @@ test("★ 四条发布腿的并发组必须各自独立（共用组会取消排�
     );
   }
 });
-

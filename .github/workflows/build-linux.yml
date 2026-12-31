@@ -182,12 +182,47 @@ jobs:
         with:
           sparse-checkout: scripts/publish-release-assets.sh
           fetch-depth: 1
-      - name: 取回本次构建的产物
+      # ⚠️ 不能写 `pattern: gosslan-linux-*`：它会同时下安装包与 updater 中间产物，
+      # 两份里都有同名 AppImage。merge-multiple 后同名文件冲突，`gh release upload`
+      # 会卡在“同名已存在”，排在最后的 arm64.deb 永远轮不到（v7.30.0 实测）。
+      # 安装包与 updater 分开下；updater 只取 .sig（AppImage 已在安装包里）。
+      - name: 取回 Linux 安装包（aarch64）
         uses: actions/download-artifact@v4
         with:
-          pattern: gosslan-linux-*
-          merge-multiple: true
+          name: gosslan-linux-aarch64
           path: assets
+      - name: 取回 Linux 安装包（x86_64）
+        uses: actions/download-artifact@v4
+        with:
+          name: gosslan-linux-x86_64
+          path: assets
+      - name: 取回 updater 产物（只取签名）
+        uses: actions/download-artifact@v4
+        with:
+          pattern: gosslan-linux-updater-*
+          merge-multiple: true
+          path: updater-assets
+      - name: 合并签名并核对产物无同名冲突
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          installers=(assets/appimage/*.AppImage assets/deb/*.deb)
+          if [ "${#installers[@]}" -ne 4 ]; then
+            echo "Linux 安装包应有 4 个（2 个 AppImage + 2 个 deb），实际 ${#installers[@]} 个" >&2
+            exit 1
+          fi
+          sigs=(updater-assets/*.sig)
+          if [ "${#sigs[@]}" -ne 2 ]; then
+            echo "updater 产物应有 2 份 .sig（amd64 / aarch64），实际 ${#sigs[@]} 份" >&2
+            exit 1
+          fi
+          cp "${sigs[@]}" assets/
+          dupes=$(find assets -type f -printf '%f\n' | sort | uniq -d)
+          if [ -n "$dupes" ]; then
+            echo "发布目录里出现同名文件（下载时会静默覆盖）：$dupes" >&2
+            exit 1
+          fi
+          find assets -type f | sort
       - name: 挂到 Release（创建幂等 + 上传退避重试）
         env:
           GH_TOKEN: ${{ github.token }}

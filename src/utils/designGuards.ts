@@ -2282,6 +2282,55 @@ export function findHandWrittenCancelButtons(src: string): GuardIssue[] {
 }
 
 /**
+ * 危险确认对话框的页脚：取消在左、删除在右，两键成组贴 trailing 边并保持统一间距。
+ *
+ * Apple HIG `alerts.md › Buttons`：默认动作在行的 trailing 侧，Cancel 在 leading 侧；
+ * `buttons.md › Role`：破坏性动作不使用 primary 样式。`gap-2` 是本仓所有确认框统一的
+ * 8px 按钮间距（与 `ConfirmDialog` 一致）。以前这里的两个按钮直接落在页脚块里、没有
+ * flex 容器，结果贴在一起并停在左侧。用 `DangerBtn` 的页脚必须同时满足：
+ *   · 存在 `flex justify-end gap-2` 的按钮组；
+ *   · `t("common.cancel")` 出现在危险按钮之前。
+ */
+export function findDangerFooterLayoutIssues(src: string): GuardIssue[] {
+  const cleaned = src.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
+  const out: GuardIssue[] = [];
+  for (const m of cleaned.matchAll(/<template\s+(?:#footer|v-slot:footer)\s*>/g)) {
+    const start = (m.index ?? 0) + m[0].length;
+    let depth = 1;
+    let end = -1;
+    const tagRe = /<template\b[^>]*>|<\/template>/g;
+    tagRe.lastIndex = start;
+    for (let t = tagRe.exec(cleaned); t; t = tagRe.exec(cleaned)) {
+      depth += t[0].startsWith("</") ? -1 : 1;
+      if (depth === 0) {
+        end = t.index;
+        break;
+      }
+    }
+    if (end < 0) continue;
+    const block = cleaned.slice(start, end);
+    const dangerAt = block.indexOf("<DangerBtn");
+    if (dangerAt < 0) continue;
+
+    const hasTrailingGroup = [...block.matchAll(/\bclass="([^"]*)"/g)].some((cm) => {
+      const classes = cm[1].split(/\s+/);
+      return classes.includes("flex") && classes.includes("justify-end") && classes.includes("gap-2");
+    });
+    const cancelAt = block.indexOf('t("common.cancel")');
+    const problems: string[] = [];
+    if (!hasTrailingGroup) problems.push("缺少 `flex justify-end gap-2` 的按钮组（两键会贴边/挤在左侧）");
+    if (cancelAt < 0) problems.push("破坏性确认缺少「取消」按钮（必须提供明确的安全出口）");
+    else if (cancelAt > dangerAt) problems.push("「取消」必须在危险按钮之前（Apple HIG：Cancel 在 leading 侧）");
+    if (problems.length === 0) continue;
+    out.push({
+      line: lineAt(cleaned, m.index ?? 0),
+      message: `危险确认页脚布局不合规：${problems.join("；")}。`,
+    });
+  }
+  return out.sort((a, b) => a.line - b.line);
+}
+
+/**
  * 检查「次要·最弱档（outline）」是否被绕开组件手写，以及旧布尔属性是否回流。
  *
  * 设计规范（用户 2026-11-05 批准）：`SecondaryBtn` 的 `outline` 正式并入

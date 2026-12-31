@@ -253,6 +253,34 @@ else
       break
     fi
     attempt=$((attempt + 1))
+    if [ "$attempt" -lt "$max_attempts" ]; then
+      # gh 会在失败前已经传完一部分文件（例如前面的文件成功、后一个 404）。
+      # 下一轮必须按资产表重新对账，只补仍缺的；否则重传已存在的同名资产会一直失败。
+      asset_table=$("$gh_bin" api "repos/$repo/releases?per_page=100" \
+        --jq ".[] | select(.tag_name == \"$tag\") | .assets[] | \"\(.name) \(.id) \(.size)\"" 2>/dev/null || true)
+      retry_files=()
+      for f in "${files[@]}"; do
+        base=$(basename "$f")
+        size=$(wc -c < "$f" | tr -d ' ')
+        rid=$(remote_field "$base" 2)
+        rsize=$(remote_field "$base" 3)
+        if [ -n "$rsize" ] && [ "$rsize" = "$size" ]; then
+          echo "重试对账：${base} 已在 Release 上（${size} 字节），跳过"
+          continue
+        fi
+        if [ -n "$rid" ]; then
+          echo "重试对账：${base} 远端大小不一致 ⇒ 先删再传"
+          "$gh_bin" api -X DELETE "repos/$repo/releases/assets/${rid}" >/dev/null 2>&1 || \
+            echo "删旧资产失败（多半是并发腿已删），继续上传：${base}"
+        fi
+        retry_files+=("$f")
+      done
+      if [ "${#retry_files[@]}" -eq 0 ]; then
+        echo "回查通过：本轮要传的 ${#files[@]} 个文件都已在 Release 上且大小一致（上传通道报错，资产是齐的）"
+        break
+      fi
+      files=("${retry_files[@]}")
+    fi
     if [ "$attempt" -ge "$max_attempts" ]; then
       # 最后一公里：**回查**。线上四次 404 的实情是"上传通道说没有、资产其实在"，
       # 判据不能只信上传命令的退出码——按名字+大小对账才是事实。

@@ -960,7 +960,7 @@ export function checkBackToLatestStable(src: BackToLatestSources): GuardIssue[] 
  */
 const LITERAL_DARK_PAD_RE = /(?:bg-black|bg-\[(?:color:)?(?:#[0]{3}(?:[0]{3})?|black)\b|#[0]{3}(?:[0]{3})?(?![0-9a-f])|\brgba?\(\s*0\s*,\s*0\s*,\s*0\s*[,)])/i;
 
-export function checkContainImageClip(detailSrc: string, name: string): GuardIssue[] {
+export function checkContainImageClip(detailSrc: string, name: string, expectedContain = 1): GuardIssue[] {
   const out: GuardIssue[] = [];
   let contain = 0;
   for (const t of findImgTags(detailSrc)) {
@@ -991,10 +991,10 @@ export function checkContainImageClip(detailSrc: string, name: string): GuardIss
     }
   }
   // 反例自证：锚点被删或改名时这条判据不能空转静默通过。
-  if (contain !== 1) {
+  if (contain !== expectedContain) {
     out.push({
       line: 0,
-      message: `${name}：应恰好有 1 支 \`object-contain\` 的 <img>（实际 ${contain} 支）—— 判据锚点变了，请同步改锚点而不是让它空转。`,
+      message: `${name}：应有 ${expectedContain} 支 \`object-contain\` 的 <img>（实际 ${contain} 支）—— 判据锚点变了，请同步改锚点而不是让它空转。`,
     });
   }
   return out.sort((a, b) => a.line - b.line);

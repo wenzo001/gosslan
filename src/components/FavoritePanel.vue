@@ -44,7 +44,6 @@ import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import ClampedText from "@/components/ui/ClampedText.vue";
-import NoteImage from "./NoteImage.vue";
 import NoteEditor from "./NoteEditor.vue";
 import { decodeNote, noteLimit, noteText } from "@/utils/noteImages";
 import HighlightText from "@/components/ui/HighlightText.vue";
@@ -1010,6 +1009,21 @@ function openCardImage(i: number) {
   );
 }
 
+/** 笔记里的图与其它收藏图共用全局预览（桌面单例窗口 / 移动端壳层覆盖层）。 */
+function openNoteImage(i: number) {
+  const f = active.value;
+  const images = activeNote.value?.images ?? [];
+  if (!f || !images[i]) return;
+  preview.openGallery(
+    images.map((dataSrc, index) => ({
+      name: t("records.imageAlt", { i: index + 1, n: images.length }),
+      dataSrc,
+    })),
+    i,
+    favSource(f.id),
+  );
+}
+
 async function openItem(f: FavoriteEntry) {
   const meta = metaOf(f);
   if (!f.media_path || !meta || !f.available) {
@@ -1534,7 +1548,21 @@ async function confirmRemove() {
             <div v-if="activeNote" class="gosslan-selectable mb-4 flex max-w-3xl flex-col items-start gap-4 text-body leading-relaxed">
               <template v-for="(text, i) in activeNote.texts" :key="i">
                 <HighlightText v-if="text" class="max-w-full whitespace-pre-wrap break-words" :text="text" :keyword="query" emoji />
-                <NoteImage v-if="activeNote.images[i]" :src="activeNote.images[i]" :index="i" :count="activeNote.images.length" />
+                <button
+                  v-if="activeNote.images[i]"
+                  type="button"
+                  data-note-preview
+                  :aria-label="t('records.previewImage', { i: i + 1, n: activeNote.images.length })"
+                  class="block min-w-0 max-w-full cursor-zoom-in rounded-[var(--gosslan-radius-md)] transition hover:opacity-90 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--gosslan-focus-ring)] coarse:min-h-11 coarse:min-w-11"
+                  @click="openNoteImage(i)"
+                >
+                  <img
+                    :src="activeNote.images[i]"
+                    :alt="t('records.imageAlt', { i: i + 1, n: activeNote.images.length })"
+                    class="block max-h-72 max-w-full rounded-[var(--gosslan-radius-md)] object-contain"
+                    loading="lazy"
+                  />
+                </button>
               </template>
             </div>
             <template v-if="originOf(active) !== 'note'">
@@ -1759,8 +1787,9 @@ async function confirmRemove() {
           {{ t(pendingRemove.intent === "unfavorite" ? "records.unfavoriteConfirm" : "favorite.deleteConfirm") }}
         </p>
       <template #footer>
-        <SecondaryBtn size="large" @click="closeRemove">
-            <Icon name="x" class="h-3.5 w-3.5" />{{ t("common.cancel") }}
+        <div class="flex justify-end gap-2" data-record-remove-actions>
+          <SecondaryBtn size="large" @click="closeRemove">
+            {{ t("common.cancel") }}
           </SecondaryBtn>
           <PrimaryBtn
             v-if="pendingRemove.intent === 'unfavorite'"
@@ -1773,6 +1802,7 @@ async function confirmRemove() {
           <DangerBtn v-else size="large" data-confirm-delete @click="confirmRemove">
             {{ t("common.delete") }}
           </DangerBtn>
+        </div>
       </template>
     </BaseModal>
 
@@ -1781,7 +1811,7 @@ async function confirmRemove() {
       <div class="flex flex-col gap-3">
         <input v-model="draft.title" data-draft-title :disabled="saving || readingImage" :maxlength="RECORD_TITLE_LIMIT" :aria-label="t('records.title')" :placeholder="t('records.title')" class="gosslan-field h-10 px-3 outline-none" />
         <CharCounter :text="draft.title" :max="RECORD_TITLE_LIMIT" />
-        <NoteEditor ref="noteEditor" v-model="draft.body" allow-images :disabled="saving" @busy="readingImage = $event" />
+        <NoteEditor ref="noteEditor" v-model="draft.body" allow-images :preview-source="active ? favSource(active.id) : null" :disabled="saving" @busy="readingImage = $event" />
         <!-- 冲突/记录被删都不清草稿：给出可恢复提示与明确入口，不无提示覆盖。 -->
         <p
           v-if="conflict"
