@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
-import { assertProbeSelfcheck, selectProbePage, waitForProbe } from "./probe.mjs";
+import { assertProbeSelfcheck, PROBE_SELFCHECK_EXPRESSION, selectProbePage, waitForProbe } from "./probe.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const target = (url) => ({ type: "page", url, webSocketDebuggerUrl: "ws://127.0.0.1:1/devtools/page/x" });
@@ -71,6 +71,19 @@ test("自检失败立即拒绝后续采样，true 才放行", () => {
   assert.throws(() => assertProbeSelfcheck({ scrollerReal: true, virtualizationOK: false }), /自检失败/);
   assert.throws(() => assertProbeSelfcheck(null), /自检失败/);
   assert.equal(assertProbeSelfcheck({ scrollerReal: true, virtualizationOK: true }).scrollerReal, true);
+});
+
+test("perf 量具选择器与当前 VirtualList/OverlayScroll DOM 对齐（防旧口径空转）", () => {
+  // 2026-12-31：旧 .overflow-y-auto 已不存在；若量具未迁移，自检会找不到当前滚动视口，
+  // 旧 README 的“满帧”其实是空闲帧。这里同时钉 probe 表达式与 vlist 夹具的选择器。
+  assert.match(PROBE_SELFCHECK_EXPRESSION, /#perf-root \.n-scrollbar-container/);
+  assert.ok(!PROBE_SELFCHECK_EXPRESSION.includes("#perf-root .overflow-y-auto"));
+  const vlist = readFileSync(new URL("./vlist.ts", import.meta.url), "utf8");
+  assert.match(vlist, /#perf-root \.n-scrollbar-container/);
+  assert.ok(!vlist.includes("#perf-root .overflow-y-auto"), "vlist 夹具仍指向已退役的旧滚动容器");
+  assert.ok(!vlist.includes("offsetsRebuilds"), "offsetsRebuilds 是旧前缀和口径，已从当前量具移除");
+  const overlay = readFileSync(new URL("../src/components/ui/OverlayScroll.vue", import.meta.url), "utf8");
+  assert.match(overlay, /class="n-scrollbar-container"/, "OverlayScroll 的实际滚动视口类名变了，需同步迁移量具");
 });
 
 test("Node 契约：重名目标令 probe 非零退出且不连接 WebSocket", async (t) => {

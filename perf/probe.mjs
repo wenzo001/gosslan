@@ -43,7 +43,9 @@ export function assertProbeSelfcheck(selfcheck) {
 }
 
 export const PROBE_SELFCHECK_EXPRESSION = `(() => {
-  const el = document.querySelector("#perf-root .overflow-y-auto");
+  // VirtualList 现在由 OverlayScroll 承载；真正的滚动视口是 .n-scrollbar-container。
+  // 旧的 .overflow-y-auto 在 2026-11 迁移后已不存在，继续用它会让「没滚动」被读成满帧。
+  const el = document.querySelector("#perf-root .n-scrollbar-container");
   if (!el) return { error: "找不到滚动容器", scrollerReal: false, virtualizationOK: false };
   if (!window.__perf) return { error: "window.__perf 未就绪", scrollerReal: false, virtualizationOK: false };
   const rows = () => el.querySelectorAll("[data-vlist-key]").length;

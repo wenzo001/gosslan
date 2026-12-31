@@ -6,6 +6,17 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.30.2] - 2026-12-31
+
+### Fixes
+- The perf long-session harness and probe now target the current OverlayScroll viewport, remove the obsolete offsetsRebuilds metric tied to the old prefix-sum implementation, and add selector/field drift guards so a stale harness cannot silently produce fake readings.
+- The settings and shared-directory panels now mount only when opened, so closed panels no longer execute their component trees. The search dialog keeps its existing mounting behavior while an abnormal full-app probe result is investigated (recorded in the UI plan execution log).
+
+### Build
+- Removed the unused Naive UI dependency, its NConfigProvider wrapper and theme mapping; scrolling remains on the self-authored OverlayScroll kernel, and the architecture matrix and scroll specification were updated. The app entry's static preload closure dropped from 32 files / 2,519 KB raw / 835 KB gzip to 31 / 2,261 / 755 (build-artifact measurement only; not a startup latency claim).
+- Added three project UI Skills under \`.dsh/skills/\` and wired them into AGENTS.md for UI standards, Reka UI practice and evidence-based UI audits; verified automatic discovery and read-only scenario tests in the current Agent.
+- The production scroll smoke no longer relies on Naive's removed runtime style injection for its CSP check; it now injects an inline style from the probe. Narrow-window resizing now derives the Win32/CSS ratio from live metrics, fixing the 450x802 result for a 360x640 target on a 125% display.
+
 ## [7.30.1] - 2026-12-31
 
 ### Fixes

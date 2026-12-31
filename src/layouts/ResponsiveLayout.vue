@@ -1595,8 +1595,14 @@ const mobileOverlayTop = computed(() =>
       </button>
     </nav>
 
-    <!-- 弹窗 -->
-    <SettingsPanel :open="settingsOpen" :route-driven="app.isMobile" @close="closeSettings" />
+    <!-- 弹窗：非路由驱动的按需面板仅打开时挂载。lazyPanel 的 defineAsyncComponent 在组件
+         首次渲染时就会触发 chunk 加载；旧写法无条件渲染、只靠 :open 隐藏，导致首屏就把设置/
+         分享一并拉下来。关闭态没有可交互内容；打开时的挂载路径由 search/share/overlay/
+         settingsmobile 探针覆盖。
+         ChatSearchDialog 例外：2026-12-31 加 v-if 后 `--only=search` 的 full-app 用例失败
+         （路由已切到 /favorites/:id，但页面仍残留一个显示“搜索失败”的搜索弹窗）；根因未定位
+         前保持既有挂载方式，不用调整探针来掩盖问题。 -->
+    <SettingsPanel v-if="settingsOpen" :open="settingsOpen" :route-driven="app.isMobile" @close="closeSettings" />
     <!-- 搜索聊天记录结果页（会话列表搜索框回车打开） -->
     <ChatSearchDialog
       :open="searchOpen"
@@ -1609,7 +1615,7 @@ const mobileOverlayTop = computed(() =>
 
     <AddFriendModal :open="addFriendOpen" @close="addFriendOpen = false" @chat="openChatFromFriend" />
     <GroupCreateModal :open="groupOpen" @close="groupOpen = false" />
-    <ShareDirectory :open="shareOpen" @close="shareOpen = false" />
+    <ShareDirectory v-if="shareOpen" :open="shareOpen" @close="shareOpen = false" />
 
     <!-- 移动端运行日志页：全屏覆盖、带返回（桌面端走独立窗口，见 open_log_window） -->
     <Transition :name="navigationDirection === 'back' ? 'page-slide-back' : 'page-slide'">

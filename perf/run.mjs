@@ -110,22 +110,22 @@ if (ONLY === "mem") {
   const MEM_BLOCK = Math.max(1, Number(process.env.PERF_MEM_BLOCK ?? MEM_STEPS));
   const series = [];
   // ⚠️ 别读 r.frames —— scrollTest 的返回里**没有这个键**（原先那个 `upFrames` 永远是 null，
-  // 一条死读数）。真有的字段是 steps / wallMs / longFramesOver50ms / offsetsRebuilds。
+  // 一条死读数）。真有的字段是 steps / wallMs / longFramesOver50ms / estimateCalls。
   async function churn(dir) {
     let steps = 0;
     let wallMs = 0;
     let longFrames = 0;
-    let rebuilds = 0;
+    let estimateCalls = 0;
     for (let done = 0; done < MEM_STEPS; done += MEM_BLOCK) {
       const block = Math.min(MEM_BLOCK, MEM_STEPS - done);
       const r = await evalJs(`window.__perf.scrollTest(${block}, 800, ${dir ? "true" : "false"})`);
       steps += r?.steps ?? 0;
       wallMs += r?.wallMs ?? 0;
       longFrames += r?.longFramesOver50ms ?? 0;
-      rebuilds += r?.offsetsRebuilds ?? 0;
+      estimateCalls += r?.estimateCalls ?? 0;
       series.push({ at: `${dir ? "up" : "down"}#${done + block}`, ...(await snap()) });
     }
-    return { steps, wallMs, longFrames, offsetsRebuilds: +rebuilds.toFixed(2) };
+    return { steps, wallMs, longFrames, estimateCalls };
   }
   const before = await snap();
   const up = await churn(true);
@@ -227,7 +227,7 @@ if (ONLY === "throttle") {
   /**
    * 每个条件都从**冷启动**跑同一段：先重载、等页面回来，**再**设速率。
    * 顺序不能反：导航会把 emulation 一起冲掉（设早了等于没设），而反过来若不重载，
-   * 降频档就白拿上一遍暖好的高度缓存 ⇒ offsetsRebuilds 偏低、帧时间偏乐观（§八 要同条件比较）。
+   * 降频档就白拿上一遍暖好的高度缓存 ⇒ estimateCalls 偏低、帧时间偏乐观（§八 要同条件比较）。
    */
   const coldStart = async (rate) => {
     await send("Page.reload", { ignoreCache: true });
@@ -242,7 +242,7 @@ if (ONLY === "throttle") {
   await coldStart(1);
   const baseCalib = await evalJs("window.__perf.calibrate(3)");
   // ⚠️ 基线必须**两个方向各跑一遍**，而且顺序与降频档里完全一致（up→down）。第一版只跑了 up，于是
-  // 降频 4× 那一档的 up 吃到了基线 up 刚暖好的高度缓存（offsetsRebuilds 21 vs 137），
+  // 降频 4× 那一档的 up 吃到了基线 up 刚暖好的高度缓存（estimateCalls 明显偏低），
   // 而它的 down 又拿去和"只跑过 up 的基线"比 ⇒ 两个方向不是同一条件，§八 明令不许那样比。
   const baseUp = await evalJs(`window.__perf.scrollTest(${steps}, 800, true)`);
   const baseDown = await evalJs(`window.__perf.scrollTest(${steps}, 800, false)`);

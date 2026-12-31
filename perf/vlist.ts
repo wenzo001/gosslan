@@ -12,8 +12,8 @@ import { createPinia } from "pinia";
 import VirtualList from "@/components/VirtualList.vue";
 import { estimateMessageHeight } from "@/utils/messageHeight";
 // ⚠️ 必须显式加载应用样式（与 `src/boot/boot.ts` 同一份）。漏掉它的后果不是"不好看"，而是**量具失效**：
-// VirtualList 的滚动容器靠 `overflow-y-auto` 才成为滚动容器，而 Tailwind 的工具类只存在于这份 CSS 里。
-// 没有它 ⇒ `scrollTop` 写入被浏览器整体忽略 ⇒ 压测跑的是"从未滚动过的空闲帧"。
+// VirtualList 的滚动容器由 OverlayScroll 渲染（`.n-scrollbar-container`），它的布局与高度来自这份 CSS。
+// 没有它 ⇒ `scrollTop` 写入被浏览器整体忽略 / 容器高度不对 ⇒ 压测跑的是"从未滚动过的空闲帧"。
 import "@/style.css";
 
 const params = new URLSearchParams(location.search);
@@ -166,7 +166,9 @@ const App = defineComponent({
     const listRef = ref<VListApi | null>(null);
 
     function scroller(): HTMLElement {
-      const el = document.querySelector<HTMLElement>("#perf-root .overflow-y-auto");
+      // 2026-12-31：VirtualList 已使用 OverlayScroll；当前滚动视口是 .n-scrollbar-container。
+      // 旧 .overflow-y-auto 选择器会找不到元素或量到错误容器（旧 README 的 2026-10 数字仅作历史）。
+      const el = document.querySelector<HTMLElement>("#perf-root .n-scrollbar-container");
       if (!el) throw new Error("找不到 VirtualList 滚动容器");
       return el;
     }
@@ -205,7 +207,6 @@ const App = defineComponent({
         maxFrameMs: +Math.max(...frames).toFixed(1),
         longFramesOver50ms: frames.filter((f) => f > 50).length,
         estimateCalls,
-        offsetsRebuilds: +(estimateCalls / items.length).toFixed(2),
       };
     }
 
@@ -262,8 +263,8 @@ const App = defineComponent({
      * ⚠️ 这是**下界**：VirtualList 的重算循环里每条还多一次响应式 ref 读取
      * （`heightVersion.value`）+ 一次 `heightOverride` Map 查询 + 一次 `keyOf`，
      * 这些不经过本函数 ⇒ 真实整表成本 ≥ 这里报的数。
-     * ⚠️ 跑完要把 `estimateCalls` 清零：这 n×reps 次调用不属于任何一帧，
-     * 留着会把 `offsetsRebuilds`（= estimateCalls / n）撑成假数。
+     * ⚠️ 跑完要把 `estimateCalls` 清零：这 n×reps 次调用不属于任何一帧。
+     * （旧前缀和已迁到 TanStack；量具不再用 estimateCalls / n 推导整表重算次数。）
      */
     function calibrate(reps = 5) {
       const runs: number[] = [];

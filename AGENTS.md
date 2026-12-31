@@ -103,6 +103,23 @@ Entry 的语义必须来自模型对真实证据的理解。不得仅依据路�
 不预加载、不猜测，也不自行重建这些专项流程。平台调用方式、请求格式、批次上限、审批规则、索引格式细节和恢复步骤由对应Guide、工具说明、模型Prompt和CLI帮助按需提供。
 <!-- aoci:end -->
 
+## 项目 UI Skills（必须按任务加载，2026-12-31）
+
+以下三个项目技能在 `.dsh/skills/` 下（随仓库跟踪；`.agents/` 是本地工具链目录、不入库），**所有 UI 开发、审查、性能与发布验收任务开始前必须加载对应技能**（按任务阶段选择，不要无意义地全部加载）：
+
+- **`gosslan-ui-standard`**：任何 `.vue` / Tailwind / CSS / token / `src/components/ui` / 弹窗 / 表单 / 图标 / 滚动 / 视觉一致性改动。它规定先读哪些规范、何时复用/扩展公共组件、何时只能记录例外，以及必须跑哪些验证。
+- **`reka-ui-best-practices`**：实现或排查 Reka UI 原语（Dialog、DropdownMenu、ContextMenu、Popover、HoverCard、Select、Combobox、Switch、Slider、RadioGroup、Toast、Tooltip、FocusScope 等）时。必须先核对**已安装版 2.11.0** 的导出/行为与当前官方文档，遵守项目内的空值哨兵、`:modal`、Portal/z 序、焦点/CSP、测试约定。
+- **`gosslan-ui-audit`**：UI 审查、重构前评估、修复验证、发布前验收。按 E0–E4 证据等级工作，禁止把静态猜测、dev 探针或 mock 成功当成生产 WebView/真机结论；输出必须使用证据化报告格式。
+
+准入规则：
+
+1. 先加载对应的项目 Skill，再读取 `docs/ui-plan.MD` 与 `docs/design-guidelines.md` / `docs/design-language/*` / 组件契约；Skill 是执行入口与检查索引，不替代规范原文。
+2. 新公共组件必须先有契约、状态/无障碍/i18n 测试与可执行护栏；不要为单页复制第二套标准件。新组件/变更同步更新相关规范与清单。
+3. 性能结论只认生产 WebView/真机证据（`docs/ui-plan.MD` §3）；`perf/` 的 dev 探针与 `scripts/check-ui-runtime.mjs` 只用于定位，且必须先确认量具选择器/口径没有过期。
+4. 发现历史实现、文档或依赖冲突时，按 `docs/ui-plan.MD` §0.4 的优先级处理并记录；不得为了让门禁变绿而删测试、降阈值、扩白名单或改错基线。
+5. 其他已安装技能（`apple-design`、`frontend-ui-engineering`、`accessibility-engineering`、`browser-testing-with-devtools`、`code-review-and-quality`、`performance-optimization` 等）按阶段配合使用；项目 Skills 只补充 Gosslan 特有契约与证据协议，不重复通用教程。
+6. 三个项目 Skills 已于 2026-12-31 通过当前 Agent 的自动发现/加载与基线→带 Skill 场景复测；新增/修改后必须重做发现与场景验证。
+
 ## 提交前量具（硬步骤，2026-11-03）
 
 Change Budget 的分级必须在**提交那一刻**过闸，不能等推完再查：

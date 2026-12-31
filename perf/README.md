@@ -1,5 +1,14 @@
 # perf/ —— 原生体验量具台（手动运行，不是门禁）
 
+> **2026-12-31 口径修正（引用本文件任何数字前先读）**：`perf/probe.mjs` 与 `perf/vlist.ts` 的滚动容器
+> 选择器已从已退役的 `.overflow-y-auto` 改为当前 `OverlayScroll` 的 `.n-scrollbar-container`；
+> `offsetsRebuilds` 是绑定旧前缀和实现推导出的字段，已从当前量具移除，`run.mjs` 的 churn 聚合改用
+> `estimateCalls`。`perf/probe.test.mjs` 新增选择器/字段防漂移断言（2026-12-31 运行 **9 pass / 0 fail**；
+> 该文件不在 `npm test` 的 `src/**/*.test.ts`、`scripts/*.test.ts` 匹配内，需用
+> `node --test --experimental-strip-types --disable-warning=ExperimentalWarning perf/probe.test.mjs` 单独跑）。
+> **下文 2026-10 起的数字是历史记录**：仍提到 `overflow-y-auto`、`offsetsRebuilds`、naive 滚动条口径的段落
+> 只解释当时结论，不能当作当前量具输出或当前基线；真实生产 WebView2 的性能基线仍需按新口径在 Phase 0 重测。
+
 各自回答一个问题（**这份清单就是台数的分母** —— 新增一台就往这里加一行，别在别处写死数字）：
 
 1. **长会话压测**（`vlist.*` + `run.mjs` 不带 `PERF_ONLY`）：用**真实的 `VirtualList` 组件**与**真实的高度估算函数**
@@ -952,4 +961,3 @@ node perf/ci-bill.mjs --run=<runId>      # 指定那次（用户说的"45 分钟
 
 ★ 结论只到这一句：**"45 分钟"不是算力**——最近 15 次没有一次 45 分钟，最长成功 26.7 min 而它一半是排队。
 要谈提速，先把用户记得的那次 run 用 `--run=` 复跑出五段，再承诺。
-

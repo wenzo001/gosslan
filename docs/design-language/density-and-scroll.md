@@ -51,33 +51,30 @@
 | 桌面常规 | **本仓默认档**（12 / 16 / 40 / 8） | 与画板缩放一致；会话列表与消息流仍是 62/64（画板 + 触控目标） |
 | 桌面紧凑（可选档） | **不提供用户开关** | 用户要的是"紧凑但井然有序"，不是"多档让用户选"；再多一档会让 QA 面翻倍而收益极小 |
 
-## 4. 滚动条规范（2026-11-26 第四版：naive-ui Scrollbar 内核）
+## 4. 滚动条规范（2026-12-31 第五版：自研 OverlayScroll 原生内核）
 
-**口径变更**：前三版把"滚动 + 条 + 显隐"都压在 `overlayscrollbars` 上，条显不显示由库的
-JS 状态机（一串类名）决定；同一份代码在 WKWebView 有、在 Windows/WebView2 没有，三轮修不出。
-第四版把职责切开：
+**口径变更**：前三版把"滚动 + 条 + 显隐"压在 `overlayscrollbars` 上，库的 JS 状态机在
+Windows/WebView2 上三轮修不出稳定显隐；第四版改用 naive-ui `Scrollbar`。第五版把
+naive 也移除（2026-12-31）：naive 的组件样式靠 css-render 运行期注入 `<style>`，在生产
+`style-src 'self'` CSP 下会被拒，且全仓早已没有任何 Naive 控件，只剩空的 `NConfigProvider`
+与主题映射。现在：
 
-- **滚动与几何**交给 naive-ui 的 `Scrollbar`（原生滚动、自绘 rail/thumb、自己量 container）；
-- **显隐由本仓决定**：`trigger="none"` 让滑块常驻 DOM，默认 `opacity: 0`，
-  `:hover` 或 `is-scrolling`（滚动开始、停手一秒后撤）才淡入；
-- **主题**由官方 `NConfigProvider` 下发：`components/ui/naiveTheme.ts` 把 naive 的
-  `common` / `Scrollbar` token 全部指向本仓语义变量（`--gosslan-primary`、`--gosslan-text`、
-  `--gosslan-panel`、`--gosslan-os-thumb` …），亮/暗跟随 `html.dark`（`NaiveRoot.ts`），
-  **不存在第二套色板**。
+- **滚动与几何**由 `components/ui/OverlayScroll.vue` 自研：原生 DOM 滚动 +
+  `ResizeObserver` 自量 + `utils/scrollbarGeometry.ts` 纯几何（thumb 尺寸/偏移、最小长度
+  24px）；拖拽与轨道翻页也由本组件处理，不再依赖第三方滚动内核。
+- **显隐由本仓 CSS 决定**：滑块常驻 DOM、默认 `opacity: 0; pointer-events: none`，
+  `:hover` 或 `is-scrolling`（滚动开始、停手 1s 后撤）才淡入；无溢出时轨道隐藏。
+- **样式全部来自 `src/style.css`**，色值只读 `--gosslan-*`（`--gosslan-os-thumb[-hover]` 亮/暗各一档）；
+  组件只为 thumb 几何写必要的动态 style 属性，**运行期不创建 `<style>`**，不存在第二套色板。
+- **保留 `n-scrollbar-*` DOM 类名作为稳定契约**（宿主 `.n-scrollbar`、视口
+  `.n-scrollbar-container`、内容盒 `.n-scrollbar-content`、轨道/滑块 `.n-scrollbar-rail*` /
+  `.n-scrollbar-rail__scrollbar`）：既有调用点与 `--only=overlay,*`、`perf/` 探针无需迁移。
+  2026-12-31 清理时 `naive-ui`、`NaiveRoot.ts`、`naiveTheme.ts` 与 boot 包装一并删除。
 
-> ⚠️ **前提：naive 的样式在生产包里不生效，几何全部由本仓提供。**
-> naive 的组件样式是 css-render 在渲染时用 `document.createElement("style")` 注入的
-> （inline style），而生产包 CSP 是严格策略（`style-src 'self'`）⇒ **必然被拒**。
-> 放宽 CSP 也不行：Tauri 打包时给构建产物里的 `<style>` 注入 nonce，CSP3 规定一旦有
-> nonce `'unsafe-inline'` 就被忽略（CSP3 的 nonce 规则）。
-> ⇒ 定位是「naive 当滚动内核（测量 / thumb 尺寸 / 拖拽），样式归本仓」：`style.css`
-> 里有完整的几何（宿主 `height/overflow/position`、滚动元素 `overflow`、
-> rail 的 `absolute` + 四边 inset、滑块宽度），每一行与 naive 同值。
-> 2026-11-26 线上 7.3 的 Windows 就是漏了这一层（宿主被内容撑开、滚动元素没 overflow、
-> rail 变成被裁掉的静态块）；而 `devCsp` 是 null（dev 不施加 CSP）⇒ 本地永远测不出来。
-> 判据：`platform.test.ts` 的「naive Scrollbar 的几何全部写在外部 CSS 里」（少一条就红）。
->
-> **高度必须用 flex 逐级传递，不能用百分比**（2026-11-26 用户实测「新增/编辑任务滚不动」）：
+> ⚠️ **不可回退的三条前提**：
+> ① 生产 CSP 禁止运行时样式注入 ⇒ 不许重新引入会在渲染期创建 `<style>` 的滚动库或组件内 `<style>`；
+> ② 几何全部写在 `style.css`，并由 `platform.test.ts` 的「原生内核、无运行时 style、DOM/API/几何/拖拽接线齐全」判据守住；
+> ③ **高度必须用 flex 逐级传递，不能用百分比**（2026-11-26 用户实测「新增/编辑任务滚不动」）：
 > 宿主 → 滚动元素 → 内容盒这条链里，`height: 100%` 要求**父的 height 属性**是确定值，
 > 而宿主常常是 `height: 100%` + `flex-1`，在"父高 auto、只有 `max-height`"的卡片里
 > 解析成 auto（高度来自 flex 拉伸）⇒ 百分比**逐级静默失效**，滚动元素被内容撑到
@@ -95,14 +92,13 @@ JS 状态机（一串类名）决定；同一份代码在 WKWebView 有、在 Wi
    **不用 `@media (hover: none)` 隐藏**（2026-11-26 纠正）：`hover` 描述的是**输入能力**，
    不是平台身份 —— 远程桌面（RDP）与触摸屏笔记本的 WebView2 都报 `none`，桌面用户会被
    当成手机、条被整块 `display:none` 掉（线上 7.3.1 的症状就是"能滚但没条"）。
-   触屏没有 hover 也有 `is-scrolling`（滚动事件驱动），所以照样看得到；iOS 由 naive
-   自己不渲染 rail，不需要媒体查询兜底。
+   触屏没有 hover 也有 `is-scrolling`（滚动事件驱动），所以照样看得到；全平台共用本仓
+   自研的 rail，不靠媒体查询或平台分支决定显隐。
 4. **粗细分档**：`thin` 8px / `normal` 10px / `thick` 12px（`--n-scrollbar-width`）。
    **默认就是 `thin`（8px）** —— 2026-11-26 线上反馈（7.4.0，Windows）：会话列表与设置页
    明显比聊天界面粗，因为它们吃了默认的 `normal`(10px)，只有聊天显式传了 `thin`。
    8px 是全程基准，要更粗必须**显式传**，不能靠"忘了传"决定视觉重量。
-   naive 的滑块**最小长度**是 `1.5 × 主题宽度`，主题宽度固定 16px ⇒ 长列表滑块不小于 24px，
-   视觉宽度仍按档位（两者解耦）。
+   滑块**最小长度**由 `MIN_SCROLLBAR_THUMB_SIZE = 24` 固定，视觉宽度仍按档位（两者解耦）。
 5. **层级：滚动条在容器内最高**（`rail` 的 `z-index: 40` + 宿主的 `isolation: isolate`）。
    2026-11-26 截图证据：通讯录的「C」「F」「H」分组行是 `sticky top-0 z-10`，滑块只有
    `z-index: 1` ⇒ 分组行把滑块切成几段。容器内内容最高到 z-30，真正的浮层从 z-[60] 起
@@ -113,9 +109,8 @@ JS 状态机（一串类名）决定；同一份代码在 WKWebView 有、在 Wi
    搬到**内容盒**（`.n-scrollbar-content`），滑块正好浮在这条空隙里，**尾巴不被压**。
    ⚠️ 内边距必须落在**内容盒**，不能落在滚动元素上：TanStack 的贴底口径是
    `totalSize - clientHeight`，落在滚动元素会让 `clientHeight` 含 24px 留白、切会话跨帧跳 24px。
-7. **可用性**：点轨道翻页由 `OverlayScroll.vue` 补实现（naive 的轨道是
-   `pointer-events: none`，只支持拖滑块）；点在滑块上仍交给 naive 的拖拽。
-   滚轮/触控/键盘由原生滚动行为提供。
+7. **可用性**：点轨道翻页与拖滑块都由 `OverlayScroll.vue` 自己实现（指针捕获 + 全局
+   pointermove/pointerup）；滚轮/触控/键盘由原生滚动行为提供。
 8. **一页一层**：同一屏只留一层滚动条；子列表随内容展开或折叠，不再自套
    `max-h-* + overflow-y-auto`（2026-11-08 诊断页四处子列表已按此收口，判据 `PG-03`）。
 9. **切会话首帧收紧预渲染**：`VirtualList` 只在切换那一帧把 `overscan` 从 6 收到 2

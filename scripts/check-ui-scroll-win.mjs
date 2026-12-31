@@ -189,10 +189,20 @@ export function runStaticSelfProof() {
       return !caps.includes("core:window:allow-set-size") && !/invoke\([^)]*"plugin:window\|set_size"/.test(harness)
         && harness.includes("[GosslanWin]::MoveWindow") && harness.includes("GetClientRect");
     }],
-    ["resize script substitutes every placeholder", () => {
-      const ps = resizeScript({ pid: 4321, innerWidth: 360, innerHeight: 640, scale: 1.25 });
-      return !ps.includes("${") && ps.includes("-Id 4321") && ps.includes("(360 * 1.25)")
-        && ps.includes("(640 * 1.25)") && ps.includes("[GosslanWin]::MoveWindow");
+    ["resize script substitutes every placeholder and derives the Win32/CSS ratio from live metrics", () => {
+      const ps = resizeScript({ pid: 4321, innerWidth: 360, innerHeight: 640, currentInnerWidth: 1200, currentInnerHeight: 800, scale: 1.25 });
+      return !ps.includes("${") && ps.includes("-Id 4321")
+        && ps.includes("$scaleX = if (1200 -gt 0) { [double]$c.right / 1200 } else { 1.25 }")
+        && ps.includes("$scaleY = if (800 -gt 0) { [double]$c.bottom / 800 } else { 1.25 }")
+        && ps.includes("[GosslanWin]::MoveWindow");
+    }],
+    ["CSP proof actively injects an inline style instead of relying on a removed library", () => {
+      const harness = fs.readFileSync(path.join(ROOT, "scripts/check-ui-scroll-win.mjs"), "utf8");
+      const probe = harness.match(/const cspProbe = await a\.eval\(`([\s\S]*?)`\);/)?.[1] || "";
+      return probe.includes("document.createElement('style')") && probe.includes("__gosslan_csp_probe")
+        && probe.includes("window.__scrollSmoke.violations.length === before")
+        && harness.includes("report.cspProbe = cspProbe")
+        && harness.includes('ledger.add("Tauri CSP blocks runtime inline style');
     }],
     ["rail geometry measured against its own containing block", () => {
       const good = { hostRect: { left: 176, top: 196, right: 624, bottom: 516 }, rail: { left: 614, top: 202, right: 622, bottom: 514, width: 8, z: "40" }, thumb: { left: 614, top: 469, right: 622, bottom: 513, width: 8, height: 44 } };
@@ -245,6 +255,7 @@ export function runStaticSelfProof() {
     ["group files waits for a visible dialog and reports its state", smoke.includes("readFilesModal") && smoke.includes("group files modal not ready") && smoke.includes(".gosslan-dialog-card") && smoke.includes(".gosslan-dialog-card .gosslan-os.max-h-80")],
     ["nested file menu hits a visible row and reports which path opened it", smoke.includes("target row is not inside the scroller viewport") && smoke.includes("menu after real right-click") && smoke.includes("keyboard-path-contextmenu") && smoke.includes("new MouseEvent('contextmenu'") && smoke.includes("no visible group files scroller") && smoke.includes("JSON.stringify({ menuRow, menuVia, lastRect: prevMenu, ...(await menuDump()) })") && smoke.includes("railInsideHost(last)")],
     ["nested file menu is measured only after it settles", smoke.includes("nested file context menu position settled") && smoke.includes("JSON.stringify(now) === JSON.stringify(prevMenu)") && smoke.includes("lastRect: prevMenu")],
+    ["nested task detail is measured only after its enter animation settles", smoke.includes("nested task detail geometry settled") && smoke.includes("JSON.stringify(now) === JSON.stringify(priorDialogRects)")],
   ];
   for (const [name, ok] of wiring) {
     if (!ok) throw new Error(`wiring control failed: ${name}`);
@@ -331,7 +342,13 @@ function powershell(script) {
  * 于是窗口被"调到 16x39"（实测 `moved 16x39 at scale ${scale}`），只因为应用自己的
  * 最小尺寸 360x640 兜住才没把界面压坏。判据见 `resize script substitutes every placeholder`。
  */
-export function resizeScript({ pid, innerWidth, innerHeight, scale }) {
+export function resizeScript({ pid, innerWidth, innerHeight, currentInnerWidth, currentInnerHeight, scale }) {
+  // ⚠️ 不能直接用 devicePixelRatio 乘目标尺寸：Win32 坐标在 DPI-unaware 的 PowerShell 里是
+  // 虚拟化后的逻辑单位，而在 125% 显示缩放下 WebView 的 innerWidth 仍按 CSS 像素计。
+  // 2026-12-31 在本机 125% 下实测：目标 360x640 被 move 成 464x838，innerWidth/Height 变成
+  // 450x802（正是 360x1.25 / 640x1.25）⇒ 之后等“窄窗”的判据必超时。改为用当前
+  // GetClientRect 与当前 innerWidth/innerHeight 的比值现场换算；它同时覆盖 100%、125%
+  // 与 PowerShell DPI 感知差异，不再把 devicePixelRatio 当 Win32 缩放系数。
   return `Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;
 public class GosslanWin { [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
 [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect c);
@@ -344,15 +361,18 @@ $r = New-Object GosslanWin+Rect
 [void][GosslanWin]::GetWindowRect($h, [ref]$r)
 $c = New-Object GosslanWin+Rect
 [void][GosslanWin]::GetClientRect($h, [ref]$c)
-$w = [int]((${innerWidth} * ${scale}) + ($r.right - $r.left) - $c.right)
-$ht = [int]((${innerHeight} * ${scale}) + ($r.bottom - $r.top) - $c.bottom)
+$scaleX = if (${currentInnerWidth} -gt 0) { [double]$c.right / ${currentInnerWidth} } else { ${scale} }
+$scaleY = if (${currentInnerHeight} -gt 0) { [double]$c.bottom / ${currentInnerHeight} } else { ${scale} }
+$w = [int]([math]::Round(${innerWidth} * $scaleX) + ($r.right - $r.left) - $c.right)
+$ht = [int]([math]::Round(${innerHeight} * $scaleY) + ($r.bottom - $r.top) - $c.bottom)
 if (-not [GosslanWin]::MoveWindow($h, $r.left, $r.top, $w, $ht, $true)) { throw 'MoveWindow failed' }
-Write-Output ('moved ' + $w + 'x' + $ht + ' at scale ${scale}')`;
+Write-Output ('moved ' + $w + 'x' + $ht + ' at scale ' + $scaleX + 'x' + $scaleY + ' (dpr ${scale})')`;
 }
 
 async function resizeMainWindow(cdp, pid, innerWidth, innerHeight) {
   const scale = await cdp.eval("devicePixelRatio") || 1;
-  return powershell(resizeScript({ pid, innerWidth, innerHeight, scale }));
+  const current = await cdp.eval("({ w: innerWidth, h: innerHeight })");
+  return powershell(resizeScript({ pid, innerWidth, innerHeight, currentInnerWidth: current.w, currentInnerHeight: current.h, scale }));
 }
 
 function writeSmokeConfigs(dir) {
@@ -761,6 +781,23 @@ async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
     ledger.add("both instances use separate database files", fs.existsSync(isolatedDb) && fs.existsSync(isolatedDbB) && isolatedDb !== isolatedDbB, report.isolatedDb);
     ledger.add("real IPC: distinct instance identities and group/file seeds", seeded.deviceA !== seeded.deviceB && seeded.seededFiles >= fileCount, { deviceA: seeded.deviceA, deviceB: seeded.deviceB, files: seeded.seededFiles });
     ledger.add("WebView2 runs with each isolated per-instance UDF", report.webview2Processes.every((command, i) => String(command || "").includes([pa, pb][i].userDataDir)), report.webview2Processes);
+    // 2026-12-31：Naive UI 移除后，启动期不再有库注入的 <style> 来“顺便”触发
+    // securitypolicyviolation；若仍只读 violations 数组，空数组会让这条 CSP 判据
+    // 失去意义甚至恒假。这里由探针主动插一个内联 <style>，等事件落账后再判。
+    const cspProbe = await a.eval(`(async () => {
+      const before = window.__scrollSmoke.violations.length;
+      const s = document.createElement('style');
+      s.id = '__gosslan_csp_probe';
+      s.textContent = '#__gosslan_csp_probe{color:red}';
+      document.head.appendChild(s);
+      for (let i = 0; i < 20 && window.__scrollSmoke.violations.length === before; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const added = window.__scrollSmoke.violations.slice(before);
+      s.remove();
+      return { added, total: window.__scrollSmoke.violations.length };
+    })()`);
+    report.cspProbe = cspProbe;
     const csp = await a.eval("window.__scrollSmoke.violations");
     report.cspViolations = csp;
     ledger.add("Tauri CSP blocks runtime inline style (not a dev empty policy)", csp.some((v) => String(v.directive).startsWith("style-src") && v.blocked === "inline"), csp.slice(0, 5));
@@ -874,7 +911,17 @@ async function runtimeSmoke(exeA, exeB, report, artifactDir, ledger) {
     await checkScroller(a, ledger, artifactDir, "task-board-short-window", ".gosslan-dialog-page .gosslan-os", { overflow: true, startText: `SCROLL-TODO-${String(todoCount - 1).padStart(4, "0")}`, endText: "SCROLL-TODO-0000" });
     await a.eval(`(() => { const b=${VISIBLE_MATCHES}('[data-todo-row]')[0]?.querySelector('button'); if(!b)throw new Error('todo row button missing'); b.click(); })()`);
     await waitFor(() => a.eval(`${VISIBLE_MATCHES}('[role=dialog]').length>=2`), "nested task detail", 15_000);
-    const dialogs = await a.eval(`${VISIBLE_MATCHES}('[role=dialog]').map(e=>{const r=e.getBoundingClientRect();return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,viewW:innerWidth,viewH:innerHeight,scrollH:e.scrollHeight,clientH:e.clientHeight}})`);
+    // 第二层详情有入场过渡。2026-12-31 在 360x642 下实测：刚出现时读到的 rect 会比落定态
+    // 多出约 8px 底部溢出（截图与落定后的滚动判据都显示卡片最终在视口内）——若立刻读几何会
+    // 把动画中间态误报成越界。这里与“嵌套菜单等落定再量”同一口径：连续两次读数相同才判。
+    const dialogRects = () => a.eval(`${VISIBLE_MATCHES}('[role=dialog]').map(e=>{const r=e.getBoundingClientRect();return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,viewW:innerWidth,viewH:innerHeight,scrollH:e.scrollHeight,clientH:e.clientHeight}})`);
+    let priorDialogRects = null;
+    const dialogs = await waitFor(async () => {
+      const now = await dialogRects();
+      const settled = priorDialogRects && JSON.stringify(now) === JSON.stringify(priorDialogRects);
+      priorDialogRects = now;
+      return settled ? now : false;
+    }, "nested task detail geometry settled", 5_000);
     ledger.add("short window: nested task detail remains inside viewport", dialogs.length >= 2 && dialogs.every((r) => r.left >= -1 && r.top >= -1 && r.right <= r.viewW + 1 && r.bottom <= r.viewH + 1), dialogs);
     await checkScroller(a, ledger, artifactDir, "task-detail-short-window", "[role=dialog]", { overflow: true, lastDialog: true });
     await shot(a, path.join(artifactDir, "nested-task-detail.png"));

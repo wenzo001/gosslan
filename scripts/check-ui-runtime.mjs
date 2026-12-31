@@ -17047,6 +17047,10 @@ async function runSearch(cdp, url) {
       favId: route.params.favId,
       href: location.href,
       dlgGone: !document.querySelector('[role="dialog"]'),
+      dialogs: [...document.querySelectorAll('[role="dialog"]')].map((d) => ({
+        cls: String(d.className || '').slice(0, 120),
+        text: (d.innerText || '').slice(0, 120),
+      })),
     };
   })()`);
   check("新A·full-app：点收藏命中 → 路由切到 /favorites/:id 且搜索弹窗关闭",
