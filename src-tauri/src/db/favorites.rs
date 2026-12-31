@@ -234,7 +234,7 @@ const FAVORITE_PAGE_WHERE: &str = r#"WHERE (?1 = 'all'
                           ELSE f.content END
                      ELSE f.content END), lower(?3)) > 0
         OR instr(lower(COALESCE(p.title,'')), lower(?3)) > 0
-        OR instr(lower(CASE WHEN f.origin='note' AND json_valid(p.body)
+        OR instr(lower(CASE WHEN json_valid(p.body)
                      THEN CASE WHEN json_extract(p.body, '$.gosslanNote') IN (1,2)
                           THEN replace(COALESCE(json_extract(p.body, '$.text'),''), char(65532), ' ')
                           ELSE p.body END
@@ -764,6 +764,10 @@ mod favorites_page_tests {
         let v2 = format!(
             r#"{{"gosslanNote":2,"text":"second￼part","texts":["second","part"],"images":{images}}}"#
         );
+        insert_raw(&conn, "annotated", "msg-ann", "text", "original", 1234, "favorite", true);
+        edit_row(&conn, "msg-ann", "", &v2, 1235, 1);
+        assert_eq!(walk_all(&conn, "favorites", "all", "second part", 2).0, vec!["annotated"]);
+        assert!(walk_all(&conn, "favorites", "all", "QUJD", 2).0.is_empty());
         for (body, phrase, word) in [(&v1, "before after", "after"), (&v2, "second part", "part")] {
             let key = save_personal_record(&conn, "me", None, "", body, 0).unwrap();
             // 图片分隔符按前端 `noteSearchText` 折叠成空格，不能把相邻文字粘成一个词。

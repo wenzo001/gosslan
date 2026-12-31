@@ -54,7 +54,7 @@ describe("personal notes", () => {
       await w.setProps({ modelValue: value });
       expect(w.findAll("textarea").map(f => f.element.value)).toEqual(["before", "after"]);
       expect(w.get("img").attributes("src")).toBe(src);
-      await w.get("figure button").trigger("click");
+      await w.get("[data-remove-image]").trigger("click");
       await flushPromises();
       expect(w.emitted("update:modelValue")![1]).toEqual(["beforeafter"]);
     } finally {
@@ -86,6 +86,25 @@ describe("personal notes", () => {
       expect(decodeNote(w.emitted("update:modelValue")![1][0] as string).images).toEqual([src]);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("appends all images pasted outside the textarea and leaves ordinary text paste alone", async () => {
+    const value = encodeNote(["a", "b"], [src]);
+    const w = mount(NoteEditor, { props: { modelValue: value, disabled: false, allowImages: true } });
+    vi.stubGlobal("Image", class { decode() { return Promise.resolve(); } });
+    try {
+      const file = new File(["ABC"], "image.png", { type: "image/png" });
+      await w.get("[data-note-picker]").trigger("paste", { clipboardData: { files: [] } });
+      expect(w.emitted("update:modelValue")).toBeFalsy();
+      await w.get("[data-note-picker]").trigger("paste", { clipboardData: { files: [file, file] } });
+      await vi.waitFor(() => expect(w.emitted("update:modelValue")).toHaveLength(1));
+      const next = decodeNote(w.emitted("update:modelValue")![0][0] as string);
+      expect(next.texts).toEqual(["a", "b", "", ""]);
+      expect(next.images).toEqual([src, src, src]);
+    } finally {
+      vi.unstubAllGlobals();
+      w.unmount();
     }
   });
 

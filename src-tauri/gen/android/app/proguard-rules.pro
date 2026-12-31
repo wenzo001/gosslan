@@ -32,6 +32,10 @@
 -dontwarn com.nonpolynomial.btleplug.**
 
 # GOSSLAN_JNI_BEGIN
+# WebView 系统栏桥：页面通过 GosslanSystemBars.setDark 调用（release 下 JS 反射按方法名找）。
+-keep class com.gosslan.app.MainActivity$* {
+    @android.webkit.JavascriptInterface <methods>;
+}
 # Rust 用 JNI「名字 + 签名」直接调这些 Kotlin 方法（见 src-tauri/src/transport/ble_android.rs
 # 里的 `kotlin_method!`）。release 构建会开 R8（`build.gradle.kts` 的 `isMinifyEnabled = true`），
 # **实测**：不 keep 的话它们会被改名成 a/b/c/d/e —— debug 包不混淆，所以这个坑只在

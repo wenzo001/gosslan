@@ -29,7 +29,9 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let done = false;
   let retryListenerBound = false;
-  let blockedWaitUsed = false;
+  let loading = false;
+  let disposed = false;
+  let dialogObserver: MutationObserver | undefined;
   let preemptRetriesLeft = 1;
   let pendingMarkSeen: string | null = null;
   let pendingVersions: string[] | null = null;
@@ -53,31 +55,42 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
   }
 
   function clearRetryListeners() {
+    dialogObserver?.disconnect();
+    dialogObserver = undefined;
     if (!retryListenerBound || typeof window === "undefined") return;
     window.removeEventListener("focus", onRetryEvent);
-    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onRetryEvent);
+    document.removeEventListener("visibilitychange", onRetryEvent);
     retryListenerBound = false;
   }
 
   function onRetryEvent() {
-    if (typeof document !== "undefined" && (document.visibilityState !== "visible" || !document.hasFocus())) {
-      // 切回可见但还没拿到焦点：保留焦点监听，不消耗重试次数。
-      clearRetryListeners();
-      if (typeof window !== "undefined") {
-        retryListenerBound = true;
-        window.addEventListener("focus", onRetryEvent, { once: true });
-      }
+    if (!retryListenerBound || done || disposed || autoShowing.value || loading) return;
+    if (blockedNow()) {
+      waitForUnblocked();
       return;
     }
     clearRetryListeners();
     void attemptShow();
   }
 
-  function bindRetryOnce() {
-    if (retryListenerBound || typeof window === "undefined") return;
-    retryListenerBound = true;
-    window.addEventListener("focus", onRetryEvent, { once: true });
-    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onRetryEvent);
+  // A startup dialog can close without a window focus/visibility change.
+  // Observe only while waiting for an actual dialog to leave the DOM.
+  function waitForUnblocked() {
+    if (typeof window === "undefined" || disposed || done) return;
+    if (!retryListenerBound) {
+      retryListenerBound = true;
+      window.addEventListener("focus", onRetryEvent);
+      document.addEventListener("visibilitychange", onRetryEvent);
+    }
+    if (!dialogObserver && document.querySelector('[role="dialog"]')) {
+      dialogObserver = new MutationObserver(() => {
+        if (document.querySelector('[role="dialog"]')) return;
+        dialogObserver?.disconnect();
+        dialogObserver = undefined;
+        onRetryEvent();
+      });
+      dialogObserver.observe(document.body, { childList: true, subtree: true });
+    }
   }
 
   /** 用户主动关闭（按钮/Esc/遮罩/Android 返回键）：自动弹窗此时才写 seen。 */
@@ -102,7 +115,7 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
     autoShowing.value = false;
     if (preemptRetriesLeft > 0) {
       preemptRetriesLeft -= 1;
-      bindRetryOnce();
+      waitForUnblocked();
     } else {
       done = true;
       pendingVersions = null;
@@ -111,24 +124,18 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
   }
 
   async function attemptShow(): Promise<void> {
-    if (done) return;
+    if (done || disposed || loading || autoShowing.value) return;
     if (blockedNow()) {
-      if (pendingVersions) {
-        done = true;
-        pendingVersions = null;
-        pendingMarkSeen = null;
-      } else if (!blockedWaitUsed) {
-        blockedWaitUsed = true;
-        bindRetryOnce();
-      } else {
-        done = true;
-      }
+      waitForUnblocked();
       return;
     }
+    loading = true;
     try {
       if (!pendingVersions) {
         const { loadReleaseNotesData } = await import("@/data/releaseNotesLoader");
+        if (disposed) return;
         const { CHANGELOG_RAW } = await loadReleaseNotesData();
+        if (disposed) return;
         const decision = decideReleaseNotesAutoShow({
           currentVersion: opts.currentVersion,
           storedSeen: readSeenVersion(storage),
@@ -147,22 +154,17 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
       // Crash/版本/卡顿、已有 dialog、窗口失焦或隐藏都可能出现；加载完成后必须
       // 再判一次阻塞条件，绝不把“加载期间被挡住”当成已展示（更不能写 seen）。
       if (blockedNow()) {
-        if (!blockedWaitUsed) {
-          blockedWaitUsed = true;
-          bindRetryOnce();
-        } else {
-          // 重试轮再次被挡：同一启动周期只重试一次，静默放弃且不标 seen。
-          done = true;
-          pendingVersions = null;
-          pendingMarkSeen = null;
-        }
+        waitForUnblocked();
         return;
       }
+      clearRetryListeners();
       versions.value = pendingVersions;
       autoShowing.value = true;
       open.value = true;
     } catch (e) {
       console.error("[release-notes] 自动弹窗检查失败（忽略）", e);
+    } finally {
+      loading = false;
     }
   }
 
@@ -173,7 +175,7 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
       timer = setTimeout(resolve, 600);
     });
     timer = null;
-    if (done) return;
+    if (done || disposed) return;
     const startup = resolveReleaseNotesStartup({
       currentVersion: opts.currentVersion,
       storedSeen: readSeenVersion(storage),
@@ -195,9 +197,7 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
     [() => opts.crash(), () => opts.mismatch(), () => opts.stall(), () => deviceAuth.pending, () => share.pending],
     () => {
       if (autoShowing.value && blockedNow()) hideAuto();
-      // 加载期间被权限/分享等阻塞、且正文已加载完成时，条件解除后立即重走一次检查；
-      // 不依赖用户再切回焦点（同一次启动周期仍受 blockedWaitUsed 的单次重试约束）。
-      else if (!autoShowing.value && blockedWaitUsed && pendingVersions) void attemptShow();
+      else if (!autoShowing.value) onRetryEvent();
     },
   );
 
@@ -210,6 +210,7 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
     window.addEventListener("blur", onVisibilityOrFocusChange);
     document.addEventListener("visibilitychange", onVisibilityOrFocusChange);
     onUnmounted(() => {
+      disposed = true;
       if (timer) clearTimeout(timer);
       clearRetryListeners();
       window.removeEventListener("blur", onVisibilityOrFocusChange);
@@ -217,6 +218,7 @@ export function useReleaseNotesAuto(opts: ReleaseNotesAutoOptions) {
     });
   } else {
     onUnmounted(() => {
+      disposed = true;
       if (timer) clearTimeout(timer);
     });
   }

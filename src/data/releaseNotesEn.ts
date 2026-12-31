@@ -6,6 +6,20 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.30.0] - 2026-12-31
+
+### New features
+- Personal record edits support mixed text and images: select or paste multiple images, preview images, and edit in a wider 672px dialog with 12px edit gaps, 16px reading gaps and 144px edit thumbnails; enlarge and delete have separate buttons.
+- Edit fields use the shared field style and theme focus color, removing the browser's default black focus outline. Android status and navigation bar icons now follow the app's actual appearance and reapply after returning to the foreground or rotating.
+- Release notes wait when another startup dialog or permission prompt is open and appear once it closes; closing them records the seen version so a restart does not show them again.
+
+### Fixes
+- Edited images in text and code records now appear in list summaries, detail reading and search; copying or forwarding them sends readable text with image placeholders. Non-text records keep their original file or card and no longer show incorrect copy-text or forward-text labels.
+- Fixed the Windows production scroll smoke matching the conversation preview instead of the chat message; head and tail visibility checks are scoped to the target scroller.
+
+### Build
+- Windows release now runs x64 packaging and the production scroll smoke in parallel; publishing requires both to succeed. Both standard and WebView2-bundled installers remain. Both Windows build workflows now point the Rust cache at the src-tauri workspace with a target key.
+
 ## [7.29.2] - 2026-12-31
 
 ### Fixes

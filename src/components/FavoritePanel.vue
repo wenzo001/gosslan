@@ -44,6 +44,7 @@ import PrimaryBtn from "@/components/ui/PrimaryBtn.vue";
 import SecondaryBtn from "@/components/ui/SecondaryBtn.vue";
 import StateBlock from "@/components/ui/StateBlock.vue";
 import ClampedText from "@/components/ui/ClampedText.vue";
+import NoteImage from "./NoteImage.vue";
 import NoteEditor from "./NoteEditor.vue";
 import { decodeNote, noteLimit, noteText } from "@/utils/noteImages";
 import HighlightText from "@/components/ui/HighlightText.vue";
@@ -174,15 +175,21 @@ const forwardError = ref("");
 const origin = ref<RecordTab>("all");
 const sources = RECORD_TABS;
 const originOf = recordOrigin;
-const noteDraft = ref(false);
+const noteEditor = ref<InstanceType<typeof NoteEditor> | null>(null);
 const readingImage = ref(false);
-const activeNote = computed(() => active.value && originOf(active.value) === "note"
-  ? decodeNote(active.value.edit?.body ?? active.value.content) : null);
+const activeNote = computed(() => {
+  const f = active.value;
+  if (!f) return null;
+  if (f.edit?.body) return decodeNote(f.edit.body);
+  return originOf(f) === "note" ? decodeNote(f.content) : null;
+});
 function readable(f: FavoriteEntry, text: string) {
-  return originOf(f) === "note" ? noteText(text, t("msg.image")) : text;
+  return originOf(f) === "note" || (!!f.edit?.body && text === f.edit.body) ? noteText(text, t("msg.image")) : text;
 }
 function hasPictures(f: FavoriteEntry) {
-  return originOf(f) === "note" && decodeNote(f.edit?.body ?? f.content).images.length > 0;
+  if (f.kind !== "text" && f.kind !== "code") return false;
+  const body = f.edit?.body || f.content;
+  return (originOf(f) === "note" || body === f.edit?.body) && decodeNote(body).images.length > 0;
 }
 /**
  * 当前已加载的个人记录（服务端 keyset 分页 + 已附 `edit`/`available`）。
@@ -245,7 +252,6 @@ function clearDraftBackup(id: string | null) {
 }
 
 function editRecord(f?: FavoriteEntry) {
-  noteDraft.value = !f || originOf(f) === "note";
   const saved = f?.edit;
   // 文本/代码用原文当正文；图片/文件/合并/卡片用可读标题、正文留空（不把 JSON 载荷灌进正文）。
   draft.value = {
@@ -758,6 +764,11 @@ const activePollOptions = computed<string[]>(() => {
 
 /** 列表行的摘要（标题之外再给一行，便于在列表里分辨）。 */
 function rowSubtitle(f: FavoriteEntry): string {
+  if (f.edit?.body) {
+    const body = noteText(f.edit.body, t("msg.image")).replace(/\s+/g, " ").trim();
+    if (f.edit.title) return body.slice(0, 100);
+    return body.length > 60 ? `…${body.slice(60, 120)}` : "";
+  }
   // 与 rowTitle 同一判据：不认识就不给任何"看起来像内容"的东西（载荷是 JSON）
   if (!isKnownKind(f.kind)) return "";
   const card = cardText(f);
@@ -1520,19 +1531,16 @@ async function confirmRemove() {
               <SecondaryBtn data-edit-record @click="editRecord(active)">{{ t("records.edit") }}</SecondaryBtn>
             </div>
             <!-- 本人编辑稿与收藏时的原文分开读：编辑稿不回写聊天/快照；笔记的正文即编辑稿（后端同事务跟随）。 -->
-            <template v-if="active.edit && originOf(active) !== 'note'">
-              <p v-if="active.edit?.body" class="gosslan-selectable mb-3 whitespace-pre-wrap break-words"><HighlightText :text="active.edit.body" :keyword="query" emoji /></p>
-              <p class="mb-2 text-caption text-[var(--gosslan-text-2)]">{{ t("records.original") }}</p>
-            </template>
-            <div v-if="activeNote" class="gosslan-selectable whitespace-pre-wrap break-words text-body leading-relaxed">
+            <div v-if="activeNote" class="gosslan-selectable mb-4 flex max-w-3xl flex-col items-start gap-4 text-body leading-relaxed">
               <template v-for="(text, i) in activeNote.texts" :key="i">
-                <HighlightText :text="text" :keyword="query" emoji />
-                <img v-if="activeNote.images[i]" :src="activeNote.images[i]" :alt="t('common.image')"
-                  class="my-3 block max-w-full rounded-[var(--gosslan-radius-md)]" loading="lazy" />
+                <HighlightText v-if="text" class="max-w-full whitespace-pre-wrap break-words" :text="text" :keyword="query" emoji />
+                <NoteImage v-if="activeNote.images[i]" :src="activeNote.images[i]" :index="i" :count="activeNote.images.length" />
               </template>
             </div>
+            <template v-if="originOf(active) !== 'note'">
+            <p v-if="active.edit" class="mb-2 border-t border-[var(--gosslan-divider)] pt-3 text-caption text-[var(--gosslan-text-2)]">{{ t("records.original") }}</p>
             <ClampedText
-              v-else-if="active.kind === 'text' || active.kind === 'code'"
+              v-if="active.kind === 'text' || active.kind === 'code'"
               :text="String(active.content ?? '')"
               importance="primary"
               class="gosslan-selectable rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-4 text-body leading-relaxed text-[var(--gosslan-text)]"
@@ -1665,6 +1673,7 @@ async function confirmRemove() {
                 {{ formatBytes(metaOf(active)?.size ?? active.media_size) }}
               </div>
             </div>
+            </template>
           </OverlayScroll>
 
           <!-- 底部操作条：Apple 工具栏样式 —— 面板底、顶部细分隔，图标在上、短标签在下，
@@ -1768,11 +1777,11 @@ async function confirmRemove() {
     </BaseModal>
 
     <!-- 行菜单：复制 / 转发 / 跳回原消息 / 删除（桌面右键与移动 ⋯ 共用一份实现） -->
-    <BaseModal v-if="draft" open prevent-outside-close :title="t(draft.id ? 'records.edit' : 'records.new')" @close="discardDraft">
+    <BaseModal v-if="draft" open prevent-outside-close width="max-w-2xl" @paste="noteEditor?.paste($event)" :title="t(draft.id ? 'records.edit' : 'records.new')" @close="discardDraft">
       <div class="flex flex-col gap-3">
-        <input v-model="draft.title" data-draft-title :disabled="saving || readingImage" :maxlength="RECORD_TITLE_LIMIT" :aria-label="t('records.title')" :placeholder="t('records.title')" class="h-9 rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2" />
+        <input v-model="draft.title" data-draft-title :disabled="saving || readingImage" :maxlength="RECORD_TITLE_LIMIT" :aria-label="t('records.title')" :placeholder="t('records.title')" class="gosslan-field h-10 px-3 outline-none" />
         <CharCounter :text="draft.title" :max="RECORD_TITLE_LIMIT" />
-        <NoteEditor v-model="draft.body" :allow-images="noteDraft" :disabled="saving" @busy="readingImage = $event" />
+        <NoteEditor ref="noteEditor" v-model="draft.body" allow-images :disabled="saving" @busy="readingImage = $event" />
         <!-- 冲突/记录被删都不清草稿：给出可恢复提示与明确入口，不无提示覆盖。 -->
         <p
           v-if="conflict"

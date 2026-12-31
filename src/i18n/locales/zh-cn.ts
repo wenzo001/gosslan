@@ -40,6 +40,8 @@ export const zhCN: MessageDict = {
   "records.new": "新建笔记",
   "records.edit": "编辑记录",
   "records.title": "标题",
+  "records.pasteAnywhere": "可在弹窗内直接粘贴图片",
+  "records.previewImage": "放大查看第 {i} 张图片，共 {n} 张",
   "records.insertImage": "插入图片",
   "records.imageLimit": "每篇最多 32 张图片，图文编码后合计不超过 4 MB。请缩小图片或减少内容。",
   "records.textPart": "第 {i} 段文字，共 {n} 段",

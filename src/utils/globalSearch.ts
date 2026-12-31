@@ -190,7 +190,7 @@ export function favoriteHitsFromEntries(
     const plain = (value: string) => f.origin === "note" ? noteSearchText(value) : value;
     const original = previewBody(f.kind, f.content, 0);
     // 编辑稿标题/正文与原文快照同时入索引：改完标题/正文立刻能搜到，原文也仍可被搜到。
-    const body = f.edit?.title || plain(f.edit?.body ?? "").slice(0, 100) || plain(original);
+    const body = f.edit?.title || noteSearchText(f.edit?.body ?? "").slice(0, 100) || plain(original);
     if (
       !options.assumeMatched &&
       !recordSearchCorpus(f, original, fileName).some((text) => contains(text, kw))

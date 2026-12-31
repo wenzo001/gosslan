@@ -42,6 +42,9 @@ jobs:
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.target }}
 
       - name: Install frontend dependencies
         run: npm ci
@@ -178,27 +181,6 @@ jobs:
             Stop-Process -Id $p.Id -Force
           }
 
-      - name: Production scroll smoke — real WebView2 + dist + Tauri CSP + IPC
-        # 这条不是上面「exe 能加载」的加强版注释，而是独立生产证据：两个隔离实例经真实 IPC
-        # 交好友/建群/种长会话、任务与群文件，再读 WebView2 的首尾、横条、浮层和滑块几何。
-        # arm64 仍是交叉编译，不在 x64 runner 上冒充实跑；移动键盘/实体线模式滚轮明确 NOT RUN。
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        shell: pwsh
-        run: |
-          npm run test:ui-scroll:win:selfproof
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run test:ui-scroll:win
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload production scroll smoke evidence
-        if: always() && matrix.target == 'x86_64-pc-windows-msvc'
-        uses: actions/upload-artifact@v4
-        with:
-          name: gosslan-windows-scroll-smoke
-          path: test-results/ui-scroll-win/**
-          if-no-files-found: warn
-          retention-days: 14
-
       - name: Verify the installer really contains Bluetooth
         shell: pwsh
         # 旁证：开了 bluetooth feature ⇒ btleplug 会被链进去，Cargo.lock 里必然出现它。
@@ -264,6 +246,54 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The two isolated CDP executables are built from source by the smoke script.
+  # They need no installer, PDB, signing key, or output from the packaging matrix.
+  scroll-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: x86_64-pc-windows-msvc
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Production scroll smoke — real WebView2 + dist + Tauri CSP + IPC
+        shell: pwsh
+        run: |
+          npm run test:ui-scroll:win:selfproof
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:ui-scroll:win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload production scroll smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gosslan-windows-scroll-smoke
+          path: test-results/ui-scroll-win/**
+          if-no-files-found: warn
+          retention-days: 14
+
   # 一个 workflow 一个收尾发布 job：所有 matrix 腿打完包、产物也上传成功之后，
   # 由这**唯一一条**任务把文件挂到 Release 上。
   #
@@ -278,7 +308,7 @@ jobs:
   #    绝不加 `continue-on-error`：把发布失败静音，比少一份产物危险得多（§十五）。
   release:
     name: 挂到 GitHub Release（单一任务·带重试）
-    needs: build-windows
+    needs: [build-windows, scroll-smoke]
     if: startsWith(github.ref, 'refs/tags/v')
     # ★ 2026-10-25：四条腿并发创建同 tag 草稿 ⇒ v5.8.0 出现 4 个 Release，
     #   2026-11-07 修正：组名必须带 `github.workflow`。四条构建腿共用同一个组时，

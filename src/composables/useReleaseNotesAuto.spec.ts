@@ -86,6 +86,51 @@ describe("useReleaseNotesAuto：加载期间阻塞竞态", () => {
     vi.useRealTimers();
   });
 
+  it("普通启动弹窗关闭后无需再次切换窗口即可显示升级内容", async () => {
+    const auto = await mountAuto();
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    document.body.appendChild(dialog);
+    try {
+      const { d, p } = await startLoad(auto);
+      await p;
+      expect(loadReleaseNotesData).not.toHaveBeenCalled();
+      d.resolve({ CHANGELOG_RAW: CHANGELOG });
+      dialog.remove();
+      await vi.waitFor(() => expect(auto.open.value).toBe(true));
+      expect(loadReleaseNotesData).toHaveBeenCalledTimes(1);
+      auto.close();
+      expect(storageGet(RELEASE_NOTES_SEEN_KEY)).toBe("7.19.0");
+    } finally {
+      dialog.remove();
+    }
+  });
+
+  it("启动已有弹窗，关闭时仍有认证阻塞，全部解除后自动显示且只加载一次", async () => {
+    const auto = await mountAuto();
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    document.body.appendChild(dialog);
+    try {
+      const { d, p } = await startLoad(auto);
+      await p;
+      expect(loadReleaseNotesData).not.toHaveBeenCalled();
+      window.dispatchEvent(new Event("focus"));
+      deviceState.pending = { id: "auth" };
+      dialog.remove();
+      await vi.advanceTimersByTimeAsync(10);
+      await flush();
+      expect(auto.open.value).toBe(false);
+      deviceState.pending = null;
+      d.resolve({ CHANGELOG_RAW: CHANGELOG });
+      await vi.waitFor(() => expect(auto.open.value).toBe(true));
+      expect(loadReleaseNotesData).toHaveBeenCalledTimes(1);
+      expect(storageGet(RELEASE_NOTES_SEEN_KEY)).toBe("7.18.0");
+    } finally {
+      dialog.remove();
+    }
+  });
+
   it("设备认证权限框在加载期间出现：不打开、不写 seen；解除后重试打开，主动关闭才写 seen", async () => {
     const auto = await mountAuto();
     const { d, p } = await startLoad(auto);

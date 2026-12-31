@@ -22608,9 +22608,44 @@ async function runFavorites(cdp, url) {
       clipboardData.items.add(new File([blob], 'note.png', { type: 'image/png' }));
       editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
       await wait();
+      const title = document.querySelector('[data-draft-title]');
+      const field = document.querySelector('[data-draft-body]');
+      field.focus();
+      await wait();
+      const focusColor = getComputedStyle(field).borderTopColor;
+      const sample = document.createElement('span');
+      sample.style.color = 'var(--gosslan-primary)';
+      field.parentElement.appendChild(sample);
+      const focusMatches = focusColor === getComputedStyle(sample).color;
+      sample.remove();
+      const gap = document.querySelector('[data-note-preview]')?.getBoundingClientRect().top - field.getBoundingClientRect().bottom;
+      const width = title?.getBoundingClientRect().width;
+      document.querySelectorAll('[data-draft-body]')[1]?.focus();
+      title.focus();
+      title.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+      await wait();
+      const pasted = document.querySelectorAll('[data-remove-image]').length;
+      document.querySelector('[data-remove-image]')?.click();
+      await wait();
+      const picker = document.querySelector('[data-note-picker]');
+      const input = picker?.parentElement.querySelector('input[type=file]');
+      let picked = false;
+      input?.addEventListener('click', e => { e.preventDefault(); picked = true; }, { once: true });
+      picker?.click();
+      const enlarge = async () => {
+        document.querySelector('[data-note-preview]')?.click();
+        await wait();
+        const full = document.querySelector('[role=dialog] [data-note-expanded]');
+        if (!full) return false;
+        full.closest('[role=dialog]').querySelector('button')?.click();
+        await wait();
+        return true;
+      };
+      const editPreview = await enlarge();
       document.querySelector('[data-save-record]')?.click();
       await wait();
       const image = document.querySelector('#probe-host img[src^="data:image/png;base64,"][loading="lazy"]');
+      const readPreview = await enlarge();
       const emoji = document.querySelectorAll('#probe-host img[alt="[发呆]"]').length;
       const visible = !document.body.innerText.includes('base64,') && !document.body.innerText.includes('[发呆]');
       document.querySelector('[data-record-remove="delete"]')?.click();
@@ -22619,9 +22654,14 @@ async function runFavorites(cdp, url) {
       const cancel = dialog?.closest('[role="dialog"]')?.querySelector('button');
       cancel?.click();
       await wait();
-      return { texts: saved?.texts, images: saved?.images.length, image: image?.naturalWidth,
+      return { focusMatches, gap, width, picked, pasted, editPreview, readPreview, texts: saved?.texts, images: saved?.images.length, image: image?.naturalWidth,
         emoji, visible, dialog: !!dialog, closed: !document.querySelector('[data-confirm-delete]') && !!document.querySelector('[data-record-id="note-test"]') };
     })()`);
+    check("笔记：标题粘贴追加、点击选图、删除后保留另一张、编辑和阅读均可放大",
+      mixed?.pasted === 2 && mixed.picked && mixed.editPreview && mixed.readPreview && mixed.images === 1,
+      "paste twice, pick, remove, preview twice", JSON.stringify(mixed));
+    check("笔记：桌面加宽，图文间距和焦点色符合全局样式",
+      mixed?.width > 460 && mixed.gap >= 12 && mixed.focusMatches, "width > 460, gap ≥ 12, theme focus", JSON.stringify(mixed));
     check("笔记：光标处粘贴图片，保存后图文顺序和列表、详情表情正确",
       mixed?.texts?.join('|') === 'Before[发呆]|After' && mixed.images === 1 && mixed.image === 16 && mixed.emoji >= 2 && mixed.visible,
       "text/image/text, emoji×2", JSON.stringify(mixed));

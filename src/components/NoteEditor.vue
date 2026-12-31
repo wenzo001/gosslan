@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import Icon from "@/components/ui/Icon.vue";
+import NoteImage from "./NoteImage.vue";
 import { t } from "@/i18n";
 import { decodeNote, encodeNote, imageTypes, noteLimit } from "@/utils/noteImages";
 
@@ -11,7 +13,12 @@ const editor = ref<HTMLElement>();
 const picker = ref<HTMLInputElement>();
 const error = ref("");
 const busy = ref(false);
-let caret = { index: 0, start: 0, end: 0 };
+function endOfNote() {
+  const index = parts.value.texts.length - 1;
+  const end = parts.value.texts[index].length;
+  return { index, start: end, end };
+}
+let caret = endOfNote();
 let alive = true;
 onBeforeUnmount(() => { alive = false; });
 watch(() => parts.value.texts.length, (count) => {
@@ -26,6 +33,7 @@ function remember(index: number, e: Event) {
   caret = { index, start: field.selectionStart, end: field.selectionEnd };
 }
 function focus(index: number, pos: number) {
+  caret = { index, start: pos, end: pos };
   void nextTick(() => {
     const field = editor.value?.querySelectorAll("textarea")[index];
     field?.focus();
@@ -49,8 +57,8 @@ function remove(i: number) {
   emit("update:modelValue", encodeNote(texts, images));
   focus(i, pos);
 }
-async function insert(file?: File) {
-  if (!file || busy.value || props.disabled || !props.allowImages) return;
+async function insert(files: File[]) {
+  if (!files.length || busy.value || props.disabled || !props.allowImages) return;
   let { index, start, end } = caret;
   const before = props.modelValue;
   const { texts, images } = decodeNote(before);
@@ -58,27 +66,31 @@ async function insert(file?: File) {
   start = Math.max(0, Math.min(start, texts[index].length));
   end = Math.max(start, Math.min(end, texts[index].length));
   error.value = "";
-  if (!imageTypes.includes(file.type)) { error.value = t("errors.image.readFail"); return; }
-  if (images.length >= 32 || file.size > noteLimit * 0.75) { error.value = t("records.imageLimit"); return; }
+  if (files.some(file => !imageTypes.includes(file.type))) { error.value = t("errors.image.readFail"); return; }
+  if (images.length + files.length > 32 || files.reduce((n, f) => n + f.size, 0) > noteLimit * 0.75) { error.value = t("records.imageLimit"); return; }
   busy.value = true;
   emit("busy", true);
   try {
-    const src = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = reader.onabort = reject;
-      reader.readAsDataURL(file);
-    });
-    const image = new Image();
-    image.src = src;
-    await image.decode();
-    if (!alive || props.modelValue !== before || texts[index] === undefined) return;
-    texts.splice(index, 1, texts[index].slice(0, start), texts[index].slice(end));
-    images.splice(index, 0, src);
+    const added: string[] = [];
+    for (const file of files) {
+      const src = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = reader.onabort = reject;
+        reader.readAsDataURL(file);
+      });
+      const image = new Image();
+      image.src = src;
+      await image.decode();
+      if (!alive || props.modelValue !== before) return;
+      added.push(src);
+    }
+    texts.splice(index, 1, texts[index].slice(0, start), ...Array<string>(added.length - 1).fill(""), texts[index].slice(end));
+    images.splice(index, 0, ...added);
     const body = encodeNote(texts, images);
     if (new TextEncoder().encode(body).length > noteLimit) { error.value = t("records.imageLimit"); return; }
     emit("update:modelValue", body);
-    focus(index + 1, 0);
+    focus(index + added.length, 0);
   } catch {
     error.value = t("errors.image.readFail");
   } finally {
@@ -86,43 +98,54 @@ async function insert(file?: File) {
     emit("busy", false);
   }
 }
-function paste(i: number, e: ClipboardEvent) {
-  const file = e.clipboardData?.files[0];
-  if (!props.allowImages || !file?.type.startsWith("image/")) return;
+function paste(e: ClipboardEvent) {
+  if (e.defaultPrevented || !props.allowImages) return;
+  const files = Array.from(e.clipboardData?.files ?? []).filter(file => file.type.startsWith("image/"));
+  if (!files.length) return;
   e.preventDefault();
-  remember(i, e);
-  void insert(file);
+  const fields = Array.from(editor.value?.querySelectorAll("textarea") ?? []);
+  const i = fields.findIndex(field => field === e.target);
+  if (i >= 0) remember(i, e);
+  void insert(files);
 }
+defineExpose({ paste });
 function choose(e: Event) {
   const field = e.target as HTMLInputElement;
-  void insert(field.files?.[0]);
+  void insert(Array.from(field.files ?? []));
   field.value = "";
 }
 </script>
 
 <template>
-  <div ref="editor" class="rounded-[var(--gosslan-radius-md)] border border-[var(--gosslan-border)] bg-[var(--gosslan-panel)] p-2">
-    <div v-if="allowImages" class="flex items-center justify-between gap-2">
-      <button type="button" class="tap-safe min-h-9 px-2 font-medium text-[var(--gosslan-primary)] coarse:min-h-11"
-        :disabled="disabled || busy" @click="picker?.click()">{{ t("records.insertImage") }}</button>
-      <input ref="picker" hidden type="file" :accept="imageTypes.join(',')" @change="choose" />
+  <div ref="editor" class="flex min-w-0 flex-col gap-3" @paste="paste">
+    <div v-if="allowImages">
+      <button type="button" data-note-picker
+        class="flex min-h-16 w-full flex-wrap items-center justify-center gap-x-2 gap-y-1 rounded-[var(--gosslan-radius-md)] border border-dashed border-[var(--gosslan-field-border)] px-3 py-3 text-[var(--gosslan-accent-ink)] transition hover:bg-[var(--gosslan-hover)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--gosslan-focus-ring)]"
+        :disabled="disabled || busy" @click="picker?.click()">
+        <Icon name="image-plus" class="h-5 w-5" aria-hidden="true" />
+        <span class="font-medium">{{ t("records.insertImage") }}</span>
+        <span class="text-meta text-[var(--gosslan-text-2)]">{{ t("records.pasteAnywhere") }}</span>
+      </button>
+      <input ref="picker" hidden multiple type="file" :accept="imageTypes.join(',')" @change="choose" />
     </div>
     <p v-if="error" role="alert" class="text-meta text-[var(--gosslan-danger-ink)]">{{ error }}</p>
     <p v-if="busy" role="status" class="text-meta text-[var(--gosslan-text-2)]">{{ t("records.readingImage") }}</p>
     <template v-for="(text, i) in parts.texts" :key="i">
       <textarea data-draft-body :value="text" :disabled="disabled || busy"
-        :rows="parts.images.length ? 2 : 9"
+        :rows="parts.images.length ? 2 : 7"
         :aria-label="parts.images.length ? t('records.textPart', { i: i + 1, n: parts.texts.length }) : t('records.body')"
         :placeholder="i ? '' : t('records.body')"
-        class="block w-full resize-y bg-transparent p-2 [field-sizing:content] coarse:min-h-11"
-        @input="input(i, $event)" @paste="paste(i, $event)" @blur="remember(i, $event)"
+        class="gosslan-field block w-full resize-y px-3 py-2 text-body leading-relaxed outline-none [field-sizing:content] supports-[field-sizing:content]:resize-none"
+        :class="parts.images.length ? 'min-h-11' : 'min-h-36'"
+        @input="input(i, $event)" @blur="remember(i, $event)"
         @focus="remember(i, $event)" @select="remember(i, $event)" @click="remember(i, $event)" />
-      <figure v-if="parts.images[i]" class="flex items-start gap-2">
-        <img :src="parts.images[i]" :alt="t('records.imageAlt', { i: i + 1, n: parts.images.length })" class="max-h-72 min-w-0 flex-1 rounded-[var(--gosslan-radius-md)] object-contain" />
-        <button type="button" class="tap-safe min-h-11 min-w-11 text-[var(--gosslan-danger-ink)]"
+      <figure v-if="parts.images[i]" class="flex max-w-full items-start gap-2">
+        <NoteImage compact :src="parts.images[i]" :index="i" :count="parts.images.length" />
+        <button type="button" data-remove-image class="tap-safe tap-safe-own flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--gosslan-danger-soft)] text-[var(--gosslan-danger-ink)] hover:brightness-95 coarse:h-11 coarse:w-11"
+          :title="t('common.delete')"
           :disabled="disabled || busy"
           :aria-label="t('records.removeImage', { i: i + 1, n: parts.images.length })"
-          @click="remove(i)">{{ t("common.delete") }}</button>
+          @click="remove(i)"><Icon name="trash2" class="h-4 w-4" aria-hidden="true" /></button>
       </figure>
     </template>
   </div>

@@ -20,6 +20,7 @@
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
+import { injectSystemBars } from "./android/main-activity-inject.mjs";
 
 const root = process.cwd();
 const gradlePath = path.join(
@@ -492,6 +493,19 @@ const activityPath = path.join(
   "MainActivity.kt",
 );
 injectMainActivityPermissions(activityPath);
+
+// 系统栏图标必须跟应用实际主题（不是系统主题）。`tauri android init` 会重生
+// MainActivity，所以桥接代码放在注入层，和权限申请一样在构建前补回。
+function injectMainActivitySystemBars(activityPath) {
+  if (!fs.existsSync(activityPath)) return;
+  const src = fs.readFileSync(activityPath, "utf8");
+  const next = injectSystemBars(src);
+  if (next === src) return;
+  fs.writeFileSync(activityPath, next);
+  console.log("[android-system-bars] 已注入状态栏/导航栏图标跟随应用主题的桥接。");
+}
+
+injectMainActivitySystemBars(activityPath);
 
 // R8 keep 规则：release 会开混淆（`isMinifyEnabled = true`），而 Rust 是按**名字 + 签名**
 // 调 Kotlin 方法的（`kotlin_method!`）。**实测**未 keep 时这些方法会变成 a/b/c/d/e，

@@ -1,6 +1,11 @@
 package com.gosslan.app
 
+import android.content.res.Configuration
 import android.os.Bundle
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import androidx.annotation.Keep
+import androidx.core.view.WindowCompat
 import androidx.activity.enableEdgeToEdge
 import android.Manifest
 import android.content.Intent
@@ -10,6 +15,42 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
 class MainActivity : TauriActivity() {
+  // Edge-to-edge uses the OS theme by default. The WebView can override it.
+  private var contentDark: Boolean? = null
+
+  private fun syncBarIcons() {
+    val dark = contentDark ?: return
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.isAppearanceLightStatusBars = !dark
+    controller.isAppearanceLightNavigationBars = !dark
+  }
+
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    webView.addJavascriptInterface(object {
+      @Keep
+      @JavascriptInterface
+      fun setDark(dark: Boolean) {
+        runOnUiThread {
+          if (!isDestroyed && !isFinishing) {
+            contentDark = dark
+            syncBarIcons()
+          }
+        }
+      }
+    }, "GosslanSystemBars")
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    syncBarIcons()
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) syncBarIcons()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)

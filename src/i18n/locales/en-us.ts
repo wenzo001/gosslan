@@ -40,6 +40,8 @@ export const enUS: MessageDict = {
   "records.new": "New note",
   "records.edit": "Edit record",
   "records.title": "Title",
+  "records.pasteAnywhere": "Or paste images anywhere in this dialog",
+  "records.previewImage": "Enlarge image {i} of {n}",
   "records.insertImage": "Insert image",
   "records.imageLimit": "Up to 32 images and 4 MB of encoded content per note. Use a smaller image or shorten the note.",
   "records.textPart": "Text {i} of {n}",

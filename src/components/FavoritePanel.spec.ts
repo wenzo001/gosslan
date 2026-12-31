@@ -20,6 +20,7 @@ import { ICON_COMPONENTS } from "@/components/ui/iconRegistry";
 import { storageKeys, storageRemove } from "@/utils/safeStorage";
 import { parseFileMeta } from "@/utils/fileMeta";
 import { recordSearchCorpus } from "@/utils/personalRecords";
+import { encodeNote } from "@/utils/noteImages";
 
 const apiMock = vi.hoisted(() => ({
   listFavorites: vi.fn(),
@@ -751,6 +752,23 @@ describe("01 取消收藏 / 显式删除", () => {
 });
 
 describe("02 新建 / 编辑 / 冲突", () => {
+  it("非文本记录编辑出图片后，复制/转发不显示文字通道标签", async () => {
+    const src = "data:image/png;base64,QUJD";
+    server.list = [entry({
+      id: "merge-img-edit",
+      msg_id: "m-merge-img",
+      kind: "merge",
+      content: JSON.stringify({ title: "合并", items: [] }),
+      edit: { title: "", body: encodeNote(["第一段", "第二段"], [src]), revision: 2, editedAt: 5 },
+    })];
+    const w = await mountPanel();
+    await selectRow(w, "merge-img-edit");
+    expect(w.text()).not.toContain(t("records.copyText"));
+    expect(w.text()).not.toContain(t("records.forwardText"));
+    expect(w.text()).toContain(t("favorite.copy"));
+    expect(w.text()).toContain(t("favorite.forward"));
+  });
+
   it("新建笔记：空白稿；保存只提交一次，保存后选中并读回", async () => {
     server.list = [];
     const w = await mountPanel();

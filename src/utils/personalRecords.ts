@@ -154,7 +154,7 @@ export function recordSearchCorpus(
 ): string[] {
   const searchable = (value: string) => f.origin === "note" ? noteSearchText(value) : value;
   const body = f.edit?.body ?? "";
-  return [searchable(original), fileName, f.edit?.title ?? "", searchable(body)].filter(Boolean);
+  return [searchable(original), fileName, f.edit?.title ?? "", noteSearchText(body)].filter(Boolean);
 }
 
 function errorTextOf(error: unknown): string {

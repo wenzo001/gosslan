@@ -224,6 +224,15 @@ export function runStaticSelfProof() {
   }
   const wiring = [
     ["npm production entry is registered", pkg.scripts["test:ui-scroll:win"] === "node scripts/check-ui-scroll-win.mjs"],
+    ["Windows smoke runs independently and gates publishing", (() => {
+      const gated = text => {
+        const job = text.match(/^  scroll-smoke:\n([\s\S]*?)(?=^  [\w-]+:)/m)?.[1];
+        return !!job && !/^    needs:/m.test(job) && !job.includes("matrix.target") &&
+          job.includes("npm run test:ui-scroll:win\n") && /^  release:\n[^]*?^    needs: \[build-windows, scroll-smoke\]$/m.test(text);
+      };
+      const yaml = workflow.replaceAll("\r\n", "\n");
+      return gated(yaml) && !gated(yaml.replace("[build-windows, scroll-smoke]", "build-windows"));
+    })()],
     ["Windows CI invokes the production entry", /^\s*npm run test:ui-scroll:win\s*$/m.test(workflow) && workflow.includes("gosslan-windows-scroll-smoke")],
     ["launcher isolates instance DB and WebView2 UDF", launcher.includes("GOSSLAN_INSTANCE") && launcher.includes("WEBVIEW2_USER_DATA_FOLDER") && launcher.includes("[int]$CdpPort")],
     ["smoke config and copied exe isolate the whole app directory", smokeConfig.app?.appDirectoriesOverride === "scroll-smoke-data" && buildBody.includes('"--config"') && launcher.includes("Copy-Item -LiteralPath $Exe") && launcher.includes("Start-Process -FilePath $smokeExe")],

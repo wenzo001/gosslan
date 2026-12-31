@@ -494,6 +494,10 @@ export const useAppStore = defineStore("app", () => {
    */
   function applyDarkNow() {
     document.documentElement.classList.toggle("dark", dark.value);
+    if (isAndroid) {
+      const host = window as Window & { GosslanSystemBars?: { setDark: (value: boolean) => void } };
+      host.GosslanSystemBars?.setDark(dark.value);
+    }
     applyThemeNow();
   }
 

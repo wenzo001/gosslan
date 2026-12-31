@@ -68,7 +68,7 @@ const props = withDefaults(
   }>(),
   { width: "max-w-md", fullscreen: false, backLayer: true, contained: false, titleSelectable: false, confirmOnEnter: false },
 );
-const emit = defineEmits<{ (e: "close"): void; (e: "confirm"): void }>();
+const emit = defineEmits<{ (e: "close"): void; (e: "confirm"): void; (e: "paste", event: ClipboardEvent): void }>();
 
 /**
  * Return = 确认（Apple 的默认按钮语义；Esc 由库负责取消）。
@@ -197,6 +197,7 @@ function onOpenChange(value: boolean) {
         :style="app.isMobile && app.keyboardInset > 0
           ? { paddingBottom: `${app.keyboardInset + 12}px` }
           : undefined"
+        @paste.capture="emit('paste', $event)"
         @keydown.enter="onKeydownEnter"
         @interact-outside="preventOutsideClose && $event.preventDefault()"
         @close-auto-focus="onCloseAutoFocus"
