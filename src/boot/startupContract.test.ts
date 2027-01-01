@@ -40,6 +40,10 @@ test("重二级页面懒加载并有稳定加载占位", () => {
   }
   assert.ok(layout.includes("loadingComponent: AsyncPanelLoading"));
   assert.ok(layout.includes('kind: "loading"'));
+  // 首次打开前不加载共享目录，关闭后仍由组件跟踪归档和重试状态。
+  assert.match(layout, /<ShareDirectory v-if="shareMounted" :open="shareOpen"/);
+  assert.match(layout, /watch\(shareOpen, .*shareMounted\.value = true.*once: true/);
+  assert.doesNotMatch(layout, /shareMounted\.value = false/);
   assert.ok(!/^import SettingsPanel from/m.test(layout));
   assert.ok(!/^import FavoritePanel from/m.test(layout));
 });

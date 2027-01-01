@@ -249,6 +249,9 @@ const profileReloadToken = ref(0);
 const addFriendOpen = ref(false);
 const groupOpen = ref(false);
 const shareOpen = ref(false);
+// 首次打开才加载。之后保留归档监听、进度、保存路径和失败重试入口。
+const shareMounted = ref(false);
+watch(shareOpen, () => { shareMounted.value = true; }, { once: true });
 const logsOpen = computed(() => app.isMobile && route.name === "logs");
 
 /**
@@ -1595,7 +1598,7 @@ const mobileOverlayTop = computed(() =>
       </button>
     </nav>
 
-    <!-- 弹窗：非路由驱动的按需面板仅打开时挂载。lazyPanel 的 defineAsyncComponent 在组件
+    <!-- 弹窗：设置仅打开时挂载，共享目录首次打开后保留。lazyPanel 的 defineAsyncComponent 在组件
          首次渲染时就会触发 chunk 加载；旧写法无条件渲染、只靠 :open 隐藏，导致首屏就把设置/
          分享一并拉下来。关闭态没有可交互内容；打开时的挂载路径由 search/share/overlay/
          settingsmobile 探针覆盖。
@@ -1615,7 +1618,7 @@ const mobileOverlayTop = computed(() =>
 
     <AddFriendModal :open="addFriendOpen" @close="addFriendOpen = false" @chat="openChatFromFriend" />
     <GroupCreateModal :open="groupOpen" @close="groupOpen = false" />
-    <ShareDirectory v-if="shareOpen" :open="shareOpen" @close="shareOpen = false" />
+    <ShareDirectory v-if="shareMounted" :open="shareOpen" @close="shareOpen = false" />
 
     <!-- 移动端运行日志页：全屏覆盖、带返回（桌面端走独立窗口，见 open_log_window） -->
     <Transition :name="navigationDirection === 'back' ? 'page-slide-back' : 'page-slide'">

@@ -1,7 +1,7 @@
 {
   "name": "gosslan",
   "private": true,
-  "version": "7.30.2",
+  "version": "7.30.3",
   "type": "module",
   "description": "Gosslan — 无服务器 P2P 局域网即时通讯（Tauri v2 + Vue 3 + TypeScript）",
   "scripts": {
@@ -21,7 +21,7 @@
     "lint:md": "npx --yes markdownlint-cli2@0.18.1",
     "lint": "npm run lint:py && npm run lint:sh && npm run lint:md",
     "gitee:backfill": "node scripts/gitee-backfill.mjs",
-    "test": "node --test --experimental-strip-types --disable-warning=ExperimentalWarning \"src/**/*.test.ts\" \"scripts/*.test.ts\"",
+    "test": "node --test --experimental-strip-types --disable-warning=ExperimentalWarning \"src/**/*.test.ts\" \"scripts/*.test.ts\" \"perf/*.test.mjs\" \"scripts/*.test.mjs\"",
     "cargo:clean": "node scripts/cargo-clean.mjs",
     "test:ui-runtime": "node scripts/check-ui-runtime.mjs",
     "test:ui-scroll:win": "node scripts/check-ui-scroll-win.mjs",

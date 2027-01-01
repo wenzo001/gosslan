@@ -116,16 +116,20 @@ if (ONLY === "mem") {
     let wallMs = 0;
     let longFrames = 0;
     let estimateCalls = 0;
+    let scrolledPx = 0;
+    let boundarySteps = 0;
     for (let done = 0; done < MEM_STEPS; done += MEM_BLOCK) {
       const block = Math.min(MEM_BLOCK, MEM_STEPS - done);
       const r = await evalJs(`window.__perf.scrollTest(${block}, 800, ${dir ? "true" : "false"})`);
-      steps += r?.steps ?? 0;
+      steps += r.steps;
+      scrolledPx += r.scrolledPx;
+      boundarySteps += r.boundarySteps;
       wallMs += r?.wallMs ?? 0;
       longFrames += r?.longFramesOver50ms ?? 0;
       estimateCalls += r?.estimateCalls ?? 0;
       series.push({ at: `${dir ? "up" : "down"}#${done + block}`, ...(await snap()) });
     }
-    return { steps, wallMs, longFrames, estimateCalls };
+    return { steps, boundarySteps, scrolledPx, wallMs, longFrames, estimateCalls };
   }
   const before = await snap();
   const up = await churn(true);

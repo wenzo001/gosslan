@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import test from "node:test";
+import { measureScroll } from "./measureScroll.ts";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { assertProbeSelfcheck, PROBE_SELFCHECK_EXPRESSION, selectProbePage, waitForProbe } from "./probe.mjs";
@@ -81,6 +82,7 @@ test("perf 量具选择器与当前 VirtualList/OverlayScroll DOM 对齐（防�
   const vlist = readFileSync(new URL("./vlist.ts", import.meta.url), "utf8");
   assert.match(vlist, /#perf-root \.n-scrollbar-container/);
   assert.ok(!vlist.includes("#perf-root .overflow-y-auto"), "vlist 夹具仍指向已退役的旧滚动容器");
+  assert.match(vlist, /await measureScroll\(el, nextFrame, steps, stepPx, fromBottom\)/);
   assert.ok(!vlist.includes("offsetsRebuilds"), "offsetsRebuilds 是旧前缀和口径，已从当前量具移除");
   const overlay = readFileSync(new URL("../src/components/ui/OverlayScroll.vue", import.meta.url), "utf8");
   assert.match(overlay, /class="n-scrollbar-container"/, "OverlayScroll 的实际滚动视口类名变了，需同步迁移量具");
@@ -141,4 +143,23 @@ test("WebKit 夹具：真实 scrollTop 写读 + 虚拟化双自检，失败先�
   assert.match(html, /Math\.round\(el\.scrollTop\) === 1234/);
   assert.match(html, /rows >= 3 && rows < 200/);
   assert.ok(html.indexOf("if (!scrollerReal || !virtualizationOK)") < html.indexOf('stage = "A 前插锚点"'), "自检失败后仍进入采样阶段");
+});
+
+test("触边只累计真实位移，双向均不把空闲帧计入样本", async () => {
+  for (const limit of [0, 80000, 239999, 240000, 240001]) {
+    for (const up of [true, false]) {
+      let top = up ? limit : 0;
+      let frames = 0;
+      const el = {
+        get scrollTop() { return top; },
+        set scrollTop(value) { top = Math.min(limit, Math.max(0, value)); },
+      };
+      const r = await measureScroll(el, async () => { frames++; }, 300, 800, up);
+      assert.equal(r.scrolledPx, Math.min(limit, 240000));
+      assert.equal(r.steps, Math.ceil(r.scrolledPx / 800));
+      assert.equal(frames, r.steps);
+      assert.equal(r.boundarySteps, 300 - frames);
+      assert.equal(r.p95 === null, limit === 0);
+    }
+  }
 });

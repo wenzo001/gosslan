@@ -6,6 +6,12 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.30.3] - 2027-01-01
+
+### Fixes
+- Reopening the shared directory now restores archive progress, saved paths, and retry actions for failed downloads.
+- Long-list tests now measure actual scroll distance and exclude idle frames at the edge of the list.
+
 ## [7.30.2] - 2026-12-31
 
 ### Fixes

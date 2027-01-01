@@ -15,6 +15,7 @@ import { estimateMessageHeight } from "@/utils/messageHeight";
 // VirtualList 的滚动容器由 OverlayScroll 渲染（`.n-scrollbar-container`），它的布局与高度来自这份 CSS。
 // 没有它 ⇒ `scrollTop` 写入被浏览器整体忽略 / 容器高度不对 ⇒ 压测跑的是"从未滚动过的空闲帧"。
 import "@/style.css";
+import { measureScroll } from "./measureScroll.ts";
 
 const params = new URLSearchParams(location.search);
 const N = Math.max(1, Number(params.get("n") ?? 100000));
@@ -184,28 +185,8 @@ const App = defineComponent({
       el.scrollTop = fromBottom ? el.scrollHeight : 0;
       await nextFrame();
       estimateCalls = 0;
-      const frames: number[] = [];
-      let last = performance.now();
-      const t0 = last;
-      for (let s = 0; s < steps; s++) {
-        el.scrollTop = fromBottom ? el.scrollTop - stepPx : el.scrollTop + stepPx;
-        await nextFrame();
-        const now = performance.now();
-        frames.push(now - last);
-        last = now;
-      }
-      const total = performance.now() - t0;
-      const sorted = [...frames].sort((a, b) => a - b);
-      const pct = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] ?? 0;
       return {
-        steps,
-        scrolledPx: steps * stepPx,
-        wallMs: Math.round(total),
-        avgFrameMs: +(total / steps).toFixed(1),
-        p50: +pct(0.5).toFixed(1),
-        p95: +pct(0.95).toFixed(1),
-        maxFrameMs: +Math.max(...frames).toFixed(1),
-        longFramesOver50ms: frames.filter((f) => f > 50).length,
+        ...await measureScroll(el, nextFrame, steps, stepPx, fromBottom),
         estimateCalls,
       };
     }

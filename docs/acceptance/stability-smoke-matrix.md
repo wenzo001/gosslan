@@ -478,7 +478,7 @@
   pending 行、随机轮换 K19F1→K19F2/epoch2/v2 ACD、`install_group_key_in_tx` 跳过坏 gfk 而把 `gfk:T19ok` 重封到新钥
   （解出同一 fileKeyOk、旧钥解不开）、坏 gfk 原样保留；修复：停机把 `gfk:T19bad` 用当前新钥重新封装成同一把
   fileKeyBad（只改这一行）→ 重启 A/C/D 后 T19bad 补投完成（C/D 最终文件 sha 匹配、recipient completed/tf done/
-  气泡 delivered；A 3 行 B cancelled/C,D completed），T19ok 不重传、B 保持清库。边界/未覆盖：两条消息与两条群文件是
+  气泡 delivered；A 3 行 B cancelled/C,D completed），T19ok 在 C/D 不重传；B 退群前收到 T19ok，退群后按确认文案清库、清掉无引用的群文件及残片。边界/未覆盖：两条消息与两条群文件是
   停机同形落库；产品的"修复"只有历史同步自动恢复（outbox）与手改 gfk 这一行（无修复 IPC）；损坏 gfk 没有具名日志码、
   recipient 不会落 failed 终态（仅 `file_transfers=failed` 可见），已作为残余缺口记录在报告里，未放宽任何断言。
   21 本地设备身份真实更换（12 条，**身份感知 fail-closed 严格断言；2026-12-22 修复后 12/12 PASS**）：本地身份 =

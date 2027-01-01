@@ -24,6 +24,7 @@
 export const MODE = "CONTENTPULL";
 import { INSTANCES, LIE_SHA, ROUND, RUN_DIR, S, bootBaseOf, check, eid, launch, nowMs, openDb, seed, sleep, step, stopAll, stopOne, tailLog, tcpOpen, waitFor, waitSendTerminal } from "../core.mjs";
 import fs from "node:fs";
+import { priorRetrySummary } from "../retryLog.mjs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { BOOT_LINE, bootReady, countLog } from "../../e2e-logtail.mjs";
@@ -56,6 +57,15 @@ function countLinesWith(inst, ...needles) {
   return (tailLog(inst.log, 200_000) || "")
     .split("\n")
     .filter((l) => needles.every((x) => l.includes(x))).length;
+}
+
+// 真实补拉有引用 CID 的原消息；只有传输行的无主成品会按历史清理规则回收。
+function seedContentOwner(db, item) {
+  db.prepare(
+    "INSERT INTO messages(msg_id,conv_id,sender_id,receiver_id,kind,content,ts,seq,status) " +
+    "VALUES(?1,?2,?3,?4,'text',?5,?6,1,'delivered')",
+  ).run("owner-" + item.tid, S.idA.runtimeId, S.idA.runtimeId, S.idB.runtimeId,
+    JSON.stringify({ cid: item.cid }), nowMs());
 }
 
 export async function run() {
@@ -115,6 +125,7 @@ export async function run() {
       for (const p of pulls) {
         db.prepare("DELETE FROM content_transfers WHERE cid=?1").run(p.cid);
         db.prepare("DELETE FROM file_transfers WHERE id=?1").run(p.tid);
+        seedContentOwner(db, p);
         // 真机那 14 行的形状：receive + incomplete + path NULL + 退避已到点。
         // ⚠️ 这里的 transfer_id 必须是**本轮新铸**的：接收端 `decide_offer` 会按它查 `.part`
         //    与"本机已收完"，复用上一轮那个 id 会判成 AlreadyHave ⇒ 红的是预置不是产品。
@@ -325,9 +336,12 @@ export async function run() {
     // `retry_incomplete_content` 现在每 5s 跑一次，若已完成的行还被 `list_resumable_for_peer` 捞回去，
     // 界面上"转圈"会变成"永远转圈 + 每 5 秒一次的重复请求"。多等两个心跳周期，看计数还涨不涨。
     const reqNeedle = "建链自动重试未完成内容";
-    const reqCount = () => pulls.reduce((s, p) => s + countLinesWith(INSTANCES[1], reqNeedle, p.cid), 0);
+    const cutoff = nowMs();
+    const reqCount = () => (tailLog(INSTANCES[1].log, 200_000) || "").split("\n")
+      .filter((line) => line.includes(reqNeedle) && pulls.some((p) => line.includes(p.cid))
+        && !priorRetrySummary(line, cutoff)).length;
     const reqBefore = reqCount();
-    await sleep(15_000); // 心跳 5s（transport.rs:1992）⇒ 15s 至少跨过两个重投机会
+    await sleep(45_000); // 覆盖至少两个心跳和 30s 日志汇总窗口，捕捉完成后的真实重复请求。
     const reqAfter = reqCount();
     check("到位之后不许再请求（新心跳臂的收口判据）：再多等两个心跳周期，这批 cid 的重投行数不增长",
       reqAfter === reqBefore && reqBefore >= N && doneReal === N,
@@ -480,6 +494,7 @@ export async function run() {
       for (const b of batch) {
         db.prepare("DELETE FROM content_transfers WHERE cid=?1").run(b.cid);
         db.prepare("DELETE FROM file_transfers WHERE id=?1").run(b.tid);
+        seedContentOwner(db, b);
         db.prepare(
           `INSERT INTO content_transfers(cid,transfer_id,peer_id,group_id,name,size,direction,status,
              received,attempts,next_attempt_at,last_error,path,created_at,updated_at)

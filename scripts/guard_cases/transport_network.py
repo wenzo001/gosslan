@@ -116,7 +116,7 @@ CASES: list[Case] = [
         "和诊断面板永远只能写「未声明」，跨版本故障重新变回猜。反过来一旦这两个字段进了"
         "Hello 签名材料，老端验签就会失败 ⇒「报版本」这件事自身变成破坏性变更。"
         "两头都是「缺了没人报错」的行为，只能钉源码",
-        file=TAURI / "src" / "network" / "transport.rs",
+        file=TAURI / "src" / "network" / "transport" / "handshake.rs",
         injections=[(
             "protocol_version: Some(crate::protocol::PROTOCOL_VERSION),",
             "protocol_version: None,",

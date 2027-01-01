@@ -5571,7 +5571,7 @@ async function scenario19() {
   let cBadContent = null;
   try { cBadContent = cBadMsg ? JSON.parse(cBadMsg.content) : null; } catch { cBadContent = null; }
   const cBadLogs = completionLogs(A, tBad);
-  check("19B 修复后隔离收敛（不重发其他文件/不复活 B）：T19bad 的 C/D 各恰 1 个最终文件（sha256=源、无 .part）、各 1 行 completed recipient、file_transfers done、气泡 delivered 且 content.sha256=源；A 的 T19bad recipients = B cancelled / C completed / D completed、父 completed、tf done、bubble delivered；A 的 T19ok 仍 completed 且各端 T19ok 最终文件仍唯一（未重传/未改写）；B 仍清库、无 T19bad 行/文件；A/C/D 仍 v2/K19F2/active",
+  check("19B 修复后隔离收敛（不重发其他文件/不复活 B）：T19bad 的 C/D 各恰 1 个最终文件（sha256=源、无 .part）、各 1 行 completed recipient、file_transfers done、气泡 delivered 且 content.sha256=源；A 的 T19bad recipients = B cancelled / C completed / D completed、父 completed、tf done、bubble delivered；A 的 T19ok 仍 completed 且 C/D 的 T19ok 最终文件仍唯一（未重传/未改写）；退群的 B 清库、无 T19ok/T19bad 成品或残片；A/C/D 仍 v2/K19F2/active",
     aEndB.recipients.length === 3 && recEnd.B === "cancelled" && recEnd.C === "completed" && recEnd.D === "completed"
       && aEndB.gf?.status === "completed" && aEndB.transfer?.status === "done"
       && aEndB.messages.length === 1 && aEndB.messages[0]?.status === "delivered"
@@ -5594,12 +5594,14 @@ async function scenario19() {
           && finalNamesOf(l, nameOk).length === 1
           && sha256File(finalPathOf(l, nameOk)) === src.sha256;
       })
-      && gfRows(B, tOk).gf === null && finalNamesOf("B", nameOk).length === 1
+      // group.confirmLeave.body：B 已退群，接收期已证明它拿到过文件；现在应清掉无引用副本。
+      && gfRows(B, tOk).gf === null && finalNamesOf("B", nameOk).length === 0
+      && partSizeOf("B", tOk) < 0 && partSizeOf("B", tBad) < 0
       && gfRows(B, tBad).gf === null && finalNamesOf("B", nameBad).length === 0
       && snap(B, G19F).group === null && snap(B, G19F).gk === null
       && v2Mirror(A, G19F).active && v2Mirror(C, G19F).active && v2Mirror(D, G19F).active,
     "C/D T19bad 各 1 文件 sha 匹配/无 .part/completed/气泡 delivered；A 3 行 B=cancelled/C,D=completed/父 completed/tf done/气泡 delivered；T19ok 仍 completed 未重传；B 清库；A/C/D active",
-    JSON.stringify({ A: brief(snap(A, G19F)), rec: recEnd, gf: aEndB.gf?.status, tf: aEndB.transfer?.status, c: { rec: cEnd.recipients, tf: cEnd.transfer?.status, msgs: cEnd.messages.length, files: finalNamesOf("C", nameBad), shaOk: sha256File(finalPathOf("C", nameBad)) === src.sha256 }, d: { rec: dEnd.recipients, tf: dEnd.transfer?.status, files: finalNamesOf("D", nameBad), shaOk: sha256File(finalPathOf("D", nameBad)) === src.sha256 }, ok: { gf: aEndBOk.gf?.status, tf: aEndBOk.transfer?.status }, b: { rows: gfRows(B, tBad).gf, files: finalNamesOf("B", nameBad) }, bad: [...allActive(G19F, ["A", "C", "D"])], cLogs: cBadLogs.length }));
+    JSON.stringify({ A: brief(snap(A, G19F)), rec: recEnd, gf: aEndB.gf?.status, tf: aEndB.transfer?.status, c: { rec: cEnd.recipients, tf: cEnd.transfer?.status, msgs: cEnd.messages.length, files: finalNamesOf("C", nameBad), shaOk: sha256File(finalPathOf("C", nameBad)) === src.sha256 }, d: { rec: dEnd.recipients, tf: dEnd.transfer?.status, files: finalNamesOf("D", nameBad), shaOk: sha256File(finalPathOf("D", nameBad)) === src.sha256 }, ok: { gf: aEndBOk.gf?.status, tf: aEndBOk.transfer?.status }, b: { rows: gfRows(B, tBad).gf, files: finalNamesOf("B", nameBad), filesOk: finalNamesOf("B", nameOk), parts: [partSizeOf("B", tOk), partSizeOf("B", tBad)] }, bad: [...allActive(G19F, ["A", "C", "D"])], cLogs: cBadLogs.length }));
 }
 
 // ── 21 本地设备身份真实更换：旧 accepted state/自证不得被静默延续 ─────────────────
