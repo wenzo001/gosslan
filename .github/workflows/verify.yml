@@ -568,9 +568,10 @@ jobs:
     needs: dist
     # 2026-10-29（审计 TST-03）：这一腿**每次 push/PR 都跑**。原先两条腿都只在
     # schedule/dispatch 上跑 ⇒ 新增或改坏的守卫最长 24 小时无人验证。
-    # 这里只挪**便宜的这条**：护栏本体实测 13.8s（`verify-guards.py --lane node --lane script`），
-    # 整腿含 npm ci/build 约 5 分钟；cargo 那条整跑 2h39m，留在夜间。
-    timeout-minutes: 30
+    # 这里只挪**便宜的这条**：cargo 那条整跑 2h39m，留在夜间。
+    # 2027-01-01：node+script 规模已增长，实际耗时超过旧 30min 预算（前端子集 117 条本机实测
+    # 1830.4s ≈ 30.5min）。给 60min 只是超时预算，不放宽任何判据。
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
