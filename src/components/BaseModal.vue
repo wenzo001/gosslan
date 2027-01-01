@@ -189,8 +189,11 @@ function onOpenChange(value: boolean) {
            遮罩是压暗背景用的，移动端要让刘海区也落在暗层底下，读合并值反而会在状态栏下留一条没压暗的缝。
            ⚠️ 动画类挂在 `DialogContent` 自己身上：Reka 的 Presence 只观察这个元素，
            挂在里面的 panel 上会让关闭动画在卸载时被截断。 -->
+      <!-- 弹窗没有独立描述节点时显式断开 Reka 自动生成的 descriptionId 引用：
+           否则 aria-describedby 指向不存在的 id，既触发运行时告警也让读屏拿到空描述。 -->
       <DialogContent
         class="fixed inset-x-0 bottom-0 top-[var(--gosslan-safe-top)] z-[65] font-gosslan focus:outline-none"
+        :aria-describedby="undefined"
         :class="fullscreen
           ? 'gosslan-dialog-page ' + (contained ? 'overflow-hidden' : 'gosslan-scroll overflow-y-auto overflow-x-hidden')
           : 'gosslan-dialog-card'"

@@ -108,6 +108,7 @@ vi.mock("@/composables/useDropSend", async () => {
 });
 
 import ConversationList from "./ConversationList.vue";
+import { clearSearchKeyword } from "@/composables/useSearchKeyword";
 
 enableAutoUnmount(afterEach);
 
@@ -141,6 +142,17 @@ function openCleanup(wrapper: Awaited<ReturnType<typeof mountList>>) {
   // script setup 的 ref 在 setupState（proxyRefs）上已是解包值，赋值即写回 ref。
   state.pendingDelete = { id: "a", kind: "single", name: "Alpha", unread: 0 };
 }
+
+describe("ConversationList 左栏视图切换", () => {
+  it("通讯录 ↔ 聊天切换时清空共享搜索词（搜索词不会串台过滤会话）", async () => {
+    const wrapper = await mountList();
+    const clear = vi.mocked(clearSearchKeyword);
+    clear.mockClear();
+    await wrapper.setProps({ view: "contacts" });
+    await flushPromises();
+    expect(clear).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("ConversationList 清理确认（05）", () => {
   beforeEach(() => {

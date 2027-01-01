@@ -150,8 +150,10 @@ function onContentClick() {
            挂在 DialogContent（组件根）而不是里面的 div 上：这层是**指针便利**，不是一颗
            可聚焦的按钮（键盘用户走 Esc / 取消按钮）；原生 div 上挂动作型 @click 会被
            设计判据 ⑥ 判成"键盘够不着"。 -->
+      <!-- 无描述节点：断开 Reka 自动生成的 descriptionId 引用，避免指向不存在的 id。 -->
       <DialogContent
         class="gosslan-dialog-sheet fixed inset-x-0 bottom-0 z-[80] font-gosslan focus:outline-none"
+        :aria-describedby="undefined"
         @click="onContentClick"
       >
         <!-- DialogTitle 是 Reka 的可访问名称来源；本面板的标题是可选装饰文案，

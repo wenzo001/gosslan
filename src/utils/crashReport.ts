@@ -35,6 +35,24 @@ export function formatCrashReport(r: PreviousRunReport): string {
   return lines.join("\n");
 }
 
+/** localStorage 里记录「用户已消除的上一轮报告身份」的键。 */
+export const CRASH_NOTICE_DISMISS_KEY = "gosslan.crashNotice.dismissed.v1";
+
+/**
+ * 本轮报告的稳定身份。
+ *
+ * WebView 销毁重建（关到托盘再恢复）时后端仍返回同一份报告 ⇒ 身份不变，已读状态继续生效；
+ * 下一次真正的事故来自新的一次运行（启动时刻/最后时刻会变）⇒ 身份变化，重新提示。
+ */
+export function crashReportIdentity(r: PreviousRunReport): string {
+  return [r.kind, r.code, r.at ?? "", r.lastSeenAt ?? "", r.version ?? ""].join("|");
+}
+
+/** 用户是否已在本次应用运行里消除过这一份报告。 */
+export function isCrashNoticeDismissed(r: PreviousRunReport, dismissed: string | null): boolean {
+  return !!dismissed && dismissed === crashReportIdentity(r);
+}
+
 /**
  * 这份报告该不该在界面上提示。
  *

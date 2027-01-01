@@ -837,6 +837,13 @@ function onKeydown(e: KeyboardEvent) {
       return;
     }
   }
+  // 代码块模式：Esc 先取消代码块（与「取消代码块」按钮同一出口）。
+  // 不消费这一发的话，全局 Esc 协调器会认为没有浮层，直接关闭主窗口到托盘。
+  if (e.key === "Escape" && codeMode.value) {
+    e.preventDefault();
+    undoAutoCode();
+    return;
+  }
   // 到这里的按键都已排除输入法组合（见上面的 `imeKey` 提前返回）
   if (e.key === "Enter" && e.shiftKey) {
     // 统一换行为 <br>：浏览器默认 insertParagraph 会造嵌套 div，序列化不可控

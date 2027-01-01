@@ -9,7 +9,15 @@ import { api } from "@/api";
 import { t } from "@/i18n";
 import { isMac } from "@/utils/platform";
 import { isEditableTextTarget, isSelectableTextTarget } from "@/utils/textSelection";
-import { copyText, formatCrashReport, shouldShowCrashNotice } from "@/utils/crashReport";
+import {
+  copyText,
+  crashReportIdentity,
+  CRASH_NOTICE_DISMISS_KEY,
+  formatCrashReport,
+  isCrashNoticeDismissed,
+  shouldShowCrashNotice,
+} from "@/utils/crashReport";
+import { storageGet, storageSet } from "@/utils/safeStorage";
 import { inflightOps, inflightSnapshot, lastOpLabel } from "@/utils/ipcTracker";
 import {
   decideStall,
@@ -51,13 +59,25 @@ const reportAuxFailure = useAuxWindowFailureReport();
 const chat = useChatStore();
 
 // ---------------- 崩溃横幅 / 卡顿提示 / 主窗口心跳 ----------------
-const crashDismissed = ref(false);
+/**
+ * 已消除的上一轮报告身份（localStorage 持久化）。
+ * 关窗到托盘会销毁 WebView，重建后同一份报告不能因为组件内状态清零又弹一遍。
+ */
+const dismissedCrashId = ref<string | null>(storageGet(CRASH_NOTICE_DISMISS_KEY));
+function dismissCrashNotice() {
+  const r = app.previousExit;
+  if (!r) return;
+  const id = crashReportIdentity(r);
+  dismissedCrashId.value = id;
+  storageSet(CRASH_NOTICE_DISMISS_KEY, id);
+}
 /** 前端构建版本与后端 `APP_VERSION` 不一致（只在正式构建里检查）。 */
 const versionMismatch = ref<VersionMismatch | null>(null);
 /** 只有 panic / 异常终止 / 启动被中止才提示；正常退出与首次运行不打扰。 */
 const crashReport = computed(() => {
   const r = app.previousExit;
-  return r && !crashDismissed.value && shouldShowCrashNotice(r.kind) ? r : null;
+  if (!r || isCrashNoticeDismissed(r, dismissedCrashId.value)) return null;
+  return shouldShowCrashNotice(r.kind) ? r : null;
 });
 const stall = ref<StallView | null>(null);
 const ReleaseNotesDialog = defineAsyncComponent(() => import("@/components/ReleaseNotesDialog.vue"));
@@ -274,7 +294,7 @@ async function checkAppVersion() {
 }
 
 function reEnableBluetoothFromNotice() {
-  crashDismissed.value = true;
+  dismissCrashNotice();
   void app
     .setChannelEnabled("bluetooth", true)
     .catch((e) => app.toastError(e, t("settings.network.toast.btFail")));
@@ -389,7 +409,7 @@ onUnmounted(stopWatchdogTimers);
     @restart="restartApp"
     @re-enable-ble="reEnableBluetoothFromNotice"
     @fix-webview="fixWebviewRuntime"
-    @dismiss="crashDismissed = true"
+    @dismiss="dismissCrashNotice"
   />
   <HangNotice
     v-if="stall"

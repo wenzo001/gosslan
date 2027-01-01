@@ -6,6 +6,19 @@
  */
 export const EN_CHANGELOG = `# Changelog
 
+## [7.30.4] - 2027-01-01
+
+### Crash notice, error reporting, and UI state fixes
+- Dismissed previous-run reports stay dismissed after the tray rebuilds the WebView; a new incident still shows a new notice.
+- ResizeObserver loop notifications no longer create FRONTEND_ERROR log entries, while real script errors are still reported.
+- Modals and action sheets without a description no longer leave a dangling aria-describedby reference or emit a runtime warning.
+- Switching between contacts and chats clears the shared search term, and switching task-board main views resets secondary filters.
+- Escape in the composer's code-block mode cancels that mode instead of closing the desktop window.
+
+### Release and build
+- Release jobs now wait up to 60 minutes for the matching Verify run, with 90-minute job budgets and a matching 60-minute asset wait for the updater manifest.
+- Added the web favicon from the desktop application icon so local and CI builds ship the same asset.
+
 ## [7.30.3] - 2027-01-01
 
 ### Fixes

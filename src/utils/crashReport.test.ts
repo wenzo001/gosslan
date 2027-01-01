@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { formatCrashReport, shouldShowCrashNotice } from "./crashReport.ts";
+import {
+  crashReportIdentity,
+  formatCrashReport,
+  isCrashNoticeDismissed,
+  shouldShowCrashNotice,
+} from "./crashReport.ts";
 import type { PreviousRunReport } from "@/types";
 
 const report: PreviousRunReport = {
@@ -53,6 +59,29 @@ test("只有异常/启动中止才提示；正常退出不打扰", () => {
   // `INSTALLER_TAKEOVER`）以及安装器路标兜底 —— 升级后首次启动不该弹这个框。
   assert.equal(shouldShowCrashNotice("updater"), false);
   assert.equal(shouldShowCrashNotice("single_instance"), false);
+});
+
+test("崩溃提示的已读身份按本轮报告区分：同一份报告稳定，下一次事故会重新提示", () => {
+  const id = crashReportIdentity(report);
+  assert.equal(crashReportIdentity({ ...report }), id, "同一份报告的身份必须稳定");
+  assert.equal(isCrashNoticeDismissed(report, id), true);
+  // 反例：下一轮事故的启动/最后时刻变了 ⇒ 旧已读标记不能把新事故也吞掉。
+  const nextRun = { ...report, at: "2026-10-26 09:00:00", lastSeenAt: "2026-10-26 09:05:00" };
+  assert.notEqual(crashReportIdentity(nextRun), id);
+  assert.equal(isCrashNoticeDismissed(nextRun, id), false);
+  assert.equal(isCrashNoticeDismissed(report, null), false);
+});
+
+test("App 的消除动作会持久化当前报告身份，重建后仍按同一身份隐藏（接线判据）", () => {
+  const src = readFileSync(new URL("../App.vue", import.meta.url), "utf8");
+  assert.match(src, /const dismissedCrashId = ref<string \| null>\(storageGet\(CRASH_NOTICE_DISMISS_KEY\)\)/);
+  assert.match(
+    src,
+    /function dismissCrashNotice\(\)\s*\{[\s\S]*?storageSet\(CRASH_NOTICE_DISMISS_KEY, id\)/,
+    "dismissCrashNotice 必须把报告身份写入存储，否则 WebView 重建后会再弹一次",
+  );
+  assert.match(src, /isCrashNoticeDismissed\(r, dismissedCrashId\.value\)/);
+  assert.match(src, /@dismiss="dismissCrashNotice"/);
 });
 
 test("报告把起点与结束时刻分开写", () => {

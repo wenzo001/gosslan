@@ -668,6 +668,15 @@ function onBoardScroll() {
   syncArchiveViewport();
 }
 
+// 切换主视图时复位次级筛选：「我创建 / 阶段 / 仅我可见分类」是上一屏的叠加条件，
+// 跟到新 Tab 会把列表筛成空。切主视图回到该视图的干净默认视野。
+watch(filter, (next, prev) => {
+  if (next === prev) return;
+  createdOnly.value = false;
+  stageFilter.value = "any";
+  personalProgress.value = "all";
+});
+
 // 切换主视图：离开归档前记住滚动位置；进入归档后恢复并处理待定位任务。
 watch(filter, async (next, prev) => {
   if (prev === "archived") {

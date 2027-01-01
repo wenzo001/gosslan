@@ -501,6 +501,34 @@ describe("群任务看板体验改进（2026-12-15：主视图/次级筛选/折�
     w.unmount();
   });
 
+  it("切换主视图会复位次级筛选，上一屏的「我创建/阶段/仅我可见分类」不会把新 Tab 筛成空", async () => {
+    chatState.groupTodoRows = {
+      "group:g1": [
+        todoMessage(), // t1 creator=alice owner=me
+        todoMessage({ todo_id: "t2", creator: "me", owner_id: "me", status: "done" }),
+      ],
+    };
+    const w = mountBoard();
+    await flushPromises();
+    await w.find('[data-filter="all"]').trigger("click");
+    await flushPromises();
+    await w.find("[data-filter-created]").trigger("click");
+    await w.find("select[data-stage-filter]").setValue("done");
+    await w.find('[data-filter-progress="done"]').trigger("click");
+    await flushPromises();
+    expect(w.find("[data-filter-created]").attributes("aria-pressed")).toBe("true");
+    expect((w.find("select[data-stage-filter]").element as HTMLSelectElement).value).toBe("done");
+    expect(w.find('[data-filter-progress="done"]').attributes("aria-pressed")).toBe("true");
+
+    await w.find('[data-filter="mine"]').trigger("click");
+    await flushPromises();
+    expect(w.find("[data-filter-created]").attributes("aria-pressed")).toBe("false");
+    expect((w.find("select[data-stage-filter]").element as HTMLSelectElement).value).toBe("any");
+    expect(w.find('[data-filter-progress="done"]').attributes("aria-pressed")).toBe("false");
+    expect(w.find('[data-todo-row="t1"]').exists()).toBe(true);
+    w.unmount();
+  });
+
   it("次级筛选：我创建的 / 阶段 可叠加；不改变任务本身或共享状态", async () => {
     chatState.groupTodoRows = {
       "group:g1": [

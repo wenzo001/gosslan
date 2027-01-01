@@ -201,7 +201,7 @@ jobs:
       group: publish-release-${{ github.ref_name }}-${{ github.workflow }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     permissions:
       contents: write
       # 发布门禁（`publish-release-assets.sh`）要读 verify.yml 的 run 结论；

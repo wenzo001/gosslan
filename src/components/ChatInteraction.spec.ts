@@ -7,6 +7,7 @@ import PrimaryBtn from "./ui/PrimaryBtn.vue";
 import ConfirmDialog from "./ui/ConfirmDialog.vue";
 import DropSendConfirm from "./chat/DropSendConfirm.vue";
 import MessageComposer from "./chat/MessageComposer.vue";
+import ActionSheet from "./ActionSheet.vue";
 import ConversationListItem from "./conversation/ConversationListItem.vue";
 import { installEscapeCoordinator } from "@/boot/boot";
 
@@ -260,6 +261,62 @@ it("submitting locks confirm and close, keeps the picked target on failure, and 
   await wrapper.setProps({ open: false });
   await wrapper.setProps({ open: true, busy: false, error: "" });
   expect(wrapper.getComponent(PrimaryBtn).props("disabled")).toBe(true);
+});
+
+it("Esc in code-message mode cancels the code block and never closes the window", async () => {
+  const closeWindow = vi.fn();
+  const dispose = installEscapeCoordinator(closeWindow);
+  try {
+    const wrapper = mount(MessageComposer, { attachTo: document.body, props: { convId: "a" }, global });
+    await flushPromises();
+    await wrapper.get(`button[aria-label="${t("chat.composer.code")}"]`).trigger("click");
+    expect(wrapper.text()).toContain(t("chat.composer.codeCancel"));
+    const editor = wrapper.get<HTMLElement>(".gosslan-composer-editor").element;
+    editor.focus();
+    const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    editor.dispatchEvent(ev);
+    await flushPromises();
+    await Promise.resolve();
+    expect(ev.defaultPrevented).toBe(true);
+    expect(wrapper.text()).not.toContain(t("chat.composer.codeCancel"));
+    expect(closeWindow).not.toHaveBeenCalled();
+  } finally {
+    dispose();
+  }
+});
+
+it("modals without a description do not leave a dangling aria-describedby", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const wrapper = mount(ConfirmDialog, { props: { open: true, title: "Test", confirmLabel: "OK" }, global });
+    await flushPromises();
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.hasAttribute("aria-describedby")).toBe(false);
+    expect(
+      warn.mock.calls.some((args) => String(args[0]).includes("Missing `Description`")),
+    ).toBe(false);
+    wrapper.unmount();
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it("action sheets without a description do not leave a dangling aria-describedby", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const wrapper = mount(ActionSheet, { props: { open: true, title: "Actions" }, global });
+    await flushPromises();
+    const sheet = document.querySelector('[role="dialog"]');
+    expect(sheet).not.toBeNull();
+    expect(sheet!.hasAttribute("aria-describedby")).toBe(false);
+    expect(
+      warn.mock.calls.some((args) => String(args[0]).includes("Missing `Description`")),
+    ).toBe(false);
+    wrapper.unmount();
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 it("composer blank card and toolbar space focus the editor, attachment action stays independent", async () => {

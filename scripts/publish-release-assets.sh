@@ -129,8 +129,10 @@ elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   # **差一分半**。后果不是"Linux 没出包"（编译产物都在），而是这次运行的资产要重跑一次
   # 才挂上 Release，而 Gitee 同步已经在 11:41 取过资产快照（只看到 14 个文件、缺 Linux 的
   # 6 个：2 个 AppImage + 2 个 .sig + 2 个 deb），于是 finalize 对账判红、又得再跑一遍同步。
-  # 30 分钟（60×30s）给 Verify 留 6 分钟余量；job 本身的 timeout 是 60 分钟，够。
-  gate_attempts="${GOSSLAN_VERIFY_GATE_ATTEMPTS:-60}"   # 60 × 30s = 30min 上限
+  # ⚠️ 2027-01-01 实测：main 与 tag 的 Verify 并发、tag Verify 跑了 49 分钟；
+  # Linux/Android 的 release job 在旧 30 分钟等待上限处失败/取消，Verify 变绿后再重跑才挂上。
+  # 60 分钟（120×30s）覆盖当前最慢 Verify 并留出余量；release job 的 timeout 已同步为 90 分钟。
+  gate_attempts="${GOSSLAN_VERIFY_GATE_ATTEMPTS:-120}"   # 120 × 30s = 60min 上限
   gate_sleep="${GOSSLAN_VERIFY_GATE_SLEEP:-30}"
   attempt=0
   while :; do

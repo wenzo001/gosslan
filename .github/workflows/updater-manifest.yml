@@ -28,7 +28,9 @@ concurrency:
 jobs:
   manifest:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 2027-01-01：tag Verify 实测 49 分钟，旧 45 分钟等资产 deadline 会在
+    # 最后一条构建腿上传前先红。等资产 60 分钟、job 90 分钟，和 release job 的等待预算对齐。
+    timeout-minutes: 90
     steps:
       - name: Validate tag
         env:
@@ -69,7 +71,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          deadline=$((SECONDS + 2700))
+          deadline=$((SECONDS + 3600))
           # ★ draft-until-complete（2026-10-23）：四条构建腿现在只创建/补挂**草稿**，
           #   谁先跑完都不能把半个 Release 对外公开；发布由本 workflow 在四类产物齐了之后统一做。
           #   草稿对 `releases/tags/<tag>` 可能 404（本仓 2026-10-22 实测）⇒ 一律用列表 API 拿 id。
@@ -112,7 +114,7 @@ jobs:
               echo "REL_ID=$rel_id" >> "$GITHUB_ENV"
               exit 0
             fi
-            # 快速失败（2026-10-22）：构建已经红了就别再等满 45 分钟 ——
+            # 快速失败（2026-10-22）：构建已经红了就别再等满 60 分钟 ——
             # v5.5.17 与 v5.5.18 各白等过一整轮，而真因（签名 secret）早就写在构建注解里了。
             # 只认**每个 workflow 最新一次**运行的结论，避免被同提交上的旧失败 run 误判。
             failed=$(gh run list --repo "$REPO" --commit "$GITHUB_SHA" --limit 30 \
@@ -126,7 +128,7 @@ jobs:
             esac
             sleep 30
           done
-          echo "等待产物超时（45 分钟）；不生成 latest.json、不发布 Release" >&2
+          echo "等待产物超时（60 分钟）；不生成 latest.json、不发布 Release" >&2
           exit 1
 
       - name: Download updater assets（按资产 id，草稿也下得动）

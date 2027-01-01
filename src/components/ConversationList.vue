@@ -465,8 +465,10 @@ watch(plusPopup.isActive, (mine) => {
 watch(() => props.view, () => {
   plusOpen.value = false;
   plusPopup.release();
-  // 切视图时收起通讯录下拉（它属于通讯录视图的搜索）。
+  // 切视图时收起通讯录下拉（它属于通讯录视图的搜索），并清空共享搜索词：
+  // 关键词是模块级单例，不清会把通讯录里搜人的词带进聊天列表并继续过滤会话。
   closeContactDrop();
+  clearSearchKeyword();
 });
 
 /**

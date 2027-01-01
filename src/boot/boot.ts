@@ -1,4 +1,5 @@
 import { isMobilePlatform } from "@/utils/platform";
+import { isIgnorableWindowError } from "@/utils/windowErrorFilter";
 /**
  * 各窗口（主 / 设置 / 日志 / 群任务）**共用**的首屏运行时。
  *
@@ -50,6 +51,7 @@ export function reportFrontendError(kind: string, detail: string) {
 
 export function installFrontendErrorReporting() {
   window.addEventListener("error", (e) => {
+    if (isIgnorableWindowError(e.message)) return;
     const where = e.filename ? `${e.filename}:${e.lineno}:${e.colno}` : "(位置未知)";
     const stack = e.error instanceof Error && e.error.stack ? `\n${e.error.stack}` : "";
     reportFrontendError("error", `${e.message} @ ${where}${stack}`);
